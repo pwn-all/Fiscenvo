@@ -1824,7 +1824,7 @@ async fn expense_for_line(
     data.normalize();
     data.paid_account = Some(load_account(st, ctx, t.account_id).await?.ledger_code); // paid from this line's account
     let date = data.validate()?;
-    let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None).await?;
+    let (e, mut tx) = expenses::insert_tx(st, ctx, data, date, None, true).await?;
     t.data.links = vec![Link {
         kind: "expense".into(),
         id: e.id,

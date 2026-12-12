@@ -106,6 +106,9 @@ pub struct CompanyCtx {
     pub limits: crate::access::Limits,
     /// Payroll postings are in this member's books (`access::split`).
     pub payroll_totals: bool,
+    /// The "close the books" date when the request started: `begin` refuses once it has moved later, so no write
+    /// that passed a period-lock check before the books were closed commits into them.
+    pub books_closed_until: Option<time::Date>,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -162,7 +165,7 @@ impl CompanyCtx {
     async fn open(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
-            "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, \
+            "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, \
                     CASE WHEN $3::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped \
              FROM memberships m JOIN companies c ON c.id = m.company_id \
              LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 \
@@ -190,7 +193,8 @@ impl CompanyCtx {
             return Err(AppError::not_found());
         }
         let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, row.get("access"))?);
-        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals })
+        let books_closed_until = row.get("books_closed_until");
+        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals, books_closed_until })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {
@@ -207,15 +211,21 @@ impl CompanyCtx {
     }
 
     /// Starts a write transaction pinned to the key version this request unwrapped.
-    /// Key rotation locks the same row `FOR UPDATE`, so writes never interleave with a rotation.
+    /// Key rotation and closing the books lock the same row `FOR UPDATE`, so writes never interleave with either.
     pub async fn begin(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = db.begin().await?;
-        let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
-            .bind(self.id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let (version, closed): (i32, Option<time::Date>) =
+            sqlx::query_as("SELECT key_version, books_closed_until FROM companies WHERE id = $1 FOR KEY SHARE")
+                .bind(self.id)
+                .fetch_one(&mut *tx)
+                .await?;
         if version != self.key_version {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+        }
+        // The period-lock checks of this request ran before the books were closed (`filings::ensure_unlocked_all`).
+        // shortcut: filing a VAT return is not serialised so; add a filed-periods counter here if that race matters.
+        if closed > self.books_closed_until {
+            return Err(AppError::conflict("conflict", "The books were closed meanwhile; reload and retry"));
         }
         Ok(tx)
     }

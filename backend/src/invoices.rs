@@ -1686,7 +1686,8 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
     // Purchases (net of VAT, like revenue) over the same 12 months.
     let first = v::parse_date(&format!("{}-01", months[0])).expect("valid month");
     let expenses = crate::expenses::load_range(st, ctx, Some(first), None).await?;
-    for e in expenses.iter().filter(|e| e.imported.is_none()) {
+    // A release from customs suspension adds no goods: they were counted when they arrived.
+    for e in expenses.iter().filter(|e| e.imported.is_none() && !e.data.customs_release) {
         let Some(date) = v::parse_date(&e.data.date) else { continue };
         if let Some(m) = monthly.get_mut(&month_key(date)) {
             m.2 += e.data.totals().net_aed;

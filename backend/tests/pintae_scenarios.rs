@@ -152,6 +152,16 @@ async fn profit_margin_scheme_taxes_the_margin_and_shows_no_vat() {
     // Reports that read the documents count revenue and VAT as the ledger books them.
     let (net, vat, revenue) = reported(&mut ceo, &base, "Oasis Motors").await;
     assert_eq!((net, vat, revenue), (dec("24523.81"), dec("476.19"), dec("24523.81")));
+
+    // In US dollars, the Audit File's currency columns take the VAT on the margin out the same way.
+    let usd = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2027-04-10", "currency": "USD",
+        "exchange_rate": "3.6725", "transaction_flags": "00100000", "margin_confirmed": true,
+        "lines": [car("Used Toyota", "2100", Some("1050"))] });
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(usd)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+    let faf = ceo.ok("GET", &format!("{base}/faf?from=2027-04-01&to=2027-06-30"), None).await;
+    let row = faf["content"].as_str().unwrap().lines().find(|l| l.contains("Used Toyota")).unwrap().to_string();
+    assert!(row.ends_with(",7528.62,183.63,SR,,USD,2050.00,50.00"), "{row}");
 }
 
 /// Net and VAT of the invoices listing, VAT of the VAT rows and revenue of the customer listing, for `customer`.

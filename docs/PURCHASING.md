@@ -103,7 +103,7 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | GET | `/api/companies/:cid/expense-approvals` | viewer | `{ settings, pending, rejected }` with `submitted_by_name` and `can_decide` |
 | GET | `/api/companies/:cid/expense-approvals/count` | viewer | `{ pending, rejected }`: expenses this member can decide, and their own rejected ones |
 | PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` |
-| POST | `/api/companies/:cid/expenses/:id/approve` | admin | `{ comment?, updated_at? }` |
+| POST | `/api/companies/:cid/expenses/:id/approve` | admin | `{ comment?, updated_at? }` → the expense with its new `updated_at`; `409 period_locked` when an entry it books (its date, payment or spread months) is in a closed period |
 | POST | `/api/companies/:cid/expenses/:id/reject` | admin | `{ comment, updated_at? }` (comment required) |
 
 ## AI tools

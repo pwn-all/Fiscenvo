@@ -251,7 +251,8 @@ impl std::ops::AddAssign for InputTax {
 /// Supplies of a range for the supplies-based percentage (tax years commencing after 1 October 2027).
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Supplies {
-    /// Standard-rated, zero-rated and domestic reverse-charge supplies, less capital assets sold.
+    /// Standard-rated (profit margin scheme ones too), zero-rated and domestic reverse-charge supplies, less capital
+    /// assets sold.
     pub taxable: Decimal,
     /// The taxable ones and exempt supplies.
     pub total: Decimal,
@@ -291,7 +292,9 @@ impl Docs<'_> {
             let t = d.totals();
             match d.attribution.as_str() {
                 "exempt" => out.exempt += d.claimable_vat_aed(),
-                "residual" => {
+                // Only residual input tax is apportioned (Art. 55(6)(c)): a purchase without any (zero-rated, out of
+                // scope, margin goods) keeps its value out of box 9, as under "taxable".
+                "residual" if !t.residual_vat_aed.is_zero() => {
                     let net = round2(t.net_aed * d.recoverable_percent / Decimal::ONE_HUNDRED);
                     out.residual += t.residual_vat_aed;
                     out.net += net;
@@ -311,15 +314,23 @@ impl Docs<'_> {
     // if customers need it.
     pub fn supplies(&self, start: Date, end: Date) -> Supplies {
         let mut out = Supplies::default();
-        for s in self.invoices.iter().filter(|s| s.issued() && s.imported.is_none()) {
+        // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
+        // Art. 9(1)), valued as in its boxes.
+        for s in self.invoices.iter().filter(|s| s.issued() && filings::in_returns(s)) {
             if !in_range(filings::tax_date(s), start, end) {
                 continue;
             }
             let (fx, sign) = (s.doc.fx(), if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE });
-            for b in s.doc.totals().breakdown {
+            let t = s.doc.totals();
+            for b in t.breakdown {
                 let amount = sign * round2(b.taxable * fx);
+                // A margin-scheme sale is a taxable supply (Decree-Law Art. 43): its box 1 value, the price less the
+                // VAT on the margin (VATGPM1 section 6.2).
+                let amount = if b.category == crate::calc::MARGIN { amount - sign * t.margin_vat_aed } else { amount };
                 match b.category.as_str() {
-                    "S" | "Z" | "AE" => (out.taxable, out.total) = (out.taxable + amount, out.total + amount),
+                    "S" | "Z" | "AE" | crate::calc::MARGIN => {
+                        (out.taxable, out.total) = (out.taxable + amount, out.total + amount)
+                    }
                     "E" => out.total += amount,
                     _ => {}
                 }
@@ -460,7 +471,9 @@ pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, period_start: Date) -> 
         sup += a.supplies.unwrap_or_default();
         recovered += a.recoverable;
     }
-    if it.residual.is_zero() {
+    // Art. 55(9)-(10) compare the year's recovery with the year's percentage: residual tax that nets to nil (a
+    // purchase and its credit note) can still have been recovered at different percentages.
+    if it.residual.is_zero() && recovered.is_zero() {
         return None;
     }
     let percent = standard_percent(supplies_basis, &it, &sup);
@@ -726,6 +739,96 @@ mod tests {
         assert_eq!(p("2028-01-01").basis, "input_tax", "the year that started on 1 April 2027");
         assert_eq!(p("2028-04-01").basis, "supplies");
         assert!(!p("2028-04-01").computed, "no supplies");
+    }
+
+    fn sale(date: &str, category: &str, price: &str, flags: &str, purchase_price: Option<&str>) -> Stored {
+        let now = time::OffsetDateTime::now_utc();
+        let line = crate::invoices::Line {
+            description: "Goods".into(),
+            name: None,
+            item_type: "G".into(),
+            hs_code: None,
+            quantity: d("1"),
+            unit_code: "H87".into(),
+            unit_price: d(price),
+            discount_percent: None,
+            tax_category: category.into(),
+            exemption_code: None,
+            item_id: None,
+            rc_goods_type: None,
+            gtin: None,
+            project_id: None,
+            purchase_price: purchase_price.map(d),
+        };
+        Stored {
+            id: uuid::Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-1".into()),
+            imported: None,
+            doc: crate::invoices::InvoiceDoc {
+                input: crate::invoices::InvoiceInput {
+                    kind: "invoice".into(),
+                    issue_date: date.into(),
+                    transaction_flags: flags.into(),
+                    lines: vec![line],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn supplies_count_as_in_the_return() {
+        let sales = [
+            sale("2028-05-10", "S", "6000", "00000000", None),
+            sale("2028-05-11", "E", "4000", "00000000", None),
+            // Billed as a disclosed agent: the principal's supply, in neither (Decree-Law Art. 9(1)).
+            sale("2028-05-12", "S", "50000", "00000100", None),
+            // A used car sold for 21,000 bought for 10,500: box 1 takes 21,000 less 500 VAT on the margin.
+            sale("2028-05-13", "N", "21000", "00100000", Some("10500")),
+        ];
+        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[] };
+        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
+        assert_eq!((sup.taxable, sup.total), (d("26500.00"), d("30500.00")));
+        assert_eq!(whole_percent(sup.taxable, sup.total), Some(d("87")));
+    }
+
+    #[test]
+    fn purchases_without_input_tax_add_nothing_to_apportion() {
+        let mut zero = expense("2026-05-10", "0", "residual");
+        zero.data.treatment = "zero".into();
+        zero.data.net_amount = d("100000");
+        let mut margin = expense("2026-05-10", "0", "residual");
+        margin.data.treatment = "margin_goods".into();
+        margin.data.net_amount = d("100000");
+        let expenses = [zero, margin, expense("2026-05-10", "50", "residual"), expense("2026-05-10", "50", "taxable")];
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
+        let it = docs.input_tax(day("2026-05-01"), day("2026-05-31"));
+        assert_eq!((it.residual, it.net), (d("50.00"), d("1000.00")), "only the purchase with VAT");
+    }
+
+    #[test]
+    fn a_year_whose_residual_tax_nets_to_nil_still_washes_up() {
+        // Recovered 40% of 1,000 in one quarter; a credit note for it came back at 60% in the next.
+        let cal = cal(3, "2026-01-01");
+        let mut credit = expense("2026-08-10", "1000", "residual");
+        credit.data.credit_note = true;
+        let expenses = [
+            expense("2026-05-10", "1000", "residual"),
+            expense("2026-05-10", "400", "taxable"),
+            expense("2026-05-10", "600", "exempt"),
+            credit,
+            expense("2026-08-10", "600", "taxable"),
+            expense("2026-08-10", "400", "exempt"),
+        ];
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
+        let s = Settings { exempt_supplies: true, special: None };
+        let w = annual(&s, &cal, &docs, day("2027-04-01")).expect("a wash-up");
+        assert_eq!((w.input_tax.residual, w.recovered, w.adjustment), (d("0.00"), d("-200.00"), d("200.00")));
     }
 
     #[test]

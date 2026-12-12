@@ -337,6 +337,10 @@ impl Books {
         if !profile.registered {
             return Ok(None);
         }
+        Ok(Some(Self::load_with(st, ctx, with_invoices, profile).await?))
+    }
+
+    async fn load_with(st: &AppState, ctx: &CompanyCtx, with_invoices: bool, profile: Profile) -> AppResult<Books> {
         let items = items::load_items(st, ctx)
             .await?
             .into_iter()
@@ -348,14 +352,14 @@ impl Books {
         } else {
             Vec::new()
         };
-        Ok(Some(Books {
+        Ok(Books {
             profile,
             items,
             locations: inventory::load_locations(st, ctx).await?,
             movements: items::load_movements(st, ctx).await?,
             transfers: inventory::load_transfers(st, ctx).await?,
             invoices,
-        }))
+        })
     }
 
     /// The designated zone a location is, if it is one.
@@ -592,6 +596,7 @@ pub fn period(d: Date) -> Period {
     Period { start, end, due: filings::business_day(end + Duration::days(15)) }
 }
 
+/// Filed excise periods and, as one range, closed books: excise events post to the ledger (`postings`).
 pub async fn filed_periods(db: &sqlx::PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
     let rows = sqlx::query(
         "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'excise' AND status = 'filed'",
@@ -599,7 +604,9 @@ pub async fn filed_periods(db: &sqlx::PgPool, company: Uuid) -> AppResult<Vec<(D
     .bind(company)
     .fetch_all(db)
     .await?;
-    Ok(rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect())
+    let mut out: Vec<(Date, Date)> = rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect();
+    out.extend(filings::books_closed_until(db, company).await?.map(|d| (Date::MIN, d)));
+    Ok(out)
 }
 
 /// Refuses a change to excise goods dated in a filed excise period (`409 period_locked`).
@@ -656,7 +663,7 @@ pub async fn ensure_item_unchanged(
     if changed {
         return Err(AppError::conflict(
             "excise_filed",
-            "This item is in a filed excise return: add a new item for the new excise data",
+            "This item is in a filed excise return or closed books: add a new item for the new excise data",
         ));
     }
     Ok(())
@@ -1251,13 +1258,16 @@ async fn put_settings(
                 derive(b).into_iter().filter(|e| filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end)).collect();
             json!(events)
         };
-        if let Some(mut b) = Books::load(&st, &ctx, true).await? {
+        // Registering from an earlier date adds events too: the books are read either way.
+        let old = load_profile(&st, &ctx).await?;
+        if old.registered || p.registered {
+            let mut b = Books::load_with(&st, &ctx, true, old).await?;
             let before = in_filed(&b);
             b.profile = p.clone();
             if in_filed(&b) != before {
                 return Err(AppError::conflict(
                     "excise_filed",
-                    "Excise returns are filed: this change would alter them",
+                    "Excise returns are filed or the books are closed: this change would alter them",
                 ));
             }
         }

@@ -199,7 +199,8 @@ pub fn collect(
             });
         }
     }
-    for e in expenses {
+    // A release from customs suspension books only import VAT: its goods were counted when they arrived.
+    for e in expenses.iter().filter(|e| !e.data.customs_release) {
         let Some(p) = parties.iter().find(|p| p.is_purchase(e)) else { continue };
         let kind = overrides.get(&e.id).cloned().unwrap_or_else(|| default_purchase_type(e).to_string());
         out.push(Txn {
@@ -535,5 +536,17 @@ mod tests {
         assert!(p.is_purchase(&bill("Other name", Some("100123456700003"))));
         assert!(p.is_purchase(&bill(" p ", None)), "no TRN on the bill: the exact name decides");
         assert!(!p.is_purchase(&bill("P", Some("100765432100003"))), "same name, another TRN");
+
+        // Goods into a customs suspension, then their release: one purchase of AED 10,000.
+        let import = |release: bool| {
+            let mut e = bill("Other name", Some("100123456700003"));
+            e.data.treatment = "import_goods".into();
+            e.data.customs = if release { "paid_at_customs" } else { "suspended" }.into();
+            e.data.customs_release = release;
+            e.data.net_amount = d("10000");
+            e
+        };
+        let txns = collect(std::slice::from_ref(&p), &[], &[import(false), import(true)], &BTreeMap::new(), &[]);
+        assert_eq!(txns.iter().map(|t| t.amount).collect::<Vec<_>>(), [d("10000.00")]);
     }
 }

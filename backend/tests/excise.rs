@@ -809,3 +809,50 @@ async fn approval_refuses_a_negative_box_7() {
     ceo.ok("PUT", &oct, Some(json!({ "adjustments": {} }))).await;
     assert_eq!(ceo.ok("POST", &format!("{oct}/approve"), None).await["status"], "approved");
 }
+
+/// Excise events post to the ledger, so closed books lock them like a filed excise return, a registration
+/// back-dated into them included.
+#[tokio::test]
+async fn closed_books_lock_excise_events() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@closed.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Drinks LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let energy =
+        item(&mut ceo, &base, "Volt Energy", "VOLT", json!({ "category": "energy", "retail_price": "10" })).await;
+    let receipt =
+        json!({ "kind": "receipt", "date": "2026-10-02", "quantity": "100", "unit_cost": "6", "excise": "import" });
+    movement(&mut ceo, &base, &energy, receipt).await;
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-10-31" }))).await;
+
+    let settings = format!("{base}/excise/settings");
+    let mut reg = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                          "activities": ["importer"], "export_evidence": true });
+    let (status, err) = ceo.call("PUT", &settings, Some(reg.clone())).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("excise_filed")),
+        "the import of 2 October"
+    );
+    reg["registered_from"] = json!("2026-11-01");
+    ceo.ok("PUT", &settings, Some(reg.clone())).await;
+    reg["registered_from"] = json!("2026-10-01");
+    let (status, err) = ceo.call("PUT", &settings, Some(reg)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+}

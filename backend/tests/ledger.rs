@@ -263,3 +263,60 @@ async fn ledger_end_to_end() {
     assert_eq!(outcomes, [201, 409], "{} / {}", a.1, b.1);
     assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 5);
 }
+
+/// A custom account and a new bank account allocate their codes one at a time: never the same code twice.
+#[tokio::test]
+async fn account_codes_are_allocated_one_at_a_time() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("codes-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let bank = format!("{base}/bank/accounts");
+    ceo.ok("POST", &bank, Some(json!({ "name": "Current", "opening_balance": "0" }))).await; // 1010
+
+    // Both wait for the allocation lock, then go one after the other.
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{cid}"))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut a, mut b) = (ceo.clone(), ceo.clone());
+    let custom = format!("{base}/ledger/accounts");
+    let added = tokio::spawn(async move {
+        a.call("POST", &custom, Some(json!({ "code": "1011", "name": "Petty cash", "type": "asset" }))).await.0
+    });
+    let savings = bank.clone();
+    let opened = tokio::spawn(async move {
+        b.call("POST", &savings, Some(json!({ "name": "Savings", "opening_balance": "0" }))).await.0
+    });
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    assert_eq!(opened.await.unwrap(), StatusCode::CREATED);
+    let added = added.await.unwrap();
+    assert!([StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY].contains(&added), "{added}");
+    let banks = ceo.ok("GET", &bank, None).await;
+    let chart = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
+    let mut codes: Vec<&str> =
+        banks["accounts"].as_array().unwrap().iter().filter_map(|a| a["ledger_code"].as_str()).collect();
+    codes.extend(chart.as_array().unwrap().iter().filter(|a| a["custom"] == true).filter_map(|a| a["code"].as_str()));
+    assert_eq!(codes.len(), 2 + usize::from(added == StatusCode::CREATED), "{banks} {chart}");
+    codes.sort();
+    codes.dedup();
+    assert_eq!(codes.len(), 2 + usize::from(added == StatusCode::CREATED), "one code each: {banks} {chart}");
+}

@@ -494,10 +494,13 @@ fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
 
 /// `409 duplicate` when a purchase not in the trash (pending and rejected ones too) already records the
 /// same supplier document as `d`; `except` is the expense being edited. A supplier that restarts its
-/// numbering every year repeats a number: the user confirms such a purchase (`allow_duplicate`).
+/// numbering every year repeats a number: the user confirms such a purchase (`allow_duplicate`). Run in the
+/// transaction that saves `d`: numbered purchases are saved one at a time, so two saves of one document
+/// cannot both pass.
 // shortcut: decrypts every purchase per check, as the received e-invoice check does; add a keyed hash of
 // supplier and number per row when a company keeps hundreds of thousands of purchases.
-pub async fn ensure_not_recorded(
+async fn ensure_not_recorded(
+    tx: &mut sqlx::PgConnection,
     st: &AppState,
     ctx: &CompanyCtx,
     d: &ExpenseData,
@@ -506,6 +509,10 @@ pub async fn ensure_not_recorded(
     if d.document_number.is_none() {
         return Ok(());
     }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", ctx.id))
+        .execute(tx)
+        .await?;
     let all = load_range_all(st, ctx, None, None).await?;
     if all.iter().any(|e| Some(e.id) != except && same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
@@ -596,15 +603,17 @@ async fn read(
     Ok(Json(out(&e, locked)))
 }
 
-/// Stores a validated expense, optionally with its source file (receipt photo or PDF) as attachment.
+/// Stores a validated expense, optionally with its source file (receipt photo or PDF) as attachment;
+/// `409 duplicate` for a supplier document already recorded unless `allow_duplicate`.
 pub async fn insert(
     st: &AppState,
     ctx: &CompanyCtx,
     data: ExpenseData,
     date: Date,
     file: Option<(&[u8], &str)>,
+    allow_duplicate: bool,
 ) -> AppResult<StoredExpense> {
-    let (e, tx) = insert_tx(st, ctx, data, date, file).await?;
+    let (e, tx) = insert_tx(st, ctx, data, date, file, allow_duplicate).await?;
     tx.commit().await?;
     inserted(st, ctx, &e).await;
     Ok(e)
@@ -618,10 +627,14 @@ pub async fn insert_tx(
     data: ExpenseData,
     date: Date,
     file: Option<(&[u8], &str)>,
+    allow_duplicate: bool,
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ensure_open(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
+    if !allow_duplicate {
+        ensure_not_recorded(&mut tx, st, ctx, &data, None).await?;
+    }
     let e = insert_row(&mut tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
     Ok((e, tx))
 }
@@ -686,10 +699,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.paid_account = None;
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let date = data.validate()?;
-    if !body.allow_duplicate {
-        ensure_not_recorded(&st, &ctx, &data, None).await?;
-    }
-    let e = insert(&st, &ctx, data, date, None).await?;
+    let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     Ok((StatusCode::CREATED, Json(out(&e, false))).into_response())
 }
 
@@ -708,9 +718,6 @@ pub async fn update(
     // Without the client's version, at least nothing written since this request read the expense is lost.
     // Checked by the UPDATE itself, so a locked period is reported as such first.
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
-    if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
-        ensure_not_recorded(&st, &ctx, &data, Some(id)).await?;
-    }
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
     // A bill brought over at a cut-over can only be paid after it (the opening journal holds the rest).
     if let Some(c) = e.imported
@@ -728,6 +735,9 @@ pub async fn update(
     let resubmit = !claimed && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
+    if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
+        ensure_not_recorded(&mut tx, &st, &ctx, &data, Some(id)).await?;
+    }
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
@@ -768,7 +778,12 @@ fn changed() -> AppError {
 
 /// `409 period_locked` unless every date `data` posts on is open: its date and, on either basis, its payment and
 /// the months its cost is spread over (`ledger::expense_postings`). `imported`: the cut-over of a bill brought over.
-async fn ensure_open(st: &AppState, ctx: &CompanyCtx, data: &ExpenseData, imported: Option<Date>) -> AppResult<()> {
+pub(crate) async fn ensure_open(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &ExpenseData,
+    imported: Option<Date>,
+) -> AppResult<()> {
     let now = time::OffsetDateTime::now_utc();
     let e = StoredExpense {
         id: Uuid::nil(),

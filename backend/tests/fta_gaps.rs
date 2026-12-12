@@ -234,6 +234,41 @@ async fn closing_the_books_locks_every_module() {
 }
 
 #[tokio::test]
+async fn closing_the_books_and_writes_do_not_interleave() {
+    let Some((_, mut owner, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let cid = base["/api/companies/".len()..].to_string();
+    let settings = format!("{base}/ledger/settings");
+    // The basis and the close date are saved together or not at all.
+    let both = json!({ "basis": "cash", "books_closed_until": "2099-12-31" });
+    assert_eq!(owner.call("PUT", &settings, Some(both)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(owner.ok("GET", &settings, None).await["basis"], "accrual");
+
+    // The books are closed (as `close_books` does) while a purchase is between its period-lock check and its write.
+    let mut close = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE")
+        .bind(&cid)
+        .execute(&mut *close)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE companies SET books_closed_until = '2026-02-28' WHERE id = $1::uuid")
+        .bind(&cid)
+        .execute(&mut *close)
+        .await
+        .unwrap();
+    let (mut tab, url) = (owner.clone(), format!("{base}/expenses"));
+    let path = url.clone();
+    let write =
+        tokio::spawn(
+            async move { tab.call("POST", &path, Some(expense("2026-02-20", "Office Mart", None, None))).await },
+        );
+    common::wait_blocked(&db, 1, "FOR KEY SHARE").await;
+    close.commit().await.unwrap();
+    assert_eq!(code(write.await.unwrap()), (StatusCode::CONFLICT, Some("conflict".to_string())));
+    assert_eq!(owner.ok("GET", &url, None).await, json!([]), "nothing was booked into the closed month");
+}
+
+#[tokio::test]
 async fn duplicate_purchases_need_a_confirmation() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     let url = format!("{base}/expenses");
@@ -251,6 +286,28 @@ async fn duplicate_purchases_need_a_confirmation() {
     b.ok("POST", &url, Some(expense("2026-03-01", "Etisalat", Some("100222333444003"), Some("INV-77")))).await;
     b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
     b.ok("POST", &url, Some(expense("2026-03-01", "DEWA", trn, None))).await;
+    // Two saves of one document at the same moment: one is recorded, the other is a duplicate.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", &base["/api/companies/".len()..]))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let saves = [b.clone(), b.clone()].map(|mut tab| {
+        let url = url.clone();
+        tokio::spawn(
+            async move { tab.call("POST", &url, Some(expense("2026-03-01", "DEWA", trn, Some("INV-90")))).await.0 },
+        )
+    });
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    let mut got = Vec::new();
+    for save in saves {
+        got.push(save.await.unwrap().as_u16());
+    }
+    got.sort();
+    assert_eq!(got, [201, 409]);
     // A confirmed duplicate (the supplier restarted its numbering) is recorded.
     let mut again = expense("2025-06-01", "DEWA", trn, Some("INV-77"));
     again["allow_duplicate"] = json!(true);

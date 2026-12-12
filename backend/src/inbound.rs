@@ -571,8 +571,8 @@ async fn convert(
     let date = data.validate()?;
     // One commit for the expense and the converted mark, and only from `ready`: a retry or a second tab
     // gets a 409 and its expense is rolled back.
-    let (expense, mut tx) =
-        expenses::insert_tx(st, ctx, data, date, Some((item.doc.xml.as_bytes(), "application/xml"))).await?;
+    let file = Some((item.doc.xml.as_bytes(), "application/xml"));
+    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = 'ready'",

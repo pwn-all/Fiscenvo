@@ -250,7 +250,7 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         .map_err(|_| AppError::unauthorized("invalid_token"))?;
     let session = open_token(st, token, secret.as_slice(), "plugin", "plugin").await?;
     let r = sqlx::query(
-        "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, k.sealed_dek \
+        "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, k.sealed_dek \
          FROM memberships m JOIN companies c ON c.id = m.company_id \
          JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 WHERE m.company_id = $1 AND m.user_id = $2",
     )
@@ -282,6 +282,7 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         limits: crate::access::split(role, crate::access::limits(role, r.get("access"))?).0,
         // Capped at accountant, a plugin sees no payroll, whatever its granting member sees.
         payroll_totals: false,
+        books_closed_until: r.get("books_closed_until"),
     })
 }
 

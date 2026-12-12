@@ -403,4 +403,22 @@ async fn purchase_orders_receive_and_bill_once() {
     assert_eq!(fresh["approval"], "pending", "the edit is still waiting");
     let ok = ceo.ok("POST", &approve, Some(json!({ "updated_at": fresh["updated_at"] }))).await;
     assert_eq!(ok["decision"]["status"], "approved");
+    // The decision answers with the version it saved: an edit from it goes through.
+    let mut edit = body("400000");
+    edit["updated_at"] = ok["updated_at"].clone();
+    ceo.ok("PUT", &format!("{base}/expenses/{id}"), Some(edit)).await;
+
+    // Approving books every entry of the expense: its payment in closed books is refused like an edit.
+    let mut paid_early = body("100");
+    paid_early["paid_at"] = json!("2026-03-31");
+    let late = ceo.ok("POST", &format!("{base}/expenses"), Some(paid_early)).await;
+    let late_id = late["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE expenses SET approval = 'pending' WHERE id = $1::uuid")
+        .bind(&late_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-04-30" }))).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses/{late_id}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }

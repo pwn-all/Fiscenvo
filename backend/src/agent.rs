@@ -843,9 +843,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 }
                 data.normalize();
                 let date = data.validate()?;
-                expenses::ensure_not_recorded(st, ctx, &data, None).await?; // a repeated call records nothing twice
                 // Boxed, like the other large writes below: this match is polled deep inside assistant turns.
-                let e = Box::pin(expenses::insert(st, ctx, data, date, None)).await?;
+                // Never a duplicate: a repeated call records nothing twice.
+                let e = Box::pin(expenses::insert(st, ctx, data, date, None, false)).await?;
                 let t = e.data.totals();
                 Ok((
                     json!({ "created": { "id": e.id, "net_aed": t.net_aed, "vat_aed": t.vat_aed } }),
