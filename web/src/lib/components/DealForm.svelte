@@ -11,6 +11,7 @@
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
+	import LinkedFiles from './LinkedFiles.svelte';
 
 	let {
 		cid,
@@ -195,7 +196,12 @@
 	{#if deal}<p class="small muted">{tc('crm.kind', deal.stage_kind)} · {deal.probability}%</p>{/if}
 </form>
 
+{#if deal?.id}<div class="linked-files"><LinkedFiles {cid} kind="deal" id={deal.id} /></div>{/if}
+
 <style>
+	.linked-files {
+		margin-block-start: var(--s2);
+	}
 	.plain {
 		border: 0;
 		padding: 0;

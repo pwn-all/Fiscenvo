@@ -1,4 +1,4 @@
-//! Mandatory 30-day trash. Deleting a customer, a draft invoice, an expense or a document only sets
+//! Mandatory 30-day trash. Deleting a customer, a draft invoice, an expense, a document or a file only sets
 //! `deleted_at`; the row stays encrypted (and is re-encrypted on key rotation) until it is purged
 //! automatically 30 days later. There is deliberately no manual "delete forever".
 //!
@@ -30,7 +30,7 @@ use crate::{AppState, rfc3339};
 pub const RETENTION_DAYS: i64 = 30;
 
 /// (type, SQL to trash, SQL to restore). Only draft invoices can be trashed.
-const KINDS: [(&str, &str, &str); 8] = [
+const KINDS: [(&str, &str, &str); 10] = [
     (
         "customer",
         "UPDATE customers SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
@@ -72,6 +72,20 @@ const KINDS: [(&str, &str, &str); 8] = [
         "UPDATE contracts SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
         "UPDATE contracts SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
     ),
+    (
+        "file",
+        "UPDATE files SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+        "UPDATE files SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
+    // Only an empty folder (files.rs checks it too, with a clearer answer): a live file in a trashed folder
+    // would be purged with it.
+    (
+        "folder",
+        "UPDATE file_folders t SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM files f WHERE f.folder_id = t.id AND f.deleted_at IS NULL) \
+         AND NOT EXISTS (SELECT 1 FROM file_folders c WHERE c.parent_id = t.id AND c.deleted_at IS NULL)",
+        "UPDATE file_folders SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND company_id = $2 AND deleted_at IS NOT NULL",
+    ),
 ];
 
 fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
@@ -99,7 +113,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    const QUERIES: [(&str, &str); 8] = [
+    const QUERIES: [(&str, &str); 10] = [
         (
             "customer",
             "SELECT t.id, t.data, t.deleted_at, u.name FROM customers t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
@@ -132,10 +146,20 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
             "contract",
             "SELECT t.id, t.data, t.deleted_at, u.name FROM contracts t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
         ),
+        (
+            "file",
+            "SELECT t.id, t.data, t.deleted_at, u.name, t.folder_id AS parent FROM files t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
+        (
+            "folder",
+            "SELECT t.id, t.data, t.deleted_at, u.name, t.parent_id AS parent FROM file_folders t LEFT JOIN users u ON u.id = t.deleted_by WHERE t.company_id = $1 AND t.deleted_at IS NOT NULL",
+        ),
     ];
     let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
     // Private notes stay private in the trash too.
     let crm_settings = crm::settings(&st, &ctx).await?;
+    // Files and folders only where this member may see them (folder access, files.rs).
+    let tree = crate::files::Tree::load(&st, &ctx, true).await?;
     for (kind, query) in QUERIES {
         // Only records of the areas this member reaches (`access.rs`).
         if !crate::access::kind_area(kind).is_some_and(|a| ctx.reaches(a, false)) {
@@ -168,6 +192,10 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                 }
                 "task" => open_doc::<crm::TaskData>(&ctx.dek, "crm_tasks", id, &data)?.title,
                 "contract" => open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?.title,
+                "file" | "folder" => match crate::files::trash_label(&ctx, &tree, kind, id, &data, r.get("parent")) {
+                    Some(label) => label,
+                    None => continue,
+                },
                 _ => open_doc::<DocData>(&ctx.dek, "documents", id, &data)?.filename,
             };
             let deleted_at: OffsetDateTime = r.get("deleted_at");
@@ -212,6 +240,9 @@ pub async fn restore(
             return Err(AppError::not_found());
         }
     }
+    if kind == "file" || kind == "folder" {
+        crate::files::check_restore(&st, &ctx, &kind, id).await?;
+    }
     if kind == "expense" {
         // An expense comes back only where it could be deleted: its date, payment and spread all open.
         let row = sqlx::query("SELECT data, imported_cutover FROM expenses WHERE id = $1 AND company_id = $2")
@@ -249,6 +280,9 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // Files before their folders (a purged folder takes the trashed files still in it).
+        "DELETE FROM files WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        "DELETE FROM file_folders WHERE deleted_at < now() - interval '30 days' RETURNING id",
     ] {
         let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
         total += ids.len() as u64;

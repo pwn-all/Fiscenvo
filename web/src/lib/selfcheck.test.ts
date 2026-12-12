@@ -1039,7 +1039,8 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(choices('sales', 'none'), ['none']);
 	assert.deepEqual(choices('payroll', 'full'), ['full', 'view', 'none'], 'an admin has no totals level');
 	assert.deepEqual(choices('payroll', 'none'), ['totals', 'none'], 'the one grant: payroll totals');
-	assert.equal(AREAS.length, 13);
+	assert.equal(AREAS.length, 14);
+	assert.equal(areaOf(`${c}/files`), 'files', 'the document store is its own area');
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
 	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
@@ -1049,4 +1050,25 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ payroll: 'none' }), true), false, 'an admin without payroll');
 	assert.equal(seesAll(levels({ payroll: 'none', sales: 'none' }), false), false);
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
+});
+
+import { linkState as fileLinkState, parseTags, recordHref, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+
+test('files: uploads, tags, the folder tree and link states', () => {
+	assert.equal(uploadProblem('Lease.PDF', 1000), null);
+	assert.equal(uploadProblem('run.exe', 1000), 'file_type');
+	assert.equal(uploadProblem('noext', 1000), 'file_type');
+	assert.equal(uploadProblem('big.pdf', 5 * 1024 * 1024 + 1), 'file_too_large');
+	assert.deepEqual(parseTags(' VAT, vat ,2026,, Lease'), ['VAT', '2026', 'Lease']);
+	const file = (tags: string[]) => ({ tags }) as FileItem;
+	assert.deepEqual(tagsOf([file(['b', 'a']), file(['a'])]), ['a', 'b'], 'most used first');
+	const f = (id: string, parent: string | null) => ({ id, parent_id: parent, name: id }) as Folder;
+	const all = [f('finance', null), f('2026', 'finance'), f('hr', null), f('loop', 'loop2'), f('loop2', 'loop')];
+	assert.deepEqual(folderTree(all).map((x) => `${x.depth}:${x.id}`), ['0:finance', '1:2026', '0:hr']);
+	assert.deepEqual(folderTrail(all, '2026').map((x) => x.id), ['finance', '2026']);
+	assert.equal(folderTrail(all, 'loop').length, 12, 'a cycle stops at the depth limit');
+	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'open', kind: 'share' }), 'expired');
+	assert.equal(fileLinkState({ revoked: false, expired: true, status: 'signed', kind: 'signature' }), 'signed', 'a signed link stays signed');
+	assert.equal(fileLinkState({ revoked: true, expired: false, status: 'open', kind: 'request' }), 'revoked');
+	assert.equal(recordHref('c1', { kind: 'invoice', id: 'i1' }), '/c/c1/invoices/i1');
 });

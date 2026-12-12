@@ -1065,6 +1065,12 @@ async fn notifications(
         let low =
             if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
         body["low_stock"] = json!(low);
+        // Documents requested from this member, and their own requests and signatures (files/links.rs).
+        let files = crate::files::links::notices(&st, &ctx).await?;
+        match body["notices"].as_array_mut() {
+            Some(list) => list.extend(files),
+            None => body["notices"] = json!(files),
+        }
     }
     Ok(Json(body))
 }

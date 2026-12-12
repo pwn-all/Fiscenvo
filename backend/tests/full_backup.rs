@@ -408,6 +408,29 @@ async fn full_backup_round_trip() {
     )
     .await;
     ceo.ok("POST", &put("documents"), Some(json!({ "filename": "dewa.png", "file": PNG }))).await;
+    // Files: a folder tree with access rules and retention, a file linked to a customer, with two versions.
+    let folder = ceo.ok("POST", &put("files/folders"), Some(json!({ "name": "Finance", "retention_years": 5 }))).await;
+    let sub = ceo
+        .ok(
+            "POST",
+            &put("files/folders"),
+            Some(json!({ "name": "Leases", "parent_id": folder["id"], "area": "accounting" })),
+        )
+        .await;
+    let file = ceo
+        .ok(
+            "POST",
+            &put("files"),
+            Some(json!({ "folder_id": sub["id"], "filename": "lease.pdf", "file": pdf(300_000, 11), "tags": ["lease"],
+                         "links": [{ "kind": "customer", "id": oasis }] })),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &put(&format!("files/{}/versions", file["id"].as_str().unwrap())),
+        Some(json!({ "filename": "lease-signed.pdf", "file": pdf(300_000, 12) })),
+    )
+    .await;
     ceo.ok(
         "POST",
         &put("contracts"),
@@ -609,6 +632,9 @@ async fn full_backup_round_trip() {
         "contracts",
         "expense_claim_receipts",
         "documents",
+        "file_folders",
+        "files",
+        "file_versions",
     ] {
         assert!(original.get(t).is_some_and(|rows| !rows.is_empty()), "{t} is in the backup");
     }
@@ -772,6 +798,18 @@ async fn full_backup_round_trip() {
         bytes(&ceo, &format!("{target}/expenses/{dw1}/attachment")).await.1,
         bytes(&ceo, &format!("{base}/expenses/{}/attachment", expense_ids[0])).await.1,
         "attachments byte for byte"
+    );
+    let found = ceo.ok("GET", &format!("{target}/files?q=lease"), None).await;
+    let lease = &found[0];
+    assert_eq!((lease["versions"].as_i64(), lease["folder"].as_str()), (Some(2), Some("Finance / Leases")), "{found}");
+    assert!(
+        lease["links"][0]["id"] != oasis && lease["links"][0]["label"] == "Oasis Retail",
+        "linked to the restored contact"
+    );
+    assert_eq!(
+        bytes(&ceo, &format!("{target}/files/{}/content", lease["id"].as_str().unwrap())).await.1,
+        bytes(&ceo, &format!("{base}/files/{}/content", file["id"].as_str().unwrap())).await.1,
+        "files byte for byte"
     );
     // Numbering continues after the restored documents.
     let next = ceo.ok("POST", &format!("{target}/invoices"), Some(invoice_for(&ceo, &target).await)).await;

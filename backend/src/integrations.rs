@@ -410,8 +410,12 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "inbox"
                 || tail == "hooks"
                 || first == "pos"
-                || tail == "marketplaces/import"))
-        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
+                || tail == "marketplaces/import"
+                // A public link to a company file, a signature or an upload request reaches people outside.
+                || (first == "files" && ["share", "signature", "requests"].contains(&last))))
+        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"))
+        // Folders carry access rules and retention.
+        || (*method == Method::PUT && tail.starts_with("files/folders/"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
         Scope::Write if critical => Err(insufficient(t.scope)),
@@ -1354,6 +1358,17 @@ mod tests {
             assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
         }
         assert!(ok(Scope::Write, Method::GET, &p("/inbox")), "reading the inbox status stays allowed");
+        for (m, tail) in [
+            (Method::POST, "/files/x/share"),
+            (Method::POST, "/files/folders/x/share"),
+            (Method::POST, "/files/x/signature"),
+            (Method::POST, "/files/requests"),
+            (Method::PUT, "/files/folders/x"),
+        ] {
+            assert!(!ok(Scope::Write, m.clone(), &p(tail)), "{tail}: a link outside or folder access needs full");
+            assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
+        }
+        assert!(ok(Scope::Write, Method::POST, &p("/files")) && ok(Scope::Write, Method::PUT, &p("/files/x")));
         assert!(ok(Scope::Write, Method::POST, &p("/invoices/x/payment-link")));
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));

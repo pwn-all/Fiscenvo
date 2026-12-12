@@ -111,8 +111,8 @@ employee role, not viewer, when they only need to claim expenses.
 ### Access per area
 
 Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
-2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, reports,
-settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
+2.12): sales, purchases, inventory, point of sale, CRM, projects, files, bank, accounting, tax, payroll,
+reports, settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
 payroll can also be **totals** (`memberships.access`, migration 0074; code in `backend/src/access.rs`).
 
 - **Restrict-only, with one grant.** A stored level is always below the role's own (`access::role_level`);
@@ -162,6 +162,12 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restriction is payroll (automation touches no payroll).
+- **Folders narrow the files area.** A folder of Files can be limited to members who reach one area (role and
+  restrictions together, so a *payroll* folder stays closed to accountants) and/or to named members (owners
+  and admins always pass that list; an area applies to them too). A subfolder needs every folder above it; a
+  folder a member cannot see is left out of lists, search, the trash and links, and answers 404. Only owners
+  and admins set these rules (API tokens need the `full` scope), and they are sealed with the company key
+  like the folder's name ([FILES.md](FILES.md#access)).
 - **Records written through another area.** A write that changes another area's records needs full
   access there too: a self-billed invoice is our purchase, so creating, editing, issuing, submitting or
   deleting one also needs purchases (reading it, and the self-billed list, a view of purchases); bank
@@ -624,6 +630,14 @@ None of these gives the server a way to read company data on its own:
   snapshot and the PDFs are encrypted with the link key, refreshed only while a member's request holds the
   company key. The page also proves it holds the key (a hash of it, never the key) before the server
   serves ciphertext or records a quote answer, so the link id alone, as in access logs, opens nothing.
+- **Files** ([FILES.md](FILES.md)). Folders, files and every version are sealed with the company key. Their
+  public links (a share, a signature request, a document request) follow the portal's design, and what
+  arrives through them is encrypted by the visitor's browser with the link key: an uploaded file and a
+  signer's typed name stay unreadable to the server until a member's request turns them into files. A
+  share can add a password (an Argon2id verifier, rate limited per address and link). An acceptance records
+  the IP address and browser in plaintext, as the audit log does, until that member visit seals them into
+  the signed copy's evidence. Signatures are simple electronic signatures, never presented as reliable or
+  qualified ones.
 - **Sealed inbox for incoming e-invoices** ([INBOUND.md](INBOUND.md)).
   - Providers deliver to a secret URL. Each delivery is sealed to an inbox X25519 public key whose
     private key is encrypted with the company key, so the server cannot read deliveries until a member

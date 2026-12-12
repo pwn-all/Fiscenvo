@@ -1,0 +1,285 @@
+# Files (company documents)
+
+**Files** is the company's document store: nested folders, files with versions, tags and links to records,
+search, retention per folder, public links (a share, a signature request, a document request), and a view of
+the files other modules already keep. Code: `backend/src/files/` (`mod.rs` the store, `links.rs` the public
+links), web app `web/src/routes/c/[cid]/files`, the public page `web/src/routes/f/[id]`. Migration
+`0088_files.sql`.
+
+Employee documents and their expiry dates belong to the HR profiles; they can be linked into Files like any
+record (`employee` links).
+
+## Access
+
+Files is its own area (`files`) in [access per area](SECURITY-MODEL.md#access-per-area): owners, admins and
+accountants have it in full, viewers can read, cashiers and employees have none. An owner or admin can lower
+it per member like any area.
+
+Each folder can narrow it further, for its files and everything below it:
+
+- **An access area.** Only members who reach that area see the folder (view to open it, full to change what
+  is in it), measured by their role and their restrictions together: a folder set to *payroll* is closed to
+  accountants and viewers (their role has no payroll) and to an admin whose payroll the owner closed.
+- **Named members.** Only these members see it. Owners and admins always do (they manage the folders); an
+  area still applies to them.
+
+A subfolder needs every folder above it. Only owners and admins set a folder's area, members and retention;
+accountants create, rename and move folders within what they can change. A folder that someone cannot see
+does not exist for them: its files are left out of lists, search, the trash and links, and direct requests
+answer 404. Files at the top level follow the files area alone.
+
+## Files
+
+- **Upload**: drag and drop or pick several at once; each file is one request of at most **5 MB**. The type
+  comes from the bytes, never from the browser: PDF, PNG, JPEG and WebP by their signature; Word, Excel and
+  PowerPoint (`.docx`, `.xlsx`, `.pptx`) only when the zip holds that format's main part; CSV and plain
+  text only as UTF-8 without NUL bytes. Anything else is refused (`422 file: file_type`). Files are stored
+  encrypted with the company key (`file_versions.file_enc`, the same sealed storage as receipts and
+  contracts).
+- **Preview** in the browser for PDFs and images; other types download (`Content-Disposition: attachment`).
+- **Versions**: uploading a replacement adds a version; every earlier version stays and can be downloaded.
+  Versions are never deleted on their own.
+- **Rename, move, tag, date, describe, archive** (archived files leave the lists unless *Show archived* is on)
+  and **delete** to the 30-day trash ([API.md](API.md#trash-mandatory-recycle-bin)). A folder goes to the
+  trash only when empty; a file comes back from the trash only into a live folder it may still change.
+
+### Search
+
+By words in the name, tags, description and the labels of linked records, by tag, by linked record (a kind,
+or one record), and by date (the document's date, else the date it was added). Search runs **in memory per
+request** over the decrypted metadata of the files the member can see; nothing is indexed in plaintext.
+
+File contents are not searched: there is no PDF text extractor among the dependencies, and parsing untrusted
+PDFs by hand is neither cheap nor safe. A description written on the file is searched.
+
+### Links to records
+
+A file can be linked to customers and suppliers (contacts), invoices, expenses, employees, projects, deals and
+contracts. The record's page shows its files (customer, invoice, project, deal, contract, expense and employee
+views) and can add one, uploaded to the top level of Files and linked. Linking needs a view of the record's
+area (employees: payroll, so owners and admins); links already on a file stay when someone who cannot see
+that area edits it. The label is taken when linking, so search finds a file by its customer's name.
+
+### Files other modules keep
+
+*From records* lists, without copying them, the expense receipts (purchases), the document inbox (purchases)
+and contract files (CRM), each only for members who reach its area, and opens them through their own
+endpoints. Employee claim receipts are not listed: a claim is visible to its claimant and its approvers only.
+
+### Create an expense
+
+*Create expense* copies the current version (a PDF or a photo) into the
+[document inbox](API.md#document-inbox-receipts-invoices-pdfs--expenses) and opens it there, where the AI or
+on-device reading fills the expense and a person checks it. The expense made from it is linked back to the
+file. It needs full access to purchases.
+
+## Links
+
+All three kinds are zero-knowledge, like invoice share links and customer portals: the page and its files are
+encrypted (AES-256-GCM) with a random key that exists only in the link's URL fragment (`/f/{id}#{key}`, never
+sent to the server) and, sealed with the company key, in `file_links.key_enc`, so members can copy the link
+again. The page proves it holds the key with `X-Link-Proof: b64u(SHA-256("fiscenvo-files:" ‖ key))`; only
+SHA-256 of the proof is stored, so an id alone opens nothing. Whatever arrives through a link is encrypted by
+the visitor's browser with the same key, so the server cannot read it either; the next request of a member
+holding the company key (opening Files, the links list, or the company's automation) turns it into files.
+Revoked or expired links answer `410`; unknown ids and wrong proofs answer `404` alike. Public endpoints are
+rate limited per address.
+
+### Share a file or a folder
+
+Expiry (7, 30, 90 days or a year), an optional **password** (at least 8 characters; an Argon2id verifier is
+stored, the page sends it in `X-Link-Password`; 10 wrong tries per address and link per hour), a **download
+count**, and **revocation**. A folder link holds the files directly in the folder when it was made (not its
+subfolders; at most 50 files and 100 MB); files added later need a new link, because the server cannot
+re-encrypt them without a member's visit.
+
+### Request a signature
+
+For a PDF or an image. The signer opens the link, reads the document, types their name, ticks *I have read and
+accept this document* and accepts, once. The server records the time and the IP address and browser it saw;
+the typed name and the SHA-256 of the document the signer's browser received arrive encrypted. At the next
+member visit the signed copy becomes the file's newest version: an **audit trail page** (in English and
+Arabic: the document's SHA-256 as sent, the hash the signer's browser computed, who asked and when, the
+signer's name as given and as typed, the time, IP address and browser, the link id and what kind of signature
+this is), then the document exactly as sent. The evidence is kept with that version, sealed with the company
+key; the plaintext address and browser are cleared from the link then. Emailing the link is optional (the
+company's mail server, else the instance's).
+
+#### What the law says, and what this signature fits
+
+Sources: UAE Federal Decree-Law No. 46 of 2021 on Electronic Transactions and Trust Services (in force 2
+January 2022; official English translation on u.ae and TDRA's reference translation), Cabinet Resolution No.
+28 of 2023 on its Executive Regulation, Federal Law No. 1 of 2006 (repealed by Art. 53(1) of the 2021 law),
+Federal Decree-Law No. 35 of 2022 on Evidence. Read on 12 December 2026; the Arabic text prevails.
+
+- The law defines three kinds (Art. 1): an **electronic signature** (what this is), a **reliable** one (Art.
+  19: under the signer's sole control, identifies them, reveals changes; "advanced" in TDRA's translation)
+  and a **qualified** one (a reliable signature made with a qualified device and certificate, Art. 1 and 20).
+- Only a qualified signature is equal to a handwritten one (Art. 18(3)). A reliable one has legal effect
+  (Art. 18(7)). A simple one is not denied effect or admissibility for being electronic (Art. 5(1), 10,
+  18(1)); its weight is for the court. Where a law requires a signature, an electronic one meets it if it
+  identifies the person and shows their intent and is reliable for the purpose or proven by other evidence
+  (Art. 8(1)), "unless the legislation in force provides otherwise" (Art. 8(2), 28(2)).
+- The 2021 law has no list of excluded transactions; the Cabinet may add exclusions (Art. 2(2)). The repealed
+  2006 law excluded personal status matters (marriage, divorce, wills), title deeds of real property,
+  negotiable instruments, sale, lease over 10 years and other dispositions of real property and the
+  registration of rights in it, and documents that must be notarised (Art. 2(2)). Those matters are now
+  governed by their own laws (notaries, land registries, personal status, commercial transactions), which can
+  still require a particular form.
+- Under the Evidence Law, an electronic signature made by a means the parties agreed to binds them, and the
+  party disputing it carries the burden (Art. 57, 58 as published by secondary sources; the official text was
+  not reachable to verify). Agreeing in the document itself that the parties accept this way of signing makes
+  the record stronger.
+- The law keeps electronic records valid as originals when their integrity since the final version can be
+  shown (Art. 6, 7, 9): the SHA-256 in the audit trail serves that.
+
+**Fits**: quotes and order confirmations, NDAs, engagement letters, delivery and work acceptances,
+acknowledgements of policies, commercial contracts between companies, confirmations of balances or invoices.
+**Does not fit**: anything about real estate (sale, lease registration, title), personal status matters,
+cheques and other negotiable instruments, documents that need a notary or a registration with a government
+authority, filings where an authority sets the signature level, and any document that must carry a signature
+equal to a handwritten one: use a qualified signature from a TDRA-licensed provider (for example UAE PASS) or
+paper. The app never calls this signature qualified or reliable, and says so on the request form, the signing
+page and the audit trail.
+
+**Open point for the operator**: Art. 17(1)(a) lists "creating an electronic signature" among trust services,
+which need a TDRA licence (Art. 15(1); penalties in Art. 45). Here the signer makes their own simple signature
+and no certificate is issued; whether a software service that records it falls under that article is not
+settled in the sources read. Take legal advice, or ask TDRA, before offering it commercially.
+
+### Request a document
+
+Ask a member, a contact (customer or supplier) or anyone with a name and an email address to upload a
+document by a deadline. The upload link takes up to 10 files (the same types and size as uploads); each file
+is encrypted in the uploader's browser and becomes a file in the chosen folder at the next member visit,
+linked to the contact asked and to any records named on the request, *uploaded by "name (upload link)"*. A
+file the app does not accept is dropped then (audited as `file.request_upload_refused`). If the folder went to
+the trash meanwhile, the file lands at the top level, so nothing is purged with the folder.
+
+- **Email**: optional when creating; the link is always shown to copy.
+- **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
+  nothing arrived, at most every three days, during the company's automation (a member opening the app, or
+  `POST /automation/run`): the server holds no company key otherwise, and the address is sealed.
+- **The bell**: a member asked for a document sees it with its upload link; the member who asked sees their
+  overdue requests and the requests and signatures answered in the last 7 days
+  ([CRM.md](CRM.md#notification-bell)).
+
+Revoking a request closes it.
+
+## Retention
+
+A folder can keep its files for **N years** (1 to 50; the folder settings offer 5, 7, 10 and 15). A file in it,
+or in a folder below it, cannot be deleted before the **end of the year it was added plus N years**
+(`409 retention`), and cannot move to a folder that keeps it for less time; the longest retention up the tree
+applies. Only an owner can shorten a retention or move a folder out from under a longer one (`403 owner_only`);
+both are audited (`folder.updated` with the old and new years).
+
+The periods come from UAE law, listed with their sources in the [manual](manual/en.md#12-data-retention-in-the-uae)
+and in [API.md](API.md#trash-mandatory-recycle-bin): **5 years** for accounting records and VAT records after
+the tax period they relate to (Federal Decree-Law No. 28 of 2022, Art. 4; Cabinet Decision No. 74 of 2023,
+Art. 3(1)(a)), **7** for Corporate Tax (Federal Decree-Law No. 47 of 2022, Art. 56(1)), **10** for capital
+assets (Federal Decree-Law No. 8 of 2017, Art. 60(2)) and **15** for VAT records of real estate (Cabinet
+Decision No. 52 of 2017, Art. 71(2)), longer during an audit or a dispute.
+
+Judgement calls, documented here and in the folder form:
+
+- The law counts from the end of the tax period a record relates to; the app does not know which period a
+  file belongs to, so it counts from the end of the calendar year the file was **added** (not its editable
+  document date, which could otherwise be moved back to shorten the period). A file is never added before its
+  period, so for calendar-year periods this keeps it at least as long as required. When the financial year or
+  a VAT quarter ends after 31 December, choose one more year: the form says so.
+- Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.
+- An audit or a dispute extends the periods; raise the folder's years for as long as it lasts.
+
+## Backup
+
+Folders, files and every version, with their bytes, are in the [full backup](BACKUP.md) (`file_folders`,
+`files`, `file_versions`; module `files`), and a restore brings them back with new ids, links pointing to the
+restored records. Public links are left out like invoice share links and portals (`file_links`; their files
+`file_link_items`): create them again. Signed copies and received files are files, so they are in it;
+uploads and acceptances still waiting for a member's visit are not.
+
+## Security notes
+
+- Sealed with the company key and re-encrypted on key rotation: `file_folders.data` (name, area, members,
+  retention), `files.data` (name, tags, description, date, links, archived), `file_versions.data` (file name,
+  uploader, signature evidence) and `file_versions.file_enc`, `file_links.data` (recipient, title, message,
+  record links, evidence) and `file_links.key_enc`.
+- Plaintext: ids, the folder tree, types, sizes, timestamps, link status, deadlines and download counts; for
+  an accepted signature not yet stored, the IP address and browser (as in the audit log) until the next
+  member visit.
+- The audit log has identifiers only: `file.uploaded`, `file.updated`, `file.version_added`, `file.trashed`,
+  `folder.created`, `folder.updated`, `folder.trashed`, `file_link.created`, `file_link.revoked`,
+  `file_link.reminded`, `file.signature_accepted` (with the signer's IP), `file.signed`,
+  `file.request_uploaded`, `file.received`, `file.request_upload_refused`, `file.signature_invalid`.
+- API tokens: creating a share, signature or document request and changing a folder need the `full` scope
+  ([INTEGRATIONS.md](INTEGRATIONS.md)); uploads and edits need `write`.
+
+## Assistant and MCP tools
+
+| Tool | Access | What it does |
+| ---- | ------ | ------------ |
+| `find_documents` | read, viewer | Search by words, tag, linked record (`linked_kind`, `linked_id`) and dates; up to 50 files with their folder, tags, date, links and an app link |
+| `link_document` | write, accountant | Link a file to a record (`file_id`, `kind`, `record_id`) |
+| `request_document` | critical, accountant | Ask a member (`member_email`), a contact (`customer_id`) or anyone (`name`, `email`) for a document by `due_date`, into `folder_id`; emails the link when an address is known |
+
+## API
+
+All under `/api/companies/:cid/files`; the `files` area (reads need view, the rest full), then each folder's
+rules. Uploads, edits, versions, folders and links need an accountant or above.
+
+```ts
+type RecordLink = { kind: "customer" | "invoice" | "expense" | "employee" | "project" | "deal" | "contract"; id: string; label: string };
+type FileItem = {
+  id: string; folder_id: string | null; folder: string; name: string; tags: string[]; description: string | null;
+  date: string | null; links: RecordLink[]; archived: boolean; uploaded_by: string; mime: string; size: number;
+  versions: number; version_id: string; keep_until: string | null; can_write: boolean; created_at: string; updated_at: string;
+};
+type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
+  retention_years: number | null; keep_years: number | null; can_write: boolean };
+type PublicLink = { id: string; kind: "share" | "signature" | "request"; status: "open" | "received" | "accepted" | "signed";
+  url: string; file_id: string | null; folder_id: string | null; file_name: string | null; recipient: string | null;
+  email: string | null; title: string | null; due_date: string | null; expires_at: string | null; revoked: boolean;
+  expired: boolean; uses: number; last_used_at: string | null; done_at: string | null; created_at: string;
+  has_password: boolean; evidence: object | null; requested_by: string; for_me: boolean };
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/files?folder=&q=&tag=&link=kind[:id]&from=&to=&archived=true&all=true` | – | `FileItem[]`: one folder's files (none: the top level), or a search across folders when `q`, `tag`, `link`, `from`, `to` or `all` is given |
+| POST | `/files` | `{folder_id?, filename, file: dataUrl, name?, tags?, date?, description?, links?: [{kind, id}]}` | `201 FileItem` (`422 file: file_type \| file_too_large`, `links.N: not_found`; `403 area_restricted` for a record area not seen) |
+| GET | `/files/:id` | – | `FileItem & {history: Version[], public_links: PublicLink[]}` |
+| PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links}` | `FileItem` (`409 retention` for a move to a shorter retention) |
+| DELETE | `/files/:id` | – | `204` to the trash (`409 retention`) |
+| GET | `/files/:id/content?version=` | – | the bytes (current version by default) |
+| POST | `/files/:id/versions` | `{filename, file: dataUrl}` | `FileItem & {history}` |
+| POST | `/files/:id/expense` | – | the inbox `DocumentItem` (`409 file_type` unless a PDF or photo; needs full purchases) |
+| GET | `/files/attachments` | – | `[{source: "expense" \| "inbox" \| "contract", id, name, mime, date, content, record}]` |
+| GET | `/files/folders` | – | `Folder[]` the member sees, by path |
+| POST | `/files/folders` | `{name, parent_id?, area?, members?, retention_years?}` | `201 Folder` (`403` for access or retention from a non-admin) |
+| PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |
+| DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
+| GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
+| DELETE | `/files/links/:id` | – | `204` (revoked) |
+| POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
+| POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
+| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image) |
+| POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |
+
+Public, without a session (header `X-Link-Proof`, and `X-Link-Password` for a protected share):
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/file-links/:id` | – | `{kind, status, nonce, data, expires_at, done_at, uploads}` (`401 password_required \| wrong_password`, `404`, `410`) |
+| GET | `/api/file-links/:id/items/:item` | – | `{nonce, data}`: a file sent with the link (counted as a download) |
+| POST | `/api/file-links/:id/accept` | `{nonce, data}` (the browser-encrypted `{typed_name, accepted, sha256}`) | `{status: "accepted", done_at}` (`409 already_signed`) |
+| POST | `/api/file-links/:id/upload` | `{nonce, data}` (the browser-encrypted `{"name": …}\n` + bytes) | `{uploads}` (`409 too_many_uploads`) |
+
+## Limits
+
+- One file is at most 5 MB (one request body, like receipts and contracts).
+- Search and listing decrypt the company's file metadata per request: fine for thousands of files, not for
+  millions.
+- Signed copies, received uploads and reminders wait for a member's visit (or `POST /automation/run` from a
+  scheduler with a full-scope token).
+- A folder link is a copy made when it was created.

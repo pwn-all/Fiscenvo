@@ -134,6 +134,7 @@
 				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
 			]
 		},
+		link('/files', t('fl.nav'), 'folder'),
 		link('/bank', t('nav.bank'), 'bank'),
 		link('/tax', t('nav.tax'), 'chart'),
 		link('/accounting', t('nav.accounting'), 'book'),

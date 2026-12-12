@@ -1,0 +1,1446 @@
+//! Files (docs/FILES.md): the company's document store. Nested folders, each optionally limited to an
+//! access area and/or to named members (on top of the `files` area of `access.rs`); files with versions,
+//! tags, a date and links to records; a view of the files other modules keep (expense receipts, contracts,
+//! the document inbox) without copying them; retention per folder; and public links (`links.rs`).
+//!
+//! Names, tags, links, access rules and retention are sealed with the company key like every record; the
+//! plaintext columns hold ids, the folder tree, types, sizes and timestamps. Search runs in memory per
+//! request over the decrypted names, tags, descriptions, dates and link labels. File contents are not
+//! indexed: there is no PDF text extractor among the dependencies, and parsing untrusted PDFs by hand is
+//! neither cheap nor safe.
+
+pub mod links;
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Month, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::access::Area;
+use crate::agent::ChatAction;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, crypto, rfc3339};
+
+/// One upload. shortcut: a file is one request body (base64 under the 8 MiB limit), like receipts and
+/// contracts; raise it with chunked uploads if companies need larger files.
+pub const FILE_MAX: usize = 5 * 1024 * 1024;
+const MAX_TAGS: usize = 20;
+const MAX_LINKS: usize = 20;
+/// Folder nesting stops here (and a crafted backup cannot make the tree walk forever).
+const MAX_DEPTH: usize = 12;
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "file_folders.data",
+        aad: "file_folders",
+        select: "SELECT id, data FROM file_folders WHERE company_id = $1",
+        update: "UPDATE file_folders SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "files.data",
+        aad: "files",
+        select: "SELECT id, data FROM files WHERE company_id = $1",
+        update: "UPDATE files SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "file_versions.data",
+        aad: "file_versions",
+        select: "SELECT id, data FROM file_versions WHERE company_id = $1",
+        update: "UPDATE file_versions SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "file_versions.file_enc",
+        aad: "file_versions-file",
+        select: "SELECT id, file_enc AS data FROM file_versions WHERE company_id = $1",
+        update: "UPDATE file_versions SET file_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "file_links.key_enc",
+        aad: "file_links-key",
+        select: "SELECT id, key_enc AS data FROM file_links WHERE company_id = $1",
+        update: "UPDATE file_links SET key_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "file_links.data",
+        aad: "file_links",
+        select: "SELECT id, data FROM file_links WHERE company_id = $1",
+        update: "UPDATE file_links SET data = $2 WHERE id = $1",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct FolderData {
+    pub name: String,
+    /// Only members who reach this area see the folder (view to read, full to change its files).
+    pub area: Option<Area>,
+    /// Only these members see it (owners and admins always do: they manage the folders).
+    pub members: Vec<Uuid>,
+    /// Files in it (and in its subfolders) cannot be deleted for this many years after the end of the year
+    /// they were added.
+    pub retention_years: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub data: FolderData,
+    pub deleted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct FileData {
+    pub name: String,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+    /// The document's own date (search); the retention counts from when it was added.
+    pub date: Option<String>,
+    pub links: Vec<RecordLink>,
+    pub archived: bool,
+    pub uploaded_by: String,
+}
+
+/// A record the file belongs to. The label is taken when linking, so search finds the file by it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RecordLink {
+    pub kind: String,
+    pub id: Uuid,
+    pub label: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct VersionData {
+    pub filename: String,
+    pub uploaded_by: String,
+    /// A signed copy: the evidence of the acceptance (`links.rs`).
+    pub signature: Option<Value>,
+}
+
+struct Stored {
+    id: Uuid,
+    folder_id: Option<Uuid>,
+    data: FileData,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    version_id: Uuid,
+    mime: String,
+    size: i32,
+    versions: i64,
+}
+
+const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, v.id AS version_id, v.mime, v.size, \
+     (SELECT count(*) FROM file_versions c WHERE c.file_id = f.id) AS versions FROM files f \
+     JOIN LATERAL (SELECT id, mime, size FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
+     WHERE f.company_id = $1 AND f.deleted_at IS NULL";
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
+    let id: Uuid = r.get("id");
+    Ok(Stored {
+        id,
+        folder_id: r.get("folder_id"),
+        data: open_doc(&ctx.dek, "files", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+        version_id: r.get("version_id"),
+        mime: r.get("mime"),
+        size: r.get("size"),
+        versions: r.get("versions"),
+    })
+}
+
+async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let rows = sqlx::query(FILES_SQL).bind(ctx.id).fetch_all(&st.db).await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+/// A live file this member may see (`write`: change), else 404.
+async fn load(st: &AppState, ctx: &CompanyCtx, tree: &Tree, id: Uuid, write: bool) -> AppResult<Stored> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!("{FILES_SQL} AND f.id = $2")))
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let f = decode(ctx, &r)?;
+    if !tree.reaches(ctx, f.folder_id, false) {
+        return Err(AppError::not_found());
+    }
+    if write && !tree.reaches(ctx, f.folder_id, true) {
+        return Err(crate::access::restricted());
+    }
+    Ok(f)
+}
+
+// ---------------------------------------------------------------------------
+// Folder tree, access and retention
+// ---------------------------------------------------------------------------
+
+/// The company's folders. Live folders only, unless loaded for the trash.
+pub struct Tree(HashMap<Uuid, Folder>);
+
+/// Whether this member reaches an area: their role's own level (an accountant never sees payroll) and their
+/// restrictions (`CompanyCtx::reaches` checks the restrictions only).
+pub fn sees(ctx: &CompanyCtx, area: Area, write: bool) -> bool {
+    let need = if write { crate::access::Level::Full } else { crate::access::Level::View };
+    crate::access::role_level(ctx.role, area) >= need && ctx.reaches(area, write)
+}
+
+fn allowed(ctx: &CompanyCtx, d: &FolderData, write: bool) -> bool {
+    d.area.is_none_or(|a| sees(ctx, a, write))
+        && (d.members.is_empty() || ctx.role >= Role::Admin || d.members.contains(&ctx.auth.user_id))
+}
+
+impl Tree {
+    pub async fn load(st: &AppState, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
+        let rows = sqlx::query(
+            "SELECT id, parent_id, data, deleted_at IS NOT NULL AS deleted FROM file_folders \
+             WHERE company_id = $1 AND ($2 OR deleted_at IS NULL)",
+        )
+        .bind(ctx.id)
+        .bind(with_deleted)
+        .fetch_all(&st.db)
+        .await?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let id: Uuid = r.get("id");
+            let data = open_doc(&ctx.dek, "file_folders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            map.insert(id, Folder { id, parent_id: r.get("parent_id"), data, deleted: r.get("deleted") });
+        }
+        Ok(Tree(map))
+    }
+
+    /// The folder and its ancestors, nearest first; `None` when a folder of the chain is missing (deleted) or
+    /// the chain is too deep. The root (`None`) has an empty chain.
+    fn chain(&self, id: Option<Uuid>) -> Option<Vec<&Folder>> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        while let Some(i) = cur {
+            if out.len() >= MAX_DEPTH {
+                return None;
+            }
+            let f = self.0.get(&i)?;
+            out.push(f);
+            cur = f.parent_id;
+        }
+        Some(out)
+    }
+
+    /// Whether this member sees the folder (`write`: may change what is in it): every folder of its chain
+    /// lets them in. The root is the files area itself.
+    pub fn reaches(&self, ctx: &CompanyCtx, id: Option<Uuid>, write: bool) -> bool {
+        self.chain(id).is_some_and(|c| c.iter().all(|f| allowed(ctx, &f.data, write)))
+    }
+
+    /// Live: the folder and its ancestors are not in the trash.
+    fn live(&self, id: Option<Uuid>) -> bool {
+        self.chain(id).is_some_and(|c| c.iter().all(|f| !f.deleted))
+    }
+
+    /// The longest retention of the folder and its ancestors.
+    pub fn retention(&self, id: Option<Uuid>) -> Option<u32> {
+        self.chain(id).unwrap_or_default().iter().filter_map(|f| f.data.retention_years).max()
+    }
+
+    fn path(&self, id: Option<Uuid>) -> String {
+        let mut names: Vec<&str> = self.chain(id).unwrap_or_default().iter().map(|f| f.data.name.as_str()).collect();
+        names.reverse();
+        names.join(" / ")
+    }
+
+    fn get(&self, id: Uuid) -> Option<&Folder> {
+        self.0.get(&id)
+    }
+}
+
+/// The last day a file added on `added` is kept in a folder with `years` of retention: the end of the year it
+/// was added, plus the years. UAE record keeping (docs/FILES.md "Retention"): 5 years for accounting and VAT
+/// records, 7 for Corporate Tax, 15 for VAT records of real estate, counted from the end of the tax period.
+pub fn keep_until(added: Date, years: u32) -> Date {
+    let year = added.year().saturating_add(years.min(100) as i32);
+    Date::from_calendar_date(year, Month::December, 31).unwrap_or(Date::MAX)
+}
+
+fn file_keep(tree: &Tree, f: &Stored) -> Option<Date> {
+    tree.retention(f.folder_id).map(|y| keep_until(f.created_at.date(), y))
+}
+
+fn retained(until: Date) -> AppError {
+    AppError::conflict("retention", format!("This file is kept until {until} (its folder's retention period)"))
+}
+
+// ---------------------------------------------------------------------------
+// File types
+// ---------------------------------------------------------------------------
+
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+/// What a file is, from its bytes (never the client's word) and, for Office files and text, its name:
+/// PDF, PNG, JPEG, WebP, Word, Excel, PowerPoint (OOXML), CSV and plain text. Anything else is refused.
+pub fn sniff(bytes: &[u8], filename: &str) -> Option<&'static str> {
+    if let Some(m) = crate::expenses::file_type(bytes) {
+        return Some(m);
+    }
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if bytes.starts_with(b"PK\x03\x04") {
+        let (main, mime) = match ext.as_str() {
+            "docx" => ("word/document.xml", DOCX),
+            "xlsx" => ("xl/workbook.xml", XLSX),
+            "pptx" => ("ppt/presentation.xml", PPTX),
+            _ => return None,
+        };
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+        return zip.by_name(main).is_ok().then_some(mime);
+    }
+    if matches!(ext.as_str(), "txt" | "csv") && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        return Some(if ext == "csv" { "text/csv" } else { "text/plain" });
+    }
+    None
+}
+
+/// Shown in the browser (PDF and images); everything else downloads.
+pub fn previewable(mime: &str) -> bool {
+    mime == "application/pdf" || mime.starts_with("image/")
+}
+
+/// The base name a client sent (it may send a path), at most 200 characters.
+fn base_name(name: &str) -> String {
+    name.rsplit(['/', '\\']).next().unwrap_or_default().trim().chars().take(200).collect()
+}
+
+/// Bytes and type of an upload checked for size and type.
+pub fn check_file(bytes: Vec<u8>, filename: &str) -> AppResult<(Vec<u8>, &'static str)> {
+    if bytes.is_empty() {
+        return Err(AppError::field("file", "required"));
+    }
+    if bytes.len() > FILE_MAX {
+        return Err(AppError::field("file", "file_too_large"));
+    }
+    let mime = sniff(&bytes, filename).ok_or_else(|| AppError::field("file", "file_type"))?;
+    Ok((bytes, mime))
+}
+
+fn parse_upload(data_url: Option<&str>, filename: &str) -> AppResult<(Vec<u8>, &'static str)> {
+    let bytes = data_url
+        .ok_or_else(|| AppError::field("file", "required"))?
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .and_then(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).ok())
+        .ok_or_else(|| AppError::field("file", "invalid"))?;
+    check_file(bytes, filename)
+}
+
+// ---------------------------------------------------------------------------
+// Links to records
+// ---------------------------------------------------------------------------
+
+pub const LINK_KINDS: [&str; 7] = ["customer", "invoice", "expense", "employee", "project", "deal", "contract"];
+
+/// The area whose records a link points at: linking needs a view of it.
+pub fn link_area(kind: &str) -> Option<Area> {
+    Some(match kind {
+        "customer" | "invoice" => Area::Sales,
+        "expense" => Area::Purchases,
+        "employee" => Area::Payroll,
+        "project" => Area::Projects,
+        "deal" | "contract" => Area::Crm,
+        _ => return None,
+    })
+}
+
+async fn sealed<T: serde::de::DeserializeOwned>(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    sql: &'static str,
+    table: &str,
+    id: Uuid,
+) -> AppResult<T> {
+    let data: Vec<u8> =
+        sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(&st.db).await?.ok_or_else(AppError::not_found)?;
+    open_doc(&ctx.dek, table, id, &data)
+}
+
+/// The record's label, checking it exists and this member may see it.
+async fn label(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<String> {
+    if !sees(ctx, link_area(kind).ok_or_else(AppError::not_found)?, false) {
+        return Err(crate::access::restricted());
+    }
+    Ok(match kind {
+        "customer" => crate::customers::load(&st.db, ctx, id).await?.data.name,
+        "invoice" => {
+            let i = crate::invoices::load_any(st, ctx, id, false).await?;
+            i.number.unwrap_or_else(|| format!("Draft · {}", i.doc.input.issue_date))
+        }
+        "expense" => {
+            let e = crate::expenses::load_one(st, ctx, id).await?;
+            format!("{} · {}", e.data.supplier_name, e.data.date)
+        }
+        "project" => crate::projects::load_project(st, ctx, id).await?.data.name,
+        "employee" => {
+            let sql = "SELECT data FROM employees WHERE id = $1 AND company_id = $2";
+            sealed::<crate::payroll::EmployeeData>(st, ctx, sql, "employees", id).await?.name
+        }
+        "deal" => {
+            let sql = "SELECT data FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL";
+            sealed::<crate::crm::DealData>(st, ctx, sql, "crm_deals", id).await?.title
+        }
+        _ => {
+            let sql = "SELECT data FROM contracts WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL";
+            sealed::<crate::contracts::ContractData>(st, ctx, sql, "contracts", id).await?.title
+        }
+    })
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct LinkIn {
+    pub kind: String,
+    pub id: Option<Uuid>,
+}
+
+/// The links a member asks for. Links the file already has stay as they are (a member who cannot see an
+/// invoice keeps the file's link to it); new ones need the record to exist and a view of its area.
+async fn resolve(st: &AppState, ctx: &CompanyCtx, asked: &[LinkIn], had: &[RecordLink]) -> AppResult<Vec<RecordLink>> {
+    let mut e = Errors::default();
+    if asked.len() > MAX_LINKS {
+        e.add("links", "too_long");
+    }
+    let mut out: Vec<RecordLink> = Vec::new();
+    for (i, l) in asked.iter().take(MAX_LINKS).enumerate() {
+        let (Some(id), true) = (l.id, LINK_KINDS.contains(&l.kind.as_str())) else {
+            e.add(format!("links.{i}"), "invalid");
+            continue;
+        };
+        if out.iter().any(|x| x.kind == l.kind && x.id == id) {
+            continue;
+        }
+        if let Some(old) = had.iter().find(|x| x.kind == l.kind && x.id == id) {
+            out.push(old.clone());
+            continue;
+        }
+        match label(st, ctx, &l.kind, id).await {
+            Ok(label) => out.push(RecordLink { kind: l.kind.clone(), id, label }),
+            Err(AppError::Api { code: "not_found", .. }) => e.add(format!("links.{i}"), "not_found"),
+            Err(err) => return Err(err),
+        }
+    }
+    e.finish()?;
+    Ok(out)
+}
+
+/// Adds a link to a file inside a transaction (an expense made from the file, `documents::convert`). A file
+/// deleted meanwhile is left alone.
+pub async fn add_link_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, file: Uuid, link: RecordLink) -> AppResult<()> {
+    let Some(data): Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT data FROM files WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(file)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Ok(());
+    };
+    let mut d: FileData = open_doc(&ctx.dek, "files", file, &data)?;
+    if !d.links.iter().any(|l| l.kind == link.kind && l.id == link.id) {
+        d.links.push(link);
+        sqlx::query("UPDATE files SET data = $2, updated_at = now() WHERE id = $1")
+            .bind(file)
+            .bind(seal_doc(&ctx.dek, "files", file, &d))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct FileIn {
+    pub name: String,
+    pub folder_id: Option<Uuid>,
+    pub tags: Vec<String>,
+    pub date: Option<String>,
+    pub description: Option<String>,
+    pub archived: bool,
+    pub links: Vec<LinkIn>,
+}
+
+impl FileIn {
+    /// Trims and de-duplicates (tags case-insensitively), then checks the fields.
+    fn normalize(&mut self) -> AppResult<()> {
+        self.name = base_name(&self.name);
+        let mut tags: Vec<String> = Vec::new();
+        for t in self.tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            if !tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                tags.push(t.to_string());
+            }
+        }
+        self.tags = tags;
+        self.description = self.description.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        self.date = self.date.take().filter(|d| !d.trim().is_empty());
+        let mut e = Errors::default();
+        e.text("name", &self.name, 1, 200);
+        if self.tags.len() > MAX_TAGS {
+            e.add("tags", "too_long");
+        }
+        for (i, t) in self.tags.iter().enumerate() {
+            e.text(&format!("tags.{i}"), t, 1, 40);
+        }
+        e.opt_text("description", &self.description, 2000);
+        if self.date.as_deref().is_some_and(|d| v::parse_date(d).is_none()) {
+            e.add("date", "invalid_date");
+        }
+        e.finish()
+    }
+}
+
+fn file_json(tree: &Tree, ctx: &CompanyCtx, f: &Stored) -> Value {
+    json!({
+        "id": f.id, "folder_id": f.folder_id, "folder": tree.path(f.folder_id), "name": f.data.name, "tags": f.data.tags,
+        "description": f.data.description, "date": f.data.date, "links": f.data.links, "archived": f.data.archived,
+        "uploaded_by": f.data.uploaded_by, "mime": f.mime, "size": f.size, "versions": f.versions,
+        "version_id": f.version_id, "keep_until": file_keep(tree, f).map(|d| d.to_string()),
+        "can_write": tree.reaches(ctx, f.folder_id, true),
+        "created_at": rfc3339(f.created_at), "updated_at": rfc3339(f.updated_at),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/files", get(list).post(upload))
+        .route("/api/companies/{cid}/files/folders", get(list_folders).post(create_folder))
+        .route("/api/companies/{cid}/files/folders/{id}", axum::routing::put(update_folder).delete(remove_folder))
+        .route("/api/companies/{cid}/files/attachments", get(attachments))
+        .route("/api/companies/{cid}/files/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/files/{id}/content", get(content))
+        .route("/api/companies/{cid}/files/{id}/versions", post(add_version))
+        .route("/api/companies/{cid}/files/{id}/expense", post(to_inbox))
+        .merge(links::routes())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ListQuery {
+    /// The folder to list (none: the top level).
+    pub folder: Option<Uuid>,
+    /// Search in every folder: names, tags, descriptions, link labels.
+    pub q: Option<String>,
+    pub tag: Option<String>,
+    /// `kind:id` (the files of one record) or `kind` (files linked to any record of that kind).
+    pub link: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Include archived files.
+    pub archived: bool,
+    /// Every folder, without a search.
+    pub all: bool,
+}
+
+/// Files matching a query, newest first, among those this member sees.
+async fn find(st: &AppState, ctx: &CompanyCtx, tree: &Tree, q: &ListQuery) -> AppResult<Vec<Value>> {
+    let text = q.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let tag = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let link = q.link.as_deref().filter(|s| !s.is_empty()).map(|l| match l.split_once(':') {
+        Some((k, id)) => (k, id.parse::<Uuid>().ok()),
+        None => (l, None),
+    });
+    let date = |s: &Option<String>, f: &'static str| {
+        s.as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| v::parse_date(d).ok_or_else(|| AppError::field(f, "invalid_date")))
+    };
+    let (from, to) = (date(&q.from, "from").transpose()?, date(&q.to, "to").transpose()?);
+    let search = text.is_some() || tag.is_some() || link.is_some() || from.is_some() || to.is_some() || q.all;
+    let mut out: Vec<&Stored> = Vec::new();
+    let all = load_all(st, ctx).await?;
+    for f in &all {
+        if (!search && f.folder_id != q.folder)
+            || (f.data.archived && !q.archived)
+            || !tree.reaches(ctx, f.folder_id, false)
+        {
+            continue;
+        }
+        if let Some(t) = &text {
+            let hay = [f.data.name.as_str(), f.data.description.as_deref().unwrap_or("")]
+                .into_iter()
+                .chain(f.data.tags.iter().map(String::as_str))
+                .chain(f.data.links.iter().map(|l| l.label.as_str()))
+                .any(|s| s.to_lowercase().contains(t.as_str()));
+            if !hay {
+                continue;
+            }
+        }
+        if tag.is_some_and(|t| !f.data.tags.iter().any(|x| x.eq_ignore_ascii_case(t))) {
+            continue;
+        }
+        if let Some((kind, id)) = link {
+            if !f.data.links.iter().any(|l| l.kind == kind && id.is_none_or(|i| l.id == i)) {
+                continue;
+            }
+        }
+        let day = f.data.date.as_deref().and_then(v::parse_date).unwrap_or(f.created_at.date());
+        if from.is_some_and(|d| day < d) || to.is_some_and(|d| day > d) {
+            continue;
+        }
+        out.push(f);
+    }
+    out.sort_by_key(|f| std::cmp::Reverse(f.updated_at));
+    Ok(out.into_iter().map(|f| file_json(tree, ctx, f)).collect())
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
+    // What arrived through upload links lands here first (the server holds no company key between visits).
+    links::absorb(&st, &ctx).await?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    if q.folder.is_some_and(|f| !tree.reaches(&ctx, Some(f), false)) {
+        return Err(AppError::not_found());
+    }
+    Ok(Json(find(&st, &ctx, &tree, &q).await?))
+}
+
+/// A new file with its first version, in one transaction.
+async fn insert(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    folder: Option<Uuid>,
+    data: &FileData,
+    bytes: &[u8],
+    mime: &str,
+    version: &VersionData,
+) -> AppResult<Uuid> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let id = insert_in(&mut tx, ctx, folder, data, bytes, mime, version).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn insert_in(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    folder: Option<Uuid>,
+    data: &FileData,
+    bytes: &[u8],
+    mime: &str,
+    version: &VersionData,
+) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO files (id, company_id, folder_id, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(folder)
+        .bind(seal_doc(&ctx.dek, "files", id, data))
+        .execute(&mut *tx)
+        .await?;
+    add_version_in(tx, ctx, id, bytes, mime, version).await?;
+    Ok(id)
+}
+
+async fn add_version_in(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    file: Uuid,
+    bytes: &[u8],
+    mime: &str,
+    data: &VersionData,
+) -> AppResult<Uuid> {
+    let vid = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO file_versions (id, file_id, company_id, mime, size, file_enc, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(vid)
+    .bind(file)
+    .bind(ctx.id)
+    .bind(mime)
+    .bind(bytes.len() as i32)
+    .bind(crypto::encrypt(&ctx.dek, format!("file_versions-file:{vid}").as_bytes(), bytes))
+    .bind(seal_doc(&ctx.dek, "file_versions", vid, data))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE files SET updated_at = now() WHERE id = $1").bind(file).execute(&mut *tx).await?;
+    Ok(vid)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UploadIn {
+    #[serde(flatten)]
+    meta: FileIn,
+    filename: String,
+    file: Option<String>,
+}
+
+async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<UploadIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("file-upload:{}", ctx.auth.user_id), 500, 3600).await?;
+    let filename = base_name(&req.filename);
+    if req.meta.name.trim().is_empty() {
+        req.meta.name = filename.clone();
+    }
+    req.meta.normalize()?;
+    let (bytes, mime) = parse_upload(req.file.as_deref(), &filename)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    if !tree.reaches(&ctx, req.meta.folder_id, false) {
+        return Err(AppError::field("folder_id", "not_found"));
+    }
+    if !tree.reaches(&ctx, req.meta.folder_id, true) {
+        return Err(crate::access::restricted());
+    }
+    let links = resolve(&st, &ctx, &req.meta.links, &[]).await?;
+    let m = req.meta;
+    let data = FileData {
+        name: m.name,
+        tags: m.tags,
+        description: m.description,
+        date: m.date,
+        links,
+        archived: false,
+        uploaded_by: ctx.auth.name.clone(),
+    };
+    let version = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
+    let id = insert(&st, &ctx, m.folder_id, &data, &bytes, mime, &version).await?;
+    ctx.audit(&st.db, "file.uploaded", json!({ "file_id": id, "folder_id": m.folder_id, "mime": mime })).await;
+    let f = load(&st, &ctx, &tree, id, false).await?;
+    Ok((StatusCode::CREATED, Json(file_json(&tree, &ctx, &f))).into_response())
+}
+
+async fn versions_json(st: &AppState, ctx: &CompanyCtx, file: Uuid) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query(
+        "SELECT id, mime, size, data, created_at FROM file_versions WHERE file_id = $1 AND company_id = $2 \
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(file)
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let d: VersionData = open_doc(&ctx.dek, "file_versions", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok(json!({ "id": id, "filename": d.filename, "uploaded_by": d.uploaded_by, "signature": d.signature,
+                       "mime": r.get::<String, _>("mime"), "size": r.get::<i32, _>("size"), "created_at": rfc3339(r.get("created_at")) }))
+        })
+        .collect()
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = load(&st, &ctx, &tree, id, false).await?;
+    let mut out = file_json(&tree, &ctx, &f);
+    out["history"] = json!(versions_json(&st, &ctx, id).await?);
+    out["public_links"] = json!(links::of_target(&st, &ctx, Some(id), None).await?);
+    Ok(Json(out))
+}
+
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut req): Input<FileIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    req.normalize()?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = load(&st, &ctx, &tree, id, true).await?;
+    if req.folder_id != f.folder_id {
+        if !tree.reaches(&ctx, req.folder_id, false) {
+            return Err(AppError::field("folder_id", "not_found"));
+        }
+        if !tree.reaches(&ctx, req.folder_id, true) {
+            return Err(crate::access::restricted());
+        }
+        // A file under retention moves only where it is kept at least as long.
+        let now = file_keep(&tree, &f);
+        let then = tree.retention(req.folder_id).map(|y| keep_until(f.created_at.date(), y));
+        if let Some(until) = now.filter(|u| *u >= crate::invoices::today() && then.is_none_or(|t| t < *u)) {
+            return Err(retained(until));
+        }
+    }
+    let links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
+    let data = FileData {
+        name: req.name,
+        tags: req.tags,
+        description: req.description,
+        date: req.date,
+        links,
+        archived: req.archived,
+        uploaded_by: f.data.uploaded_by.clone(),
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("UPDATE files SET folder_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(req.folder_id)
+        .bind(seal_doc(&ctx.dek, "files", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "file.updated", json!({ "file_id": id, "folder_id": req.folder_id, "archived": data.archived }))
+        .await;
+    let f = load(&st, &ctx, &tree, id, false).await?;
+    Ok(Json(file_json(&tree, &ctx, &f)))
+}
+
+/// To the 30-day trash, unless the folder's retention still keeps the file.
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = load(&st, &ctx, &tree, id, true).await?;
+    if let Some(until) = file_keep(&tree, &f).filter(|u| *u >= crate::invoices::today()) {
+        return Err(retained(until));
+    }
+    crate::trash::move_to_trash(&st, &ctx, "file", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A version's bytes; the current one unless `version` names another.
+pub(crate) async fn version_bytes(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    file: Uuid,
+    version: Option<Uuid>,
+) -> AppResult<(Uuid, String, VersionData, Vec<u8>)> {
+    let r = sqlx::query(
+        "SELECT id, mime, data, file_enc FROM file_versions WHERE file_id = $1 AND company_id = $2 \
+         AND ($3::uuid IS NULL OR id = $3) ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(file)
+    .bind(ctx.id)
+    .bind(version)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let vid: Uuid = r.get("id");
+    let data = open_doc(&ctx.dek, "file_versions", vid, r.get::<Vec<u8>, _>("data").as_slice())?;
+    let bytes =
+        crypto::decrypt(&ctx.dek, format!("file_versions-file:{vid}").as_bytes(), &r.get::<Vec<u8>, _>("file_enc"))?;
+    Ok((vid, r.get("mime"), data, bytes.to_vec()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ContentQuery {
+    version: Option<Uuid>,
+}
+
+async fn content(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<ContentQuery>,
+) -> AppResult<Response> {
+    let tree = Tree::load(&st, &ctx, false).await?;
+    load(&st, &ctx, &tree, id, false).await?;
+    let (_, mime, _, bytes) = version_bytes(&st, &ctx, id, q.version).await?;
+    let disposition = if previewable(&mime) { "inline" } else { "attachment" };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, disposition.into()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VersionIn {
+    filename: String,
+    file: Option<String>,
+}
+
+/// Replaces the file with a new version; every earlier version stays in its history.
+async fn add_version(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<VersionIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("file-upload:{}", ctx.auth.user_id), 500, 3600).await?;
+    let filename = base_name(&req.filename);
+    let (bytes, mime) = parse_upload(req.file.as_deref(), &filename)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    load(&st, &ctx, &tree, id, true).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let data = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
+    let vid = add_version_in(&mut tx, &ctx, id, &bytes, mime, &data).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "file.version_added", json!({ "file_id": id, "version_id": vid, "mime": mime })).await;
+    let f = load(&st, &ctx, &tree, id, false).await?;
+    let mut out = file_json(&tree, &ctx, &f);
+    out["history"] = json!(versions_json(&st, &ctx, id).await?);
+    Ok(Json(out))
+}
+
+/// "Create an expense from this": a copy of the current version goes to the document inbox, where the AI
+/// reads it and a person reviews it (`documents.rs`); the expense made from it is linked back to the file.
+async fn to_inbox(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    if !sees(&ctx, Area::Purchases, true) {
+        return Err(crate::access::restricted());
+    }
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = load(&st, &ctx, &tree, id, false).await?;
+    let (_, mime, v, bytes) = version_bytes(&st, &ctx, id, None).await?;
+    if crate::expenses::file_type(&bytes).is_none() {
+        return Err(AppError::conflict("file_type", "Only a PDF or a photo can become an expense"));
+    }
+    let name = if v.filename.is_empty() { f.data.name.clone() } else { v.filename };
+    let doc = crate::documents::insert_from_file(&st, &ctx, name, &bytes, &mime, id).await?;
+    Ok(Json(doc))
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+fn folder_json(tree: &Tree, ctx: &CompanyCtx, f: &Folder) -> Value {
+    json!({
+        "id": f.id, "parent_id": f.parent_id, "name": f.data.name, "path": tree.path(Some(f.id)),
+        "area": f.data.area, "members": f.data.members, "retention_years": f.data.retention_years,
+        "keep_years": tree.retention(Some(f.id)), "can_write": tree.reaches(ctx, Some(f.id), true),
+    })
+}
+
+async fn list_folders(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let mut out: Vec<(String, Value)> = tree
+        .0
+        .values()
+        .filter(|f| tree.reaches(&ctx, Some(f.id), false))
+        .map(|f| (tree.path(Some(f.id)).to_lowercase(), folder_json(&tree, &ctx, f)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Json(out.into_iter().map(|(_, v)| v).collect()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FolderIn {
+    name: String,
+    parent_id: Option<Uuid>,
+    area: Option<Area>,
+    members: Vec<Uuid>,
+    retention_years: Option<u32>,
+}
+
+/// Checks a folder's fields; access and retention are an owner's or an admin's to set.
+async fn check_folder(st: &AppState, ctx: &CompanyCtx, req: &mut FolderIn, old: Option<&FolderData>) -> AppResult<()> {
+    req.name = req.name.trim().to_string();
+    req.members.sort();
+    req.members.dedup();
+    let mut e = Errors::default();
+    e.text("name", &req.name, 1, 100);
+    if req.retention_years.is_some_and(|y| !(1..=50).contains(&y)) {
+        e.add("retention_years", "invalid");
+    }
+    if !req.members.is_empty() {
+        let known: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memberships WHERE company_id = $1 AND user_id = ANY($2)")
+                .bind(ctx.id)
+                .bind(&req.members)
+                .fetch_one(&st.db)
+                .await?;
+        if known != req.members.len() as i64 {
+            e.add("members", "not_found");
+        }
+    }
+    e.finish()?;
+    let (area, members, years) = old.map_or((None, &[][..], None), |o| (o.area, &o.members[..], o.retention_years));
+    if (req.area != area || req.members != members || req.retention_years != years) && ctx.role < Role::Admin {
+        return Err(AppError::forbidden());
+    }
+    Ok(())
+}
+
+async fn create_folder(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut req): Input<FolderIn>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    ctx.require(Role::Accountant)?;
+    check_folder(&st, &ctx, &mut req, None).await?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    if !tree.reaches(&ctx, req.parent_id, false) {
+        return Err(AppError::field("parent_id", "not_found"));
+    }
+    if !tree.reaches(&ctx, req.parent_id, true) {
+        return Err(crate::access::restricted());
+    }
+    if tree.chain(req.parent_id).is_none_or(|c| c.len() + 1 >= MAX_DEPTH) {
+        return Err(AppError::field("parent_id", "too_deep"));
+    }
+    let id = Uuid::now_v7();
+    let data =
+        FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(req.parent_id)
+        .bind(seal_doc(&ctx.dek, "file_folders", id, &data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "folder.created",
+        json!({ "folder_id": id, "parent_id": req.parent_id, "area": data.area, "members": data.members.len(),
+                "retention_years": data.retention_years }),
+    )
+    .await;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = tree.get(id).ok_or_else(AppError::not_found)?;
+    Ok((StatusCode::CREATED, Json(folder_json(&tree, &ctx, f))))
+}
+
+async fn update_folder(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut req): Input<FolderIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    if !tree.reaches(&ctx, Some(id), false) {
+        return Err(AppError::not_found());
+    }
+    if !tree.reaches(&ctx, Some(id), true) {
+        return Err(crate::access::restricted());
+    }
+    let old = tree.get(id).ok_or_else(AppError::not_found)?.clone();
+    check_folder(&st, &ctx, &mut req, Some(&old.data)).await?;
+    if req.parent_id != old.parent_id {
+        if !tree.reaches(&ctx, req.parent_id, true) {
+            return Err(AppError::field("parent_id", "not_found"));
+        }
+        // Not into itself or below itself, nor deeper than the limit (with its own subfolders).
+        let below = tree.chain(req.parent_id).is_none_or(|c| c.iter().any(|f| f.id == id));
+        let depth = tree.0.values().filter_map(|f| tree.chain(Some(f.id))).filter(|c| c.iter().any(|x| x.id == id));
+        let height = depth.map(|c| c.iter().position(|x| x.id == id).unwrap_or(0) + 1).max().unwrap_or(1);
+        if below || tree.chain(req.parent_id).is_none_or(|c| c.len() + height >= MAX_DEPTH) {
+            return Err(AppError::field("parent_id", "invalid"));
+        }
+    }
+    // Keeping files for less time (a shorter retention, or a move out of a folder that kept them) is an owner's
+    // decision: it opens files to deletion that the company decided to keep.
+    let before = tree.retention(Some(id));
+    let parent = tree.retention(req.parent_id);
+    let after = req.retention_years.into_iter().chain(parent).max();
+    if after < before && ctx.role < Role::Owner {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "owner_only", "Only an owner can shorten a retention period"));
+    }
+    let data =
+        FolderData { name: req.name, area: req.area, members: req.members, retention_years: req.retention_years };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "UPDATE file_folders SET parent_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.parent_id)
+    .bind(seal_doc(&ctx.dek, "file_folders", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let changed = data.area != old.data.area || data.members != old.data.members;
+    ctx.audit(
+        &st.db,
+        "folder.updated",
+        json!({ "folder_id": id, "parent_id": req.parent_id, "access_changed": changed,
+                "retention_years": data.retention_years, "previous_retention_years": old.data.retention_years }),
+    )
+    .await;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let f = tree.get(id).ok_or_else(AppError::not_found)?;
+    Ok(Json(folder_json(&tree, &ctx, f)))
+}
+
+/// An empty folder goes to the trash (files go one by one, each checked against retention).
+async fn remove_folder(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    if !tree.reaches(&ctx, Some(id), false) {
+        return Err(AppError::not_found());
+    }
+    if !tree.reaches(&ctx, Some(id), true) {
+        return Err(crate::access::restricted());
+    }
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM files WHERE folder_id = $1 AND deleted_at IS NULL) \
+         OR EXISTS (SELECT 1 FROM file_folders WHERE parent_id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if busy {
+        return Err(AppError::conflict("folder_not_empty", "Move or delete what is in the folder first"));
+    }
+    crate::trash::move_to_trash(&st, &ctx, "folder", id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// The trash (trash.rs)
+// ---------------------------------------------------------------------------
+
+/// A trashed file's or folder's label, or `None` when this member may not see where it was.
+pub fn trash_label(
+    ctx: &CompanyCtx,
+    tree: &Tree,
+    kind: &str,
+    id: Uuid,
+    data: &[u8],
+    parent: Option<Uuid>,
+) -> Option<String> {
+    if !tree.reaches(ctx, parent, false) {
+        return None;
+    }
+    let name = if kind == "folder" {
+        open_doc::<FolderData>(&ctx.dek, "file_folders", id, data).ok()?.name
+    } else {
+        open_doc::<FileData>(&ctx.dek, "files", id, data).ok()?.name
+    };
+    let path = tree.path(parent);
+    Some(if path.is_empty() { name } else { format!("{path} / {name}") })
+}
+
+/// A trashed file or folder comes back only into a live folder it may still change.
+pub async fn check_restore(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
+    let sql = if kind == "folder" {
+        "SELECT parent_id FROM file_folders WHERE id = $1 AND company_id = $2"
+    } else {
+        "SELECT folder_id FROM files WHERE id = $1 AND company_id = $2"
+    };
+    let parent: Option<Uuid> =
+        sqlx::query_scalar(sql).bind(id).bind(ctx.id).fetch_optional(&st.db).await?.ok_or_else(AppError::not_found)?;
+    let tree = Tree::load(st, ctx, true).await?;
+    // A folder's own access rules count too: a member it is closed to does not bring it back.
+    if !tree.reaches(ctx, if kind == "folder" { Some(id) } else { parent }, true) {
+        return Err(AppError::not_found());
+    }
+    if !tree.live(parent) {
+        return Err(AppError::conflict("folder_in_trash", "Restore its folder first"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Files other modules keep, shown here without copying them
+// ---------------------------------------------------------------------------
+
+async fn attachments(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let mut out: Vec<(OffsetDateTime, Value)> = Vec::new();
+    let base = format!("/api/companies/{}", ctx.id);
+    if sees(&ctx, Area::Purchases, false) {
+        for e in crate::expenses::load_range_all(&st, &ctx, None, None).await? {
+            let Some(mime) = e.attachment_type.clone() else { continue };
+            out.push((e.created_at, json!({
+                "source": "expense", "id": e.id, "name": format!("{} · {}", e.data.supplier_name, e.data.date), "mime": mime,
+                "date": e.data.date, "content": format!("{base}/expenses/{}/attachment", e.id),
+                "record": format!("/c/{}/expenses?open={}", ctx.id, e.id),
+            })));
+        }
+        let rows = sqlx::query(
+            "SELECT id, mime, data, created_at FROM documents WHERE company_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+        for r in rows {
+            let id: Uuid = r.get("id");
+            let d: crate::documents::DocData =
+                open_doc(&ctx.dek, "documents", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            let at: OffsetDateTime = r.get("created_at");
+            out.push((at, json!({
+                "source": "inbox", "id": id, "name": d.filename, "mime": r.get::<String, _>("mime"), "date": at.date().to_string(),
+                "content": format!("{base}/documents/{id}/file"), "record": format!("/c/{}/documents?review={id}", ctx.id),
+            })));
+        }
+    }
+    if sees(&ctx, Area::Crm, false) {
+        let rows = sqlx::query(
+            "SELECT id, mime, data, created_at FROM contracts WHERE company_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+        for r in rows {
+            let id: Uuid = r.get("id");
+            let d: crate::contracts::ContractData =
+                open_doc(&ctx.dek, "contracts", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            let at: OffsetDateTime = r.get("created_at");
+            out.push((at, json!({
+                "source": "contract", "id": id, "name": d.title, "filename": d.filename, "mime": r.get::<String, _>("mime"),
+                "date": at.date().to_string(), "content": format!("{base}/contracts/{id}/file"),
+                "record": format!("/c/{}/crm?tab=contracts&contract={id}", ctx.id),
+            })));
+        }
+    }
+    out.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    Ok(Json(out.into_iter().map(|(_, v)| v).collect()))
+}
+
+// ---------------------------------------------------------------------------
+// Automation (registry::automate) and the bell
+// ---------------------------------------------------------------------------
+
+/// Uploads and signatures that arrived through links become files; reminders go to people asked for a
+/// document whose deadline is near.
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let absorbed = links::absorb(st, ctx).await?;
+    let reminded = links::remind(st, ctx).await?;
+    Ok(json!({ "absorbed": absorbed, "reminded": reminded }))
+}
+
+// ---------------------------------------------------------------------------
+// Agent and MCP tools
+// ---------------------------------------------------------------------------
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required })
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "find_documents",
+        description: "Search the company's files (Files): by words in the name, tags, description or the linked record's name, by tag, by linked record (kind and id), or by date. Returns up to 50 files with their folder, tags, date and links.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "query": { "type": "string" }, "tag": { "type": "string" },
+                        "linked_kind": { "type": "string", "enum": LINK_KINDS }, "linked_id": { "type": "string" },
+                        "from": { "type": "string", "description": "YYYY-MM-DD" }, "to": { "type": "string", "description": "YYYY-MM-DD" } }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "link_document",
+        description: "Link a file to a record (customer or supplier contact, invoice, expense, employee, project, deal or contract) so it shows on that record.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "file_id": { "type": "string" }, "kind": { "type": "string", "enum": LINK_KINDS },
+                        "record_id": { "type": "string" } }),
+                &["file_id", "kind", "record_id"],
+            )
+        },
+    },
+    Tool {
+        name: "request_document",
+        description: "Ask a person to upload a document by a deadline: a member (by email), a contact (customer_id) or anyone (name and email). Creates a private upload link, emails it when an email address is known and mail is set up, and reminds them before the deadline. Uploads land in the chosen folder.",
+        access: Access::Critical,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({ "title": { "type": "string", "description": "what to upload" }, "message": { "type": "string" },
+                        "due_date": { "type": "string", "description": "YYYY-MM-DD" }, "member_email": { "type": "string" },
+                        "customer_id": { "type": "string" }, "name": { "type": "string" }, "email": { "type": "string" },
+                        "folder_id": { "type": "string" } }),
+                &["title"],
+            )
+        },
+    },
+];
+
+pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
+    if !TOOLS.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let s = |k: &str| input[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let id = |k: &str| s(k).and_then(|x| x.parse::<Uuid>().ok());
+    let result: AppResult<ToolOutput> = async {
+        let tree = Tree::load(st, ctx, false).await?;
+        match name {
+            "find_documents" => {
+                let link = s("linked_kind").map(|k| match s("linked_id") {
+                    Some(i) => format!("{k}:{i}"),
+                    None => k,
+                });
+                let q = ListQuery {
+                    q: s("query"),
+                    tag: s("tag"),
+                    link,
+                    from: s("from"),
+                    to: s("to"),
+                    all: true,
+                    ..Default::default()
+                };
+                let mut files = find(st, ctx, &tree, &q).await?;
+                files.truncate(50);
+                for f in &mut files {
+                    f["url"] = json!(format!("/c/{}/files?file={}", ctx.id, f["id"].as_str().unwrap_or_default()));
+                }
+                Ok((json!({ "files": files }), None))
+            }
+            "link_document" => {
+                let file = id("file_id").ok_or_else(|| AppError::field("file_id", "required"))?;
+                let f = load(st, ctx, &tree, file, true).await?;
+                let kind = s("kind").unwrap_or_default();
+                let asked = LinkIn { kind, id: id("record_id") };
+                let mut wanted: Vec<LinkIn> =
+                    f.data.links.iter().map(|l| LinkIn { kind: l.kind.clone(), id: Some(l.id) }).collect();
+                wanted.push(asked);
+                let links = resolve(st, ctx, &wanted, &f.data.links).await?;
+                let added = links.last().cloned();
+                let data = FileData { links, ..f.data.clone() };
+                let mut tx = ctx.begin(&st.db).await?;
+                sqlx::query("UPDATE files SET data = $2, updated_at = now() WHERE id = $1")
+                    .bind(file)
+                    .bind(seal_doc(&ctx.dek, "files", file, &data))
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                ctx.audit(&st.db, "file.updated", json!({ "file_id": file, "via": "assistant" })).await;
+                let label = added.map(|l| l.label).unwrap_or_default();
+                let card = ChatAction {
+                    tool: name.into(),
+                    ok: true,
+                    summary: format!("{} linked to {label}", data.name),
+                    link: Some(format!("/c/{}/files?file={file}", ctx.id)),
+                };
+                Ok((json!({ "ok": true, "file_id": file, "linked_to": label }), Some(card)))
+            }
+            _ => {
+                let member = match s("member_email") {
+                    Some(email) => Some(
+                        sqlx::query_scalar::<_, Uuid>(
+                            "SELECT u.id FROM users u JOIN memberships m ON m.user_id = u.id \
+                             WHERE m.company_id = $1 AND lower(u.email) = lower($2)",
+                        )
+                        .bind(ctx.id)
+                        .bind(&email)
+                        .fetch_optional(&st.db)
+                        .await?
+                        .ok_or_else(|| AppError::field("member_email", "not_found"))?,
+                    ),
+                    None => None,
+                };
+                let req = links::RequestIn {
+                    title: s("title").unwrap_or_default(),
+                    message: s("message"),
+                    due_date: s("due_date"),
+                    folder_id: id("folder_id"),
+                    member_id: member,
+                    customer_id: id("customer_id"),
+                    name: s("name"),
+                    email: s("email"),
+                    send: true,
+                    ..Default::default()
+                };
+                let out = links::create_request(st, ctx, req).await?;
+                let card = ChatAction {
+                    tool: name.into(),
+                    ok: true,
+                    summary: format!("Document requested: {}", s("title").unwrap_or_default()),
+                    link: Some(format!("/c/{}/files?tab=requests", ctx.id)),
+                };
+                Ok((out, Some(card)))
+            }
+        }
+    }
+    .await;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_counts_from_the_end_of_the_year() {
+        let d = |s: &str| v::parse_date(s).unwrap();
+        assert_eq!(keep_until(d("2026-01-02"), 5), d("2031-12-31"));
+        assert_eq!(keep_until(d("2026-12-31"), 15), d("2041-12-31"));
+    }
+
+    #[test]
+    fn types_come_from_the_bytes() {
+        assert_eq!(sniff(b"%PDF-1.7 ...", "x.exe"), Some("application/pdf"));
+        assert_eq!(sniff(b"hello,world\n1,2", "a.csv"), Some("text/csv"));
+        assert_eq!(sniff(b"MZ\x90\x00", "a.txt"), None, "not UTF-8 text");
+        assert_eq!(sniff(b"<html>", "a.html"), None);
+        assert_eq!(sniff(b"PK\x03\x04junk", "a.docx"), None, "a zip without the Word part is not a Word file");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            w.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut w, b"<w:document/>").unwrap();
+            w.finish().unwrap();
+        }
+        let docx = buf.into_inner();
+        assert_eq!(sniff(&docx, "Offer.DOCX"), Some(DOCX));
+        assert_eq!(sniff(&docx, "offer.xlsx"), None, "the name must match the content");
+        assert!(check_file(vec![b'a'; FILE_MAX + 1], "a.txt").is_err());
+        assert_eq!(base_name("C:\\docs\\x.pdf"), "x.pdf");
+    }
+
+    fn folder(id: u128, parent: Option<u128>, d: FolderData) -> (Uuid, Folder) {
+        let id = Uuid::from_u128(id);
+        (id, Folder { id, parent_id: parent.map(Uuid::from_u128), data: d, deleted: false })
+    }
+
+    #[test]
+    fn retention_is_the_longest_up_the_tree_and_cycles_end() {
+        let five = FolderData { retention_years: Some(5), ..Default::default() };
+        let fifteen = FolderData { retention_years: Some(15), ..Default::default() };
+        let tree = Tree(HashMap::from([
+            folder(1, None, fifteen),
+            folder(2, Some(1), five),
+            folder(3, Some(4), FolderData::default()),
+            folder(4, Some(3), FolderData::default()),
+        ]));
+        assert_eq!(tree.retention(Some(Uuid::from_u128(2))), Some(15));
+        assert_eq!(tree.retention(None), None);
+        assert!(tree.chain(Some(Uuid::from_u128(3))).is_none(), "a cycle is cut off");
+        assert!(tree.chain(Some(Uuid::from_u128(9))).is_none(), "an unknown folder is not reachable");
+    }
+}

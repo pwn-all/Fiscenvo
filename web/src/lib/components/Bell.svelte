@@ -34,7 +34,8 @@
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
-			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0 };
+			// Document requests and signatures (files/links.rs) open their page with a plain "Open".
+			if (r.notices) server = { notices: r.notices.map((n) => (n.code.startsWith('file_') ? { ...n, cta: t('fl.notice_cta') } : n)), low_stock: r.low_stock ?? 0 };
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
 		}
@@ -158,7 +159,7 @@
 					{:else}
 						{@const n = it.notice}
 						<span class="badge {tone[it.severity]}"><Icon name={it.severity === 'info' ? 'check' : 'alert'} size={14} />{t(`ntf.${it.severity}`)}</span>
-						<p>{tc('notice', n.code, { date: date(n.date), n: n.n ?? 0 })}</p>
+						<p>{tc('notice', n.code, { date: date(n.date), n: n.n ?? 0, title: n.title ?? '' })}</p>
 						<div class="row">
 							{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? t('notice.update_date')}</a>{/if}
 							<button type="button" class="btn sm ghost" onclick={() => dismiss(n)}><Icon name="x" size={14} />{t('notice.dismiss')}</button>

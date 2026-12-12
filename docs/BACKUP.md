@@ -15,8 +15,9 @@ settings of every module, customers, items and stock, sales and purchase documen
 snapshots and XML, expenses, received e-invoices, the ledger, fixed assets, budgets, tax returns, bank,
 payroll, expense claims, CRM (deals, notes, tasks, contracts, outreach, calls, do-not-call), projects and
 time, purchasing, point of sale, excise, marketplaces, reports and packs, plugins' settings and data,
-record history, and the numbering sequences. Files are entries of their own: the logo, expense
-attachments, inbox documents, contract files and expense claim receipts.
+record history, the folders of Files with their access rules and retention, and the numbering sequences.
+Files are entries of their own: the logo, expense attachments, inbox documents, contract files, expense
+claim receipts and every version of every file in Files.
 
 `backend/src/backup/tables.rs` lists every exported table, every excluded table with its reason, and the
 columns left out. A test (`coverage_problems`, run by `tests/full_backup.rs`) compares those lists with the
@@ -32,7 +33,7 @@ groups.
 | ----- | ---- | --- |
 | `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections, the exchange-rate provider and its key; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
 | `members` | Members, pending invitations, assistant chats | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
-| `links` | Public share links, customer portals and the answers given on them | Their keys are in links already sent; share again. Applied portal answers are already in the quotes. |
+| `links` | Public share links, customer portals and the answers given on them; links of Files (shares, signature and document requests) and their files | Their keys are in links already sent; share again. Applied portal answers are already in the quotes; signed copies and received uploads are files. |
 | `logs` | The audit log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry. |
 | `transient` | Queued webhook events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
 | `consent` | Who switched AI, messengers or agents on | A person's consent is given again in the restored company. |

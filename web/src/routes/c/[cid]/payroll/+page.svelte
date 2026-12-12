@@ -12,6 +12,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PayrollImport from '#lib/components/PayrollImport.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	type Tab = 'runs' | 'employees' | 'gratuity' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -519,6 +520,7 @@
 			</span>
 		</div>
 	</form>
+	{#if emp.id}<LinkedFiles {cid} kind="employee" id={emp.id} />{/if}
 </Modal>
 
 <style>

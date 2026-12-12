@@ -36,6 +36,8 @@ pub enum Area {
     Pos,
     Crm,
     Projects,
+    /// The company's document store (files.rs); folders can narrow it further.
+    Files,
     Bank,
     Accounting,
     Tax,
@@ -46,13 +48,14 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Area; 13] = [
+    pub const ALL: [Area; 14] = [
         Area::Sales,
         Area::Purchases,
         Area::Inventory,
         Area::Pos,
         Area::Crm,
         Area::Projects,
+        Area::Files,
         Area::Bank,
         Area::Accounting,
         Area::Tax,
@@ -193,6 +196,10 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["projects", _, "invoice"] => Some(Scope::In(Sales, &[Projects, Purchases])),
         ["projects", ..] => Some(Scope::In(Projects, &[Sales, Purchases])),
         ["claims", _, "payroll"] => Some(Scope::In(Payroll, &[Purchases])),
+        // A file becomes an expense through the document inbox (files.rs also needs purchases in full); folders
+        // and links narrow the files area further in their handlers.
+        ["files", _, "expense"] => Some(Scope::In(Files, &[Purchases])),
+        ["files", ..] => one(Files),
         ["invoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales" | "marketplaces", ..] => {
             one(Sales)
         }
@@ -219,6 +226,7 @@ pub fn kind_area(kind: &str) -> Option<Area> {
         "customer" | "customers" | "invoice" | "invoices" | "items" => Area::Sales,
         "expense" | "expenses" | "document" => Area::Purchases,
         "deal" | "note" | "task" | "contract" => Area::Crm,
+        "file" | "folder" => Area::Files,
         "bank_transactions" => Area::Bank,
         "fixed_assets" | "ledger_settings" => Area::Accounting,
         "ct_profiles" | "tax_settings" => Area::Tax,
@@ -245,7 +253,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         _ => {
-            let modules: [(&[Tool], Area); 14] = [
+            let modules: [(&[Tool], Area); 15] = [
                 (crate::agent::TOOLS, Sales),
                 (crate::items::TOOLS, Sales),
                 (crate::sales::TOOLS, Sales),
@@ -256,6 +264,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
                 (crate::crm::TOOLS, Crm),
                 (crate::contracts::TOOLS, Crm),
                 (crate::projects::TOOLS, Projects),
+                (crate::files::TOOLS, Files),
                 (crate::bank::TOOLS, Bank),
                 (crate::ledger::TOOLS, Accounting),
                 (crate::budgets::TOOLS, Accounting),
@@ -417,6 +426,11 @@ mod tests {
         assert!(route_allowed(&no_team, &Method::GET, &path("fx")), "public exchange rates, for every area's forms");
         assert!(!route_allowed(&no_team, &Method::GET, &path("fx-settings")), "the provider is a setting");
         assert!(!route_allowed(&no_team, &Method::POST, &path("fx-settings/test")));
+        let view_files = limits_of(&[(Area::Files, Level::View), (Area::Purchases, Level::View)]);
+        assert!(route_allowed(&view_files, &Method::GET, &path("files/x/content")));
+        assert!(!route_allowed(&view_files, &Method::POST, &path("files")), "uploading needs full");
+        assert!(!route_allowed(&limits_of(&[(Area::Purchases, Level::None)]), &Method::POST, &path("files/x/expense")));
+        assert!(route_allowed(&limits_of(&[(Area::Files, Level::None)]), &Method::GET, &path("notifications")));
     }
 
     #[test]
@@ -455,7 +469,7 @@ mod tests {
         for k in crate::revisions::KINDS {
             assert!(kind_area(k).is_some(), "history kind {k} has no area");
         }
-        for k in ["customer", "invoice", "expense", "document", "deal", "note", "task", "contract"] {
+        for k in ["customer", "invoice", "expense", "document", "deal", "note", "task", "contract", "file", "folder"] {
             assert!(kind_area(k).is_some(), "trash kind {k} has no area");
         }
     }

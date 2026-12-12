@@ -136,6 +136,11 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 - A **document inbox**: upload photos (straight from the phone camera) or PDFs of receipts and supplier
   invoices. Photos are read on the device, or by your AI provider. You review them and save them as
   expenses, with the original attached.
+- **Files** for the company's documents: folders limited to an area or to named people, versions, tags,
+  search, links to customers, invoices, expenses, employees, projects, deals and contracts (shown on the
+  record), retention per folder (5, 7, 10 or 15 years) that blocks deletion, encrypted share links with
+  expiry and password, simple e-signature requests with a signed copy and audit trail, and document
+  requests with deadlines and reminders ([details](docs/FILES.md)).
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
   approval freezes a snapshot; *Mark as filed* locks the period. Excel (XLSX), JSON and CSV exports.
@@ -589,6 +594,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/claims.rs                       employee expense claims: receipts, approval, reimbursement
   src/inbound.rs                      incoming supplier e-invoices, sealed provider inbox
   src/documents.rs                    document inbox (photos/PDF → expenses)
+  src/files/                          Files: folders, versions, links to records, shares, signatures, requests
   src/items.rs                        catalogue, stock, moving-average cost
   src/inventory.rs                    locations, transfers, stock counts, reorder points, valuation report
   src/pos.rs                          point of sale: register sessions, sales, refunds, X/Z reports
@@ -678,6 +684,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] CRM with pipeline, contracts and bank response packs; AI campaigns by email and AI phone calls
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
+- [x] Files: folders with access and retention, versions, share links, simple e-signatures, document requests
 - [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API

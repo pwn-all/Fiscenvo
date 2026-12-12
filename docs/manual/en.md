@@ -975,8 +975,8 @@ document corrects the books.
 
 ### 9.4 The trash
 
-Deleting a customer, a draft invoice, an expense, an uploaded document, or a CRM record (deal, note,
-task, contract) moves it to **Trash**. It stays there for 30 days and can be restored with **Restore**.
+Deleting a customer, a draft invoice, an expense, an uploaded document, a CRM record (deal, note,
+task, contract) or a file or an empty folder in **Files** moves it to **Trash**. It stays there for 30 days and can be restored with **Restore**.
 After 30 days it is deleted automatically. There is no "delete forever" button: the 30 days always
 apply.
 
@@ -1186,6 +1186,8 @@ dispute or refund claim is open.
   and expenses in filed periods can never be deleted.
 - Assistant chats are deleted 90 days after the last message. They are not accounting records.
 - Receipt files stay attached to their expenses for as long as the expense exists.
+- In **Files**, a folder can keep its files for a number of years (12.5): until then they cannot be
+  deleted.
 
 ### 12.3 What you must do
 
@@ -1215,6 +1217,30 @@ All read on 11 December 2026:
 
 The English texts are unofficial translations; the Arabic text is authoritative. Laws change: check
 the current text before you rely on these periods.
+
+### 12.5 Keeping documents in Files
+
+**Files** (top menu) keeps the company's documents: folders, uploads (PDF, images, Word, Excel,
+PowerPoint, CSV, text; 5 MB each), versions, tags, and links to customers and suppliers, invoices,
+expenses, employees, projects, deals and contracts, which show the file on that record. Details:
+[FILES.md](../FILES.md).
+
+- **Who sees a folder**: an owner or admin can limit a folder to members who reach one area (for example
+  payroll) or to named members. Owners and admins always see every folder unless an area closes it to them.
+- **Keep files for**: an owner or admin sets 5, 7, 10 or 15 years (12.1). A file cannot be deleted, or
+  moved to a folder that keeps it for less time, until the end of the year it was added plus those years.
+  The law counts from the end of the tax period: if your financial year or a VAT quarter ends after
+  31 December, choose one more year. Only an owner can shorten the period.
+- **Share by link**: with an expiry, an optional password and a download count; revoke it any time.
+- **Request a signature**: the other person reads the PDF or image, types their name and accepts. A signed
+  copy with an audit trail (time, IP address, the document's fingerprint) is added as the newest version.
+  This is a simple electronic signature (Federal Decree-Law No. 46 of 2021). It suits quotes, NDAs,
+  engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
+  not use it for real estate, personal status matters, cheques, or documents that need a notary or a
+  government registration.
+- **Request a document**: ask a member, a customer or supplier, or anyone with an email address, to upload a
+  document by a deadline. They get an upload link and a reminder two days before; the files arrive in the
+  folder you chose. Requests addressed to you appear in the notification bell.
 
 ---
 
