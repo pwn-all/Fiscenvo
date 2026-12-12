@@ -28,8 +28,11 @@ timesheets suggest overtime pay and unpaid days to payroll.
   same way.
 - **Linking.** An admin links each employee to the member who clocks as them in **Time → Setup →
   People**. A member is linked to at most one employee of a company. Employees come from Payroll.
+  - The link also decides whose HR record a member's self-service (`people/me`) shows, so changing it
+    needs the People area as well (`403 area_restricted` otherwise).
 - **Nobody decides on their own time.** Only the owner may approve or correct their own requests,
-  corrections, leave or timesheet. This is the same rule as for expense claims.
+  corrections, leave or timesheet, or change their own profile (schedule, probation, exemption, leave
+  adjustment, link: `409 own_request`). This is the same rule as for expense claims.
 - **Managers are the owner and admins.** There is no separate team-lead role.
 
 ## Access area
@@ -115,7 +118,10 @@ warns instead of refusing in these cases:
   - **Clocking out** of a forgotten shift is refused (`409 forgotten`).
   - **Clocking in** closes the forgotten shift at its planned end (never before its last punch), marked
     `auto`, and opens the new one. The day shows **No clock-out** and counts to the planned end until a
-    correction is approved.
+    correction is approved. It is not counted absent.
+  - **A planned end too far away.** When the planned end is more than 16 hours after the clock-in (a
+    clock-in after midnight on a night-shift day: that day's plan ends the next morning), the shift
+    counts only to its last punch until corrected, so no phantom overtime is paid.
 - **Corrections.**
   - **By the employee.** They propose the times of a past shift, or of a day they forgot to clock, with
     a reason. Nothing changes until a manager approves (`pending` until then). A rejected request for a
@@ -125,14 +131,17 @@ warns instead of refusing in these cases:
   - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
     shift. The audit log records the shift and employee ids only (`attendance.corrected`,
     `attendance.request_approved`, …).
+- **No overlapping shifts.** A shift added, corrected, asked for or approved that covers time another
+  shift of the employee already covers (that day, or a night shift of the day before or after) is
+  refused (`422 punches: overlap`). Should two overlap anyway, a day counts their common time once.
 
 ## Leave
 
 | Kind | Pay | Source |
 | ---- | --- | ------ |
 | `annual` | Full | Decree-Law 33/2021 Art. 29 |
-| `sick` | 15 days full, 30 half, the rest unpaid, 90 days a service year; unpaid during probation | Art. 31(2)–(3) |
-| `maternity` | 45 days full, 15 half; further leave unpaid | Art. 30(1)–(2) |
+| `sick` | After probation: 15 days full, 30 half, the rest unpaid, 90 days a service year; unpaid during probation | Art. 31(2)–(3) |
+| `maternity` | 45 days full, 15 half, counted through one unbroken leave; further leave unpaid | Art. 30(1)–(2) |
 | `parental` | Full (5 working days within 6 months of the birth) | Art. 32 |
 | `bereavement` | Full (5 days for a spouse, 3 for close family) | Art. 32 |
 | `study` | Full (10 working days a year after 2 years, at the employer's discretion) | Art. 32(2) |
@@ -144,8 +153,8 @@ warns instead of refusing in these cases:
   over from the 1980 law). Record it as `other` or `unpaid`, as agreed.
 - **Requests.** An employee requests leave, and a manager approves or rejects it. A manager can also
   record leave directly, for example a sick day phoned in.
-- **Refusals.** Overlapping leave is refused (`422 from: overlap`), and so is leave in a month with an
-  approved timesheet.
+- **Refusals.** Overlapping leave is refused (`422 from: overlap`, checked under a lock on the employee,
+  so two requests sent at once never both pass), and so is leave in a month with an approved timesheet.
 - **On the calendar.** Approved leave fills the attendance calendar and is never counted as absence.
   A public holiday inside a leave stays a holiday.
 - **Annual leave balance** (Art. 29(1)), as of today:
@@ -169,7 +178,10 @@ warns instead of refusing in these cases:
 - **Sick leave.**
   - Sick leave counts per service year, from the joining anniversary. The law says "per year" and does
     not define it.
-  - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)).
+  - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)) and do not
+    use up the paid days: the 15 full and 30 half days count from the end of probation (Art. 31(3)).
+- **Maternity leave** (Art. 30(1)) is per birth: its 45 full and 15 half days count through one
+  unbroken leave (adjacent requests continue it), whatever the joining anniversary.
   - The employee is reminded to send the medical report within 3 working days (Art. 31(1)).
   - Unpaid sick leave for misconduct (Executive Regulation Art. 20) is recorded as unpaid leave.
 
@@ -196,6 +208,8 @@ before joining or after leaving are left out.
   - The approval stores the month's figures: they no longer change.
   - Shifts, leave and calendar changes in that month are refused (`409 timesheet_approved`) until it is
     reopened.
+  - The figures are read under the same locks those changes take (the company's settings, then the
+    employee): a change sent while the month is approved is either in the approved figures or refused.
 - **Reopening** is refused while a payroll run uses the timesheet (`409 in_payroll`); take it out of
   the run first.
 - **Late and early minutes are only reported.** They are never deducted automatically: a deduction is a
@@ -248,7 +262,10 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
 - **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again
   replaces them instead of adding twice, and **Take out** reverses them exactly.
 - **Each timesheet goes into one run only.** Earlier months not yet paid are offered too, for companies
-  that pay overtime a month late.
+  that pay overtime a month late. Applying locks every run of the company while the timesheets are
+  claimed, so two runs applied at once never take one timesheet, and reopening it waits.
+- **Imported runs** keep the pay of the payroll system they came from (already net of its unpaid leave):
+  they get no suggestions, and applying is refused (`409 imported_run`). Add attendance in that system.
 - **WPS stays correct.**
   - Overtime is variable income.
   - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.
@@ -295,7 +312,7 @@ employee (`{employee_name}`).
 - **Rotation and backup.** All sealed columns are re-encrypted on key rotation (`attendance::ROTATED`)
   and are in the full backup. A restore keeps a member link only for people the restoring member shares
   a company with.
-- **Records are kept.** An employee with shifts or leave cannot be deleted (`409 employee_has_attendance`);
+- **Records are kept.** An employee with shifts, leave or an approved timesheet cannot be deleted (`409 employee_has_attendance`);
   set the last working day instead. Decree-Law Art. 13(1) requires workers' records to be kept for at
   least two years after the end of service.
 
@@ -310,7 +327,7 @@ months `YYYY-MM`.
 | ------ | ---- | ------------- |
 | GET | `me?month=` | `{ linked: false }`, or `{ linked, employee, now, today: { plan, line, leave }, state, open, remind, month, sheet: { days, totals, status }, shifts, leave, balances, record_network, annual_leave_days }` |
 | POST | `me/punch` | `{ action: in\|break_start\|break_end\|out, note? }` → as `GET me`. `409 already_in`, `not_in`, `forgotten`, `invalid_order`, `not_employed`, `timesheet_approved`; `404 not_linked` |
-| POST | `me/requests` | `{ shift_id? \| date, punches: [{ kind, at }], reason }`: an edit request (closed punches only). `422 punches: required\|invalid_order\|not_chronological\|too_long\|open\|wrong_day\|future`; `409 shift_running` |
+| POST | `me/requests` | `{ shift_id? \| date, punches: [{ kind, at }], reason }`: an edit request (closed punches only). `422 punches: required\|invalid_order\|not_chronological\|too_long\|open\|wrong_day\|future\|overlap`; `409 shift_running` |
 | POST | `me/leave` | `{ kind, from, to?, note? }` → `201`, pending. `422 kind\|from: overlap\|not_employed`, `to: out_of_range` |
 | DELETE | `me/leave/:id` | Cancels a pending request |
 
@@ -319,16 +336,17 @@ months `YYYY-MM`.
 | Method | Path | Body / result |
 | ------ | ---- | ------------- |
 | GET, PUT | `settings` | `{ version, policy: { grace_minutes, annual_leave_days, record_network, rates: { overtime, night, rest_day, holiday, basis, pay_rest_days } }, schedules, exceptions }`; GET adds `people` and `minimum`. `409 changed` on a stale version |
-| PUT | `people/:employee_id` | `{ user_id, schedule_id, probation_end, overtime_exempt, annual_adjustment }`. `422 user_id: not_member\|linked_elsewhere` |
+| PUT | `people/:employee_id` | `{ user_id, schedule_id, probation_end, overtime_exempt, annual_adjustment }`. `422 user_id: not_member\|linked_elsewhere`; `409 own_request`; `403 area_restricted` to change `user_id` without the People area |
 | GET | `holidays?year=` | Suggested public holidays `{ kind, name, from, to, moon }` |
 | GET | `team` | Today: `people` (state, since, line, plan), `requests` (edit requests), `leave` (pending) |
-| POST | `shifts` | `{ employee_id, date, punches, reason }` → `201` |
-| PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes |
-| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ comment? }` (required to reject) → as `team` |
+| POST | `shifts` | `{ employee_id, date, punches, reason }` → `201`. `422 punches: overlap` |
+| PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes. `422 punches: overlap` |
+| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ comment? }` (required to reject) → as `team`. Approving: `422 punches: overlap` |
 | GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave |
 | POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` |
 | DELETE | `leave/:id` | Cancels pending or approved leave |
 | GET | `timesheets?month=` | `{ month, closed, employees: [{ employee_id, name, department, totals, status }] }` |
+| GET | `timesheets/approved` | `{ timesheets: [{ id, employee_id, name, month }] }`: the latest 200 approved, newest first (the rule tester's list) |
 | GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, leave, balances }` |
 | POST | `timesheets/:employee_id/approve`, `…/reopen` | `{ month }`. `409 period_open`, `unresolved`, `already_approved`, `in_payroll` |
 | GET | `report?from=&to=&format=json\|csv\|xlsx` | See above |
@@ -337,7 +355,7 @@ months `YYYY-MM`.
 
 | Method | Path | Body / result |
 | ------ | ---- | ------------- |
-| POST | `/payroll/runs/:id/attendance` | `{ employee_ids, remove? }` on a draft run → the run, with `attendance` suggestions and each line's applied `attendance` |
+| POST | `/payroll/runs/:id/attendance` | `{ employee_ids, remove? }` on a draft run → the run, with `attendance` suggestions and each line's applied `attendance`. `409 not_draft`, `imported_run` |
 
 **Assistant and MCP tools** (owner and admin):
 - `get_attendance_today`: who is in, and the requests waiting;

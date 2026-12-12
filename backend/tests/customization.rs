@@ -603,3 +603,155 @@ async fn automation_rules() {
     assert_eq!(list["rules"].as_array().unwrap().len(), 4);
     assert_eq!(ceo.call("DELETE", &url(&format!("automation-rules/{rule_b}")), None).await.0, StatusCode::NO_CONTENT);
 }
+
+/// Rules act with the saver's access to everything they read and change (a deal's stage, stock levels, a
+/// folder's files), never lose a tag, reach every record of a daily rule in turn, run once a day though
+/// edited, assign deals only to members; an issued invoice's later printed field never locks its other fields.
+#[tokio::test]
+async fn automation_rule_integrity() {
+    let Some((db, app, inbox)) = setup().await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let (mut ceo, base, cid, me) = owner(&app, &inbox).await;
+    let (mut admin, admin_id) = member(&app, &mut ceo, &base, &inbox, "admin").await;
+    let (_, acct_id) = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    let url = |p: &str| format!("{base}/{p}");
+    let fields = json!([{ "key": "tags", "record": "customer", "label": "Tags", "type": "multi_choice", "options": ["VIP", "Export"] }]);
+    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    let budget = format!("automation-runs:{cid}");
+    let reset = || async {
+        sqlx::query("DELETE FROM rate_limits WHERE key = $1").bind(&budget).execute(&db).await.unwrap();
+    };
+    let logged = |rule: &str| {
+        let rule: uuid::Uuid = rule.parse().unwrap();
+        let db = db.clone();
+        async move {
+            sqlx::query_as::<_, (Option<uuid::Uuid>, String, Option<String>)>(
+                "SELECT record_id, status, error FROM automation_runs WHERE rule_id = $1 ORDER BY created_at",
+            )
+            .bind(rule)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let rid = |v: &Value| v["id"].as_str().unwrap().to_string();
+
+    // --- A deal's stage needs CRM write when the rule runs, not only when it was saved -------------------
+    let stage = json!({ "name": "Qualify", "object": "deal", "event": "created",
+                        "actions": [{ "kind": "set_field", "field": "stage", "value": "qualified" }] });
+    let stage_rule = rid(&admin.ok("POST", &url("automation-rules"), Some(stage)).await);
+    let owner_rule = json!({ "name": "To the accountant", "object": "deal", "event": "created",
+                             "actions": [{ "kind": "assign_owner", "member": acct_id }] });
+    let owner_rule = rid(&ceo.ok("POST", &url("automation-rules"), Some(owner_rule)).await);
+    ceo.ok(
+        "PUT",
+        &url(&format!("members/{admin_id}/access")),
+        Some(json!({ "access": { "crm": "view", "inventory": "none" } })),
+    )
+    .await;
+    // The accountant leaves: deals are no longer theirs to own.
+    assert!(ceo.call("DELETE", &url(&format!("members/{acct_id}")), None).await.0.is_success());
+    let deal = rid(&ceo.ok("POST", &url("crm/deals"), Some(json!({ "title": "Fit-out", "value": "1000" }))).await);
+    reset().await;
+    automation(&mut ceo, &base).await;
+    assert_eq!(logged(&stage_rule).await[0].2.as_deref(), Some("access"), "CRM view only");
+    assert_eq!(logged(&owner_rule).await[0].2.as_deref(), Some("invalid_value"), "a departed member");
+    let d = ceo.ok("GET", &url(&format!("crm/deals/{deal}")), None).await;
+    assert!(d["stage"] != "qualified" && d["owner_id"] != acct_id.as_str(), "{d}");
+
+    // --- Stock levels and batches are inventory's ------------------------------------------------------
+    let low = json!({ "name": "Low stock", "object": "item", "event": "below_reorder",
+                      "actions": [{ "kind": "notify", "members": [admin_id], "text": "{name} is low" }] });
+    let (status, err) = admin.call("POST", &url("automation-rules"), Some(low.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    let probe = json!({ "rule": low, "record_id": uuid::Uuid::now_v7() });
+    assert_eq!(admin.call("POST", &url("automation-rules/test"), Some(probe)).await.0, StatusCode::FORBIDDEN);
+    let mut to_admin = low.clone();
+    to_admin["actions"][0]["members"] = json!([admin_id]);
+    let r = ceo.call("POST", &url("automation-rules"), Some(to_admin)).await;
+    assert_eq!(field_err(&r, "actions.0.members").as_deref(), Some("invalid"), "nor told to a member without it");
+
+    // --- Two tags added by one rule: both kept --------------------------------------------------------
+    let tag = json!({ "name": "Tag", "object": "customer", "event": "created",
+                      "conditions": [{ "field": "name", "op": "eq", "value": "Tagged" }],
+                      "actions": [{ "kind": "add_tag", "field": "tags", "value": "VIP" }, { "kind": "add_tag", "field": "tags", "value": "Export" }] });
+    ceo.ok("POST", &url("automation-rules"), Some(tag)).await;
+    let tagged = rid(&ceo.ok("POST", &url("customers"), Some(customer("Tagged", json!({})))).await);
+    automation(&mut ceo, &base).await;
+    let c = ceo.ok("GET", &url(&format!("customers/{tagged}")), None).await;
+    assert_eq!(c["custom_fields"]["tags"], json!(["VIP", "Export"]));
+
+    // --- A daily rule over more records than one run takes: each gets its turn; an edit runs it no twice --
+    let daily = json!({ "name": "Daily", "object": "customer", "event": "daily",
+                        "conditions": [{ "field": "name", "op": "contains", "value": "Bulk" }],
+                        "actions": [{ "kind": "notify", "members": [me], "text": "{name}" }] });
+    let daily_rule = rid(&ceo.ok("POST", &url("automation-rules"), Some(daily.clone())).await);
+    let mut bulk = Vec::new();
+    for i in 1..=51 {
+        bulk.push(rid(&ceo.ok("POST", &url("customers"), Some(customer(&format!("Bulk {i:02}"), json!({})))).await));
+    }
+    reset().await;
+    automation(&mut ceo, &base).await;
+    assert_eq!(logged(&daily_rule).await.len(), 50, "fifty a run");
+    let mut edited = daily.clone();
+    edited["name"] = json!("Daily, renamed");
+    ceo.ok("PUT", &url(&format!("automation-rules/{daily_rule}")), Some(edited)).await;
+    automation(&mut ceo, &base).await;
+    assert_eq!(logged(&daily_rule).await.len(), 50, "already ran today");
+    // The next day: the one left out first.
+    sqlx::query("UPDATE automation_rules SET next_run = current_date WHERE id = $1")
+        .bind(daily_rule.parse::<uuid::Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    reset().await;
+    automation(&mut ceo, &base).await;
+    let runs = logged(&daily_rule).await;
+    let last: uuid::Uuid = bulk[50].parse().unwrap();
+    assert_eq!((runs.len(), runs[50].0), (100, Some(last)), "Bulk 51's turn");
+
+    // --- A file rule run by a visitor who cannot see the folder: the saver's files still count ------------
+    let board = rid(&ceo.ok("POST", &url("files/folders"), Some(json!({ "name": "Board", "members": [me] }))).await);
+    use base64::Engine as _;
+    let csv = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(b"a,b\n1,2\n"));
+    let minutes = rid(&ceo
+        .ok("POST", &url("files"), Some(json!({ "folder_id": board, "filename": "minutes.csv", "file": csv })))
+        .await);
+    let files = json!({ "name": "Files", "object": "file", "event": "daily",
+                        "actions": [{ "kind": "notify", "members": [me], "text": "{name}" }] });
+    let files_rule = rid(&ceo.ok("POST", &url("automation-rules"), Some(files)).await);
+    let (mut viewer, _) = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    reset().await;
+    viewer.ok("POST", &url("automation/run"), None).await;
+    let runs = logged(&files_rule).await;
+    assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [Some(minutes.parse().unwrap())], "{runs:?}");
+
+    // --- An invoice issued before a required printed field existed: its other fields stay editable ---------
+    let cust = rid(&ceo.ok("POST", &url("customers"), Some(customer("Oasis", json!({})))).await);
+    let inv = rid(&ceo.ok("POST", &url("invoices"), Some(invoice(&cust, None, json!({})))).await);
+    ceo.ok("POST", &url(&format!("invoices/{inv}/issue")), None).await;
+    let fields = json!([
+        { "key": "tags", "record": "customer", "label": "Tags", "type": "multi_choice", "options": ["VIP", "Export"] },
+        { "key": "po_ref", "record": "sales", "label": "PO reference", "type": "text", "required": true, "print": true },
+        { "key": "note", "record": "sales", "label": "Note", "type": "text" }
+    ]);
+    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
+    let set = ceo
+        .ok(
+            "PUT",
+            &url(&format!("custom-fields/values/invoice/{inv}")),
+            Some(json!({ "values": { "note": "Call first" } })),
+        )
+        .await;
+    assert_eq!(set["custom_fields"]["note"], "Call first");
+    let r = ceo
+        .call(
+            "PUT",
+            &url(&format!("custom-fields/values/invoice/{inv}")),
+            Some(json!({ "values": { "po_ref": "PO-1" } })),
+        )
+        .await;
+    assert_eq!(field_err(&r, "custom_fields.po_ref").as_deref(), Some("locked"), "still not printed afterwards");
+}

@@ -12,6 +12,9 @@ use crate::validate as v;
 
 /// Gulf Standard Time, all year (no daylight saving): every working day is a UAE calendar day.
 pub const UAE: UtcOffset = time::macros::offset!(+4);
+/// A shift open longer than this was not clocked out: no legal working day is longer (8 normal hours, at
+/// most 2 of overtime, breaks).
+pub const FORGOTTEN_AFTER: Duration = Duration::hours(16);
 
 // ---------------------------------------------------------------------------
 // Schedules and calendar exceptions
@@ -364,8 +367,15 @@ pub struct DayRules {
     pub shifts: bool,
 }
 
-/// A day's figures. `now` ends a running shift; a forgotten one counts to the planned end (never before its
-/// clock-in) and is flagged. Without a clocked break, the schedule's break is taken off a day of more than
+/// Where a forgotten shift is taken to end: the planned end, never before its last punch. A planned end more
+/// than `FORGOTTEN_AFTER` after the clock-in (a clock-in after midnight on a night shift's day plans the next
+/// night) is not that shift's: it ends at its last punch, and a manager corrects it.
+pub fn forgotten_end(plan: &DayPlan, first: OffsetDateTime, last: OffsetDateTime) -> OffsetDateTime {
+    plan.end.filter(|e| *e - first <= FORGOTTEN_AFTER).unwrap_or(last).max(last)
+}
+
+/// A day's figures. `now` ends a running shift; a forgotten one counts to `forgotten_end` and is flagged,
+/// never absent. Overlapping shifts count their common time once. Without a clocked break, the schedule's break is taken off a day of more than
 /// 5 hours worked (Decree-Law Art. 18: no more than 5 consecutive hours without breaks, which are not working
 /// time).
 pub fn day(
@@ -387,11 +397,9 @@ pub fn day(
         ..Default::default()
     };
     for s in shifts {
-        let until = if s.forgotten {
-            let start = s.punches.first().map_or(now, |p| p.at);
-            plan.end.unwrap_or(start).max(start)
-        } else {
-            now
+        let until = match (s.forgotten, s.punches.first(), s.punches.last()) {
+            (true, Some(first), Some(last)) => forgotten_end(plan, first.at, last.at),
+            _ => now,
         };
         ivs.extend(intervals(s.punches, until));
         clocked_breaks += breaks(s.punches);
@@ -399,6 +407,13 @@ pub fn day(
         line.pending |= s.pending;
     }
     ivs.sort();
+    let ivs = ivs.into_iter().fold(Vec::<(OffsetDateTime, OffsetDateTime)>::new(), |mut merged, (a, b)| {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+        merged
+    });
     let span: u32 = ivs.iter().map(|(a, b)| minutes(*b - *a)).sum();
     let auto_break = if clocked_breaks == 0 && span > 5 * 60 { plan.break_minutes.min(span) } else { 0 };
     let worked = span - auto_break;
@@ -430,7 +445,7 @@ pub fn day(
     }
     if plan.kind == "work" && leave.is_none() {
         let past = plan.end.is_some_and(|e| e <= now) || plan.date < now.to_offset(UAE).date();
-        line.absent = worked == 0 && plan.required > 0 && past && !line.pending;
+        line.absent = worked == 0 && plan.required > 0 && past && !line.pending && !line.missing_out;
         if let (Some(start), Some(first)) = (plan.start, ivs.first()) {
             let late = minutes(first.0 - start);
             line.late = if late > rules.grace_minutes { late } else { 0 };
@@ -595,12 +610,11 @@ pub fn service_year(joining: Date, date: Date) -> i32 {
     months_between(joining, date.next_day().expect("a day")) / 12
 }
 
-/// Pay of the `nth` sick day (from 1) in a service year (Decree-Law Art. 31(3)): 15 days full, 30 half, then
-/// unpaid (90 days a year at most); none paid during probation (Art. 31(2)). The law does not say which
-/// "year": the service year is used.
-pub fn sick_pay(nth: u32, probation: bool) -> Pay {
+/// Pay of the `nth` sick day (from 1) after probation in a service year (Decree-Law Art. 31(3)): 15 days
+/// full, 30 half, then unpaid (90 days a year at most). Sick days during probation are unpaid and not counted
+/// here (Art. 31(2)). The law does not say which "year": the service year is used.
+pub fn sick_pay(nth: u32) -> Pay {
     match nth {
-        _ if probation => Pay::Unpaid,
         1..=15 => Pay::Full,
         16..=45 => Pay::Half,
         _ => Pay::Unpaid,
@@ -763,6 +777,36 @@ mod tests {
         assert!(!day(&pl, &[], None, &rules(), datetime!(2027-03-01 09:00 +4)).absent);
     }
 
+    #[test]
+    fn overlapping_shifts_count_once_and_a_forgotten_night_shift_is_not_stretched() {
+        let who = Uuid::now_v7();
+        let later = datetime!(2027-03-10 12:00 +4);
+        let pl = plan(Some(&office()), &[], who, date!(2027 - 03 - 01));
+        let shift = |punches| ShiftIn { punches, forgotten: false, pending: false };
+        let full =
+            [p(PunchKind::In, datetime!(2027-03-01 08:00 +4)), p(PunchKind::Out, datetime!(2027-03-01 17:00 +4))];
+        let l = day(&pl, &[shift(&full), shift(&full)], None, &rules(), later);
+        assert_eq!((l.worked, l.overtime), (480, 0), "the same hours twice are worked once");
+        // 08:00–17:00 and 16:00–18:00: ten hours on site, nine after the schedule's break, one over.
+        let late =
+            [p(PunchKind::In, datetime!(2027-03-01 16:00 +4)), p(PunchKind::Out, datetime!(2027-03-01 18:00 +4))];
+        let l = day(&pl, &[shift(&full), shift(&late)], None, &rules(), later);
+        assert_eq!((l.worked, l.overtime), (540, 60));
+
+        // Nights 22:00–06:00. Clocked in at 00:30 on Tuesday and never out: Tuesday's plan ends on Wednesday
+        // at 06:00, 29.5 hours later, so the shift counts nothing (flagged, not absent) until corrected.
+        let n = || Some(Hours { start: "22:00".into(), end: "06:00".into(), break_minutes: 0 });
+        let nights = Schedule { days: [n(), n(), n(), n(), n(), n(), n()], ..office() };
+        let tuesday = plan(Some(&nights), &[], who, date!(2027 - 03 - 02));
+        let open = [p(PunchKind::In, datetime!(2027-03-02 00:30 +4))];
+        assert_eq!(forgotten_end(&tuesday, open[0].at, open[0].at), open[0].at);
+        let l = day(&tuesday, &[ShiftIn { punches: &open, forgotten: true, pending: false }], None, &rules(), later);
+        assert_eq!((l.worked, l.overtime, l.night, l.missing_out, l.absent), (0, 0, 0, true, false));
+        // Clocked in at 21:50 for the night: the planned end the next morning is still its end.
+        let evening = [p(PunchKind::In, datetime!(2027-03-02 21:50 +4))];
+        assert_eq!(forgotten_end(&tuesday, evening[0].at, evening[0].at), datetime!(2027-03-03 06:00 +4));
+    }
+
     /// Decree-Law Art. 19 applied to a basic wage of AED 6,000 and an 8-hour day: the hourly wage is
     /// 6,000 / 30 / 8 = 25. Two hours of overtime at +25% are 62.50; two night hours at +50% are 75; a rest day
     /// of 8 hours at +50% is 300; a public holiday of 8 hours at +50% is 300.
@@ -809,9 +853,8 @@ mod tests {
 
     #[test]
     fn sick_and_maternity_pay_tiers() {
-        let tiers: Vec<Pay> = [1, 15, 16, 45, 46, 90].into_iter().map(|n| sick_pay(n, false)).collect();
+        let tiers: Vec<Pay> = [1, 15, 16, 45, 46, 90].into_iter().map(sick_pay).collect();
         assert_eq!(tiers, [Pay::Full, Pay::Full, Pay::Half, Pay::Half, Pay::Unpaid, Pay::Unpaid]);
-        assert_eq!(sick_pay(1, true), Pay::Unpaid, "probation");
         assert_eq!([maternity_pay(45), maternity_pay(46), maternity_pay(60)], [Pay::Full, Pay::Half, Pay::Half]);
     }
 

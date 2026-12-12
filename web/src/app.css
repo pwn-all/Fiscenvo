@@ -111,6 +111,14 @@ html {
 	-webkit-text-size-adjust: 100%;
 	text-size-adjust: 100%;
 	background: var(--bg);
+	/* Scrolling into view (a focused field, an open list) keeps clear of the sticky company bar… */
+	scroll-padding-block-start: calc(80px + env(safe-area-inset-top));
+}
+@media (max-width: 639px) {
+	/* …and of the phone's tab bar with the assistant's button above it. */
+	html {
+		scroll-padding-block-end: calc(156px + env(safe-area-inset-bottom));
+	}
 }
 
 body {

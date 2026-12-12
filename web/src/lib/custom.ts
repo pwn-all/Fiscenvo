@@ -105,6 +105,8 @@ export async function linkOptions(cid: string, target: LinkTarget | ObjectKey): 
 			return map(await rows('people'), 'name');
 		case 'leave':
 			return map(await rows('attendance/leave', 'requests'), 'employee_name', 'name', 'kind');
+		case 'timesheet':
+			return (await rows('attendance/timesheets/approved', 'timesheets')).map((r) => ({ value: String(r.id), label: `${r.name ?? ''} · ${r.month}` }));
 		case 'applicant':
 			return map(await rows('recruitment/applicants'), 'name');
 		case 'payment_batch':

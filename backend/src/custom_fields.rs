@@ -695,7 +695,8 @@ pub async fn record_json(st: &AppState, ctx: &CompanyCtx, o: &Object, id: Uuid) 
     Ok(with_employee(st, ctx, vec![row_json(ctx, o, &r)?]).await?.remove(0))
 }
 
-/// Every live record of an object, as `record_json` (scheduled rules); files only in folders this member sees.
+/// Every live record of an object, as `record_json` (scheduled rules, which check each file's folder against
+/// the rule's saver: `visible`).
 pub async fn all_json(st: &AppState, ctx: &CompanyCtx, o: &Object) -> AppResult<Vec<Value>> {
     match o.key {
         "invoice" => {
@@ -726,14 +727,18 @@ pub async fn all_json(st: &AppState, ctx: &CompanyCtx, o: &Object) -> AppResult<
 }
 
 /// Sets some values of a record (`null` clears one) and, on a deal, its owner (`owner`): the write path of
-/// issued invoices, the assistant and automation rules. `chain`: the rules whose actions led here (the
-/// automation loop guard). Values printed on an issued invoice cannot change (`locked`).
+/// issued invoices, the assistant and automation rules. `add`: each value is added to the list stored, read
+/// under the row lock (a rule's `add_tag`: tags added meanwhile are kept). `chain`: the rules whose actions
+/// led here (the automation loop guard). Values printed on an issued invoice cannot change (`locked`); one
+/// absent when it was issued is not required either.
+#[allow(clippy::too_many_arguments)]
 pub async fn set_values(
     st: &AppState,
     ctx: &CompanyCtx,
     o: &Object,
     id: Uuid,
     patch: &Map<String, Value>,
+    add: bool,
     owner: Option<Uuid>,
     chain: &[Uuid],
 ) -> AppResult<Values> {
@@ -745,7 +750,7 @@ pub async fn set_values(
     if !visible(st, ctx, o, id, true).await? {
         return Err(crate::access::restricted());
     }
-    let defs = load(st, ctx).await?;
+    let mut defs = load(st, ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT data, {} AS meta FROM {} WHERE id = $1 AND company_id = $2{} FOR NO KEY UPDATE",
@@ -763,16 +768,27 @@ pub async fn set_values(
     let old = values_of(&before);
     let mut values = old.clone();
     for (k, v) in patch {
-        if v.is_null() {
+        if add {
+            let list = values.entry(k.clone()).or_insert_with(|| json!([]));
+            if let Some(items) = list.as_array_mut().filter(|items| !items.contains(v)) {
+                items.push(v.clone());
+            }
+        } else if v.is_null() {
             values.remove(k);
         } else {
             values.insert(k.clone(), v.clone());
         }
     }
+    let issued = o.key == "invoice" && meta["status"] == "issued";
+    if issued {
+        for f in defs.fields.iter_mut().filter(|f| f.print && !old.contains_key(&f.key)) {
+            f.required = false;
+        }
+    }
     let mut e = apply(&defs, o.record, &mut values, &Mode::Update(&old));
     check_links(st, ctx, &defs, o.record, &values, &mut e).await?;
     let keys = changed(&old, &values);
-    if o.key == "invoice" && meta["status"] == "issued" {
+    if issued {
         for k in keys.iter().filter(|k| defs.field(o.record, k).is_some_and(|f| f.print)) {
             e.add(format!("custom_fields.{k}"), "locked");
         }
@@ -926,7 +942,7 @@ async fn put_values(
     Input(req): Input<ValuesIn>,
 ) -> AppResult<Json<Value>> {
     let o = object_of(&object).ok_or_else(AppError::not_found)?;
-    let values = set_values(&st, &ctx, o, id, &req.values, None, &[]).await?;
+    let values = set_values(&st, &ctx, o, id, &req.values, false, None, &[]).await?;
     Ok(Json(json!({ "custom_fields": values })))
 }
 
@@ -982,7 +998,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| AppError::field("id", "invalid"))?;
                 let patch = input["values"].as_object().cloned().unwrap_or_default();
-                let values = set_values(st, ctx, o, id, &patch, None, &[]).await?;
+                let values = set_values(st, ctx, o, id, &patch, false, None, &[]).await?;
                 let action = ChatAction {
                     tool: name.into(),
                     ok: true,

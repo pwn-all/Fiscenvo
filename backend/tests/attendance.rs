@@ -533,3 +533,229 @@ async fn time_and_attendance_end_to_end() {
     );
     assert_eq!(omar.call("GET", &format!("{att}/team"), None).await.0, StatusCode::FORBIDDEN);
 }
+
+/// Who may change an employee's attendance profile and link, overlapping shifts and leave refused (also when
+/// sent at once), leave pay tiers by the law's own count, approval and edits serialised per employee, one
+/// timesheet in one payroll run, imported runs left alone, and records kept.
+#[tokio::test]
+async fn attendance_integrity() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let ceo_email = format!("ceo2-{run}@time.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &ceo_email, pw).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let att = format!("{base}/attendance");
+    let mut members = Vec::new();
+    for (name, role) in [("Sara", "admin"), ("Omar", "accountant")] {
+        let email = format!("{}2-{run}@time.ae", name.to_lowercase());
+        let invite =
+            ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, pw).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        members.push(b);
+    }
+    let [mut sara, mut omar] = members.try_into().ok().unwrap();
+    let users = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let user = |name: &str| {
+        users["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"].clone()
+    };
+    let mut staff = std::collections::HashMap::new();
+    for (name, person, joining) in [
+        ("Sara", "2001", "2024-01-01"),
+        ("Karim", "2002", "2024-01-01"),
+        ("Mona", "2003", "2024-12-10"),
+        ("Lina", "2004", "2026-01-01"),
+        ("Dina", "2005", "2024-01-01"),
+    ] {
+        let e = ceo.ok("POST", &format!("{base}/employees"), Some(employee(name, person, joining, None))).await;
+        staff.insert(name, id(&e));
+    }
+    let (e_sara, e_karim, e_mona, e_lina, e_dina) =
+        (&staff["Sara"], &staff["Karim"], &staff["Mona"], &staff["Lina"], &staff["Dina"]);
+    let hours = json!({ "start": "08:00", "end": "17:00", "break_minutes": 60 });
+    ceo.ok(
+        "PUT",
+        &format!("{att}/settings"),
+        Some(json!({ "version": null, "policy": { "annual_leave_days": "calendar" }, "exceptions": [],
+                     "schedules": [{ "name": "Office", "days": [hours, hours, hours, hours, hours, null, null] }] })),
+    )
+    .await;
+    let person = |user: Value, extra: Value| {
+        let mut b = json!({ "user_id": user, "overtime_exempt": false, "annual_adjustment": "0" });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    ceo.ok("PUT", &format!("{att}/people/{e_sara}"), Some(person(user("Sara"), json!({})))).await;
+
+    // --- The profile and the link: never one's own, and the link needs People --------------------------
+    ceo.ok(
+        "PUT",
+        &format!("{base}/members/{}/access", user("Sara").as_str().unwrap()),
+        Some(json!({ "access": { "people": "none" } })),
+    )
+    .await;
+    let (status, err) = sara.call("PUT", &format!("{att}/people/{e_sara}"), Some(person(Value::Null, json!({})))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")), "no unlinking oneself");
+    let (status, err) = sara
+        .call(
+            "PUT",
+            &format!("{att}/people/{e_sara}"),
+            Some(person(user("Sara"), json!({ "annual_adjustment": "30" }))),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_request")), "nor one's own leave");
+    let (status, err) =
+        sara.call("PUT", &format!("{att}/people/{e_karim}"), Some(person(user("Omar"), json!({})))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("area_restricted")),
+        "the link opens the HR record (people/me)"
+    );
+    sara.ok("PUT", &format!("{att}/people/{e_karim}"), Some(person(Value::Null, json!({ "overtime_exempt": true }))))
+        .await;
+    sara.ok("PUT", &format!("{att}/people/{e_karim}"), Some(person(Value::Null, json!({})))).await;
+    // Deciding is checked before anything is read: no 404 that tells a record exists.
+    let nobody = uuid::Uuid::now_v7();
+    for path in [format!("{att}/shifts/{nobody}/approve"), format!("{att}/leave/{nobody}/approve")] {
+        assert_eq!(omar.call("POST", &path, Some(json!({}))).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // --- Overlapping shifts are refused, the day before and after included ------------------------------
+    let shift = |date: &str, punches: Value| json!({ "employee_id": e_karim, "date": date, "punches": punches, "reason": "Paper timesheet" });
+    let span = |a: &str, b: &str| json!([{ "kind": "in", "at": a }, { "kind": "out", "at": b }]);
+    ceo.ok("POST", &format!("{att}/shifts"), Some(shift("2026-11-02", day("2026-11-02", "08:00", "17:00", None))))
+        .await;
+    let (status, err) = ceo
+        .call("POST", &format!("{att}/shifts"), Some(shift("2026-11-02", day("2026-11-02", "12:00", "18:00", None))))
+        .await;
+    assert_eq!((status, err["fields"]["punches"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("overlap")));
+    let night = span(&at("2026-11-03", "22:00"), &at("2026-11-04", "06:00"));
+    ceo.ok("POST", &format!("{att}/shifts"), Some(shift("2026-11-03", night))).await;
+    let early = span(&at("2026-11-04", "05:00"), &at("2026-11-04", "09:00"));
+    assert_eq!(
+        ceo.call("POST", &format!("{att}/shifts"), Some(shift("2026-11-04", early))).await.1["fields"]["punches"],
+        "overlap",
+        "the night shift of the day before"
+    );
+    ceo.ok("POST", &format!("{att}/shifts"), Some(shift("2026-11-04", day("2026-11-04", "06:00", "10:00", None))))
+        .await;
+
+    // --- Two overlapping leave requests at once: one is refused ------------------------------------------
+    let leave =
+        |e: &str, kind: &str, from: &str, to: &str| json!({ "employee_id": e, "kind": kind, "from": from, "to": to });
+    let leave_path = format!("{att}/leave");
+    let (a, b) = tokio::join!(
+        ceo.call("POST", &leave_path, Some(leave(e_karim, "annual", "2026-11-16", "2026-11-17"))),
+        sara.call("POST", &leave_path, Some(leave(e_karim, "annual", "2026-11-17", "2026-11-18"))),
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY], "{a:?} {b:?}");
+
+    // --- Leave pay: maternity counts one leave across the joining anniversary (Art. 30(1)); sick days in
+    // probation are unpaid and leave the paid ones whole (Art. 31(2)–(3)) ------------------------------------
+    ceo.ok("POST", &format!("{att}/leave"), Some(leave(e_mona, "maternity", "2026-11-01", "2026-12-30"))).await;
+    let dec = ceo.ok("GET", &format!("{att}/timesheets/{e_mona}?month=2026-12"), None).await["sheet"]["totals"].clone();
+    assert_eq!(
+        (dec["paid_leave_days"].as_u64(), dec["half_pay_days"].as_u64()),
+        (Some(15), Some(15)),
+        "days 31–45 full, 46–60 half, though the anniversary is on 10 December: {dec}"
+    );
+    ceo.ok(
+        "PUT",
+        &format!("{att}/people/{e_lina}"),
+        Some(person(Value::Null, json!({ "probation_end": "2026-10-31" }))),
+    )
+    .await;
+    ceo.ok("POST", &format!("{att}/leave"), Some(leave(e_lina, "sick", "2026-10-27", "2026-10-31"))).await;
+    ceo.ok("POST", &format!("{att}/leave"), Some(leave(e_lina, "sick", "2026-11-02", "2026-11-16"))).await;
+    let oct = ceo.ok("GET", &format!("{att}/timesheets/{e_lina}?month=2026-10"), None).await["sheet"]["totals"].clone();
+    let nov = ceo.ok("GET", &format!("{att}/timesheets/{e_lina}?month=2026-11"), None).await["sheet"]["totals"].clone();
+    assert_eq!(oct["unpaid_leave_days"], 5, "{oct}");
+    assert_eq!((nov["paid_leave_days"].as_u64(), nov["half_pay_days"].as_u64()), (Some(15), Some(0)), "{nov}");
+
+    // --- Approving a month while a shift in it is added: the approval holds the shift or refuses it -------
+    let (approve_path, shifts_path) = (format!("{att}/timesheets/{e_karim}/approve"), format!("{att}/shifts"));
+    let (approved, added) = tokio::join!(
+        ceo.call("POST", &approve_path, Some(json!({ "month": "2026-10" }))),
+        sara.call("POST", &shifts_path, Some(shift("2026-10-05", day("2026-10-05", "08:00", "17:00", None)))),
+    );
+    assert_eq!(approved.0, StatusCode::OK, "{approved:?}");
+    let worked = approved.1["sheet"]["totals"]["worked"].as_u64();
+    match added.0 {
+        StatusCode::CREATED => assert_eq!(worked, Some(480), "the shift added is in the approved month"),
+        _ => assert_eq!((added.1["error"].as_str(), worked), (Some("timesheet_approved"), Some(0)), "{added:?}"),
+    }
+
+    // --- Records kept: a month approved with nothing but absences keeps the employee ----------------------
+    ceo.ok("POST", &format!("{att}/timesheets/{e_dina}/approve"), Some(json!({ "month": "2026-10" }))).await;
+    let (status, err) = ceo.call("DELETE", &format!("{base}/employees/{e_dina}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("employee_has_attendance")));
+    // The rule tester's list of approved timesheets.
+    let list = ceo.ok("GET", &format!("{att}/timesheets/approved"), None).await["timesheets"].clone();
+    let dina = list.as_array().unwrap().iter().find(|t| t["employee_id"] == e_dina.as_str()).unwrap();
+    assert_eq!((dina["name"].as_str(), dina["month"].as_str()), (Some("Dina"), Some("2026-10")));
+    assert_eq!(omar.call("GET", &format!("{att}/timesheets/approved"), None).await.0, StatusCode::FORBIDDEN);
+
+    // --- One timesheet, two draft runs, applied at once: one run takes it --------------------------------
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "330894", "routing_code": "203526101" })),
+    )
+    .await;
+    let oct_run = id(&ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-10" }))).await);
+    let nov_run = id(&ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-11" }))).await);
+    let apply = json!({ "employee_ids": [e_karim] });
+    let paths = [&oct_run, &nov_run].map(|r| format!("{base}/payroll/runs/{r}/attendance"));
+    let (a, b) = tokio::join!(
+        ceo.call("POST", &paths[0], Some(apply.clone())),
+        sara.call("POST", &paths[1], Some(apply.clone())),
+    );
+    assert!(a.0.is_success() && b.0.is_success(), "{a:?} {b:?}");
+    let sheet_id =
+        list.as_array().unwrap().iter().find(|t| t["employee_id"] == e_karim.as_str()).unwrap()["id"].clone();
+    let mut takers = 0;
+    for r in [&oct_run, &nov_run] {
+        let run = ceo.ok("GET", &format!("{base}/payroll/runs/{r}"), None).await;
+        let karim =
+            run["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == e_karim.as_str()).unwrap().clone();
+        takers += usize::from(karim["attendance"]["timesheets"].as_array().is_some_and(|t| t.contains(&sheet_id)));
+    }
+    assert_eq!(takers, 1, "never paid twice");
+
+    // --- An imported run keeps the external system's pay: attendance is not added to it -----------------
+    let row = json!({ "person_id": "2002", "basic": "6000", "housing": "3000", "net": "9000" });
+    let imported = ceo
+        .ok("POST", &format!("{base}/payroll/import"), Some(json!({ "month": "2026-12", "rows": [row] })))
+        .await["run"]
+        .clone();
+    assert!(imported.get("attendance").is_none(), "no suggestions offered: {imported}");
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/payroll/runs/{}/attendance", id(&imported)), Some(apply)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported_run")));
+}
