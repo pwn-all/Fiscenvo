@@ -68,6 +68,8 @@ pub struct Config {
     pub migrate: crate::migrate::MigrateConfig,
     /// Plugins: `PLUGINS`, `PLUGIN_TRUSTED_KEYS`, `PLUGIN_REVOKED`, `PLUGIN_KEY` (docs/PLUGINS.md).
     pub plugins: crate::plugins::PluginConfig,
+    /// Local mode: the data folder of this install (`local.rs`); `None` on a server.
+    pub local: Option<PathBuf>,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -90,6 +92,11 @@ fn flag(name: &str, default: bool) -> bool {
 
 impl Config {
     pub fn from_env() -> Self {
+        Self::with_database(std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
+    }
+
+    /// The environment's configuration with this database (local mode runs its own).
+    pub fn with_database(database_url: String) -> Self {
         let ip_binding = match var("SESSION_IP_BINDING", "subnet").as_str() {
             "strict" => IpBinding::Strict,
             "off" => IpBinding::Off,
@@ -102,7 +109,7 @@ impl Config {
             other => panic!("DATA_RESIDENCY must be off or ae (got {other})"),
         };
         let cfg = Self {
-            database_url: std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            database_url,
             bind: var("BIND_ADDR", "0.0.0.0:8080").parse().expect("BIND_ADDR must be host:port"),
             web_dir: var("WEB_DIR", "../web/build").into(),
             cookie_secure: flag("COOKIE_SECURE", true),
@@ -141,6 +148,7 @@ impl Config {
             webhooks: crate::webhooks::WebhookConfig::from_env(),
             migrate: crate::migrate::MigrateConfig::from_env(),
             plugins: crate::plugins::PluginConfig::from_env(),
+            local: None,
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -226,8 +234,15 @@ impl Config {
         format!("security posture: TLS checks {transport}; database {db}; data residency {residency}")
     }
 
+    /// `Secure` and the `__Host-` prefix on the session cookie. Local mode on plain http://localhost goes
+    /// without: Safari drops `Secure` cookies there (Chrome and Firefox keep them), and the traffic never
+    /// leaves this computer. Servers and local mode behind https keep both (docs/OPERATIONS.md "Local mode").
+    pub fn secure_cookie(&self) -> bool {
+        self.cookie_secure && !(self.local.is_some() && self.public_url.starts_with("http://"))
+    }
+
     pub fn cookie_name(&self) -> &'static str {
-        if self.cookie_secure { "__Host-einv_sid" } else { "einv_sid" }
+        if self.secure_cookie() { "__Host-einv_sid" } else { "einv_sid" }
     }
 }
 
@@ -252,10 +267,10 @@ fn db_secure(url: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn cfg() -> Config {
+    pub(crate) fn cfg() -> Config {
         Config {
             database_url: "postgres://u:p@localhost/db".into(),
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -288,7 +303,22 @@ mod tests {
             webhooks: Default::default(),
             migrate: Default::default(),
             plugins: Default::default(),
+            local: None,
         }
+    }
+
+    #[test]
+    fn only_local_mode_on_plain_localhost_drops_the_secure_cookie() {
+        assert!(cfg().secure_cookie());
+        assert_eq!(cfg().cookie_name(), "__Host-einv_sid");
+        let dev = Config { public_url: "http://localhost:8080".into(), ..cfg() };
+        assert!(dev.secure_cookie(), "a server on localhost keeps it");
+        let local = Config { public_url: "http://localhost:23456".into(), local: Some("/data".into()), ..cfg() };
+        assert!(!local.secure_cookie());
+        assert_eq!(local.cookie_name(), "einv_sid");
+        let exposed = Config { public_url: "https://books.example.ae".into(), local: Some("/data".into()), ..cfg() };
+        assert!(exposed.secure_cookie(), "local mode behind https keeps it");
+        assert!(!Config { cookie_secure: false, ..cfg() }.secure_cookie());
     }
 
     #[test]

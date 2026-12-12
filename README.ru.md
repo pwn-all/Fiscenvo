@@ -334,6 +334,9 @@ ASP вы платите напрямую. Готовые адаптеры для
   «официальная сборка» или «сборка сообщества» видны в настройках, `/api/health`, PDF и FAF; релизы
   подписываются без постоянных ключей (Sigstore), и их можно проверить ([релизы](docs/RELEASES.md),
   [руководство](docs/manual/en.md), [хостинг в ОАЭ](docs/HOSTING.md)).
+- **Один файл для Windows, macOS и Linux**: Fiscenvo на вашем компьютере с собственным PostgreSQL, доступный
+  только с этого компьютера, пока вы не откроете его для своей сети (https с собственным сертификатом
+  установки) или для интернета за вашим https-туннелем ([скачать и запустить](#скачать-и-запустить)).
 - **Акцизный налог ОАЭ** для импортёров, производителей, накопителей запасов и операторов
   специальных зон: подакцизные товары со ставками 2026 года (шкала по сахару для сладких напитков,
   минимальные цены на табак), специальные зоны с отсрочкой уплаты, импорт, производство, выпуск и вычеты
@@ -402,6 +405,24 @@ ASP вы платите напрямую. Готовые адаптеры для
 <p align="center">
   <img src="docs/screenshots/import-mapping.png" width="64%" alt="Импорт из CSV Zoho Books с сопоставлением столбцов">
 </p>
+
+## Скачать и запустить
+
+Fiscenvo работает и на вашем компьютере, без Docker и сервера: скачайте файл для своей системы из
+[релизов](https://github.com/pwn-all/Fiscenvo/releases) (Windows, macOS на Apple silicon или Intel, Linux
+x86_64 или ARM64), распакуйте и дважды щёлкните `fiscenvo`. Он запускает собственный PostgreSQL и открывается
+в браузере по адресу `http://localhost:<порт>`; чтобы остановить, закройте окно или нажмите Ctrl+C. Первая
+публичная сборка, `0.1.0-beta.1`, — бета-версия.
+
+- Программы пока не подписаны сертификатами Apple и Microsoft: в macOS выберите **Всё равно открыть** в
+  Системных настройках → Конфиденциальность и безопасность, в Windows — **Подробнее → Выполнить в любом
+  случае**. Сначала сверьте загрузку с подписанными контрольными суммами ([как](docs/RELEASES.md#downloads)).
+- Открыть его можно только с этого компьютера, пока вы не решите иначе в Настройки → Предпочтения → **Кто может
+  открыть Fiscenvo**: другие устройства в вашей сети (https с собственным сертификатом установки) или интернет
+  на вашем домене (за вашим https-туннелем или прокси).
+- Данные хранятся в папке данных приложений вашего пользователя. **Резервные копии — ваша забота**: копируйте
+  эту папку, пока Fiscenvo остановлен, и скачивайте резервную копию каждой компании (Настройки → Импорт /
+  экспорт) ([подробнее](docs/OPERATIONS.md#local-mode)).
 
 ## Быстрый старт
 
@@ -677,6 +698,7 @@ cd web && npm run check && npm test
 | [IBM Plex Sans Arabic](https://github.com/google/fonts/tree/main/ofl/ibmplexsansarabic) | Шрифт PDF-счетов, встроен в сервер | SIL OFL 1.1 |
 | [krilla](https://github.com/LaurenzV/krilla) с [rustybuzz](https://github.com/harfbuzz/rustybuzz) и [unicode-bidi](https://github.com/servo/unicode-bidi) | Создание PDF, шейпинг арабского текста и двунаправленный текст | MIT / Apache-2.0 |
 | Артефакты [OpenPeppol PINT AE](https://docs.peppol.eu/poac/ae/) и [OASIS UBL 2.1](https://docs.oasis-open.org/ubl/os-UBL-2.1/) | Валидация в CI (загружаются, но не распространяются) | Условия OpenPeppol / OASIS |
+| [PostgreSQL](https://www.postgresql.org/) в сборках [theseus-rs/postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries) через [postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded) | База данных внутри загружаемых программ (локальный режим) | PostgreSQL License; крейт Apache-2.0 / MIT |
 
 Крейты Rust и npm-пакеты перечислены в `backend/Cargo.lock` и `web/package-lock.json`.
 

@@ -64,6 +64,7 @@ pub fn test_config(url: String) -> Config {
             key: Some(zeroize::Zeroizing::new([9u8; 32])),
             ..Default::default()
         },
+        local: None,
     }
 }
 

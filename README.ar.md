@@ -295,6 +295,9 @@
 - **إصدارات رسمية موقّعة ودليل للمستخدمين والمدققين**: يظهر الإصدار والإيداع ونوع البناء («إصدار رسمي» أو «إصدار مجتمعي»)
   في الإعدادات و`/api/health` وملفات PDF وملف FAF؛ وتُوقَّع الإصدارات دون مفاتيح دائمة (Sigstore) ويمكن التحقق منها
   ([الإصدارات](docs/RELEASES.md)، [الدليل](docs/manual/en.md)، [الاستضافة في الإمارات](docs/HOSTING.md)).
+- **ملف واحد لأنظمة Windows وmacOS وLinux**: Fiscenvo على جهازك مع قاعدة PostgreSQL خاصة به، لا يُفتح إلا من
+  هذا الجهاز إلى أن تفتحه لشبكتك (https بشهادة خاصة بهذا التثبيت) أو للإنترنت خلف نفق https خاص بك
+  ([التنزيل والتشغيل](#التنزيل-والتشغيل)).
 - **الضريبة الانتقائية في الإمارات** للمستوردين والمنتجين والمخزّنين وأمناء مستودعات المناطق المحددة:
   السلع الانتقائية بنسب 2026 (شرائح السكر للمشروبات المحلاة والحد الأدنى لأسعار التبغ)، والمناطق المحددة
   مع تعليق الضريبة، والاستيراد والإنتاج والإفراج والخصومات من حركات المخزون، والإقرار الشهري EX200 مع بنود
@@ -358,6 +361,24 @@
 <p align="center">
   <img src="docs/screenshots/import-mapping.png" width="64%" alt="الاستيراد من ملف CSV من Zoho Books مع ربط الأعمدة">
 </p>
+
+## التنزيل والتشغيل
+
+يعمل Fiscenvo أيضًا على جهازك الخاص، دون Docker أو خادم: نزّل الملف المناسب لنظامك من
+[الإصدارات](https://github.com/pwn-all/Fiscenvo/releases) (Windows، وmacOS على Apple silicon أو Intel، وLinux
+x86_64 أو ARM64)، وفك ضغطه وانقر نقرًا مزدوجًا على `fiscenvo`. يشغّل قاعدة PostgreSQL خاصة به ويفتح في متصفحك
+على العنوان `http://localhost:<port>`؛ أغلق النافذة أو اضغط Ctrl+C لإيقافه. أول إصدار عام، `0.1.0-beta.1`، هو
+إصدار تجريبي.
+
+- البرامج غير موقّعة بعد بشهادات Apple أو Microsoft: في macOS اختر **فتح على أي حال** من إعدادات النظام ←
+  الخصوصية والأمان، وفي Windows اختر **مزيد من المعلومات ← تشغيل على أي حال**. تحقق أولًا من التنزيل مقابل
+  مجاميع التحقق الموقّعة ([الطريقة](docs/RELEASES.md#downloads)).
+- لا يمكن فتحه إلا من هذا الجهاز، إلى أن تختار غير ذلك من الإعدادات ← التفضيلات ← **من يمكنه فتح Fiscenvo**:
+  أجهزة أخرى على شبكتك (https بشهادة خاصة بهذا التثبيت) أو الإنترنت على نطاقك الخاص (خلف نفق أو وكيل https
+  خاص بك).
+- تبقى بياناتك في مجلد بيانات التطبيقات الخاص بمستخدمك. **النسخ الاحتياطي مسؤوليتك**: انسخ هذا المجلد
+  وFiscenvo متوقف، ونزّل نسخة احتياطية لكل شركة (الإعدادات ← استيراد / تصدير)
+  ([التفاصيل](docs/OPERATIONS.md#local-mode)).
 
 ## البدء السريع
 
@@ -617,6 +638,7 @@ cd web && npm run check && npm test
 | [IBM Plex Sans Arabic](https://github.com/google/fonts/tree/main/ofl/ibmplexsansarabic) | خط فواتير PDF، مضمّن في الخادم | SIL OFL 1.1 |
 | [krilla](https://github.com/LaurenzV/krilla) مع [rustybuzz](https://github.com/harfbuzz/rustybuzz) و[unicode-bidi](https://github.com/servo/unicode-bidi) | كتابة ملفات PDF، وتشكيل الحروف العربية، والنص ثنائي الاتجاه | MIT / Apache-2.0 |
 | ملفات [OpenPeppol PINT AE](https://docs.peppol.eu/poac/ae/) و[OASIS UBL 2.1](https://docs.oasis-open.org/ubl/os-UBL-2.1/) | التحقق ضمن CI (تُنزَّل ولا يُعاد توزيعها) | شروط OpenPeppol / OASIS |
+| [PostgreSQL](https://www.postgresql.org/) بإصدارات [theseus-rs/postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries) عبر [postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded) | قاعدة البيانات داخل البرامج القابلة للتنزيل (الوضع المحلي) | PostgreSQL License؛ الحزمة Apache-2.0 / MIT |
 
 حزم Rust (crates) وحزم npm مدرجة في `backend/Cargo.lock` و`web/package-lock.json`.
 

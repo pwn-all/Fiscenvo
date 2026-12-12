@@ -1,0 +1,5 @@
+[env]
+# The PostgreSQL bundled by the `desktop` feature (postgresql_embedded). Pinned: a new major version cannot open
+# the data of the previous one without pg_upgrade. The release workflow checks the archive against
+# backend/postgresql.sha256 before the build.
+POSTGRESQL_VERSION = "=18.7.0"

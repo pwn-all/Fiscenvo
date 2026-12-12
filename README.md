@@ -310,6 +310,9 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly
   (Sigstore) and can be verified ([releases](docs/RELEASES.md), [manual](docs/manual/en.md),
   [hosting in the UAE](docs/HOSTING.md)).
+- **One-file download for Windows, macOS and Linux**: Fiscenvo on your own computer with its own
+  PostgreSQL, on this computer only unless you open it to your network (https with the install's own
+  certificate) or to the internet behind your https tunnel ([download and run](#download-and-run)).
 - **UAE Excise Tax** for importers, producers, stockpilers and designated-zone warehouse keepers: excise
   goods with the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended
   designated zones, imports, production, releases and deductions read from stock, the monthly EX200 return
@@ -376,6 +379,24 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 <p align="center">
   <img src="docs/screenshots/import-mapping.png" width="64%" alt="Import from Zoho Books CSV with column mapping">
 </p>
+
+## Download and run
+
+Fiscenvo also runs on your own computer, without Docker or a server: download the file for your system
+from the [releases](https://github.com/pwn-all/Fiscenvo/releases) (Windows, macOS Apple silicon or Intel,
+Linux x86_64 or ARM64), unpack it and double-click `fiscenvo`. It brings its own PostgreSQL and opens in your
+browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The first public build,
+`0.1.0-beta.1`, is a beta.
+
+- The programs are not code-signed by Apple or Microsoft yet: on macOS choose **Open Anyway** in System
+  Settings → Privacy & Security, on Windows **More info → Run anyway**. Check the download against the signed
+  checksums first ([how](docs/RELEASES.md#downloads)).
+- Only this computer can open it, until you choose otherwise in Settings → Preferences → **Who can open
+  Fiscenvo**: other devices on your network (https with the install's own certificate) or the internet at your
+  own domain (behind your https tunnel or proxy).
+- Your data stays in your user's app-data folder. **Backups are yours to make**: copy that folder while
+  Fiscenvo is stopped and download a backup of each company (Settings → Import / Export)
+  ([details](docs/OPERATIONS.md#local-mode)).
 
 ## Quick start
 
@@ -650,6 +671,7 @@ Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and th
 | [IBM Plex Sans Arabic](https://github.com/google/fonts/tree/main/ofl/ibmplexsansarabic) | Typeface of PDF invoices, embedded in the server | SIL OFL 1.1 |
 | [krilla](https://github.com/LaurenzV/krilla) with [rustybuzz](https://github.com/harfbuzz/rustybuzz) and [unicode-bidi](https://github.com/servo/unicode-bidi) | PDF writing, Arabic shaping and bidirectional text | MIT / Apache-2.0 |
 | [OpenPeppol PINT AE](https://docs.peppol.eu/poac/ae/) artefacts and [OASIS UBL 2.1](https://docs.oasis-open.org/ubl/os-UBL-2.1/) | Validation in CI (downloaded, not redistributed) | OpenPeppol / OASIS terms |
+| [PostgreSQL](https://www.postgresql.org/) builds by [theseus-rs/postgresql-binaries](https://github.com/theseus-rs/postgresql-binaries) via [postgresql_embedded](https://github.com/theseus-rs/postgresql-embedded) | The database inside the downloads (local mode) | PostgreSQL License; crate Apache-2.0 / MIT |
 
 Rust crates and npm packages are listed in `backend/Cargo.lock` and `web/package-lock.json`.
 

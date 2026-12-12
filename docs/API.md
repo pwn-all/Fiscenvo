@@ -688,6 +688,30 @@ in `ae` mode a service is `true` only when its host is in `RESIDENCY_ALLOWED_HOS
 others. Saving a provider that is not allowed (AI, voice, Stripe, an ASP or filing endpoint) fails with
 `422` and the field error `residency_blocked`; calling one fails with `403 residency_blocked`.
 
+## Local mode (Fiscenvo on the user's computer)
+
+Only in local mode ([OPERATIONS.md](OPERATIONS.md#local-mode)); a server answers `404`. Session only: API
+tokens cannot reach them.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/local` (no auth) | – | `{ first_run }`: `true` while the install has no account (the welcome screen) |
+| GET | `/api/local/access` | – | `{ access: "local" \| "network" \| "internet", public_url, url, local_url, can_change, totp, data_dir, network }` |
+| PUT | `/api/local/access` | `{ access, public_url?, password }` | `200 { url }`, then the server restarts at `url` |
+| GET | `/api/local/ca.crt` | – | The install's CA certificate (DER, `application/x-x509-ca-cert`) |
+
+- `can_change` is `true` for the install's first account only; `PUT` answers `403 forbidden` to anyone else.
+  `data_dir` (the data folder's path) is `null` for them.
+- `network`: `{ url, ip_url, page, page_qr_svg, fingerprint }` for other devices on the network: the https
+  address at the computer's name and by IP address, the plain http page with the CA, a QR code of that page,
+  and the CA's SHA-256 fingerprint. Shown to the first account (the CA is made on first use) and to everyone
+  while network access is on; `null` when the computer's name cannot be a network name.
+- `PUT`: `internet` needs `public_url`, an https origin at a domain name (field errors `invalid_url`,
+  `https_required`, `domain_required`); `network` fails with the field error `no_network_name` when the
+  computer's name is unusable. Changing the address needs the authenticator app on the account
+  (`409 totp_first`: passkeys only work at the address they were made for), then the password (field error
+  `password: invalid`). Audited as `install.access_changed` with `{ access }` only.
+
 ## Password reset by email
 
 | Method | Path | Body | Response |

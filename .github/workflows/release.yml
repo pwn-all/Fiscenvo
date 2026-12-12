@@ -1,19 +1,27 @@
 name: Release
 
 # The official build: the accredited product is what this workflow publishes (docs/RELEASES.md).
-# Push a tag v<version from backend/Cargo.toml>, e.g. v0.1.0, on a commit that passed CI.
+# - Push a tag v<version from backend/Cargo.toml>, e.g. v0.1.0-beta.1, on a commit that passed CI: builds,
+#   signs and publishes the release (an official build only in pwn-all/Fiscenvo).
+# - Run it by hand (workflow_dispatch) to see the build: the same files as workflow artifacts, unsigned,
+#   community builds, no release.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write # create the release and upload its files
-  id-token: write # keyless signing: Sigstore issues a short-lived certificate for this workflow run
+  contents: read
 
 jobs:
-  release:
-    name: Build, checksum, sign, publish
+  identity:
+    name: Version and build identity
     runs-on: ubuntu-latest
+    outputs:
+      label: ${{ steps.id.outputs.label }}
+      built: ${{ steps.id.outputs.built }}
+      official: ${{ steps.id.outputs.official }}
+      postgresql: ${{ steps.id.outputs.postgresql }}
     steps:
       # actions/checkout cannot fetch SHA-256 repositories yet (actions/checkout#1843).
       # shortcut: anonymous fetch works for a public repo only; add a token if it becomes private.
@@ -22,44 +30,198 @@ jobs:
           git init -q --object-format=sha256 .
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - name: Tag matches the version
+      - name: Version, label and official flag
+        id: id
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' backend/Cargo.toml | head -n1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $version in backend/Cargo.toml"
-            exit 1
+          official=
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match version $version in backend/Cargo.toml"
+              exit 1
+            fi
+            label=$GITHUB_REF_NAME
+            # Only the vendor's repository makes official builds; a fork's tag is a community build.
+            if [ "$GITHUB_REPOSITORY" = pwn-all/Fiscenvo ]; then official=1; fi
+          else
+            label="v$version-${GITHUB_SHA:0:12}"
           fi
-      # The official flag, commit and date end up in the program (backend/src/version.rs). The release
-      # binary is taken out of this image, so the image and the binary are the same build.
+          {
+            echo "label=$label"
+            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "official=$official"
+            echo "postgresql=$(sed -n 's/^POSTGRESQL_VERSION = "=\(.*\)"$/\1/p' backend/.cargo/config.toml)"
+          } >> "$GITHUB_OUTPUT"
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    needs: identity
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build
+        working-directory: web
+        run: npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: web/build
+          retention-days: 1
+
+  # The one-file download: local mode with its own PostgreSQL and the web app inside (feature `desktop`).
+  desktop:
+    name: Program (${{ matrix.name }})
+    needs: [identity, web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: fiscenvo-${{ needs.identity.outputs.label }}-${{ matrix.name }}
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git config core.autocrlf false # the same bytes on Windows (embedded files, migration checksums)
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v5
+        with:
+          name: web
+          path: web/build
+      # postgresql_embedded bundles this archive from its cache; it must be the one pinned in the repository.
+      - name: PostgreSQL archive (checked against backend/postgresql.sha256)
+        env:
+          PG: ${{ needs.identity.outputs.postgresql }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          file="postgresql-$PG-$TARGET.tar.gz"
+          sums="$PWD/backend/postgresql.sha256"
+          home=$HOME; [ "$RUNNER_OS" = Windows ] && home=$(cygpath "$USERPROFILE") # where Rust's home_dir is
+          mkdir -p "$home/.theseus/postgresql"
+          cd "$home/.theseus/postgresql"
+          curl -fsSL --retry 3 -o "$file" "https://github.com/theseus-rs/postgresql-binaries/releases/download/$PG/$file"
+          grep " $file\$" "$sums" > expected
+          test -s expected
+          if command -v sha256sum >/dev/null; then sha256sum -c expected; else shasum -a 256 -c expected; fi
+      - name: Build
+        working-directory: backend
+        env:
+          FISCENVO_COMMIT: ${{ github.sha }}
+          FISCENVO_BUILD_DATE: ${{ needs.identity.outputs.built }}
+          FISCENVO_OFFICIAL_BUILD: ${{ needs.identity.outputs.official }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          AWS_LC_SYS_PREBUILT_NASM: 1 # Windows: aws-lc's own prebuilt assembly instead of installing NASM
+        run: cargo build --release --locked --features desktop
+      - name: Package
+        run: |
+          mkdir -p "dist/$NAME"
+          exe=fiscenvo; [ "$RUNNER_OS" = Windows ] && exe=fiscenvo.exe
+          cp "backend/target/release/$exe" "dist/$NAME/"
+          cp scripts/download-README.txt "dist/$NAME/README.txt"
+          cd dist
+          case "$RUNNER_OS" in
+            Linux) tar -czf "$NAME.tar.gz" "$NAME" ;;
+            macOS) zip -qry "$NAME.zip" "$NAME" ;;
+            Windows) 7z a -bso0 "$NAME.zip" "$NAME" ;;
+          esac
+          rm -r "$NAME"
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    needs: identity
+    env:
+      LABEL: ${{ needs.identity.outputs.label }}
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      # The official flag, commit and date end up in the program (backend/src/version.rs).
       - name: Build the image
         run: |
-          docker build -t "fiscenvo:$GITHUB_REF_NAME" \
-            --build-arg FISCENVO_OFFICIAL_BUILD=1 \
+          docker build -t "fiscenvo:$LABEL" \
+            --build-arg FISCENVO_OFFICIAL_BUILD="${{ needs.identity.outputs.official }}" \
             --build-arg FISCENVO_COMMIT="$GITHUB_SHA" \
-            --build-arg FISCENVO_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
+            --build-arg FISCENVO_BUILD_DATE="${{ needs.identity.outputs.built }}" .
+      # The server program inside the image, so a server's Program SHA-256 can be checked against SHA256SUMS.
       - name: Package
         run: |
           mkdir dist
-          id=$(docker create "fiscenvo:$GITHUB_REF_NAME")
-          docker cp "$id:/app/fiscenvo" "dist/fiscenvo-$GITHUB_REF_NAME-linux-x86_64"
-          docker cp "$id:/app/web" web-bundle
+          id=$(docker create "fiscenvo:$LABEL")
+          docker cp "$id:/app/fiscenvo" "dist/fiscenvo-$LABEL-server-linux-x86_64"
           docker rm "$id"
-          tar -czf "dist/fiscenvo-$GITHUB_REF_NAME-web.tar.gz" -C web-bundle .
-          docker save "fiscenvo:$GITHUB_REF_NAME" | gzip > "dist/fiscenvo-$GITHUB_REF_NAME-image.tar.gz"
-          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
-      - uses: sigstore/cosign-installer@v4
+          docker save "fiscenvo:$LABEL" | gzip > "dist/fiscenvo-$LABEL-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-image
+          path: dist/*
+
+  publish:
+    name: Checksum, sign, publish
+    runs-on: ubuntu-latest
+    needs: [identity, desktop, image]
+    permissions:
+      contents: write # create the release and upload its files
+      id-token: write # keyless signing: Sigstore issues a short-lived certificate for this workflow run
+    env:
+      LABEL: ${{ needs.identity.outputs.label }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # A build run by hand: the files as one workflow artifact, unsigned, no release.
+      - if: github.event_name != 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fiscenvo-${{ needs.identity.outputs.label }}
+          path: dist/*
+      - if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@v4
       # No long-lived key: the signature is bound to this repository, this workflow and this tag, and is
       # recorded in the public Rekor transparency log.
       - name: Sign the checksums
+        if: github.event_name == 'push'
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
       - name: Verify as a user would
+        if: github.event_name == 'push'
         run: |
           cosign verify-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json \
             --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Publish the release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Fiscenvo $GITHUB_REF_NAME" --generate-notes
+          prerelease=; case "$LABEL" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$LABEL" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag $prerelease \
+            --title "Fiscenvo $LABEL" --generate-notes

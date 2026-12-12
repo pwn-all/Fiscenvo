@@ -207,7 +207,7 @@ fn read_cookie(headers: &HeaderMap, name: &str) -> Option<([u8; 32], Secret32)> 
 }
 
 fn session_cookie(cfg: &Config, value: &str, max_age: i64) -> HeaderValue {
-    let secure = if cfg.cookie_secure { "; Secure" } else { "" };
+    let secure = if cfg.secure_cookie() { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
         cfg.cookie_name()

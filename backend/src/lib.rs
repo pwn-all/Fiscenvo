@@ -33,6 +33,7 @@ pub mod invoices;
 pub mod io;
 pub mod items;
 pub mod ledger;
+pub mod local;
 pub mod mail;
 pub mod marketplaces;
 pub mod messengers;
@@ -255,12 +256,14 @@ pub fn app(state: AppState) -> Router {
         .merge(agent::routes())
         .merge(registry::private_routes())
         .merge(alerts::routes())
+        .merge(local::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_session));
     let headers = Arc::new(web::Headers::new(&state.cfg.web_dir, state.cfg.cookie_secure));
     Router::new()
         .merge(auth_public)
         .merge(team::public_routes())
         .merge(registry::public_routes())
+        .merge(local::public_routes())
         .route("/api/health", get(health))
         .merge(private)
         .route("/api/{*rest}", any(|| async { AppError::not_found() }))
