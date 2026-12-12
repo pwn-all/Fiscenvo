@@ -161,7 +161,8 @@ Details: [OPERATIONS.md](OPERATIONS.md).
 
 How Fiscenvo answers the self-review checklist of the FTA's Certification Guidelines for Tax Accounting
 Software Providers (Appendix 2), with the section of the Requirements Document for Tax Accounting
-Software (2017) each item comes from.
+Software (2017) each item comes from. The complete answer pack, item by item with the evidence, the
+test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
 
 - **Processing logic restricted to the vendor (3.2.2, "Processing Logic").** The accredited product is
   the vendor's official signed release and the vendor's hosted service; self-built or modified copies

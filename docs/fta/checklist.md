@@ -1,0 +1,432 @@
+# Self-review checklist (Appendix 2): Fiscenvo's answers
+
+Each item quotes the FTA *Certification Guidelines for Tax Accounting Software Providers* (September
+2017), Appendix 2 "Self-Review Checklist" (the same form is in the *Certification Application Forms*,
+pp. 8–14). "RD" is the FTA *Requirements Document for Tax Accounting Software* (October 2017), which
+the checklist assesses against. Answers describe version `0.1.0-beta.1`, as the official signed release
+or the vendor's hosted service ([RELEASES.md](../RELEASES.md)).
+
+"Evidence" names a file written by the evidence generator (`backend/tests/fta_evidence.rs`, see
+[README.md](README.md)); "Screen" names a screenshot of `scripts/fta-screens.mjs`
+([test-cases.md → Screens](test-cases.md#screens)). The manual is [manual/en.md](../manual/en.md)
+(Arabic: [manual/ar.md](../manual/ar.md)).
+
+Answers that are not a plain "Yes" are explained, and every shortfall is listed under [Gaps](#gaps).
+
+## Section 1: Applicant details (guidelines p. 12)
+
+| No. | Item | Answer | Where to see it |
+| --- | ---- | ------ | --------------- |
+| 1.1 | Name(s) of tax accounting software | Fiscenvo | Settings → Preferences → About; manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product) |
+| 1.2 | Version number(s) of tax accounting software | `0.1.0-beta.1` (the release tag `v0.1.0-beta.1`) | Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`; Screen 19; Evidence `build.json`; [RELEASES.md → Build identity](../RELEASES.md#build-identity) |
+| 1.3 | Location of data centre(s) | The vendor's hosted service, in a UAE region (provider and emirate filled in by the vendor); backups in a second UAE location | [HOSTING.md](../HOSTING.md) "Where to host" and "Answers for the FTA application form" |
+
+## Section 2: Compliance with principles (guidelines pp. 13–16)
+
+### General
+
+**2.1 "Does your tax accounting software comply with all the principles listed in the FTA guide on
+requirements titled Requirements Document for Tax Accounting Software?"**
+
+- **Answer: No, not all.** It meets the FAF principles (RD 3.1.2, 3.1.3), the reporting facility for VAT
+  returns (RD 3.1.1, first part), tax invoices and credit/debit notes (RD 3.1), the user manual (RD 3.2.1),
+  the internal controls of RD 3.2.2 (with the partial answers below), audit trails (RD 3.2.3) and
+  archival (RD 3.2.4, partly). It does not produce the encrypted, non-editable VAT return file with
+  vendor credentials in `.xlsx` and `.xml` (RD 3.1 and section 5), does not file returns on the FTA
+  portal automatically (RD 3.1.1, section 5), and does not issue self-billed invoices (RD 3.1). See
+  [Gaps](#gaps) 1–3 and the RD summary table [below](#requirements-document-section-3-summary).
+- **Where:** [test-cases.md](test-cases.md) cases 2–5; [TAX-FILING.md](../TAX-FILING.md) "Can it file on
+  EmaraTax automatically?"; [E-INVOICING.md](../E-INVOICING.md) ("Not yet supported: … self-billing").
+
+### Test Data
+
+**2.2 "Did you use the test data provided by FTA when testing your software?"**
+
+- **Answer: No, not yet.** The FTA's test data and its desired FAF output are not published: Appendix 6
+  of the guidelines lists the test cases only, and the sample FAF the RD says is "attached below"
+  (Appendix 1, p. 16) is not in the published PDF. Fiscenvo books the closest equivalent (every UAE data
+  element of test case 1) and compares the generated FAF with an expected file worked out by hand, field
+  by field. The FTA's data will be booked the same way when it is received.
+- **Where:** `backend/tests/fta_faf.rs`, `backend/tests/fixtures/fta/faf-expected.csv`;
+  [FAF.md → FTA test data](../FAF.md#fta-test-data); the evidence generator.
+
+### FAF – Supply / Purchase / General Ledger listing
+
+**2.3 "Is the software able to generate a FAF that has the same format as the FAF in Appendix 5 for VAT
+and/or Appendix 6 for Excise Tax in the guide on requirements titled Requirements Document for Tax
+Accounting Software?"**
+
+- **Answer: Yes, both.** The VAT FAF has the four tables of RD Appendix 5 (company information, purchase
+  listing, supply listing, general ledger) with their field order, data types, default values and
+  version `FAFv1.0.0`. Excise-registered companies also get the Excise FAF of RD Appendix 6 (five
+  tables, with the stock file). Format choices where the RD is silent (no column header rows, the `OS`
+  code) are stated in [FAF.md → Open points](../FAF.md#open-points).
+- **Where:** Tax → FTA Audit File (FAF) (Screens 14, 15); manual [§8](../manual/en.md#8-the-fta-audit-file-faf);
+  [FAF.md](../FAF.md); tests `backend/tests/faf.rs`, `fta_faf.rs`, `excise.rs`; Evidence `faf/*.csv`.
+
+**2.4 "Is the content of the generated FAF identical to the desired FAF output provided by FTA in
+Appendix 6 in this document?"**
+
+- **Answer: Cannot be confirmed yet.** Appendix 6 of the guidelines contains the test cases, not a
+  desired output, and the FTA's expected file is not published (see 2.2). For the equivalent data, the
+  generated file is identical, field by field, to the expected file worked out from the RD.
+- **Where:** `backend/tests/fta_faf.rs` (`faf_matches_the_fta_test_cases`).
+
+### Tax Codes
+
+**2.5 "Did you adopt the tax codes listed in Appendix 1 and/or Appendix 2 of the guide on requirements
+titled Requirements Document for Tax Accounting Software?"**
+
+- **Answer: Partly.** The RD gives tax codes "by example" in its Appendices 3 and 4 (the guidelines'
+  "Appendix 1 and/or 2" follow an older numbering). Fiscenvo uses `SR`, `ZR`, `EX` and `RC` as given,
+  and the excise codes `T` and `D`. It does not use `IG` (intra-GCC: no GCC state is an implementing
+  state for UAE VAT yet, so those supplies are exports, `ZR`) or `OA`/`IA` (corrections of earlier
+  returns are entered as adjustments of the return, not as coded transactions). It adds `OS` (out of
+  scope) and the excise codes `S` (duty suspended) and `P` (duty paid earlier).
+
+**2.6 "If no, have you attached a full list of all the tax codes used, including a description of each
+tax code?"**
+
+- **Answer: Yes.**
+
+  | Code | Tax | Meaning in Fiscenvo |
+  | ---- | --- | ------------------- |
+  | `SR` | VAT | Standard rated (5%), supplies and purchases |
+  | `ZR` | VAT | Zero rated: exports of goods and services (GCC states included), other zero-rated supplies and purchases |
+  | `EX` | VAT | Exempt supplies and purchases |
+  | `RC` | VAT | Reverse charge: imported services, domestic reverse charge (gold, electronic devices, hydrocarbons), and imports of goods through customs |
+  | `OS` | VAT | Out of scope supplies and purchases (also purchases from suppliers not registered for VAT) |
+  | `T` | Excise | Excise due: an import, a release from a designated zone |
+  | `D` | Excise | Deductible: an export of duty-paid goods |
+  | `S` | Excise | Duty suspended: imported into, or exported from, a designated zone |
+  | `P` | Excise | Duty paid earlier: bought from a registered supplier or sold from a duty-paid location |
+
+- **Where:** [FAF.md → Tax codes](../FAF.md#tax-codes) and [Excise tax codes](../FAF.md#tax-codes-1).
+
+### Foreign Currency Transactions
+
+**2.7 "Is the software able to capture foreign currency transactions?"**
+
+- **Answer: Yes.** Invoices, credit and debit notes and expenses in any ISO currency with the exchange
+  rate to AED (up to six decimals); VAT is computed in AED as the law requires.
+- **Where:** manual [§4.3](../manual/en.md#43-tax-invoices) and [§5.2](../manual/en.md#52-expenses);
+  Evidence `invoices/INV-00003.pdf` (USD), the Cloud Co expense in the FAF purchase listing.
+
+**2.8 "If yes, please confirm that for each transaction, the equivalent Dirham amount for the
+transaction value and the Tax amount are captured in the FAF."**
+
+- **Answer: Yes.** Every purchase and supply row has the AED value and VAT (`PurchaseValueAED`,
+  `VATValueAED`, `SupplyValueAED`) and, for foreign currency, the currency code and both amounts in
+  that currency (`FCYCode`, `PurchaseFCY`/`SupplyFCY`, `VATFCY`); the general ledger is in AED.
+- **Where:** Evidence `faf/100123456700003_FAF_2026-10-01_2026-12-31.csv` (rows of `CC-2026-10` and
+  `INV-00003`); `backend/tests/fta_faf.rs`.
+
+### User manual (RD 3.2.1)
+
+**2.9 "Do you provide with your software a user manual to assist auditors and users to understand how
+the software operates?"**
+
+- **Answer: Yes.** One manual for users and auditors, in English and Arabic, web-based and as PDF:
+  getting started, roles, sales and purchases, VAT return, Corporate Tax, the FAF, audit trail, period
+  lock, backup and restore, data retention, security, and a section for auditors.
+- **Where:** [manual/en.md](../manual/en.md), [manual/ar.md](../manual/ar.md); `node
+  scripts/manual-pdf.mjs` renders the PDF (right to left for Arabic). Feature references in `docs/*.md`.
+
+**2.10 "If yes, please provide a copy of the user manual."**
+
+- **Answer: Yes**, as the PDF of `docs/manual/en.md` and `docs/manual/ar.md`. Before sending, render the
+  Arabic manual again after translating the sections updated on 12 December 2026 ([Gap 15](#gaps)).
+
+### System Access
+
+**2.11 "Does the software have the capability to create multiple user accounts?"**
+
+- **Answer: Yes.** Each person has their own account and is invited to a company by an owner or admin;
+  one account can belong to several companies.
+- **Where:** Team (Screen 03); manual [§2.6](../manual/en.md#26-invite-your-team) and
+  [§3](../manual/en.md#3-roles-and-access); Evidence `users-and-roles.json` (four users, four roles).
+
+**2.12 "If yes, does the software have the capability to assign each user account access to different
+functions and modules?"**
+
+- **Answer: Yes, through roles.** Each membership has one of six roles: owner, admin, accountant,
+  viewer, and the restricted cashier (point of sale only) and employee (own expense claims only). The
+  server checks the role on every request; API tokens have their own scopes (read, write, full). Access
+  is not configurable function by function beyond the roles ([Gap 9](#gaps)).
+- **Where:** manual [§3](../manual/en.md#3-roles-and-access) (the table of tasks by role);
+  [API.md → Roles](../API.md#roles); Evidence `access-control.md` (requests refused by role);
+  tests `backend/tests/api_flow.rs`, `amendments.rs`, `claims.rs`.
+
+**2.13 "Is it mandatory for users to access their user accounts by using a password?"**
+
+- **Answer: Yes**, and a second factor is mandatory too: a password plus an authenticator code, or a
+  passkey with user verification. A session without a second factor reaches only the enrolment pages.
+- **Where:** manual [§2.3](../manual/en.md#23-set-up-two-step-sign-in-mandatory); Screen 01;
+  Evidence `access-control.md` (`mfa_setup_required`); test `backend/tests/mfa.rs`.
+
+**2.14 "If yes, does the software have the following password control features:"**
+
+| Feature (verbatim) | Answer | How |
+| ------------------ | ------ | --- |
+| "Password change upon initial logon" | **Not applicable, by design** | Nobody sets a password for someone else: invitations carry no password and users choose their own when they register, so the first password is already the user's own. A reset link also lets the user choose. There is no administrator-assigned password to change. |
+| "Minimum password length" | Yes | 12 characters (at most 256), on registration, change, reset and recovery. |
+| "Password complexity (e.g. alphanumeric)" | Yes, as a blocklist | Following NIST SP 800-63B, there are no character-class rules; instead the server refuses common passwords (a common word with digits or symbols, letters written as digits included), repeated or sequential characters, and passwords containing the email's name. |
+| "Password history" | Yes | The current password and the four before it cannot be reused, on change, reset and recovery. Only Argon2id verifiers are kept. |
+| "Any other features (please specify)" | Yes | Mandatory second factor (authenticator or passkey); Argon2id password hashing; sign-in rate limits per network and per account; sessions bound to a non-extractable device key; idle and absolute session expiry; email alerts on new devices, password changes and repeated failures; changing the password signs out other sessions. |
+
+- **Where:** manual [§2.1](../manual/en.md#21-create-your-account) and [§13](../manual/en.md#13-security);
+  [SECURITY-MODEL.md → Passwords](../SECURITY-MODEL.md#passwords); Settings → Security (Screen 02);
+  Evidence `access-control.md`; test `backend/tests/amendments.rs` (`password_rules_and_history`).
+
+### Data Capture
+
+**2.15 "Does your software have the capability to detect and prevent invalid data from being input into
+the system (e.g. input of a non-numeric value in a numeric field)?"**
+
+- **Answer: Yes.** The server validates every field (numbers, dates, TRN check, currency and country
+  codes, tax category and reason codes, lengths) and refuses the record with the field named; the web
+  app shows the error next to the field.
+- **Where:** Evidence `input-validation.md` (non-numeric amount, impossible date, invalid TRN);
+  `backend/src/validate.rs`; tests `backend/tests/api_flow.rs`, `fta_faf.rs`.
+
+**2.16 "Does your software have the capability to detect and prevent incomplete data from being input
+into the system (e.g. submission of a transaction without filling in all the mandatory fields)?"**
+
+- **Answer: Yes.** Mandatory fields are checked on save (`required`); an invoice is checked again
+  before it is issued (seller and buyer details, lines, tax category, e-invoice fields).
+- **Where:** Screen 08 (a new invoice saved empty); Evidence `input-validation.md`; manual
+  [§4.3](../manual/en.md#43-tax-invoices).
+
+**2.17 "Does your software have the capability to detect and prevent duplicate data from being input into
+the system (e.g. submission of a transaction with the same invoice number as an earlier transaction which
+was processed)?"**
+
+- **Answer: Partly.** Sales documents get their number from the system in a gapless sequence per series
+  when issued, and the database refuses a repeated number; an issued document cannot be issued again.
+  Supplier e-invoices received or uploaded are matched against recorded purchases by supplier and number:
+  a duplicate is flagged, and saving it as a purchase is refused unless the user confirms. CSV imports of
+  purchases, bank statement lines and backup restores skip duplicates. **A purchase typed in by hand with
+  the same supplier and document number as an earlier one is accepted** ([Gap 4](#gaps)).
+- **Where:** Evidence `input-validation.md` (both the refusals and the accepted duplicate); tests
+  `backend/tests/inbound.rs`, `bank.rs`; manual [§11.2](../manual/en.md#112-restoring-from-a-backup).
+
+### Data Processing
+
+**2.18 "Does the software process transactions in real-time (as opposed to collating and processing the
+transactions by batches)?"**
+
+- **Answer: Yes.** Each document is validated and stored in one database transaction when saved or
+  issued; the ledger, reports, VAT return and FAF are derived from the stored documents when they are
+  opened, so they always include every recorded transaction.
+- **Where:** [LEDGER.md](../LEDGER.md); manual [§9.3](../manual/en.md#93-how-corrections-keep-the-history).
+
+**2.19 "If no, does the software have the capability to ensure the integrity of the batched transactions
+and files (e.g. software has a checksum function)?"**
+
+- **Answer: Not applicable** (real-time). File imports (CSV, backups) are checked in full and shown
+  before anything is imported.
+
+**2.20 "Is there any data concurrency control feature in the software (e.g. data locks to prevent
+simultaneous data editing)?"**
+
+- **Answer: Yes, partly.** Writes to invoices and credit notes (edit, issue, payments, applied credit),
+  quotes, VAT returns, expense claims and pay runs succeed only if the record is unchanged since it was
+  read; a simultaneous change gets `409 …_changed` and nothing is lost. Expenses,
+  customers and items are last-write-wins: a simultaneous edit is not refused, but both versions are
+  kept in the record's history ([Gap 5](#gaps)).
+- **Where:** tests `backend/tests/api_flow.rs` (`concurrent_writes_fx_credit_and_provider_errors`),
+  `phase2.rs` (`stale_filing_writes_never_unlock_a_filed_period`), `portal.rs`.
+
+### Output Controls
+
+**2.21 "Does the software have the capability to notify users when the FAF is not generated correctly?"**
+
+- **Answer: Yes.** Every FAF is read back against RD Appendix 5 (markers, number of fields, data types and
+  lengths, footer totals and counts) and reconciled with the VAT return and the trial balance. Problems
+  are listed in red by file line and FTA field, the page tells the user not to send the file, and the
+  audit entry of the download records `ok: false`.
+- **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
+  Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`),
+  test `backend/tests/fta_faf.rs`.
+
+### Data Security Controls
+
+**2.22 "Is transactional data protected from amendments once the accounting period is closed (e.g.
+change of amount, deletion of an entry)?"**
+
+- **Answer: Yes.** A VAT period is closed when its return is marked filed. From then on, nothing dated
+  in it can be added, changed or deleted: invoices and credit notes, expenses (and their trash and
+  restore), journals and their reversals, payments, applied credit and refunds, bank reconciliation,
+  stock movements and counts (`409 period_locked`). A filed return cannot be reopened. Issued documents
+  are immutable even before. Fixed assets and payroll are not covered by the lock ([Gap 6](#gaps)), and a
+  period is closed only by filing its VAT return ([Gap 7](#gaps)).
+- **Where:** manual [§10](../manual/en.md#10-period-lock); [LEDGER.md → Amendments](../LEDGER.md#amendments);
+  Screen 11; Evidence `period-lock.md`, `vat-return/2026Q3-filed.json`; tests `backend/tests/amendments.rs`,
+  `phase2.rs`, `inventory.rs`, `excise.rs`.
+
+**2.23 "Does the software have the capability to ensure that amendments to recorded entries can only be
+made through adjusting the journal entries?"**
+
+- **Answer: Partly.** Posted records are corrected only by adjusting entries: issued invoices by credit
+  notes or debit notes, journals by a reversal and a new journal, anything in a filed period by an entry
+  dated in an open one. Expenses (and drafts) of a period not yet filed can be edited in place; each edit
+  keeps who, when and the previous and new values. Fiscenvo derives the books from the documents, and an
+  adjustment dated on the day of the edit would move part of a purchase into another VAT period than its
+  tax invoice, which the return must not do ([Gap 8](#gaps)).
+- **Where:** [LEDGER.md → Amendments](../LEDGER.md#amendments); manual
+  [§9.3](../manual/en.md#93-how-corrections-keep-the-history); Accounting → Journal (Screen 16);
+  Evidence `amendments/journals.json`; test `backend/tests/amendments.rs`.
+
+**2.24 "Can the software capture the following details for amendments to recorded entries made through
+adjusting the journal entries:"**
+
+| Detail (verbatim) | Answer | Where it is kept |
+| ----------------- | ------ | ---------------- |
+| "Person making modification" | Yes | Each journal, reversal and document records its creator in the audit log; each in-place amendment records the user in the record's History. |
+| "Date of modification" | Yes | Creation time of every journal and document; time of every amendment in History; time of every audit entry. |
+| "Details of previous entry" | Yes | A reversal names the journal it reverses (`reverses`) and copies its lines; a credit or debit note names the original invoice; History keeps each field's previous value. |
+| "Details of current entry" | Yes | The new journal or note itself; History keeps each field's new value. |
+| "Any other details (please specify)" | Yes | The API token or connector that made a change; the IP address in the audit log; the reason code and explanation of credit and debit notes. |
+
+- **Where:** History on each record (Screens 07, 10); Team → Audit log (Screen 03); manual
+  [§9](../manual/en.md#9-audit-trail-and-history); Evidence `amendments/expense-history.json`,
+  `amendments/journals.json`, `audit-log.json`; `backend/src/revisions.rs`, test `backend/tests/amendments.rs`.
+
+### Backup Controls
+
+**2.25 "Does the software have the capability to backup and restore electronic records?"**
+
+- **Answer: Yes.** For the whole database the operator runs continuous backups with point-in-time
+  recovery (encrypted, kept in a second UAE location) and a quarterly restore drill. In the app an owner
+  or admin downloads a full backup of the company (password confirmed) and can restore it into a company.
+  The in-app restore brings back customers, invoices and expenses only; the other records in the file
+  are not restored by it ([Gap 10](#gaps)).
+- **Where:** Settings → Import / Export (Screen 18); manual [§11](../manual/en.md#11-backup-and-restore);
+  [OPERATIONS.md → Backups](../OPERATIONS.md#backups-and-point-in-time-recovery); Evidence
+  `backup/fiscenvo-backup.json`, `backup/restore-report.json`.
+
+**2.26 "Does the software have the mechanisms for archival and restoration of archived data, which
+ensure the integrity and readability of electronic records after an extended period (e.g. able to detect
+corrupted backup files)?"**
+
+- **Answer: Partly.** Every business record is sealed with authenticated encryption (XChaCha20-Poly1305),
+  so a changed or corrupted record is detected when it is read; database backups are checked by the
+  backup tool and restored in a drill every quarter; nothing that reached the books is purged, and a FAF
+  can be produced for any past period (up to five years per file). The in-app backup file has no checksum or signature: a damaged
+  file is detected only when it no longer parses or its rows fail validation ([Gap 11](#gaps)).
+- **Where:** manual [§11.4](../manual/en.md#114-how-to-verify-a-restore) and
+  [§12](../manual/en.md#12-data-retention-in-the-uae); [SECURITY-MODEL.md → Key hierarchy](../SECURITY-MODEL.md#key-hierarchy);
+  [OPERATIONS.md → Restore drill](../OPERATIONS.md#restore-drill).
+
+### Processing Logic
+
+**2.27 "Are changes to the processing logic of the software restricted to the tax accounting software
+vendor (e.g., source codes are not provided to users)?"**
+
+- **Answer: Yes, for the accredited product, with a remark.** Fiscenvo's source code is public. The
+  accredited product is the vendor's official release, built only by the vendor's release workflow and
+  signed (Sigstore), and the vendor's hosted service, which runs only those releases. A copy built or
+  changed by anyone else reports itself as a community build in the app, the FAF and every export, and
+  its program checksum cannot match the signed release ([Gap 12](#gaps)).
+- **Where:** Settings → Preferences → About (Screen 19); manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product);
+  [RELEASES.md](../RELEASES.md); Evidence `build.json`; `backend/src/version.rs`.
+
+## Section 3: Required items (guidelines pp. 16–17)
+
+Company items are prepared outside this repository. What the product provides:
+
+| Required item | From the product |
+| ------------- | ---------------- |
+| "A copy of the FAF generated using the test data in Appendix 6" | Not until the FTA's test data is received (2.2). Meanwhile: Evidence `faf/*.csv` from the equivalent data. |
+| "A virus-free CD or DVD containing a copy of the software or a password if the software is a Software-as-a-Service (SaaS)" | A test company on the hosted service and an accountant account ([HOSTING.md](../HOSTING.md#answers-for-the-fta-application-form)); the signed release files ([RELEASES.md](../RELEASES.md)) for a copy. |
+| "Documentation of communications plan for resellers / consumers" | Release notes and the upgrade notice in [HOSTING.md → Upgrades and customer communication](../HOSTING.md#upgrades-and-customer-communication) (the vendor fills in the notice period). |
+| "Training programme for resellers / consumers" | The manual's structure can serve as the outline; the programme itself is the vendor's. |
+
+## Requirements Document, section 3 summary
+
+The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principles of RD 3.1 (pp. 4–5):
+
+| RD item | Answer | Note |
+| ------- | ------ | ---- |
+| 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | JSON and CSV in EmaraTax box order, editable, no `.xlsx`/`.xml`, no encryption ([Gap 1](#gaps)) |
+| 3.1 Automatic production of a FAF by a user | Yes | 2.3 |
+| 3.1 Tax invoices, credit/debit notes | Yes | test cases 12, 13 |
+| 3.1 Self-billed invoices | No | [Gap 3](#gaps) |
+| 3.1.1 Reporting facility for VAT returns; filing automatically | Yes; No | Filing: [Gap 2](#gaps) |
+| 3.1 Audit automation, self-test of tax data | Yes | VAT return data checks, FAF check, reconciliation |
+| 3.2.4 (1) Reliability of processed data | Yes | 2.15–2.20 |
+| (2) Industry-standard password security | Yes | 2.13, 2.14 |
+| (3) Correct errors in transactions | Yes | Credit and debit notes, reversals, return adjustments |
+| (4) Integrity of the information | Yes | Authenticated encryption per record, immutable issued documents |
+| (5) Prevent concurrent file update | Partly | 2.20 |
+| (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
+| (7) Audit trail: date, person, previous and current entry | Yes | 2.24 |
+| (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; the audit log is never purged |
+| (9) Data archival and backup | Partly | 2.25, 2.26 |
+| (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
+| (11) Multiple user profiles with different access rights | Yes | 2.12 |
+| (12) Configured reports weekly, monthly, quarterly, annually | Partly | Management packs are emailed weekly or monthly; quarterly and annual reports are run for any period on demand, not scheduled ([Gap 13](#gaps)) |
+| (13) Ad hoc reports | Yes | Custom reports ([REPORTS.md](../REPORTS.md)) |
+| (14) Reports as per agreed format | Yes | VAT 201 layout, FAF Appendix 5 and 6 |
+
+**VAT rounding (RD Appendix 1, p. 15).** Fiscenvo rounds by simple arithmetic: half away from zero to two
+decimals, per line for display and per tax category on each document for the VAT that is charged and
+reported (`backend/src/calc.rs`, unit tested). The FAF spreads each document's category rounding over
+its lines so that the lines add up to the return exactly ([FAF.md → Supply listing](../FAF.md#3-supply-listing)).
+
+## Gaps
+
+Shortfalls against the checklist, the test cases and the RD, as of 12 December 2026. Each needs a
+decision: close it before applying, or state it in the form's remarks.
+
+1. **VAT return file (test cases 2–4; RD 3.1, section 5).** The return is exported as JSON or CSV in
+   EmaraTax box order, with the taxpayer's TRN and the software name and version. It is not encrypted or
+   non-editable, has no `.xlsx` or `.xml` version, and does not carry the vendor's FTA registration
+   number or vendor name. The FTA has not published the encryption scheme or the credential format, and
+   the registration number is assigned only at certification. The RD's return layout (Appendix 8) is
+   the 2017 ITAS form; Fiscenvo follows the current EmaraTax VAT 201 numbering.
+2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
+   is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
+   FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says
+   the integration "is not an immediate need" (p. 13).
+3. **Self-billed invoices (RD 3.1).** Not supported ([E-INVOICING.md](../E-INVOICING.md)); on the roadmap
+   with the other PINT AE scenarios (margin scheme, disclosed agent). Check again before applying.
+4. **Duplicate purchases (2.17).** A purchase entered by hand with the same supplier and document number
+   as an earlier one is accepted without a warning. Duplicates are caught for received e-invoices, CSV
+   imports, bank lines and backup restores, not for manual entry.
+5. **Concurrency (2.20).** Expenses, customers and items are last-write-wins (both versions kept in
+   History); only documents, returns, claims and pay runs refuse a simultaneous change.
+6. **Period lock coverage (2.22).** Fixed asset changes and payroll dated in a filed period are not
+   blocked.
+7. **Closing a period (2.22).** A period closes only when its VAT return is marked filed. There is no
+   separate "close the books" step, so a company that is not registered for VAT, or a month inside an
+   open quarter, cannot be closed.
+8. **Adjusting entries only (2.23).** Expenses and drafts of a period not yet filed are edited in place
+   (with full history) rather than through adjusting entries. This is a design choice explained in
+   [LEDGER.md](../LEDGER.md#amendments); the FTA may expect a "Yes" here.
+9. **Access per function (2.12).** Access is by six fixed roles; an administrator cannot grant or remove
+   individual functions or modules for one user.
+10. **In-app restore (2.25).** The full backup file contains every module, but the in-app restore imports
+    customers, invoices and expenses only. A complete restore is the operator's database restore.
+11. **Backup integrity (2.26).** The in-app backup file has no checksum or signature to detect a damaged
+    or altered file.
+12. **Open source (2.27).** The example in the question ("source codes are not provided to users") does
+    not hold: the source is public. The answer relies on official signed releases and the hosted
+    service being the accredited product; the FTA may not accept that.
+13. **Scheduled reports (RD 3.2.4 item 12).** Management packs run weekly or monthly; quarterly and
+    annual schedules are not offered.
+14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
+    "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
+    yet.
+15. **Arabic manual.** Sections 2.1, 4.5, 5.2, 5.3, 8, 9, 10 and 14.5 of the English manual were
+    corrected on 12 December 2026 (password history, debit notes, permit numbers, the Excise FAF, the
+    file check, amendment history, the wider period lock). The Arabic manual still has the earlier text
+    there and must be translated again (DeepL, then terminology review) before the manual is sent.
+16. **Partial exemption (test case 1, item 14).** The recoverable share of input tax is entered per
+    purchase as a percentage. Fiscenvo does not compute the partial exemption ratio or the annual
+    adjustment (Executive Regulation Art. 55).
+17. **Imports under suspension or VAT deferment (test case 1, item 11).** Imports of goods are recorded
+    with their customs declaration number and VAT; there is no separate treatment for imports under
+    customs suspension or a deferment scheme.
+18. **Password change on first logon (2.14).** Answered "Not applicable" because no flow assigns a
+    password to another user; a reviewer expecting a forced change may ask about it.

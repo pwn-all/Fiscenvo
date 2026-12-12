@@ -93,8 +93,8 @@ Password rules:
 | Rule | What Fiscenvo does |
 | ---- | ------------------ |
 | Length | At least 12 and at most 256 characters. The server refuses anything else. |
-| Strength | The form shows a strength indicator (Weak, Good, Strong). It is advice only; the length rule is the only rule the server enforces. A passphrase of several words works well. |
-| Complexity, history, expiry | Fiscenvo has no character-class rules, no password history and no forced password expiry. |
+| Strength | The form shows a strength indicator (Weak, Good, Strong). The server refuses common passwords (a common word with digits or symbols), repeated or sequential characters (such as `123456789012`) and passwords built from your email address. A passphrase of several words works well. |
+| Complexity, history, expiry | No character-class rules: the list of refused passwords replaces them, as NIST SP 800-63B recommends. You cannot reuse your current password or any of the four before it, when you change, reset or recover it. No forced expiry. |
 | First sign-in | Nobody else ever sets your password. Invitations do not contain a password, and a reset link lets you choose a new one. So there is no "change your password at first sign-in" step. |
 | Storage | The server never stores your password. It stores only a value derived from it with Argon2id. |
 | Changing it | **Settings → Security → Change password**. You must enter the current password. Your other sessions are signed out. |
@@ -390,7 +390,12 @@ left over can be used with **Apply to invoice** (another open invoice of the sam
 and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the
 period of their own date.
 
-Fiscenvo has no debit note. If you need to charge a customer more, issue a further tax invoice.
+**Debit notes.** When the tax on an issued invoice goes up (the price rises, the tax treatment
+changes, or too little VAT was charged), open the invoice and choose **Create debit note**. Fiscenvo
+copies the invoice into a draft: keep only the increase on its lines, choose the reason (B, C or E
+above) and explain it, then issue it. A debit note is the additional tax invoice of VAT Decree-Law
+Art. 62(1): it is numbered in the invoice series, prints as **Tax Invoice · Debit Note** with the
+original invoice and the reason, and counts in the VAT return of the period of its own date.
 
 ### 4.6 Payments
 
@@ -444,6 +449,8 @@ To record a purchase:
    | Reverse charge | Imported services, domestic reverse-charge goods (gold, electronics) | 3 and 10 |
    | Imported goods (customs) | Goods imported through customs | 6 and 10 |
 
+   For imported goods, enter the **Customs declaration number** (the import permit); it goes in the
+   FAF.
 5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment and vehicle costs default to 0,
    because their input tax is blocked.
 6. Attach the receipt (JPEG, PNG, WebP or PDF, up to 5 MB) and save.
@@ -454,10 +461,13 @@ return warns you when the TRN is missing.
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
 
-### 5.3 Supplier credit notes
+### 5.3 Supplier credit and debit notes
 
-Record a supplier's credit note as an expense and tick **Supplier credit note**. Enter the amounts as
-printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT.
+Record a supplier's credit note as an expense and choose **Document → Credit note**. Enter the amounts
+as printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT.
+
+A supplier's debit note (an extra invoice that raises an earlier one) is recorded the same way with
+**Document → Debit note**: enter only the increase. It counts like any purchase.
 
 ### 5.4 Expense approvals
 
@@ -669,6 +679,9 @@ warnings below); an owner or admin gets a complete file.
 4. Read the summary and the warnings (8.4 and 8.5). Fix what needs fixing and check again.
 5. Choose **Download FAF**. The file is named `<TRN>_FAF_<from>_<to>.csv`.
 
+A company registered for excise also has an **Excise Tax** tab in the same card. It produces the
+Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf).
+
 Each download is recorded in the audit log as `faf.exported`, with the period and whether the file
 reconciled. A check without a download is not recorded.
 
@@ -676,8 +689,8 @@ reconciled. A check without a download is not recorded.
 
 | Table | Contents |
 | ----- | -------- |
-| 1. Company information | Legal name in English and Arabic, TRN, the period, the date the file was made, `ProductVersion` and `FAFVersion` |
-| 2. Purchase listing | One row per approved expense or supplier credit note in the period: supplier, supplier TRN, date, invoice number, description, value and VAT in AED, tax code, foreign currency amounts. A footer row holds the totals and the count. |
+| 1. Company information | Legal name in English and Arabic, TRN, the tax agency (TAN) and tax agent (TAAN) from the company profile, the period, the date the file was made, `ProductVersion` and `FAFVersion` |
+| 2. Purchase listing | One row per approved expense, supplier credit note or supplier debit note in the period: supplier, supplier TRN, date, invoice number, customs permit number (imported goods), description, value and VAT in AED, tax code, foreign currency amounts. A footer row holds the totals and the count. |
 | 3. Supply listing | One row per invoice or credit note line in the period, by date of supply: customer, customer TRN, date, number, line, description, value and VAT in AED, tax code, country (for exports), foreign currency amounts. Footer row with totals and count. |
 | 4. General ledger | One row per posting line in the period: date, account, description, customer or supplier, transaction and source document, source type, debit, credit and running balance. Footer row with total debits, total credits, count and currency (AED). |
 
@@ -696,8 +709,12 @@ explains how to check it.
 | **Sales (supplies)** | The standard-rated, zero-rated and exempt values in the file equal VAT return boxes 1a–1g, 4 and 5, and the VAT equals the VAT in boxes 1a–1g. |
 | **Purchases** | The recoverable VAT on the listed purchases equals boxes 9 and 10. |
 | **General ledger** | Debits equal credits, and every account's closing balance equals the trial balance at the end of the period. |
+| **File** | The file, read back, follows Appendix 5: start and end markers in order, the number of fields in every row, each value's data type and length, and footer totals and counts that add up. |
 
-Each part shows **Reconciles** or **Differs**. The return figures are computed live for the period,
+Each part shows **Reconciles** or **Differs**. When the file does not follow the format (for example
+an amount too large for the FTA field), the page lists each problem in red with the file line and the
+FTA field, and tells you not to send the file; the audit entry of a download records that the file was
+not correct. The return figures are computed live for the period,
 from the same documents as the VAT return, before any manual adjustments. If you entered adjustments
 in a return, the filed figures differ from the file by exactly those adjustments.
 
@@ -720,15 +737,15 @@ These points were checked against the FTA document and other sources on 10 and 1
    Fiscenvo adds none.
 3. **`OS` (out of scope)** is Fiscenvo's code. The FTA document gives tax codes only as examples.
 4. **Domestic reverse charge** is reported as `RC`, like imports. The document does not separate them.
-5. **PermitNo** (customs permit) is empty, because Fiscenvo does not record it. You can put a permit in
-   the expense's document number if an auditor needs it.
-6. **Tax agency and tax agent fields** are empty, because they are not in the company profile yet.
+5. **PermitNo** is the customs declaration number entered on an expense for imported goods (5.2).
+6. **Tax agency and tax agent** come from the company profile (**Settings → Company → Tax**); they are
+   empty when the company files itself.
 7. **General ledger order** is by transaction date, then account. The FTA text says "sorted by
    InvoiceDate", which appears to be copied from the other tables.
 8. **Payroll** is left out of an accountant's file; the ledger then matches the trial balance that
    accountant sees.
-9. **Excise tax** (Appendix 6 of the FTA document) is not produced. Fiscenvo does not handle excise
-   goods.
+9. **Excise tax**: companies registered for excise get the Excise FAF (Appendix 6 of the FTA
+   document) from the **Excise Tax** tab (8.2).
 
 > Screenshot: the FTA Audit File (FAF) card after Check, with the three parts reconciled
 
@@ -748,8 +765,8 @@ Every important action writes an audit entry with:
 - details such as document IDs, statuses and counts.
 
 To protect business data, the details hold only IDs, statuses, counts and similar facts, never amounts
-or document contents. The audit log records that a record was created, changed or deleted, and by whom. It does not keep the old
-and new values of a change.
+or document contents. The audit log records that a record was created, changed or deleted, and by whom. The old and new values of a
+change are kept in the record's **History** (9.2), sealed with the company key.
 
 Some of the recorded actions:
 
@@ -771,6 +788,9 @@ Some of the recorded actions:
   10, 25 or 50 per page.
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
+- **History** on a record (expense, invoice, customer, item, bank line, fixed asset, company profile,
+  tax settings, Corporate Tax profile, ledger settings), for every member: each change with the person,
+  the date and time, the API token or connector used, and each field's previous and new value.
 - **The full history**: the application never deletes audit entries. For events older than the last
   100, ask the operator (the vendor for the hosted service). The operator also receives every event in
   the server's security log.
@@ -782,10 +802,10 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Never deleted. Choose **Reverse**: Fiscenvo posts the opposite entry. |
+| Manual journal entry | Never edited or deleted. Choose **Reverse**: Fiscenvo posts the opposite entry; then post the correct one. Both must be dated in an open period. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
-| Expense | Can be edited until its VAT period is filed. Each change is in the audit log. |
+| Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. |
 | Draft invoice | Can be edited until it is issued. |
 
 The books (**Accounting**) are not typed separately. Fiscenvo builds the postings from the documents
@@ -798,6 +818,9 @@ Deleting a customer, a draft invoice, an expense, an uploaded document, or a CRM
 task, contract) moves it to **Trash**. It stays there for 30 days and can be restored with **Restore**.
 After 30 days it is deleted automatically. There is no "delete forever" button: the 30 days always
 apply.
+
+An expense that was ever in the books is not deleted: it is **voided**. It leaves the books and the
+returns, keeps its history, stays in the trash marked as kept, and is never purged.
 
 What cannot go to the trash:
 
@@ -824,7 +847,11 @@ For any date inside a filed VAT period, Fiscenvo refuses:
 - changing an expense's attachment;
 - approving an expense;
 - restoring an expense from the trash;
-- importing expenses, or invoices from a backup, into the period.
+- importing expenses, or invoices from a backup, into the period;
+- posting a journal entry, or reversing one, dated in the period;
+- recording or removing a payment, an applied credit note or a refund dated in the period;
+- matching, categorising or resetting a bank line dated in the period;
+- stock movements and stock counts dated in the period.
 
 The message is "This date is in a VAT period that is already filed". Expenses in the period are shown
 as read-only.
@@ -833,9 +860,8 @@ as read-only.
 
 The lock protects the documents that make up the VAT return. It does not block:
 
-- manual journal entries and fixed asset changes;
-- recording or removing payments and refunds;
-- bank imports and reconciliation;
+- fixed asset changes;
+- importing bank statement lines (matching them is blocked, above);
 - payroll;
 - drafts (they are blocked only when you try to issue them).
 
@@ -1103,7 +1129,8 @@ A community build is not the accredited product (section 1).
 | Topic | Evidence |
 | ----- | -------- |
 | Security requirements (MFA, encryption, monitoring, residency, continuity) | [COMPLIANCE.md](../COMPLIANCE.md) and its tests: `backend/tests/mfa.rs`, `passkeys.rs`, `smtp.rs`, `ai_scope.rs`, `residency.rs`, `shared_state.rs`, `integrations.rs`, `api_flow.rs` |
-| Audit file | [FAF.md](../FAF.md), `backend/tests/faf.rs` |
+| Audit file | [FAF.md](../FAF.md), `backend/tests/faf.rs`, `backend/tests/fta_faf.rs` |
+| FTA certification checklist and test cases | [fta/checklist.md](../fta/checklist.md), [fta/test-cases.md](../fta/test-cases.md) |
 | Filing workflow and period lock | [TAX-FILING.md](../TAX-FILING.md), `backend/tests/phase2.rs` |
 | Corporate Tax rules and sources | [CORPORATE-TAX.md](../CORPORATE-TAX.md) |
 | E-invoices | [E-INVOICING.md](../E-INVOICING.md); every scenario checked against the official schema and rules in CI |
