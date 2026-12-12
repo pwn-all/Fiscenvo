@@ -240,7 +240,8 @@ async fn create(
 
 /// Saves the profile. Bank details are where supplier payments go: replacing an IBAN or BIC already on file
 /// (a classic fraud: "our bank details changed") needs an admin, and every change is audited. So does another
-/// TRN or name on a profile with bank details: documents it no longer matches would go to a new profile.
+/// TRN or name on a profile with bank details: documents it no longer matches would go to a new profile. No
+/// TRN or name change may move an open bill to another profile (`409 supplier_bills`).
 async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -257,13 +258,19 @@ async fn update(
     if replaced(&old.data.iban, &data.iban) || replaced(&old.data.bic, &data.bic) || (old.data.has_bank() && renamed) {
         ctx.require(Role::Admin)?;
     }
-    if find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
+    let all = load_all(&st, &ctx).await?;
+    if find(&all, data.trn.as_deref(), &data.name).is_some_and(|p| p.id != id) {
         return Err(AppError::field("name", "taken"));
+    }
+    // Another TRN or name on a profile without bank details (an accountant's edit) makes it a new profile: it
+    // comes after every profile already there, so it never takes another's documents (`find`). One with bank
+    // details (an admin's edit) keeps its place, so it never loses its documents to a newer one.
+    let newest = renamed && !old.data.has_bank();
+    if renamed {
+        ensure_bills_stay(&st, &ctx, &all, id, Some((&data, newest))).await?;
     }
     let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    // Another TRN or name makes it a new profile (as deleting and adding it would): it comes after every
-    // profile already there, so an older one it now also matches keeps its documents (`find`).
     let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
         "UPDATE suppliers SET data = $3, updated_at = now(), created_at = CASE WHEN $4 THEN now() ELSE created_at END \
          WHERE id = $1 AND company_id = $2 RETURNING created_at, updated_at",
@@ -271,7 +278,7 @@ async fn update(
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "suppliers", id, &data))
-    .bind(renamed)
+    .bind(newest)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
@@ -281,8 +288,45 @@ async fn update(
     Ok(Json(Profile { id, data, created_at, updated_at }.to_json()))
 }
 
+/// Whoever edits or deletes profile `id` (`next`: its new details, and whether it moves after every other; `None`:
+/// deleted): no open bill may change profile, so none is paid to other bank details than it had
+/// (`409 supplier_bills`). A bill no profile matches any more cannot be paid at all.
+async fn ensure_bills_stay(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    all: &[Profile],
+    id: Uuid,
+    next: Option<(&SupplierData, bool)>,
+) -> AppResult<()> {
+    let mut order: Vec<(Uuid, &SupplierData)> = Vec::new();
+    for p in all {
+        match next {
+            _ if p.id != id => order.push((p.id, &p.data)),
+            Some((d, false)) => order.push((id, d)),
+            _ => {}
+        }
+    }
+    if let Some((d, true)) = next {
+        order.push((id, d));
+    }
+    let moved = crate::supplier_payments::bills(st, ctx).await?.iter().filter(|b| b.state != "paid").any(|b| {
+        let (trn, name) = (b.e.data.supplier_trn.as_deref(), b.e.data.supplier_name.as_str());
+        let before = find(all, trn, name).map(|p| p.id);
+        let after = order.iter().find(|(_, d)| d.is(trn, name)).map(|(p, _)| *p);
+        before.is_some() && after.is_some_and(|p| Some(p) != before)
+    });
+    if moved {
+        return Err(AppError::conflict(
+            "supplier_bills",
+            "Open bills of this or another supplier profile would change profile: change their supplier first",
+        ));
+    }
+    Ok(())
+}
+
 /// Deletes the profile and its portal link. Orders, bills and payment batches keep their own copies. A profile
-/// with bank details needs an admin: deleting and adding it again would replace them (`update`).
+/// with bank details needs an admin: deleting and adding it again would replace them (`update`). Neither may
+/// hand an open bill to another profile (`ensure_bills_stay`).
 async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -292,6 +336,7 @@ async fn remove(
     if load(&st, &ctx, id).await?.data.has_bank() {
         ctx.require(Role::Admin)?;
     }
+    ensure_bills_stay(&st, &ctx, &load_all(&st, &ctx).await?, id, None).await?;
     // Its answers and the invoices it sent through its portal are kept before the link goes with the profile.
     crate::supplier_portal::apply_answers(&st, &ctx).await?;
     crate::supplier_portal::open_uploads(&st, &ctx).await?;

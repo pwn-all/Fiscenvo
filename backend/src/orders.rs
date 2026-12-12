@@ -1033,24 +1033,36 @@ fn freeze_rates(docs: &[Stored], s: &mut Stored) {
             !credit || original.is_some_and(|o| x.id == o || (x.kind == "credit_note" && corrects(x) == Some(o)))
         })
         .collect();
-    let mut foreign: Vec<Uuid> =
-        s.doc.input.lines.iter().filter(|l| l.deposit_rate.is_some()).filter_map(|l| l.deposit_id).collect();
-    foreign.sort();
-    foreign.dedup();
-    for d in foreign {
-        // What the pool holds of `d` in 2400, in the deposit's currency and in AED.
-        let (mut net, mut aed) = (Decimal::ZERO, Decimal::ZERO);
-        for x in &pool {
-            let tx = x.doc.totals();
-            if x.doc.input.deposit && (x.id == d || (x.kind == "credit_note" && corrects(x) == Some(d))) {
-                net += sign(x) * tx.line_total;
-                aed += sign(x) * (tx.tax_inclusive_aed - tx.tax_total_aed - tx.margin_vat_aed);
+    // What the pool holds of each foreign deposit in 2400, in the deposit's currency and in AED: one pass, the
+    // totals only of the documents that are, credit or deduct one of them.
+    let mut held: BTreeMap<Uuid, (Decimal, Decimal)> = s
+        .doc
+        .input
+        .lines
+        .iter()
+        .filter(|l| l.deposit_rate.is_some())
+        .filter_map(|l| l.deposit_id.map(|d| (d, Default::default())))
+        .collect();
+    for x in &pool {
+        let own =
+            |d: &Uuid| x.doc.input.deposit && (x.id == *d || (x.kind == "credit_note" && corrects(x) == Some(*d)));
+        let deducts = |d: &Uuid| x.doc.input.lines.iter().any(|l| l.deposit_id == Some(*d));
+        if !held.keys().any(|d| own(d) || deducts(d)) {
+            continue;
+        }
+        let tx = x.doc.totals();
+        for (d, (net, aed)) in held.iter_mut() {
+            if own(d) {
+                *net += sign(x) * tx.line_total;
+                *aed += sign(x) * (tx.tax_inclusive_aed - tx.tax_total_aed - tx.margin_vat_aed);
             }
-            for (l, lt) in x.doc.input.lines.iter().zip(&tx.lines).filter(|(l, _)| l.deposit_id == Some(d)) {
-                net += sign(x) * lt.net;
-                aed += sign(x) * crate::ledger::advance_aed(l, lt);
+            for (l, lt) in x.doc.input.lines.iter().zip(&tx.lines).filter(|(l, _)| l.deposit_id == Some(*d)) {
+                *net += sign(x) * lt.net;
+                *aed += sign(x) * crate::ledger::advance_aed(l, lt);
             }
         }
+    }
+    for (d, (mut net, mut aed)) in held {
         let lines = &mut s.doc.input.lines;
         let mine: Vec<usize> = (0..lines.len()).filter(|j| lines[*j].deposit_id == Some(d)).collect();
         net += mine_sign * mine.iter().map(|j| t.lines[*j].net).sum::<Decimal>();

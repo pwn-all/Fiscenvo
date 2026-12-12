@@ -15,8 +15,12 @@ accountant may add them), because "our bank details changed" is the classic supp
 change is audited (`supplier.updated` with `bank_details_changed`, ids only). The ways round it need an admin
 too: **deleting** a profile with bank details (and adding it again with others), and another **TRN or name** on
 one (its documents would no longer find it, and a new profile would take them). When two profiles match a
-document (one by TRN, the other by name), the older one is its supplier; a profile given another TRN or name
-counts as new there, so it never takes over the documents of a profile already on file.
+document (one by TRN, the other by name), the older one is its supplier. A profile without bank details given
+another TRN or name counts as new there, so it never takes over the documents of a profile already on file; one
+with bank details (an admin's edit) keeps its place, so a newer profile never takes its documents. No TRN or name
+change and no deletion, whoever makes it, may move an open bill to another profile (`409 supplier_bills`): a bill
+is paid to the bank details it had. Change the bill's supplier first (for example give it its supplier's TRN);
+then the profile can be renamed or deleted.
 
 ## Supplier portal
 
@@ -175,7 +179,7 @@ or name to a profile with them: admin):
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
 | POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields? }` | `201` profile, or `200` the existing profile of that supplier |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (bills with `state`, `due_date`, `paid_at`, `batch`) |
-| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204` |
+| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (a TRN or name change, or the deletion, would move an open bill to another profile) |
 
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 

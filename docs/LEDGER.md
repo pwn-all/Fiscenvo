@@ -135,6 +135,12 @@ closed period is fine as long as the disposal and the depreciation it stops fall
   basis an advance is sales when received, like any invoice.
 - **Delivery notes** post the cost of the goods delivered (Dr 5000 / Cr 1200, source `delivery`) on the
   delivery date; the invoice that bills them moves no stock ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)).
+- **Landed costs** (freight, duty, insurance, clearing on received goods) are split once, on their date: the
+  share of the receipt's units still in stock (first in, first out per location) Dr 1200 Inventory, the share
+  of those already gone Dr 5000 Cost of sales, both Cr 2000 until the purchase posts (IAS 2.10–11, 2.34; as
+  Odoo applies them to the remaining valuation layers). Later sales, returns, transfers and counts never split
+  them again; the capitalised part moves with the average cost. Not in a closed period; cancelling one
+  removes exactly what it posted ([ITEMS.md](ITEMS.md#landed-costs)).
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).

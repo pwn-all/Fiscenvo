@@ -142,7 +142,7 @@ formula; the Inventory account always equals the valuation):
 - Same-day order: opening, receipts, transfers, bin moves, assemblies, value-only costs (excise, stamps,
   landed costs), adjustments, returns, sales; events of one kind in the order they were recorded.
 - Kits issue their components and assembly orders consume and produce units ([Kits and assembly](#kits-and-assembly));
-  landed costs add value to the units of their receipt still held ([Landed costs](#landed-costs)).
+  a landed cost adds value once, on its date, to the units of its receipt still held ([Landed costs](#landed-costs)).
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
@@ -388,21 +388,28 @@ bringing the goods to their present location; taxes the entity recovers are not 
   included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase
   bills already took is not available again (`422 amount: out_of_range`). Pending, rejected, capitalised
   purchases and supplier credit notes cannot be used (`422 expense_id`).
-- Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`). The cost
-  belongs to the receipt's units (IAS 2.10–11): on its date, the share of them still held joins the stock where
-  they are (transfers carry them along), and the share already sold, used or written off is cost of sales
-  (IAS 2.34). Under the weighted average every unit leaving a location takes the receipt's units there in
-  proportion, so freight on 10 units of which 9 were sold adds 10% to stock and 90% to cost of sales, whatever
-  was received since. Units a customer returns bring back the receipt's share of the units used up, and units
-  transferred to a location short of stock carry the receipt's units only for those left once the shortage is
-  settled.
+- Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`). It is split
+  **once, on its date**, the way mainstream systems value it (Odoo applies a landed cost to the receipt's remaining
+  valuation layers): the share of the receipt's units still in stock is capitalised into the stock value where they
+  are (IAS 2.10–11) and from then on moves with the average cost like any other part of it; the share of units
+  already gone (sold, delivered, written off, used in an assembly) is cost of sales (IAS 2.34). Later sales,
+  returns, transfers and counts never split it again: goods returned later come back at the average, freight
+  included; goods sold when it was dated and returned later come back at the cost they left with, and the freight
+  stays in cost of sales.
+- Which units are still in stock: first in, first out per location. A location gives out (sells, writes off,
+  sends) its oldest units; a transfer carries the units it takes; units sold before any were there belong to no
+  receipt, and the receipt that covers them gives up as many. A customer return brings back the units sold last
+  (returns dated the same day as sales count after them); write-offs, assemblies and transfers never come back.
+  So freight on 10 units of which 9 were sold, with 100 received since, adds 10% to stock and 90% to cost of
+  sales; on 10 units oversold by 5 and 10 returned, 50% each.
 - A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
   lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`); cancel the
   landed costs first.
 - Ledger: Dr 1200 Inventory / Cr 2000 Payables on its date, cleared Dr 2000 / Cr the purchase's account when the
   purchase posts (its date, or its payment date on the cash basis, never before the landed cost), like receipts a
   purchase bills; so no period shows the purchase's cost twice or negative. It may not be dated, nor its
-  clearing fall, in a closed period (`409 period_locked`); cancelling it (`/cancel`) follows the same rule.
+  clearing fall, in a closed period (`409 period_locked`); cancelling it (`/cancel`) follows the same rule and
+  removes exactly what it posted (its split depends on quantities only, never on other landed costs).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |

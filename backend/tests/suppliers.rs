@@ -761,6 +761,46 @@ async fn supplier_payment_guards() {
     );
     ceo.ok("DELETE", &format!("{exp}/{gp}"), None).await;
     ceo.ok("DELETE", &format!("{sup}/{old}"), None).await;
+    // One supplier's profiles: a bill without a TRN is the older one's. An accountant's newer profile with their
+    // own IBAN never gets it: not with the same TRN (that is the same profile), not by re-identifying or deleting
+    // the older one, whoever does it; an admin correcting the older one's TRN leaves it the bill.
+    let alpha = |trn: &str, iban: Option<&str>| json!({ "name": "Alpha Paper", "trn": trn, "iban": iban });
+    let (own, theirs) = ("AE070331234567890123456", "AE750350000000123456789");
+    let first = id(&acc.ok("POST", &sup, Some(alpha("100444555600003", None))).await);
+    let same = acc.ok("POST", &sup, Some(alpha("100444555600003", Some(theirs)))).await;
+    assert_eq!((id(&same), &same["iban"]), (first.clone(), &Value::Null), "the same TRN is the same profile");
+    let newer = id(&acc.ok("POST", &sup, Some(alpha("100444555800003", Some(theirs)))).await);
+    let ap = id(&ceo.ok("POST", &exp, Some(bill("Alpha Paper", None, "AP-1", "AED", "10", "0.5"))).await);
+    let payee = async |ceo: &mut Browser| {
+        let due = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={main_id}"), None).await;
+        let row = due["bills"].as_array().unwrap().iter().find(|b| b["id"] == ap.as_str()).unwrap().clone();
+        row["supplier_id"].as_str().map(str::to_string)
+    };
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()));
+    let moves = |r: (StatusCode, Value)| {
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_bills")))
+    };
+    let url = format!("{sup}/{first}");
+    moves(acc.call("PUT", &url, Some(alpha("100444555900003", None))).await);
+    moves(acc.call("DELETE", &url, None).await);
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()), "the bill keeps its profile");
+    adm.ok("PUT", &url, Some(alpha("100444555600003", Some(own)))).await;
+    adm.ok("PUT", &url, Some(alpha("100444555900003", Some(own)))).await;
+    assert_eq!(payee(&mut ceo).await.as_deref(), Some(first.as_str()), "a corrected TRN keeps the bill");
+    let mut away = alpha("100444555900003", Some(own));
+    away["name"] = json!("Alpha Paper Mills");
+    moves(adm.call("PUT", &url, Some(away)).await);
+    moves(ceo.call("DELETE", &url, None).await);
+    // Once the bill names its supplier's TRN no other profile can take it, and the profile can go.
+    ceo.ok(
+        "PUT",
+        &format!("{exp}/{ap}"),
+        Some(bill("Alpha Paper", Some("100444555900003"), "AP-1", "AED", "10", "0.5")),
+    )
+    .await;
+    ceo.ok("DELETE", &url, None).await;
+    ceo.ok("DELETE", &format!("{exp}/{ap}"), None).await;
+    ceo.ok("DELETE", &format!("{sup}/{newer}"), None).await;
 
     // --- The approval amount is in AED at the bills' own rates, not the account's editable one ------
     let batches = format!("{base}/payment-batches");

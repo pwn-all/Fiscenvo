@@ -855,6 +855,70 @@ async fn landed_cost_after_sales_and_its_purchase() {
     ceo.ok("PUT", &url, Some(edit)).await;
 }
 
+/// A landed cost is split once, on its date (IAS 2.10–11, 2.34): units oversold and given back are the receipt's
+/// again, a same-day sale and return changes nothing, a write-off before it is gone. 1200 stays the stock register,
+/// and cancelling it puts the books back exactly as they were.
+#[tokio::test]
+async fn landed_cost_split_once_and_cancelled_exactly() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "landedonce").await;
+    let stock = format!("{base}/stock");
+    let reports = format!("{base}/ledger/reports");
+    let cust = customer(&mut ceo, &base).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let tiles = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Tiles", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mv = format!("{base}/items/{tiles}/movements");
+    let body =
+        json!({ "kind": "receipt", "date": "2026-11-02", "quantity": "10", "unit_cost": "10", "location_id": main });
+    let first = ceo.ok("POST", &mv, Some(body)).await["movements"][0]["source_id"].as_str().unwrap().to_string();
+    // 15 sold of 10, 10 returned, 1 written off; 4 sold and returned on one day: 4 of the receipt's units held.
+    let sell = async |ceo: &mut Browser, date: &str, qty: &str| {
+        let inv = draft(ceo, &base, &cust, date, &main, (&tiles, qty, json!([]))).await;
+        ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+        inv
+    };
+    let inv = sell(&mut ceo, "2026-11-03", "15").await;
+    returned(&mut ceo, &base, &inv, "2026-11-04", "10", json!([])).await;
+    let out = json!({ "kind": "adjustment", "date": "2026-11-05", "quantity": "-1", "reason": "Broken", "location_id": main });
+    ceo.ok("POST", &mv, Some(out)).await;
+    let inv = sell(&mut ceo, "2026-11-06", "4").await;
+    returned(&mut ceo, &base, &inv, "2026-11-06", "4", json!([])).await;
+    let books = async |ceo: &mut Browser| {
+        let bs = ceo.ok("GET", &format!("{reports}/balance-sheet?as_of=2026-11-30"), None).await;
+        let val = ceo.ok("GET", &format!("{stock}/valuation?date=2026-11-30"), None).await;
+        let pl = ceo.ok("GET", &format!("{reports}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+        assert_eq!(line(&bs["assets"], "1200"), num(&val["total_value"]), "1200 is the stock register: {bs} {val}");
+        (num(&val["total_value"]), line(&pl["lines"], "5000"), line(&pl["lines"], "7900"))
+    };
+    let before = books(&mut ceo).await;
+    assert_eq!(before.0, d("40"), "4 units at 10");
+    let purchase = json!({ "date": "2026-11-07", "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                           "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+                           "recoverable_percent": "100" });
+    let freight = ceo.ok("POST", &format!("{base}/expenses"), Some(purchase)).await["id"].as_str().unwrap().to_string();
+    let lc = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/landed-costs"),
+            Some(json!({ "expense_id": freight, "charge": "freight", "method": "quantity", "movement_ids": [first], "date": "2026-11-07" })),
+        )
+        .await;
+    let with = books(&mut ceo).await;
+    assert_eq!(with, (d("80"), before.1 + d("60"), Decimal::ZERO), "40 joins the 4 units, 60 is cost of the 6 gone");
+    ceo.ok("POST", &format!("{stock}/landed-costs/{}/cancel", lc["id"].as_str().unwrap()), None).await;
+    assert_eq!(books(&mut ceo).await, (before.0, before.1, d("100")), "as before; the freight is the purchase's again");
+}
+
 /// Batches, serials and bins checked across the lines of one document, on count approval, on bin moves and on
 /// partial refunds at the till.
 #[tokio::test]

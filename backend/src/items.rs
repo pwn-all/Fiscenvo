@@ -5,7 +5,7 @@
 //! Stock is valued in AED with a weighted moving average. Sales are not stored as movements: they
 //! are derived from issued invoices and credit notes whose lines carry an `item_id`, so stock always
 //! agrees with the documents.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -783,10 +783,9 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut places: BTreeMap<Place, Decimal> = BTreeMap::new();
     let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
-    // The receipts landed costs belong to: units received, and units still held per place (`follow`).
-    let mut held: BTreeMap<Uuid, Held> =
-        events.iter().filter_map(|e| e.receipt).map(|r| (r, Held::default())).collect();
-    let mut gone = Decimal::ZERO;
+    // The receipts landed costs belong to, and which of their units are where (`Fifo`).
+    let watched: BTreeSet<Uuid> = events.iter().filter_map(|e| e.receipt).collect();
+    let mut fifo = Fifo::default();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
             split = true;
@@ -823,19 +822,27 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                 (unit, Decimal::ZERO)
             }
             // Added to the value of the units on hand; with none on hand nothing is capitalised. A landed cost
-            // belongs to its receipt's units: those still held carry their share, wherever they are now; the
-            // share of those already used up is cost of sales (IAS 2.34, `item_postings`).
+            // is split once, on its date: the share of its receipt's units still held joins the stock where they
+            // are and moves with the average from then on; the share of those gone is cost of sales (IAS 2.34,
+            // `item_postings`).
             k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
-                let shares: Vec<(Uuid, Decimal)> = match e.receipt.map(|r| held.get(&r)) {
+                let shares: Vec<(Uuid, Decimal)> = match e.receipt {
                     None => vec![(key, round2(amount))],
-                    Some(Some((received, at))) if *received > Decimal::ZERO => {
-                        let kept: Decimal = at.values().sum();
-                        let weights: Vec<Decimal> = at.values().copied().collect();
-                        let places = at.keys().map(|p| if split { *p } else { company });
-                        places.zip(crate::assembly::shares(round2(amount * kept / received), &weights)).collect()
+                    Some(r) => {
+                        let received: Decimal = history
+                            .iter()
+                            .filter(|a: &&Applied| a.kind == EventKind::Receipt && a.source_id == r)
+                            .map(|a| a.quantity)
+                            .sum();
+                        let at = fifo.held(r, e.date);
+                        let weights: Vec<Decimal> = at.iter().map(|(_, n)| *n).collect();
+                        let kept: Decimal = weights.iter().sum();
+                        let part =
+                            if received > Decimal::ZERO { round2(amount * kept / received) } else { Decimal::ZERO };
+                        let places = at.iter().map(|(p, _)| if split { *p } else { company });
+                        places.zip(crate::assembly::shares(part, &weights)).collect()
                     }
-                    Some(_) => Vec::new(),
                 };
                 let mut change = Decimal::ZERO;
                 for (k, share) in shares {
@@ -874,8 +881,8 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             *here += e.quantity;
         }
         let location_on_hand = *here;
-        if !held.is_empty() {
-            follow(&mut held, &e, &locations, &transit, &mut gone);
+        if !watched.is_empty() {
+            fifo.apply(&e, &watched);
         }
         let applied = Applied {
             date: e.date,
@@ -927,70 +934,118 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     }
 }
 
-/// A receipt a landed cost adds to: units received, and those still held per location or transfer in transit.
-type Held = (Decimal, BTreeMap<Uuid, Decimal>);
+/// Units by the receipt they came in with (`None`: any other), oldest first.
+type Layers = VecDeque<(Option<Uuid>, Decimal)>;
 
-/// After `e` (its quantities applied): a watched receipt brings its units (only what is left once units sold
-/// before it arrived are settled); units leaving a place take their share of each receipt's units there,
-/// used up or, on a transfer, carried along (less those settling a shortage where they arrive); units coming
-/// back (a return) bring each receipt's share of the units used up. The average cost treats every unit alike,
-/// so each flow takes the receipts' units in proportion. `gone`: units used up so far, less those returned.
-fn follow(
-    held: &mut BTreeMap<Uuid, Held>,
-    e: &Event,
-    locations: &BTreeMap<Uuid, Decimal>,
-    transit: &BTreeMap<Uuid, Decimal>,
-    gone: &mut Decimal,
-) {
-    let zero = Decimal::ZERO;
-    let now = |m: &BTreeMap<Uuid, Decimal>, k: Uuid| m.get(&k).copied().unwrap_or_default().max(zero);
-    // Of `q` units that just reached `k`, the share still there once a shortage at `k` is settled.
-    let stays = |m: &BTreeMap<Uuid, Decimal>, k: Uuid, q: Decimal| match q.is_zero() {
-        true => zero,
-        false => (now(m, k) - (m.get(&k).copied().unwrap_or_default() - q).max(zero)) / q,
-    };
-    if e.kind == EventKind::Receipt && e.quantity > zero {
-        if let Some((received, at)) = held.get_mut(&e.source_id) {
-            *received += e.quantity;
-            let h = at.entry(e.location).or_default();
-            *h = (*h + e.quantity).min(now(locations, e.location));
-        }
-        return;
+/// Which units of the landed costs' receipts are where, first in, first out, like the remaining valuation layers
+/// a landed cost is applied to elsewhere: per place (a location, or a transfer in transit) with what it gave out
+/// without having it (`short`, settled by the next units in); a transfer carries the units it takes. Sales and
+/// deliveries keep their units, latest last, so a customer return brings back the units sold last; the day's
+/// returns come back after its sales (they sort before them). Write-offs, assemblies and transfers never come back.
+#[derive(Default)]
+struct Fifo {
+    places: BTreeMap<Uuid, (Layers, Decimal)>,
+    sold: Layers,
+    returns: Vec<(Date, Uuid, Decimal)>,
+}
+
+fn push(list: &mut Layers, tag: Option<Uuid>, n: Decimal) {
+    match list.back_mut() {
+        Some((t, m)) if *t == tag => *m += n,
+        _ => list.push_back((tag, n)),
     }
-    if e.kind == EventKind::Return && e.quantity > zero {
-        if *gone > zero {
-            let share = e.quantity * stays(locations, e.location, e.quantity) / *gone;
-            for (received, at) in held.values_mut() {
-                let used = (*received - at.values().sum::<Decimal>()).max(zero);
-                *at.entry(e.location).or_default() += (used * share).round_dp(8).min(used);
+}
+
+/// Up to `q` units off `list`, oldest first (`newest`: the other end), and how many it lacked.
+fn pop(list: &mut Layers, mut q: Decimal, newest: bool) -> (Vec<(Option<Uuid>, Decimal)>, Decimal) {
+    let mut out = Vec::new();
+    while q > Decimal::ZERO {
+        let Some((tag, n)) = (if newest { list.back_mut() } else { list.front_mut() }) else { break };
+        let t = q.min(*n);
+        out.push((*tag, t));
+        (*n, q) = (*n - t, q - t);
+        if n.is_zero() {
+            if newest {
+                list.pop_back()
+            } else {
+                list.pop_front()
+            };
+        }
+    }
+    (out, q)
+}
+
+impl Fifo {
+    fn take(&mut self, place: Uuid, q: Decimal) -> Vec<(Option<Uuid>, Decimal)> {
+        let (units, short) = self.places.entry(place).or_default();
+        let (mut out, missing) = pop(units, q, false);
+        if missing > Decimal::ZERO {
+            *short += missing;
+            out.push((None, missing));
+        }
+        out
+    }
+
+    fn put(&mut self, place: Uuid, units: Vec<(Option<Uuid>, Decimal)>) {
+        let (list, short) = self.places.entry(place).or_default();
+        for (tag, n) in units {
+            let settled = n.min(*short);
+            *short -= settled;
+            if n > settled {
+                push(list, tag, n - settled);
             }
         }
-        *gone = (*gone - e.quantity).max(zero);
-        return;
     }
-    // Where the units left from, how many are there now, and where they went (a transfer).
-    let (from, after, to) = match e.kind {
-        EventKind::Transfer if e.quantity > zero => {
-            (e.source_id, now(transit, e.source_id), Some((e.location, locations)))
+
+    /// Returns of an earlier day: the units sold last come back.
+    fn settle(&mut self, date: Date) {
+        if self.returns.first().is_some_and(|r| r.0 < date) {
+            for (_, place, q) in std::mem::take(&mut self.returns) {
+                let (mut units, missing) = pop(&mut self.sold, q, true);
+                units.push((None, missing));
+                self.put(place, units);
+            }
         }
-        EventKind::Transfer => (e.location, now(locations, e.location), Some((e.source_id, transit))),
-        EventKind::Move => return,
-        _ if e.quantity < zero => (e.location, now(locations, e.location), None),
-        _ => return,
-    };
-    let q = e.quantity.abs();
-    if to.is_none() {
-        *gone += q;
     }
-    let before = after + q;
-    let kept = to.map_or(zero, |(k, m)| stays(m, k, q));
-    for (_, at) in held.values_mut() {
-        let Some(h) = at.get(&from).copied().filter(|h| *h > zero) else { continue };
-        let left = (h * after / before).round_dp(8).min(h);
-        at.insert(from, left);
-        if let Some((k, _)) = to {
-            *at.entry(k).or_default() += ((h - left) * kept).round_dp(8);
+
+    /// After `e`'s quantities are applied.
+    fn apply(&mut self, e: &Event, watched: &BTreeSet<Uuid>) {
+        self.settle(e.date);
+        let (q, inflow) = (e.quantity.abs(), e.quantity > Decimal::ZERO);
+        match e.kind {
+            _ if q.is_zero() => {}
+            EventKind::Move => {}
+            EventKind::Transfer => {
+                let (from, to) = if inflow { (e.source_id, e.location) } else { (e.location, e.source_id) };
+                let units = self.take(from, q);
+                self.put(to, units);
+            }
+            EventKind::Return | EventKind::Sale | EventKind::Delivery if inflow => {
+                self.returns.push((e.date, e.location, q))
+            }
+            EventKind::Return | EventKind::Sale | EventKind::Delivery => {
+                for (tag, n) in self.take(e.location, q) {
+                    push(&mut self.sold, tag, n);
+                }
+            }
+            _ if inflow => {
+                let tag = (e.kind == EventKind::Receipt && watched.contains(&e.source_id)).then_some(e.source_id);
+                self.put(e.location, vec![(tag, q)]);
+            }
+            _ => {
+                self.take(e.location, q);
+            }
         }
+    }
+
+    /// The units of receipt `r` held on `date`, per place.
+    fn held(&mut self, r: Uuid, date: Date) -> Vec<(Uuid, Decimal)> {
+        self.settle(date);
+        self.places
+            .iter()
+            .map(|(p, (units, _))| (*p, units.iter().filter(|u| u.0 == Some(r)).map(|u| u.1).sum::<Decimal>()))
+            .filter(|(_, n)| *n > Decimal::ZERO)
+            .collect()
     }
 }
 
@@ -2489,6 +2544,92 @@ mod tests {
         let posts = item_postings(&item, &v);
         assert_eq!((v.history[4].value, v.value), (d("10.00"), d("20.00")));
         assert_eq!((sum(&posts, acct::INVENTORY), sum(&posts, acct::COST_OF_SALES)), (v.value, d("180.00")));
+    }
+
+    /// IAS 2.10–11, 2.34: split once on its date between the receipt's units still held (first in, first out per
+    /// location) and those gone; whatever happens later moves it with the average only.
+    #[test]
+    fn a_landed_cost_is_split_once_on_its_date() {
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData { name: "Tiles".into(), item_type: "G".into(), track_stock: true, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let landed =
+            |day: u8, r: &Event| Event { receipt: Some(r.source_id), ..ev(day, EventKind::Landed, "0", Some("100")) };
+        // (part of the freight in stock, 1200 = valuation, total cost of sales)
+        let split = |events: Vec<Event>, from: Option<u8>| {
+            let from = from.map(|d| Date::from_calendar_date(2026, time::Month::March, d).unwrap());
+            let v = value_with(events, Decimal::ZERO, from);
+            let posts = item_postings(&item, &v);
+            assert!(posts.iter().all(Posting::is_balanced));
+            let sum = |account: &str| -> Decimal {
+                posts.iter().flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
+            };
+            assert_eq!(sum(acct::INVENTORY), v.value, "1200 is the stock register");
+            let part = v.history.iter().filter(|a| a.kind == EventKind::Landed).map(|a| a.value).sum::<Decimal>();
+            (part, v, sum(acct::COST_OF_SALES))
+        };
+        let r = ev(1, EventKind::Receipt, "10", Some("10"));
+        // Oversold by 5, then 10 returned: the 5 on hand are the receipt's, half of it.
+        let (part, v, cogs) = split(
+            vec![r.clone(), ev(2, EventKind::Sale, "-15", None), ev(3, EventKind::Return, "10", None), landed(4, &r)],
+            None,
+        );
+        assert_eq!((part, v.value, cogs), (d("50.00"), d("100.00"), d("100.00")));
+        // Sold and returned the same day (returns sort first): all 10 are back, all of it is stock.
+        let day2 = [ev(2, EventKind::Return, "10", None), ev(2, EventKind::Sale, "-10", None)];
+        let (part, v, cogs) = split([r.clone()].into_iter().chain(day2).chain([landed(3, &r)]).collect(), None);
+        assert_eq!((part, v.value, cogs), (d("100.00"), d("200.00"), Decimal::ZERO));
+        // A write-off before it: 7 of the 10 left.
+        let (part, _, cogs) = split(vec![r.clone(), ev(2, EventKind::Adjustment, "-3", None), landed(3, &r)], None);
+        assert_eq!((part, cogs), (d("70.00"), d("30.00")));
+        // Two receipts: a write-off takes the older one's units, a sale the newer's, and the return brings back
+        // what was sold, never what was written off; the other way round, the other receipt's.
+        let s = ev(2, EventKind::Receipt, "10", Some("10"));
+        let (out, sale) = (ev(3, EventKind::Adjustment, "-10", None), ev(4, EventKind::Sale, "-10", None));
+        let back = ev(5, EventKind::Return, "10", None);
+        let base = vec![r.clone(), s.clone(), out.clone(), sale.clone(), back.clone()];
+        assert_eq!(split(base.iter().cloned().chain([landed(6, &r)]).collect(), None).0, Decimal::ZERO);
+        assert_eq!(split(base.into_iter().chain([landed(6, &s)]).collect(), None).0, d("100.00"));
+        let (out, sale) = (Event { date: sale.date, ..out }, Event { date: out.date, ..sale });
+        let base = vec![r.clone(), s.clone(), out, sale, back];
+        assert_eq!(split(base.iter().cloned().chain([landed(6, &r)]).collect(), None).0, d("100.00"));
+        assert_eq!(split(base.into_iter().chain([landed(6, &s)]).collect(), None).0, Decimal::ZERO);
+        // Returned after it: the units come back at the average that carries the freight; its split stays.
+        let after =
+            vec![r.clone(), ev(2, EventKind::Sale, "-4", None), landed(3, &r), ev(4, EventKind::Return, "4", None)];
+        let (part, v, cogs) = split(after, None);
+        assert_eq!((part, v.value, v.average, cogs), (d("60.00"), d("200.00"), d("20"), Decimal::ZERO));
+        // Dated while all were sold: cost of sales, also once they come back (at the cost they left with).
+        let sold =
+            vec![r.clone(), ev(2, EventKind::Sale, "-10", None), landed(3, &r), ev(4, EventKind::Return, "10", None)];
+        let (part, v, cogs) = split(sold, None);
+        assert_eq!((part, v.value, cogs), (Decimal::ZERO, d("100.00"), d("100.00")));
+        // Per location: 4 of the 10 moved to b before it, 2 more after it: a and b each carry their share and
+        // the later transfer takes a's average along.
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = |mut e: Event, l: Uuid| {
+            e.location = l;
+            e
+        };
+        let transfer = |day: u8, q: &str| {
+            let id = Uuid::now_v7();
+            let mut send = at(ev(day, EventKind::Transfer, &format!("-{q}"), None), a);
+            let mut arrive = at(ev(day, EventKind::Transfer, q, None), b);
+            (send.source_id, arrive.source_id) = (id, id);
+            [send, arrive]
+        };
+        let r = at(r, a);
+        let events: Vec<Event> =
+            [r.clone()].into_iter().chain(transfer(2, "4")).chain([landed(3, &r)]).chain(transfer(4, "2")).collect();
+        let (part, v, cogs) = split(events, Some(1));
+        assert_eq!((part, cogs), (d("100.00"), Decimal::ZERO));
+        assert_eq!(
+            (v.pools[&a].qty, v.pools[&a].val, v.pools[&b].qty, v.pools[&b].val),
+            (d("4"), d("80"), d("6"), d("120"))
+        );
     }
 
     #[test]
