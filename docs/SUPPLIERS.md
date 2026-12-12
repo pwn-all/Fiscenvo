@@ -32,7 +32,9 @@ nothing else does:
   payment was undone since, or it was saved while the profile was being deleted) is paid to nobody until an
   admin links it;
 - **an admin** links a bill to another profile (`PUT /expenses/:id/supplier`), audited
-  (`expense.supplier_changed` with both profiles); a batch already holding the bill must be made again.
+  (`expense.supplier_changed` with both profiles); a batch already holding the bill must be made again. The
+  bills to pay of a new batch, and the purchase itself, offer an admin or the owner the profiles that fit a bill
+  without one (or whose profile was deleted); other members see that an admin chooses.
 
 Bills saved before links existed, and bills whose supplier had no profile then, are linked the first time they
 are needed (the bills to pay, a batch, the supplier's page or portal, a profile saved or deleted), by the rule

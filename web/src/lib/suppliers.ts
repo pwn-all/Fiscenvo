@@ -15,6 +15,17 @@ export type Supplier = {
 	custom_fields?: Record<string, unknown>;
 };
 
+/** Whether a profile can be a bill's supplier: the same TRN where both have one, else the same name (`SupplierData::is`). */
+export function fitsBill(p: Pick<Supplier, 'name' | 'trn'>, b: { supplier_name: string; supplier_trn?: string | null }): boolean {
+	return p.trn && b.supplier_trn ? p.trn === b.supplier_trn : p.name.trim().toLowerCase() === b.supplier_name.trim().toLowerCase();
+}
+
+/** A bill's payee: linked to an existing profile, or else the profiles an admin may link it to. */
+export function payeeOf(profiles: Supplier[], b: { supplier_name: string; supplier_trn?: string | null; supplier_id?: string | null }) {
+	const linked = !!b.supplier_id && profiles.some((p) => p.id === b.supplier_id);
+	return { linked, dangling: !!b.supplier_id && !linked, fits: linked ? [] : profiles.filter((p) => p.id && fitsBill(p, b)) };
+}
+
 export type BillState = 'unpaid' | 'scheduled' | 'in_progress' | 'paid';
 export type Bill = {
 	id: string;

@@ -465,6 +465,8 @@ export type Expense = ExpenseInput & {
 	ever_booked?: boolean;
 	submitted_by?: string | null;
 	decision?: { status: 'approved' | 'rejected'; by_name: string; at: string; comment?: string | null } | null;
+	/** The supplier profile a bill is paid to (docs/SUPPLIERS.md); an admin changes it (PayeePicker). */
+	supplier_id?: string | null;
 };
 export type ExtractResult = { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string };
 
