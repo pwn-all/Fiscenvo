@@ -111,7 +111,7 @@ and refuses with a reason:
 | Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
 | The backup's schema is not newer than this server's | `newer_version` |
 | Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated, positive and in cents (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
-| While restoring: every row gets a new id, and a reference to another record (a foreign key) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
+| While restoring: every row gets a new id, and a reference to another record (a foreign key, and the invoice or quote of a sent-email log, whose reminder stages are unique across companies) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
 
 Whoever picks a backup password can sign a file, so the restore trusts nothing in it beyond the checks: every
 row's `company_id` is set to the restoring company whatever the file says, and the columns a backup leaves
@@ -173,7 +173,7 @@ beyond these bounds before reading anything else, and the upload stops at its ca
 | Parts | 256 (`backup/archive.rs` `MAX_PARTS`); an export that would need more fails with `too_many_parts` | A restore keeps every part open; the browser uploads up to 256 files |
 | One entry | 64 MiB uncompressed (`ENTRY_MAX`) | It is read into memory to check its SHA-256; an export writes data entries of about 4 MiB and files of a few MiB, so more is a zip bomb |
 | Argon2id of the manifest | `p` 1–8, `t` 1–10, `m_kib` from `8 × p` to 256 MiB, salt 16–64 bytes; exports clamp the server's own parameters to these | Memory and time per check. It runs once per check (every part must carry the same signed manifest) and waits for a slot of the server's KDF concurrency (one per CPU, shared with sign-ins) |
-| Uploads waiting for a restore | 4096 chunks (16 GiB) per member, across companies, until the jobs are deleted or expire (`413 backup_too_large`) | They are stored in the shared database |
+| Uploads waiting for a restore | 4096 chunks (16 GiB) per member, across jobs and companies, until the jobs are deleted or expire (`413 backup_too_large`); a member's uploads are counted one at a time, so parallel uploads cannot pass it together | They are stored in the shared database |
 | Jobs | One running export, check or restore per company; starting one is atomic (`409 backup_running`) | A double click would otherwise start the same job twice (sharing its scratch files) or two exports at once |
 
 A backup larger than 16 GiB can still be opened with 7-Zip and the backup password, but not restored through

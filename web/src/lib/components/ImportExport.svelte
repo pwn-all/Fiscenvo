@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { downloadBlob, getBlob, post } from '#lib/api.ts';
 	import { canWrite, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
-	import { AREAS } from '#lib/access.ts';
+	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
 	import { autoMap, mapCustomer, mapExpense, parseCsv, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
@@ -14,10 +14,11 @@
 
 	let { cid }: { cid: string } = $props();
 	const MAX_ROWS = 5000;
-	// Whole-company copies need the settings area and a view of every area (`access::route_scope`).
-	const whole = $derived(level('settings') === 'full' && AREAS.every((a) => level(a) !== 'none'));
-	const writer = $derived(canWrite() && whole);
-	const admin = $derived(isAdmin() && whole);
+	// Whole-company copies need a view of every area (`access::route_scope`): an export reads, the rest needs the
+	// settings area in full.
+	const exporter = $derived(canWrite() && seesAll(level, isAdmin()));
+	const writer = $derived(exporter && level('settings') === 'full');
+	const admin = $derived(isAdmin() && writer);
 
 	// Export -------------------------------------------------------------------------------------
 	async function exportCsv(entity: 'customers' | 'invoices' | 'expenses') {
@@ -176,7 +177,7 @@
 
 	{#if admin}<FullBackup {cid} />{/if}
 
-	{#if writer}
+	{#if exporter}
 		<section class="card stack">
 			<h2>{t('io.export')}</h2>
 			<p class="small muted">{t('io.export_sub')}</p>

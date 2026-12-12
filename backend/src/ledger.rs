@@ -1755,7 +1755,7 @@ async fn put_settings(
     {
         return Err(AppError::field("basis", "cash_basis_over_limit"));
     }
-    let mut tx = ctx.begin(&st.db).await?;
+    let mut tx = if close.is_some() { ctx.begin_exclusive(&st.db).await? } else { ctx.begin(&st.db).await? };
     let closed = match close {
         Some(until) => close_books(&mut tx, &ctx, until, body.reason.as_deref()).await?,
         None => None,

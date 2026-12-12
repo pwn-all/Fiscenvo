@@ -1149,6 +1149,7 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     // Only documents of the areas this member sees (`access.rs`): the bank area alone shows neither.
     if !ctx.reaches(Area::Sales, false) {
         book.invoices.clear();
+        book.payouts.clear(); // marketplace settlements are sales
     }
     if !ctx.reaches(Area::Purchases, false) {
         book.expenses.clear();
@@ -1378,12 +1379,12 @@ async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> 
     Ok(())
 }
 
-/// Reconciling writes the documents it links, each in its own area (`access.rs`): payments on invoices are
-/// sales, expenses and expense claims purchases; the bank area alone does not change them.
+/// Reconciling writes the documents it links, each in its own area (`access.rs`): payments on invoices and
+/// marketplace payouts are sales, expenses and expense claims purchases; the bank area alone changes neither.
 fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) -> AppResult<()> {
     for kind in kinds {
         match kind {
-            "invoice" => ctx.need(Area::Sales, true)?,
+            "invoice" | "payout" => ctx.need(Area::Sales, true)?,
             "expense" | "claim" => ctx.need(Area::Purchases, true)?,
             _ => {}
         }
@@ -1688,7 +1689,7 @@ async fn match_tx(
 
 async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
-    need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()))?;
+    need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     reconcilable(st, ctx, t).await?;
     let lease = lock_line(st, t).await?;
     let done: AppResult<()> = async {
@@ -1771,6 +1772,8 @@ async fn categorise_tx(
     rule: Option<Uuid>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
+    // Moving a payout's line elsewhere unmatches the payout.
+    need_areas(ctx, t.data.payout.filter(|_| code != acct::MARKETPLACE).map(|_| "payout"))?;
     reconcilable(st, ctx, t).await?;
     if !matches!(t.data.status(), "unmatched" | "categorised") {
         return Err(AppError::conflict("already_reconciled", "Undo the current reconciliation of this line first"));

@@ -349,6 +349,38 @@ async fn access_per_area() {
     assert_eq!(ceo.ok("POST", &format!("{}/match", line("Q2")), Some(pay)).await["status"], "matched");
     assert!(restricted(omar.call("POST", &format!("{}/reset", line("Q2")), None).await), "the payment stays");
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv_id}"), None).await["payment_status"], "paid");
+    // A marketplace payout is a sales record too: suggested with a view of sales, matched or undone with full.
+    let settlement = json!({ "marketplace": "amazon", "reference": "AMZ-ACCESS",
+        "rows": [{ "date": "2026-11-01", "kind": "sale", "amount": "210.00" }],
+        "payouts": [{ "date": "2026-11-17", "amount": "210.00" }] });
+    let s = ceo.ok("POST", &format!("{base}/marketplaces/import"), Some(settlement)).await;
+    let payout = json!({ "links": [{ "kind": "payout", "id": s["settlement"]["payouts"][0]["id"] }] });
+    let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n17/11/2026;AMAZON PAYOUT;Q3;;210.00\n";
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", account.as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "payout" })),
+    )
+    .await;
+    let open = ceo.ok("GET", &format!("{base}/bank/transactions?status=unmatched"), None).await;
+    let q3 = open["items"].as_array().unwrap().iter().find(|t| t["reference"] == "Q3").unwrap()["id"].clone();
+    let q3 = format!("{base}/bank/transactions/{}", q3.as_str().unwrap());
+    let kinds = async |b: &mut Browser| {
+        let s = b.ok("GET", &format!("{q3}/suggestions"), None).await;
+        s.as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "none" })))).await;
+    assert_eq!(kinds(&mut omar).await, Vec::<String>::new());
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "view" })))).await;
+    assert_eq!(kinds(&mut omar).await, ["payout"]);
+    assert!(restricted(omar.call("POST", &format!("{q3}/match"), Some(payout.clone())).await));
+    assert_eq!(ceo.ok("POST", &format!("{q3}/match"), Some(payout)).await["account"], "1160");
+    assert!(restricted(omar.call("POST", &format!("{q3}/reset"), None).await), "the payout stays matched");
+    let elsewhere = json!({ "account": "7100" });
+    assert!(restricted(omar.call("POST", &format!("{q3}/categorise"), Some(elsewhere)).await));
+    let all = ceo.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let now = all["items"].as_array().unwrap().iter().find(|t| t["reference"] == "Q3").unwrap().clone();
+    assert_eq!((&now["account"], &now["status"]), (&json!("1160"), &json!("categorised")), "{now}");
 
     // A project shows its invoices, expenses and profit: it needs sales and purchases; time tracking does not.
     ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "sales": "none" })))).await;

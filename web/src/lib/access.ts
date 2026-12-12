@@ -44,14 +44,21 @@ export function areaOf(path: string): Area | null {
 	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
 }
 
-// Pages that also show other areas' records need a view of those (`access::route_scope`).
-const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], projects: ['sales', 'purchases'] };
+// Pages that also show other areas' records need a view of those (`access::route_scope`). A project's page
+// (`projects/`) shows its invoices and expenses; the projects list keeps time tracking, which needs projects only.
+const ALSO: Record<string, Area[]> = { '': ['sales', 'purchases'], 'projects/': ['sales', 'purchases'] };
 
 /** Every area a page needs: its own, and those whose records it shows; none for pages every member reaches. */
 export function areasOf(path: string): Area[] {
 	const own = areaOf(path);
-	return own ? [own, ...(ALSO[path.split('/')[3] ?? ''] ?? [])] : [];
+	const [, , , seg = '', sub] = path.split('/');
+	return own ? [own, ...(ALSO[sub ? `${seg}/` : seg] ?? [])] : [];
 }
+
+/** Whether a member sees every area, as whole-company copies need (`access::route_scope`): payroll closed by an
+ * accountant's or a viewer's role is not a restriction (`access::split`), so only an admin's counts. */
+export const seesAll = (level: (a: Area) => Level, admin: boolean) =>
+	AREAS.every((a) => level(a) !== 'none' || (a === 'payroll' && !admin));
 
 /** The levels an owner or admin can choose for an area: the role's own, then everything below it; payroll
  * closed by the role (accountant, viewer) can be raised to its totals in the books. */

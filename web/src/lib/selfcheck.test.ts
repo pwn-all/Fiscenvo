@@ -1014,7 +1014,7 @@ test('decimal input: commas are thousands separators and dropped, only "." is th
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
 });
 
-import { AREAS, areaOf, areasOf, choices } from './access.ts';
+import { AREAS, areaOf, areasOf, choices, seesAll, type Area, type Level } from './access.ts';
 
 test('access per area: pages map to the server areas; only levels up to the role (and payroll totals) are offered', () => {
 	const c = '/c/0190a1b2-0000-7000-8000-000000000001';
@@ -1031,6 +1031,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	// The dashboard and projects show sales and purchases too, as on the server (review agy#37, codex#3).
 	assert.deepEqual(areasOf(c), ['reports', 'sales', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
+	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
 	assert.deepEqual(areasOf(`${c}/settings`), []);
 	assert.deepEqual(choices('sales', 'full'), ['full', 'view', 'none']);
@@ -1041,4 +1042,11 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(AREAS.length, 13);
 	// Every area has a label in the access editor.
 	for (const a of AREAS) assert.ok(`acc.area.${a}` in en, a);
+	// Whole-company copies: payroll closed by an accountant's role is no restriction, an admin's is (review agy#3).
+	const levels = (set: Partial<Record<Area, Level>>) => (a: Area): Level => set[a] ?? 'full';
+	assert.equal(seesAll(levels({ payroll: 'none', team: 'view' }), false), true, 'an unrestricted accountant');
+	assert.equal(seesAll(levels({ payroll: 'totals' }), false), true);
+	assert.equal(seesAll(levels({ payroll: 'none' }), true), false, 'an admin without payroll');
+	assert.equal(seesAll(levels({ payroll: 'none', sales: 'none' }), false), false);
+	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
 });

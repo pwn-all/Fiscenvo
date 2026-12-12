@@ -245,15 +245,20 @@ fn forge(part: &[u8], name: &str, data: Option<&[u8]>) -> Vec<u8> {
     out.finish().unwrap().into_inner()
 }
 
-/// Every part rewritten with `edit` applied to entry `name` and the manifest updated and signed again with
-/// the password: an edit by someone who knows the password passes the integrity checks.
+/// Every part rewritten with `edit` applied to entry `name` (added to the first part when the backup has none)
+/// and the manifest updated and signed again with the password: an edit by someone who knows the password
+/// passes the integrity checks.
 fn resign(parts: &[Vec<u8>], name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) -> Vec<Vec<u8>> {
     let (dir, paths) = scratch(parts);
     let mut r = PartsReader::open(&paths, ZIP_PW).unwrap();
     let mut m = r.manifest.clone();
+    let added = !m.entries.iter().any(|e| e.name == name);
+    if added {
+        m.entries.push(archive::Entry { name: name.into(), part: 1, size: 0, sha256: String::new() });
+    }
     let mut contents = Vec::new();
     for e in m.entries.iter_mut() {
-        let mut body = r.read(&e.name).unwrap();
+        let mut body = if added && e.name == name { Vec::new() } else { r.read(&e.name).unwrap() };
         if e.name == name {
             body = edit(body);
             (e.size, e.sha256) = (body.len() as u64, archive::sha256_hex(&body));
@@ -705,6 +710,17 @@ async fn full_backup_round_trip() {
         .await
         .unwrap();
     assert_eq!(attached, 0);
+    // A reminder log names its invoice or quote without a foreign key, and each reminder stage is sent once
+    // per document across companies: a log naming another company's record would silence its reminder.
+    let emails = "data/sales_emails/000001.jsonl";
+    let crafted = resign(&parts, emails, |_| {
+        let row = json!({ "id": Uuid::new_v4(), "company_id": cid, "doc_kind": "invoice", "doc_id": theirs,
+                          "stage": "overdue_7", "data": { "json": {} } });
+        format!("{row}\n").into_bytes()
+    });
+    let copy = fresh(&mut ceo, "Falcon Copy Three LLC").await;
+    let j = restore(&mut ceo, &copy, &crafted, ZIP_PW, true).await;
+    assert_eq!((refused(&j).1.as_str(), j["info"]["detail"].as_str()), ("invalid_record", Some(emails)), "{j}");
 
     // One job runs per company, also when two requests start one at once (a double click).
     let started =
@@ -776,7 +792,8 @@ async fn full_backup_round_trip() {
     let page = ceo.ok("GET", &format!("{target}/backup"), None).await;
     assert!(page["jobs"].as_array().unwrap().iter().any(|j| j["status"] == "restored"));
 
-    // A member's uploads waiting for a restore hold at most 4096 chunks (16 GiB) of the shared database.
+    // A member's uploads waiting for a restore hold at most 4096 chunks (16 GiB) of the shared database, also
+    // when two restores each send a chunk at once.
     let id = upload(&mut ceo, &target, &parts[..1]).await;
     let held: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM backup_chunks c JOIN backup_jobs j ON j.id = c.job_id \
@@ -790,16 +807,36 @@ async fn full_backup_round_trip() {
         "INSERT INTO backup_chunks (job_id, part, seq, bytes) SELECT $1, 2, s, '\\x00' FROM generate_series(1, $2) s",
     )
     .bind(id.parse::<Uuid>().unwrap())
-    .bind(4096 - held)
+    .bind(4095 - held)
     .execute(&db)
     .await
     .unwrap();
-    let chunks = format!("{target}/backup/jobs/{id}/chunks");
+    let other = ceo.ok("POST", &format!("{target}/backup/restore"), None).await["id"].as_str().unwrap().to_string();
+    let chunks = |job: &str| format!("{target}/backup/jobs/{job}/chunks");
     let chunk = |file: i32| json!({ "file": file, "seq": 0, "data": "AA==" });
-    let (status, err) = ceo.call("POST", &chunks, Some(chunk(3))).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("backup_too_large")), "{err}");
-    ceo.ok("POST", &chunks, Some(chunk(1))).await; // a chunk sent again replaces itself
-    ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("backup_uploads:{}", me.as_str().unwrap()))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let sends = [(chunks(&id), chunk(3)), (chunks(&other), chunk(1))].map(|(path, body)| {
+        let mut tab = ceo.clone();
+        tokio::spawn(async move { tab.call("POST", &path, Some(body)).await })
+    });
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    let mut got = Vec::new();
+    for send in sends {
+        let (status, err) = send.await.unwrap();
+        got.push((status.as_u16(), err["error"].as_str().map(str::to_string)));
+    }
+    got.sort();
+    assert_eq!(got, [(204, None), (413, Some("backup_too_large".to_string()))]);
+    ceo.ok("POST", &chunks(&id), Some(chunk(1))).await; // a chunk sent again replaces itself
+    for job in [&id, &other] {
+        ceo.ok("DELETE", &format!("{target}/backup/jobs/{job}"), None).await;
+    }
     let id = upload(&mut ceo, &target, &parts[..1]).await;
     ceo.ok("DELETE", &format!("{target}/backup/jobs/{id}"), None).await;
 }

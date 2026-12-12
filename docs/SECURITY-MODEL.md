@@ -148,21 +148,25 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   grants carry the granting member's restrictions as of each run. Messenger links, calls and AI outreach
   open the member's context, so their tools follow.
 - **No leaks through shared views.** Whole-company copies (full backup and restore, CSV exports, the
-  archive, migration), custom reports and management packs need every area visible. The trash, the
+  archive, migration), custom reports and management packs need every area visible (payroll closed by an
+  accountant's or a viewer's role is not a restriction, so it does not count). The trash, the
   amendment history and the notification bell show only the areas the member reaches (a self-billed
   invoice is a purchase there too: it needs purchases as well as sales, to list, restore or read its
-  history); bank match suggestions list open invoices only with sales and expenses or expense claims only
-  with purchases (a view is enough), so the bank area alone shows neither; the dashboard needs
+  history); bank match suggestions list open invoices and marketplace payouts only with sales and
+  expenses or expense claims only with purchases (a view is enough), so the bank area alone shows neither;
+  the dashboard needs
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
   invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only
-  projects. Without the team area the member list (`GET members`, for pickers) gives names only.
+  projects (the app's projects page keeps them, without the project list, for such a member). Without the
+  team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restriction is payroll (automation touches no payroll).
 - **Records written through another area.** A write that changes another area's records needs full
   access there too: a self-billed invoice is our purchase, so creating, editing, issuing, submitting or
   deleting one also needs purchases (reading it, and the self-billed list, a view of purchases); bank
-  reconciliation that records or removes invoice payments needs sales, and one that creates, matches or
+  reconciliation that records or removes invoice payments, or matches a marketplace payout to a line or
+  moves it off one (reset, another account), needs sales, and one that creates, matches or
   settles expenses or expense claims needs purchases (`bank::need_areas`, for the app, the assistant and
   bank rules alike).
 - **Audited, immediate.** A change is audited as `member.access_changed` with the member's id, role and

@@ -1149,7 +1149,7 @@ which applies to a company, so voided records are kept as long as the company's 
 | Method | Path | Response |
 | ------ | ---- | -------- |
 | GET | `/api/companies/:cid/trash` | `TrashItem[]` newest first |
-| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense dated in a closed period) |
+| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it) |
 
 A record purged from the trash takes its amendment history with it.
 

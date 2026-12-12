@@ -244,7 +244,12 @@ async fn closing_the_books_and_writes_do_not_interleave() {
     assert_eq!(owner.call("PUT", &settings, Some(both)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(owner.ok("GET", &settings, None).await["basis"], "accrual");
 
-    // The books are closed (as `close_books` does) while a purchase is between its period-lock check and its write.
+    // The books are closed (as `close_books` does) while a purchase, a deletion and a restore from the trash
+    // are between their period-lock checks and their writes.
+    let url = format!("{base}/expenses");
+    let kept = id(&owner.ok("POST", &url, Some(expense("2026-02-20", "Office Mart", None, None))).await);
+    let binned = id(&owner.ok("POST", &url, Some(expense("2026-02-21", "Office Mart", None, None))).await);
+    owner.ok("DELETE", &format!("{url}/{binned}"), None).await;
     let mut close = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE")
         .bind(&cid)
@@ -256,16 +261,41 @@ async fn closing_the_books_and_writes_do_not_interleave() {
         .execute(&mut *close)
         .await
         .unwrap();
-    let (mut tab, url) = (owner.clone(), format!("{base}/expenses"));
-    let path = url.clone();
-    let write =
-        tokio::spawn(
-            async move { tab.call("POST", &path, Some(expense("2026-02-20", "Office Mart", None, None))).await },
-        );
-    common::wait_blocked(&db, 1, "FOR KEY SHARE").await;
+    let writes = [
+        ("POST", url.clone(), Some(expense("2026-02-20", "Office Mart", None, None))),
+        ("DELETE", format!("{url}/{kept}"), None),
+        ("POST", format!("{base}/trash/expense/{binned}/restore"), None),
+    ]
+    .map(|(method, path, body)| {
+        let mut tab = owner.clone();
+        tokio::spawn(async move { tab.call(method, &path, body).await })
+    });
+    common::wait_blocked(&db, 3, "FOR KEY SHARE").await;
     close.commit().await.unwrap();
-    assert_eq!(code(write.await.unwrap()), (StatusCode::CONFLICT, Some("conflict".to_string())));
-    assert_eq!(owner.ok("GET", &url, None).await, json!([]), "nothing was booked into the closed month");
+    for write in writes {
+        assert_eq!(code(write.await.unwrap()), (StatusCode::CONFLICT, Some("conflict".to_string())));
+    }
+    let list = owner.ok("GET", &url, None).await;
+    let ids: Vec<String> = list.as_array().unwrap().iter().map(id).collect();
+    assert_eq!(ids, [kept], "nothing was booked into, voided in or restored to the closed month");
+
+    // Two admins close the books at once: one does, the other is told to reload (not a deadlock).
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE").bind(&cid).execute(&mut *held).await.unwrap();
+    let closes = [owner.clone(), owner.clone()].map(|mut tab| {
+        let settings = settings.clone();
+        tokio::spawn(async move {
+            tab.call("PUT", &settings, Some(json!({ "books_closed_until": "2026-03-31" }))).await.0.as_u16()
+        })
+    });
+    common::wait_blocked(&db, 2, "books_closed_until FROM companies").await;
+    held.commit().await.unwrap();
+    let mut got = Vec::new();
+    for close in closes {
+        got.push(close.await.unwrap());
+    }
+    got.sort();
+    assert_eq!(got, [200, 409]);
 }
 
 #[tokio::test]
@@ -308,6 +338,33 @@ async fn duplicate_purchases_need_a_confirmation() {
     }
     got.sort();
     assert_eq!(got, [201, 409]);
+    // Saves waiting for that lock can hold every database connection: the one holding it reads on its own.
+    let url_db = std::env::var("DATABASE_URL_TEST").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&url_db)
+        .await
+        .unwrap();
+    let mut narrow = b.clone();
+    narrow.app = app(AppState::new(pool, test_config(url_db)));
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", &base["/api/companies/".len()..]))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let saves = ["INV-91", "INV-92"].map(|number| {
+        let (mut tab, url) = (narrow.clone(), url.clone());
+        tokio::spawn(
+            async move { tab.call("POST", &url, Some(expense("2026-03-01", "DEWA", trn, Some(number)))).await.0 },
+        )
+    });
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    for save in saves {
+        assert_eq!(save.await.unwrap(), StatusCode::CREATED);
+    }
     // A confirmed duplicate (the supplier restarted its numbering) is recorded.
     let mut again = expense("2025-06-01", "DEWA", trn, Some("INV-77"));
     again["allow_duplicate"] = json!(true);
@@ -398,6 +455,10 @@ async fn every_posting_date_respects_closed_books() {
     let paid_feb = id(&owner.ok("POST", &format!("{base}/expenses"), Some(paid_feb)).await);
     let march =
         owner.ok("POST", &format!("{base}/expenses"), Some(expense("2026-03-11", "Office Mart", None, None))).await;
+    let mut binned = expense("2026-03-14", "Office Mart", None, None);
+    binned["paid_at"] = json!("2026-02-21");
+    let binned = id(&owner.ok("POST", &format!("{base}/expenses"), Some(binned)).await);
+    owner.ok("DELETE", &format!("{base}/expenses/{binned}"), None).await;
     owner.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-02-28" }))).await;
     let tb = format!("{base}/ledger/reports/trial-balance?as_of=2026-02-28");
     let closed = owner.ok("GET", &tb, None).await;
@@ -424,6 +485,8 @@ async fn every_posting_date_respects_closed_books() {
     backdated["paid_at"] = json!("2026-02-25");
     assert_eq!(code(owner.call("PUT", &format!("{base}/expenses/{}", id(&march)), Some(backdated)).await), want);
     assert_eq!(code(owner.call("DELETE", &format!("{base}/expenses/{paid_feb}"), None).await), want);
+    // A March purchase paid in February comes back from the trash no more than it is deleted.
+    assert_eq!(code(owner.call("POST", &format!("{base}/trash/expense/{binned}/restore"), None).await), want);
     paid["paid_at"] = json!("2026-03-13");
     owner.ok("POST", &format!("{base}/expenses"), Some(paid)).await;
 }

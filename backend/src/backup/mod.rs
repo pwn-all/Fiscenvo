@@ -651,6 +651,11 @@ async fn upload(
     if running(&status) || status == "restored" {
         return Err(AppError::conflict("not_uploading", "This restore no longer takes files"));
     }
+    // The cap is the member's across jobs and companies: count and insert one upload of theirs at a time.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("backup_uploads:{}", ctx.auth.user_id))
+        .execute(&mut *tx)
+        .await?;
     let held: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM backup_chunks c JOIN backup_jobs j ON j.id = c.job_id \
          WHERE j.user_id = $1 AND j.kind = 'restore' AND j.expires_at > now() \
@@ -988,6 +993,8 @@ async fn apply_rows(
             .filter(|(t, c, to)| t == table && c.len() == 1 && tables::EXPORTED.iter().any(|(e, _)| e == to))
             .map(|(_, c, _)| c[0].as_str())
             .chain(columns.iter().any(|c| c == "id").then_some("id"))
+            // An invoice or a quote, without a foreign key; its reminder stages are unique across companies.
+            .chain((table == "sales_emails").then_some("doc_id"))
             .collect();
         let has_company = columns.iter().any(|c| c == "company_id");
         let skipped: Vec<&str> = tables::skipped(table).collect();

@@ -27,7 +27,7 @@
 	import Pager from '#lib/components/Pager.svelte';
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
 	import { paginate } from '#lib/paging.ts';
-	import { AREAS } from '#lib/access.ts';
+	import { seesAll } from '#lib/access.ts';
 
 	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
 	import AgentSettings from '#lib/components/AgentSettings.svelte';
@@ -51,7 +51,7 @@
 	const manage = $derived(isAdmin() && level('settings') === 'full');
 	const manageTax = $derived(isAdmin() && level('tax') === 'full');
 	// Management packs span every area, as custom reports do.
-	const managePacks = $derived(manage && AREAS.every((a) => level(a) !== 'none'));
+	const managePacks = $derived(manage && seesAll(level, true));
 	// An employee, or a member without the settings area, has only their own security settings and preferences here.
 	const personal = isEmployee() || level('settings') === 'none';
 	const asked = page.url.searchParams.get('tab') as Tab | null;

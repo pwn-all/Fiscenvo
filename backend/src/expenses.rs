@@ -418,7 +418,7 @@ pub async fn load_range(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(st, ctx, from, to, false).await
+    load(&st.db, ctx, from, to, false).await
 }
 
 /// Every expense, including those pending approval or rejected (lists, backups).
@@ -428,11 +428,11 @@ pub async fn load_range_all(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(st, ctx, from, to, true).await
+    load(&st.db, ctx, from, to, true).await
 }
 
 async fn load(
-    st: &AppState,
+    db: impl sqlx::PgExecutor<'_>,
     ctx: &CompanyCtx,
     from: Option<Date>,
     to: Option<Date>,
@@ -446,7 +446,7 @@ async fn load(
     .bind(from)
     .bind(to)
     .bind(all)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
@@ -501,7 +501,6 @@ fn document_of(d: &ExpenseData) -> (Option<&str>, &str, Option<&str>) {
 // supplier and number per row when a company keeps hundreds of thousands of purchases.
 async fn ensure_not_recorded(
     tx: &mut sqlx::PgConnection,
-    st: &AppState,
     ctx: &CompanyCtx,
     d: &ExpenseData,
     except: Option<Uuid>,
@@ -511,9 +510,10 @@ async fn ensure_not_recorded(
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("expense_documents:{}", ctx.id))
-        .execute(tx)
+        .execute(&mut *tx)
         .await?;
-    let all = load_range_all(st, ctx, None, None).await?;
+    // On the lock's own connection: saves waiting for the lock may hold every other one of the pool.
+    let all = load(tx, ctx, None, None, true).await?;
     if all.iter().any(|e| Some(e.id) != except && same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
             "duplicate",
@@ -633,7 +633,7 @@ pub async fn insert_tx(
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     if !allow_duplicate {
-        ensure_not_recorded(&mut tx, st, ctx, &data, None).await?;
+        ensure_not_recorded(&mut tx, ctx, &data, None).await?;
     }
     let e = insert_row(&mut tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
     Ok((e, tx))
@@ -736,7 +736,7 @@ pub async fn update(
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     if !body.allow_duplicate && document_of(&data) != document_of(&e.data) {
-        ensure_not_recorded(&mut tx, &st, &ctx, &data, Some(id)).await?;
+        ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(

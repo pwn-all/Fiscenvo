@@ -222,8 +222,10 @@ in plaintext (`companies.books_closed_until`), like the filed periods, because t
 no company key is at hand.
 
 Closing waits for the writes already under way, and a write whose request started before the books were
-closed is refused at its transaction (`409 conflict`; retrying it checks the new date). A request that
-changes `basis` and `books_closed_until` together saves both or neither.
+closed is refused at its transaction (`409 conflict`; retrying it checks the new date); moving a record to
+the trash and restoring one are such writes, and restoring an expense checks its payment date and spread
+months as deleting it does. Of two requests closing the books at once, the second gets `409 conflict`. A
+request that changes `basis` and `books_closed_until` together saves both or neither.
 
 ## Corporate Tax tags on expenses
 

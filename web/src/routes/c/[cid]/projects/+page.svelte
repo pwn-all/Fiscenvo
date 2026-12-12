@@ -3,10 +3,10 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { canWrite, errorText, toast } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
-	import type { Member, Project, ProjectDetail, ProjectList } from '#lib/projects.ts';
+	import type { Member, Project, ProjectDetail, ProjectList, Timesheet as Sheet } from '#lib/projects.ts';
 	import ProjectForm from '#lib/components/ProjectForm.svelte';
 	import ProjectTimer from '#lib/components/ProjectTimer.svelte';
 	import Timesheet from '#lib/components/Timesheet.svelte';
@@ -15,11 +15,15 @@
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
+	// Projects show their invoices and expenses (`access::route_scope`): without sales and purchases a member
+	// keeps time tracking only, with the active projects' names the timesheet gives.
+	const books = level('sales') !== 'none' && level('purchases') !== 'none';
 	let projects = $state<Project[] | null>(null);
+	let names = $state<{ id: string; name: string }[] | null>(null);
 	let members = $state<Member[]>([]);
 	let error = $state('');
 	let closed = $state(false);
-	let tab = $state<'projects' | 'timesheet'>(page.url.searchParams.get('tab') === 'timesheet' ? 'timesheet' : 'projects');
+	let tab = $state<'projects' | 'timesheet'>(!books || page.url.searchParams.get('tab') === 'timesheet' ? 'timesheet' : 'projects');
 	let creating = $state(false);
 	let logging = $state(false);
 	let version = $state(0);
@@ -27,7 +31,8 @@
 	async function load(id: string) {
 		error = '';
 		try {
-			({ projects, members } = await get<ProjectList>(`/api/companies/${id}/projects`));
+			if (books) ({ projects, members } = await get<ProjectList>(`/api/companies/${id}/projects`));
+			else names = (await get<Sheet>(`/api/companies/${id}/timesheet`)).projects;
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -37,11 +42,12 @@
 		untrack(async () => {
 			projects = null;
 			await load(id);
-			if (page.url.searchParams.has('new') && canWrite()) creating = true;
+			if (page.url.searchParams.has('new') && canWrite() && books) creating = true;
 		});
 	});
 
 	const active = $derived((projects ?? []).filter((p) => p.status === 'active'));
+	const picks = $derived(books ? projects && active.map((p) => ({ id: p.id, name: p.name })) : names);
 	const shown = $derived((projects ?? []).filter((p) => closed || p.status === 'active'));
 	const changed = () => {
 		version++;
@@ -66,22 +72,24 @@
 			<p class="muted small">{t('pj.sub')}</p>
 		</div>
 		<div class="row">
-			{#if active.length}<button class="btn" onclick={() => (logging = true)}><Icon name="plus" size={18} />{t('pj.log_time')}</button>{/if}
-			{#if canWrite()}<button class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={18} />{t('pj.new')}</button>{/if}
+			{#if picks?.length}<button class="btn" onclick={() => (logging = true)}><Icon name="plus" size={18} />{t('pj.log_time')}</button>{/if}
+			{#if canWrite() && books}<button class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={18} />{t('pj.new')}</button>{/if}
 		</div>
 	</div>
 
-	{#if projects}
-		<ProjectTimer {cid} projects={active.map((p) => ({ id: p.id, name: p.name }))} onchange={changed} />
+	{#if picks}
+		<ProjectTimer {cid} projects={picks} onchange={changed} />
 	{/if}
 
-	<div class="row filters">
-		<div class="tabs seg" role="tablist" aria-label={t('pj.title')}>
-			<button role="tab" aria-selected={tab === 'projects'} onclick={() => (tab = 'projects')}>{t('pj.tab_projects')}</button>
-			<button role="tab" aria-selected={tab === 'timesheet'} onclick={() => (tab = 'timesheet')}>{t('pj.tab_timesheet')}</button>
+	{#if books}
+		<div class="row filters">
+			<div class="tabs seg" role="tablist" aria-label={t('pj.title')}>
+				<button role="tab" aria-selected={tab === 'projects'} onclick={() => (tab = 'projects')}>{t('pj.tab_projects')}</button>
+				<button role="tab" aria-selected={tab === 'timesheet'} onclick={() => (tab = 'timesheet')}>{t('pj.tab_timesheet')}</button>
+			</div>
+			{#if tab === 'projects'}<label class="check small"><input type="checkbox" bind:checked={closed} /><span>{t('pj.show_closed')}</span></label>{/if}
 		</div>
-		{#if tab === 'projects'}<label class="check small"><input type="checkbox" bind:checked={closed} /><span>{t('pj.show_closed')}</span></label>{/if}
-	</div>
+	{/if}
 
 	{#if tab === 'timesheet'}
 		<Timesheet {cid} {version} />
@@ -133,7 +141,7 @@
 </Modal>
 
 <Modal bind:open={logging} title={t('pj.log_time')}>
-	{#if logging}<TimeEntryForm {cid} projects={active.map((p) => ({ id: p.id, name: p.name }))} onsaved={() => ((logging = false), changed())} />{/if}
+	{#if logging}<TimeEntryForm {cid} projects={picks ?? []} onsaved={() => ((logging = false), changed())} />{/if}
 </Modal>
 
 <style>

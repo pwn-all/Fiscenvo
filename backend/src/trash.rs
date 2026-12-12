@@ -25,7 +25,7 @@ use crate::documents::DocData;
 use crate::error::{AppError, AppResult};
 use crate::expenses::ExpenseData;
 use crate::invoices::InvoiceDoc;
-use crate::{AppState, filings, rfc3339};
+use crate::{AppState, rfc3339};
 
 pub const RETENTION_DAYS: i64 = 30;
 
@@ -78,12 +78,16 @@ fn sql(kind: &str) -> AppResult<(&'static str, &'static str)> {
     KINDS.iter().find(|(k, ..)| *k == kind).map(|(_, t, r)| (*t, *r)).ok_or_else(AppError::not_found)
 }
 
+/// Trashes a record in the company transaction: a deletion checked against the books' close date cannot land
+/// after the books were closed over it (`CompanyCtx::begin`).
 pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
     let (trash, _) = sql(kind)?;
-    let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&st.db).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query(trash).bind(id).bind(ctx.id).bind(ctx.auth.user_id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    tx.commit().await?;
     ctx.audit(&st.db, &format!("{kind}.trashed"), json!({ "id": id })).await;
     Ok(())
 }
@@ -209,21 +213,23 @@ pub async fn restore(
         }
     }
     if kind == "expense" {
-        // An expense cannot come back into a VAT period that has been filed meanwhile.
-        let date: Option<time::Date> =
-            sqlx::query_scalar("SELECT date FROM expenses WHERE id = $1 AND company_id = $2")
-                .bind(id)
-                .bind(ctx.id)
-                .fetch_optional(&st.db)
-                .await?;
-        if let Some(d) = date {
-            filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        // An expense comes back only where it could be deleted: its date, payment and spread all open.
+        let row = sqlx::query("SELECT data, imported_cutover FROM expenses WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+        if let Some(r) = row {
+            let data: ExpenseData = open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            crate::expenses::ensure_open(&st, &ctx, &data, r.get("imported_cutover")).await?;
         }
     }
-    let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&st.db).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    tx.commit().await?;
     ctx.audit(&st.db, &format!("{kind}.restored"), json!({ "id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }

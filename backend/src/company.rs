@@ -213,12 +213,23 @@ impl CompanyCtx {
     /// Starts a write transaction pinned to the key version this request unwrapped.
     /// Key rotation and closing the books lock the same row `FOR UPDATE`, so writes never interleave with either.
     pub async fn begin(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+        self.begin_locked(db, "FOR KEY SHARE").await
+    }
+
+    /// `begin` holding the company row `FOR UPDATE`, for closing the books: two requests upgrading `begin`'s
+    /// shared lock would deadlock.
+    pub async fn begin_exclusive(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
+        self.begin_locked(db, "FOR UPDATE").await
+    }
+
+    async fn begin_locked(&self, db: &PgPool, lock: &'static str) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = db.begin().await?;
-        let (version, closed): (i32, Option<time::Date>) =
-            sqlx::query_as("SELECT key_version, books_closed_until FROM companies WHERE id = $1 FOR KEY SHARE")
-                .bind(self.id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let (version, closed): (i32, Option<time::Date>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT key_version, books_closed_until FROM companies WHERE id = $1 {lock}"
+        )))
+        .bind(self.id)
+        .fetch_one(&mut *tx)
+        .await?;
         if version != self.key_version {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
         }
