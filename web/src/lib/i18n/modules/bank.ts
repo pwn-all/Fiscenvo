@@ -264,7 +264,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.ai.other': 'غير واضح',
 	'bank.step_file': 'الملف',
 	'bank.step_check': 'التحقق',
-	'bank.file_hint': 'ملف CSV أو MT940 ‏(.sta، .940) أو CAMT.053 ‏(.xml) أو OFX ‏(.ofx، .qfx) أو QIF ‏(.qif) من الخدمات المصرفية عبر الإنترنت أو من حساب البطاقة.',
+	'bank.file_hint': 'التصدير بتنسيقات CSV، وMT940 (.sta، .940)، وISO 20022 CAMT.053 (.xml)، وOFX (.ofx، .qfx) أو QIF (.qif) من حسابك المصرفي عبر الإنترنت أو حساب بطاقتك.',
 	'bank.choose_file': 'اختيار ملف',
 	'bank.drop': 'أفلت كشف الحساب هنا',
 	'bank.format.csv': 'CSV',
