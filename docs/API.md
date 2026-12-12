@@ -72,7 +72,7 @@ type Feed = {
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/bank-feeds` | – | `{configured, connections: Feed[], bank_accounts: {id, name, currency}[]}` |
 | GET | `/api/companies/:cid/bank-feeds/providers` | – | `{providers}` from the bridge (cached 5 minutes). Owner/admin |
-| POST | `/api/companies/:cid/bank-feeds` | `{provider, credentials?}` | `Feed`, or `{id, status: "redirect", redirect_url}` for a consent page. Owner/admin. `422` field errors `credentials.<name>`; `bank_*` errors from the bridge |
+| POST | `/api/companies/:cid/bank-feeds` | `{provider, credentials?}` | `Feed`, or `{id, status: "redirect", redirect_url}` for a consent page. Owner/admin. `422` field errors `credentials.<name>`; `bank_*` errors from the bridge; `409 bridge_changed` (the bridge was changed while connecting: nothing stored, connect again) |
 | POST | `/api/companies/:cid/bank-feeds/:id/complete` | `{state, callback}` | `Feed`. Owner/admin who started it, within 15 minutes; `422 state: invalid \| expired` |
 | POST | `/api/companies/:cid/bank-feeds/:id/accounts` | – | `Feed` with the bank's accounts. Owner/admin |
 | PUT | `/api/companies/:cid/bank-feeds/:id/mapping` | `{mapping: {<bank account id>: <app bank account id> \| null}}` | `Feed`. Owner/admin; `422 mapping.<id>: invalid \| other_currency`; `409 sync_running` |

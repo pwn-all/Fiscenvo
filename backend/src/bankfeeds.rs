@@ -226,8 +226,17 @@ async fn call(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, Fail> {
-    let b = bridge(st, ctx).await?;
-    let mut req = request(st, &b, method, path)?.bearer_auth(&b.0.token).timeout(Duration::from_secs(60));
+    send(st, &bridge(st, ctx).await?, method, path, body).await
+}
+
+async fn send(
+    st: &AppState,
+    b: &(Bridge, bool),
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, Fail> {
+    let mut req = request(st, b, method, path)?.bearer_auth(&b.0.token).timeout(Duration::from_secs(60));
     if let Some(body) = body {
         req = req.json(body);
     }
@@ -418,7 +427,8 @@ async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         body["redirect_uri"] = json!(format!("{}/bank-feeds/callback", st.cfg.public_url));
         body["state"] = json!(state);
     }
-    let v = call(&st, &ctx, Method::POST, "/v1/connections", Some(&body)).await?;
+    let b = bridge(&st, &ctx).await?;
+    let v = send(&st, &b, Method::POST, "/v1/connections", Some(&body)).await?;
     let mut data = FeedData::default();
     let status = match v["status"].as_str() {
         Some("connected") => {
@@ -437,6 +447,9 @@ async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         return Err(Fail::Bridge("provider_unavailable").into());
     }
     let mut tx = ctx.begin(&st.db).await?;
+    if bridge_url_locked(&st, &ctx, &mut tx).await? != Some(b.0.url) {
+        return Err(AppError::conflict("bridge_changed", "The bank bridge changed while connecting; connect again"));
+    }
     sqlx::query(
         "INSERT INTO bank_feeds (id, company_id, provider, status, created_by, data) VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -873,13 +886,30 @@ async fn get_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
     Ok(Json(bridge_json(&st, own_bridge(&st, &ctx).await?.as_ref())))
 }
 
+/// The URL of the bridge in use, with the company row locked: connecting and changing the bridge both
+/// take this lock, so a connection is stored only while the bridge that made it is still the one in use.
+async fn bridge_url_locked(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection) -> AppResult<Option<String>> {
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT bridge_enc FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let own: Option<Bridge> = enc.map(|d| open_doc(&ctx.dek, BRIDGE_AAD, ctx.id, &d)).transpose()?;
+    Ok(own.or_else(|| st.cfg.bank_bridge.clone()).map(|b| b.url))
+}
+
 /// Connections belong to the bridge that made them: their opaque strings never go to another bridge.
-async fn bridge_change(st: &AppState, ctx: &CompanyCtx, from: Option<&str>, to: Option<&str>) -> AppResult<()> {
+async fn bridge_change(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    to: Option<&str>,
+) -> AppResult<()> {
+    let from = bridge_url_locked(st, ctx, tx).await?;
     let connected: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bank_feeds WHERE company_id = $1)")
         .bind(ctx.id)
-        .fetch_one(&st.db)
+        .fetch_one(&mut *tx)
         .await?;
-    if from != to && connected {
+    if from.as_deref() != to && connected {
         return Err(AppError::conflict("bank_feeds_connected", "Disconnect the bank feeds before changing the bridge"));
     }
     Ok(())
@@ -917,10 +947,9 @@ async fn put_bridge(
         _ => {}
     }
     e.finish()?;
-    let effective = current.as_ref().or(st.cfg.bank_bridge.as_ref()).map(|b| b.url.as_str());
-    bridge_change(&st, &ctx, effective, Some(&url)).await?;
-    let b = Bridge { url, token: token.unwrap_or_default() };
     let mut tx = ctx.begin(&st.db).await?;
+    bridge_change(&st, &ctx, &mut tx, Some(&url)).await?;
+    let b = Bridge { url, token: token.unwrap_or_default() };
     sqlx::query("UPDATE companies SET bridge_enc = $2 WHERE id = $1")
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, BRIDGE_AAD, ctx.id, &b))
@@ -933,9 +962,11 @@ async fn put_bridge(
 
 async fn remove_bridge(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
     session_admin(&ctx)?;
-    let current = own_bridge(&st, &ctx).await?.ok_or_else(AppError::not_found)?;
-    bridge_change(&st, &ctx, Some(&current.url), st.cfg.bank_bridge.as_ref().map(|b| b.url.as_str())).await?;
-    sqlx::query("UPDATE companies SET bridge_enc = NULL WHERE id = $1").bind(ctx.id).execute(&st.db).await?;
+    own_bridge(&st, &ctx).await?.ok_or_else(AppError::not_found)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    bridge_change(&st, &ctx, &mut tx, st.cfg.bank_bridge.as_ref().map(|b| b.url.as_str())).await?;
+    sqlx::query("UPDATE companies SET bridge_enc = NULL WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "bankfeed.bridge_removed", json!({})).await;
     Ok(StatusCode::NO_CONTENT)
 }

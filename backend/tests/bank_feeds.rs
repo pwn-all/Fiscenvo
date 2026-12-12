@@ -11,6 +11,7 @@ use common::{Browser, test_config};
 use fiscenvo::bankfeeds::Bridge;
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 const TOKEN: &str = "bridge-secret";
 const SECRET: &str = "very-secret-credential";
@@ -21,6 +22,8 @@ struct Fake {
     expired: bool,
     /// Every statements page has a next cursor (more than the sync reads in one go).
     endless: bool,
+    /// A connect request signals the first and waits for the second before answering.
+    hold: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -60,6 +63,11 @@ async fn fake_bridge() -> (String, Shared) {
             "/v1/connections",
             post(move |h: HeaderMap, Json(b): Json<Value>| async move {
                 rec(&f1, "connect", &b);
+                let hold = f1.lock().unwrap().hold.clone();
+                if let Some((arrived, go)) = hold {
+                    arrived.notify_one();
+                    go.notified().await;
+                }
                 if !authorised(&h) {
                     return deny();
                 }
@@ -421,11 +429,26 @@ async fn a_company_bridge_set_in_the_panel() {
 
     // A connection belongs to its bridge: no change of bridge while one exists.
     let elsewhere = json!({ "url": "https://bridge.example.ae", "token": "t" });
-    let (status, err) = ceo.call("PUT", &bridge, Some(elsewhere)).await;
+    let (status, err) = ceo.call("PUT", &bridge, Some(elsewhere.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_feeds_connected")));
     let (status, err) = ceo.call("DELETE", &bridge, None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bank_feeds_connected")));
     ceo.ok("DELETE", &format!("{feeds}/{}", c["id"].as_str().unwrap()), None).await;
+
+    // The bridge changes while a connection is being made at the old one: that connection is not stored.
+    let mut admin = member(&app, &mut ceo, &base, "admin", &run).await;
+    let (arrived, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fake.lock().unwrap().hold = Some((arrived.clone(), go.clone()));
+    let connect = json!({ "provider": "demo", "credentials": { "client_id": "C-2", "client_secret": SECRET } });
+    let ((status, err), changed) = tokio::join!(ceo.call("POST", &feeds, Some(connect)), async {
+        arrived.notified().await;
+        let changed = admin.call("PUT", &bridge, Some(elsewhere)).await.0;
+        go.notify_one();
+        changed
+    });
+    assert_eq!(changed, StatusCode::OK, "no connection yet");
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bridge_changed")));
+    assert_eq!(ceo.ok("GET", &feeds, None).await["connections"], json!([]));
     assert_eq!(ceo.call("DELETE", &bridge, None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], false);
     let audited: Vec<String> = sqlx::query_scalar(
@@ -435,7 +458,7 @@ async fn a_company_bridge_set_in_the_panel() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(audited.len(), 4, "three saves and the removal");
+    assert_eq!(audited.len(), 5, "four saves and the removal");
     assert!(audited.iter().all(|d| !d.contains(TOKEN)));
 
     // Without the development switch only public https addresses are accepted.
