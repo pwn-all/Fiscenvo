@@ -676,8 +676,20 @@ async fn stripe_on_demand_sessions_and_overpayments() {
         s4["payment_status"] = json!("paid");
         s4["payment_intent"] = json!("pi_4");
     }
-    let bank_transfer = json!({ "date": "2026-12-05", "amount": "100", "method": "30" });
-    ceo.ok("POST", &format!("{base}/invoices/{inv2}/payments"), Some(bank_transfer)).await;
+    // The bank transfer pays another invoice in full and these 100 (one line matched to both).
+    let inv3 = issue(&mut ceo, &base, &customer).await["id"].as_str().unwrap().to_string();
+    let bank = format!("{base}/bank");
+    let acc = ceo
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })))
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               05/12/2026;OASIS LLC;T1;;1150.00;1150.00\n";
+    let import = json!({ "content": csv, "filename": "statement" });
+    ceo.ok("POST", &format!("{bank}/accounts/{}/import", acc["id"].as_str().unwrap()), Some(import)).await;
+    let line =
+        ceo.ok("GET", &format!("{bank}/transactions"), None).await["items"][0]["id"].as_str().unwrap().to_string();
+    let both = json!({ "links": [{ "kind": "invoice", "id": inv3, "amount": "1050" }, { "kind": "invoice", "id": inv2, "amount": "100" }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(both)).await;
     let over = ceo.ok("GET", &format!("{base}/invoices/{inv2}"), None).await;
     assert_eq!((over["payments"].as_array().unwrap().len(), over["overpaid"].as_str()), (2, Some("100.00")));
     let overpaid: bool = sqlx::query_scalar(
@@ -730,6 +742,13 @@ async fn stripe_on_demand_sessions_and_overpayments() {
             ceo.call("DELETE", &format!("{base}/invoices/{inv2}/payments/{}", p["id"].as_str().unwrap()), None).await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("overpayment_refunded")));
     }
+    // Nor can the match be undone, and the refusal comes before the other invoice's payment is removed.
+    let (status, err) = ceo.call("POST", &format!("{bank}/transactions/{line}/reset"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("overpayment_refunded")));
+    let t = ceo.ok("GET", &format!("{bank}/transactions"), None).await["items"][0].clone();
+    assert_eq!((t["status"].as_str(), t["links"].as_array().unwrap().len()), (Some("matched"), 2));
+    let other = ceo.ok("GET", &format!("{base}/invoices/{inv3}"), None).await;
+    assert_eq!((other["payments"].as_array().unwrap().len(), other["payment_status"].as_str()), (1, Some("paid")));
     // Ledger: the refund leaves the bank and clears the customer's credit (receivables back to zero).
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance"), None).await;
     let receivables = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1100").cloned();

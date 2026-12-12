@@ -1543,6 +1543,24 @@ fn recorded_by(p: &invoices::Payment, line: Uuid) -> bool {
 /// Removes the payments a match recorded on invoices and the paid dates it set on imported bills
 /// (best effort: a payment already deleted by hand is fine).
 async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link]) -> AppResult<()> {
+    // Every invoice payment is checked before anything is undone: one refused leaves the whole match.
+    // shortcut: a refund made between this check and the removal still stops the undo midway (409); take
+    // the invoice's refund lock here if that ever shows up.
+    let mut payments = Vec::new();
+    for l in links.iter().filter(|l| l.kind == "invoice") {
+        // Only a missing invoice means no payment; any other error keeps the line matched.
+        let mut inv = match invoices::load(st, ctx, l.id).await {
+            Ok(inv) => inv,
+            Err(AppError::Api { code: "not_found", .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        // No id: the match was interrupted before saving it, and its payment (if any) names the line.
+        let mine = |p: &invoices::Payment| l.payment_id.map_or_else(|| recorded_by(p, line), |id| p.id == id);
+        let Some(pid) = inv.doc.payments.iter().find(|p| mine(p)).map(|p| p.id) else { continue };
+        inv.doc.payments.retain(|p| p.id != pid);
+        crate::payments::ensure_refunds_covered(&inv)?;
+        payments.push((l.id, pid));
+    }
     let claims: Vec<Uuid> = links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
@@ -1553,22 +1571,11 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
             Err(e) => return Err(e),
         }
     }
-    for l in links.iter().filter(|l| l.kind == "invoice") {
-        // No id: the match was interrupted before saving it, and its payment (if any) names the line.
-        let pid = match l.payment_id {
-            Some(pid) => Some(pid),
-            // Only a missing invoice means no payment; any other error keeps the line matched.
-            None => match invoices::load(st, ctx, l.id).await {
-                Ok(inv) => inv.doc.payments.iter().find(|p| recorded_by(p, line)).map(|p| p.id),
-                Err(AppError::Api { code: "not_found", .. }) => None,
-                Err(e) => return Err(e),
-            },
-        };
-        let Some(pid) = pid else { continue };
+    for (id, pid) in payments {
         // The invoice may be written meanwhile (a payment page, automation): each try reloads it.
         let mut tries = 0;
         loop {
-            match invoices::delete_payment(st, ctx, l.id, pid).await {
+            match invoices::delete_payment(st, ctx, id, pid).await {
                 Ok(_) => break,
                 Err(AppError::Api { code: "not_found", .. }) => break, // already gone
                 Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
