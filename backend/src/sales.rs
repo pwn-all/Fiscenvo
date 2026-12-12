@@ -260,7 +260,9 @@ pub(crate) async fn invoice_pdf_bytes(st: &AppState, ctx: &CompanyCtx, s: &Store
     render_pdf(invoice_print(st, ctx, s).await?).await
 }
 
-async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()> {
+/// Saves `q` over the version it was read from (`updated_at`): a conversion, a customer's answer or another
+/// save meanwhile wins (`409 quote_changed`).
+async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &mut Quote) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     // A quote saved for another customer leaves every other customer's portal in this transaction, so
     // their open pages cannot answer it before those portals are rebuilt (portal rows are locked first,
@@ -276,21 +278,29 @@ async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<()>
     .bind(q.doc.input.customer_id)
     .fetch_all(&mut *tx)
     .await?;
-    sqlx::query(
-        "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2",
+    let saved: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(q.id)
     .bind(ctx.id)
     .bind(&q.status)
     .bind(q.invoice_id)
     .bind(seal_doc(&ctx.dek, "quotes", q.id, &q.doc))
-    .execute(&mut *tx)
+    .bind(q.updated_at)
+    .fetch_optional(&mut *tx)
     .await?;
+    q.updated_at = saved.ok_or_else(changed_quote)?;
     tx.commit().await?;
     for c in previous.into_iter().map(Some).chain([q.doc.input.customer_id]) {
         crate::portal::touch(st, ctx, c).await;
     }
     Ok(())
+}
+
+fn changed_quote() -> AppError {
+    AppError::conflict("quote_changed", "This quote changed meanwhile; reload it and try again")
 }
 
 /// Quote lines follow the invoice rules; the quote itself is never a tax document.
@@ -387,9 +397,8 @@ async fn update_quote(
     }
     q.doc.input = checked_quote_input(&st, &ctx, input).await?;
     q.doc.customer = None; // re-frozen on the next send
-    save_quote(&st, &ctx, &q).await?;
+    save_quote(&st, &ctx, &mut q).await?;
     ctx.audit(&st.db, "quote.updated", json!({ "quote_id": id })).await;
-    q.updated_at = OffsetDateTime::now_utc();
     Ok(Json(quote_json(&st, &ctx, &q).await?))
 }
 
@@ -430,7 +439,7 @@ async fn set_quote_status(
         _ => {}
     }
     q.status = req.status;
-    save_quote(&st, &ctx, &q).await?;
+    save_quote(&st, &ctx, &mut q).await?;
     ctx.audit(&st.db, "quote.status", json!({ "quote_id": id, "status": q.status })).await;
     Ok(Json(quote_json(&st, &ctx, &q).await?))
 }
@@ -439,37 +448,38 @@ async fn set_quote_status(
 pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Stored)> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(st, ctx, id).await?;
-    // Claim first, so two clicks never create two invoices.
-    let claimed = sqlx::query(
-        "UPDATE quotes SET status = 'converted' WHERE id = $1 AND company_id = $2 AND status IN ('draft', 'sent', 'accepted')",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .execute(&st.db)
-    .await?
-    .rows_affected();
-    if claimed == 0 {
+    if !["draft", "sent", "accepted"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Only open quotes can be converted"));
     }
     let mut input = q.doc.input.clone();
     input.issue_date = invoices::today().to_string();
     input.due_date = None; // payment terms apply when the invoice is issued
-    let (inv, _) = match invoices::insert_draft(st, ctx, input).await {
-        Ok(r) => r,
-        Err(e) => {
-            sqlx::query("UPDATE quotes SET status = $3 WHERE id = $1 AND company_id = $2")
-                .bind(id)
-                .bind(ctx.id)
-                .bind(&q.status)
-                .execute(&st.db)
-                .await?;
-            return Err(e);
-        }
-    };
+    // The draft and the quote's link to it are one write over the version read: two clicks never make two
+    // invoices, and nothing is left half done.
+    let mut tx = ctx.begin(&st.db).await?;
+    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
     q.status = "converted".into();
-    q.invoice_id = Some(inv.id);
+    q.invoice_id = Some(inv);
     q.doc.converted_at = Some(now());
-    save_quote(st, ctx, &q).await?;
+    let saved: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE quotes SET status = $3, invoice_id = $4, data = $5, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $6 AND status IN ('draft', 'sent', 'accepted') \
+         RETURNING updated_at",
+    )
+    .bind(q.id)
+    .bind(ctx.id)
+    .bind(&q.status)
+    .bind(q.invoice_id)
+    .bind(seal_doc(&ctx.dek, "quotes", q.id, &q.doc))
+    .bind(q.updated_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    q.updated_at = saved.ok_or_else(changed_quote)?;
+    tx.commit().await?;
+    let inv = invoices::load(st, ctx, inv).await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv.id, "kind": inv.kind })).await;
+    crate::portal::touch(st, ctx, q.doc.input.customer_id).await;
     ctx.audit(&st.db, "quote.converted", json!({ "quote_id": id, "invoice_id": inv.id })).await;
     let data = json!({ "object": "quote", "id": id, "number": q.number, "status": "converted", "invoice_id": inv.id });
     crate::webhooks::emit(st, ctx.id, "quote.converted", data).await;
@@ -733,6 +743,30 @@ async fn quote_pdf(
     pdf_response(quote_print(&st, &ctx, &q).await?).await
 }
 
+/// A document as its customer may see it (a share link's snapshot): staff-only fields out, the contact's
+/// notes, the payment provider's state and errors, refund handling, e-invoice messages.
+fn for_customer(mut json: Value) -> Value {
+    let o = json.as_object_mut().expect("document is an object");
+    for k in ["created_by", "online_refunds", "expense_id", "imported_cutover", "location_id"] {
+        o.remove(k);
+    }
+    for party in ["customer", "principal"] {
+        if let Some(p) = o.get_mut(party).and_then(Value::as_object_mut) {
+            p.remove("notes");
+            p.remove("self_billing_agreed");
+        }
+    }
+    let pay =
+        o.get("online_payment").filter(|p| p.is_object()).map(|p| json!({ "active": p["active"], "url": p["url"] }));
+    if let Some(pay) = pay {
+        o.insert("online_payment".into(), pay);
+    }
+    if let Some(status) = o.get("einvoice").map(|e| e["status"].clone()) {
+        o.insert("einvoice".into(), json!({ "status": status }));
+    }
+    json
+}
+
 async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<DocView> {
     match kind {
         DocKind::Invoice => {
@@ -743,15 +777,13 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
             let t = s.doc.totals();
             let number = s.number.clone().unwrap_or_default();
             let print = invoice_print(st, ctx, &s).await?;
-            let mut json = s.to_json(None);
-            json.as_object_mut().expect("object").remove("created_by");
             Ok(DocView {
                 kind,
                 id,
                 // A sale to a consumer is not an e-invoice: no PINT AE XML to attach.
                 xml: if s.doc.b2c { None } else { Some(pint_ae::to_xml(&number, &s.doc)?) },
                 number,
-                json,
+                json: for_customer(s.to_json(None)),
                 seller: print.seller.clone(),
                 customer_email: s.doc.customer.as_ref().and_then(|c| c.data.email.clone()),
                 currency: s.doc.input.currency.clone(),
@@ -770,7 +802,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 kind,
                 id,
                 number: q.number.clone(),
-                json: q.to_json(customer.as_ref(), invoices::today()),
+                json: for_customer(q.to_json(customer.as_ref(), invoices::today())),
                 seller: print.seller.clone(),
                 customer_email: customer.and_then(|c| c.data.email),
                 currency: q.doc.input.currency.clone(),
@@ -1246,7 +1278,7 @@ async fn deliver(
         }
         q.doc.sent_at.get_or_insert_with(now);
         freeze_customer(st, ctx, &mut q).await;
-        save_quote(st, ctx, &q).await?;
+        save_quote(st, ctx, &mut q).await?;
     }
     ctx.audit(
         &st.db,

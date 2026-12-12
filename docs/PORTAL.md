@@ -78,6 +78,10 @@ The server can rebuild a page only while a request holds the company key:
   catches up payments synced from Stripe or bank feeds, plugin jobs, company profile and logo changes;
 - with **Update** on the Portal tab, and before the link is emailed.
 
+A rebuild never overwrites one made from newer books (`refreshed_at` is the time its books were read, and
+the page and its PDFs are written together only over an older one), so a slow automation run cannot bring
+back a quote moved to another customer or cancelled meanwhile.
+
 If something changes and **no member has been online since** (for example the customer paid through
 Stripe at night), the page keeps showing the last snapshot: the invoice still reads unpaid until someone
 opens the company. The page always shows "Last updated …" with that time, so the customer can tell.

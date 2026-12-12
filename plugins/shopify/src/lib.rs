@@ -48,7 +48,7 @@ const QUERY: &str = r#"query Orders($q: String!, $after: String) {
       shippingLines(first: 5) {
         nodes { title discountedPriceSet { shopMoney { amount } } taxLines { rate priceSet { shopMoney { amount } } } }
       }
-      refunds(first: 10) { legacyResourceId createdAt totalRefundedSet { shopMoney { amount } } }
+      refunds { legacyResourceId createdAt totalRefundedSet { shopMoney { amount } } }
     }
   }
 }"#;
@@ -180,7 +180,6 @@ fn parse(n: &Value) -> Result<Order, String> {
         "PAID" | "PARTIALLY_REFUNDED" => review.map_or(Action::Book, Action::Review),
         _ => Action::Wait,
     };
-    // shortcut: the first 10 refunds of an order only; upgrade to paging refunds if shops refund in more parts.
     let follow_ups = n["refunds"]
         .as_array()
         .into_iter()
@@ -376,6 +375,8 @@ mod tests {
         let q = body["query"].as_str().unwrap();
         assert!(q.contains("orders(first: 3, after: $after, query: $q, sortKey: UPDATED_AT)"));
         assert!(q.contains("lineItems(first: 20)"));
+        // A plain list, not a connection: `first` would truncate it and later refunds would never be credited.
+        assert!(q.contains("refunds { legacyResourceId"));
         let first: Value = serde_json::from_str(&request("x", None)).unwrap();
         assert!(first["variables"]["after"].is_null());
     }

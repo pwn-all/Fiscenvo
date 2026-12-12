@@ -813,6 +813,17 @@ async fn registers_sell_and_take_returns_at_their_location() {
     assert_eq!(sale["document"]["location_id"], zone.as_str(), "released from the zone");
     let item = ceo.ok("GET", &format!("{base}/items/{cigs}"), None).await;
     assert_eq!(at(&item, &zone), "49");
+
+    // --- The sale's location archived since: its goods come back to the refunding register's -------------
+    ceo.ok("PUT", &format!("{stock}/locations/{mall}"), Some(json!({ "name": "Mall kiosk", "archived": true }))).await;
+    let refund = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales/{sale_id}/refund"),
+            Some(json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash" })),
+        )
+        .await;
+    assert_eq!(refund["document"]["location_id"], zone.as_str());
 }
 
 /// Refunds of a sale add up to it exactly: VAT is worked out per document, so two one-unit refunds of a
@@ -1005,4 +1016,140 @@ async fn foreign_cash_drawers_and_sale_day_rates() {
         )
         .await;
     assert_eq!(closed["report"]["difference"], "0.00", "no false shortage");
+}
+
+/// What a cashier may not do through the back door: an "offline" sale priced below any price the item had in
+/// the session (beyond the discount limit), a till payment removed from the invoice alone; and a sale whose
+/// issue commits while the register closes is counted, never also listed as void.
+#[tokio::test]
+async fn offline_prices_till_payments_and_closing_during_an_issue() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos5-{run}@falcon.ae"), pw).await;
+    let profile = json!({ "legal_name": "Falcon Tea LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let item = |name: &str| json!({ "name": name, "item_type": "S", "unit_code": "C62", "price": "40", "currency": "AED", "tax_category": "S" });
+    let tea = ceo.ok("POST", &format!("{base}/items"), Some(item("Tea"))).await["id"].as_str().unwrap().to_string();
+    let old = ceo.ok("POST", &format!("{base}/items"), Some(item("Old blend"))).await;
+    let old_id = old["id"].as_str().unwrap().to_string();
+    let mut archived = old.clone();
+    archived["archived"] = json!(true);
+    ceo.ok("PUT", &format!("{base}/items/{old_id}"), Some(archived)).await;
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "10", "cashier_refunds": false });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("till5-{run}@falcon.ae"), "role": "cashier" })),
+        )
+        .await;
+    let mut till = Browser::new(&app);
+    till.register("Tariq", &format!("till5-{run}@falcon.ae"), pw).await;
+    till.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let session = till.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "t5" }))).await;
+    let sid = session["id"].as_str().unwrap().to_string();
+    let offline = |seq: u32, item: &str, price: &str| {
+        json!({ "lines": [{ "item_id": item, "quantity": "1", "unit_price": price }],
+                "payments": [{ "method": "cash", "amount": "100" }], "device": "t5",
+                "offline": { "seq": seq, "sold_at": fiscenvo::rfc3339(time::OffsetDateTime::now_utc()) },
+                "client_id": format!("00000000-0000-4000-8000-0000000005{seq:02}") })
+    };
+    let refused = |r: &(StatusCode, Value)| (r.0, r.1["fields"]["lines.0.unit_price"].as_str().map(str::to_string));
+    let limit = (StatusCode::UNPROCESSABLE_ENTITY, Some("discount_limit".to_string()));
+
+    // --- "Offline" is the till's word: its prices are held to the session's catalogue and the limit -------
+    assert_eq!(refused(&till.call("POST", &format!("{pos}/sales"), Some(offline(1, &tea, "0"))).await), limit);
+    assert_eq!(refused(&till.call("POST", &format!("{pos}/sales"), Some(offline(1, &tea, "35.99"))).await), limit);
+    assert_eq!(
+        refused(&till.call("POST", &format!("{pos}/sales"), Some(offline(1, &old_id, "40"))).await),
+        limit,
+        "archived before the session: not on the till"
+    );
+    let r = till.ok("POST", &format!("{pos}/sales"), Some(offline(1, &tea, "36"))).await;
+    assert_eq!(r["document"]["number"], "POS-1-0001", "10% off is within the cashier's limit");
+    // A price raised during the session: the till may still have sold at the earlier one.
+    let mut dearer = ceo.ok("GET", &format!("{base}/items/{tea}"), None).await;
+    dearer["price"] = json!("50");
+    ceo.ok("PUT", &format!("{base}/items/{tea}"), Some(dearer)).await;
+    let r = till.ok("POST", &format!("{pos}/sales"), Some(offline(2, &tea, "40"))).await;
+    assert_eq!(r["conflicts"].as_array().unwrap().len(), 1, "kept as a difference for the manager");
+    // The owner may price as they see fit (no limit).
+    let owner_sale = |seq: u32| {
+        let mut s = offline(seq, &tea, "1");
+        s["device"] = json!("o5");
+        s
+    };
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "o5" }))).await;
+    ceo.ok("POST", &format!("{pos}/sales"), Some(owner_sale(1))).await;
+
+    // --- A till payment is corrected with a refund, never removed from the invoice alone ---------------------
+    let sale = r["document"]["id"].as_str().unwrap().to_string();
+    let pid = r["document"]["payments"][0]["id"].as_str().unwrap().to_string();
+    let (status, body) = ceo.call("DELETE", &format!("{base}/invoices/{sale}/payments/{pid}"), None).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("pos_payment")));
+
+    // --- Closing while a sale's issue commits: the sale counts and its number is not void -----------------
+    let r3 = till
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": tea, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "52.50" }],
+                         "device": "t5" })),
+        )
+        .await;
+    till.ok(
+        "POST",
+        &format!("{pos}/sales"),
+        Some(json!({ "lines": [{ "item_id": tea, "quantity": "1" }], "payments": [{ "method": "cash", "amount": "52.50" }],
+                     "device": "t5" })),
+    )
+    .await;
+    let (r3_id, r3_number) = (r3["document"]["id"].as_str().unwrap(), r3["document"]["number"].as_str().unwrap());
+    sqlx::query("UPDATE invoices SET status = 'draft', number = NULL WHERE id = $1::uuid")
+        .bind(r3_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut issuing = db.begin().await.unwrap();
+    sqlx::query("UPDATE invoices SET status = 'issued', number = $2 WHERE id = $1::uuid")
+        .bind(r3_id)
+        .bind(r3_number)
+        .execute(&mut *issuing)
+        .await
+        .unwrap();
+    let mut tab = till.clone();
+    let path = format!("{pos}/sessions/{sid}/close");
+    let closing = tokio::spawn(async move { tab.call("POST", &path, Some(json!({ "counted": "205" }))).await });
+    for _ in 0..100 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'DELETE FROM invoices%'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    issuing.commit().await.unwrap();
+    let (status, closed) = closing.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let z = &closed["report"];
+    assert_eq!((z["sales"].as_u64(), z["voided"].clone()), (Some(4), json!([])), "{z}");
 }

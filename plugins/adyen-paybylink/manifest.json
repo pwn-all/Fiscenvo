@@ -1,7 +1,7 @@
 {
   "id": "ae.fiscenvo.adyen-paybylink",
   "name": "Adyen Pay by Link",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
     "en": "Payments through Adyen Pay by Link: Pay online on an invoice creates an Adyen payment link for the amount due, valid until the due date (at least 30 days, at most 68), and the payment is recorded on the invoice once Adyen reports the link completed. With Adyen's signed webhook, a credit note can refund the payment to where it came from.",

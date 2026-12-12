@@ -1514,6 +1514,16 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
     if let Some(d) = date {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // a filed period keeps its payments
     }
+    // A till's tender is also in its register's records (drawer, Z report): it is corrected by a POS refund.
+    let pos: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pos_sales WHERE invoice_id = $1 AND company_id = $2)")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    if pos {
+        return Err(AppError::conflict("pos_payment", "A payment taken at the till is corrected with a POS refund"));
+    }
     let removed = payment.applied_with;
     s.doc.payments.retain(|p| p.id != pid);
     crate::payments::ensure_refunds_covered(&s)?;

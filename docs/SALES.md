@@ -21,9 +21,9 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/quotes` | – | `QuoteSummary[]` |
 | POST | `/api/companies/:cid/quotes` | `InvoiceInput` (`kind` ignored) | `Quote` (201) |
-| GET/PUT | `/api/companies/:cid/quotes/:id` | `InvoiceInput` | `Quote`; PUT only while `draft`/`sent` |
+| GET/PUT | `/api/companies/:cid/quotes/:id` | `InvoiceInput` | `Quote`; PUT only while `draft`/`sent`. Every write (PUT, status, email, convert) applies only to the version it read: one that changed meanwhile (a conversion, the customer's answer, another member) gets `409 quote_changed` |
 | POST | `/api/companies/:cid/quotes/:id/status` | `{ status: "draft"\|"sent"\|"accepted"\|"declined" }` | `Quote` |
-| POST | `/api/companies/:cid/quotes/:id/convert` | – | `{ quote, invoice_id }`; 409 when not open. Claimed first, so a double click never creates two invoices |
+| POST | `/api/companies/:cid/quotes/:id/convert` | – | `{ quote, invoice_id }`; 409 when not open. The draft and the quote's link to it are one write, so a double click never creates two invoices and a failure leaves the quote as it was |
 
 ## Customer links (zero-knowledge sharing)
 
@@ -31,8 +31,10 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 active one with the current document (same key, new nonce, expiry extended to 90 days from now).
 Invoices must be issued. The link is `PUBLIC_URL/s/{id}#{key}`.
 
-- The snapshot (document, seller, logo, pay-online URL) is encrypted with a random 256-bit key using
-  AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved to another link.
+- The snapshot (document, seller, logo, pay-online URL) holds what the customer may see: the contact's notes,
+  the payment provider's state and errors, refund handling and e-invoice messages are left out. It is
+  encrypted with a random 256-bit key using AES-256-GCM with AAD `share:{id}`, so a snapshot cannot be moved
+  to another link.
 - The key exists only in the URL fragment, which browsers never send to servers, and sealed with the
   company key in `shares.key_enc`. A database copy or the public endpoint alone reveals nothing.
 - `GET /api/share/:id` (public, rate-limited 120/hour per IP, `Cache-Control: no-store`,

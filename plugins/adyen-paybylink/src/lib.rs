@@ -257,8 +257,8 @@ fn refund_outcome(psp: &str, stored: &Value) -> RefundAnswer {
 /// What a verified notification tells the plugin.
 #[derive(Debug, PartialEq)]
 enum Notice {
-    /// A link was paid by the payment `psp` (amount in minor units, currency, as signed).
-    Paid { link: String, psp: String, value: u64, currency: String },
+    /// A link was paid by the payment `psp` (amount in minor units, currency and merchant reference, as signed).
+    Paid { link: String, psp: String, value: u64, currency: String, reference: String },
     /// The refund `psp` of the payment `original` ended: `success`, and Adyen's reason when it did not.
     Refund { psp: String, original: String, success: bool, reason: String },
 }
@@ -276,6 +276,7 @@ fn hex(s: &str) -> Option<Vec<u8>> {
 /// eventCode:success, base64, compared in constant time.
 fn signed(item: &Value, key: &[u8]) -> bool {
     let s = |k: &str| item[k].as_str().unwrap_or_default().to_string();
+    // Joined raw: Adyen escapes `\` and `:` only in the key-value (HPP) signature, not in notifications.
     let value = item["amount"]["value"].as_u64().map(|v| v.to_string()).unwrap_or_default();
     let data = [
         s("pspReference"),
@@ -314,8 +315,10 @@ fn notices(body: &str, key: &[u8], merchant: &str) -> Result<Vec<Notice>, String
                 let link = item["additionalData"]["paymentLinkId"].as_str().filter(|l| is_id(l));
                 let value = item["amount"]["value"].as_u64();
                 let currency = item["amount"]["currency"].as_str();
+                let reference = item["merchantReference"].as_str().unwrap_or_default().into();
                 if let (Some(link), Some(value), Some(currency)) = (link, value, currency) {
-                    out.push(Notice::Paid { link: link.into(), psp: psp.into(), value, currency: currency.into() });
+                    let (link, psp, currency) = (link.into(), psp.into(), currency.into());
+                    out.push(Notice::Paid { link, psp, value, currency, reference });
                 }
             }
             // `pspReference` is the refund's, `originalReference` the payment's. REFUND_FAILED: a refund
@@ -338,10 +341,12 @@ fn notices(body: &str, key: &[u8], merchant: &str) -> Result<Vec<Notice>, String
     Ok(out)
 }
 
-/// Whether a paid notice is about this link: its amount and currency (signed) are the link's own. The
-/// link id itself is not signed by Adyen.
-fn same_amount(notice_value: u64, notice_currency: &str, link: &Value) -> bool {
-    link["amount"]["value"].as_u64() == Some(notice_value) && link["amount"]["currency"] == notice_currency
+/// Whether a paid notice is about this link: its amount, currency and merchant reference (signed) are the
+/// link's own (a link's payment carries the link's `reference`). The link id itself is not signed by Adyen.
+fn same_link(value: u64, currency: &str, reference: &str, link: &Value) -> bool {
+    link["amount"]["value"].as_u64() == Some(value)
+        && link["amount"]["currency"] == currency
+        && link["reference"] == reference
 }
 
 /// A refusal from Adyen for people: its status, message and error code, never the whole body.
@@ -458,9 +463,15 @@ pub fn on_webhook(Json(input): Json<Value>) -> FnResult<Json<Value>> {
     let api = Api::load()?;
     for notice in notices {
         match notice {
-            Notice::Paid { link, psp, value, currency } => {
+            Notice::Paid { link, psp, value, currency, reference } => {
+                let kept = fiscenvo::storage_get(&format!("p:{link}"))?;
+                // A link pays once: a replayed notice of another payment never redirects its refunds.
+                if !kept.is_null() && kept != psp.as_str() {
+                    fiscenvo::log("warn", &format!("link {link} already paid by {kept}: payment {psp} not kept"));
+                    continue;
+                }
                 let found = api.call("GET", &format!("/paymentLinks/{link}"), None, None)?;
-                if same_amount(value, &currency, &found) {
+                if same_link(value, &currency, &reference, &found) {
                     // shortcut: two small entries per paid link, so the 256 KiB storage holds about 4,000;
                     // past that new payments cannot be refunded here. Upgrade with a pruning rule if needed.
                     fiscenvo::storage_set(&format!("p:{link}"), json!(psp))?;
@@ -643,7 +654,7 @@ mod tests {
                     "amount": { "currency": "AED", "value": 105050 }, "expiresAt": "2027-01-10T23:59:59+04:00",
                     "reusable": false, "description": "Invoice INV/2026/0007", "shopperEmail": "accounts@oasis.example",
                     "applicationInfo": { "externalPlatform": { "name": "Fiscenvo" },
-                                         "merchantApplication": { "name": "Fiscenvo Adyen Pay by Link", "version": "1.0.0" } } })
+                                         "merchantApplication": { "name": "Fiscenvo Adyen Pay by Link", "version": "1.0.1" } } })
         );
         let mut bare = input();
         bare["buyer"] = Value::Null;
@@ -722,6 +733,10 @@ mod tests {
         unsigned["additionalData"] = json!({});
         assert!(!signed(&unsigned, &key()));
         assert!(!signed(item, &hex("00").unwrap()), "another key");
+        // Notifications sign the raw values (Adyen's libraries escape only the key-value HPP signature).
+        let raw = signed_item(json!({ "merchantReference": r"INV:2026\7", "pspReference": "7914073381342284",
+                                      "amount": { "currency": "AED", "value": 100 }, "success": "true" }));
+        assert!(signed(&raw, &key()));
         assert_eq!(hex("0aFf"), Some(vec![10, 255]));
         for bad in ["", "abc", "zz", "+1"] {
             assert_eq!(hex(bad), None, "{bad}");
@@ -767,7 +782,8 @@ mod tests {
                     link: "PL61C53A8B97E6915A".into(),
                     psp: "7914073381342284".into(),
                     value: 8700,
-                    currency: "EUR".into()
+                    currency: "EUR".into(),
+                    reference: "INV-7".into()
                 },
                 Notice::Refund {
                     psp: "991637486049186K".into(),
@@ -795,11 +811,14 @@ mod tests {
         forged["success"] = json!("true");
         assert!(notices(&body_of(&[forged]), &key(), "TestMerchant").is_err());
         assert!(notices("not json", &key(), "TestMerchant").is_err());
-        // The unsigned link id is kept only when the link's own amount and currency match the signed ones.
+        // The unsigned link id is kept only when the link's own amount, currency and reference match the
+        // signed ones: a signed notice of another invoice's payment with the same amount is not this link's.
         let link: Value = serde_json::from_str(LINK).unwrap();
-        assert!(same_amount(8700, "EUR", &link));
-        assert!(!same_amount(8700, "AED", &link), "another currency");
-        assert!(!same_amount(870, "EUR", &link));
+        let reference = "shopper-reference-ekvL83";
+        assert!(same_link(8700, "EUR", reference, &link));
+        assert!(!same_link(8700, "AED", reference, &link), "another currency");
+        assert!(!same_link(870, "EUR", reference, &link));
+        assert!(!same_link(8700, "EUR", "INV-7", &link), "another invoice's payment, same amount");
     }
 
     #[test]

@@ -167,6 +167,8 @@
 		try {
 			const s = await post<Session>(`${base}/sessions`, { float: float.trim() || '0', register: register.trim() || undefined, device });
 			pos = { ...pos!, session: s };
+			// The till's catalogue as of the opening: offline prices are checked against the prices since then.
+			items = await get<PosItem[]>(`${base}/items`).catch(() => items);
 			await keep(pos, items);
 			searchEl?.focus();
 		} catch (err) {
@@ -242,6 +244,12 @@
 		cart = [];
 		orderDiscount = '';
 		customer = null;
+		attempt = null;
+		// Money a terminal took for the abandoned cart never pays the next one: it is listed as unused (use it or pay it back).
+		if (approved.length) {
+			approved = [];
+			refresh().then(() => (unusedOpen = unused.length > 0));
+		}
 	}
 
 	// --- Customer --------------------------------------------------------------------------------------
@@ -319,6 +327,11 @@
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
 	let saleId = $state<string | null>(null);
+	// Another cart is another sale: the id kept to retry a sale whose answer was lost never records a different one.
+	$effect(() => {
+		void [cart.map((c) => [c.item.id, c.quantity, c.discount]), orderDiscount, customer?.id, saleCur.code];
+		saleId = null;
+	});
 
 	// Card payments a terminal approved that no sale recorded (the till reloaded, the sale failed): shown on load
 	// and at closing, to use for the sale on the till or pay back to the card.

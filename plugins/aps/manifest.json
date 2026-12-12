@@ -1,7 +1,7 @@
 {
   "id": "ae.fiscenvo.aps",
   "name": "Amazon Payment Services payments",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": { "name": "Fiscenvo", "key": "" },
   "description": {
     "en": "Card payments through an Amazon Payment Services payment link: Pay online on an invoice creates a link for the amount due, payable until 30 days after the due date, and the payment is recorded on the invoice once Amazon Payment Services reports it paid. A credit note can refund it to the card that paid.",
