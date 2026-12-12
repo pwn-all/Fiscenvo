@@ -176,7 +176,8 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as do
   the `deliver_sales_order` and `list_deliveries_to_invoice` tools, the bell's deliveries to invoice (never
   shown to a cashier or an employee), the values endpoint of a note's custom fields and automation notices
-  about notes (a payment batch's: the bank). Without the
+  about notes (a payment batch's: the bank). Landed costs (`stock/landed-costs`: they list purchases and move
+  their cost into stock) need inventory and a view of purchases. Without the
   team area the member list (`GET members`, for pickers) gives names only.
   Restricted members receive no management packs, and their visits do not run the company's automation,
   except an admin whose only restrictions are payroll, people or attendance (automation touches none of them).

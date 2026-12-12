@@ -121,6 +121,32 @@ impl LotLine {
         }
     }
 
+    /// The same `quantity` units put into `bin`: those `lots` name, and the rest that none names.
+    pub fn into_bin(lots: &[LotLine], quantity: Decimal, bin: &Option<String>) -> Vec<LotLine> {
+        let mut out = lots.to_vec();
+        let rest = quantity.abs() - out.iter().map(|l| l.quantity).sum::<Decimal>();
+        if rest > Decimal::ZERO && bin.is_some() {
+            out.push(LotLine { quantity: rest, ..Default::default() });
+        }
+        out.iter_mut().for_each(|l| l.bin.clone_from(bin));
+        out
+    }
+
+    /// What is left of `lots` once the units `taken` (matched by lot) are gone: what a sold line can still
+    /// bring back.
+    pub fn minus(lots: &[LotLine], taken: &[LotLine]) -> Vec<LotLine> {
+        let mut out = lots.to_vec();
+        for t in taken {
+            let mut q = t.quantity;
+            for l in out.iter_mut().filter(|l| l.lot == t.lot) {
+                let x = q.min(l.quantity);
+                (l.quantity, q) = (l.quantity - x, q - x);
+            }
+        }
+        out.retain(|l| l.quantity > Decimal::ZERO);
+        out
+    }
+
     /// The first `quantity` units of `lots` (a partial return of a line: what comes back by default).
     pub fn first(lots: &[LotLine], quantity: Decimal) -> Vec<LotLine> {
         let mut left = quantity;
@@ -589,6 +615,8 @@ pub struct Event {
     pub expense_linked: bool,
     /// Which batches, serials and bins the units are (quantities positive); the rest has none.
     pub lots: Vec<LotLine>,
+    /// A landed cost: the receipt (its movement id) whose units it belongs to.
+    pub receipt: Option<Uuid>,
 }
 
 /// An event after valuation: `value` is the signed AED change of the stock account.
@@ -753,6 +781,9 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
     let mut places: BTreeMap<Place, Decimal> = BTreeMap::new();
     let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
+    // The receipts landed costs belong to: units received, and units still held per place (`follow`).
+    let mut held: BTreeMap<Uuid, Held> =
+        events.iter().filter_map(|e| e.receipt).map(|r| (r, Held::default())).collect();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
             split = true;
@@ -788,18 +819,30 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                 variance = pools.entry(to).or_insert(start).inflow(q, unit, moved);
                 (unit, Decimal::ZERO)
             }
-            // Added to the value of the units on hand; with none on hand nothing is capitalised.
+            // Added to the value of the units on hand; with none on hand nothing is capitalised. A landed cost
+            // belongs to its receipt's units: those still held carry their share, wherever they are now; the
+            // share of those already used up is cost of sales (IAS 2.34, `item_postings`).
             k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
-                let p = pools.get_mut(&key).expect("pool");
-                if p.qty <= Decimal::ZERO {
-                    (amount, Decimal::ZERO)
-                } else {
-                    let change = round2(amount);
-                    p.val += change;
-                    p.avg = p.val / p.qty;
-                    (amount, change)
+                let shares: Vec<(Uuid, Decimal)> = match e.receipt.map(|r| held.get(&r)) {
+                    None => vec![(key, round2(amount))],
+                    Some(Some((received, at))) if *received > Decimal::ZERO => {
+                        let kept: Decimal = at.values().sum();
+                        let weights: Vec<Decimal> = at.values().copied().collect();
+                        let places = at.keys().map(|p| if split { *p } else { company });
+                        places.zip(crate::assembly::shares(round2(amount * kept / received), &weights)).collect()
+                    }
+                    Some(_) => Vec::new(),
+                };
+                let mut change = Decimal::ZERO;
+                for (k, share) in shares {
+                    if let Some(p) = pools.get_mut(&k).filter(|p| p.qty > Decimal::ZERO) {
+                        p.val += share;
+                        p.avg = p.val / p.qty;
+                        change += share;
+                    }
                 }
+                (amount, change)
             }
             EventKind::Opening | EventKind::Receipt | EventKind::Assembly if e.quantity > Decimal::ZERO => {
                 let p = pools.get_mut(&key).expect("pool");
@@ -828,6 +871,9 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             *here += e.quantity;
         }
         let location_on_hand = *here;
+        if !held.is_empty() {
+            follow(&mut held, &e, &locations, &transit);
+        }
         let applied = Applied {
             date: e.date,
             kind: e.kind,
@@ -875,6 +921,48 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
         lot_info,
         pools,
         per_location: split,
+    }
+}
+
+/// A receipt a landed cost adds to: units received, and those still held per location or transfer in transit.
+type Held = (Decimal, BTreeMap<Uuid, Decimal>);
+
+/// After `e` (its quantities applied): a watched receipt brings its units (only what is left once units sold
+/// before it arrived are settled); units leaving a place take their share of each receipt's units there,
+/// used up or, on a transfer, carried along. The average cost treats every unit alike, so each outflow
+/// takes the receipt's units in proportion.
+fn follow(
+    held: &mut BTreeMap<Uuid, Held>,
+    e: &Event,
+    locations: &BTreeMap<Uuid, Decimal>,
+    transit: &BTreeMap<Uuid, Decimal>,
+) {
+    let zero = Decimal::ZERO;
+    let now = |m: &BTreeMap<Uuid, Decimal>, k: Uuid| m.get(&k).copied().unwrap_or_default().max(zero);
+    if e.kind == EventKind::Receipt && e.quantity > zero {
+        if let Some((received, at)) = held.get_mut(&e.source_id) {
+            *received += e.quantity;
+            let h = at.entry(e.location).or_default();
+            *h = (*h + e.quantity).min(now(locations, e.location));
+        }
+        return;
+    }
+    // Where the units left from, how many are there now, and where they went (a transfer).
+    let (from, after, to) = match e.kind {
+        EventKind::Transfer if e.quantity > zero => (e.source_id, now(transit, e.source_id), Some(e.location)),
+        EventKind::Transfer => (e.location, now(locations, e.location), Some(e.source_id)),
+        EventKind::Move => return,
+        _ if e.quantity < zero => (e.location, now(locations, e.location), None),
+        _ => return,
+    };
+    let before = after + e.quantity.abs();
+    for (_, at) in held.values_mut() {
+        let Some(h) = at.get(&from).copied().filter(|h| *h > zero) else { continue };
+        let left = (h * after / before).round_dp(8).min(h);
+        at.insert(from, left);
+        if let Some(to) = to {
+            *at.entry(to).or_default() += h - left;
+        }
     }
 }
 
@@ -969,15 +1057,12 @@ pub async fn valuations_at(
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
             expense_linked: m.data.expense_id.is_some(),
+            receipt: None,
             lots,
         };
         if kind == EventKind::Move {
             // Out of the bins it names (or no bin), into `to_bin`: the same units, the same lots.
-            let mut into = m.data.lots.clone();
-            if into.is_empty() {
-                into.push(LotLine { quantity: m.data.quantity, ..Default::default() });
-            }
-            into.iter_mut().for_each(|l| l.bin.clone_from(&m.data.to_bin));
+            let into = LotLine::into_bin(&m.data.lots, m.data.quantity, &m.data.to_bin);
             push(m.item_id, event(-m.data.quantity, m.data.lots.clone()));
             push(m.item_id, event(m.data.quantity, into));
         } else {
@@ -997,6 +1082,7 @@ pub async fn valuations_at(
             source_id: s.id,
             reference: s.number.clone().unwrap_or_default(),
             expense_linked: false,
+            receipt: None,
             lots,
         };
         for l in &s.doc.input.lines {
@@ -1050,25 +1136,25 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             EventKind::Move | EventKind::Assembly => continue,
             // No value changes, except a transfer settling units sold short at its destination (`variance`).
             EventKind::Transfer => (acct::COST_OF_SALES, "stock", "Stock transfer"),
-            // Nothing left on hand to carry it: the cost of goods already sold (IAS 2.34), owed until cleared.
-            EventKind::Landed if a.value.is_zero() => {
-                if !a.unit_cost.is_zero() {
+            // Owed until the purchase that charged it reaches the books (`assembly::postings`). What no units
+            // on hand carry is the cost of goods already sold (IAS 2.34).
+            EventKind::Landed => {
+                let sold = a.unit_cost.round_dp(2) - a.value;
+                if !sold.is_zero() {
                     out.push(Posting {
                         date: a.date,
                         source: "stock",
                         source_id: Some(a.source_id),
                         reference: a.reference.clone(),
                         memo: format!("Landed cost of goods sold: {}", item.data.name),
-                        lines: vec![
-                            PostLine::debit(acct::COST_OF_SALES, a.unit_cost.round_dp(2)),
-                            PostLine::credit(acct::PAYABLES, a.unit_cost.round_dp(2)),
-                        ],
+                        lines: vec![PostLine::debit(acct::COST_OF_SALES, sold), PostLine::credit(acct::PAYABLES, sold)],
                     });
                 }
-                continue;
+                if a.value.is_zero() {
+                    continue;
+                }
+                (acct::PAYABLES, "stock", "Landed cost")
             }
-            // Owed until the purchase that charged it reaches the books (`assembly::postings`).
-            EventKind::Landed => (acct::PAYABLES, "stock", "Landed cost"),
             EventKind::Excise if a.value > Decimal::ZERO => (acct::EXCISE_TAX, "excise", "Excise capitalised"),
             // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
             EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
@@ -2012,6 +2098,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            receipt: None,
             lots: Vec::new(),
         }
     }
@@ -2305,6 +2392,57 @@ mod tests {
         let one = value(events, Decimal::ZERO);
         assert!(!one.per_location && one.average_at(a) == one.average);
         assert_eq!(one.history[3].value, d("-20.00"), "(100 + 200 + 300) / 30 = 20");
+    }
+
+    #[test]
+    fn a_landed_cost_belongs_to_its_receipts_units_wherever_they_are() {
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData { name: "Tiles".into(), item_type: "G".into(), track_stock: true, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sum = |posts: &[Posting], account: &str| -> Decimal {
+            posts.iter().flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
+        };
+        let landed = |day: u8, amount: &str, r: &Event| Event {
+            receipt: Some(r.source_id),
+            ..ev(day, EventKind::Landed, "0", Some(amount))
+        };
+        // 10 received at 10, 9 sold, 100 more received, then 100 of freight on the first 10: the unit still held
+        // carries 10, the 9 sold cost 90 more (IAS 2.34); the later receipt carries none of it.
+        let first = ev(1, EventKind::Receipt, "10", Some("10"));
+        let v = value(
+            vec![
+                first.clone(),
+                ev(2, EventKind::Sale, "-9", None),
+                ev(3, EventKind::Receipt, "100", Some("10")),
+                landed(4, "100", &first),
+            ],
+            Decimal::ZERO,
+        );
+        assert_eq!((v.history[3].value, v.value), (d("10.00"), d("1020.00")));
+        let posts = item_postings(&item, &v);
+        assert!(posts.iter().all(Posting::is_balanced));
+        assert_eq!((sum(&posts, acct::INVENTORY), sum(&posts, acct::COST_OF_SALES)), (v.value, d("180.00")));
+        assert_eq!(sum(&posts, acct::PAYABLES), d("-1200.00"), "both receipts and the whole freight owed");
+        // Per location: every unit moved from a to b before the freight came: b's units carry it.
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = |mut e: Event, l: Uuid| {
+            e.location = l;
+            e
+        };
+        let first = at(ev(1, EventKind::Receipt, "10", Some("10")), a);
+        let mut send = at(ev(2, EventKind::Transfer, "-10", None), a);
+        let mut arrive = at(ev(2, EventKind::Transfer, "10", None), b);
+        let transfer = Uuid::now_v7();
+        (send.source_id, arrive.source_id) = (transfer, transfer);
+        let events =
+            vec![first.clone(), send, arrive, landed(3, "100", &first), at(ev(4, EventKind::Sale, "-5", None), b)];
+        let from = Date::from_calendar_date(2026, time::Month::March, 1).unwrap();
+        let v = value_with(events, Decimal::ZERO, Some(from));
+        assert_eq!((v.history[3].value, v.average_at(b), v.value), (d("100.00"), d("20"), d("100.00")));
+        assert_eq!(sum(&item_postings(&item, &v), acct::COST_OF_SALES), d("100.00"), "5 units at 20, nothing expensed");
     }
 
     #[test]

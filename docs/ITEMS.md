@@ -142,7 +142,7 @@ formula; the Inventory account always equals the valuation):
 - Same-day order: opening, receipts, transfers, bin moves, assemblies, value-only costs (excise, stamps,
   landed costs), adjustments, returns, sales; events of one kind in the order they were recorded.
 - Kits issue their components and assembly orders consume and produce units ([Kits and assembly](#kits-and-assembly));
-  landed costs add value to the units on hand like excise ([Landed costs](#landed-costs)).
+  landed costs add value to the units of their receipt still held ([Landed costs](#landed-costs)).
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
@@ -162,8 +162,8 @@ formula; the Inventory account always equals the valuation):
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
-| Landed cost (freight, duty, insurance, clearing) on units on hand | 1200 Inventory | 2000 Payables |
-| Landed cost when none of the units are left at that location | 5000 Cost of sales | 2000 Payables |
+| Landed cost (freight, duty, insurance, clearing): the share of its receipt's units still held | 1200 Inventory | 2000 Payables |
+| Landed cost: the share of its receipt's units already sold or used | 5000 Cost of sales | 2000 Payables |
 | The purchase that charged it posts (its posting date, never before the landed cost's date) | 2000 Payables | the purchase's account |
 | Assembly order (one posting): finished units in, components out at their average | 1200 Inventory (net) | 5180 Production costs absorbed (labour and overhead) |
 | Assembly order: what back-dated movements later changed in the components' cost | 1200 / 5000 | 5000 / 1200 |
@@ -254,7 +254,10 @@ sales issued meanwhile are taken into account. Counters enter what they found (e
 no change), submit, and an **admin or the owner approves**: each difference becomes a stock
 adjustment at the location on the count date, valued at the average cost and posted Dr/Cr 1200
 Inventory against 5100 Stock adjustments. Approval is refused for a date in or before a closed period
-(`409 period_locked`) and happens once (`409 status`). Edits of one sheet are saved one at a time, so two
+(`409 period_locked`) and happens once (`409 status`). It checks batches and serials like any document, under
+the same lock: units found need their batch or serial, a serial once in a unit of one that is held nowhere else
+(`422 lines.<i>.lots…: required | duplicate | invalid`), and a batch or serial counted short must still be there
+afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one stay at their place. Edits of one sheet are saved one at a time, so two
 people counting different shelves never overwrite each other. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
 given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11), so invoice
 those instead of writing them off.
@@ -323,7 +326,9 @@ happened ([POS.md](POS.md)).
 
 A credit note that takes goods back names the batches and serials that come back (a credit note made from an
 invoice starts with the invoice line's); units it does not name come back without one (sold before tracking, or
-offline), but a serial still in stock never comes back twice.
+offline), but a serial still in stock never comes back twice. A serial comes in once and a batch has one expiry
+date across all lines of one document (a purchase order receipt, a credit note), as in stock already. A partial
+refund at the till brings back by default the sold line's batches and serials that earlier refunds did not.
 
 Tracking can start any time from `none` to `batch` (units already in stock have no batch and are taken last);
 any other change needs the item to hold no units (`409 stock_on_hand`). An item a kit uses keeps no tracking
@@ -383,10 +388,15 @@ bringing the goods to their present location; taxes the entity recovers are not 
   included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase
   bills already took is not available again (`422 amount: out_of_range`). Pending, rejected, capitalised
   purchases and supplier credit notes cannot be used (`422 expense_id`).
-- Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`): the cost
-  joins the units on hand at the receipt's location on that date (as excise does); if none are left there it is
-  cost of sales. Under the weighted average it is spread over every unit then on hand (IAS 2.27); date it on the
-  receipt to have it as if known on arrival.
+- Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`). The cost
+  belongs to the receipt's units (IAS 2.10–11): on its date, the share of them still held joins the stock where
+  they are (transfers carry them along), and the share already sold, used or written off is cost of sales
+  (IAS 2.34). Under the weighted average every unit leaving a location takes the receipt's units there in
+  proportion, so freight on 10 units of which 9 were sold adds 10% to stock and 90% to cost of sales, whatever
+  was received since.
+- A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
+  lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`); cancel the
+  landed costs first.
 - Ledger: Dr 1200 Inventory / Cr 2000 Payables on its date, cleared Dr 2000 / Cr the purchase's account when the
   purchase posts (its date, or its payment date on the cash basis, never before the landed cost), like receipts a
   purchase bills; so no period shows the purchase's cost twice or negative. It may not be dated, nor its
@@ -471,8 +481,6 @@ batches or serials (unchanged by this module).
 - Stock is valued in AED only; receipts in foreign currency must be converted by the user.
 - Weighted average only (per company or per location); no FIFO or standard cost, and batches and serials share
   their item's average.
-- A landed cost arriving after some of the goods were sold is spread over the units then on hand (date it on the
-  receipt to have it as at arrival).
 - Kit components have no batch or serial tracking; assemble the kit as a stock item to trace them. Excise goods are
   neither kit components nor assembled.
 - No MRP: no production scheduling, routings or work centres.

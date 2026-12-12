@@ -243,6 +243,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Supplier profiles and portals; payment batches pay bills from a bank account (docs/SUPPLIERS.md).
         ["suppliers", ..] => one(Purchases),
         ["payment-batches", ..] => Some(Scope::In(Purchases, &[Bank])),
+        // Landed costs list purchases and move their cost into stock (docs/ITEMS.md "Landed costs").
+        ["stock", "landed-costs", ..] => Some(Scope::In(Inventory, &[Purchases])),
         ["stock", ..] => one(Inventory),
         ["pos", ..] => one(Pos),
         ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
@@ -498,6 +500,11 @@ mod tests {
         assert!(!route_allowed(&view_files, &Method::POST, &path("files")), "uploading needs full");
         assert!(!route_allowed(&limits_of(&[(Area::Purchases, Level::None)]), &Method::POST, &path("files/x/expense")));
         assert!(route_allowed(&limits_of(&[(Area::Files, Level::None)]), &Method::GET, &path("notifications")));
+        // Landed costs show purchases and move their cost into stock.
+        let no_purchases = limits_of(&[(Area::Purchases, Level::None)]);
+        assert!(!route_allowed(&no_purchases, &Method::GET, &path("stock/landed-costs/expenses")));
+        assert!(!route_allowed(&no_purchases, &Method::POST, &path("stock/landed-costs")));
+        assert!(route_allowed(&no_purchases, &Method::POST, &path("stock/assemblies")));
     }
 
     #[test]

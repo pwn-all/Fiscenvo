@@ -813,8 +813,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   **Move** on the item shifts them between bins of one location. Counts list each bin and batch.
 - **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
   **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
-  value or weight), check the preview and save. The cost moves from the purchase into the goods' stock value.
-  Recoverable VAT, import VAT included, is never added.
+  value or weight), check the preview and save. The cost moves from the purchase into the stock value of the
+  received goods still held; the share of those already sold goes to cost of sales. Recoverable VAT, import VAT
+  included, is never added. To lower that purchase's cost later, cancel the landed cost first.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
   components out of stock. With stock tracking it is assembled: an **assembly order** consumes the components
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.

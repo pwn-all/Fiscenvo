@@ -2178,6 +2178,27 @@ async fn refund(
         );
     }
     let back = returned(&mut tx, &ctx, id).await?;
+    // What the earlier refunds of the sale (issued or being issued) took, per VAT category, and the batches and
+    // serials each sold line already brought back.
+    let earlier = sqlx::query(
+        "SELECT i.id, i.data, p.data AS sale FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.refund_of = $1 AND p.company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut taken_before: Vec<calc::Totals> = Vec::new();
+    let mut lots_back: HashMap<usize, Vec<crate::items::LotLine>> = HashMap::new();
+    for r in &earlier {
+        let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        let sale: SaleData = open_doc(&ctx.dek, "pos_sales", r.get("id"), r.get::<Vec<u8>, _>("sale").as_slice())?;
+        // A refund's lines follow its `returned` entries (`taken` below).
+        for ((line, _), l) in sale.returned.iter().zip(&doc.input.lines) {
+            lots_back.entry(*line).or_default().extend(l.lots.iter().cloned());
+        }
+        taken_before.push(doc.totals());
+    }
     let mut e = Errors::default();
     let mut lines = Vec::new();
     let mut taken: Vec<(usize, Decimal)> = Vec::new();
@@ -2194,31 +2215,24 @@ async fn refund(
             continue;
         }
         taken.push((r.line, r.quantity));
-        // What comes back is what the line sold: by default its first batches or serials.
-        if r.lots.iter().any(|l| l.lot.is_some() && !sold.lots.iter().any(|x| x.lot == l.lot)) {
+        // What comes back is what the line sold and did not bring back yet: by default its first batches or
+        // serials left.
+        let back_now = lots_back.entry(r.line).or_default();
+        let open = crate::items::LotLine::minus(&sold.lots, back_now);
+        let units = |ls: &[crate::items::LotLine], lot: &Option<String>| {
+            ls.iter().filter(|x| x.lot == *lot).map(|x| x.quantity).sum::<Decimal>()
+        };
+        if r.lots.iter().any(|l| l.lot.is_some() && units(&r.lots, &l.lot) > units(&open, &l.lot)) {
             e.add(format!("lines.{i}.lots"), "invalid");
         }
         let lots = match r.lots.is_empty() {
-            true => crate::items::LotLine::first(&sold.lots, r.quantity),
+            true => crate::items::LotLine::first(&open, r.quantity),
             false => r.lots.clone(),
         };
+        back_now.extend(lots.iter().cloned());
         lines.push(Line { quantity: r.quantity, lots, ..sold.clone() });
     }
     e.finish()?;
-    // What the earlier refunds of the sale (issued or being issued) took, per VAT category.
-    let earlier = sqlx::query(
-        "SELECT i.id, i.data FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
-         WHERE p.refund_of = $1 AND p.company_id = $2",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut taken_before: Vec<calc::Totals> = Vec::new();
-    for r in &earlier {
-        let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
-        taken_before.push(doc.totals());
-    }
     let sold = orig.doc.totals();
     let of = |t: &calc::Totals, cat: &str| {
         t.breakdown.iter().find(|b| b.category == cat).map_or((Decimal::ZERO, Decimal::ZERO), |b| (b.taxable, b.tax))

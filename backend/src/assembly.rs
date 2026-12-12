@@ -404,6 +404,39 @@ pub fn booked_cost(e: &StoredExpense) -> Option<Decimal> {
     )
 }
 
+/// One purchase's landed costs are checked one at a time, against its cost as last saved, held until `conn`'s
+/// transaction ends.
+async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("landed:{expense}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A purchase edit (`next`: as it would be booked) may not leave less cost than its posted landed costs and
+/// the receipts it bills took (`409 landed_cost`): their clearing entries credit its account by those amounts,
+/// which would go negative, or (a capitalised purchase) count the cost twice. Cancel the landed costs first.
+pub async fn ensure_cost_kept(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    next: &StoredExpense,
+) -> AppResult<()> {
+    lock_purchase(conn, next.id).await?;
+    let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
+    if !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
+        return Ok(());
+    }
+    if booked_cost(next).unwrap_or_default() < allocated(st, ctx, next.id, None).await? {
+        return Err(AppError::conflict(
+            "landed_cost",
+            "Landed costs took part of this purchase's cost into stock: cancel them before lowering its cost",
+        ));
+    }
+    Ok(())
+}
+
 /// Of a purchase's cost: what landed costs and the stock receipts it bills already took.
 async fn allocated(st: &AppState, ctx: &CompanyCtx, expense: Uuid, except: Option<Uuid>) -> AppResult<Decimal> {
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
@@ -513,11 +546,10 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     }
     ensure_landed_open(st, ctx, &expense, &doc, date).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    // Two landed costs from one purchase at once: the second sees the first.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("landed:{}", expense.id))
-        .execute(&mut *tx)
-        .await?;
+    // Two landed costs from one purchase at once: the second sees the first; an edit of the purchase saved
+    // meanwhile is seen too (`ensure_cost_kept`).
+    lock_purchase(&mut tx, expense.id).await?;
+    let cost = expenses::load_one(st, ctx, expense.id).await.ok().as_ref().and_then(booked_cost).unwrap_or_default();
     if amount > cost - allocated(st, ctx, expense.id, None).await? {
         return Err(AppError::field("amount", "out_of_range"));
     }
@@ -589,6 +621,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
             source_id: a.id,
             reference: a.number.clone(),
             expense_linked: false,
+            receipt: None,
             lots: lots.clone(),
         };
         let d = &a.doc;
@@ -618,6 +651,7 @@ pub async fn events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Eve
                 source_id: l.id,
                 reference: l.number.clone(),
                 expense_linked: false,
+                receipt: Some(x.movement_id),
                 lots: Vec::new(),
             };
             out.push((x.item_id, e));

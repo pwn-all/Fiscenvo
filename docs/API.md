@@ -953,7 +953,7 @@ type Expense = ExpenseInput & {
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/expenses?from=&to=` | – | `[Expense]` newest first |
 | POST | `/api/companies/:cid/expenses` | `ExpenseInput & { allow_duplicate? }` | `201 Expense` |
-| GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204` |
+| GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204`. `409 landed_cost`: an edit would leave less cost than the posted landed costs and billed receipts took (or make it capitalised or a credit note); cancel the landed costs first ([ITEMS.md](ITEMS.md#landed-costs)) |
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |

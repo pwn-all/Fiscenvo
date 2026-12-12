@@ -779,3 +779,198 @@ async fn excise_goods_and_lots() {
     let faf = ceo.ok("GET", &format!("{base}/faf/excise/check?from=2026-11-01&to=2026-11-30"), None).await;
     assert_eq!(faf["stock"]["ok"], true, "{faf}");
 }
+
+/// IAS 2.10–11, 2.34: freight that arrives after most of the goods were sold belongs to every unit of the
+/// receipt; the units sold carry their share into cost of sales, the one still held its own, and a later
+/// receipt none. The purchase behind it keeps at least that cost.
+#[tokio::test]
+async fn landed_cost_after_sales_and_its_purchase() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "landed").await;
+    let stock = format!("{base}/stock");
+    let reports = format!("{base}/ledger/reports");
+    let cust = customer(&mut ceo, &base).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let tiles = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Tiles", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721", "track_stock": true })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let receive = async |ceo: &mut Browser, date: &str, qty: &str| {
+        let body = json!({ "kind": "receipt", "date": date, "quantity": qty, "unit_cost": "10", "location_id": main });
+        ceo.ok("POST", &format!("{base}/items/{tiles}/movements"), Some(body)).await["movements"][0]["source_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = receive(&mut ceo, "2026-11-02", "10").await;
+    let inv = draft(&mut ceo, &base, &cust, "2026-11-03", &main, (&tiles, "9", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    receive(&mut ceo, "2026-11-04", "100").await;
+    let purchase = json!({ "date": "2026-11-05", "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                           "category": "other", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+                           "recoverable_percent": "100" });
+    let freight =
+        ceo.ok("POST", &format!("{base}/expenses"), Some(purchase.clone())).await["id"].as_str().unwrap().to_string();
+    let lc = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/landed-costs"),
+            Some(json!({ "expense_id": freight, "charge": "freight", "method": "quantity", "movement_ids": [first], "date": "2026-11-05" })),
+        )
+        .await;
+    assert_eq!(lc["amount"], "100.00");
+    // 1 of the 10 units is held: 10 joins the 101 units on hand, 90 is cost of the 9 sold.
+    let val = ceo.ok("GET", &format!("{stock}/valuation?date=2026-11-30"), None).await;
+    assert_eq!(num(&val["total_value"]), d("1020"), "{val}");
+    let bs = ceo.ok("GET", &format!("{reports}/balance-sheet?as_of=2026-11-30"), None).await;
+    assert_eq!(line(&bs["assets"], "1200"), num(&val["total_value"]), "1200 is the valuation");
+    let pl = ceo.ok("GET", &format!("{reports}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+    assert_eq!((line(&pl["lines"], "5000"), line(&pl["lines"], "7900")), (d("180"), Decimal::ZERO), "{pl}");
+
+    // The purchase cannot drop below what the landed cost took, nor become a capital purchase or a credit note.
+    let url = format!("{base}/expenses/{freight}");
+    for change in [
+        json!({ "net_amount": "60" }),
+        json!({ "capitalize": true, "useful_life_months": 36 }),
+        json!({ "credit_note": true }),
+    ] {
+        let mut edit = purchase.clone();
+        edit.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let r = ceo.call("PUT", &url, Some(edit)).await;
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("landed_cost")), "{change}: {r:?}");
+    }
+    let mut edit = purchase.clone();
+    edit["notes"] = json!("Invoice 77");
+    ceo.ok("PUT", &url, Some(edit)).await;
+    ceo.ok("POST", &format!("{stock}/landed-costs/{}/cancel", lc["id"].as_str().unwrap()), None).await;
+    let mut edit = purchase;
+    edit["net_amount"] = json!("60");
+    ceo.ok("PUT", &url, Some(edit)).await;
+}
+
+/// Batches, serials and bins checked across the lines of one document, on count approval, on bin moves and on
+/// partial refunds at the till.
+#[tokio::test]
+async fn lots_across_lines_counts_moves_and_refunds() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "lotlines").await;
+    let stock = format!("{base}/stock");
+    let field = |r: &(StatusCode, Value), f: &str| (r.0, r.1["fields"][f].as_str().map(str::to_string));
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    ceo.ok("PUT", &format!("{stock}/locations/{main}"), Some(json!({ "name": "Warehouse", "bins": ["A-1", "B-1"] })))
+        .await;
+    let item = async |ceo: &mut Browser, name: &str, tracking: &str| {
+        let body = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "100", "hs_code": "851712",
+                           "track_stock": true, "tracking": tracking });
+        ceo.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    let phone = item(&mut ceo, "Phone", "serial").await;
+    let serial = |s: &str| json!([{ "lot": s, "quantity": "1" }]);
+
+    // --- One serial on two lines of a purchase order receipt: once only ----------------------------
+    let po = ceo
+        .ok(
+            "POST",
+            &format!("{base}/purchase-orders"),
+            Some(json!({ "supplier": { "name": "Gulf Phones", "country": "AE" }, "issue_date": "2026-11-01", "location_id": main,
+                          "lines": [{ "item_id": phone, "description": "Phone", "quantity": "1", "unit_code": "H87", "unit_price": "60", "tax_category": "S" },
+                                    { "item_id": phone, "description": "Phone", "quantity": "1", "unit_code": "H87", "unit_price": "60", "tax_category": "S" }] })),
+        )
+        .await;
+    let po_url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{po_url}/mark-sent"), None).await;
+    let lines = |a: &str, b: &str| json!({ "date": "2026-11-02", "lines": [{ "line": 0, "quantity": "1", "lots": serial(a) }, { "line": 1, "quantity": "1", "lots": serial(b) }] });
+    let r = ceo.call("POST", &format!("{po_url}/receive"), Some(lines("SN-1", "SN-1"))).await;
+    assert_eq!(field(&r, "lines.1.lots.0.lot"), (StatusCode::UNPROCESSABLE_ENTITY, Some("duplicate".into())));
+    ceo.ok("POST", &format!("{po_url}/receive"), Some(lines("SN-1", "SN-2"))).await;
+
+    // --- A count elsewhere cannot add a serial held at the warehouse, nor tracked units without a serial --
+    let shop = ceo.ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Shop" }))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let count = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/counts"),
+            Some(json!({ "location_id": shop, "date": "2026-11-03", "item_ids": [phone] })),
+        )
+        .await;
+    let count_url = format!("{stock}/counts/{}", count["id"].as_str().unwrap());
+    let sheet =
+        json!({ "lines": [{ "item_id": phone, "counted": "2" }, { "item_id": phone, "lot": "SN-1", "counted": "1" }] });
+    ceo.ok("PUT", &count_url, Some(sheet)).await;
+    ceo.ok("POST", &format!("{count_url}/submit"), None).await;
+    let r = ceo.call("POST", &format!("{count_url}/approve"), None).await;
+    assert_eq!(field(&r, "lines.0.lots"), (StatusCode::UNPROCESSABLE_ENTITY, Some("required".into())), "{r:?}");
+    assert_eq!(field(&r, "lines.1.lots.0.lot"), (StatusCode::UNPROCESSABLE_ENTITY, Some("duplicate".into())));
+    let trace = ceo.ok("GET", &format!("{stock}/lots/trace?item_id={phone}&lot=SN-1"), None).await;
+    assert_eq!(trace["on_hand"], "1", "nothing was approved");
+
+    // --- Bins: lots never add up to more than the units; a move takes the units no bin names too ------
+    let bolt = item(&mut ceo, "Bolt", "none").await;
+    let bmv = format!("{base}/items/{bolt}/movements");
+    let receipt = json!({ "kind": "receipt", "date": "2026-11-02", "quantity": "5", "unit_cost": "1", "location_id": main,
+                          "lots": [{ "bin": "A-1", "quantity": "3" }] });
+    ceo.ok("POST", &bmv, Some(receipt)).await;
+    let kit = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Bolt pack", "item_type": "G", "unit_code": "H87", "price": "9", "hs_code": "731815",
+                          "track_stock": true, "components": [{ "item_id": bolt, "quantity": "1" }] })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = ceo
+        .call(
+            "POST",
+            &format!("{stock}/assemblies"),
+            Some(json!({ "item_id": kit, "quantity": "1", "date": "2026-11-03", "location_id": main,
+                          "lots": [{ "bin": "A-1", "quantity": "100" }] })),
+        )
+        .await;
+    assert_eq!(field(&r, "lots"), (StatusCode::UNPROCESSABLE_ENTITY, Some("mismatch".into())));
+    let moved = json!({ "kind": "move", "date": "2026-11-04", "quantity": "5", "location_id": main, "to_bin": "B-1" });
+    ceo.ok("POST", &bmv, Some(moved)).await;
+    let places = ceo.ok("GET", &format!("{base}/items/{bolt}"), None).await["stock"]["lots"].clone();
+    assert_eq!(lots_of(&places), vec![(String::new(), "B-1".into(), "5".into())], "{places}");
+
+    // --- Two partial refunds of a sale of two serials: each brings back the next one -------------------
+    let pos = format!("{base}/pos");
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "register": "Till 1" }))).await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{pos}/sales"),
+            Some(json!({ "lines": [{ "item_id": phone, "quantity": "2", "lots": [{ "lot": "SN-1", "quantity": "1" }, { "lot": "SN-2", "quantity": "1" }] }],
+                          "payments": [{ "method": "cash", "amount": "210" }] })),
+        )
+        .await;
+    let sale_id = sale["document"]["id"].as_str().unwrap().to_string();
+    let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "cash" });
+    let mut back = Vec::new();
+    for _ in 0..2 {
+        let r = ceo.ok("POST", &format!("{pos}/sales/{sale_id}/refund"), Some(refund.clone())).await;
+        back.push(r["document"]["lines"][0]["lots"][0]["lot"].as_str().unwrap().to_string());
+    }
+    assert_eq!(back, vec!["SN-1", "SN-2"]);
+    let r = ceo
+        .call(
+            "POST",
+            &format!("{pos}/sales/{sale_id}/refund"),
+            Some(json!({ "lines": [{ "line": 0, "quantity": "1", "lots": serial("SN-1") }], "method": "cash" })),
+        )
+        .await;
+    assert_eq!(r.0, StatusCode::UNPROCESSABLE_ENTITY, "both are back: {r:?}");
+}

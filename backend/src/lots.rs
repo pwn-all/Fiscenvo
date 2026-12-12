@@ -213,7 +213,8 @@ pub fn allocate(
 /// The units an inbound line brings: a batch line names its batches (with the expiry already known for a
 /// batch, if any), a serial line one serial per unit that the company does not hold already; untracked
 /// lines name bins only. `partial` (goods coming back on a credit note) lets units come back without a batch
-/// or serial: sold before tracking, or offline without one.
+/// or serial: sold before tracking, or offline without one. `earlier`: what the document's earlier lines of
+/// the item bring (a serial comes in once, a batch with one expiry date).
 pub fn check_in(
     val: Option<&Valuation>,
     tracking: &str,
@@ -221,7 +222,12 @@ pub fn check_in(
     quantity: Decimal,
     lots: &[LotLine],
     partial: bool,
+    earlier: &[LotLine],
 ) -> Result<(), LotError> {
+    let sum: Decimal = lots.iter().map(|l| l.quantity).sum();
+    if sum > quantity {
+        return Err((None, "", "mismatch"));
+    }
     if tracking == "none" {
         return match lots.iter().position(|l| l.lot.is_some()) {
             Some(i) => Err((Some(i), "lot", "invalid")),
@@ -234,15 +240,16 @@ pub fn check_in(
     if let Some(i) = lots.iter().position(|l| l.lot.is_none()).filter(|_| !partial) {
         return Err((Some(i), "lot", "required"));
     }
-    let sum: Decimal = lots.iter().map(|l| l.quantity).sum();
-    if sum > quantity || (sum < quantity && !partial) {
+    if sum < quantity && !partial {
         return Err((None, "", "mismatch"));
     }
     let info = val.map(|v| &v.lot_info);
+    let expiry = |l: &LotLine| l.expiry.as_deref().and_then(v::parse_date);
     for (i, l) in lots.iter().enumerate() {
         let Some(lot) = l.lot.as_deref() else { continue };
-        let known = info.and_then(|m| m.get(lot)).and_then(|x| x.expiry);
-        if let (Some(k), Some(given)) = (known, l.expiry.as_deref().and_then(v::parse_date))
+        let before = || earlier.iter().chain(&lots[..i]).filter(|x| x.lot == l.lot);
+        let known = info.and_then(|m| m.get(lot)).and_then(|x| x.expiry).or_else(|| before().find_map(expiry));
+        if let (Some(k), Some(given)) = (known, expiry(l))
             && k != given
         {
             return Err((Some(i), "expiry", "invalid")); // one batch, one expiry date
@@ -251,7 +258,7 @@ pub fn check_in(
             if l.quantity != Decimal::ONE {
                 return Err((Some(i), "quantity", "invalid"));
             }
-            if lots[..i].iter().any(|x| x.lot == l.lot) || val.is_some_and(|v| peak(v, lot, date) > Decimal::ZERO) {
+            if before().next().is_some() || val.is_some_and(|v| peak(v, lot, date) > Decimal::ZERO) {
                 return Err((Some(i), "lot", "duplicate"));
             }
         }
@@ -324,6 +331,8 @@ pub async fn resolve(
     let involved: Vec<Item> = catalogue.iter().filter(|i| wants.iter().any(|w| w.item_id == i.id)).cloned().collect();
     let vals = items::valuations_at(st, ctx, &involved, None).await?;
     let mut avail: BTreeMap<Uuid, BTreeMap<Key, Decimal>> = BTreeMap::new();
+    // What earlier inbound lines bring, per item: each line is checked against the stock before the document.
+    let mut incoming: BTreeMap<Uuid, Vec<LotLine>> = BTreeMap::new();
     for w in wants {
         let item = find(w.item_id).expect("kept");
         let val = vals.get(&w.item_id);
@@ -340,7 +349,10 @@ pub async fn resolve(
                     l.expiry = None;
                 }
             });
-            check_in(val, tracking, date, w.quantity, w.lots, lenient)
+            let earlier = incoming.entry(w.item_id).or_default();
+            let checked = check_in(val, tracking, date, w.quantity, w.lots, lenient, earlier);
+            earlier.extend(w.lots.iter().cloned());
+            checked
         };
         if let Err((i, field, code)) = result {
             let name = match i {
@@ -448,21 +460,20 @@ pub fn parse_gs1(code: &str) -> Option<Gs1> {
     } else {
         let prefixed = ["]d2", "]C1", "]Q3"].iter().find_map(|p| code.strip_prefix(p));
         let raw = prefixed.unwrap_or(code);
+        // `get` keeps a multi-byte character from splitting (a panic): such a code is simply not GS1.
         if prefixed.is_none()
-            && !(raw.len() >= 16 && raw.starts_with("01") && raw[2..16].bytes().all(|b| b.is_ascii_digit()))
+            && !(raw.starts_with("01") && raw.as_bytes().get(2..16).is_some_and(|b| b.iter().all(u8::is_ascii_digit)))
         {
             return None;
         }
         let mut rest = raw.trim_start_matches('\u{1d}');
-        while rest.len() >= 2 {
-            let ai = &rest[..2];
+        while let Some((ai, body)) = rest.get(..2).zip(rest.get(2..)) {
             let fixed = match ai {
                 "01" | "02" => Some(14),
                 "11" | "13" | "15" | "17" => Some(6),
                 "10" | "21" => None,
                 _ => break,
             };
-            let body = &rest[2..];
             let (value, next) = match fixed {
                 Some(n) => (body.get(..n)?, body.get(n..)?),
                 None => body.split_once('\u{1d}').unwrap_or((body, "")),
@@ -836,6 +847,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            receipt: None,
             lots,
         }
     }
@@ -896,32 +908,45 @@ mod tests {
         );
         // In: a serial the company holds is a duplicate; one sold may come back.
         assert_eq!(
-            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], false),
+            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], false, &[]),
             Err((Some(0), "lot", "duplicate"))
         );
-        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN2", "1", None)], false), Ok(()));
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN2", "1", None)], false, &[]), Ok(()));
         // Back-dated before its sale, SN2 was still in stock: a second one cannot arrive then.
         assert_eq!(
-            check_in(Some(&v), "serial", day(3), d("1"), &[lot("SN2", "1", None)], false),
+            check_in(Some(&v), "serial", day(3), d("1"), &[lot("SN2", "1", None)], false, &[]),
             Err((Some(0), "lot", "duplicate"))
         );
         assert_eq!(
-            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None), lot("N", "1", None)], false),
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None), lot("N", "1", None)], false, &[]),
             Err((Some(1), "lot", "duplicate"))
         );
         assert_eq!(
-            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "2", None)], false),
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "2", None)], false, &[]),
             Err((Some(0), "quantity", "invalid"))
         );
         assert_eq!(
-            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None)], false),
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None)], false, &[]),
             Err((None, "", "mismatch"))
         );
-        // A return may bring units back without their serial (sold offline), never a serial still in stock.
-        assert_eq!(check_in(Some(&v), "serial", day(6), d("2"), &[lot("SN2", "1", None)], true), Ok(()));
-        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[], true), Ok(()));
+        // Another line of the document brought it already: once only; a batch keeps its first expiry date;
+        // lots never add up to more than the line, whatever the tracking.
         assert_eq!(
-            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], true),
+            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN2", "1", None)], true, &[lot("SN2", "1", None)]),
+            Err((Some(0), "lot", "duplicate"))
+        );
+        let earlier = [lot("NEW", "2", Some("2028-01-31"))];
+        assert_eq!(
+            check_in(Some(&v), "batch", day(6), d("1"), &[lot("NEW", "1", Some("2029-01-31"))], false, &earlier),
+            Err((Some(0), "expiry", "invalid"))
+        );
+        let bins = [LotLine { bin: Some("A-1".into()), quantity: d("100"), ..Default::default() }];
+        assert_eq!(check_in(Some(&v), "none", day(6), d("1"), &bins, false, &[]), Err((None, "", "mismatch")));
+        // A return may bring units back without their serial (sold offline), never a serial still in stock.
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("2"), &[lot("SN2", "1", None)], true, &[]), Ok(()));
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[], true, &[]), Ok(()));
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], true, &[]),
             Err((Some(0), "lot", "duplicate"))
         );
         // Out: every unit named, each in stock at that location; not twice in one document.
@@ -1008,6 +1033,11 @@ mod tests {
         );
         assert_eq!(parse_gs1("6291234567890"), None, "an EAN-13 is not a GS1 string");
         assert_eq!(parse_gs1("SN-0001"), None);
+        // Multi-byte characters where the parser cuts the string: not GS1, never a panic.
+        for code in ["011234567890123é", "]d2€", "]d201062912345678901727031510LOTé\u{1d}21€", "]C1(€"] {
+            assert!(parse_gs1(code).is_none_or(|g| g.gtin.is_some()), "{code}");
+        }
+        assert_eq!(parse_gs1("]d2010629123456789010ДЕ").and_then(|g| g.lot), Some("ДЕ".into()));
         assert!(gtin_matches("6291234567890", "06291234567890"));
         assert!(!gtin_matches("000", "00000000000000"));
     }
