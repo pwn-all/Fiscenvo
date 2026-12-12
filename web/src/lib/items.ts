@@ -29,11 +29,22 @@ export type ItemData = {
 	category?: string;
 	/** What a scanner reads (EAN/UPC or the shop's own code). */
 	barcode?: string;
+	/** Stock items only: batches (with expiry) or one serial number per unit. */
+	tracking?: Tracking;
+	/** A kit when stock is not tracked (selling it issues the components); a bill of materials when it is. */
+	components?: Component[];
+	/** Kilograms per unit (landed costs by weight). */
+	weight?: string | null;
 };
+export type Tracking = 'none' | 'batch' | 'serial';
+/** Where units are: a batch or serial number, a bin of the location, a quantity (always positive), an inbound batch's expiry. */
+export type LotLine = { lot?: string | null; bin?: string | null; quantity: string; expiry?: string | null };
+export type Component = { item_id: string; quantity: string };
+export type LotBalance = { location_id: string; bin: string | null; lot: string | null; quantity: string; expiry: string | null };
 /** `locations`: units per location id; `in_transit`: sent on a transfer, not received yet. */
-export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string };
+export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string; lots?: LotBalance[] };
 export type Item = ItemData & { id: string; created_at: string; updated_at: string; stock: Stock | null };
-export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
+export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'move' | 'assembly' | 'landed';
 export type Movement = {
 	date: string;
 	kind: MovementKind;
@@ -46,6 +57,7 @@ export type Movement = {
 	location_on_hand: string;
 	source_id: string;
 	reference: string;
+	lots?: LotLine[];
 };
 export type ItemDetail = Item & { movements: Movement[] };
 export type Suggestion = { item: ItemData; confidence: 'high' | 'medium' | 'low'; errors: Record<string, string> };
@@ -69,3 +81,29 @@ export const emptyItem = (vatRegistered: boolean): ItemData => ({
 
 /** People type HS codes with dots and spaces (8471.30.00); the server stores digits. */
 export const hsDigits = (v?: string) => (v ?? '').replace(/[^0-9A-Za-z]/g, '');
+
+/** What is left to assign to batches, serials or bins (negative: too many). */
+export const lotsLeft = (quantity: string, lots: LotLine[]) =>
+	Math.round((Math.abs(Number(quantity) || 0) - lots.reduce((a, l) => a + (Number(l.quantity) || 0), 0)) * 10000) / 10000 || 0; // `|| 0`: never -0
+
+/** The first batches or serials up to a lowered quantity (the server refuses lots beyond the line's quantity). */
+export function trimLots(lots: LotLine[], quantity: string): LotLine[] {
+	let left = Math.abs(Number(quantity));
+	if (!(left > 0)) return lots; // mid-typing or invalid: keep them
+	const out: LotLine[] = [];
+	for (const l of lots) {
+		if (left <= 0) break;
+		const q = Math.min(Number(l.quantity) || 0, left);
+		out.push(q === Number(l.quantity) ? l : { ...l, quantity: String(q) });
+		left = Math.round((left - q) * 10000) / 10000;
+	}
+	return out;
+}
+
+/** A batch's expiry against today and the warning window: expired, expiring within `days`, or fine (null). */
+export function expiryState(expiry: string | null | undefined, today: string, days: number): 'expired' | 'expiring' | null {
+	if (!expiry) return null;
+	if (expiry < today) return 'expired';
+	const [y, m, d] = today.split('-').map(Number) as [number, number, number];
+	return expiry <= new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10) ? 'expiring' : null;
+}

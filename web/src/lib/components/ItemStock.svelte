@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Stock of one item: figures, movement history, and forms to receive or adjust stock.
+	// Stock of one item: figures, batches and bins, movement history, and forms to receive, adjust or put away stock.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -7,18 +7,21 @@
 	import { date, money, num, today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length } from '#lib/validators.ts';
 	import type { Expense } from '#lib/types.ts';
-	import type { ItemDetail } from '#lib/items.ts';
-	import { locName, type Locations } from '#lib/inventory.ts';
+	import { expiryState, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
+	import { locName, type Locations, type StockOptions } from '#lib/inventory.ts';
 	import { ADJUSTMENT_EVENTS, RECEIPT_EVENTS } from '#lib/excise.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
 	import Icon from './Icon.svelte';
+	import LotsEditor from './LotsEditor.svelte';
+	import LotTrace from './LotTrace.svelte';
+	import ExpiryBadge from './ExpiryBadge.svelte';
 
 	let { cid, item, onchange }: { cid: string; item: ItemDetail; onchange: (i: ItemDetail) => void } = $props();
 
-	type Mode = 'receipt' | 'adjustment' | 'opening' | null;
+	type Mode = 'receipt' | 'adjustment' | 'opening' | 'move' | null;
 	let mode = $state<Mode>(null);
-	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '' });
+	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '' });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -26,13 +29,28 @@
 	let locs = $state<Locations | null>(null);
 	// History filter: one location's movements with that location's balance.
 	let at = $state('');
+	let days = $state(30);
+	// The batch or serial whose history is open.
+	let trace = $state<string | null>(null);
 
 	onMount(() => {
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => (locs = l), () => {});
+		get<StockOptions>(`/api/companies/${cid}/stock/options`).then((o) => (days = o.expiry_warning_days), () => {});
 	});
 	const many = $derived((locs?.locations.length ?? 0) > 1);
 	const where = (id: string) => (locs ? locName(locs.locations, id, t('stk.main')) : '');
 	const shown = $derived(item.movements.filter((m) => !at || m.location_id === at));
+	const tracking = $derived(item.tracking ?? 'none');
+	const tracked = $derived(tracking !== 'none');
+	const lots = $derived(item.stock?.lots ?? []);
+	const anyBins = $derived(!!locs?.locations.some((l) => l.bins?.length));
+	// Where this movement happens: the chosen location, else this member's default.
+	const place = $derived(f.location_id || locs?.default_location_id || '');
+	const bins = $derived(locs?.locations.find((l) => l.id === place)?.bins ?? []);
+	const outbound = $derived(mode === 'move' || (mode === 'adjustment' && Number(f.quantity) < 0));
+	const showLots = $derived(!!mode && (tracked || bins.length > 0));
+	const binOpts = $derived(bins.map((b) => ({ value: b, label: b })));
+	const lotText = (l: LotLine) => [l.lot, l.bin].filter(Boolean).join(' · ') + (Number(l.quantity) !== 1 || !l.lot ? ` × ${num(l.quantity)}` : '');
 
 	async function exportAs(format: 'csv' | 'xlsx' | 'pdf') {
 		const q = new URLSearchParams({ format });
@@ -56,8 +74,13 @@
 			reason: '',
 			location_id: locs?.default_location_id ?? '',
 			excise: '',
-			permit_no: ''
+			permit_no: '',
+			lots: [],
+			to_bin: ''
 		};
+		// Put-away happens inside a location with bins.
+		if (m === 'move' && !locs?.locations.find((l) => l.id === f.location_id)?.bins?.length) f.location_id = locs?.locations.find((l) => l.bins?.length)?.id ?? '';
+		if (m === 'move' && !tracked) f.lots = [{ lot: null, bin: null, quantity: '' }]; // put-away always names the bin it comes from
 		if (m === 'receipt' && !expenses.length) {
 			try {
 				expenses = (await get<Expense[]>(`/api/companies/${cid}/expenses`)).slice(0, 50);
@@ -69,10 +92,12 @@
 
 	function validate() {
 		const signed = mode === 'adjustment';
+		const moving = mode === 'move';
 		return clean({
+			to_bin: moving && !f.to_bin ? 'required' : null,
 			date: isDate(f.date) ? null : 'invalid_date',
 			quantity: !f.quantity.trim() ? 'required' : isDecimal(f.quantity, 4, signed) && Number(f.quantity) !== 0 && (signed || Number(f.quantity) > 0) ? null : 'invalid_decimal',
-			unit_cost: signed ? null : !f.unit_cost.trim() ? 'required' : isDecimal(f.unit_cost, 4) ? null : 'invalid_decimal',
+			unit_cost: signed || moving ? null : !f.unit_cost.trim() ? 'required' : isDecimal(f.unit_cost, 4) ? null : 'invalid_decimal',
 			reason: signed ? length(f.reason, 1, 500) : null,
 			excise: signed && f.excise && Number(f.quantity) >= 0 ? 'invalid' : null
 		});
@@ -89,12 +114,14 @@
 				kind: mode,
 				date: f.date,
 				quantity: f.quantity.trim(),
-				unit_cost: mode === 'adjustment' ? undefined : f.unit_cost.trim(),
+				unit_cost: mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
 				expense_id: mode === 'receipt' && f.expense_id ? f.expense_id : undefined,
 				reason: f.reason.trim() || undefined,
 				location_id: f.location_id || undefined,
-				excise: item.excise && mode !== 'opening' ? f.excise || undefined : undefined,
-				permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined
+				excise: item.excise && mode !== 'opening' && mode !== 'move' ? f.excise || undefined : undefined,
+				permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined,
+				lots: showLots && f.lots.length ? f.lots.map((l) => ({ ...l, lot: l.lot?.trim() || null, quantity: l.quantity.trim() })) : undefined,
+				to_bin: mode === 'move' ? f.to_bin : undefined
 			};
 			onchange(await post<ItemDetail>(`/api/companies/${cid}/items/${item.id}/movements`, body));
 			toast(t('items.recorded'));
@@ -114,12 +141,16 @@
 			: [{ value: '', label: t('ex.ev.other'), hint: t('ex.evh.other') }, ...ADJUSTMENT_EVENTS.map((e) => ({ value: e, label: tc('ex.ev', e), hint: tc('ex.evh', e) }))]
 	);
 
-	const docLink = (m: ItemDetail['movements'][number]) =>
+	const docLink = (m: Movement) =>
 		m.kind === 'sale' || m.kind === 'return'
 			? `/c/${cid}/invoices/${m.source_id}`
 			: m.kind === 'transfer'
 				? `/c/${cid}/inventory?tab=transfers&open=${m.source_id}`
-				: null;
+				: m.kind === 'assembly'
+					? `/c/${cid}/inventory?tab=assemblies&open=${m.source_id}`
+					: m.kind === 'landed'
+						? `/c/${cid}/inventory?tab=landed&open=${m.source_id}`
+						: null;
 </script>
 
 <div class="stack loose">
@@ -144,6 +175,9 @@
 		<div class="row">
 			<button type="button" class="btn sm" class:primary={mode === 'receipt'} onclick={() => open('receipt')}><Icon name="plus" size={16} />{t('items.receive')}</button>
 			<button type="button" class="btn sm" class:primary={mode === 'adjustment'} onclick={() => open('adjustment')}>{t('items.adjust')}</button>
+			{#if anyBins && Number(item.stock?.on_hand ?? 0) > 0}
+				<button type="button" class="btn sm" class:primary={mode === 'move'} onclick={() => open('move')}>{t('lot.move')}</button>
+			{/if}
 			{#if !item.movements.length}
 				<button type="button" class="btn sm ghost" class:primary={mode === 'opening'} onclick={() => open('opening')}>{t('items.opening')}</button>
 			{/if}
@@ -164,7 +198,7 @@
 					hint={mode === 'adjustment' ? t('items.quantity_signed_hint') : undefined}
 					error={errors.quantity}
 				/>
-				{#if mode !== 'adjustment'}
+				{#if mode !== 'adjustment' && mode !== 'move'}
 					<Field id="mv-cost" label={t('items.unit_cost')} bind:value={f.unit_cost} inputmode="decimal" dir="ltr" error={errors.unit_cost} />
 				{/if}
 				{#if many}
@@ -172,11 +206,29 @@
 						id="mv-loc"
 						label={t('stk.location')}
 						bind:value={f.location_id}
-						options={locs!.locations.filter((l) => !l.archived).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
+						options={locs!.locations.filter((l) => !l.archived && (mode !== 'move' || l.bins?.length)).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
 						error={errors.location_id}
 					/>
 				{/if}
+				{#if mode === 'move'}
+					<Picker id="mv-to-bin" label={t('lot.to_bin')} bind:value={f.to_bin} options={binOpts} placeholder={t('common.select')} error={errors.to_bin} />
+				{/if}
 			</div>
+			{#if showLots}
+				<LotsEditor
+					{cid}
+					id="mv-lots"
+					item_id={item.id}
+					tracking={mode === 'move' && !tracked ? 'none' : tracking}
+					direction={outbound ? 'out' : 'in'}
+					{bins}
+					quantity={f.quantity}
+					bind:value={f.lots}
+					location_id={place}
+					date={f.date}
+					{errors}
+				/>
+			{/if}
 			{#if mode === 'receipt' && expenses.length}
 				<Field
 					id="mv-expense"
@@ -191,7 +243,7 @@
 			{#if mode === 'adjustment'}
 				<Field id="mv-reason" label={t('items.reason')} bind:value={f.reason} maxlength={500} error={errors.reason} />
 			{/if}
-			{#if item.excise && mode !== 'opening'}
+			{#if item.excise && mode !== 'opening' && mode !== 'move'}
 				<div class="grid c2">
 					<Picker id="mv-excise" label={t('ex.event')} bind:value={f.excise} options={exciseOpts} error={errors.excise} />
 					{#if f.excise === 'import'}
@@ -204,6 +256,45 @@
 				<button type="submit" class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>
 			</div>
 		</form>
+	{/if}
+
+	{#if trace !== null}
+		<section class="card inset stack">
+			<div class="row between">
+				<h3 class="h3">{t('lot.trace')}</h3>
+				<button type="button" class="btn sm ghost" onclick={() => (trace = null)}>{t('common.back')}</button>
+			</div>
+			<LotTrace {cid} item_id={item.id} lot={trace} locations={locs?.locations ?? []} {days} />
+		</section>
+	{:else if lots.length}
+		<div class="table-wrap">
+			<table class="table">
+				<thead>
+					<tr>
+						{#if many}<th>{t('stk.location')}</th>{/if}
+						{#if anyBins}<th>{t('lot.bin')}</th>{/if}
+						{#if tracked}<th>{t(tracking === 'serial' ? 'lot.serial' : 'lot.batch')}</th>{/if}
+						{#if tracking === 'batch'}<th>{t('lot.expiry')}</th>{/if}
+						<th class="num">{t('items.col_qty')}</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each lots as l, i (i)}
+						<tr>
+							{#if many}<td class="nw">{where(l.location_id)}</td>{/if}
+							{#if anyBins}<td class="nw"><span dir="ltr">{l.bin ?? '—'}</span></td>{/if}
+							{#if tracked}
+								<td class="nw">
+									{#if l.lot}<button type="button" class="linkish mono" dir="ltr" title={t('lot.trace')} onclick={() => (trace = l.lot)}>{l.lot}</button>{:else}—{/if}
+								</td>
+							{/if}
+							{#if tracking === 'batch'}<td>{#if l.expiry}<ExpiryBadge expiry={l.expiry} status={expiryState(l.expiry, today(), days)} />{:else}—{/if}</td>{/if}
+							<td class="num">{num(l.quantity)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
 	{/if}
 
 	{#if item.movements.length}
@@ -242,6 +333,7 @@
 									<span>{t(`items.mv.${m.kind}`)}</span>
 									{#if link}<a class="small mono" href={link}>{m.reference || t('items.view_invoice')}</a>{:else if m.reference}<span class="small muted">{m.reference}</span>{/if}
 									{#if many && !at}<span class="small muted">{where(m.location_id)}</span>{/if}
+									{#if m.lots?.length}<span class="small muted mono" dir="ltr">{m.lots.map(lotText).join(', ')}</span>{/if}
 								</span>
 							</td>
 							<td class="num" dir="ltr">{Number(m.quantity) > 0 ? '+' : ''}{num(m.quantity)}</td>
@@ -286,8 +378,12 @@
 		box-shadow: none;
 	}
 	.inset :global(input),
-	.inset :global(select) {
+	.inset :global(select),
+	.inset :global([role='combobox']) {
 		background: var(--surface-3);
+	}
+	.nw {
+		white-space: nowrap;
 	}
 	.stack.tiny {
 		gap: 2px;
@@ -305,6 +401,18 @@
 	}
 	.history select {
 		width: auto;
+	}
+	.h3 {
+		font-size: 1rem;
+		margin: 0;
+	}
+	.linkish {
+		border: 0;
+		padding: 0;
+		background: none;
+		color: var(--accent);
+		font: inherit;
+		cursor: pointer;
 	}
 	@media (max-width: 639px) {
 		.figures {

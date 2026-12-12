@@ -3,26 +3,34 @@
 The catalogue holds what a company sells. Invoice lines can pick an item, which fills the
 description, unit, price, VAT category, item type and HS code. Goods can track stock: issued
 invoices take units out at weighted average cost and post cost of goods sold to the ledger.
-Stock is kept per location (warehouses, shops), moves between them with transfers, is checked
-with stock counts, and is reordered from reorder points through purchase orders.
+Stock is kept per location (warehouses, shops) and optionally per bin inside a location, moves between
+them with transfers, is checked with stock counts, and is reordered from reorder points through purchase
+orders. Items can be tracked by batch (with expiry dates, first expiry first out) or by serial number,
+sold as kits, assembled from a bill of materials, and carry landed costs (freight, duty, insurance,
+clearing). Average costs are kept for the whole company or, from a chosen date, per location.
 
 Code: `backend/src/items.rs` (catalogue, movements, valuation), `backend/src/inventory.rs`
-(locations, transfers, counts, reorder, valuation report), migrations `0006_items.sql` and
-`0057_inventory.sql`, UI `web/src/routes/c/[cid]/items`, `web/src/routes/c/[cid]/inventory`,
+(locations, bins, transfers, counts, reorder, valuation report, options), `backend/src/lots.rs` (batches,
+serials, bins, first expiry first out, expiry alerts, traces, scanning), `backend/src/assembly.rs` (kits,
+assembly orders, landed costs), migrations `0006_items.sql`, `0057_inventory.sql` and `0083_stock_depth.sql`,
+UI `web/src/routes/c/[cid]/items`, `web/src/routes/c/[cid]/inventory`,
 `web/src/lib/components/Item*.svelte` and `Stock*.svelte`, pickers in `InvoiceEditor.svelte` and `PoForm.svelte`.
 
 ## Data and encryption
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, exemption reason, HS code, cost, stock flags, reorder points, preferred supplier, excise data, archived, category, barcode |
-| `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason, location |
-| `stock_locations` | id, company, `main` flag, timestamps | name, code, address, archived |
+| `items` | id, company, timestamps | name, description, SKU, type, unit, price, currency, VAT category, exemption reason, HS code, cost, stock flags, reorder points, preferred supplier, excise data, archived, category, barcode, tracking, components, weight |
+| `stock_movements` | id, company, item id, timestamp | kind, date, quantity, unit cost, linked expense, reason, location, lots (batch or serial, bin, quantity, expiry), destination bin |
+| `stock_locations` | id, company, `main` flag, timestamps | name, code, address, archived, bins |
 | `stock_transfers` | id, company, number (`TR-00001`), status, timestamps | locations, lines, dates, notes, creator |
 | `stock_counts` | id, company, number (`SC-00001`), status, timestamps | location, date, lines (book and counted quantities), notes, who submitted and approved, adjustments |
-| `inventory_settings` | company | default location of the company and per member |
+| `inventory_settings` | company | default location of the company and per member, per-location costing date, expiry warning days |
+| `stock_assemblies` | id, company, number (`AS-00001`), status, timestamps | kind, finished item, quantity, date, location, lots, components with their frozen value, labour, total cost, notes, creator |
+| `stock_landed_costs` | id, company, number (`LC-00001`), status, timestamps | purchase, charge, method, amount, date, lines (receipt, item, location, quantity, value, amount), notes, creator |
 
-All `data` columns are re-encrypted on key rotation (`items::ROTATED`, `inventory::ROTATED`). Items and
+All `data` columns are re-encrypted on key rotation (`items::ROTATED`, `inventory::ROTATED`, `assembly::ROTATED`)
+and are part of the full backup. Items and
 locations are archived, never deleted, so past invoices and stock history stay explainable.
 
 Invoice lines gained an optional `item_id`. Free-text lines keep working; an unknown or
@@ -67,21 +75,33 @@ type ItemData = {
   archived: boolean;
   category?: string;            // ≤ 60, groups items into tiles at the point of sale
   barcode?: string;             // ≤ 64 printable characters: EAN/UPC or a shop code (POS scanning)
+  tracking?: 'none' | 'batch' | 'serial'; // stock items: units told apart by batch (with expiry) or serial number
+  components?: { item_id: string; quantity: string }[]; // ≤ 50 stock items per unit: a kit when track_stock is
+                                // false (its sale issues them), else the bill of materials assembly orders use
+  weight?: string;              // kg per unit (landed costs shared by weight)
 };
+type LotLine = { lot?: string;  // batch or serial number, ≤ 40 characters
+  bin?: string;                 // a bin of the location, ≤ 20
+  quantity: string;             // > 0; the document says in or out
+  expiry?: string };            // YYYY-MM-DD, a batch's expiry date when it comes in
 type Item = ItemData & { id; created_at; updated_at;
   stock: { on_hand: string; average: string; value: string; low: boolean;
-           locations: Record<string, string>; in_transit: string } | null };   // units per location id
-type MovementData = { kind: 'opening' | 'receipt' | 'adjustment'; date: 'YYYY-MM-DD'; quantity: string;
+           locations: Record<string, string>; in_transit: string;          // units per location id
+           lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
+type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
   expense_id?: string;          // receipts: the purchase it came with
   reason?: string;              // required for adjustments
   location_id?: string;         // default: the member's default location
   excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
                                 // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"
-  permit_no?: string };         // customs declaration of an import (≤ 20)
-type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale';
-  quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand; average;
-  location_id; location_on_hand /* units at that location after it */; source_id; reference };
+  permit_no?: string;           // customs declaration of an import (≤ 20)
+  lots?: LotLine[];             // batches, serials and bins (see "Batches, serials and bins")
+  to_bin?: string };            // a move: the bin of the same location the units go to
+type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'move' | 'assembly' | 'excise' | 'stamps' | 'landed' |
+  'adjustment' | 'return' | 'sale'; quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand;
+  average /* the company's, or the location's with per-location costing */; location_id;
+  location_on_hand /* units at that location after it */; source_id; reference; lots?: LotLine[] };
 ```
 
 `409 stock_not_tracked` when recording a movement for an item without stock tracking. A movement
@@ -96,8 +116,9 @@ period (`409 period_locked`; e.g. cost of sales for units sold there before the 
 
 ## Valuation
 
-Weighted moving average, in AED, per item, for the whole company (IAS 2.25 allows a weighted average
-cost formula; one average per item keeps the Inventory account equal to the valuation):
+Weighted moving average, in AED, per item: one average for the whole company, or one per location from the
+date set under [Costing per location](#costing-per-location) (IAS 2.25 and 2.27 allow a weighted average cost
+formula; the Inventory account always equals the valuation):
 
 - Stored movements: opening stock and receipts (in, at their unit cost) and adjustments (signed,
   at the current average).
@@ -113,8 +134,10 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
   units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
   With no units on hand they stay an expense.
-- Same-day order: opening, receipts, transfers, adjustments, returns, sales; events of one kind in the
-  order they were recorded.
+- Same-day order: opening, receipts, transfers, bin moves, assemblies, value-only costs (excise, stamps,
+  landed costs), adjustments, returns, sales; events of one kind in the order they were recorded.
+- Kits issue their components and assembly orders consume and produce units ([Kits and assembly](#kits-and-assembly));
+  landed costs add value to the units on hand like excise ([Landed costs](#landed-costs)).
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
@@ -133,10 +156,16 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
+| Landed cost (freight, duty, insurance, clearing) on units on hand | 1200 Inventory | 2000 Payables |
+| Landed cost when none of the units are left at that location | 5000 Cost of sales | 2000 Payables |
+| The purchase that charged it posts (its posting date, never before the landed cost's date) | 2000 Payables | the purchase's account |
+| Assembly order (one posting): finished units in, components out at their average | 1200 Inventory (net) | 5180 Production costs absorbed (labour and overhead) |
+| Assembly order: what back-dated movements later changed in the components' cost | 1200 / 5000 | 5000 / 1200 |
+| Transfer with per-location costing reaching a location that sold units short (difference to their cost) | 1200 / 5000 | 5000 / 1200 |
 | Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
 | Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
 | Digital tax stamps capitalised | 1200 Inventory | 5160 Digital tax stamps |
-| Transfer | – | – |
+| Transfer, bin move | – | – |
 
 Every posting balances and takes its side of 1200 from the sign of the change; the 1200 balance equals
 the stock valuation (unit-tested). A receipt's own posting never changes when it is billed later, so a
@@ -155,8 +184,16 @@ existing data stays valid. It can be renamed (unnamed, the app shows "Main locat
 Admins add more locations (name, short code, address) and archive ones no longer used; archived
 locations keep their stock and history but are not offered for new documents.
 
-Units are kept per location; cost is not: a location's value is its quantity × the item's average,
-and the valuation report gives the rounding rest to the largest part so the parts add up exactly.
+Units are kept per location. With one average for the company a location's value is its quantity × the
+item's average, and the valuation report gives the rounding rest to the largest part so the parts add up
+exactly; with [per-location costing](#costing-per-location) each location's value is its own.
+
+**Bins.** A location can list bins (shelves, racks: `bins`, up to 500 codes of ≤ 20 characters). Receipts,
+returns, counts and transfers can put units into a bin (put-away), sales, adjustments and transfers take them
+from one (picking: when none is named, from the bins that hold them, batches first expiry first out), and a
+**move** (`kind: 'move'`, `to_bin`) shifts units between bins of one location with no value and no ledger
+effect. A bin must be one of the location's (`422 lots.<i>.bin`, `to_bin: invalid`). Bins are optional: units
+recorded without one are "no bin".
 
 **Default location.** A document that names no location uses, in order: the member's own default,
 the company default, the main location (archived defaults are skipped). Admins set them under
@@ -191,10 +228,14 @@ Draft → sent → received, or cancelled (from draft or sent). Only drafts are 
 units out of the source on the sent date; receiving puts them into the destination on the received
 date (not before the sent date). In between they are **in transit**: still the company's stock and
 value, at no location. Transfers have no ledger effect. Negative stock is allowed, as for invoices.
+Lines may name batches, serials and source bins (`lots`) and a destination bin (`to_bin`); sending resolves
+and freezes them (named ones must be at the source, `422 lines.<i>.lots.<j>.lot: short | not_in_stock`) and
+the same units arrive. With per-location costing they carry the cost they left with, and a transfer dated in
+a closed period is refused (`409 period_locked`).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
-| GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity }], notes? }` (1–200 lines, stock items, two different active locations) |
+| GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity, lots?, to_bin? }], notes? }` (1–200 lines, stock items, two different active locations) |
 | GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft |
 | POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date? }` (default today); `409 status` when not possible |
 
@@ -214,7 +255,7 @@ those instead of writing them off.
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/counts` | viewer / accountant | Summaries; create `{ location_id, date? (≤ today), item_ids?: [] (empty: full count), notes? }` |
-| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, name, sku, unit_code, expected, counted, variance, variance_value }` and `variance_value`; a draft takes `{ lines: [{ item_id, counted }], notes? }` |
+| GET / PUT | `/stock/counts/:id` | viewer / accountant | The count with `lines[]: { item_id, lot, bin, name, sku, unit_code, tracking, expected, counted, variance, variance_value }` (one line per item, bin and batch or serial) and `variance_value`; a draft takes `{ lines: [{ item_id, lot?, bin?, counted }], notes? }`: a line not on the sheet is added (a batch the counters found; batch and serial items need its `lot`) |
 | POST | `/stock/counts/:id/submit` · `/cancel` | accountant | Draft → submitted (something counted); draft or submitted → cancelled |
 | POST | `/stock/counts/:id/approve` · `/reject` | admin | Submitted → approved (adjustments recorded) or back to draft |
 | GET | `/stock/counts/:id/sheet?format=csv\|xlsx\|pdf` | viewer | The count sheet: item, SKU, unit, book quantity, counted, difference |
@@ -252,6 +293,130 @@ row) through the shared report export. The movement history of one item download
   locations: { id; name; value }[]; in_transit: string; total_value: string }
 ```
 
+## Batches, serials and bins
+
+An item's `tracking` says how its units are told apart (stock items only; default `none`):
+
+| Tracking | In (opening, receipt, positive adjustment, return, transfer received, assembly output) | Out (sale, negative adjustment, transfer sent, assembly input, move) |
+| -------- | ------- | ------- |
+| `none` | Optional bin | Optional bin; unnamed units are picked from the bins that hold them |
+| `batch` | Every unit in a named batch (`lots` adding up to the quantity, `422 lots: required \| mismatch`), with its expiry date; one batch has one expiry (`422 lots.<i>.expiry: invalid`) | Named batches must be at the location (and bin) on the date and stay there afterwards (`422 …lot: short`); the rest is taken **first expiry first out**: the earliest expiry first, then the oldest receipt, units without a batch last, never an expired batch; what no stock covers stays without a batch (stock may go negative, as for untracked items) |
+| `serial` | One serial per unit (`quantity` 1) that the company does not hold anywhere, transit included, then or later (`422 …lot: duplicate`) | Every unit named (`422 lots: required`), each in stock at that location (`422 …lot: not_in_stock`) |
+
+Lots are read from the documents like stock itself: movements, invoice and credit note lines, transfer lines,
+purchase order receipts, count lines and assembly orders carry `lots: LotLine[]`, and the valuation keeps the
+units per location, bin and lot with each batch's expiry date. An issued invoice or credit note, a sent
+transfer and an assembly order freeze the lots they resolved, so the trace of a batch never changes.
+Documents naming batches or serials are checked one at a time per company (a lock held until the document is
+saved), so two tills never sell the same serial. A sale the till made **offline** keeps the batches and serials
+it named where they are still in stock and leaves the rest unassigned instead of refusing a sale that already
+happened ([POS.md](POS.md)).
+
+A credit note that takes goods back names the batches and serials that come back (a credit note made from an
+invoice starts with the invoice line's); units it does not name come back without one (sold before tracking, or
+offline), but a serial still in stock never comes back twice.
+
+Tracking can start any time from `none` to `batch` (units already in stock have no batch and are taken last);
+any other change needs the item to hold no units (`409 stock_on_hand`). An item a kit uses keeps no tracking
+(`422 tracking: in_kit`).
+
+**Expiry.** Batches expired or expiring within the warning window (`expiry_warning_days`, default 30) with
+units on hand show in the notification bell (`expiring` in `GET /notifications?notices=true`) and in the expiry
+report. First expiry first out never suggests an expired batch; one can still be named, e.g. to write it off.
+
+**Scanning.** `GET /stock/lookup?code=` (and `GET /pos/scan?code=` for the till) says what a scanned or typed code
+is: a GS1 element string (DataMatrix or GS1-128, `(01)…(17)…(10)…(21)…` or the raw form with GS separators:
+GTIN, expiry, batch, serial; GS1 General Specifications 3.4), an item's barcode or SKU, or a batch or serial
+number. The invoice and receipt forms and the point of sale add the item with that batch or serial.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET | `/stock/lots?item_id=&q=` | viewer | `{ lots: [{ item_id, name, sku, unit_code, tracking, lot, expiry, received, on_hand, in_transit, places: [{ location_id, bin, quantity }] }] }` |
+| GET | `/stock/lots/trace?item_id=&lot=` | viewer | `{ item_id, name, tracking, lot, expiry, on_hand, places, movements: [{ date, kind, quantity, location_id, bin, source_id, reference }] }` newest first: where a batch or serial is and its history |
+| GET | `/stock/fefo?item_id=&location_id=&quantity=&date=` | viewer | `{ lots: LotLine[], unallocated }`: the first-expiry-first-out suggestion for an outbound line |
+| GET | `/stock/lookup?code=` | viewer | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }` |
+| GET | `/stock/expiry?days=&location=&format=csv\|xlsx\|pdf` | viewer | `{ days, today, rows: [{ item_id, name, sku, unit_code, lot, expiry, days_left, location_id, bin, quantity, value }] }` |
+| GET / PUT | `/stock/options` | viewer / admin | `{ location_costing_from: date \| null, expiry_warning_days }` (API tokens need `full` to change it) |
+
+## Costing per location
+
+By default an item has one weighted average cost for the whole company. An admin can choose
+**per-location costing from a date** (Inventory → Locations → Settings, `location_costing_from`): from that day
+each location keeps its own average, a transfer carries the cost the units left with (through transit, which
+holds that value), and sales, adjustments and counts at a location use that location's average. On the
+switch the company's stock value is split over the locations (and transfers in transit) by quantity at the
+average of the day, the rounding rest to the largest part, so the stock value does not move. The date can
+be set, moved or cleared only after every closed period (`409 period_locked`), because it changes cost of sales
+from then on.
+
+How it meets IAS 2: the cost formula stays the weighted average (IAS 2.25, 2.27); the pool over which it is
+averaged is the location, which keeps freight and duty paid to bring goods to one location (IAS 2.10–11, the
+costs of bringing them to their *present location*) in the cost of those goods instead of spreading them over
+stock elsewhere. IAS 2.26 says a difference in location alone does not justify a different *formula*; the
+formula here is the same for all locations, so the choice is a costing pool, not a second formula. It is a
+judgement the company makes (consistently, IAS 8.13), which is why the app asks instead of deciding. It also
+lifts the excise limit: excise capitalised on duty-paid units stays with them and is not shared with units in
+a designated zone ([EXCISE.md](EXCISE.md#ledger)). Batches and serials do not get their own cost: serial-numbered
+goods that are ordinarily interchangeable are measured with the same formula (specific identification,
+IAS 2.23, is for items that are not interchangeable). IFRS for SMEs Section 13 (13.6, 13.8, 13.17–13.18) says the
+same for companies that report under it.
+
+## Landed costs
+
+A landed cost adds freight, duty, insurance, clearing or other charges from a **purchase** (an expense,
+including a purchase order's bill) to the cost of received goods, shared over chosen receipts by quantity,
+value or weight (`weight` on the item, kg per unit; `422 movement_ids.<i>: no_weight` without one). IAS 2.10–11:
+the costs of purchase include import duties, transport, handling and other costs directly attributable to
+bringing the goods to their present location; taxes the entity recovers are not part of them.
+
+- Only what the purchase booked **as cost** can be added: its expense account's debits (the net, plus VAT that
+  cannot be recovered under partial exemption). Recoverable VAT, import VAT paid at customs or reverse charged
+  included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase
+  bills already took is not available again (`422 amount: out_of_range`). Pending, rejected, capitalised
+  purchases and supplier credit notes cannot be used (`422 expense_id`).
+- Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`): the cost
+  joins the units on hand at the receipt's location on that date (as excise does); if none are left there it is
+  cost of sales. Under the weighted average it is spread over every unit then on hand (IAS 2.27); date it on the
+  receipt to have it as if known on arrival.
+- Ledger: Dr 1200 Inventory / Cr 2000 Payables on its date, cleared Dr 2000 / Cr the purchase's account when the
+  purchase posts (its date, or its payment date on the cash basis, never before the landed cost), like receipts a
+  purchase bills; so no period shows the purchase's cost twice or negative. It may not be dated, nor its
+  clearing fall, in a closed period (`409 period_locked`); cancelling it (`/cancel`) follows the same rule.
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET / POST | `/stock/landed-costs` | viewer / accountant | List; create `{ expense_id, charge: freight\|duty\|insurance\|clearing\|other, method: quantity\|value\|weight, amount? (default all available), date?, movement_ids: [] (1–200 receipts), notes?, preview? }` → `201 LandedCost` (`200`, nothing saved, with `preview`) |
+| GET | `/stock/landed-costs/:id` · POST `/stock/landed-costs/:id/cancel` | viewer · accountant | `LandedCost = { id, number, status: posted\|cancelled, expense_id, charge, method, amount, date, lines: [{ movement_id, item_id, location_id, quantity, value, amount }], notes, created_by }` |
+| GET | `/stock/landed-costs/expenses` | viewer | Purchases with cost still available: `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }` |
+| GET | `/stock/receipts?q=` | viewer | Stock receipts to choose from, newest first: `{ receipts: [{ movement_id, item_id, name, sku, date, quantity, unit_cost, value, location_id, reference }] }` |
+
+## Kits and assembly
+
+An item's `components` are, per unit of the item, stock items of this company (not itself, not excise goods:
+their production and use are excise events, `422 components.<i>.item_id: invalid`):
+
+- **Kit** (`track_stock` off): sold as one invoice or POS line, it issues its components from the line's location
+  at their average cost; the cost of sales is theirs. The components are frozen on the line when the document is
+  issued (a credit note takes back those of the invoice it corrects), so editing a kit never changes a past sale.
+  Kit components carry no batch or serial tracking (their sale names none).
+- **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)
+  takes the components (with their batches or serials) and produces the finished item at the components'
+  average cost at the location on its date plus optional labour and overhead (IAS 2.10, 2.12: conversion costs),
+  frozen when it is recorded. A **disassembly** takes finished units at their average and shares that value over
+  the components by what they are worth (else their catalogue cost, else quantity). No scheduling or work
+  centres (no MRP).
+- Ledger: one entry per order: the net change of 1200 Inventory, Cr **5180 Production costs absorbed** for the
+  labour and overhead (the costs stay where they were booked, e.g. salaries; 5180 takes them out of the period's
+  costs while the goods are in stock), and to 5000 Cost of sales whatever back-dated movements later changed in
+  the components' cost.
+- An order dated in a closed period is refused, and so is cancelling one (`409 period_locked`); cancelling needs
+  the batches and serials it made to still be there and those it used not to be back in stock (`422 lots…`).
+
+| Method | Path | Role | |
+| ------ | ---- | ---- | - |
+| GET / POST | `/stock/assemblies` | viewer / accountant | List; create `{ kind: assembly\|disassembly, item_id, quantity, date?, location_id?, lots?, components?: [{ item_id, quantity, lots? }] (default: the bill of materials × quantity), labour? (AED), notes? }` → `201 Assembly` |
+| GET | `/stock/assemblies/:id` · POST `/stock/assemblies/:id/cancel` | viewer · accountant | `Assembly = { id, number, status: done\|cancelled, kind, item_id, quantity, date, location_id, lots, components: [{ item_id, quantity, lots, value }], labour, total_cost, unit_cost, notes, created_by }` |
+
 ## AI-assisted entry
 
 `POST /items/suggest` sends the text and, optionally, a photo or PDF (data URL, ≤ 5 MB) to the
@@ -277,18 +442,28 @@ table and saves them (`/items/bulk`).
 | `get_stock_valuation` (date, location) | read | viewer |
 | `get_reorder_suggestions` | read | viewer |
 | `create_stock_transfer` (a draft; sending and receiving stay in the app) | write | accountant |
+| `trace_stock_lot` (a batch or serial number, or a scanned code: where it is and its history) | read | viewer |
+| `get_expiring_stock` (days, location) | read | viewer |
+
+`record_stock_receipt` takes `lot` and `expiry` (batch items) or `serials`; `adjust_stock` takes `lot` or `serials`.
 
 Stock counts are approved by people in the app only.
 
 Items can be referred to by id, exact name or SKU. Action cards link to `/c/:cid/items?open=:id`.
 
 The [point of sale](POS.md) sells catalogue items: its sales and refunds are invoices and credit notes,
-so they move stock and cost of sales exactly as above.
+so they move stock and cost of sales exactly as above, with the batches and serials the till scanned.
+[Marketplace](MARKETPLACES.md) settlements post summary invoices without catalogue items and move no stock,
+batches or serials (unchanged by this module).
 
 ## Limits
 
 - Stock is valued in AED only; receipts in foreign currency must be converted by the user.
-- One average cost per item for the whole company, not per location (landed cost differences between
-  locations are not tracked).
-- No batches, expiry dates or serial numbers; no bins inside a location.
+- Weighted average only (per company or per location); no FIFO or standard cost, and batches and serials share
+  their item's average.
+- A landed cost arriving after some of the goods were sold is spread over the units then on hand (date it on the
+  receipt to have it as at arrival).
+- Kit components have no batch or serial tracking; assemble the kit as a stock item to trace them. Excise goods are
+  neither kit components nor assembled.
+- No MRP: no production scheduling, routings or work centres.
 - Stock does not post from purchase lines automatically: record a receipt and link the expense.

@@ -1,0 +1,996 @@
+//! Batches (lots with expiry dates), serial numbers and bins (docs/ITEMS.md "Batches, serials and bins"):
+//! which units a document moves, first-expiry-first-out suggestions, availability and uniqueness checks,
+//! expiry alerts, the trace of a batch or serial, and what a scanned code identifies (GS1 element strings).
+//!
+//! Lots are not a table of their own: like stock itself they are read from the documents. Each stock
+//! movement, invoice line and transfer line names its units (`items::LotLine`); the valuation keeps units
+//! per location, bin and lot (`Valuation::places`) and each batch's expiry date (`Valuation::lot_info`).
+use std::collections::{BTreeMap, HashSet};
+
+use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::{Date, Duration, Month};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::CompanyCtx;
+use crate::error::{AppError, AppResult};
+use crate::items::{self, Applied, EventKind, Item, LotInfo, LotLine, Valuation};
+use crate::validate as v;
+use crate::{AppState, inventory, invoices};
+
+type Key = (Option<String>, Option<String>);
+
+/// What each (bin, lot) at `location` can still give on `date`: the least it holds from the end of that day
+/// on, so a back-dated document never takes units a later one already took.
+pub fn availability(val: &Valuation, location: Uuid, date: Date) -> BTreeMap<Key, Decimal> {
+    let mut bal: BTreeMap<Key, Decimal> = BTreeMap::new();
+    let mut low: Option<BTreeMap<Key, Decimal>> = None;
+    for a in val.history.iter().filter(|a| a.location_id == location) {
+        if a.date > date && low.is_none() {
+            low = Some(bal.clone());
+        }
+        for (bin, lot, q) in a.parts() {
+            let k = (bin.map(str::to_string), lot.map(str::to_string));
+            let b = bal.entry(k.clone()).or_default();
+            *b += q;
+            if let Some(low) = &mut low {
+                let m = low.entry(k).or_insert(Decimal::ZERO);
+                *m = (*m).min(*b);
+            }
+        }
+    }
+    low.unwrap_or(bal)
+}
+
+/// Units of one lot the company holds (all locations and transit), at the end of every day from `date` on:
+/// the most of them. A new serial may come in only while it is nowhere (`peak` ≤ 0).
+pub fn peak(val: &Valuation, lot: &str, date: Date) -> Decimal {
+    let (mut bal, mut top) = (Decimal::ZERO, None::<Decimal>);
+    for a in val.history.iter().filter(|a| !matches!(a.kind, EventKind::Transfer | EventKind::Move)) {
+        if a.date > date && top.is_none() {
+            top = Some(bal);
+        }
+        bal += a.parts().iter().filter(|p| p.1 == Some(lot)).map(|p| p.2).sum::<Decimal>();
+        if let Some(t) = &mut top {
+            *t = (*t).max(bal);
+        }
+    }
+    top.unwrap_or(bal)
+}
+
+/// Units of each lot the company holds now, transit included.
+pub fn totals(val: &Valuation) -> BTreeMap<String, Decimal> {
+    let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+    for a in val.history.iter().filter(|a| !matches!(a.kind, EventKind::Transfer | EventKind::Move)) {
+        for (_, lot, q) in a.parts() {
+            if let Some(l) = lot {
+                *out.entry(l.to_string()).or_default() += q;
+            }
+        }
+    }
+    out
+}
+
+fn expired(info: &BTreeMap<String, LotInfo>, lot: &str, date: Date) -> bool {
+    info.get(lot).and_then(|i| i.expiry).is_some_and(|x| x < date)
+}
+
+/// Batches in first-expiry-first-out order: the earliest expiry first (none last), then the oldest receipt;
+/// stock without a batch last of all. Expired batches are never suggested.
+fn fefo_order(
+    avail: &BTreeMap<Key, Decimal>,
+    info: &BTreeMap<String, LotInfo>,
+    date: Date,
+    bin: Option<&str>,
+) -> Vec<Key> {
+    let mut keys: Vec<&Key> = avail
+        .iter()
+        .filter(|((b, l), a)| {
+            **a > Decimal::ZERO
+                && bin.is_none_or(|x| b.as_deref() == Some(x))
+                && l.as_deref().is_none_or(|l| !expired(info, l, date))
+        })
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort_by_key(|(b, l)| {
+        let i = l.as_ref().and_then(|l| info.get(l));
+        (
+            l.is_none(),
+            i.and_then(|i| i.expiry).is_none(),
+            i.and_then(|i| i.expiry),
+            i.map(|i| i.received),
+            l.clone(),
+            b.clone(),
+        )
+    });
+    keys.into_iter().cloned().collect()
+}
+
+/// A field error of one lot line (`Some(i)`) or of the line's lots as a whole.
+pub type LotError = (Option<usize>, &'static str, &'static str);
+
+/// Resolves the units an outbound line takes into places (bin, lot), taking them from `avail`. Named batches
+/// and serials must be there (`short`, `not_in_stock`); the rest of a batch line is taken first expiry first
+/// out; what no stock covers stays without a batch (stock may go negative, as for untracked items). Serial
+/// items name every unit. `lenient` (a sale that already happened offline) keeps what it can and leaves the
+/// rest unassigned instead of refusing.
+pub fn allocate(
+    avail: &mut BTreeMap<Key, Decimal>,
+    info: &BTreeMap<String, LotInfo>,
+    tracking: &str,
+    date: Date,
+    quantity: Decimal,
+    wanted: &[LotLine],
+    lenient: bool,
+) -> Result<Vec<LotLine>, LotError> {
+    let serial = tracking == "serial";
+    // Untracked items name bins only; what they leave unnamed is picked from the bins that hold it.
+    if let Some(i) = wanted.iter().position(|w| w.lot.is_some()).filter(|_| tracking == "none") {
+        return Err((Some(i), "lot", "invalid"));
+    }
+    let mut out: Vec<LotLine> = Vec::new();
+    let mut open: Vec<(Option<String>, Decimal)> = Vec::new();
+    let mut rest = quantity;
+    for (i, w) in wanted.iter().enumerate() {
+        rest -= w.quantity;
+        let Some(lot) = &w.lot else {
+            match serial {
+                true if !lenient => return Err((Some(i), "lot", "required")),
+                true => {}
+                false => open.push((w.bin.clone(), w.quantity)),
+            }
+            continue;
+        };
+        if serial && w.quantity != Decimal::ONE {
+            return Err((Some(i), "quantity", "invalid"));
+        }
+        let mut need = w.quantity;
+        for ((bin, l), a) in avail.iter_mut() {
+            if need.is_zero() {
+                break;
+            }
+            if l.as_deref() != Some(lot.as_str())
+                || *a <= Decimal::ZERO
+                || w.bin.as_ref().is_some_and(|x| Some(x) != bin.as_ref())
+            {
+                continue;
+            }
+            let take = need.min(*a);
+            *a -= take;
+            need -= take;
+            out.push(LotLine { lot: Some(lot.clone()), bin: bin.clone(), quantity: take, expiry: None });
+        }
+        if !need.is_zero() {
+            match (lenient, serial) {
+                (false, true) => return Err((Some(i), "lot", "not_in_stock")),
+                (false, false) => return Err((Some(i), "lot", "short")),
+                (true, true) => {}
+                (true, false) => open.push((w.bin.clone(), need)),
+            }
+        }
+    }
+    if rest < Decimal::ZERO {
+        return Err((None, "", "mismatch"));
+    }
+    if serial {
+        return match rest.is_zero() || lenient {
+            true => Ok(out),
+            false => Err((None, "", "required")),
+        };
+    }
+    open.push((None, rest));
+    for (bin, mut need) in open {
+        for k in fefo_order(avail, info, date, bin.as_deref()) {
+            if need.is_zero() {
+                break;
+            }
+            let a = avail.get_mut(&k).expect("listed");
+            let take = need.min(*a);
+            *a -= take;
+            need -= take;
+            out.push(LotLine { lot: k.1, bin: k.0, quantity: take, expiry: None });
+        }
+        if !need.is_zero() && bin.is_some() {
+            out.push(LotLine { lot: None, bin, quantity: need, expiry: None }); // the rest of a named bin
+        }
+    }
+    // One line per place; units with neither a lot nor a bin need no line.
+    let mut merged: Vec<LotLine> = Vec::new();
+    for l in out.into_iter().filter(|l| l.lot.is_some() || l.bin.is_some()) {
+        match merged.iter_mut().find(|m| m.lot == l.lot && m.bin == l.bin) {
+            Some(m) => m.quantity += l.quantity,
+            None => merged.push(l),
+        }
+    }
+    Ok(merged)
+}
+
+/// The units an inbound line brings: a batch line names its batches (with the expiry already known for a
+/// batch, if any), a serial line one serial per unit that the company does not hold already; untracked
+/// lines name bins only. `partial` (goods coming back on a credit note) lets units come back without a batch
+/// or serial: sold before tracking, or offline without one.
+pub fn check_in(
+    val: Option<&Valuation>,
+    tracking: &str,
+    date: Date,
+    quantity: Decimal,
+    lots: &[LotLine],
+    partial: bool,
+) -> Result<(), LotError> {
+    if tracking == "none" {
+        return match lots.iter().position(|l| l.lot.is_some()) {
+            Some(i) => Err((Some(i), "lot", "invalid")),
+            None => Ok(()),
+        };
+    }
+    if lots.is_empty() && !partial {
+        return Err((None, "", "required"));
+    }
+    if let Some(i) = lots.iter().position(|l| l.lot.is_none()).filter(|_| !partial) {
+        return Err((Some(i), "lot", "required"));
+    }
+    let sum: Decimal = lots.iter().map(|l| l.quantity).sum();
+    if sum > quantity || (sum < quantity && !partial) {
+        return Err((None, "", "mismatch"));
+    }
+    let info = val.map(|v| &v.lot_info);
+    for (i, l) in lots.iter().enumerate() {
+        let Some(lot) = l.lot.as_deref() else { continue };
+        let known = info.and_then(|m| m.get(lot)).and_then(|x| x.expiry);
+        if let (Some(k), Some(given)) = (known, l.expiry.as_deref().and_then(v::parse_date))
+            && k != given
+        {
+            return Err((Some(i), "expiry", "invalid")); // one batch, one expiry date
+        }
+        if tracking == "serial" {
+            if l.quantity != Decimal::ONE {
+                return Err((Some(i), "quantity", "invalid"));
+            }
+            if lots[..i].iter().any(|x| x.lot == l.lot) || val.is_some_and(|v| peak(v, lot, date) > Decimal::ZERO) {
+                return Err((Some(i), "lot", "duplicate"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One stock line of a document: its item, signed quantity (+ in, − out) and the lots it names, resolved
+/// in place. `field` prefixes errors (`lines.0.lots`).
+pub struct Want<'a> {
+    pub item_id: Uuid,
+    pub quantity: Decimal,
+    pub lots: &'a mut Vec<LotLine>,
+    pub field: String,
+}
+
+/// The company's lot lock, held until `conn`'s transaction ends: documents naming batches or serials are
+/// checked one at a time, each seeing those committed before, so two tills never sell one serial.
+pub async fn lock(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("stock_lots:{}", ctx.id))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Checks and resolves the lots of a document's stock lines at `location` on `date`, on the caller's
+/// transaction (which holds the lot lock when a line has batch or serial tracking): bins must be the
+/// location's, outbound lines get their batches, serials and bins (`allocate`), inbound ones are checked
+/// (`check_in`). Lines of untracked or unknown items keep no lots. `lenient`: an offline sale keeps the lots it
+/// can, a return may bring units back without a batch or serial.
+pub async fn resolve(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    location: Uuid,
+    date: Date,
+    mut wants: Vec<Want<'_>>,
+    lenient: bool,
+) -> AppResult<()> {
+    let catalogue = items::load_items(st, ctx).await?;
+    let find = |id: Uuid| catalogue.iter().find(|i| i.id == id && i.data.track_stock);
+    for w in wants.iter_mut().filter(|w| find(w.item_id).is_none()) {
+        w.lots.clear();
+    }
+    wants.retain(|w| find(w.item_id).is_some());
+    let tracked = |w: &Want| find(w.item_id).is_some_and(|i| i.data.tracking != "none");
+    let bins = inventory::load_locations(st, ctx)
+        .await?
+        .into_iter()
+        .find(|l| l.id == location)
+        .map(|l| l.data.bins)
+        .unwrap_or_default();
+    if bins.is_empty() && wants.iter().all(|w| w.lots.is_empty() && !tracked(w)) {
+        return Ok(());
+    }
+    let mut bad = crate::validate::Errors::default();
+    for w in &wants {
+        for (i, l) in w.lots.iter().enumerate() {
+            if l.bin.as_ref().is_some_and(|b| !bins.contains(b)) {
+                bad.add(format!("{}.{i}.bin", w.field), "invalid");
+            }
+        }
+    }
+    bad.finish()?;
+    let mut e = crate::validate::Errors::default();
+    if wants.iter().any(tracked) {
+        lock(conn, ctx).await?;
+    }
+    let involved: Vec<Item> = catalogue.iter().filter(|i| wants.iter().any(|w| w.item_id == i.id)).cloned().collect();
+    let vals = items::valuations_at(st, ctx, &involved, None).await?;
+    let mut avail: BTreeMap<Uuid, BTreeMap<Key, Decimal>> = BTreeMap::new();
+    for w in wants {
+        let item = find(w.item_id).expect("kept");
+        let val = vals.get(&w.item_id);
+        let tracking = item.data.tracking.as_str();
+        let result = if w.quantity < Decimal::ZERO {
+            let a = avail
+                .entry(w.item_id)
+                .or_insert_with(|| val.map(|v| availability(v, location, date)).unwrap_or_default());
+            let info = val.map(|v| v.lot_info.clone()).unwrap_or_default();
+            allocate(a, &info, tracking, date, -w.quantity, w.lots, lenient).map(|l| *w.lots = l)
+        } else {
+            w.lots.iter_mut().for_each(|l| {
+                if tracking == "none" {
+                    l.expiry = None;
+                }
+            });
+            check_in(val, tracking, date, w.quantity, w.lots, lenient)
+        };
+        if let Err((i, field, code)) = result {
+            let name = match i {
+                Some(i) => format!("{}.{i}.{field}", w.field),
+                None => w.field.clone(),
+            };
+            e.add(name, code);
+        }
+    }
+    e.finish()
+}
+
+/// The lots of an invoice or credit note being issued (`invoices::issue_in_series`): a sale takes its units
+/// from the document's location (first expiry first out where none are named), a credit note that takes
+/// goods back names what comes back; a kit line freezes its components (a credit note takes those of the
+/// invoice it corrects).
+pub async fn resolve_invoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    s: &mut invoices::Stored,
+) -> AppResult<()> {
+    let catalogue = items::load_items(st, ctx).await?;
+    let original = match s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
+        Some(id) if s.kind == "credit_note" => invoices::load(st, ctx, id).await.ok(),
+        _ => None,
+    };
+    for l in s.doc.input.lines.iter_mut() {
+        let Some(kit) = l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).filter(|i| i.data.is_kit())
+        else {
+            continue;
+        };
+        let sold = original
+            .as_ref()
+            .and_then(|o| o.doc.input.lines.iter().find(|x| x.item_id == l.item_id && !x.components.is_empty()));
+        l.components = sold.map_or_else(|| kit.data.components.clone(), |x| x.components.clone());
+        l.lots.clear();
+    }
+    if !crate::excise::moves_goods(s) {
+        return Ok(());
+    }
+    let (Some(location), Some(date)) = (s.doc.input.location_id, v::parse_date(&s.doc.input.issue_date)) else {
+        return Ok(());
+    };
+    let sign = if s.kind == "credit_note" { Decimal::ONE } else { -Decimal::ONE };
+    // A sale made offline keeps what it can; goods coming back may have been sold without a batch or serial.
+    let lenient = s.doc.offline || s.kind == "credit_note";
+    let wants = s
+        .doc
+        .input
+        .lines
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            Some(Want {
+                item_id: l.item_id?,
+                quantity: sign * l.quantity,
+                lots: &mut l.lots,
+                field: format!("lines.{i}.lots"),
+            })
+        })
+        .collect();
+    resolve(st, ctx, conn, location, date, wants, lenient).await
+}
+
+// ---------------------------------------------------------------------------
+// Scanning: GS1 element strings
+// ---------------------------------------------------------------------------
+
+/// What a GS1 barcode (DataMatrix, GS1-128, QR) carries: the GTIN (01), batch (10), expiry (17) and serial (21).
+#[derive(Debug, Default, PartialEq)]
+pub struct Gs1 {
+    pub gtin: Option<String>,
+    pub lot: Option<String>,
+    pub expiry: Option<Date>,
+    pub serial: Option<String>,
+}
+
+/// YYMMDD; day 00 is the month's last day (GS1 General Specifications 3.4.2–3.4.5).
+fn gs1_date(s: &str) -> Option<Date> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u8>().ok();
+    let (y, m, d) = (n(0..2)?, n(2..4)?, n(4..6)?);
+    let month = Month::try_from(m).ok()?;
+    let year = 2000 + i32::from(y);
+    match d {
+        0 => Some(Date::from_calendar_date(year, month, time::util::days_in_month(month, year)).ok()?),
+        _ => Date::from_calendar_date(year, month, d).ok(),
+    }
+}
+
+/// Parses `(01)…(17)…(10)…(21)…` or the raw element string a scanner sends (`]d2`/`]C1`/`]Q3` prefix,
+/// variable fields ended by the GS character). `None` when the code is not a GS1 string with a GTIN.
+pub fn parse_gs1(code: &str) -> Option<Gs1> {
+    let code = code.trim();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if code.starts_with('(') {
+        for part in code.split('(').skip(1) {
+            let (ai, value) = part.split_once(')')?;
+            fields.push((ai.to_string(), value.to_string()));
+        }
+    } else {
+        let prefixed = ["]d2", "]C1", "]Q3"].iter().find_map(|p| code.strip_prefix(p));
+        let raw = prefixed.unwrap_or(code);
+        if prefixed.is_none()
+            && !(raw.len() >= 16 && raw.starts_with("01") && raw[2..16].bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        let mut rest = raw.trim_start_matches('\u{1d}');
+        while rest.len() >= 2 {
+            let ai = &rest[..2];
+            let fixed = match ai {
+                "01" | "02" => Some(14),
+                "11" | "13" | "15" | "17" => Some(6),
+                "10" | "21" => None,
+                _ => break,
+            };
+            let body = &rest[2..];
+            let (value, next) = match fixed {
+                Some(n) => (body.get(..n)?, body.get(n..)?),
+                None => body.split_once('\u{1d}').unwrap_or((body, "")),
+            };
+            fields.push((ai.to_string(), value.to_string()));
+            rest = next.trim_start_matches('\u{1d}');
+        }
+    }
+    let mut out = Gs1::default();
+    for (ai, value) in fields {
+        let value = value.trim().to_string();
+        match ai.as_str() {
+            "01" if value.len() == 14 && value.bytes().all(|b| b.is_ascii_digit()) => out.gtin = Some(value),
+            "10" if !value.is_empty() && value.len() <= 20 => out.lot = Some(value),
+            "17" => out.expiry = gs1_date(&value),
+            "21" if !value.is_empty() && value.len() <= 20 => out.serial = Some(value),
+            _ => {}
+        }
+    }
+    out.gtin.is_some().then_some(out)
+}
+
+/// Whether an item's barcode is this GTIN-14 (also written as EAN-13 or UPC-A without the leading zeros).
+fn gtin_matches(barcode: &str, gtin: &str) -> bool {
+    let b = barcode.trim_start_matches('0');
+    !b.is_empty() && b == gtin.trim_start_matches('0')
+}
+
+/// What a scanned or typed code identifies: items with, where the code names one, the batch or serial
+/// (a GS1 string with a GTIN and a batch or serial; an item's barcode or SKU; a batch or serial number of a
+/// tracked item). `till`: only what the point of sale sells (active AED items).
+pub async fn lookup(st: &AppState, ctx: &CompanyCtx, code: &str, till: bool) -> AppResult<Vec<Value>> {
+    let code = code.trim();
+    if code.is_empty() || code.chars().count() > 200 {
+        return Err(AppError::field("code", "invalid"));
+    }
+    let catalogue: Vec<Item> = items::load_items(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|i| !i.data.archived && (!till || i.data.currency == "AED"))
+        .collect();
+    let row = |i: &Item, lot: Option<&str>, expiry: Option<Date>| {
+        json!({ "item_id": i.id, "name": i.data.name, "sku": i.data.sku, "tracking": i.data.tracking,
+                "lot": lot, "expiry": expiry.map(|d| d.to_string()) })
+    };
+    if let Some(g) = parse_gs1(code) {
+        let gtin = g.gtin.as_deref().unwrap_or_default();
+        let found: Vec<Value> = catalogue
+            .iter()
+            .filter(|i| i.data.barcode.as_deref().is_some_and(|b| gtin_matches(b, gtin)))
+            .map(|i| {
+                let lot = if i.data.tracking == "serial" { g.serial.as_deref() } else { g.lot.as_deref() };
+                row(i, lot.filter(|_| i.data.tracking != "none"), g.expiry.filter(|_| i.data.tracking == "batch"))
+            })
+            .collect();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    let low = code.to_lowercase();
+    let exact: Vec<Value> = catalogue
+        .iter()
+        .filter(|i| [&i.data.barcode, &i.data.sku].into_iter().flatten().any(|c| c.to_lowercase() == low))
+        .map(|i| row(i, None, None))
+        .collect();
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+    let tracked: Vec<Item> =
+        catalogue.into_iter().filter(|i| i.data.track_stock && i.data.tracking != "none").collect();
+    if tracked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vals = items::valuations(st, ctx, &tracked).await?;
+    Ok(tracked
+        .iter()
+        .filter_map(|i| {
+            let v = vals.get(&i.id)?;
+            let (lot, info) = v.lot_info.iter().find(|(l, _)| l.to_lowercase() == low)?;
+            Some(row(i, Some(lot), info.expiry))
+        })
+        .take(20)
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Reports: lots, traces, expiry
+// ---------------------------------------------------------------------------
+
+/// Batches expired or expiring within `days` of `today` with stock on hand: one row per place.
+pub fn expiring_rows(
+    catalogue: &[Item],
+    vals: &std::collections::HashMap<Uuid, Valuation>,
+    today: Date,
+    days: i64,
+    location: Option<Uuid>,
+) -> Vec<Value> {
+    let limit = today + Duration::days(days);
+    let mut rows: Vec<(Date, String, Value)> = Vec::new();
+    for i in catalogue.iter().filter(|i| i.data.tracking == "batch") {
+        let Some(v) = vals.get(&i.id) else { continue };
+        for ((loc, bin, lot), q) in &v.places {
+            let Some(lot) = lot else { continue };
+            let Some(expiry) = v.lot_info.get(lot).and_then(|x| x.expiry) else { continue };
+            if *q <= Decimal::ZERO || expiry > limit || location.is_some_and(|l| l != *loc) {
+                continue;
+            }
+            rows.push((
+                expiry,
+                i.data.name.to_lowercase(),
+                json!({ "item_id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code,
+                        "lot": lot, "expiry": expiry.to_string(), "days_left": (expiry - today).whole_days(),
+                        "location_id": loc, "bin": bin, "quantity": q, "value": round2(*q * v.average_at(*loc)) }),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows.into_iter().map(|r| r.2).collect()
+}
+
+/// How many batches (item and batch) are expired or expire within the company's warning window and are
+/// still in stock: the notification bell.
+pub async fn expiring_count(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let catalogue: Vec<Item> =
+        items::load_items(st, ctx).await?.into_iter().filter(|i| i.data.tracking == "batch").collect();
+    if catalogue.is_empty() {
+        return Ok(0);
+    }
+    let days = inventory::settings(st, ctx).await?.warning_days();
+    let vals = items::valuations(st, ctx, &catalogue).await?;
+    let rows = expiring_rows(&catalogue, &vals, invoices::today(), days, None);
+    let distinct: HashSet<(String, String)> =
+        rows.iter().map(|r| (r["item_id"].to_string(), r["lot"].as_str().unwrap_or_default().to_string())).collect();
+    Ok(distinct.len())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExpiryQuery {
+    days: Option<i64>,
+    location: Option<Uuid>,
+    format: Option<String>,
+}
+
+async fn get_expiry(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ExpiryQuery>) -> AppResult<Response> {
+    let days = q.days.unwrap_or(inventory::settings(&st, &ctx).await?.warning_days()).clamp(0, 3650);
+    let catalogue = items::load_items(&st, &ctx).await?;
+    let vals = items::valuations(&st, &ctx, &catalogue).await?;
+    let today = invoices::today();
+    let rows = expiring_rows(&catalogue, &vals, today, days, q.location);
+    let Some(format) = q.format else {
+        return Ok(Json(json!({ "days": days, "today": today.to_string(), "rows": rows })).into_response());
+    };
+    let locations = inventory::load_locations(&st, &ctx).await?;
+    let place = |r: &Value| {
+        let name = locations
+            .iter()
+            .find(|l| r["location_id"].as_str() == Some(&l.id.to_string()))
+            .map(inventory::Location::label);
+        [name, r["bin"].as_str().map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    };
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let table: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            vec![
+                text(&r["name"]),
+                r["sku"].as_str().unwrap_or_default().into(),
+                text(&r["lot"]),
+                text(&r["expiry"]),
+                text(&r["days_left"]),
+                place(r),
+                text(&r["quantity"]),
+                text(&r["value"]),
+            ]
+        })
+        .collect();
+    let header = ["Item", "SKU", "Batch", "Expiry", "Days left", "Location", "Quantity", "Value (AED)"];
+    ctx.audit(&st.db, "stock.expiry_exported", json!({ "format": format })).await;
+    crate::io::table(
+        &format,
+        &format!("stock-expiry-{today}"),
+        "Expiring stock",
+        vec![format!("As at {today}"), format!("Expired or expiring within {days} days")],
+        header.map(String::from).to_vec(),
+        table,
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LotsQuery {
+    item_id: Option<Uuid>,
+    q: Option<String>,
+    lot: Option<String>,
+}
+
+fn places_json(v: &Valuation, lot: &str) -> Vec<Value> {
+    v.places
+        .iter()
+        .filter(|((_, _, l), q)| l.as_deref() == Some(lot) && !q.is_zero())
+        .map(|((loc, bin, _), q)| json!({ "location_id": loc, "bin": bin, "quantity": q }))
+        .collect()
+}
+
+/// Batches and serials of tracked items with where they are (`GET /stock/lots`).
+async fn get_lots(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<LotsQuery>) -> AppResult<Json<Value>> {
+    let catalogue: Vec<Item> = items::load_items(&st, &ctx)
+        .await?
+        .into_iter()
+        .filter(|i| i.data.track_stock && q.item_id.is_none_or(|id| id == i.id))
+        .collect();
+    let vals = items::valuations(&st, &ctx, &catalogue).await?;
+    let needle = q.q.as_deref().map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty());
+    let mut out = Vec::new();
+    for i in &catalogue {
+        let Some(v) = vals.get(&i.id) else { continue };
+        let totals = totals(v);
+        let item_hit = needle.as_ref().is_none_or(|n| {
+            i.data.name.to_lowercase().contains(n)
+                || i.data.sku.as_deref().is_some_and(|s| s.to_lowercase().contains(n))
+        });
+        for (lot, info) in &v.lot_info {
+            if !item_hit && !needle.as_ref().is_some_and(|n| lot.to_lowercase().contains(n)) {
+                continue;
+            }
+            let places = places_json(v, lot);
+            let here: Decimal =
+                v.places.iter().filter(|((_, _, l), _)| l.as_deref() == Some(lot.as_str())).map(|(_, q)| *q).sum();
+            let on_hand = totals.get(lot).copied().unwrap_or_default();
+            out.push(json!({ "item_id": i.id, "name": i.data.name, "sku": i.data.sku, "unit_code": i.data.unit_code,
+                             "tracking": i.data.tracking, "lot": lot, "expiry": info.expiry.map(|d| d.to_string()),
+                             "received": info.received.to_string(), "on_hand": on_hand, "in_transit": on_hand - here,
+                             "places": places }));
+            if out.len() >= 1000 {
+                break;
+            }
+        }
+    }
+    Ok(Json(json!({ "lots": out })))
+}
+
+/// Every movement of one batch or serial with the quantity of that lot in it, and where it is now.
+pub fn trace(item: &Item, v: &Valuation, lot: &str) -> Value {
+    let movements: Vec<Value> = v
+        .history
+        .iter()
+        .rev()
+        .filter_map(|a: &Applied| {
+            let parts: Vec<_> = a.parts().into_iter().filter(|p| p.1 == Some(lot)).collect();
+            if parts.is_empty() {
+                return None;
+            }
+            let quantity: Decimal = parts.iter().map(|p| p.2).sum();
+            Some(
+                json!({ "date": a.date.to_string(), "kind": a.kind, "quantity": quantity, "location_id": a.location_id,
+                         "bin": parts[0].0, "source_id": a.source_id, "reference": a.reference }),
+            )
+        })
+        .collect();
+    json!({ "item_id": item.id, "name": item.data.name, "sku": item.data.sku, "tracking": item.data.tracking, "lot": lot,
+            "expiry": v.lot_info.get(lot).and_then(|i| i.expiry).map(|d| d.to_string()),
+            "on_hand": totals(v).get(lot).copied().unwrap_or_default(), "places": places_json(v, lot), "movements": movements })
+}
+
+async fn get_trace(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<LotsQuery>) -> AppResult<Json<Value>> {
+    let (Some(id), Some(lot)) = (q.item_id, q.lot.as_deref().map(str::trim).filter(|l| !l.is_empty())) else {
+        return Err(AppError::field("lot", "required"));
+    };
+    let item = items::load_item(&st, &ctx, id).await?;
+    let v = items::valuations(&st, &ctx, std::slice::from_ref(&item)).await?.remove(&id).unwrap_or_default();
+    Ok(Json(trace(&item, &v, lot)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FefoQuery {
+    item_id: Uuid,
+    location_id: Option<Uuid>,
+    quantity: Decimal,
+    date: Option<String>,
+}
+
+/// The first-expiry-first-out suggestion for an outbound line (forms fill their lots with it).
+async fn get_fefo(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<FefoQuery>) -> AppResult<Json<Value>> {
+    let item = items::load_item(&st, &ctx, q.item_id).await?;
+    let location = inventory::location_for(&st, &ctx, q.location_id).await?;
+    let date = match q.date.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => v::parse_date(d).ok_or_else(|| AppError::field("date", "invalid_date"))?,
+        None => invoices::today(),
+    };
+    if q.quantity <= Decimal::ZERO || q.quantity > Decimal::from(1_000_000_000) {
+        return Err(AppError::field("quantity", "out_of_range"));
+    }
+    let v = items::valuations(&st, &ctx, std::slice::from_ref(&item)).await?.remove(&item.id).unwrap_or_default();
+    let mut avail = availability(&v, location, date);
+    let tracking = if item.data.tracking == "serial" { "batch" } else { item.data.tracking.as_str() };
+    let lots = allocate(&mut avail, &v.lot_info, tracking, date, q.quantity, &[], false).unwrap_or_default();
+    let taken: Decimal =
+        lots.iter().filter(|l| l.lot.is_some() || item.data.tracking == "none").map(|l| l.quantity).sum();
+    let lots: Vec<Value> = lots
+        .into_iter()
+        .filter(|l| l.lot.is_some() || item.data.tracking == "none")
+        .map(|l| {
+            let expiry = l.lot.as_ref().and_then(|x| v.lot_info.get(x)).and_then(|i| i.expiry).map(|d| d.to_string());
+            json!({ "lot": l.lot, "bin": l.bin, "quantity": l.quantity, "expiry": expiry })
+        })
+        .collect();
+    Ok(Json(json!({ "lots": lots, "unallocated": (q.quantity - taken).max(Decimal::ZERO) })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct CodeQuery {
+    pub code: String,
+}
+
+async fn get_lookup(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<CodeQuery>) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "matches": lookup(&st, &ctx, &q.code, false).await? })))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/stock/lots", get(get_lots))
+        .route("/api/companies/{cid}/stock/lots/trace", get(get_trace))
+        .route("/api/companies/{cid}/stock/fefo", get(get_fefo))
+        .route("/api/companies/{cid}/stock/lookup", get(get_lookup))
+        .route("/api/companies/{cid}/stock/expiry", get(get_expiry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::{Event, value};
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn day(n: u8) -> Date {
+        Date::from_calendar_date(2027, Month::March, n).unwrap()
+    }
+
+    fn lot(code: &str, qty: &str, expiry: Option<&str>) -> LotLine {
+        LotLine { lot: Some(code.into()), quantity: d(qty), expiry: expiry.map(str::to_string), ..Default::default() }
+    }
+
+    fn ev(n: u8, kind: EventKind, qty: &str, lots: Vec<LotLine>, location: Uuid) -> Event {
+        Event {
+            date: day(n),
+            kind,
+            quantity: d(qty),
+            unit_cost: Some(d("10")),
+            location,
+            source_id: Uuid::now_v7(),
+            reference: String::new(),
+            expense_linked: false,
+            lots,
+        }
+    }
+
+    #[test]
+    fn fefo_takes_the_earliest_expiry_and_never_an_expired_batch() {
+        let shop = Uuid::now_v7();
+        let v = value(
+            vec![
+                ev(1, EventKind::Receipt, "5", vec![lot("LATE", "5", Some("2027-12-31"))], shop),
+                ev(2, EventKind::Receipt, "4", vec![lot("SOON", "4", Some("2027-04-30"))], shop),
+                ev(2, EventKind::Receipt, "3", vec![lot("OLD", "3", Some("2027-03-01"))], shop),
+                ev(3, EventKind::Receipt, "2", vec![lot("NOEXP", "2", None)], shop),
+            ],
+            Decimal::ZERO,
+        );
+        assert_eq!(v.lot_info["SOON"].expiry, Some(Date::from_calendar_date(2027, Month::April, 30).unwrap()));
+        let mut avail = availability(&v, shop, day(10));
+        let got = allocate(&mut avail, &v.lot_info, "batch", day(10), d("7"), &[], false).unwrap();
+        let picked: Vec<(&str, Decimal)> = got.iter().map(|l| (l.lot.as_deref().unwrap(), l.quantity)).collect();
+        assert_eq!(picked, vec![("SOON", d("4")), ("LATE", d("3"))], "OLD expired on 1 March: never suggested");
+        // Asking for more than there is leaves the rest without a batch; a named batch must be there.
+        let got = allocate(&mut avail, &v.lot_info, "batch", day(10), d("6"), &[], false).unwrap();
+        let picked: Vec<(&str, Decimal)> = got.iter().map(|l| (l.lot.as_deref().unwrap(), l.quantity)).collect();
+        assert_eq!(picked, vec![("LATE", d("2")), ("NOEXP", d("2"))], "the last 2 units stay without a batch");
+        let err = allocate(
+            &mut availability(&v, shop, day(10)),
+            &v.lot_info,
+            "batch",
+            day(10),
+            d("9"),
+            &[lot("SOON", "9", None)],
+            false,
+        );
+        assert_eq!(err, Err((Some(0), "lot", "short")));
+        // A named expired batch can still leave (a write-off).
+        let ok = allocate(
+            &mut availability(&v, shop, day(10)),
+            &v.lot_info,
+            "batch",
+            day(10),
+            d("3"),
+            &[lot("OLD", "3", None)],
+            false,
+        );
+        assert_eq!(ok.unwrap()[0].lot.as_deref(), Some("OLD"));
+    }
+
+    #[test]
+    fn serials_are_unique_and_must_be_in_stock_to_leave() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let v = value(
+            vec![
+                ev(1, EventKind::Receipt, "2", vec![lot("SN1", "1", None), lot("SN2", "1", None)], a),
+                ev(5, EventKind::Sale, "-1", vec![lot("SN2", "1", None)], a),
+            ],
+            Decimal::ZERO,
+        );
+        // In: a serial the company holds is a duplicate; one sold may come back.
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], false),
+            Err((Some(0), "lot", "duplicate"))
+        );
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN2", "1", None)], false), Ok(()));
+        // Back-dated before its sale, SN2 was still in stock: a second one cannot arrive then.
+        assert_eq!(
+            check_in(Some(&v), "serial", day(3), d("1"), &[lot("SN2", "1", None)], false),
+            Err((Some(0), "lot", "duplicate"))
+        );
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None), lot("N", "1", None)], false),
+            Err((Some(1), "lot", "duplicate"))
+        );
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "2", None)], false),
+            Err((Some(0), "quantity", "invalid"))
+        );
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("2"), &[lot("N", "1", None)], false),
+            Err((None, "", "mismatch"))
+        );
+        // A return may bring units back without their serial (sold offline), never a serial still in stock.
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("2"), &[lot("SN2", "1", None)], true), Ok(()));
+        assert_eq!(check_in(Some(&v), "serial", day(6), d("1"), &[], true), Ok(()));
+        assert_eq!(
+            check_in(Some(&v), "serial", day(6), d("1"), &[lot("SN1", "1", None)], true),
+            Err((Some(0), "lot", "duplicate"))
+        );
+        // Out: every unit named, each in stock at that location; not twice in one document.
+        let mut avail = availability(&v, a, day(6));
+        assert_eq!(
+            allocate(&mut avail.clone(), &v.lot_info, "serial", day(6), d("1"), &[], false),
+            Err((None, "", "required"))
+        );
+        assert_eq!(
+            allocate(&mut avail.clone(), &v.lot_info, "serial", day(6), d("1"), &[lot("SN2", "1", None)], false),
+            Err((Some(0), "lot", "not_in_stock"))
+        );
+        assert_eq!(
+            allocate(
+                &mut availability(&v, b, day(6)),
+                &v.lot_info,
+                "serial",
+                day(6),
+                d("1"),
+                &[lot("SN1", "1", None)],
+                false
+            ),
+            Err((Some(0), "lot", "not_in_stock"))
+        );
+        assert!(allocate(&mut avail, &v.lot_info, "serial", day(6), d("1"), &[lot("SN1", "1", None)], false).is_ok());
+        assert_eq!(
+            allocate(&mut avail, &v.lot_info, "serial", day(6), d("1"), &[lot("SN1", "1", None)], false),
+            Err((Some(0), "lot", "not_in_stock"))
+        );
+        // Offline: kept unassigned instead.
+        assert_eq!(
+            allocate(&mut avail, &v.lot_info, "serial", day(6), d("1"), &[lot("SN1", "1", None)], true),
+            Ok(vec![])
+        );
+        // Back-dated sale of SN2 before day 5 would take the unit the day-5 sale took.
+        assert_eq!(availability(&v, a, day(3)).get(&(None, Some("SN2".into()))).copied(), Some(Decimal::ZERO));
+    }
+
+    #[test]
+    fn bins_and_lots_follow_moves_and_transfers() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = |l: LotLine, bin: &str| LotLine { bin: Some(bin.into()), ..l };
+        let t = Uuid::now_v7();
+        let mut send = ev(3, EventKind::Transfer, "-2", vec![at(lot("B1", "2", None), "A-01")], a);
+        let mut receive = ev(4, EventKind::Transfer, "2", vec![at(lot("B1", "2", None), "R-9")], b);
+        send.source_id = t;
+        receive.source_id = t;
+        let v = value(
+            vec![
+                ev(1, EventKind::Receipt, "5", vec![lot("B1", "5", Some("2028-01-01"))], a),
+                ev(2, EventKind::Move, "-5", vec![lot("B1", "5", None)], a),
+                ev(2, EventKind::Move, "5", vec![at(lot("B1", "5", None), "A-01")], a),
+                send,
+                receive,
+            ],
+            Decimal::ZERO,
+        );
+        let place =
+            |l: Uuid, bin: Option<&str>| v.places.get(&(l, bin.map(str::to_string), Some("B1".into()))).copied();
+        assert_eq!((place(a, None), place(a, Some("A-01")), place(b, Some("R-9"))), (None, Some(d("3")), Some(d("2"))));
+        assert_eq!((v.at(a), v.at(b), v.on_hand), (d("3"), d("2"), d("5")), "a move changes no location's quantity");
+        assert_eq!(totals(&v)["B1"], d("5"));
+    }
+
+    #[test]
+    fn gs1_strings() {
+        let human = parse_gs1("(01)06291234567890(17)270100(10)AB-12(21)SN 9").unwrap();
+        assert_eq!(human.gtin.as_deref(), Some("06291234567890"));
+        assert_eq!(
+            human.expiry,
+            Some(Date::from_calendar_date(2027, Month::January, 31).unwrap()),
+            "day 00: month end"
+        );
+        assert_eq!((human.lot.as_deref(), human.serial.as_deref()), (Some("AB-12"), Some("SN 9")));
+        let raw = parse_gs1("]d201062912345678901727031510LOT7\u{1d}21XYZ").unwrap();
+        assert_eq!(
+            (raw.expiry, raw.lot.as_deref(), raw.serial.as_deref()),
+            (gs1_date("270315"), Some("LOT7"), Some("XYZ"))
+        );
+        let plain = parse_gs1("010629123456789010B7\u{1d}17280229").unwrap();
+        assert_eq!(
+            (plain.lot.as_deref(), plain.expiry),
+            (Some("B7"), Date::from_calendar_date(2028, Month::February, 29).ok())
+        );
+        assert_eq!(parse_gs1("6291234567890"), None, "an EAN-13 is not a GS1 string");
+        assert_eq!(parse_gs1("SN-0001"), None);
+        assert!(gtin_matches("6291234567890", "06291234567890"));
+        assert!(!gtin_matches("000", "00000000000000"));
+    }
+}

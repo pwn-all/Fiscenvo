@@ -1062,9 +1062,11 @@ async fn notifications(
         } else {
             json!([])
         };
-        let low =
-            if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
+        let inventory = ctx.reaches(Area::Inventory, false);
+        let low = if inventory { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
         body["low_stock"] = json!(low);
+        // Batches expired or expiring within the warning window, still in stock (docs/ITEMS.md).
+        body["expiring"] = json!(if inventory { crate::lots::expiring_count(&st, &ctx).await? } else { 0 });
     }
     Ok(Json(body))
 }

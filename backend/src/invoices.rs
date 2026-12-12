@@ -57,6 +57,13 @@ pub struct Line {
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
+    /// Batches, serials and bins of a stock item's units (docs/ITEMS.md "Batches, serials and bins"); filled in
+    /// and frozen when the document is issued.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<crate::items::LotLine>,
+    /// A kit's components per unit, frozen when the document is issued (its sale issues them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<crate::items::Component>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -227,6 +234,10 @@ pub struct InvoiceDoc {
     /// The Central Bank publication its exchange rate is (docs/FX-RATES.md); `None`: typed by hand or AED.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx_source: Option<crate::fx::Source>,
+    /// Sold at a till without the network (docs/POS.md): batches and serials it named that are no longer in
+    /// stock are left unassigned on issue instead of refusing a sale that already happened.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -577,6 +588,8 @@ pub fn normalize(input: &mut InvoiceInput) {
         if l.tax_category != "AE" {
             l.rc_goods_type = None;
         }
+        crate::items::LotLine::normalize(&mut l.lots);
+        l.components.clear(); // the server's, frozen on issue
     }
 }
 
@@ -692,6 +705,10 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     let max = Decimal::from(1_000_000_000);
     for (i, l) in input.lines.iter().enumerate() {
         let f = |name: &str| format!("lines.{i}.{name}");
+        crate::items::LotLine::check(&l.lots, &mut e, &f("lots."));
+        if l.lots.iter().map(|x| x.quantity).sum::<Decimal>() > l.quantity.abs() {
+            e.add(f("lots"), "mismatch");
+        }
         e.text(&f("description"), &l.description, 1, 1000);
         e.opt_text(&f("name"), &l.name, 200);
         if !["G", "S", "B"].contains(&l.item_type.as_str()) {
@@ -1046,6 +1063,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             crate::excise::ensure_open(st, ctx, d, &ids).await?;
         }
         crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
+        // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
+        crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
     }
 
     let seller = s.doc.seller.as_ref().unwrap();

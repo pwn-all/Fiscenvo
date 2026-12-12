@@ -2,6 +2,7 @@
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 import type { Area, Level } from './access.ts';
+import type { LotLine } from './items.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -177,6 +178,8 @@ export type Line = {
 	project_id?: string | null;
 	/** Profit margin scheme: what one unit cost to buy. */
 	purchase_price?: string;
+	/** Batches or serial numbers of a tracked item (frozen by the server on issue). */
+	lots?: LotLine[];
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */

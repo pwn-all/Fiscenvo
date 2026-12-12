@@ -204,8 +204,13 @@ follow the VAT period lock.
   on goods that stay in stock moves from 5150 into Inventory, through the stock valuation. The weighted
   average then carries it into cost of sales when the goods are sold. With no units on hand, it stays in
   5150. Excise due on a sale from a zone is a cost of that sale and stays in 5150.
-- **Limit:** stock has one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)). So
-  excise capitalised on duty-paid units is shared with the units still in a zone.
+- **Limit:** with one average cost per item for the whole company ([ITEMS.md](ITEMS.md#valuation)), excise
+  capitalised on duty-paid units is shared with the units still in a zone. Choose per-location costing
+  ([ITEMS.md](ITEMS.md#costing-per-location)) to keep it with the duty-paid units.
+- Excise goods are never kit components and are never assembled or taken apart by an assembly order
+  (`422 components.<i>.item_id`, `item_id: invalid`): their production and use as inputs are excise events, recorded
+  as receipts (`production`) and adjustments (`input`). They can be tracked by batch or serial like other goods;
+  batches change no excise figure.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
   them.
 
@@ -246,8 +251,8 @@ What Fiscenvo does:
   cost on the stamp range: the cost then moves into the stock value of the item (Dr 1200 / Cr 5160).
   Stamps are a cost of bringing the goods to a saleable condition (IAS 2.10). Without units on hand the
   cost stays in 5160.
-- **Limit**: stamps are counted per item, not per unit or batch, because the inventory has no batch
-  tracking. A range records its batch for the audit trail.
+- **Limit**: stamps are counted per item, not per unit or batch. A range records its batch (the receipt) for the
+  audit trail.
 
 **Out of scope**: ordering stamps, and track-and-trace reporting. Orders go through the FTA's DTS Certify
 system and the authorised supplier. Track-and-trace means reporting goods entering, moving and leaving in

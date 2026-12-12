@@ -79,6 +79,8 @@ pub struct LocationData {
     pub designated_zone: Option<String>,
     /// Releases from this designated zone go through customs (a fenced free zone): EX200 box 4, not 3.
     pub zone_customs: bool,
+    /// Bins (shelves, racks) inside the location that stock can be put away to and picked from; optional.
+    pub bins: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -145,6 +147,17 @@ pub struct Settings {
     pub default_location_id: Option<Uuid>,
     /// Member (user id) → their own default, e.g. the shop a salesperson works in.
     pub member_locations: BTreeMap<Uuid, Uuid>,
+    /// From this date each location keeps its own average cost (`items::value_with`); before it, one average
+    /// for the company. Set through `/stock/options`.
+    pub location_costing_from: Option<String>,
+    /// Batches expiring within this many days are flagged (default 30).
+    pub expiry_warning_days: Option<i64>,
+}
+
+impl Settings {
+    pub fn warning_days(&self) -> i64 {
+        self.expiry_warning_days.unwrap_or(30)
+    }
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
@@ -199,6 +212,13 @@ impl LocationData {
         self.address = self.address.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
         self.designated_zone = self.designated_zone.take().map(|z| z.trim().to_string()).filter(|z| !z.is_empty());
         self.zone_customs &= self.designated_zone.is_some();
+        let mut bins: Vec<String> = Vec::new();
+        for b in self.bins.drain(..).map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
+            if !bins.contains(&b) {
+                bins.push(b);
+            }
+        }
+        self.bins = bins;
     }
 
     fn validate(&self, main: bool) -> AppResult<()> {
@@ -209,6 +229,14 @@ impl LocationData {
         e.opt_text("designated_zone", &self.designated_zone, 20); // FAF WarehouseID is String[20]
         if main && self.archived {
             e.add("archived", "invalid"); // everything without a location belongs to it
+        }
+        if self.bins.len() > 500 {
+            e.add("bins", "too_many");
+        }
+        for (i, b) in self.bins.iter().enumerate() {
+            if b.chars().count() > 20 || b.chars().any(char::is_control) {
+                e.add(format!("bins.{i}"), "invalid");
+            }
         }
         e.finish()
     }
@@ -311,18 +339,90 @@ async fn put_settings(
         }
     }
     e.finish()?;
+    let mut s = s;
     let mut tx = ctx.begin(&st.db).await?;
+    // The options keep their own endpoint (`put_options`): read them under the row lock and keep them.
+    let old = locked_settings(&mut tx, &ctx).await?;
+    (s.location_costing_from, s.expiry_warning_days) = (old.location_costing_from, old.expiry_warning_days);
+    store_settings(&mut tx, &ctx, &s).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await;
+    Ok(Json(s))
+}
+
+/// The settings as stored, locked until the transaction ends (two saves never overwrite each other's part).
+async fn locked_settings(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let data: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT data FROM inventory_settings WHERE company_id = $1 FOR UPDATE")
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    data.map_or_else(|| Ok(Settings::default()), |d| open_doc(&ctx.dek, "inventory_settings", ctx.id, &d))
+}
+
+async fn store_settings(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Settings) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO inventory_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
     )
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "inventory_settings", ctx.id, &s))
+    .bind(seal_doc(&ctx.dek, "inventory_settings", ctx.id, s))
     .execute(&mut *tx)
     .await?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct OptionsIn {
+    location_costing_from: Option<String>,
+    expiry_warning_days: Option<i64>,
+}
+
+async fn get_options(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let s = settings(&st, &ctx).await?;
+    Ok(Json(json!({ "location_costing_from": s.location_costing_from, "expiry_warning_days": s.warning_days() })))
+}
+
+/// Per-location costing changes every cost of sales from its date on, so the date (old and new) must be
+/// after every closed period (`409 period_locked`).
+async fn put_options(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<OptionsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    let from = req.location_costing_from.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+    let date = from.as_deref().map(v::parse_date);
+    if date == Some(None) {
+        e.add("location_costing_from", "invalid_date");
+    }
+    let from = date.flatten().map(|d| d.to_string());
+    let days = req.expiry_warning_days.unwrap_or(30);
+    if !(0..=3650).contains(&days) {
+        e.add("expiry_warning_days", "out_of_range");
+    }
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut s = locked_settings(&mut tx, &ctx).await?;
+    if s.location_costing_from != from {
+        let dates = [s.location_costing_from.as_deref().and_then(v::parse_date), date.flatten()];
+        if let Some(earliest) = dates.into_iter().flatten().min() {
+            items::ensure_after_locked(&st, &ctx, earliest).await?;
+        }
+    }
+    let changed = s.location_costing_from != from;
+    (s.location_costing_from, s.expiry_warning_days) = (from, Some(days));
+    store_settings(&mut tx, &ctx, &s).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "stock.settings_updated", json!({ "members": s.member_locations.len() })).await;
-    Ok(Json(s))
+    ctx.audit(
+        &st.db,
+        "stock.options_updated",
+        json!({ "location_costing": s.location_costing_from.is_some(), "costing_changed": changed }),
+    )
+    .await;
+    Ok(Json(json!({ "location_costing_from": s.location_costing_from, "expiry_warning_days": s.warning_days() })))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +438,7 @@ pub struct Stored<T> {
 }
 
 impl<T: Serialize> Stored<T> {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut out = serde_json::to_value(&self.doc).expect("document serialises");
         out["id"] = json!(self.id);
         out["number"] = json!(self.number);
@@ -363,7 +463,7 @@ fn decode<T: DeserializeOwned>(ctx: &CompanyCtx, table: &str, r: &sqlx::postgres
 
 // `table` is always one of our constants, never user input.
 /// Newest first; `limit` only for lists people read, never for what the valuation and the books use.
-async fn load_all<T: DeserializeOwned>(
+pub(crate) async fn load_all<T: DeserializeOwned>(
     st: &AppState,
     ctx: &CompanyCtx,
     table: &str,
@@ -375,7 +475,12 @@ async fn load_all<T: DeserializeOwned>(
     rows.iter().map(|r| decode(ctx, table, r)).collect()
 }
 
-async fn load_one<T: DeserializeOwned>(st: &AppState, ctx: &CompanyCtx, table: &str, id: Uuid) -> AppResult<Stored<T>> {
+pub(crate) async fn load_one<T: DeserializeOwned>(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    table: &str,
+    id: Uuid,
+) -> AppResult<Stored<T>> {
     let sql = format!("SELECT {COLUMNS} FROM {table} WHERE id = $1 AND company_id = $2");
     let r = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
@@ -394,8 +499,23 @@ async fn insert<T: Serialize>(
     prefix: &str,
     doc: T,
 ) -> AppResult<Stored<T>> {
-    let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    let out = insert_in(&mut tx, ctx, table, seq, prefix, "draft", doc).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// Numbers and stores a document on the caller's transaction (`seq` and `table` are our constants).
+pub(crate) async fn insert_in<T: Serialize>(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    table: &str,
+    seq: &str,
+    prefix: &str,
+    status: &str,
+    doc: T,
+) -> AppResult<Stored<T>> {
+    let id = Uuid::now_v7();
     let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE companies SET {seq} = {seq} + 1 WHERE id = $1 RETURNING {seq}"
     )))
@@ -404,20 +524,20 @@ async fn insert<T: Serialize>(
     .await?;
     let number = format!("{prefix}{n:05}");
     let created_at: OffsetDateTime = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO {table} (id, company_id, number, data) VALUES ($1, $2, $3, $4) RETURNING created_at"
+        "INSERT INTO {table} (id, company_id, number, status, data) VALUES ($1, $2, $3, $4, $5) RETURNING created_at"
     )))
     .bind(id)
     .bind(ctx.id)
     .bind(&number)
+    .bind(status)
     .bind(seal_doc(&ctx.dek, table, id, &doc))
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
-    Ok(Stored { id, number, status: "draft".into(), doc, created_at })
+    Ok(Stored { id, number, status: status.into(), doc, created_at })
 }
 
 /// Saves a document that was in status `from` when loaded; a concurrent change of status wins (409).
-async fn save<T: Serialize>(
+pub(crate) async fn save<T: Serialize>(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     table: &str,
@@ -441,12 +561,12 @@ async fn save<T: Serialize>(
     Ok(())
 }
 
-fn not_allowed(status: &str) -> AppError {
+pub(crate) fn not_allowed(status: &str) -> AppError {
     AppError::conflict("status", format!("Not possible while it is {status}"))
 }
 
 /// A date from a request (default today) for actions on transfers and counts.
-fn action_date(date: Option<String>) -> AppResult<Date> {
+pub(crate) fn action_date(date: Option<String>) -> AppResult<Date> {
     match date.filter(|d| !d.is_empty()) {
         None => Ok(invoices::today()),
         Some(d) => v::parse_date(&d).ok_or_else(|| AppError::field("date", "invalid_date")),
@@ -470,6 +590,12 @@ const TRANSFERS: &str = "stock_transfers";
 pub struct TransferLine {
     pub item_id: Uuid,
     pub quantity: Decimal,
+    /// Batches, serials and bins taken from the source (resolved when the transfer is sent).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<items::LotLine>,
+    /// The bin of the destination the units are put away to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_bin: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -510,6 +636,25 @@ impl TransferInput {
         if self.lines.len() > 200 {
             e.add("lines", "too_many");
         }
+        let bins = |id: Uuid| locations.iter().find(|l| l.id == id).map(|l| l.data.bins.clone()).unwrap_or_default();
+        let (from_bins, to_bins) = (bins(self.from_location_id), bins(self.to_location_id));
+        for (i, l) in self.lines.iter_mut().enumerate() {
+            items::LotLine::normalize(&mut l.lots);
+            items::LotLine::check(&l.lots, &mut e, &format!("lines.{i}.lots."));
+            if l.lots.iter().map(|x| x.quantity).sum::<Decimal>() > l.quantity {
+                e.add(format!("lines.{i}.lots"), "mismatch");
+            }
+            for (j, x) in l.lots.iter_mut().enumerate() {
+                x.expiry = None;
+                if x.bin.as_ref().is_some_and(|b| !from_bins.contains(b)) {
+                    e.add(format!("lines.{i}.lots.{j}.bin"), "invalid");
+                }
+            }
+            l.to_bin = l.to_bin.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+            if l.to_bin.as_ref().is_some_and(|b| !to_bins.contains(b)) {
+                e.add(format!("lines.{i}.to_bin"), "invalid");
+            }
+        }
         for (i, l) in self.lines.iter().enumerate() {
             if !catalogue.iter().any(|it| it.id == l.item_id && it.data.track_stock) {
                 e.add(format!("lines.{i}.item_id"), "invalid");
@@ -544,6 +689,14 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
         for (date, location, sign) in legs {
             let Some(date) = date.and_then(v::parse_date) else { continue };
             for l in &d.input.lines {
+                // The units arrive as they left (same batches and serials), into the destination bin.
+                let mut lots = l.lots.clone();
+                if sign > Decimal::ZERO {
+                    if lots.is_empty() && l.to_bin.is_some() {
+                        lots.push(items::LotLine { quantity: l.quantity, ..Default::default() });
+                    }
+                    lots.iter_mut().for_each(|x| x.bin.clone_from(&l.to_bin));
+                }
                 let e = Event {
                     date,
                     kind: EventKind::Transfer,
@@ -553,6 +706,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                     source_id: t.id,
                     reference: t.number.clone(),
                     expense_linked: false,
+                    lots,
                 };
                 out.push((l.item_id, e));
             }
@@ -647,10 +801,31 @@ async fn transfer_action(
     };
     if let Some(d) = day {
         crate::excise::ensure_open(&st, &ctx, d, &ids).await?;
+        // With averages per location a transfer carries cost between them: from its date (or the switch to
+        // per-location costing, if later) it changes cost of sales, which a closed period must not see.
+        if let Some(from) = settings(&st, &ctx).await?.location_costing_from.as_deref().and_then(v::parse_date) {
+            items::ensure_after_locked(&st, &ctx, d.max(from)).await?;
+        }
     }
     let mut tx = ctx.begin(&st.db).await?;
     if t.status == "sent" {
         crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
+        // The batches and serials leaving the source, frozen on the transfer.
+        let date = day.expect("sent date");
+        let wants = t
+            .doc
+            .input
+            .lines
+            .iter_mut()
+            .enumerate()
+            .map(|(i, l)| crate::lots::Want {
+                item_id: l.item_id,
+                quantity: -l.quantity,
+                lots: &mut l.lots,
+                field: format!("lines.{i}.lots"),
+            })
+            .collect();
+        crate::lots::resolve(&st, &ctx, &mut tx, t.doc.input.from_location_id, date, wants, false).await?;
     }
     save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     tx.commit().await?;
@@ -668,6 +843,9 @@ const COUNTS: &str = "stock_counts";
 #[serde(default)]
 pub struct CountLine {
     pub item_id: Uuid,
+    /// A batch or serial number: one line per item, bin and lot (none for untracked items).
+    pub lot: Option<String>,
+    pub bin: Option<String>,
     /// Units the books show at the location on the count date (refreshed until approval).
     pub expected: Decimal,
     /// What was counted; `None`: not counted, no adjustment.
@@ -691,26 +869,39 @@ pub struct CountDoc {
     pub movements: Vec<Uuid>,
 }
 
-/// Book quantity and average cost per item at `location` at the end of `date`.
-async fn book_at(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    catalogue: &[Item],
-    location: Uuid,
-    date: Date,
-) -> AppResult<HashMap<Uuid, (Decimal, Decimal)>> {
+/// (item, bin, lot): one line of a count sheet.
+type Place = (Uuid, Option<String>, Option<String>);
+type Book = (HashMap<Place, Decimal>, HashMap<Uuid, Decimal>);
+
+/// Book quantity per (item, bin, lot) at `location` at the end of `date`, and each stock item's average cost
+/// there.
+async fn book_at(st: &AppState, ctx: &CompanyCtx, catalogue: &[Item], location: Uuid, date: Date) -> AppResult<Book> {
     let vals = items::valuations_at(st, ctx, catalogue, Some(date)).await?;
-    Ok(vals.into_iter().map(|(id, v)| (id, (v.at(location), v.average))).collect())
+    let mut qty = HashMap::new();
+    let mut avg = HashMap::new();
+    for (id, v) in vals {
+        avg.insert(id, v.average_at(location));
+        for ((l, bin, lot), q) in v.places {
+            if l == location {
+                qty.insert((id, bin, lot), q);
+            }
+        }
+    }
+    Ok((qty, avg))
+}
+
+fn line_key(l: &CountLine) -> Place {
+    (l.item_id, l.bin.clone(), l.lot.clone())
 }
 
 /// The count with live book quantities (until approved) and the variance per line.
 async fn count_json(st: &AppState, ctx: &CompanyCtx, mut c: Stored<CountDoc>) -> AppResult<Value> {
     let catalogue = items::load_items(st, ctx).await?;
     let date = v::parse_date(&c.doc.date).unwrap_or_else(invoices::today);
-    let book = book_at(st, ctx, &catalogue, c.doc.location_id, date).await?;
+    let (book, avg) = book_at(st, ctx, &catalogue, c.doc.location_id, date).await?;
     if c.status != "approved" {
         for l in &mut c.doc.lines {
-            l.expected = book.get(&l.item_id).map(|b| b.0).unwrap_or_default();
+            l.expected = book.get(&line_key(l)).copied().unwrap_or_default();
         }
     }
     let mut out = c.to_json();
@@ -718,12 +909,13 @@ async fn count_json(st: &AppState, ctx: &CompanyCtx, mut c: Stored<CountDoc>) ->
     for (i, l) in c.doc.lines.iter().enumerate() {
         let item = catalogue.iter().find(|it| it.id == l.item_id);
         let variance = l.counted.map(|n| n - l.expected);
-        let value = variance.map(|d| round2(d * book.get(&l.item_id).map(|b| b.1).unwrap_or_default()));
+        let value = variance.map(|d| round2(d * avg.get(&l.item_id).copied().unwrap_or_default()));
         total += value.unwrap_or_default();
         let line = &mut out["lines"][i];
         line["name"] = json!(item.map(|it| it.data.name.clone()));
         line["sku"] = json!(item.and_then(|it| it.data.sku.clone()));
         line["unit_code"] = json!(item.map(|it| it.data.unit_code.clone()));
+        line["tracking"] = json!(item.map(|it| it.data.tracking.clone()));
         line["variance"] = json!(variance);
         line["variance_value"] = json!(value);
     }
@@ -760,29 +952,29 @@ pub async fn create_count(st: &AppState, ctx: &CompanyCtx, req: NewCount) -> App
         }
     }
     e.finish()?;
-    let book = book_at(st, ctx, &catalogue, req.location_id, date).await?;
+    let (book, _) = book_at(st, ctx, &catalogue, req.location_id, date).await?;
     let full = req.item_ids.is_empty();
+    let held = |id: Uuid| book.iter().any(|((i, _, _), q)| *i == id && !q.is_zero());
     // A full count lists active stock items and anything still held there (archived ones too).
     let mut chosen: Vec<&Item> = catalogue
         .iter()
         .filter(|it| it.data.track_stock)
-        .filter(|it| {
-            if full {
-                !it.data.archived || book.get(&it.id).is_some_and(|b| !b.0.is_zero())
-            } else {
-                req.item_ids.contains(&it.id)
-            }
-        })
+        .filter(|it| if full { !it.data.archived || held(it.id) } else { req.item_ids.contains(&it.id) })
         .collect();
     chosen.sort_by_key(|it| it.data.name.to_lowercase());
-    let lines = chosen
-        .iter()
-        .map(|it| CountLine {
-            item_id: it.id,
-            expected: book.get(&it.id).map(|b| b.0).unwrap_or_default(),
-            counted: None,
-        })
-        .collect();
+    // One line per bin and batch or serial the books show there; an item held nowhere gets one empty line.
+    let mut lines = Vec::new();
+    for it in chosen {
+        let mut places: Vec<(&Place, &Decimal)> =
+            book.iter().filter(|((i, _, _), q)| *i == it.id && !q.is_zero()).collect();
+        places.sort_by(|a, b| (&a.0.1, &a.0.2).cmp(&(&b.0.1, &b.0.2)));
+        if places.is_empty() {
+            lines.push(CountLine { item_id: it.id, ..Default::default() });
+        }
+        for ((_, bin, lot), q) in places {
+            lines.push(CountLine { item_id: it.id, lot: lot.clone(), bin: bin.clone(), expected: *q, counted: None });
+        }
+    }
     let doc = CountDoc {
         location_id: req.location_id,
         date: date.to_string(),
@@ -833,6 +1025,8 @@ async fn get_count(
 #[serde(default)]
 struct CountedIn {
     item_id: Uuid,
+    lot: Option<String>,
+    bin: Option<String>,
     counted: Option<Decimal>,
 }
 
@@ -863,16 +1057,49 @@ async fn put_count(
         return Err(not_allowed(&c.status));
     }
     let mut e = Errors::default();
+    let catalogue = items::load_items(&st, &ctx).await?;
+    let bins = load_locations(&st, &ctx)
+        .await?
+        .into_iter()
+        .find(|l| l.id == c.doc.location_id)
+        .map(|l| l.data.bins)
+        .unwrap_or_default();
+    let code = |x: &Option<String>| x.as_ref().map(|y| y.trim().to_string()).filter(|y| !y.is_empty());
     for (i, l) in req.lines.iter().enumerate() {
-        match c.doc.lines.iter_mut().find(|x| x.item_id == l.item_id) {
-            None => e.add(format!("lines.{i}.item_id"), "invalid"),
-            Some(line) => {
-                if let Some(n) = l.counted {
-                    e.decimal(&format!("lines.{i}.counted"), n, Decimal::ZERO, Decimal::from(MAX), 4);
-                }
-                line.counted = l.counted;
-            }
+        if let Some(n) = l.counted {
+            e.decimal(&format!("lines.{i}.counted"), n, Decimal::ZERO, Decimal::from(MAX), 4);
         }
+        let key = (l.item_id, code(&l.bin), code(&l.lot));
+        if let Some(line) = c.doc.lines.iter_mut().find(|x| line_key(x) == key) {
+            line.counted = l.counted;
+            continue;
+        }
+        // A batch, serial or bin the books do not show here: counters add what they found.
+        let item = catalogue.iter().find(|it| it.id == l.item_id && it.data.track_stock);
+        let listed = c.doc.full || c.doc.lines.iter().any(|x| x.item_id == l.item_id);
+        match item {
+            Some(it) if listed => {
+                if key.2.as_ref().is_some_and(|x| x.chars().count() > 40)
+                    || (it.data.tracking == "none") == key.2.is_some()
+                {
+                    e.add(format!("lines.{i}.lot"), if key.2.is_none() { "required" } else { "invalid" });
+                }
+                if key.1.as_ref().is_some_and(|b| !bins.contains(b)) {
+                    e.add(format!("lines.{i}.bin"), "invalid");
+                }
+                c.doc.lines.push(CountLine {
+                    item_id: l.item_id,
+                    bin: key.1,
+                    lot: key.2,
+                    expected: Decimal::ZERO,
+                    counted: l.counted,
+                });
+            }
+            _ => e.add(format!("lines.{i}.item_id"), "invalid"),
+        }
+    }
+    if c.doc.lines.len() > 10_000 {
+        e.add("lines", "too_many");
     }
     c.doc.notes = req.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     e.opt_text("notes", &c.doc.notes, 1000);
@@ -916,7 +1143,7 @@ async fn count_action(
             let ids: Vec<Uuid> = c.doc.lines.iter().map(|l| l.item_id).collect();
             crate::excise::ensure_open(&st, &ctx, date, &ids).await?;
             let catalogue = items::load_items(&st, &ctx).await?;
-            let book = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
+            let (book, avg) = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
             // A shortage of excise goods in a designated zone is a release unless the FTA excused it (EXCISE.md).
             let zone = load_locations(&st, &ctx)
                 .await?
@@ -924,11 +1151,22 @@ async fn count_action(
                 .any(|l| l.id == c.doc.location_id && l.data.designated_zone.is_some());
             let mut t = ctx.begin(&st.db).await?;
             for l in &mut c.doc.lines {
-                l.expected = book.get(&l.item_id).map(|b| b.0).unwrap_or_default();
+                l.expected = book.get(&line_key(l)).copied().unwrap_or_default();
                 let Some(variance) = l.counted.map(|n| n - l.expected).filter(|d| !d.is_zero()) else { continue };
-                if !book.contains_key(&l.item_id) {
+                if !avg.contains_key(&l.item_id) {
                     continue; // stock tracking was turned off meanwhile
                 }
+                // The difference is at the line's bin and batch or serial.
+                let lots = if l.lot.is_some() || l.bin.is_some() {
+                    vec![items::LotLine {
+                        lot: l.lot.clone(),
+                        bin: l.bin.clone(),
+                        quantity: variance.abs(),
+                        expiry: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
                 let m = items::MovementData {
                     kind: "adjustment".into(),
                     date: c.doc.date.clone(),
@@ -939,6 +1177,7 @@ async fn count_action(
                         && variance < Decimal::ZERO
                         && catalogue.iter().any(|i| i.id == l.item_id && i.data.excise.is_some()))
                     .then(|| "lost".into()),
+                    lots,
                     ..Default::default()
                 };
                 c.doc.movements.push(items::insert_movement(&mut t, &ctx, l.item_id, &m).await?);
@@ -998,10 +1237,14 @@ async fn count_sheet(
                 text(&l["expected"]),
                 text(&l["counted"]),
                 text(&l["variance"]),
+                text(&l["bin"]),
+                text(&l["lot"]),
             ]
         })
         .collect();
-    let header = ["Item", "SKU", "Unit", "Book quantity", "Counted", "Difference"].map(String::from).to_vec();
+    let header = ["Item", "SKU", "Unit", "Book quantity", "Counted", "Difference", "Bin", "Batch or serial"]
+        .map(String::from)
+        .to_vec();
     ctx.audit(&st.db, "stock_count.exported", json!({ "count_id": id, "format": q.format })).await;
     crate::io::table(
         &q.format,
@@ -1227,6 +1470,24 @@ async fn post_orders(
 /// part is quantity × average; the rounding rest goes to the largest part, so the parts add up to the
 /// item's value exactly.
 pub fn split(val: &Valuation) -> Vec<(Option<Uuid>, Decimal, Decimal)> {
+    if val.per_location {
+        // Each location (and each transfer in transit) keeps its own value: the parts are the pools.
+        let mut parts: Vec<(Option<Uuid>, Decimal, Decimal)> = Vec::new();
+        for (k, p) in val.pools.iter().filter(|(_, p)| !(p.qty.is_zero() && p.val.is_zero())) {
+            let at = if val.locations.contains_key(k) {
+                Some(*k)
+            } else if k.is_nil() {
+                val.locations.keys().next().copied()
+            } else {
+                None
+            };
+            match parts.iter_mut().find(|x| x.0 == at) {
+                Some(x) => (x.1, x.2) = (x.1 + p.qty, x.2 + p.val),
+                None => parts.push((at, p.qty, p.val)),
+            }
+        }
+        return parts;
+    }
     let mut parts: Vec<(Option<Uuid>, Decimal, Decimal)> = val
         .locations
         .iter()
@@ -1270,7 +1531,7 @@ pub async fn valuation(st: &AppState, ctx: &CompanyCtx, date: Date, location: Op
             *by_location.entry(loc).or_default() += value;
             rows.push(json!({ "item_id": item.id, "name": item.data.name, "sku": item.data.sku,
                               "unit_code": item.data.unit_code, "location_id": loc, "quantity": quantity,
-                              "average": val.average, "value": value }));
+                              "average": loc.map_or(val.average, |l| val.average_at(l)), "value": value }));
         }
     }
     let summary: Vec<Value> = locations
@@ -1329,7 +1590,10 @@ async fn get_valuation(
         String::new(),
         text(&report["total_value"]),
     ]);
-    let mut notes = vec![format!("As at {date}"), "Weighted average cost, AED".into()];
+    let per_location =
+        settings(&st, &ctx).await?.location_costing_from.as_deref().and_then(v::parse_date).is_some_and(|d| d <= date);
+    let method = if per_location { "Weighted average cost per location, AED" } else { "Weighted average cost, AED" };
+    let mut notes = vec![format!("As at {date}"), method.into()];
     if let Some(l) = q.location {
         notes.push(format!("Location: {}", name(&json!(l))));
     }
@@ -1358,6 +1622,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/stock/reorder", get(get_reorder))
         .route("/api/companies/{cid}/stock/reorder/orders", post(post_orders))
         .route("/api/companies/{cid}/stock/valuation", get(get_valuation))
+        .route("/api/companies/{cid}/stock/options", get(get_options).put(put_options))
+        .merge(crate::lots::routes())
+        .merge(crate::assembly::routes())
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,6 +1655,31 @@ pub const TOOLS: &[Tool] = &[
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "trace_stock_lot",
+        description: "Where a batch (lot) or serial number is and its history: receipts, transfers, sales, returns, adjustments. Pass the code, optionally the item (id, name or SKU); also finds which item a scanned code or serial belongs to.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "code": { "type": "string", "description": "batch or serial number, or a scanned GS1 code" },
+                        "item": { "type": "string", "description": "item id, name or SKU (optional)" } }),
+                &["code"],
+            )
+        },
+    },
+    Tool {
+        name: "get_expiring_stock",
+        description: "Batches in stock that have expired or expire within a number of days (default: the company's warning window), per location and bin, with quantity and value.",
+        access: Access::Read,
+        min_role: Role::Viewer,
+        schema: || {
+            obj(
+                json!({ "days": { "type": "integer" }, "location": { "type": "string", "description": "location id or name" } }),
+                &[],
+            )
+        },
     },
     Tool {
         name: "create_stock_transfer",
@@ -1431,6 +1723,46 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 Ok((out, None))
             }
             "get_reorder_suggestions" => Ok((json!({ "suggestions": reorder_list(st, ctx).await? }), None)),
+            "trace_stock_lot" => {
+                let code = s("code").ok_or_else(|| AppError::field("code", "required"))?;
+                let matches = crate::lots::lookup(st, ctx, &code, false).await?;
+                let wanted = match s("item") {
+                    Some(k) => Some(items::find_item(st, ctx, &k).await?.id),
+                    None => None,
+                };
+                let mut traces = Vec::new();
+                for m in matches.iter().filter(|m| wanted.is_none_or(|w| m["item_id"] == json!(w))) {
+                    let (Some(id), Some(lot)) = (m["item_id"].as_str().and_then(|x| x.parse().ok()), m["lot"].as_str())
+                    else {
+                        continue;
+                    };
+                    let item = items::load_item(st, ctx, id).await?;
+                    let v =
+                        items::valuations(st, ctx, std::slice::from_ref(&item)).await?.remove(&id).unwrap_or_default();
+                    let mut t = crate::lots::trace(&item, &v, lot);
+                    if let Some(list) = t["movements"].as_array_mut() {
+                        list.truncate(100);
+                    }
+                    traces.push(t);
+                }
+                Ok((json!({ "matches": matches, "traces": traces, "locations": load_locations(st, ctx).await? }), None))
+            }
+            "get_expiring_stock" => {
+                let days = match &input["days"] {
+                    Value::Number(n) => n.as_i64(),
+                    v => v.as_str().and_then(|x| x.trim().parse().ok()),
+                };
+                let days = days.unwrap_or(settings(st, ctx).await?.warning_days()).clamp(0, 3650);
+                let location = match s("location") {
+                    Some(k) => Some(find_location(st, ctx, &k).await?),
+                    None => None,
+                };
+                let catalogue = items::load_items(st, ctx).await?;
+                let vals = items::valuations(st, ctx, &catalogue).await?;
+                let mut rows = crate::lots::expiring_rows(&catalogue, &vals, invoices::today(), days, location);
+                rows.truncate(200);
+                Ok((json!({ "days": days, "rows": rows, "locations": load_locations(st, ctx).await? }), None))
+            }
             "create_stock_transfer" => {
                 let mut lines = Vec::new();
                 for l in input["lines"].as_array().into_iter().flatten() {
@@ -1441,7 +1773,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     };
                     let quantity =
                         quantity.parse().map_err(|_| AppError::field("lines.quantity", "invalid_decimal"))?;
-                    lines.push(TransferLine { item_id: item.id, quantity });
+                    lines.push(TransferLine { item_id: item.id, quantity, ..Default::default() });
                 }
                 let input = TransferInput {
                     from_location_id: find_location(st, ctx, &s("from").unwrap_or_default()).await?,
@@ -1506,7 +1838,7 @@ mod tests {
             average: d("3.3333"),
             value: d("33.33"),
             locations: [(a, d("3")), (b, d("6")), (c, d("0"))].into(),
-            history: Vec::new(),
+            ..Default::default()
         };
         let parts = split(&val);
         assert_eq!(parts.iter().map(|p| p.2).sum::<Decimal>(), d("33.33"));

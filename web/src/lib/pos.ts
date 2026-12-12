@@ -2,6 +2,7 @@
 // engine exactly (calc.ts mirrors the server), so the screen shows what the receipt will say.
 import { computeTotals, fmtCents, parseDec } from './calc.ts';
 import type { CompanyProfile, Invoice, ItemType, Line, TaxCategory, Totals } from './types.ts';
+import type { LotLine, Tracking } from './items.ts';
 
 /** The catalogue as the till sees it (`GET /pos/items`): no cost or stock value, only what is on hand. */
 export type PosItem = {
@@ -17,6 +18,8 @@ export type PosItem = {
 	currency: string;
 	tax_category: TaxCategory;
 	on_hand: string | null;
+	/** Batch or serial tracking: a serial item is sold one scanned serial number per unit. */
+	tracking?: Tracking;
 };
 /** A buyer to choose at the till (`GET /pos/customers?q=`): name and TRN only. */
 export type PosCustomer = { id: string; name: string; trn: string | null; consumer: boolean };
@@ -153,7 +156,8 @@ export type Receipt = {
 	refunds: { id: string; number: string }[];
 };
 
-export type CartLine = { item: PosItem; quantity: string; discount: string };
+/** `lots`: the batches or serial numbers scanned for this line (the server picks the rest of a batch item first expiry first). */
+export type CartLine = { item: PosItem; quantity: string; discount: string; lots?: LotLine[] };
 
 export const zNumber = (n: number) => `Z-${String(n).padStart(5, '0')}`;
 /** The X (open) or Z (closed) report's file name. */

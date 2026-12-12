@@ -21,7 +21,9 @@ the order is billed (turned into a purchase).
 - **Receiving goods** (full or partial; a quantity can never exceed what is outstanding):
   - stock-tracked catalogue items get a stock receipt at the order price in AED, at the order's
     delivery location (`location_id`, "Deliver to"), unless the receipt names another; without one,
-    at the receiver's default location ([ITEMS.md](ITEMS.md#locations));
+    at the receiver's default location ([ITEMS.md](ITEMS.md#locations)); each received line can name
+    batches with expiry dates, serials and bins (`lines: [{ line, quantity, lots }]`, required for batch and
+    serial items, [ITEMS.md](ITEMS.md#batches-serials-and-bins));
   - until the order is billed, the receipt is owed to the supplier (Dr Inventory, Cr Accounts payable);
   - the stock receipts and the order are saved together: a second receipt of the same units at the same
     moment (another tab, a retry) gets `409 purchase_order_changed` and books nothing.

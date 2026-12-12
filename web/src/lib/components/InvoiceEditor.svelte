@@ -28,8 +28,9 @@
 	import Modal from './Modal.svelte';
 	import CustomerForm from './CustomerForm.svelte';
 	import Icon from './Icon.svelte';
-	import type { Item } from '#lib/items.ts';
-	import type { Locations } from '#lib/inventory.ts';
+	import { trimLots, type Item } from '#lib/items.ts';
+	import type { Locations, LookupMatch } from '#lib/inventory.ts';
+	import LotsEditor from './LotsEditor.svelte';
 	import type { ProjectList } from '#lib/projects.ts';
 
 	// `mode`: the same editor writes quotes and recurring-invoice templates; `onsave` then replaces
@@ -133,6 +134,7 @@
 			line.item_id = undefined;
 			return;
 		}
+		if (line.item_id !== item.id) line.lots = [];
 		line.item_id = item.id;
 		line.name = item.name;
 		line.description = item.description || item.name;
@@ -149,6 +151,52 @@
 	}
 
 	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency));
+
+	// Batches and serial numbers: which ones an invoice delivers or a credit note takes back (not on quotes or templates).
+	const trackingOf = (id?: string) => catalogue.find((x) => x.id === id)?.tracking ?? 'none';
+	const withLots = (l: Line) => mode === 'invoice' && !selfBilled && trackingOf(l.item_id) !== 'none';
+	const lotBins = $derived(locs?.locations.find((l) => l.id === inv.location_id)?.bins ?? []);
+	let code = $state('');
+
+	/** A scanned code: an item's barcode or SKU, or a batch or serial number (GS1 codes carry both); fills its line. */
+	async function scan(e: KeyboardEvent | MouseEvent) {
+		if (e instanceof KeyboardEvent && e.key !== 'Enter') return;
+		e.preventDefault();
+		const raw = code.trim();
+		if (!raw) return;
+		let m: Pick<LookupMatch, 'item_id' | 'lot'> | undefined;
+		try {
+			m = (await get<{ matches: LookupMatch[] }>(`/api/companies/${cid}/stock/lookup?code=${encodeURIComponent(raw)}`)).matches[0];
+		} catch {
+			// No stock access: the catalogue's own barcodes and SKUs still work.
+			const it = catalogue.find((x) => x.barcode === raw || x.sku === raw);
+			m = it && { item_id: it.id, lot: null };
+		}
+		if (!m || !catalogue.some((x) => x.id === m!.item_id)) return void toast(t('pos.not_found', { code: raw }), 'err');
+		const { item_id, lot } = m;
+		code = '';
+		let line = inv.lines.findLast((l) => l.item_id === item_id);
+		const fresh = !line;
+		if (!line) {
+			const last = inv.lines.at(-1);
+			line = last && !last.item_id && !last.description.trim() ? last : (inv.lines.push(emptyLine(flags[MARGIN])), inv.lines.at(-1)!);
+			pickItem(line, item_id);
+			line.quantity = '1';
+		}
+		line.lots ??= [];
+		const lots = line.lots; // the reactive copy
+		if (lot && trackingOf(item_id) === 'serial') {
+			if (lots.some((l) => l.lot === lot)) return void toast(t('lot.duplicate', { lot }), 'err');
+			lots.push({ lot, quantity: '1' });
+			if (lots.length > Number(line.quantity)) line.quantity = String(lots.length);
+			return;
+		}
+		if (!fresh) line.quantity = String(Number(line.quantity) + 1);
+		if (!lot) return;
+		const same = lots.find((l) => l.lot === lot);
+		if (same) same.quantity = String(Number(same.quantity) + 1);
+		else lots.push({ lot, quantity: '1' });
+	}
 	// Where stock leaves from (returns come back to): asked only with several locations and stock items.
 	// A credit note for a price or tax change takes no goods back (only reasons A and D restock).
 	const restockHint = $derived(
@@ -273,7 +321,8 @@
 				unit_price: l.unit_price.trim(),
 				discount_percent: opt(l.discount_percent),
 				gtin: opt(l.gtin),
-				purchase_price: l.tax_category === 'N' ? opt(l.purchase_price) : undefined
+				purchase_price: l.tax_category === 'N' ? opt(l.purchase_price) : undefined,
+				lots: withLots(l) && l.lots?.length ? trimLots(l.lots, l.quantity) : undefined
 			})),
 			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined
 		};
@@ -437,7 +486,15 @@
 		{/if}
 
 		<section class="card stack">
-			<h2>{t('ed.lines')}</h2>
+			<div class="row between">
+				<h2>{t('ed.lines')}</h2>
+				{#if catalogue.length}
+					<div class="row scan">
+						<input class="grow" bind:value={code} onkeydown={scan} dir="ltr" autocomplete="off" placeholder={t('lot.scan_line')} aria-label={t('lot.scan_line')} />
+						<button type="button" class="btn sm" disabled={!code.trim()} onclick={scan}><Icon name="plus" size={16} />{t('lot.add')}</button>
+					</div>
+				{/if}
+			</div>
 			{#if errors.lines}<p class="err" role="alert">{tc('v', errors.lines)}</p>{/if}
 			<ol class="lines">
 				{#each inv.lines as line, i (i)}
@@ -474,7 +531,14 @@
 							</div>
 							<div class="field">
 								<label for="l{i}-qty">{t('line.quantity')}</label>
-								<input id="l{i}-qty" bind:value={line.quantity} inputmode="decimal" dir="ltr" aria-invalid={!!lineErr(i, 'quantity')} />
+								<input
+									id="l{i}-qty"
+									bind:value={line.quantity}
+									inputmode="decimal"
+									dir="ltr"
+									aria-invalid={!!lineErr(i, 'quantity')}
+									onchange={() => line.lots?.length && (line.lots = trimLots(line.lots, line.quantity))}
+								/>
 								{#if lineErr(i, 'quantity')}<span class="err">{tc('v', lineErr(i, 'quantity'))}</span>{/if}
 							</div>
 							<div class="field">
@@ -551,6 +615,24 @@
 								</div>
 							{/if}
 						</div>
+						{#if withLots(line)}
+							<div class="line-lots">
+								<LotsEditor
+									{cid}
+									id="l{i}-lots"
+									item_id={line.item_id!}
+									tracking={trackingOf(line.item_id)}
+									direction={isCredit ? 'in' : 'out'}
+									bins={lotBins}
+									quantity={line.quantity}
+									bind:value={() => line.lots ?? [], (v) => (line.lots = v)}
+									location_id={inv.location_id || undefined}
+									date={inv.issue_date}
+									{errors}
+									prefix="lines.{i}.lots"
+								/>
+							</div>
+						{/if}
 					</li>
 				{/each}
 			</ol>
@@ -709,6 +791,14 @@
 	}
 	.confirm {
 		align-items: flex-start;
+	}
+	.line-lots {
+		margin-block-start: 10px;
+	}
+	.scan {
+		flex-wrap: nowrap;
+		gap: 6px;
+		min-width: min(100%, 22rem);
 	}
 	.flags {
 		display: grid;

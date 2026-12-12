@@ -827,6 +827,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/pos/sessions/{id}/void", post(void))
         .route("/api/companies/{cid}/pos/sessions/{id}/report", get(report_pdf))
         .route("/api/companies/{cid}/pos/items", get(till_items))
+        .route("/api/companies/{cid}/pos/scan", get(till_scan))
         .route("/api/companies/{cid}/pos/terminals", get(list_terminals))
         .route("/api/companies/{cid}/pos/terminal/sale", post(terminal_sale))
         .route("/api/companies/{cid}/pos/terminal/refund", post(terminal_refund))
@@ -1355,6 +1356,9 @@ pub struct SaleLineIn {
     /// An offline sale only: the unit price (excluding VAT, in the sale's currency) the till charged from its
     /// copy of the catalogue. Online, the price always comes from the catalogue.
     pub unit_price: Option<Decimal>,
+    /// Batches or serials the cashier scanned (docs/ITEMS.md "Batches, serials and bins"); batches not named
+    /// are taken first expiry first out.
+    pub lots: Vec<crate::items::LotLine>,
 }
 
 /// A sale the till made without the network, sent when it is back (docs/POS.md, "Offline sales").
@@ -1808,6 +1812,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             tax_category: d.tax_category.clone(),
             exemption_code: d.exemption_code.clone(),
             item_id: Some(item.id),
+            lots: l.lots.clone(),
             ..Default::default()
         });
     }
@@ -1867,6 +1872,8 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         payments: payments(&tenders, &foreign, &date),
         input,
         created_by: Some(ctx.auth.user_id),
+        // Sold without the network: batches and serials gone meanwhile are left unassigned, not refused.
+        offline: req.offline.is_some(),
         ..Default::default()
     };
     let sale = SaleData {
@@ -1994,10 +2001,20 @@ async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                 let d = &i.data;
                 json!({ "id": i.id, "name": d.name, "description": d.description, "sku": d.sku, "barcode": d.barcode,
                         "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": d.price,
-                        "currency": d.currency, "tax_category": d.tax_category, "on_hand": stock.get(&i.id).map(|v| v.on_hand) })
+                        "currency": d.currency, "tax_category": d.tax_category, "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
             })
             .collect(),
     ))
+}
+
+/// What a scanned code is at the till: an item, with the batch or serial a GS1 code or a serial names.
+async fn till_scan(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<crate::lots::CodeQuery>,
+) -> AppResult<Json<Value>> {
+    can_sell(&ctx)?;
+    Ok(Json(json!({ "matches": crate::lots::lookup(&st, &ctx, &q.code, true).await? })))
 }
 
 #[derive(Deserialize, Default)]
@@ -2043,6 +2060,8 @@ pub struct RefundLine {
     /// Index of the line on the sale.
     pub line: usize,
     pub quantity: Decimal,
+    /// The serials or batches that come back (of those sold on the line); default: the first ones sold.
+    pub lots: Vec<crate::items::LotLine>,
 }
 
 #[derive(Deserialize, Default)]
@@ -2172,7 +2191,15 @@ async fn refund(
             continue;
         }
         taken.push((r.line, r.quantity));
-        lines.push(Line { quantity: r.quantity, ..sold.clone() });
+        // What comes back is what the line sold: by default its first batches or serials.
+        if r.lots.iter().any(|l| l.lot.is_some() && !sold.lots.iter().any(|x| x.lot == l.lot)) {
+            e.add(format!("lines.{i}.lots"), "invalid");
+        }
+        let lots = match r.lots.is_empty() {
+            true => crate::items::LotLine::first(&sold.lots, r.quantity),
+            false => r.lots.clone(),
+        };
+        lines.push(Line { quantity: r.quantity, lots, ..sold.clone() });
     }
     e.finish()?;
     // What the earlier refunds of the sale (issued or being issued) took, per VAT category.

@@ -1,5 +1,6 @@
 <script lang="ts">
-	// Inventory: stock by location and valuation, reorder suggestions, transfers, counts and locations.
+	// Inventory: stock by location and valuation, batches and expiry, reorder suggestions, transfers, counts,
+	// assembly orders, landed costs and locations.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
@@ -12,8 +13,11 @@
 	import StockTransfers from '#lib/components/StockTransfers.svelte';
 	import StockCounts from '#lib/components/StockCounts.svelte';
 	import StockLocations from '#lib/components/StockLocations.svelte';
+	import StockLots from '#lib/components/StockLots.svelte';
+	import StockAssemblies from '#lib/components/StockAssemblies.svelte';
+	import LandedCosts from '#lib/components/LandedCosts.svelte';
 
-	const TABS = ['stock', 'reorder', 'transfers', 'counts', 'locations'] as const;
+	const TABS = ['stock', 'lots', 'reorder', 'transfers', 'counts', 'assemblies', 'landed', 'locations'] as const;
 	type Tab = (typeof TABS)[number];
 	const cid = $derived(page.params.cid!);
 	const wanted = page.url.searchParams.get('tab') as Tab;
@@ -70,6 +74,12 @@
 		<StockTransfers {cid} locations={locs.locations} items={stockItems} />
 	{:else if tab === 'counts'}
 		<StockCounts {cid} locations={locs.locations} items={stockItems} />
+	{:else if tab === 'lots'}
+		<StockLots {cid} locations={locs.locations} />
+	{:else if tab === 'assemblies'}
+		<StockAssemblies {cid} locations={locs.locations} items={stockItems} />
+	{:else if tab === 'landed'}
+		<LandedCosts {cid} locations={locs.locations} items={stockItems} />
 	{:else}
 		<StockLocations {cid} bind:locs />
 	{/if}

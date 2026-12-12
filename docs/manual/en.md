@@ -641,6 +641,29 @@ new imported-goods purchase dated on the release and tick **Released from a cust
 zone**. Enter the value for VAT and the VAT: only the VAT is booked, because the goods were recorded when they
 arrived. The VAT return lists suspended imports under its data checks as a reminder.
 
+### 5.8 Stock: batches, serial numbers, bins, landed costs and assembly
+
+- **Batches and serial numbers.** On a stock item choose **Tracking**: by batch (each batch with its expiry date)
+  or by serial number. Receipts then name the batches or serials that arrive; sales, transfers and write-offs name
+  those that leave. For batches Fiscenvo suggests **first expiry first out** and never an expired batch. A serial
+  can be in stock only once and must be in stock to be sold. **Inventory → Lots & expiry** shows where each
+  batch or serial is and its history, and the batches that expire soon; the bell warns about them too.
+- **Scanning.** Scan a GS1 DataMatrix code, a batch or a serial number in the invoice and receipt forms or at the
+  point of sale: the item is added with that batch or serial.
+- **Bins.** Under **Inventory → Locations** list a location's bins. Receipts and transfers put units into a bin;
+  **Move** on the item shifts them between bins of one location. Counts list each bin and batch.
+- **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
+  **Inventory → Landed costs**, choose the purchase, the receipts it relates to and how to share it (by quantity,
+  value or weight), check the preview and save. The cost moves from the purchase into the goods' stock value.
+  Recoverable VAT, import VAT included, is never added.
+- **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
+  components out of stock. With stock tracking it is assembled: an **assembly order** consumes the components
+  and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse.
+- **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
+  for the company (Inventory → Locations → Settings). The date cannot be in a closed period.
+
+Stock movements, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
+
 ---
 
 ## 6. VAT return preparation and approval
@@ -1018,7 +1041,7 @@ refuses:
 - posting a journal entry, or reversing one, dated in the period;
 - recording or removing a payment, an applied credit note or a refund dated in the period;
 - matching, categorising or resetting a bank line dated in the period;
-- stock movements and stock counts dated in the period;
+- stock movements, stock counts, landed costs and assembly orders dated in the period (and transfers, when costs are kept per location);
 - adding a fixed asset acquired in the period, and any change to an asset (cost, useful life, residual
   value, acquisition or disposal date) that would change its acquisition, depreciation or disposal
   entries in the period;

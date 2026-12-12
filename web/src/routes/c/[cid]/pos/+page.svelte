@@ -18,6 +18,8 @@
 	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued } from '#lib/offline.ts';
 	import { kickDrawer, loadPrinter, printReceipt as printDirect } from '#lib/printer.ts';
 	import type { CompanyProfile } from '#lib/types.ts';
+	import type { LotLine } from '#lib/items.ts';
+	import type { LookupMatch } from '#lib/inventory.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import PrinterSettings from '#lib/components/PrinterSettings.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -47,7 +49,7 @@
 	// Only a 4xx with the server's own error code says nothing was recorded; a 5xx or a gateway's error may come
 	// after the sale was issued, so its retry ids are kept and the retry replays it.
 	const refused = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500 && !e.error.startsWith('http_');
-	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string }[]; [k: string]: unknown };
+	type SaleBody = { lines: { item_id: string; quantity: string; discount_percent?: string; unit_price?: string; lots?: LotLine[] }[]; [k: string]: unknown };
 	const lastSession = (id: string) => `pos-session:${id}`;
 
 	/** Keeps the session's records on the device: what an offline till sells from. */
@@ -199,14 +201,48 @@
 		scanOpen = false;
 		const it = byCode(items, code);
 		if (it) add(it);
-		else toast(t('pos.not_found', { code }), 'err');
+		else scanLot(code);
 	}
 	function onSearchKey(e: KeyboardEvent) {
 		if (e.key !== 'Enter') return;
 		e.preventDefault();
 		const it = byCode(items, q) ?? (shown.length === 1 ? shown[0] : undefined);
 		if (it) add(it);
-		else if (q.trim()) toast(t('pos.not_found', { code: q.trim() }), 'err');
+		else if (q.trim()) scanLot(q.trim());
+	}
+	/** A code that is no item barcode: a batch or serial number, or a GS1 code carrying one (`/pos/scan`). */
+	async function lookup(code: string): Promise<LookupMatch | undefined> {
+		try {
+			const r = await get<{ matches: LookupMatch[] }>(`${base}/scan?code=${encodeURIComponent(code.trim())}`);
+			return r.matches.find((m) => m.lot) ?? r.matches[0];
+		} catch {
+			return undefined; // offline: only the catalogue's own codes
+		}
+	}
+	async function scanLot(code: string) {
+		const m = await lookup(code);
+		const it = m && items.find((i) => i.id === m.item_id);
+		if (it) add(it, m.lot ?? undefined);
+		else toast(t('pos.not_found', { code }), 'err');
+	}
+
+	// A serial item is sold one serial number per unit: added without one, the till asks for it.
+	let serialFor = $state<PosItem | null>(null);
+	let serialCode = $state('');
+	let serialOpen = $state(false);
+	function askSerial(item: PosItem) {
+		serialFor = item;
+		serialCode = '';
+		serialOpen = true;
+	}
+	async function giveSerial(e: SubmitEvent) {
+		e.preventDefault();
+		const raw = serialCode.trim();
+		const item = serialFor;
+		if (!raw || !item) return;
+		const m = await lookup(raw);
+		serialOpen = false;
+		add(item, m?.item_id === item.id && m.lot ? m.lot : raw);
 	}
 	// A keyboard-wedge scanner types into whatever has focus: outside a field, its keys go to the search box.
 	function onKey(e: KeyboardEvent) {
@@ -228,17 +264,34 @@
 	const badInput = $derived(cart.some((c) => !(Number(c.quantity) > 0) || !percentOk(c.discount)) || !percentOk(orderDiscount));
 
 	const round4 = (n: number) => String(Math.round(n * 10000) / 10000);
-	function add(item: PosItem) {
+	function add(item: PosItem, lot?: string) {
 		if (!shelf.get(item.id)) return void toast(t('pos.not_in_currency', { currency: saleCur.code }), 'err');
-		const at = cart.findIndex((c) => c.item.id === item.id && !c.discount);
-		if (at >= 0) cart[at]!.quantity = round4(Number(cart[at]!.quantity) + 1);
-		else cart.push({ item, quantity: '1', discount: '' });
+		const serial = item.tracking === 'serial';
+		if (serial && !lot) return askSerial(item);
+		if (serial && cart.some((c) => c.lots?.some((l) => l.lot === lot))) return void toast(t('lot.duplicate', { lot: lot! }), 'err');
 		q = '';
+		const at = cart.findIndex((c) => c.item.id === item.id && !c.discount);
+		if (at < 0) return void cart.push({ item, quantity: '1', discount: '', lots: lot ? [{ lot, quantity: '1' }] : [] });
+		const c = cart[at]!;
+		c.quantity = round4(Number(c.quantity) + 1);
+		if (!lot) return;
+		c.lots ??= [];
+		const same = c.lots.find((l) => l.lot === lot);
+		if (same) same.quantity = round4(Number(same.quantity) + 1);
+		else c.lots.push({ lot, quantity: '1' });
 	}
 	function step(i: number, by: number) {
-		const n = Number(cart[i]!.quantity) + by;
-		if (n <= 0) cart.splice(i, 1);
-		else cart[i]!.quantity = round4(n);
+		const c = cart[i]!;
+		if (by > 0 && c.item.tracking === 'serial') return askSerial(c.item);
+		const n = Number(c.quantity) + by;
+		if (n <= 0) return void cart.splice(i, 1);
+		c.quantity = round4(n);
+		// One unit less: the last batch or serial scanned goes first.
+		const last = c.lots?.at(-1);
+		if (by < 0 && last && c.lots!.reduce((a, l) => a + Number(l.quantity), 0) > n) {
+			if (Number(last.quantity) > 1) last.quantity = round4(Number(last.quantity) - 1);
+			else c.lots!.pop();
+		}
 	}
 	function clearCart() {
 		cart = [];
@@ -329,7 +382,7 @@
 	let saleId = $state<string | null>(null);
 	// Another cart is another sale: the id kept to retry a sale whose answer was lost never records a different one.
 	$effect(() => {
-		void [cart.map((c) => [c.item.id, c.quantity, c.discount]), orderDiscount, customer?.id, saleCur.code];
+		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, saleCur.code];
 		saleId = null;
 	});
 
@@ -419,7 +472,7 @@
 		}
 		const body: SaleBody = {
 			customer_id: customer?.id,
-			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined })),
+			lines: cart.map((c) => ({ item_id: c.item.id, quantity: c.quantity, discount_percent: compound(c.discount, orderDiscount) || undefined, lots: c.lots?.length ? $state.snapshot(c.lots) : undefined })),
 			payments: given,
 			currency: cur,
 			device,
@@ -798,9 +851,12 @@
 								<span class="strong grow ellipsis">{c.item.name}</span>
 								<span class="strong num">{money(lineGross(totals, i), cur)}</span>
 							</div>
+							{#if c.lots?.length}
+								<span class="small muted lots" dir="ltr">{c.lots.map((l) => (Number(l.quantity) === 1 ? l.lot : `${l.lot} × ${num(l.quantity)}`)).join(', ')}</span>
+							{/if}
 							<div class="row">
 								<button class="btn sm icon" onclick={() => step(i, -1)} aria-label={t('pos.less')}>−</button>
-								<input class="qty" bind:value={c.quantity} inputmode="decimal" dir="ltr" aria-label={t('pos.qty')} aria-invalid={!(Number(c.quantity) > 0)} />
+								<input class="qty" bind:value={c.quantity} inputmode="decimal" dir="ltr" aria-label={t('pos.qty')} aria-invalid={!(Number(c.quantity) > 0)} readonly={c.item.tracking === 'serial'} />
 								<button class="btn sm icon" onclick={() => step(i, 1)} aria-label={t('pos.more')}>+</button>
 								<span class="small muted grow">× {money(shelf.get(c.item.id), cur)}</span>
 								{#if Number(limit) > 0}
@@ -869,6 +925,18 @@
 
 <Modal bind:open={scanOpen} title={t('pos.scan')}>
 	{#if scanOpen}<BarcodeScanner onscan={scan} />{/if}
+</Modal>
+
+<Modal bind:open={serialOpen} title={t('lot.serial_for', { name: serialFor?.name ?? '' })}>
+	<form class="stack" onsubmit={giveSerial}>
+		<p class="small muted">{t('lot.serial_needed')}</p>
+		<!-- svelte-ignore a11y_autofocus -->
+		<input bind:value={serialCode} dir="ltr" autocomplete="off" autofocus placeholder={t('lot.scan_serial_ph')} aria-label={t('lot.serial')} />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (serialOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={!serialCode.trim()}>{t('pos.add')}</button>
+		</div>
+	</form>
 </Modal>
 
 <Modal bind:open={customersOpen} title={t('pos.choose_customer')}>
@@ -1199,6 +1267,9 @@
 		gap: 6px;
 		padding: 12px 0;
 		border-block-end: 1px solid var(--border);
+	}
+	.lots {
+		overflow-wrap: anywhere;
 	}
 	.qty {
 		width: 72px;

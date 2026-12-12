@@ -6,13 +6,15 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
 	import { CURRENCIES, EXEMPTION_CODES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
-	import { emptyItem, hsDigits, type Item, type ItemData } from '#lib/items.ts';
+	import { emptyItem, hsDigits, type Item, type ItemData, type Tracking } from '#lib/items.ts';
 	import type { Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import { CONTENT_CATEGORIES, EXCISE_CATEGORIES, STAMP_CATEGORIES, type ExciseItem, type ExciseProfile } from '#lib/excise.ts';
 	import Picker from './Picker.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+
+	const TRACKING: Tracking[] = ['none', 'batch', 'serial'];
 
 	let {
 		cid,
@@ -45,7 +47,10 @@
 			excise: s.excise,
 			archived: s.archived,
 			category: s.category,
-			barcode: s.barcode
+			barcode: s.barcode,
+			tracking: s.tracking ?? 'none',
+			components: s.components ?? [],
+			weight: s.weight ?? ''
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -55,6 +60,7 @@
 	let locs = $state<Locations | null>(null);
 	let suppliers = $state<Supplier[]>([]);
 	let excise = $state<ExciseProfile | null>(null);
+	let catalogue = $state<Item[]>([]);
 	// svelte-ignore state_referenced_locally
 	let isExcise = $state(!!d.excise);
 	// svelte-ignore state_referenced_locally
@@ -68,6 +74,7 @@
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => (locs = l), () => {});
 		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
 		get<ExciseProfile>(`/api/companies/${cid}/excise/settings`).then((p) => (excise = p), () => {});
+		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
 	});
 	const many = $derived((locs?.locations.length ?? 0) > 1);
 
@@ -91,7 +98,17 @@
 		x.category = c as ExciseItem['category'];
 		x.stamps = STAMP_CATEGORIES.includes(x.category) && (c === 'cigarettes' || x.stamps);
 	}
-	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
+	const opt = (v?: string | null) => (v && v.trim() ? v.trim() : undefined);
+
+	// Kits and bills of materials: stock items, never excise goods (their tax events are per item); a kit's
+	// components carry no batches or serials, since selling the kit picks them without asking.
+	const kitExcise = $derived(isExcise && showExcise);
+	const componentOpts = $derived(
+		catalogue
+			.filter((c) => c.track_stock && !c.excise && !c.archived && c.id !== item?.id && (d.track_stock || !c.tracking || c.tracking === 'none'))
+			.map((c) => ({ value: c.id, label: `${c.name}${c.sku ? ` · ${c.sku}` : ''} (${tc('unit', c.unit_code)})` }))
+	);
+	const trackingOpts = $derived(TRACKING.map((v) => ({ value: v, label: t(`lot.tr.${v}`), hint: t(`lot.trh.${v}`) })));
 
 	function validate() {
 		const hs = hsDigits(d.hs_code);
@@ -106,6 +123,13 @@
 			reorder_quantity: dec(d.reorder_quantity),
 			...Object.fromEntries((d.reorder ?? []).flatMap((r, i) => [[`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
 			hs_code: hs && !/^\d{4,12}$/.test(hs) ? 'invalid' : null,
+			weight: dec(d.weight),
+			...Object.fromEntries(
+				(d.components ?? []).flatMap((c, i) => [
+					[`components.${i}.item_id`, c.item_id ? null : 'required'],
+					[`components.${i}.quantity`, !c.quantity?.trim() ? 'required' : isDecimal(c.quantity, 4) && Number(c.quantity) > 0 ? null : 'invalid_decimal']
+				])
+			),
 			exemption_code: d.tax_category === 'E' && !d.exemption_code ? 'required' : null,
 			...(isExcise && showExcise
 				? {
@@ -139,6 +163,9 @@
 			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
 			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
 			reorder: goods && d.track_stock ? (d.reorder ?? []).filter((r) => r.location_id).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
+			tracking: goods && d.track_stock ? (d.tracking ?? 'none') : 'none',
+			components: goods && !kitExcise ? (d.components ?? []).map((c) => ({ item_id: c.item_id, quantity: c.quantity.trim() })) : [],
+			weight: goods ? (opt(d.weight) ?? null) : null,
 			supplier: preferred(),
 			excise:
 				goods && isExcise && showExcise
@@ -194,6 +221,9 @@
 		<Field id="it-cost" label={t('items.cost')} bind:value={d.cost} optional inputmode="decimal" dir="ltr" hint={t('items.cost_hint')} error={errors.cost} />
 		<Field id="it-category" label={t('items.category')} bind:value={d.category} optional maxlength={60} hint={t('items.category_hint')} error={errors.category} />
 		<Field id="it-barcode" label={t('items.barcode')} bind:value={d.barcode} optional dir="ltr" maxlength={64} hint={t('items.barcode_hint')} error={errors.barcode} />
+		{#if d.item_type !== 'S'}
+			<Field id="it-weight" label={t('lot.weight')} bind:value={d.weight} optional inputmode="decimal" dir="ltr" hint={t('lot.weight_hint')} error={errors.weight} />
+		{/if}
 	</div>
 
 	{#if d.item_type !== 'S'}
@@ -204,6 +234,7 @@
 			</label>
 			{#if errors.track_stock}<span class="err" role="alert">{tc('v', errors.track_stock)}</span>{/if}
 			{#if d.track_stock}
+				<Picker id="it-tracking" label={t('lot.tracking')} value={d.tracking ?? 'none'} options={trackingOpts} onchange={(v) => (d.tracking = v as Tracking)} error={errors.tracking} />
 				<div class="grid c2">
 					<Field id="it-reorder" label={t('items.reorder_level')} bind:value={d.reorder_level} optional inputmode="decimal" dir="ltr" error={errors.reorder_level} hint={d.reorder?.length ? t('stk.overall_replaced') : undefined} />
 					<Field id="it-reorder-qty" label={t('stk.reorder_quantity')} bind:value={d.reorder_quantity} optional inputmode="decimal" dir="ltr" hint={t('stk.reorder_quantity_hint')} error={errors.reorder_quantity} />
@@ -228,6 +259,27 @@
 						</div>
 					</div>
 				{/if}
+			{/if}
+		</fieldset>
+		<fieldset class="stack tight">
+			<legend class="small muted">{t(d.track_stock ? 'lot.bom' : 'lot.kit')}</legend>
+			{#if kitExcise}
+				<span class="hint">{t('lot.no_excise_kit')}</span>
+			{:else}
+				<span class="hint">{t(d.track_stock ? 'lot.bom_hint' : 'lot.kit_hint')}</span>
+				{#each d.components ?? [] as c, i (i)}
+					<div class="row rule">
+						<div class="grow">
+							<Field id="it-comp-{i}" label={t('lot.component')} bind:value={c.item_id} options={[{ value: '', label: '—' }, ...componentOpts]} error={errors[`components.${i}.item_id`]} />
+						</div>
+						<div class="num-in"><Field id="it-cq-{i}" label={t('lot.per_unit')} bind:value={c.quantity} inputmode="decimal" dir="ltr" error={errors[`components.${i}.quantity`]} /></div>
+						<button type="button" class="btn ghost sm" aria-label={t('stk.remove_line')} onclick={() => d.components!.splice(i, 1)}><Icon name="trash" size={16} /></button>
+					</div>
+				{/each}
+				{#if errors.components}<span class="err" role="alert">{tc('v', errors.components)}</span>{/if}
+				<div>
+					<button type="button" class="btn sm" onclick={() => (d.components = [...(d.components ?? []), { item_id: '', quantity: '1' }])}><Icon name="plus" size={16} />{t('lot.add_component')}</button>
+				</div>
 			{/if}
 		</fieldset>
 		<fieldset class="stack tight">

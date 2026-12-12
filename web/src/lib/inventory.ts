@@ -1,5 +1,6 @@
 // Inventory across locations (backend/src/inventory.rs, docs/ITEMS.md "Locations").
 import type { Supplier } from './purchasing.ts';
+import type { LotLine, Movement, Tracking } from './items.ts';
 
 export type Location = {
 	id: string;
@@ -11,13 +12,16 @@ export type Location = {
 	/** FTA number of the designated zone this location is (docs/EXCISE.md). */
 	designated_zone?: string | null;
 	zone_customs?: boolean;
+	/** Shelves or bins inside the location. */
+	bins?: string[];
 };
 /** `default_location_id`: this member's default, what new documents start with. */
 export type Locations = { locations: Location[]; default_location_id: string };
 export type InventorySettings = { default_location_id?: string | null; member_locations: Record<string, string> };
 
 export type TransferStatus = 'draft' | 'sent' | 'received' | 'cancelled';
-export type TransferLine = { item_id: string; quantity: string };
+/** `lots`: taken from the source (resolved when sent); `to_bin`: where they go at the destination. */
+export type TransferLine = { item_id: string; quantity: string; lots?: LotLine[]; to_bin?: string | null };
 export type Transfer = {
 	id: string;
 	number: string;
@@ -34,13 +38,17 @@ export type Transfer = {
 
 export type CountStatus = 'draft' | 'submitted' | 'approved' | 'cancelled';
 export type CountSummary = { id: string; number: string; status: CountStatus; location_id: string; date: string; full: boolean; lines: number; counted: number };
+/** One sheet line per item, bin and batch. */
 export type CountLine = {
 	item_id: string;
+	lot?: string | null;
+	bin?: string | null;
 	expected: string;
 	counted?: string | null;
 	name?: string | null;
 	sku?: string | null;
 	unit_code?: string | null;
+	tracking?: Tracking;
 	variance?: string | null;
 	variance_value?: string | null;
 };
@@ -71,6 +79,54 @@ export type Suggestion = {
 
 export type ValuationRow = { item_id: string; name: string; sku?: string | null; unit_code: string; location_id: string | null; quantity: string; average: string; value: string };
 export type Valuation = { date: string; location_id: string | null; rows: ValuationRow[]; locations: { id: string; name: string; value: string }[]; in_transit: string; total_value: string };
+
+/** Per-location average cost from a date (IAS 2.25–27) and the expiry warning window. */
+export type StockOptions = { location_costing_from: string | null; expiry_warning_days: number };
+export type Place = { location_id: string; bin: string | null; quantity: string };
+export type LotRow = { item_id: string; name: string; sku?: string | null; unit_code: string; tracking: Tracking; lot: string; expiry: string | null; received: string | null; on_hand: string; in_transit: string; places: Place[] };
+export type LotTrace = { item_id: string; name: string; tracking: Tracking; lot: string; expiry: string | null; on_hand: string; places: Place[]; movements: Movement[] };
+export type Fefo = { lots: LotLine[]; unallocated: string };
+export type LookupMatch = { item_id: string; name: string; sku?: string | null; tracking: Tracking; lot: string | null; expiry: string | null };
+export type ExpiryRow = { item_id: string; name: string; sku?: string | null; unit_code: string; lot: string; expiry: string; days_left: number; location_id: string; bin: string | null; quantity: string; value: string };
+export type ExpiryReport = { days: number; today: string; rows: ExpiryRow[] };
+
+export type StockReceipt = { movement_id: string; item_id: string; name: string; sku?: string | null; date: string; quantity: string; unit_cost: string; value: string; location_id: string; reference: string };
+export type LandedExpense = { id: string; date: string; supplier_name: string; document_number?: string | null; description?: string | null; cost: string; allocated: string; available: string };
+export const CHARGES = ['freight', 'duty', 'insurance', 'clearing', 'other'] as const;
+export const METHODS = ['quantity', 'value', 'weight'] as const;
+export type LandedCost = {
+	id: string;
+	number: string;
+	status: 'posted' | 'cancelled';
+	expense_id: string;
+	charge: (typeof CHARGES)[number];
+	method: (typeof METHODS)[number];
+	amount: string;
+	date: string;
+	lines: { movement_id: string; item_id: string; quantity: string; value: string; amount: string }[];
+	notes?: string | null;
+	created_by?: string | null;
+	created_at: string;
+};
+export type AssemblyComponent = { item_id: string; quantity: string; lots?: LotLine[]; value?: string };
+export type Assembly = {
+	id: string;
+	number: string;
+	status: 'done' | 'cancelled';
+	kind: 'assembly' | 'disassembly';
+	item_id: string;
+	quantity: string;
+	date: string;
+	location_id: string;
+	lots: LotLine[];
+	components: AssemblyComponent[];
+	labour?: string | null;
+	total_cost: string;
+	unit_cost: string;
+	notes?: string | null;
+	created_by?: string | null;
+	created_at: string;
+};
 
 export const TRANSFER_TONE: Record<TransferStatus, string> = { draft: '', sent: 'info', received: 'ok', cancelled: 'danger' };
 export const COUNT_TONE: Record<CountStatus, string> = { draft: '', submitted: 'warn', approved: 'ok', cancelled: 'danger' };

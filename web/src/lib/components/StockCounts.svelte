@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Stock counts: a count sheet per location (all items or chosen ones), counted quantities, variances
-	// at average cost, and an admin's approval that records the adjustments in the books.
+	// at average cost, and an admin's approval that records the adjustments in the books. One sheet line per item,
+	// bin and batch; a counter adds a batch found on the shelf that the books do not have there.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
@@ -8,11 +9,12 @@
 	import { date, money, num, today } from '#lib/format.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { COUNT_TONE, locName, type Count, type CountSummary, type Location } from '#lib/inventory.ts';
+	import { COUNT_TONE, locName, type Count, type CountLine, type CountSummary, type Location } from '#lib/inventory.ts';
 	import type { Item } from '#lib/items.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
+	import Picker from './Picker.svelte';
 
 	let { cid, locations, items }: { cid: string; locations: Location[]; items: Item[] } = $props();
 
@@ -23,9 +25,11 @@
 	let errs = $state<Record<string, string>>({});
 	let open = $state(false);
 	let current = $state<Count | null>(null);
-	// Counted quantities as typed, per item.
+	// Counted quantities as typed, per sheet line (item, batch, bin).
 	let counted = $state<Record<string, string>>({});
 	let busy = $state(false);
+	let found = $state<{ item_id: string; lot: string; bin: string; counted: string } | null>(null);
+	const key = (l: Pick<CountLine, 'item_id' | 'lot' | 'bin'>) => `${l.item_id}|${l.lot ?? ''}|${l.bin ?? ''}`;
 
 	const active = $derived(locations.filter((l) => !l.archived));
 	const name = (id: string) => locName(locations, id, t('stk.main'));
@@ -48,7 +52,8 @@
 
 	function show(c: Count) {
 		current = c;
-		counted = Object.fromEntries(c.lines.map((l) => [l.item_id, l.counted ?? '']));
+		counted = Object.fromEntries(c.lines.map((l) => [key(l), l.counted ?? '']));
+		found = null;
 		open = true;
 	}
 
@@ -80,7 +85,7 @@
 	const invalid = $derived(Object.values(counted).some(bad));
 
 	async function saveCounts(): Promise<boolean> {
-		const lines = current!.lines.map((l) => ({ item_id: l.item_id, counted: counted[l.item_id]?.trim() || null }));
+		const lines = current!.lines.map((l) => ({ item_id: l.item_id, lot: l.lot ?? null, bin: l.bin ?? null, counted: counted[key(l)]?.trim() || null }));
 		try {
 			current = await put<Count>(`${base}/${current!.id}`, { lines, notes: current!.notes ?? undefined });
 			return true;
@@ -118,6 +123,23 @@
 	}
 
 	const editable = $derived(!!current && current.status === 'draft' && canWrite());
+	const sheetBins = $derived(locations.find((l) => l.id === current?.location_id)?.bins ?? []);
+	const withLots = $derived(!!current?.lines.some((l) => l.lot || (l.tracking && l.tracking !== 'none')));
+	const withBins = $derived(!!current?.lines.some((l) => l.bin) || sheetBins.length > 0);
+	const foundItem = $derived(items.find((i) => i.id === found?.item_id));
+
+	/** A batch (or a bin's stock) found on the shelf: a new sheet line with nothing in the books. */
+	function addFound(e: SubmitEvent) {
+		e.preventDefault();
+		const f = found!;
+		const it = foundItem;
+		if (!it || (it.tracking !== 'none' && it.tracking && !f.lot.trim()) || bad(f.counted) || !f.counted.trim()) return;
+		const line: CountLine = { item_id: it.id, lot: f.lot.trim() || null, bin: f.bin || null, expected: '0', counted: null, name: it.name, sku: it.sku, unit_code: it.unit_code };
+		if (current!.lines.some((l) => key(l) === key(line))) return void toast(t('lot.duplicate', { lot: line.lot ?? line.bin ?? '' }), 'err');
+		current!.lines.push(line);
+		counted[key(line)] = f.counted.trim();
+		found = null;
+	}
 	/** Live difference while typing, before the server recomputes it. */
 	const diff = (expected: string, typed: string) => (typed.trim() && !bad(typed) ? Number(typed) - Number(expected) : null);
 </script>
@@ -192,6 +214,8 @@
 					<thead>
 						<tr>
 							<th>{t('stk.item')}</th>
+							{#if withBins}<th>{t('lot.bin')}</th>{/if}
+							{#if withLots}<th>{t('lot.batch_serial')}</th>{/if}
 							<th class="num">{t('stk.book_qty')}</th>
 							<th class="num">{t('stk.counted')}</th>
 							<th class="num">{t('stk.difference')}</th>
@@ -199,14 +223,17 @@
 						</tr>
 					</thead>
 					<tbody>
-						{#each current.lines as l (l.item_id)}
-							{@const d = editable ? diff(l.expected, counted[l.item_id] ?? '') : l.variance == null ? null : Number(l.variance)}
+						{#each current.lines as l (key(l))}
+							{@const k = key(l)}
+							{@const d = editable ? diff(l.expected, counted[k] ?? '') : l.variance == null ? null : Number(l.variance)}
 							<tr>
 								<td><span class="stack tiny"><span>{l.name ?? '—'}</span>{#if l.sku}<span class="small muted mono">{l.sku}</span>{/if}</span></td>
+								{#if withBins}<td><span dir="ltr">{l.bin ?? '—'}</span></td>{/if}
+								{#if withLots}<td><span class="mono" dir="ltr">{l.lot ?? '—'}</span></td>{/if}
 								<td class="num">{num(l.expected)}</td>
 								<td class="num">
 									{#if editable}
-										<input class="qty" inputmode="decimal" dir="ltr" bind:value={counted[l.item_id]} aria-label={t('stk.counted_for', { name: l.name ?? '' })} aria-invalid={bad(counted[l.item_id] ?? '')} />
+										<input class="qty" inputmode="decimal" dir="ltr" bind:value={counted[k]} aria-label={t('stk.counted_for', { name: [l.name, l.lot, l.bin].filter(Boolean).join(' · ') })} aria-invalid={bad(counted[k] ?? '')} />
 									{:else}{l.counted == null ? '—' : num(l.counted)}{/if}
 								</td>
 								<td class="num" class:short={d !== null && d < 0} class:over={d !== null && d > 0} dir="ltr">{d === null ? '—' : `${d > 0 ? '+' : ''}${num(d)}`}</td>
@@ -216,6 +243,29 @@
 					</tbody>
 				</table>
 			</div>
+			{#if editable}
+				{#if found}
+					<form class="card inset stack" onsubmit={addFound} novalidate>
+						<p class="small muted">{t('lot.found_hint')}</p>
+						<div class="grid c4">
+							<Field id="sc-f-item" label={t('stk.item')} bind:value={found.item_id} options={[{ value: '', label: '—' }, ...items.map((it) => ({ value: it.id, label: it.sku ? `${it.name} · ${it.sku}` : it.name }))]} />
+							{#if foundItem?.tracking && foundItem.tracking !== 'none'}
+								<Field id="sc-f-lot" label={t(foundItem.tracking === 'serial' ? 'lot.serial' : 'lot.batch')} bind:value={found.lot} dir="ltr" maxlength={64} />
+							{/if}
+							{#if sheetBins.length}
+								<Picker id="sc-f-bin" label={t('lot.bin')} bind:value={found.bin} options={[{ value: '', label: t('lot.no_bin') }, ...sheetBins.map((b) => ({ value: b, label: b }))]} />
+							{/if}
+							<Field id="sc-f-qty" label={t('stk.counted')} bind:value={found.counted} inputmode="decimal" dir="ltr" error={bad(found.counted) ? 'invalid_decimal' : undefined} />
+						</div>
+						<div class="row end">
+							<button type="button" class="btn" onclick={() => (found = null)}>{t('common.cancel')}</button>
+							<button type="submit" class="btn primary" disabled={!found.item_id || !found.counted.trim()}>{t('lot.add_line')}</button>
+						</div>
+					</form>
+				{:else}
+					<div><button type="button" class="btn sm" onclick={() => (found = { item_id: '', lot: '', bin: '', counted: '' })}><Icon name="plus" size={16} />{t('lot.add_found')}</button></div>
+				{/if}
+			{/if}
 			{#if !editable}<p class="small strong">{t('stk.variance_total', { amount: money(current.variance_value) })}</p>{/if}
 			<p class="muted small">{t('stk.count_note')}</p>
 			<div class="row between actions">
@@ -278,5 +328,13 @@
 	.actions {
 		flex-wrap: wrap;
 		gap: var(--s1);
+	}
+	.inset {
+		background: var(--surface-2);
+		box-shadow: none;
+	}
+	.inset :global(input),
+	.inset :global(select) {
+		background: var(--surface-3);
 	}
 </style>

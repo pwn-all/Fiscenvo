@@ -11,12 +11,13 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
 1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
-1590 Accumulated depreciation, 2000 Payables, 2050 Due to principals (what a disclosed agent billed for its
+1590 Accumulated depreciation, 2000 Payables (also stock received and landed costs owed until their purchase posts, [ITEMS.md](ITEMS.md#ledger-postings-itemspostings)), 2050 Due to principals (what a disclosed agent billed for its
 principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
 2210 Employee reimbursements payable, 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
-tax stamps ([EXCISE.md](EXCISE.md#ledger)), 6100–7900 operating
+tax stamps ([EXCISE.md](EXCISE.md#ledger)), 5180 Production costs absorbed (labour and overhead an assembly order
+adds to the cost of the goods it makes, IAS 2.12, [ITEMS.md](ITEMS.md#kits-and-assembly)), 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
 session closes), 8000 Corporate Tax. Each bank account of the bank module has its own code (1010, 1011,
@@ -170,7 +171,7 @@ line at **posting**:
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
 | Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers) | Locked (`409 period_locked`, also for trash and restore) | Supplier credit note, a new expense or a journal dated in an open period |
-| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed; a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), stock movements, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
+| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed; a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), stock movements, landed costs, assembly orders, the per-location costing date and (with costs per location) transfers, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
 
 A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
 date ([below](#closing-the-books)); every module checks both through one function

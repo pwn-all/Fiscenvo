@@ -426,6 +426,8 @@ mod tests {
             item_id,
             project_id: None,
             purchase_price: None,
+            lots: Vec::new(),
+            components: Vec::new(),
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

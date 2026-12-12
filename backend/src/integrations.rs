@@ -411,7 +411,9 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "hooks"
                 || first == "pos"
                 || tail == "marketplaces/import"))
-        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
+        // `stock/options`: per-location costing changes every cost of sales from its date.
+        || ((*method == Method::PUT || *method == Method::PATCH)
+            && (SETTINGS.contains(&first) || last == "settings" || tail == "stock/options"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
         Scope::Write if critical => Err(insufficient(t.scope)),
@@ -1344,6 +1346,7 @@ mod tests {
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
         }
         assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
+        assert!(!ok(Scope::Write, Method::PUT, &p("/stock/options")), "per-location costing is a setting");
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),

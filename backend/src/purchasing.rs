@@ -186,6 +186,9 @@ impl Default for PoInput {
 pub struct ReceivedLine {
     pub line: usize,
     pub quantity: Decimal,
+    /// Batches, serials and bins of a tracked item's units (docs/ITEMS.md "Batches, serials and bins").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<items::LotLine>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -816,7 +819,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             .iter()
             .enumerate()
             .filter(|(_, l)| l.received < l.quantity)
-            .map(|(i, l)| ReceivedLine { line: i, quantity: l.quantity - l.received })
+            .map(|(i, l)| ReceivedLine { line: i, quantity: l.quantity - l.received, lots: Vec::new() })
             .collect()
     } else {
         req.lines.into_iter().filter(|r| !r.quantity.is_zero()).collect()
@@ -840,7 +843,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     let fx = po.doc.input.fx();
     let catalogue = items::load_items(st, ctx).await?;
     let mut checked = Vec::new();
-    for r in &wanted {
+    for (i, r) in wanted.iter().enumerate() {
         let line = &po.doc.input.lines[r.line];
         let Some(item) = line.item_id.and_then(|iid| catalogue.iter().find(|i| i.id == iid)) else { continue };
         if !item.data.track_stock {
@@ -854,16 +857,19 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             expense_id: None,
             reason: Some(po.number.clone()),
             location_id: Some(location),
+            lots: r.lots.clone(),
             ..Default::default()
         };
-        checked.push((item.id, items::checked_movement(st, ctx, item, m).await?));
+        checked.push((i, item, items::checked_movement(st, ctx, item, m).await?));
     }
     // The stock and the order change together: a second receipt of the same units at once (or a retry
     // after a failure) finds the order changed and books nothing.
     let mut tx = ctx.begin(&st.db).await?;
     let mut movements = Vec::new();
-    for (item, m) in &checked {
-        movements.push(items::insert_movement(&mut tx, ctx, *item, m).await?);
+    for (i, item, m) in checked.iter_mut() {
+        // Batches and serials arrive with the goods; errors name the received line (`lines.<i>.lots`).
+        items::resolve_lots(st, ctx, &mut tx, item, m, &format!("lines.{i}.lots")).await?;
+        movements.push(items::insert_movement(&mut tx, ctx, item.id, m).await?);
     }
     for r in &wanted {
         po.doc.input.lines[r.line].received += r.quantity;
@@ -878,8 +884,8 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     po.status = po.doc.receipt_status().into();
     save_in(&mut tx, ctx, &mut po).await?;
     tx.commit().await?;
-    for (mid, (item, m)) in movements.iter().zip(&checked) {
-        ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item, "movement_id": mid, "kind": m.kind }))
+    for (mid, (_, item, m)) in movements.iter().zip(&checked) {
+        ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind }))
             .await;
     }
     ctx.audit(&st.db, "purchase_order.received", json!({ "purchase_order_id": id, "status": po.status })).await;
