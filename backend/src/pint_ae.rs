@@ -939,8 +939,23 @@ pub mod tests {
         self_billed.customer.as_mut().unwrap().data.self_billing_agreed = Some("2026-12-01".into());
         self_billed.type_code = Some(type_code("self_billed", &self_billed.input.lines).into());
 
+        // A final invoice deducting a deposit (orders.rs): the advance comes off as a negative line in its category.
+        let mut deposit_final = base(
+            "invoice",
+            "AED",
+            vec![
+                l("Office chairs (delivered)", "G", Some("940130"), "10", "800", None, "S"),
+                Line {
+                    quantity: d("-1"),
+                    ..l("Less advance payment, tax invoice INV-00007 of 2027-01-02", "S", None, "1", "2000", None, "S")
+                },
+            ],
+        );
+        deposit_final.type_code = Some(type_code("invoice", &deposit_final.input.lines).into());
+
         [
             ("standard-invoice", standard),
+            ("deposit-final-invoice", deposit_final),
             ("foreign-currency-invoice", usd),
             ("credit-note", credit),
             ("debit-note", debit),
