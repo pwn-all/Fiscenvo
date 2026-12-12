@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, sumAmounts, suggestVat } from './calc.ts';
-import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
+import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
@@ -97,6 +97,11 @@ test('identifier validators', () => {
 	assert.ok(isPhone('+971 4 300 1234'));
 	assert.ok(!isPhone('0501234567'));
 	assert.ok(isDecimal('12.3456', 4) && !isDecimal('1.23456', 4) && !isDecimal('-1', 4));
+	// A deposit deduction is the one negative line; zero is never a quantity.
+	assert.deepEqual(
+		[lineQuantity('2', false), lineQuantity('-1', true), lineQuantity('-1', false), lineQuantity('0', false), lineQuantity('0', true), lineQuantity('1', true)],
+		[null, null, 'invalid_decimal', 'out_of_range', 'out_of_range', 'out_of_range']
+	);
 	assert.ok(isHttpsUrl('https://example.ae') && !isHttpsUrl('http://example.ae'));
 });
 

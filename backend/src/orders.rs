@@ -665,6 +665,9 @@ pub struct DepositIn {
 /// order, in proportion to its net. Issuing it is the date of supply of the advance.
 pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DepositIn) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
+    // Under the order's lock: an edit or a cancellation committed meanwhile is seen, and waits for this draft.
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &[id]).await?;
     let o = load_order(st, ctx, id).await?;
     if !["draft", "confirmed"].contains(&o.status.as_str()) {
         return Err(AppError::conflict("status", "Advances are asked on draft or confirmed orders"));
@@ -735,9 +738,13 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
         deposit: true,
         ..Default::default()
     };
-    let (s, _) = invoices::insert_draft(st, ctx, input).await?;
-    ctx.audit(&st.db, "sales_order.deposit_requested", json!({ "sales_order_id": o.id, "invoice_id": s.id })).await;
-    Ok(s)
+    let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "sales_order_id": id }))
+        .await;
+    ctx.audit(&st.db, "sales_order.deposit_requested", json!({ "sales_order_id": o.id, "invoice_id": inv })).await;
+    crate::rules::emit(st, ctx.id, "invoice", inv, "created", &[], &[]).await;
+    invoices::load(st, ctx, inv).await
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +819,9 @@ pub async fn check_invoice(
     tx: &mut sqlx::PgConnection,
     s: &mut Stored,
 ) -> AppResult<()> {
+    if s.kind == "credit_note" {
+        return check_credit(st, ctx, tx, s).await;
+    }
     let lines = &s.doc.input.lines;
     if s.kind != "invoice" || !lines.iter().any(|l| l.order_line.is_some() || l.deposit_id.is_some()) {
         return Ok(());
@@ -820,12 +830,7 @@ pub async fn check_invoice(
     ids.sort();
     ids.dedup();
     lock(tx, ctx, &ids).await?;
-    let deposits: Vec<Uuid> = lines.iter().filter_map(|l| l.deposit_id).collect();
-    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(ctx.id)
-        .bind(&deposits)
-        .fetch_all(&mut *tx)
-        .await?;
+    lock_invoices(tx, ctx, &lines.iter().filter_map(|l| l.deposit_id).collect::<Vec<_>>()).await?;
     let book = Book::load(st, ctx).await?;
     let tally = tallies(&book.notes, &book.invoices, Some(s.id));
     let mut e = Errors::default();
@@ -845,6 +850,11 @@ pub async fn check_invoice(
                 e.add(format!("lines.{i}.order_line"), "invalid");
                 continue;
             };
+            // The line moves no stock: it must bill the item that left (or the service ordered), no other.
+            if ol.item_id != l.item_id {
+                e.add(format!("lines.{i}.item_id"), "invalid");
+                continue;
+            }
             if goods(ol) { t.delivered } else { ol.quantity }
         } else if let Some(n) = book.notes.iter().find(|n| n.id == k.id && n.order_id.is_none()) {
             if n.status != "delivered"
@@ -852,6 +862,10 @@ pub async fn check_invoice(
                 || n.doc.lines.len() <= k.line as usize
             {
                 e.add(format!("lines.{i}.order_line"), "invalid");
+                continue;
+            }
+            if n.doc.lines[k.line as usize].item_id != l.item_id {
+                e.add(format!("lines.{i}.item_id"), "invalid");
                 continue;
             }
             t.delivered
@@ -868,11 +882,7 @@ pub async fn check_invoice(
     let mut deducted: HashMap<(Uuid, String), Decimal> = HashMap::new();
     for (i, l) in lines.iter().enumerate() {
         let Some(d) = l.deposit_id else { continue };
-        let dep = book.invoices.iter().find(|x| x.id == d && x.issued() && x.doc.input.deposit && x.kind == "invoice");
-        let same = dep.is_some_and(|x| {
-            x.doc.input.customer_id == s.doc.input.customer_id && x.doc.input.currency == s.doc.input.currency
-        });
-        if !same {
+        if deposit_of(&book.invoices, d, s).is_none() {
             e.add(format!("lines.{i}.deposit_id"), "invalid");
             continue;
         }
@@ -883,13 +893,9 @@ pub async fn check_invoice(
             e.add(format!("lines.{i}.unit_price"), "out_of_range");
         }
     }
-    // A deduction never takes a category below zero: the invoice still bills at least the advance it deducts.
-    for b in t.breakdown.iter().filter(|b| b.taxable < Decimal::ZERO) {
-        if let Some(i) = lines.iter().position(|l| l.deposit_id.is_some() && l.tax_category == b.category) {
-            e.add(format!("lines.{i}.unit_price"), "out_of_range");
-        }
-    }
+    below_zero(s, &t, &mut e);
     e.finish()?;
+    freeze_rates(&book.invoices, &mut s.doc.input.lines);
     let mut taken: HashMap<OrderLine, Decimal> = HashMap::new();
     let mut places: Vec<Uuid> = Vec::new();
     for l in s.doc.input.lines.iter_mut() {
@@ -909,6 +915,109 @@ pub async fn check_invoice(
         s.doc.input.location_id = Some(*place);
     }
     Ok(())
+}
+
+/// A credit note gives back no more than its invoice took (on issue, the invoices locked): of a tax invoice
+/// for an advance, at most what is left of the advance in each category (an advance a final invoice deducted
+/// comes back by crediting that invoice); with deduction lines, at most what its invoice deducted of each
+/// deposit less what its other credit notes gave back, never taking a category below zero.
+async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Stored) -> AppResult<()> {
+    let input = &s.doc.input;
+    if !input.deposit && !input.lines.iter().any(|l| l.deposit_id.is_some()) {
+        return Ok(());
+    }
+    let original = input.credit_note.as_ref().and_then(|c| c.original_invoice_id);
+    lock_invoices(tx, ctx, &input.lines.iter().filter_map(|l| l.deposit_id).chain(original).collect::<Vec<_>>())
+        .await?;
+    let docs = invoices::load_all(st, ctx).await?;
+    let mut e = Errors::default();
+    // What may come back, per deposit and category.
+    let mut room: HashMap<(Uuid, String), Decimal> = HashMap::new();
+    if let Some(o) = docs.iter().find(|x| Some(x.id) == original && x.issued()) {
+        if o.doc.input.currency != input.currency {
+            e.add("currency", "invalid");
+        }
+        if input.deposit {
+            let left = deposits_left(&docs, Some(s.id)).remove(&o.id).unwrap_or_default();
+            room.extend(left.into_iter().map(|(c, amount)| ((o.id, c), amount)));
+        } else {
+            let of_o = |x: &&Stored| {
+                x.kind == "credit_note"
+                    && x.issued()
+                    && x.id != s.id
+                    && x.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) == Some(o.id)
+            };
+            for x in std::iter::once(o).chain(docs.iter().filter(of_o)) {
+                // The invoice's deduction lines are negative; its credit notes' copies give them back.
+                let sign = if x.id == o.id { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+                for (l, lt) in x.doc.input.lines.iter().zip(&x.doc.totals().lines) {
+                    if let Some(d) = l.deposit_id {
+                        *room.entry((d, l.tax_category.clone())).or_default() += sign * lt.net;
+                    }
+                }
+            }
+        }
+    }
+    let t = s.doc.totals();
+    let mut given: HashMap<(Uuid, String), Decimal> = HashMap::new();
+    for (i, (l, lt)) in input.lines.iter().zip(&t.lines).enumerate() {
+        let (d, amount) = match (input.deposit, l.deposit_id) {
+            (true, _) => (original.unwrap_or_default(), lt.net),
+            (false, Some(d)) => (d, -lt.net),
+            (false, None) => continue,
+        };
+        let key = (d, l.tax_category.clone());
+        let sum = given.entry(key.clone()).or_default();
+        *sum += amount;
+        match room.get(&key) {
+            None if !input.deposit => e.add(format!("lines.{i}.deposit_id"), "invalid"),
+            r if *sum > r.copied().unwrap_or_default() => e.add(format!("lines.{i}.unit_price"), "out_of_range"),
+            _ => {}
+        }
+    }
+    below_zero(s, &t, &mut e);
+    e.finish()?;
+    freeze_rates(&docs, &mut s.doc.input.lines);
+    Ok(())
+}
+
+/// Locks invoices (deposits, and the invoice a credit note corrects) while what is left of them is checked.
+async fn lock_invoices(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(db)
+        .await?;
+    Ok(())
+}
+
+/// The issued deposit `d` of the same customer and currency as `s`.
+fn deposit_of<'a>(docs: &'a [Stored], d: Uuid, s: &Stored) -> Option<&'a Stored> {
+    docs.iter().find(|x| {
+        x.id == d
+            && x.issued()
+            && x.kind == "invoice"
+            && x.doc.input.deposit
+            && x.doc.input.customer_id == s.doc.input.customer_id
+            && x.doc.input.currency == s.doc.input.currency
+    })
+}
+
+/// A deduction never takes a category below zero: the document still bills at least the advance it deducts.
+fn below_zero(s: &Stored, t: &Totals, e: &mut Errors) {
+    for b in t.breakdown.iter().filter(|b| b.taxable < Decimal::ZERO) {
+        if let Some(i) = s.doc.input.lines.iter().position(|l| l.deposit_id.is_some() && l.tax_category == b.category) {
+            e.add(format!("lines.{i}.unit_price"), "out_of_range");
+        }
+    }
+}
+
+/// Each deduction line takes its deposit's exchange rate (`Line::deposit_rate`; none in AED).
+fn freeze_rates(docs: &[Stored], lines: &mut [Line]) {
+    for l in lines {
+        let dep = l.deposit_id.and_then(|d| docs.iter().find(|x| x.id == d));
+        l.deposit_rate = dep.filter(|x| x.doc.input.currency != "AED").map(|x| x.doc.fx());
+    }
 }
 
 /// A draft invoice of what an order can bill now: delivered goods and services not yet invoiced, dated
@@ -1238,6 +1347,7 @@ async fn update_order(
     }
     let mut input = input;
     let fields = cf::check(&st, &ctx, "sales_order", Some(id), &mut input.custom_fields).await?;
+    let before = o.doc.input.customer_id;
     o.doc.input = checked_input(&st, &ctx, input).await?;
     o.doc.customer = None;
     if o.status == "confirmed" {
@@ -1253,6 +1363,10 @@ async fn update_order(
     ctx.audit(&st.db, "sales_order.updated", json!({ "sales_order_id": id })).await;
     crate::rules::emit(&st, ctx.id, "sales_order", id, "updated", &fields, &[]).await;
     crate::portal::touch(&st, &ctx, o.doc.input.customer_id).await;
+    // Moved to another customer: it leaves the previous one's portal too.
+    if before != o.doc.input.customer_id {
+        crate::portal::touch(&st, &ctx, before).await;
+    }
     Ok(Json(order_out(&st, &ctx, id).await?))
 }
 
@@ -1519,29 +1633,48 @@ async fn checked_note(
     })
 }
 
-async fn insert_note(st: &AppState, ctx: &CompanyCtx, doc: NoteDoc, order: Option<Uuid>) -> AppResult<Uuid> {
-    let id = Uuid::now_v7();
-    let mut tx = ctx.begin(&st.db).await?;
+/// A new draft note, not yet stored ([`insert_note`]).
+fn new_note(doc: NoteDoc, order: Option<Uuid>) -> Note {
+    let now = OffsetDateTime::now_utc();
+    Note {
+        id: Uuid::now_v7(),
+        number: String::new(),
+        status: "draft".into(),
+        order_id: order,
+        doc,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Numbers and inserts a new note on the caller's transaction; [`note_created`] after the commit.
+async fn insert_note(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, n: &mut Note) -> AppResult<()> {
     let seq: i64 = sqlx::query_scalar(
         "UPDATE companies SET delivery_note_seq = delivery_note_seq + 1 WHERE id = $1 RETURNING delivery_note_seq",
     )
     .bind(ctx.id)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO delivery_notes (id, company_id, number, sales_order_id, data) VALUES ($1, $2, $3, $4, $5)",
+    n.number = format!("DN-{seq:05}");
+    (n.created_at, n.updated_at) = sqlx::query_as(
+        "INSERT INTO delivery_notes (id, company_id, number, sales_order_id, status, data) VALUES ($1, $2, $3, $4, $5, $6) \
+         RETURNING created_at, updated_at",
     )
-    .bind(id)
+    .bind(n.id)
     .bind(ctx.id)
-    .bind(format!("DN-{seq:05}"))
-    .bind(order)
-    .bind(seal_doc(&ctx.dek, NOTES, id, &doc))
-    .execute(&mut *tx)
+    .bind(&n.number)
+    .bind(n.order_id)
+    .bind(&n.status)
+    .bind(seal_doc(&ctx.dek, NOTES, n.id, &n.doc))
+    .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "delivery_note.created", json!({ "delivery_note_id": id, "sales_order_id": order })).await;
-    crate::rules::emit(st, ctx.id, "delivery_note", id, "created", &[], &[]).await;
-    Ok(id)
+    Ok(())
+}
+
+async fn note_created(st: &AppState, ctx: &CompanyCtx, n: &Note) {
+    let event = json!({ "delivery_note_id": n.id, "sales_order_id": n.order_id });
+    ctx.audit(&st.db, "delivery_note.created", event).await;
+    crate::rules::emit(st, ctx.id, "delivery_note", n.id, "created", &[], &[]).await;
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1566,9 +1699,13 @@ pub struct DeliverIn {
     pub custom_fields: Values,
 }
 
-/// A delivery note for a confirmed order: what is still to deliver, or the given quantities.
+/// A delivery note for a confirmed order: what is still to deliver, or the given quantities. Under the order's
+/// lock, so an edit or a cancellation committed meanwhile is seen; delivered at once, it is made only if the
+/// goods leave.
 pub async fn deliver_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DeliverIn) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, &[id]).await?;
     let b = Book::load(st, ctx).await?;
     let o = b.order(id).ok_or_else(AppError::not_found)?;
     if o.status != "confirmed" {
@@ -1604,11 +1741,18 @@ pub async fn deliver_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Deliv
     };
     cf::check(st, ctx, "delivery_note", None, &mut input.custom_fields).await?;
     let doc = checked_note(st, ctx, &input, Some((o, &b)), Some(ctx.auth.user_id)).await?;
-    let note = insert_note(st, ctx, doc, Some(o.id)).await?;
+    let mut n = new_note(doc, Some(o.id));
+    // The goods leave before the note takes its number: the lot lock before the company row, as on issue.
     if req.deliver {
-        mark_delivered(st, ctx, note, req.date).await?;
+        deliver_in(st, ctx, &mut tx, &mut n, req.date).await?;
     }
-    Ok(note)
+    insert_note(&mut tx, ctx, &mut n).await?;
+    tx.commit().await?;
+    note_created(st, ctx, &n).await;
+    if req.deliver {
+        note_delivered(st, ctx, &n).await;
+    }
+    Ok(n.id)
 }
 
 /// Draft → delivered: the goods leave stock at the note's location (else the member's default) on its date,
@@ -1620,6 +1764,22 @@ pub async fn mark_delivered(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Opt
     let order = load_note(st, ctx, id).await?.order_id;
     lock(&mut tx, ctx, &[order.unwrap_or(id), id]).await?;
     let mut n = load_note(st, ctx, id).await?;
+    deliver_in(st, ctx, &mut tx, &mut n, date).await?;
+    save_note(&mut tx, ctx, &mut n).await?;
+    tx.commit().await?;
+    note_delivered(st, ctx, &n).await;
+    Ok(())
+}
+
+/// [`mark_delivered`] on the caller's transaction, which holds the order's (or the note's) lock; the caller
+/// stores the note.
+async fn deliver_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    n: &mut Note,
+    date: Option<String>,
+) -> AppResult<()> {
     if n.status != "draft" {
         return Err(AppError::conflict("status", format!("Not possible while it is {}", n.status)));
     }
@@ -1673,22 +1833,24 @@ pub async fn mark_delivered(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Opt
             })
         })
         .collect();
-    crate::lots::resolve(st, ctx, &mut tx, location, day, wants, false).await?;
+    crate::lots::resolve(st, ctx, tx, location, day, wants, false).await?;
     if n.doc.customer.is_none() {
         n.doc.customer = customers::load(&st.db, ctx, n.doc.customer_id.unwrap_or_default()).await.ok();
     }
     n.doc.delivered_at = Some(now());
     n.doc.delivered_by = Some(ctx.auth.name.clone());
     n.status = "delivered".into();
-    save_note(&mut tx, ctx, &mut n).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "delivery_note.delivered", json!({ "delivery_note_id": id, "sales_order_id": n.order_id })).await;
-    let data = json!({ "object": "delivery_note", "id": id, "number": n.number, "status": "delivered",
+    Ok(())
+}
+
+async fn note_delivered(st: &AppState, ctx: &CompanyCtx, n: &Note) {
+    let event = json!({ "delivery_note_id": n.id, "sales_order_id": n.order_id });
+    ctx.audit(&st.db, "delivery_note.delivered", event).await;
+    let data = json!({ "object": "delivery_note", "id": n.id, "number": n.number, "status": "delivered",
                        "sales_order_id": n.order_id, "date": n.doc.date });
     crate::webhooks::emit(st, ctx.id, "delivery_note.delivered", data).await;
-    crate::rules::emit(st, ctx.id, "delivery_note", id, "delivered", &[], &[]).await;
+    crate::rules::emit(st, ctx.id, "delivery_note", n.id, "delivered", &[], &[]).await;
     crate::portal::touch(st, ctx, n.doc.customer_id).await;
-    Ok(())
 }
 
 /// A draft is dropped; a delivered note is undone (its goods count as never having left) only while
@@ -1703,18 +1865,42 @@ pub async fn cancel(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> 
     match n.status.as_str() {
         "draft" => {}
         "delivered" => {
-            if let Some(d) = n.date() {
-                crate::items::ensure_after_locked(st, ctx, d).await?;
+            let day = n.date().unwrap_or_else(invoices::today);
+            crate::items::ensure_after_locked(st, ctx, day).await?;
+            // Invoices bill the earliest deliveries first and take their batches and serials (`delivered_units`):
+            // every unit of this note must still wait for an invoice, its lines on one order line counted together.
+            let waiting = b.waiting(true);
+            let billed = n
+                .doc
+                .lines
+                .iter()
+                .enumerate()
+                .any(|(i, l)| !waiting.iter().any(|w| w.1 == n.id && w.2 == i && w.3 == l.quantity));
+            if billed {
+                return Err(AppError::conflict(
+                    "invoiced",
+                    "Goods of this note are invoiced: issue a credit note for returns",
+                ));
             }
-            for (i, l) in n.doc.lines.iter().enumerate() {
-                let t = b.tally(n.key(i, l));
-                if t.delivered - l.quantity < t.invoiced + t.drafted {
-                    return Err(AppError::conflict(
-                        "invoiced",
-                        "Goods of this note are invoiced: issue a credit note for returns",
-                    ));
-                }
-            }
+            // Its units come back: under the lot lock, no serial of it may be in stock again meanwhile.
+            let mut lots: Vec<Vec<LotLine>> = n.doc.lines.iter().map(|l| l.lots.clone()).collect();
+            let wants = n
+                .doc
+                .lines
+                .iter()
+                .zip(lots.iter_mut())
+                .enumerate()
+                .filter_map(|(i, (l, lots))| {
+                    Some(crate::lots::Want {
+                        item_id: l.item_id?,
+                        quantity: l.quantity,
+                        lots,
+                        field: format!("lines.{i}.lots"),
+                    })
+                })
+                .collect();
+            let location = n.doc.location_id.unwrap_or_default();
+            crate::lots::resolve(st, ctx, &mut tx, location, day, wants, true).await?;
         }
         s => return Err(AppError::conflict("status", format!("Not possible while it is {s}"))),
     }
@@ -1825,8 +2011,12 @@ async fn create_note(
     ctx.require(Role::Accountant)?;
     cf::check(&st, &ctx, "delivery_note", None, &mut req.custom_fields).await?;
     let doc = checked_note(&st, &ctx, &req, None, Some(ctx.auth.user_id)).await?;
-    let id = insert_note(&st, &ctx, doc, None).await?;
-    Ok((StatusCode::CREATED, Json(note_out(&st, &ctx, id).await?)).into_response())
+    let mut n = new_note(doc, None);
+    let mut tx = ctx.begin(&st.db).await?;
+    insert_note(&mut tx, &ctx, &mut n).await?;
+    tx.commit().await?;
+    note_created(&st, &ctx, &n).await;
+    Ok((StatusCode::CREATED, Json(note_out(&st, &ctx, n.id).await?)).into_response())
 }
 
 async fn read_note(
@@ -2000,19 +2190,20 @@ async fn proof_file(
 
 /// A draft invoice of a delivered note's goods not yet invoiced: an order's note bills its order (every
 /// delivery of it); a standalone note its own lines at the catalogue's prices, dated with its delivery as the
-/// date of supply.
+/// date of supply. A catalogue price is taken in AED only (as the invoice editor does); a reverse-charge item
+/// takes the editor's goods type and its barcode as the GTIN.
 pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
-    let n = load_note(st, ctx, id).await?;
-    if let Some(o) = n.order_id {
+    if let Some(o) = load_note(st, ctx, id).await?.order_id {
         return invoice_order(st, ctx, o).await;
-    }
-    if n.status != "delivered" {
-        return Err(AppError::conflict("status", "Deliver the goods first"));
     }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
     let b = Book::load(st, ctx).await?;
+    let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
+    if n.status != "delivered" {
+        return Err(AppError::conflict("status", "Deliver the goods first"));
+    }
     let items = crate::items::load_items(st, ctx).await?;
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let mut lines = Vec::new();
@@ -2023,6 +2214,7 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
             continue;
         }
         let item = l.item_id.and_then(|id| items.iter().find(|x| x.id == id));
+        let reverse = item.filter(|x| x.data.tax_category == "AE");
         lines.push(Line {
             description: l.description.clone(),
             name: item.map(|x| x.data.name.clone()),
@@ -2030,10 +2222,12 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
             hs_code: item.and_then(|x| x.data.hs_code.clone()),
             quantity: qty,
             unit_code: l.unit_code.clone(),
-            unit_price: item.map(|x| x.data.price).unwrap_or_default(),
+            unit_price: item.filter(|x| x.data.currency == "AED").map(|x| x.data.price).unwrap_or_default(),
             tax_category: item
                 .map_or_else(|| if vat { "S".into() } else { "O".into() }, |x| x.data.tax_category.clone()),
             exemption_code: item.and_then(|x| x.data.exemption_code.clone()),
+            rc_goods_type: reverse.map(|_| "DL8.48.8.2".into()),
+            gtin: reverse.and_then(|x| x.data.barcode.clone()),
             item_id: l.item_id,
             order_line: Some(n.key(i, l)),
             ..Default::default()
@@ -2430,6 +2624,10 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
     };
     let name = |o: &Order| o.customer(&b.customers).map(|c| c.data.name.clone()).unwrap_or_default();
     let view = q.view.unwrap_or_else(|| "open".into());
+    // Deliveries are shown to members who see Inventory too, as the delivery note routes.
+    if view == "uninvoiced" {
+        ctx.need(crate::access::Area::Inventory, false)?;
+    }
     let (sales_cols, note_cols) = (custom("sales"), custom("delivery"));
     let (rows, header, total): (Vec<Value>, Vec<(&str, &str)>, Decimal) = match view.as_str() {
         "open" => {

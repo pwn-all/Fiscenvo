@@ -485,10 +485,12 @@ type Line = {
   gtin?: string;                   // required for AE (Peppol scheme 0160)
   purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue
   order_line?: { id: string; line: number }; // the sales order line (or standalone delivery note line) it bills:
-                                   // goods billed so left stock on their delivery note; checked on issue, when the line
-                                   // takes the batches, serials and kit components that left (SALES-ORDERS.md)
+                                   // goods billed so left stock on their delivery note; checked on issue (the same
+                                   // item_id), when the line takes the batches, serials and kit components that left
+                                   // (SALES-ORDERS.md)
   deposit_id?: string;             // deducts the advance of this issued deposit invoice: quantity −1 (the only negative
-                                   // quantity), the advance as unit_price, in the deposit's tax category
+                                   // quantity), the advance as unit_price, in the deposit's tax category, no discount
+  deposit_rate?: string;           // read-only: that deposit's exchange rate, set on issue (2400 leaves at it)
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;

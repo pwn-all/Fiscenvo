@@ -657,6 +657,8 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         ("quote", _) => ("Quotation", "عرض سعر"),
         ("sales_order", _) => ("Sales Order", "أمر بيع"),
         ("delivery_note", _) => ("Delivery Note", "إشعار تسليم"),
+        // An advance with no VAT on it (480: not registered, or exempt or out of scope) is no tax invoice.
+        ("invoice", Some("480")) if d.input.deposit => ("Invoice · Advance Payment", "فاتورة · دفعة مقدمة"),
         // A tax invoice for an advance payment (Decree-Law Art. 25(7)): still the words "Tax Invoice" (Art. 59(1)(a)).
         ("invoice", _) if d.input.deposit && d.simplified => {
             ("Simplified Tax Invoice · Advance Payment", "فاتورة ضريبية مبسطة · دفعة مقدمة")
@@ -1085,6 +1087,10 @@ mod tests {
         assert_eq!(title(&debit).0, "Tax Invoice · Debit Note");
         assert_eq!(title(&Doc { simplified: true, ..debit.clone() }).0, "Simplified Tax Invoice · Debit Note");
         assert_eq!(title(&Doc { type_code: Some("480".into()), ..debit.clone() }).0, "Debit Note");
+        let mut advance = doc.clone();
+        advance.input.deposit = true;
+        assert_eq!(title(&advance).0, "Tax Invoice · Advance Payment");
+        assert_eq!(title(&Doc { type_code: Some("480".into()), ..advance }).0, "Invoice · Advance Payment");
         // Executive Regulation Art. 59(9)(d).
         assert_eq!(title(&Doc { kind: "self_billed".into(), ..doc.clone() }).0, "Tax Invoice raised by buyer");
         // A margin-scheme invoice by a disclosed agent renders with its statements.

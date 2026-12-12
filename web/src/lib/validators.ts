@@ -52,6 +52,13 @@ export function isDecimal(v: string, maxDp: number, allowNegative = false): bool
 	return re.test(v.trim());
 }
 
+/** An invoice line's quantity: positive, or negative on a deposit deduction (docs/SALES-ORDERS.md "Deposits"); never zero. */
+export function lineQuantity(v: string | undefined, deduction: boolean): Code {
+	if (!v?.trim()) return 'required';
+	if (!isDecimal(v, 4, deduction)) return 'invalid_decimal';
+	return (deduction ? Number(v) < 0 : Number(v) > 0) ? null : 'out_of_range';
+}
+
 export const isDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
 
 // Field-level helpers returning codes ------------------------------------------------

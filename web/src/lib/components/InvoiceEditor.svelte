@@ -2,11 +2,11 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
-	import { computeTotals, parseDec } from '#lib/calc.ts';
+	import { computeTotals } from '#lib/calc.ts';
 	import { addDays, money, today } from '#lib/format.ts';
 	import { app, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { clean, isDate, isDecimal, type Code } from '#lib/validators.ts';
+	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
 	import {
 		CREDIT_REASONS,
 		DEBIT_REASONS,
@@ -280,8 +280,7 @@
 		inv.lines.forEach((l, i) => {
 			const p = `lines.${i}.`;
 			e[p + 'description'] = l.description.trim() ? null : 'required';
-			// A deposit deduction is a negative line (docs/SALES-ORDERS.md "Deposits").
-			e[p + 'quantity'] = decimal(l.quantity, 4) ?? ((parseDec(l.quantity)!.v > 0n) !== !!l.deposit_id ? null : 'out_of_range');
+			e[p + 'quantity'] = lineQuantity(l.quantity, !!l.deposit_id);
 			e[p + 'unit_price'] = decimal(l.unit_price, 4);
 			e[p + 'discount_percent'] =
 				decimal(l.discount_percent, 4, false) ?? (Number(l.discount_percent ?? 0) > 100 ? 'out_of_range' : null);
