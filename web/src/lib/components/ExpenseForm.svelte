@@ -26,6 +26,7 @@
 	import CountrySelect from './CountrySelect.svelte';
 	import Picker from './Picker.svelte';
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
+	import LinkedFiles from './LinkedFiles.svelte';
 
 	let {
 		cid,
@@ -602,7 +603,12 @@
 	</div>
 </form>
 
+{#if expense?.id}<div class="linked-files"><LinkedFiles {cid} kind="expense" id={expense.id} /></div>{/if}
+
 <style>
+	.linked-files {
+		margin-block-start: var(--s2);
+	}
 	fieldset {
 		border: 0;
 		padding: 0;

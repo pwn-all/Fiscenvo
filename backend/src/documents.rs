@@ -27,6 +27,8 @@ pub struct DocData {
     pub parsed: Option<Value>,
     pub error: Option<String>,
     pub expense_id: Option<Uuid>,
+    /// Sent here from Files ("create an expense from this"): the expense is linked back to that file.
+    pub file_id: Option<Uuid>,
 }
 
 struct Doc {
@@ -42,7 +44,7 @@ fn out(d: &Doc) -> Value {
     json!({
         "id": d.id, "status": d.status, "filename": d.data.filename, "mime": d.mime, "size": d.size,
         "uploaded_by": d.data.uploaded_by, "created_at": rfc3339(d.created_at),
-        "parsed": d.data.parsed, "error": d.data.error, "expense_id": d.data.expense_id,
+        "parsed": d.data.parsed, "error": d.data.error, "expense_id": d.data.expense_id, "file_id": d.data.file_id,
     })
 }
 
@@ -144,13 +146,33 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     e.text("filename", &filename, 1, 200);
     e.finish()?;
     let (bytes, mime) = expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+    let doc =
+        insert(&st, &ctx, DocData { filename, uploaded_by: ctx.auth.name.clone(), ..Default::default() }, &bytes, mime)
+            .await?;
+    Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
+}
+
+/// A copy of a file of Files in the inbox, to be read and turned into an expense linked back to it.
+pub(crate) async fn insert_from_file(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    filename: String,
+    bytes: &[u8],
+    mime: &str,
+    file: Uuid,
+) -> AppResult<Value> {
+    let data = DocData { filename, uploaded_by: ctx.auth.name.clone(), file_id: Some(file), ..Default::default() };
+    Ok(out(&insert(st, ctx, data, bytes, mime).await?))
+}
+
+async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mime: &str) -> AppResult<Doc> {
     let id = Uuid::now_v7();
     let doc = Doc {
         id,
         status: "new".into(),
         mime: mime.into(),
         size: bytes.len() as i32,
-        data: DocData { filename, uploaded_by: ctx.auth.name.clone(), ..Default::default() },
+        data,
         created_at: OffsetDateTime::now_utc(),
     };
     let mut tx = ctx.begin(&st.db).await?;
@@ -159,13 +181,14 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
         .bind(ctx.id)
         .bind(mime)
         .bind(doc.size)
-        .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), &bytes))
+        .bind(crypto::encrypt(&ctx.dek, format!("documents-file:{id}").as_bytes(), bytes))
         .bind(seal_doc(&ctx.dek, "documents", id, &doc.data))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "document.uploaded", json!({ "document_id": id, "mime": mime })).await;
-    Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
+    ctx.audit(&st.db, "document.uploaded", json!({ "document_id": id, "mime": mime, "file_id": doc.data.file_id }))
+        .await;
+    Ok(doc)
 }
 
 pub(crate) async fn read(
@@ -289,6 +312,16 @@ async fn convert(
     doc.data.expense_id = Some(expense.id);
     doc.status = "converted".into();
     save_in(&mut tx, &ctx, &doc).await?;
+    if let Some(file) = doc.data.file_id {
+        let label = format!("{} · {}", expense.data.supplier_name, expense.data.date);
+        crate::files::add_link_in(
+            &mut tx,
+            &ctx,
+            file,
+            crate::files::RecordLink { kind: "expense".into(), id: expense.id, label },
+        )
+        .await?;
+    }
     tx.commit().await?;
     expenses::inserted(&st, &ctx, &expense).await;
     ctx.audit(&st.db, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await;

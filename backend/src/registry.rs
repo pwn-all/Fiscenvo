@@ -75,6 +75,7 @@ const TOOLSETS: &[&[Tool]] = &[
     claims::TOOLS,
     crm::TOOLS,
     contracts::TOOLS,
+    crate::files::TOOLS,
     crate::fx::TOOLS,
     crate::people::TOOLS,
 ];
@@ -162,6 +163,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(contracts::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::files::call(st, ctx, name, input)).await {
         return r;
     }
     if let Some(r) = Box::pin(crate::fx::call(st, ctx, name, input)).await {
@@ -271,6 +275,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::pos::ROTATED,
     crate::marketplaces::ROTATED,
     crate::fx::ROTATED,
+    crate::files::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -322,6 +327,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "bank": bank::automate(st, ctx).await?,
         // Due plugin jobs run with each plugin's own background grant, not this member's key.
         "plugins": crate::plugins::jobs::run_due(st, Some(ctx.id)).await?,
+        // Uploads and signatures that arrived through file links, and reminders of requested documents.
+        "files": crate::files::automate(st, ctx).await?,
         // Customer portals show the books as the steps above left them (payments synced, invoices issued).
         "portal": crate::portal::automate(st, ctx).await?,
         // Suppliers' answers and invoices, then their pages as the steps above left the books.
@@ -400,6 +407,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::pos::routes())
         .merge(crate::marketplaces::routes())
         .merge(crate::fx::routes())
+        .merge(crate::files::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -415,6 +423,7 @@ pub fn public_routes() -> Router<AppState> {
         .merge(crate::plugins::public_routes())
         .merge(crate::payments::public_routes())
         .merge(crate::recruit::public_routes())
+        .merge(crate::files::links::public_routes())
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@
 		});
 	});
 
-	const icons: Record<TrashType, IconName> = { customer: 'users', invoice: 'file', expense: 'receipt', document: 'upload' };
+	const icons: Record<TrashType, IconName> = { customer: 'users', invoice: 'file', expense: 'receipt', document: 'upload', file: 'file', folder: 'folder' };
 	const daysLeft = (purge: string) => Math.max(0, Math.ceil((new Date(purge).getTime() - Date.now()) / 86_400_000));
 
 	async function restore(it: TrashItem) {

@@ -20,6 +20,7 @@ Each module documents its own endpoints and behaviour:
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | Time and attendance: schedules, calendar exceptions, clocking, corrections, leave and balances, monthly timesheets, payroll suggestions, reports | [ATTENDANCE.md](ATTENDANCE.md#api) (`/attendance/me`, `/attendance/me/{punch,requests,leave}`, `/attendance/{settings,people/:id,holidays,team,shifts,leave,timesheets,report}`, `POST /payroll/runs/:id/attendance`) |
+| Files: folders with access and retention, versions, links to records, search, shares, signature and document requests (`/files`, `/files/folders`, `/files/links`, `/files/requests`, `/files/attachments`; public `/api/file-links/:id`) | [FILES.md](FILES.md#api) |
 | Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), attendance reminders and requests, employee documents expiring or to approve (`hr_documents`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
@@ -51,7 +52,9 @@ Each module documents its own endpoints and behaviour:
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
 reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
 portals (`supplier_portal: {answers, invoices, refreshed}`: answers written into orders, invoices moved into the
-purchases inbox, [SUPPLIERS.md](SUPPLIERS.md)), plus the company's due plugin jobs (each with its plugin's own background grant;
+purchases inbox, [SUPPLIERS.md](SUPPLIERS.md)), uploads and signatures that arrived through file links and reminders
+of requested documents (`files: {absorbed, reminded}`, [FILES.md](FILES.md)), plus the company's due plugin jobs (each
+with its plugin's own background grant;
 the answer's `plugins` counts those run, not those deferred behind a busy plugin) and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)), the autonomous assistant on ([OUTREACH.md](OUTREACH.md)) or a
@@ -306,7 +309,7 @@ The same applies everywhere else, for both:
 
 An owner or admin can lower a viewer's, accountant's or admin's access to each functional area below
 what their role allows (FTA checklist 2.12; [SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
-Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `accounting`, `tax`,
+Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `files`, `bank`, `accounting`, `tax`,
 `people`, `payroll`, `attendance`, `reports`, `settings`, `team`. Levels: `full` (the role's own access), `view`,
 `none`, and for an accountant's or a viewer's `payroll` also `totals`.
 
@@ -327,10 +330,11 @@ Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `bank`, `acc
   at a location); the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
-  the kind's area; `/projects` needs `projects`, `sales` and `purchases` (`/projects/:id/invoice` `sales`,
-  `projects`, `purchases`), time entries, the timer and the timesheet `projects` only; `/people` and
-  `/recruitment` need `people` (owner and admin roles only, like payroll), except `/people/me`
-  (self-service, the caller's own record only), which needs no area. `GET /members` (the
+  the kind's area; `/files` needs `files` (each folder can narrow it to an area or to named members,
+  [FILES.md](FILES.md#access); `/files/:id/expense` also `purchases`); `/projects` needs `projects`, `sales` and
+  `purchases` (`/projects/:id/invoice` `sales`, `projects`, `purchases`), time entries, the timer and the timesheet
+  `projects` only; `/people` and `/recruitment` need `people` (owner and admin roles only, like payroll), except
+  `/people/me` (self-service, the caller's own record only), which needs no area. `GET /members` (the
   names for pickers) stays readable, as `{user_id, name}` only without the `team` area; invitations,
   revocations, the audit log and the access editor are the `team` area. Plugin buttons and widgets
   (`/plugins/actions`, `/plugins/widgets`, `/plugins/:id/actions/:action`) stay open: the plugin runs with
@@ -1142,13 +1146,13 @@ a passing check of the stored key clears `key_alert`. Limited to 30 checks per c
 
 ## Trash (mandatory recycle bin)
 
-Deleting a customer, a draft invoice, an expense, a document or a CRM record (deal, note, task,
-contract) **moves it to the trash**. It can be
+Deleting a customer, a draft invoice, an expense, a document, a CRM record (deal, note, task,
+contract) or a file or an empty folder of Files **moves it to the trash**. It can be
 restored for 30 days; after that it is purged automatically (hourly job). There is no "delete forever":
 the 30 days always apply. Trashed records disappear from lists, reports and tax figures.
 
 ```ts
-type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal" | "note" | "task" | "contract";
+type TrashItem = { type: "customer" | "invoice" | "expense" | "document" | "deal" | "note" | "task" | "contract" | "file" | "folder";
                    id: string; label: string;
                    deleted_at: string; deleted_by: string | null;
                    purge_at: string | null;   // null: a voided booked record, never purged
@@ -1174,7 +1178,11 @@ which applies to a company, so voided records are kept as long as the company's 
 | Method | Path | Response |
 | ------ | ---- | -------- |
 | GET | `/api/companies/:cid/trash` | `TrashItem[]` newest first |
-| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it) |
+| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it; `409 folder_in_trash` for a file or folder whose folder is in the trash) |
+
+Files and folders of Files are listed and restored only where the member may see them (folder access,
+[FILES.md](FILES.md#access)); a file kept by its folder's retention cannot be deleted in the first place
+(`409 retention`).
 
 A record purged from the trash takes its amendment history with it.
 
@@ -1207,6 +1215,7 @@ type DocumentItem = {
   parsed?: { suggestion: Partial<ExpenseInput>; confidence: "high" | "medium" | "low"; notes?: string; at: string };
   error?: string;           // last parse error
   expense_id?: string;      // set when converted
+  file_id?: string;         // sent from Files ("create expense"): the expense is linked back to that file
 };
 ```
 

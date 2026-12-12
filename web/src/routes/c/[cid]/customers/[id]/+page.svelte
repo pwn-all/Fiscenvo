@@ -19,6 +19,7 @@
 	import CallPanel from '#lib/components/CallPanel.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import History from '#lib/components/History.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
 
 	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls' | 'portal';
@@ -340,6 +341,7 @@
 				</section>
 			{/if}
 		{/if}
+		<LinkedFiles {cid} kind="customer" id={customer.id} />
 		<History {cid} kind="customers" id={customer.id} />
 	{/if}
 </div>

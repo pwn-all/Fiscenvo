@@ -2,7 +2,7 @@
 import type { FilingNotice } from './types.ts';
 
 /** A notice the user can dismiss; `key` identifies it for dismissal (defaults to code + date). */
-export type Notice = FilingNotice & { href?: string; key?: string; tone?: 'warn' | 'danger' | 'info'; n?: number; cta?: string };
+export type Notice = FilingNotice & { href?: string; key?: string; tone?: 'warn' | 'danger' | 'info'; n?: number; cta?: string; title?: string };
 
 /** Calendar date `months` after `ymd`, clamped to the month's last day (31 Mar + 3 months = 30 Jun). */
 export function addMonths(ymd: string, months: number): string {

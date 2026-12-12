@@ -11,6 +11,7 @@
 	import { dataUrl, type Contract } from '#lib/crm.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import LinkedFiles from './LinkedFiles.svelte';
 
 	let {
 		cid,
@@ -321,7 +322,12 @@
 	{/if}
 </form>
 
+{#if contract?.id}<div class="linked-files"><LinkedFiles {cid} kind="contract" id={contract.id} /></div>{/if}
+
 <style>
+	.linked-files {
+		margin-block-start: var(--s2);
+	}
 	.plain {
 		border: 0;
 		padding: 0;

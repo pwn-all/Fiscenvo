@@ -1078,6 +1078,12 @@ async fn notifications(
             if ctx.reaches(Area::Sales, false) { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
         // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
+        // Documents requested from this member, and their own requests and signatures (files/links.rs).
+        let files = crate::files::links::notices(&st, &ctx).await?;
+        match body["notices"].as_array_mut() {
+            Some(list) => list.extend(files),
+            None => body["notices"] = json!(files),
+        }
     }
     Ok(Json(body))
 }

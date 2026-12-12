@@ -16,6 +16,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
 	import History from '#lib/components/History.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import type { Provider } from '#lib/plugins.ts';
@@ -566,6 +567,7 @@
 						</section>
 						{/if}
 				{/if}
+				<LinkedFiles {cid} kind="invoice" id={inv.id} />
 				<History {cid} kind="invoices" id={inv.id} />
 			</aside>
 		</div>

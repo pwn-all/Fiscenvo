@@ -646,7 +646,7 @@ export type AiSettings = AiSwitch & {
 
 // Phase 3: trash, document inbox, import/export ---------------------------------------------------
 
-export type TrashType = 'customer' | 'invoice' | 'expense' | 'document';
+export type TrashType = 'customer' | 'invoice' | 'expense' | 'document' | 'file' | 'folder';
 export type TrashItem = {
 	type: TrashType;
 	id: string;

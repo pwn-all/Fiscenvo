@@ -39,6 +39,9 @@
 		try {
 			items = await get<DocumentItem[]>(`/api/companies/${id}/documents`);
 			loadThumbs(items);
+			// Sent here from Files ("create an expense"): open it for review.
+			const want = items.find((d) => d.id === page.url.searchParams.get('review'));
+			if (want) review(want);
 		} catch (e) {
 			error = errorText(e);
 		}

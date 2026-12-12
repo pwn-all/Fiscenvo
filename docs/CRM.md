@@ -102,9 +102,12 @@ A bell next to the avatar (top right, also on phones) lists what needs the membe
   dismissed on this device (the tax page shares the dismissals); it comes back at its next stage;
 - for members with the sales area, delivery notes with goods not yet invoiced (`to_invoice: { count,
   overdue }`), critical once past the 14-day tax invoice deadline (Decree-Law Art. 67(1),
-  [SALES-ORDERS.md](SALES-ORDERS.md#vat-the-14-day-invoice-deadline)).
+  [SALES-ORDERS.md](SALES-ORDERS.md#vat-the-14-day-invoice-deadline));
 - time and attendance ([ATTENDANCE.md](ATTENDANCE.md#notification-bell)): the member's own forgotten or
-  overdue clock-out, and for owners and admins the edit and leave requests waiting for them.
+  overdue clock-out, and for owners and admins the edit and leave requests waiting for them;
+- documents requested from the member, each with its upload link (warning, critical once overdue), and,
+  for the member who asked, their overdue requests (critical) and the requests and signatures answered in
+  the last 7 days (info) ([FILES.md](FILES.md#request-a-document)).
 
 Every item has a severity, shown as a badge with an icon and a word, and the list is sorted by it, then by
 time (the most overdue first; a date counts from the end of its day):
@@ -251,7 +254,9 @@ input (`422 due_at: invalid_date`); an edit sends the whole task, and one withou
 `GET /filings`, the `low_stock` count of the dashboard and the `expiring` count of batches (both 0 without access to
 Inventory; heavier, so the app asks only on navigation), plus `hr_documents: {expiring, pending}` for owners and
 admins who reach People ([PEOPLE.md](PEOPLE.md#expiry-reminders)).
-Viewer and above (employees and cashiers get `403`); a read API token sees the token owner's tasks.
+Every member reaches it. Employees and cashiers get only their own items: the clock-out reminder of time
+and attendance and documents requested from them, never CRM tasks or company notices; a read API token sees
+the token owner's tasks.
 
 ## AI tools (in-app assistant and MCP)
 

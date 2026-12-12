@@ -1,0 +1,701 @@
+//! Files (docs/FILES.md): folders with access per area and per member, uploads checked for size and type, versions,
+//! links to records shown on the records, search, retention blocking deletion, the trash, share links (expiry,
+//! password, revocation), signature requests and their audit trail, document requests with reminders and the
+//! bell, the inbox path to an expense, the view of other modules' files, and the assistant's tools.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test files` (skipped when unset).
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine;
+use common::*;
+use fiscenvo::{AppState, app, crypto};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PW: &str = "correct horse battery staple";
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+    4, 0, 0, 0, 0xB5, 0x1C, 0x0C, 0x02, 0, 0, 0, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0x60, 0, 0, 0,
+    0x06, 0, 0x02, 0x30, 0x81, 0xD0, 0x2F, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// A public link from its URL: id, key, and the proof the page sends.
+struct Link {
+    id: String,
+    key: [u8; 32],
+    proof: String,
+}
+
+fn link_of(url: &str) -> Link {
+    let (path, fragment) = url.split_once('#').unwrap();
+    assert!(path.starts_with("https://books.test/f/"), "{url}");
+    let key: [u8; 32] = crypto::b64u_decode(fragment).unwrap().try_into().unwrap();
+    Link {
+        id: path.rsplit('/').next().unwrap().to_string(),
+        key,
+        proof: crypto::b64u(&fiscenvo::files::links::proof(&key)),
+    }
+}
+
+/// A visitor's request to a public link endpoint (no session).
+async fn public(
+    b: &mut Browser,
+    method: &str,
+    path: &str,
+    proof: &str,
+    password: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("user-agent", "Visitor/1.0")
+        .header("x-forwarded-for", &b.ip)
+        .header("x-link-proof", proof);
+    if let Some(p) = password {
+        req = req.header("x-link-password", p);
+    }
+    b.send(req.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap()).await
+}
+
+/// What the visitor's browser sends: AES-256-GCM with the link key.
+fn seal(l: &Link, aad: &str, plain: &[u8]) -> Value {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let nonce: [u8; 12] = crypto::random_bytes();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &l.key).unwrap());
+    let mut buf = plain.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad.as_bytes()), &mut buf).unwrap();
+    json!({ "nonce": crypto::b64u(&nonce), "data": crypto::b64u(&buf) })
+}
+
+fn open(l: &Link, aad: &str, body: &Value) -> Vec<u8> {
+    let b = |k: &str| crypto::b64u_decode(body[k].as_str().unwrap()).unwrap();
+    fiscenvo::files::links::open(&l.key, &b("nonce"), aad, &b("data")).expect("opens with the link key")
+}
+
+async fn bytes(b: &Browser, path: &str) -> (StatusCode, Vec<u8>) {
+    let res = b.app.clone().oneshot(b.request("GET", path, "", true)).await.unwrap();
+    let status = res.status();
+    (status, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+fn names(list: &Value) -> Vec<String> {
+    let mut out: Vec<String> =
+        list.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap_or_default().to_string()).collect();
+    out.sort();
+    out
+}
+
+fn sid(v: &Value) -> String {
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn files_workspace() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("files-{run}@falcon.ae");
+    ceo.register("Aisha", &ceo_email, PW).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let at = |p: &str| format!("{base}/{p}");
+    let mut people = Vec::new();
+    for (name, role) in [("Omar", "accountant"), ("Vera", "viewer")] {
+        let email = format!("{}-files-{run}@falcon.ae", name.to_lowercase());
+        let invite = ceo.ok("POST", &at("invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, PW).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        people.push(b);
+    }
+    let [mut omar, mut vera] = people.try_into().ok().unwrap();
+    let members = ceo.ok("GET", &at("members"), None).await;
+    let uid = |name: &str| {
+        members["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (ceo_id, omar_id) = (uid("Aisha"), uid("Omar"));
+
+    // --- Folders: access per area and per member, set by owners and admins --------------------------------
+    let finance =
+        sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "Finance", "retention_years": 5 }))).await);
+    let hr = sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "HR", "area": "payroll" }))).await);
+    let board = sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "Board", "members": [ceo_id] }))).await);
+    let (status, _) =
+        omar.call("POST", &at("files/folders"), Some(json!({ "name": "Secret", "members": [omar_id] }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "access rules are an owner's or an admin's");
+    let receipts =
+        omar.ok("POST", &at("files/folders"), Some(json!({ "name": "Receipts", "parent_id": finance }))).await;
+    assert_eq!((receipts["path"].as_str(), receipts["keep_years"].as_i64()), (Some("Finance / Receipts"), Some(5)));
+    let receipts = sid(&receipts);
+    assert_eq!(names(&ceo.ok("GET", &at("files/folders"), None).await), ["Board", "Finance", "HR", "Receipts"]);
+    assert_eq!(
+        names(&omar.ok("GET", &at("files/folders"), None).await),
+        ["Finance", "Receipts"],
+        "payroll is closed to an accountant's role, Board names only the owner"
+    );
+    assert_eq!(omar.call("GET", &format!("{}?folder={hr}", at("files")), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(names(&vera.ok("GET", &at("files/folders"), None).await), ["Finance", "Receipts"]);
+    let (status, _) = ceo
+        .call(
+            "PUT",
+            &at(&format!("files/folders/{finance}")),
+            Some(json!({ "name": "Finance", "parent_id": receipts, "retention_years": 5 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a folder cannot move into itself");
+
+    // --- Uploads: size and type checked from the bytes, stored encrypted ----------------------------------
+    let csv = b"date;amount\n2026-12-01;100\n";
+    let upload = |folder: &str, name: &str, bytes: &[u8], mime: &str| json!({ "folder_id": folder, "filename": name, "file": data_url(mime, bytes), "tags": ["Rates", "rates", " 2026 "] });
+    let rates = omar.ok("POST", &at("files"), Some(upload(&finance, "C:\\exports\\rates.csv", csv, "text/csv"))).await;
+    assert_eq!(
+        (rates["name"].as_str(), rates["mime"].as_str(), rates["tags"].clone(), rates["keep_until"].is_string()),
+        (Some("rates.csv"), Some("text/csv"), json!(["Rates", "2026"]), true)
+    );
+    let rates_id = sid(&rates);
+    for (name, bytes, code) in [
+        ("page.html", b"<html><script>x</script>".as_slice(), "file_type"),
+        ("invoice.pdf", b"MZ\x90\x00 an executable".as_slice(), "file_type"),
+        ("offer.docx", b"PK\x03\x04 not a word file".as_slice(), "file_type"),
+    ] {
+        let (status, err) =
+            omar.call("POST", &at("files"), Some(upload(&finance, name, bytes, "application/pdf"))).await;
+        assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{name}");
+    }
+    let big = vec![b'a'; 5 * 1024 * 1024 + 1];
+    let (status, err) = omar.call("POST", &at("files"), Some(upload(&finance, "big.txt", &big, "text/plain"))).await;
+    assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("file_too_large")));
+    assert_eq!(
+        vera.call("POST", &at("files"), Some(upload(&finance, "v.csv", csv, "text/csv"))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _) = omar.call("POST", &at("files"), Some(upload(&hr, "hr.csv", csv, "text/csv"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a folder the member cannot see does not exist for them");
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT file_enc FROM file_versions WHERE file_id = $1")
+        .bind(Uuid::parse_str(&rates_id).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!enc.windows(11).any(|w| w == b"date;amount"), "the file is encrypted at rest");
+    assert_eq!(bytes(&vera, &at(&format!("files/{rates_id}/content"))).await, (StatusCode::OK, csv.to_vec()));
+    // A member whose files access is view only reads but does not upload.
+    ceo.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": { "files": "view" } }))).await;
+    let (status, err) = omar.call("POST", &at("files"), Some(upload(&finance, "x.csv", csv, "text/csv"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    assert_eq!(omar.call("GET", &at("files/folders"), None).await.0, StatusCode::OK);
+    ceo.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": {} }))).await;
+
+    // --- Versions: a replacement keeps the history ------------------------------------------------------------
+    let csv2 = b"date;amount\n2026-12-01;100\n2026-12-02;250\n";
+    let v2 = omar
+        .ok(
+            "POST",
+            &at(&format!("files/{rates_id}/versions")),
+            Some(json!({ "filename": "rates-v2.csv", "file": data_url("text/csv", csv2) })),
+        )
+        .await;
+    assert_eq!((v2["versions"].as_i64(), v2["name"].as_str()), (Some(2), Some("rates.csv")));
+    let history = v2["history"].as_array().unwrap();
+    assert_eq!(
+        (history[0]["filename"].as_str(), history[1]["filename"].as_str()),
+        (Some("rates-v2.csv"), Some("rates.csv"))
+    );
+    assert_eq!(bytes(&omar, &at(&format!("files/{rates_id}/content"))).await.1, csv2.to_vec());
+    let first = history[1]["id"].as_str().unwrap();
+    assert_eq!(bytes(&omar, &at(&format!("files/{rates_id}/content?version={first}"))).await.1, csv.to_vec());
+
+    // --- Links to records, shown on the record; search by name, tag, linked record and date ------------------
+    let oasis = sid(
+        &ceo.ok(
+            "POST",
+            &at("customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await,
+    );
+    let offer = omar
+        .ok(
+            "POST",
+            &at("files"),
+            Some(json!({ "filename": "offer.png", "file": data_url("image/png", PNG), "date": "2026-11-03", "tags": ["offer"],
+                         "links": [{ "kind": "customer", "id": oasis }] })),
+        )
+        .await;
+    let offer_id = sid(&offer);
+    assert_eq!(offer["links"], json!([{ "kind": "customer", "id": oasis, "label": "Oasis Retail" }]));
+    let (status, err) = omar
+        .call(
+            "PUT",
+            &at(&format!("files/{offer_id}")),
+            Some(json!({ "name": "offer.png", "links": [{ "kind": "invoice", "id": Uuid::now_v7() }] })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["links.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found")));
+    let (status, err) = omar
+        .call(
+            "PUT",
+            &at(&format!("files/{offer_id}")),
+            Some(json!({ "name": "offer.png", "links": [{ "kind": "employee", "id": Uuid::now_v7() }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("area_restricted")),
+        "payroll is not an accountant's"
+    );
+    let on_record = omar.ok("GET", &format!("{}?link=customer:{oasis}", at("files")), None).await;
+    assert_eq!(names(&on_record), ["offer.png"], "the record shows its files");
+    for q in ["q=oasis", "q=OFFER", "tag=Offer", "from=2026-11-01&to=2026-11-30", "link=customer"] {
+        assert_eq!(names(&omar.ok("GET", &format!("{}?{q}", at("files")), None).await), ["offer.png"], "{q}");
+    }
+    assert_eq!(
+        names(&omar.ok("GET", &format!("{}?q=rates", at("files")), None).await),
+        ["rates.csv"],
+        "search spans folders"
+    );
+    assert_eq!(names(&omar.ok("GET", &at("files"), None).await), ["offer.png"], "the top level lists its own files");
+    // A member who cannot see sales keeps an existing customer link but cannot add one.
+    ceo.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": { "sales": "none" } }))).await;
+    let kept = omar
+        .ok(
+            "PUT",
+            &at(&format!("files/{offer_id}")),
+            Some(
+                json!({ "name": "Offer Oasis.png", "tags": ["offer"], "links": [{ "kind": "customer", "id": oasis }] }),
+            ),
+        )
+        .await;
+    assert_eq!(kept["links"][0]["label"], "Oasis Retail");
+    let other = sid(
+        &ceo.ok(
+            "POST",
+            &at("customers"),
+            Some(json!({ "kind": "individual", "name": "Walk-in", "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await,
+    );
+    let (status, err) = omar
+        .call(
+            "PUT",
+            &at(&format!("files/{offer_id}")),
+            Some(json!({ "name": "Offer Oasis.png", "links": [{ "kind": "customer", "id": other }] })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    ceo.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": {} }))).await;
+
+    // --- Retention blocks deletion and moves out of the folder ------------------------------------------------
+    let (status, err) = omar.call("DELETE", &at(&format!("files/{rates_id}")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
+    let (status, err) = omar
+        .call("PUT", &at(&format!("files/{rates_id}")), Some(json!({ "name": "rates.csv", "folder_id": null })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention")));
+    omar.ok("PUT", &at(&format!("files/{rates_id}")), Some(json!({ "name": "rates.csv", "folder_id": receipts })))
+        .await;
+    let (status, err) = omar
+        .call("PUT", &at(&format!("files/folders/{finance}")), Some(json!({ "name": "Finance", "retention_years": 5 })))
+        .await;
+    assert_eq!(
+        (status, err.get("error").cloned()),
+        (StatusCode::OK, None),
+        "renaming with the same rules is fine: {err}"
+    );
+    let (status, _) =
+        omar.call("PUT", &at(&format!("files/folders/{finance}")), Some(json!({ "name": "Finance" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "removing the retention is not an accountant's");
+    sqlx::query("UPDATE files SET created_at = '2019-06-01' WHERE id = $1")
+        .bind(Uuid::parse_str(&rates_id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        omar.call("DELETE", &at(&format!("files/{rates_id}")), None).await.0,
+        StatusCode::NO_CONTENT,
+        "kept 2019 + 5 years"
+    );
+
+    // --- The trash: files and folders, as far as the member may see them --------------------------------------
+    let secret = sid(&ceo
+        .ok(
+            "POST",
+            &at("files"),
+            Some(json!({ "folder_id": board, "filename": "minutes.csv", "file": data_url("text/csv", csv) })),
+        )
+        .await);
+    ceo.ok("DELETE", &at(&format!("files/{secret}")), None).await;
+    let labels = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "file" || i["type"] == "folder")
+            .map(|i| i["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(labels(&omar.ok("GET", &at("trash"), None).await), ["Finance / Receipts / rates.csv"]);
+    assert_eq!(labels(&ceo.ok("GET", &at("trash"), None).await).len(), 2);
+    let (status, err) = ceo.call("DELETE", &at(&format!("files/folders/{finance}")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("folder_not_empty")));
+    ceo.ok("DELETE", &at(&format!("files/folders/{board}")), None).await;
+    let (status, err) = ceo.call("POST", &at(&format!("trash/file/{secret}/restore")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("folder_in_trash")));
+    assert_eq!(omar.call("POST", &at(&format!("trash/folder/{board}/restore")), None).await.0, StatusCode::NOT_FOUND);
+    ceo.ok("POST", &at(&format!("trash/folder/{board}/restore")), None).await;
+    ceo.ok("POST", &at(&format!("trash/file/{secret}/restore")), None).await;
+    assert_eq!(names(&ceo.ok("GET", &format!("{}?folder={board}", at("files")), None).await), ["minutes.csv"]);
+
+    // --- Share links: password, downloads, expiry, revocation --------------------------------------------------
+    let (status, _) =
+        omar.call("POST", &at(&format!("files/{offer_id}/share")), Some(json!({ "password": "short" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let share = omar
+        .ok("POST", &at(&format!("files/{offer_id}/share")), Some(json!({ "days": 7, "password": "harbour-2026" })))
+        .await;
+    let l = link_of(share["url"].as_str().unwrap());
+    let path = format!("/api/file-links/{}", l.id);
+    let mut visitor = Browser::new(&app);
+    assert_eq!(public(&mut visitor, "GET", &path, "nope", None, None).await.0, StatusCode::NOT_FOUND);
+    let (status, err) = public(&mut visitor, "GET", &path, &l.proof, None, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("password_required")));
+    let (status, err) = public(&mut visitor, "GET", &path, &l.proof, Some("wrong one"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("wrong_password")));
+    let (status, page) = public(&mut visitor, "GET", &path, &l.proof, Some("harbour-2026"), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let snapshot: Value = serde_json::from_slice(&open(&l, &format!("files-link:{}", l.id), &page)).unwrap();
+    assert_eq!((snapshot["kind"].as_str(), snapshot["name"].as_str()), (Some("share"), Some("Offer Oasis.png")));
+    let item = snapshot["files"][0]["item"].as_str().unwrap();
+    let (status, sent) =
+        public(&mut visitor, "GET", &format!("{path}/items/{item}"), &l.proof, Some("harbour-2026"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(open(&l, &format!("files-link-item:{}:{item}", l.id), &sent), PNG);
+    let mine = omar.ok("GET", &at(&format!("files/{offer_id}")), None).await;
+    assert_eq!(
+        (mine["public_links"][0]["uses"].as_i64(), mine["public_links"][0]["has_password"].as_bool()),
+        (Some(1), Some(true))
+    );
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT blob FROM file_link_items WHERE id = $1")
+        .bind(Uuid::parse_str(item).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!raw.windows(4).any(|w| w == &PNG[1..5]), "the server stores the shared file encrypted with the link key");
+    sqlx::query("UPDATE file_links SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(Uuid::parse_str(&l.id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(public(&mut visitor, "GET", &path, &l.proof, Some("harbour-2026"), None).await.0, StatusCode::GONE);
+    let (status, err) = omar.call("POST", &at(&format!("files/folders/{receipts}/share")), Some(json!({}))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("folder_empty")),
+        "the trashed rates.csv is not shared"
+    );
+    let folder_share = ceo.ok("POST", &at(&format!("files/folders/{board}/share")), Some(json!({}))).await;
+    let fl = link_of(folder_share["url"].as_str().unwrap());
+    let (status, page) =
+        public(&mut visitor, "GET", &format!("/api/file-links/{}", fl.id), &fl.proof, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: Value = serde_json::from_slice(&open(&fl, &format!("files-link:{}", fl.id), &page)).unwrap();
+    assert_eq!(
+        (snapshot["name"].as_str(), snapshot["files"][0]["name"].as_str()),
+        (Some("Board"), Some("minutes.csv"))
+    );
+    let ids = |list: &Value| {
+        list.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert!(!ids(&omar.ok("GET", &at("files/links"), None).await).contains(&fl.id), "a link of a folder closed to him");
+    assert_eq!(omar.call("DELETE", &at(&format!("files/links/{}", fl.id)), None).await.0, StatusCode::NOT_FOUND);
+    ceo.ok("DELETE", &at(&format!("files/links/{}", fl.id)), None).await;
+    assert_eq!(
+        public(&mut visitor, "GET", &format!("/api/file-links/{}", fl.id), &fl.proof, None, None).await.0,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        vera.call("POST", &at(&format!("files/{offer_id}/share")), Some(json!({}))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // --- A signature: the signer accepts once; a member's next visit stores the signed copy and its trail -------
+    let (status, err) = omar
+        .call(
+            "POST",
+            &at(&format!("files/{offer_id}/signature")),
+            Some(json!({ "name": "Khalid Nasser", "send": true })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["email"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let sign = omar
+        .ok(
+            "POST",
+            &at(&format!("files/{offer_id}/signature")),
+            Some(json!({ "name": "Khalid Nasser", "email": "khalid@oasis.ae", "message": "Please accept our offer", "send": true })),
+        )
+        .await;
+    assert_eq!(sign["emailed"], true);
+    let mail = wait_mail(&inbox, "asks you to read and accept").await;
+    let sl = link_of(sign["url"].as_str().unwrap());
+    assert!(mail.contains(&sl.id), "the email carries the link");
+    let spath = format!("/api/file-links/{}", sl.id);
+    let (_, page) = public(&mut visitor, "GET", &spath, &sl.proof, None, None).await;
+    let snapshot: Value = serde_json::from_slice(&open(&sl, &format!("files-link:{}", sl.id), &page)).unwrap();
+    assert_eq!((snapshot["kind"].as_str(), snapshot["signer"].as_str()), (Some("signature"), Some("Khalid Nasser")));
+    let item = snapshot["files"][0]["item"].as_str().unwrap();
+    let (_, sent) = public(&mut visitor, "GET", &format!("{spath}/items/{item}"), &sl.proof, None, None).await;
+    let doc = open(&sl, &format!("files-link-item:{}:{item}", sl.id), &sent);
+    let hash = crypto::hex(&crypto::sha256(&doc));
+    assert_eq!(snapshot["sha256"].as_str(), Some(hash.as_str()));
+    let answer = json!({ "typed_name": "Khalid A. Nasser", "accepted": true, "sha256": hash });
+    let sealed = seal(&sl, &format!("files-link-answer:{}", sl.id), answer.to_string().as_bytes());
+    let (status, done) =
+        public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed.clone())).await;
+    assert_eq!((status, done["status"].as_str()), (StatusCode::OK, Some("accepted")), "{done}");
+    let (status, err) = public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_signed")));
+    let audited: String = sqlx::query_scalar(
+        "SELECT ip FROM audit_log WHERE company_id = $1 AND action = 'file.signature_accepted' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, visitor.ip);
+    omar.ok("GET", &at("files/links"), None).await; // a member's visit turns the acceptance into a signed copy
+    let signed = omar.ok("GET", &at(&format!("files/{offer_id}")), None).await;
+    let newest = &signed["history"][0];
+    assert_eq!((signed["versions"].as_i64(), newest["mime"].as_str()), (Some(2), Some("application/pdf")));
+    assert_eq!(newest["filename"], "offer (signed).pdf", "named after the version that was signed");
+    let e = &newest["signature"];
+    assert_eq!(
+        (
+            e["typed_name"].as_str(),
+            e["signer"].as_str(),
+            e["ip"].as_str(),
+            e["sha256"].as_str(),
+            e["user_agent"].as_str()
+        ),
+        (
+            Some("Khalid A. Nasser"),
+            Some("Khalid Nasser"),
+            Some(visitor.ip.as_str()),
+            Some(hash.as_str()),
+            Some("Visitor/1.0")
+        )
+    );
+    let copy = bytes(&omar, &at(&format!("files/{offer_id}/content"))).await.1;
+    assert!(copy.starts_with(b"%PDF"), "the signed copy is a PDF: the audit trail, then the document");
+    assert_eq!(
+        signed["public_links"].as_array().unwrap().iter().find(|x| x["kind"] == "signature").unwrap()["status"],
+        "signed"
+    );
+    let plain: Option<String> = sqlx::query_scalar("SELECT answer_ip FROM file_links WHERE id = $1")
+        .bind(Uuid::parse_str(&sl.id).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(plain, None, "the evidence is sealed with the company key once stored");
+    let (status, _) = omar
+        .call("POST", &at("files"), Some(json!({ "filename": "list.csv", "file": data_url("text/csv", csv) })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let list_id = sid(&omar.ok("GET", &format!("{}?q=list.csv", at("files")), None).await[0]);
+    let (status, err) =
+        omar.call("POST", &at(&format!("files/{list_id}/signature")), Some(json!({ "name": "K" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")), "only PDFs and images");
+
+    // --- Requests: a member and a contact are asked; uploads arrive encrypted; reminders; the bell ---------------
+    let tomorrow = (fiscenvo::invoices::today() + time::Duration::days(1)).to_string();
+    let to_omar = ceo
+        .ok(
+            "POST",
+            &at("files/requests"),
+            Some(json!({ "title": "Signed timesheet November", "due_date": tomorrow, "member_id": omar_id, "folder_id": finance, "send": true })),
+        )
+        .await;
+    assert_eq!(to_omar["emailed"], true);
+    let bell = omar.ok("GET", &format!("{}?notices=true", at("notifications")), None).await;
+    let notice = bell["notices"].as_array().unwrap().iter().find(|n| n["code"] == "file_request_due").cloned().unwrap();
+    assert_eq!(
+        (notice["title"].as_str(), notice["href"].as_str()),
+        (Some("Signed timesheet November"), to_omar["url"].as_str())
+    );
+    let (status, err) = ceo
+        .call("POST", &at("files/requests"), Some(json!({ "title": "Licence", "due_date": "2020-01-01", "name": "X" })))
+        .await;
+    assert_eq!((status, err["fields"]["due_date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("in_past")));
+    let to_oasis = ceo
+        .ok(
+            "POST",
+            &at("files/requests"),
+            Some(json!({ "title": "Trade licence 2027", "due_date": tomorrow, "customer_id": oasis, "email": "docs@oasis.ae",
+                         "folder_id": receipts, "send": true })),
+        )
+        .await;
+    wait_mail(&inbox, "Trade licence 2027").await;
+    let mails = || inbox.lock().unwrap().iter().map(|m| decode_mail(m)).filter(|m| m.contains("Reminder:")).count();
+    assert_eq!(mails(), 0);
+    let auto = ceo.ok("POST", &at("automation/run"), None).await;
+    assert_eq!(auto["files"]["reminded"], 2, "{auto}");
+    wait_mail(&inbox, "Reminder: Falcon Trading LLC asks you to upload: Trade licence 2027").await;
+    wait_mail(&inbox, "Reminder: Falcon Trading LLC asks you to upload: Signed timesheet November").await;
+    assert_eq!(ceo.ok("POST", &at("automation/run"), None).await["files"]["reminded"], 0, "at most every three days");
+    let rl = link_of(to_oasis["url"].as_str().unwrap());
+    let rpath = format!("/api/file-links/{}", rl.id);
+    let (_, page) = public(&mut visitor, "GET", &rpath, &rl.proof, None, None).await;
+    let snapshot: Value = serde_json::from_slice(&open(&rl, &format!("files-link:{}", rl.id), &page)).unwrap();
+    assert_eq!(
+        (snapshot["title"].as_str(), snapshot["recipient"].as_str()),
+        (Some("Trade licence 2027"), Some("Oasis Retail"))
+    );
+    let aad = format!("files-link-upload:{}", rl.id);
+    let mut good = b"{\"name\":\"licence.png\"}\n".to_vec();
+    good.extend_from_slice(PNG);
+    let (status, up) =
+        public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, &good))).await;
+    assert_eq!((status, up["uploads"].as_i64()), (StatusCode::OK, Some(1)), "{up}");
+    let bad = b"{\"name\":\"run.exe\"}\nMZ\x90\x00".to_vec();
+    public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, &bad))).await;
+    let stored: Vec<Vec<u8>> = sqlx::query_scalar("SELECT blob FROM file_link_items WHERE link_id = $1 AND incoming")
+        .bind(Uuid::parse_str(&rl.id).unwrap())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(stored.iter().all(|b| !b.windows(9).any(|w| w == b"licence.p")), "uploads are encrypted by the browser");
+    let received = ceo.ok("GET", &format!("{}?folder={receipts}", at("files")), None).await;
+    assert_eq!(names(&received), ["licence.png"], "the junk upload is dropped");
+    assert_eq!(received[0]["links"][0]["id"].as_str(), Some(oasis.as_str()), "linked to the contact asked");
+    assert_eq!(received[0]["uploaded_by"], "Oasis Retail (upload link)");
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'file.request_upload_refused'",
+    )
+    .bind(Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(refused, 1);
+    let mine = ceo.ok("GET", &at("files/links"), None).await;
+    let req = mine.as_array().unwrap().iter().find(|x| x["id"] == to_oasis["id"]).unwrap();
+    assert_eq!((req["status"].as_str(), req["uses"].as_i64()), (Some("received"), Some(2)));
+    sqlx::query("UPDATE file_links SET due_date = current_date - 3 WHERE id = $1")
+        .bind(Uuid::parse_str(to_omar["id"].as_str().unwrap()).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let bell = ceo.ok("GET", &format!("{}?notices=true", at("notifications")), None).await;
+    let codes: Vec<&str> = bell["notices"].as_array().unwrap().iter().filter_map(|n| n["code"].as_str()).collect();
+    assert!(codes.contains(&"file_requests_overdue") && codes.contains(&"file_links_answered"), "{codes:?}");
+    sqlx::query("UPDATE file_links SET uses = 10 WHERE id = $1")
+        .bind(Uuid::parse_str(&rl.id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, err) =
+        public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(seal(&rl, &aad, &good))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("too_many_uploads")));
+
+    // --- From a file to an expense, through the document inbox; other modules' files in view ----------------------
+    let png_file = sid(&omar
+        .ok("POST", &at("files"), Some(json!({ "filename": "dewa.png", "file": data_url("image/png", PNG) })))
+        .await);
+    let doc = omar.ok("POST", &at(&format!("files/{png_file}/expense")), None).await;
+    assert_eq!(doc["file_id"].as_str(), Some(png_file.as_str()));
+    assert_eq!(omar.call("POST", &at(&format!("files/{list_id}/expense")), None).await.1["error"], "file_type");
+    let expense = json!({ "date": "2026-11-20", "supplier_name": "DEWA", "document_number": "DW-9", "description": "Electricity",
+                          "category": "utilities", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard" });
+    let converted =
+        omar.ok("POST", &at(&format!("documents/{}/convert", sid(&doc))), Some(json!({ "expense": expense }))).await;
+    let linked = omar.ok("GET", &at(&format!("files/{png_file}")), None).await;
+    assert_eq!(linked["links"][0]["id"], converted["expense"]["id"], "the expense is linked back to the file");
+    let view = omar.ok("GET", &at("files/attachments"), None).await;
+    let sources: Vec<&str> = view.as_array().unwrap().iter().filter_map(|a| a["source"].as_str()).collect();
+    assert!(sources.contains(&"expense") && sources.contains(&"inbox"), "{sources:?}");
+    let receipt = view.as_array().unwrap().iter().find(|a| a["source"] == "expense").unwrap();
+    assert_eq!(bytes(&omar, receipt["content"].as_str().unwrap()).await, (StatusCode::OK, PNG.to_vec()));
+
+    // --- The assistant's tools through MCP, with the member's access ----------------------------------------------
+    ceo.ok("PUT", &at("ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = omar
+        .ok("POST", &at("tokens"), Some(json!({ "name": "Claude", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let found = mcp(&app, &token, "find_documents", json!({ "query": "dewa" })).await;
+    assert!(found.contains("dewa.png"), "{found}");
+    let invoice = ceo
+        .ok(
+            "POST",
+            &at("invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": oasis, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                         "transaction_flags": "00000000", "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1",
+                         "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })),
+        )
+        .await;
+    let linked = mcp(
+        &app,
+        &token,
+        "link_document",
+        json!({ "file_id": png_file, "kind": "invoice", "record_id": invoice["id"] }),
+    )
+    .await;
+    assert!(linked.contains("\"ok\":true"), "{linked}");
+    let on_invoice = omar.ok("GET", &format!("{}?link=invoice:{}", at("files"), sid(&invoice)), None).await;
+    assert_eq!(names(&on_invoice), ["dewa.png"]);
+    let (status, _) = bearer(&app, &token, "POST", &at(&format!("files/{png_file}/share")), json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a share link needs a full-scope token");
+}
+
+async fn bearer(app: &axum::Router, token: &str, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", random_ip())
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn mcp(app: &axum::Router, token: &str, tool: &str, args: Value) -> String {
+    let rpc =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let (status, v) = bearer(app, token, "POST", "/mcp", rpc).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    v["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}

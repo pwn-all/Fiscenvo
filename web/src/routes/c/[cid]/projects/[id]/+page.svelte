@@ -14,6 +14,7 @@
 	import FxRate from '#lib/components/FxRate.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -231,6 +232,7 @@
 				{/if}
 			</section>
 		</div>
+		<div class="files"><LinkedFiles {cid} kind="project" id={p.id} /></div>
 	{/if}
 </div>
 
@@ -287,6 +289,9 @@
 {/if}
 
 <style>
+	.files {
+		margin-block-start: var(--s2);
+	}
 	.back {
 		display: inline-flex;
 		align-items: center;

@@ -29,6 +29,7 @@ pub mod error;
 pub mod excise;
 pub mod expenses;
 pub mod faf;
+pub mod files;
 pub mod filings;
 pub mod fx;
 pub mod inbound;

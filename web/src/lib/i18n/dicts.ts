@@ -60,6 +60,7 @@ import * as suppliers from './modules/suppliers.ts';
 import * as attendance from './modules/attendance.ts';
 import * as lots from './modules/lots.ts';
 import * as people from './modules/people.ts';
+import * as files from './modules/files.ts';
 
 export const en = {
 	...coreEn,
@@ -120,6 +121,7 @@ export const en = {
 	...attendance.en,
 	...lots.en,
 	...people.en,
+	...files.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -185,4 +187,5 @@ export const ar: Record<Key, string> = {
 	...attendance.ar,
 	...lots.ar,
 	...people.ar,
+	...files.ar,
 };
