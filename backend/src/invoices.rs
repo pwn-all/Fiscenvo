@@ -372,8 +372,18 @@ pub async fn load_any(st: &AppState, ctx: &CompanyCtx, id: Uuid, write: bool) ->
 
 /// A self-billed invoice is our purchase (docs/E-INVOICING.md "Self-billing"): beyond the sales area of its
 /// routes, it needs the purchases area too (`access.rs`).
-fn need_purchases(ctx: &CompanyCtx, kind: &str, write: bool) -> AppResult<()> {
+pub fn need_purchases(ctx: &CompanyCtx, kind: &str, write: bool) -> AppResult<()> {
     if kind == "self_billed" { ctx.need(crate::access::Area::Purchases, write) } else { Ok(()) }
+}
+
+/// `need_purchases` for an invoice by id, trashed or not (trash restore, amendment history).
+pub async fn need_purchases_of(st: &AppState, ctx: &CompanyCtx, id: Uuid, write: bool) -> AppResult<()> {
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM invoices WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    need_purchases(ctx, kind.as_deref().unwrap_or_default(), write)
 }
 
 async fn fetch(st: &AppState, ctx: &CompanyCtx, id: Uuid, self_billed: bool) -> AppResult<Stored> {

@@ -166,6 +166,9 @@ async fn history(
     if !KINDS.contains(&kind.as_str()) {
         return Err(AppError::not_found());
     }
+    if kind == "invoices" {
+        crate::invoices::need_purchases_of(&st, &ctx, id, false).await?;
+    }
     // shortcut: one record's whole history in one answer; page it if records get thousands of edits.
     let rows = sqlx::query(
         "SELECT r.id, r.created_at, r.user_id, r.data, u.name FROM revisions r LEFT JOIN users u ON u.id = r.user_id \

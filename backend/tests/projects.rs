@@ -242,10 +242,25 @@ async fn exempt_projects_and_billing_races() {
     };
     let cost = ceo.ok("POST", &format!("{base}/expenses"), Some(expense(false))).await;
     let refund = ceo.ok("POST", &format!("{base}/expenses"), Some(expense(true))).await;
+    // Goods into a customs warehouse, then their release, which books only the import VAT: the goods count once.
+    let import = |date: &str, net: &str, vat: &str, customs: &str, permit: &str| {
+        json!({ "date": date, "supplier_name": "Shenzhen Parts Ltd", "supplier_country": "CN", "description": "Servers",
+                "category": "cost_of_sales", "currency": "AED", "net_amount": net, "vat_amount": vat,
+                "treatment": "import_goods", "customs": customs, "permit_no": permit, "recoverable_percent": "100",
+                "customs_release": customs != "suspended", "project_id": pid })
+    };
+    ceo.ok("POST", &format!("{base}/expenses"), Some(import("2026-12-08", "1000", "0", "suspended", "BOE-1"))).await;
+    let release = import("2026-12-09", "1050", "52.50", "reverse_charge", "BOE-2");
+    let release = ceo.ok("POST", &format!("{base}/expenses"), Some(release)).await;
+    let figures = ceo.ok("GET", &format!("{base}/projects/{pid}"), None).await["figures"].clone();
+    assert_eq!(
+        (figures["expenses"].as_str(), figures["unbilled_expenses"].as_str()),
+        (Some("1000.00"), Some("1000.00"))
+    );
 
-    // A repeated expense or a supplier credit note is refused, and nothing is left behind.
+    // A repeated expense, a supplier credit note or a release from customs is refused, and nothing is left behind.
     let drafts = async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
-    for ids in [json!([cost["id"], cost["id"]]), json!([refund["id"]])] {
+    for ids in [json!([cost["id"], cost["id"]]), json!([refund["id"]]), json!([release["id"]])] {
         let (status, err) = ceo.call("POST", &invoice_url, Some(json!({ "expense_ids": ids }))).await;
         assert_eq!((status.as_u16(), err["fields"]["expense_ids"].as_str()), (422, Some("invalid")), "{ids}");
     }

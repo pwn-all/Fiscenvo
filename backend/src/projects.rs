@@ -756,7 +756,12 @@ impl Book {
     async fn load(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Self> {
         Ok(Self {
             entries: load_entries(st, ctx, project).await?,
-            expenses: expenses::load_range(st, ctx, None, None).await?,
+            // A release from customs suspension books only import VAT: its goods were counted when they arrived.
+            expenses: expenses::load_range(st, ctx, None, None)
+                .await?
+                .into_iter()
+                .filter(|e| !e.data.customs_release)
+                .collect(),
             billed_expenses: billed_expenses(st, ctx).await?,
             invoices: invoices::load_all(st, ctx).await?,
         })
@@ -888,10 +893,11 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
     let mut costs = Vec::new();
     for eid in &req.expense_ids {
         match all_expenses.iter().find(|e| e.id == *eid) {
-            // A supplier credit note lowers the project's cost but is not re-billed.
+            // A supplier credit note lowers the project's cost but is not re-billed; a customs release adds none.
             Some(e)
                 if e.data.project_id == Some(id)
                     && !e.data.credit_note
+                    && !e.data.customs_release
                     && !billed.contains_key(&e.id)
                     && !costs.iter().any(|c: &&expenses::StoredExpense| c.id == e.id) =>
             {
@@ -1563,7 +1569,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         expenses::load_range(st, ctx, None, None)
                             .await?
                             .iter()
-                            .filter(|e| e.data.project_id == Some(p.id) && !e.data.credit_note && !billed.contains_key(&e.id))
+                            .filter(|e| {
+                                e.data.project_id == Some(p.id)
+                                    && !e.data.credit_note
+                                    && !e.data.customs_release
+                                    && !billed.contains_key(&e.id)
+                            })
                             .map(|e| e.id)
                             .collect()
                     } else {
