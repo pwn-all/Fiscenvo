@@ -92,8 +92,11 @@ A company with exempt supplies says what each purchase is used for ([TAX-FILING.
 | Exempt supplies | Part of the purchase's cost (its expense account, or the asset) |
 | Both (residual) | 1300 with the purchase; at the end of its VAT period the part the period's percentage does not recover moves to **7260 Input VAT not recovered** |
 
-The yearly correction (Executive Regulation Art. 55(9)-(10)) posts the difference between 1300 and 7260 on
-the first day of the next tax year, once the year has ended: more recovery credits 7260, less debits it.
+The yearly correction (Executive Regulation Art. 55(9)-(10)) and the actual-use adjustment (Art. 55(11)) post the
+difference between 1300 and 7260 on the first day of the next tax year (the year's last day after deregistration),
+once the year has ended: more recovery credits 7260, less debits it. Capital assets scheme adjustments (Art. 58) post
+the same way on the day of the return that reports them: the first day of the next tax year, or the disposal date for
+the years left after a sale ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)).
 These entries (source `vat_recovery`, SourceType `General Journal` in the FAF) are derived from the
 purchases, invoices and VAT calendar like every other posting, on both bases, and use the same figures as
 the VAT return; without a VAT calendar they are not made and residual VAT stays in 1300.
@@ -333,9 +336,18 @@ of the financial year of `to`/`as_of` (which default to today).
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
-| POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes and a first disposal |
+| POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes and a first disposal |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked` |
+
+`capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
+first_use?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal? }`. `input_tax` (W) and
+`initial_percent` (X, a whole number) default to the capitalised purchase's (X: 100 or 0 for a purchase used only for
+taxable or only for exempt supplies) and are required for a manual asset; X is also required for a purchase used for
+both;
+`uses.N.year` is 2 to 10 (buildings) or 5, each year once; `disposal` (`taxable`, `exempt`, `non_business`) is required
+once the asset is disposed of. `422` codes under `capital_scheme.*`: `required`, `invalid`, `invalid_date`,
+`out_of_range`, `invalid_decimal`.
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
@@ -372,4 +384,5 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation
   records itself go to the line's account.
 - Residual input VAT that is not recovered goes to one account (7260), not to the cost of each purchase, so a
-  capital asset bought partly for exempt supplies does not carry that VAT in its depreciated cost.
+  capital asset bought partly for exempt supplies does not carry that VAT in its depreciated cost; capital assets
+  scheme adjustments go to 7260 as well, not to the asset.

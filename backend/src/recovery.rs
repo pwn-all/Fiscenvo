@@ -15,15 +15,25 @@
 //!     the residual input tax. From the first tax year commencing after 1 October 2027 (Cabinet Decision No. 149 of
 //!     2026, footnote 39): taxable supplies ÷ all supplies, leaving out supplies of capital assets and reverse-charge
 //!     receipts, rounded the same way;
+//!   - (4)-(5) the tax year also ends on deregistration, on joining or leaving a tax group, or when the FTA says so
+//!     (and Art. 58(13): on a transfer of the business): `Settings.year_ends`;
 //!   - (8) every tax period; (9)-(10) the wash-up over the tax year just ended, in the first period of the next one;
-//!   - (11) the actual-use adjustment above AED 250,000 is not computed: it needs an actual-use method (VATGIT1);
+//!   - (11)-(12) the actual-use adjustment: when the year's recovery at its actual use (measured with one of the
+//!     special methods, VATGIT1 2.4) differs from the wash-up result by more than AED 250,000 (in proportion for a
+//!     shorter year), the difference, in the same period: `Settings.actual_use`;
 //!   - (13)-(18) an FTA-approved alternative method (13-14), or a specified percentage based on the preceding tax
 //!     year (16), which is "without prejudice to Clauses 9, 10 and 11": its wash-up still uses the standard method.
+//! - Executive Regulation Art. 57-58 (Art. 57(1) replaced by Cabinet Decision No. 149 of 2026, Art. 58 by No. 100 of
+//!   2024), the capital assets scheme: a business asset costing AED 5,000,000 or more excluding tax, with a useful
+//!   life of 10 years or more (buildings) or 5 (other assets), is adjusted over 10 or 5 tax years from its first use:
+//!   each year from Year 2, (Q - X) × W / 10 or / 5, in the period of Art. 55(9); after a disposal the remaining
+//!   years count as the disposal's use, in the disposal's period (58(12), (15)). `capital_adjustments`.
 //! - FTA guide VATGIT1 "Input Tax Apportionment" (June 2023): the percentage is a / (a + b) × 100 with a = wholly
 //!   recoverable and b = wholly non-recoverable input tax, blocked input tax left out; 61.50 rounds to 62; the
 //!   wash-up goes in "the adjustments' column in its first VAT return of the following tax year". The FTA "VAT User
 //!   Guide | Returns" (2021) lists "end of year adjustments to the recoverable Tax" for the expenses' adjustment
-//!   column without naming the box: box 9 here (judgement call; box 10 recovers reverse-charge VAT).
+//!   column ("end of year adjustments to the recoverable Tax and/or adjustments under the Capital Assets Scheme") and
+//!   under box 9 asks to "include any required adjustments to the Recoverable Tax under the Adjustment column".
 use std::collections::BTreeSet;
 
 use axum::extract::State;
@@ -31,7 +41,7 @@ use axum::{Json, Router, routing::get};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use time::{Date, Duration, Month};
+use time::{Date, Month};
 
 use crate::AppState;
 use crate::calc::round2;
@@ -43,6 +53,7 @@ use crate::invoices::Stored;
 use crate::ledger::{PostLine, Posting, acct};
 use crate::registry::Rotated;
 use crate::validate::{self as v, Errors, Input};
+use uuid::Uuid;
 
 /// The day after which a tax year starts on the supplies-based percentage (Cabinet Decision No. 149 of 2026).
 fn supplies_basis_after() -> Date {
@@ -57,6 +68,37 @@ pub struct Settings {
     pub exempt_supplies: bool,
     /// An FTA approval to recover residual input tax at another percentage.
     pub special: Option<Special>,
+    /// Tax years that end early (Art. 55(4)-(5), 58(13)).
+    pub year_ends: Vec<YearEnd>,
+    /// The actual use measured for a tax year (Art. 55(11)).
+    pub actual_use: Vec<ActualUse>,
+}
+
+/// Why a tax year ends early: Art. 55(4)(a)-(c), 58(13) and 55(5).
+const YEAR_END_REASONS: [&str; 5] =
+    ["deregistration", "tax_group_joined", "tax_group_left", "business_transfer", "fta"];
+/// The special methods that measure actual use (VATGIT1 chapter 3; the guide requires one of them).
+const ACTUAL_USE_METHODS: [&str; 4] = ["outputs", "transaction_count", "floorspace", "sectoral"];
+/// Art. 55(11).
+const ACTUAL_USE_THRESHOLD: Decimal = Decimal::from_parts(250_000, 0, 0, false, 0);
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct YearEnd {
+    /// The last day of the shortened tax year: the end of a VAT period.
+    pub date: String,
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ActualUse {
+    /// The last day of the tax year measured.
+    pub year_end: String,
+    pub method: String,
+    /// The share of residual input tax actual use recovers, a whole number; `None` with "outputs": taxable supplies
+    /// over all supplies of the year, as the return reports them.
+    pub percent: Option<Decimal>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -91,8 +133,45 @@ impl Settings {
         }
     }
 
-    fn validate(&self) -> AppResult<()> {
+    fn validate(&self, cal: Option<&Calendar>) -> AppResult<()> {
         let mut e = Errors::default();
+        if self.year_ends.len() > 50 || self.actual_use.len() > 50 {
+            e.add(if self.year_ends.len() > 50 { "year_ends" } else { "actual_use" }, "too_many");
+        }
+        let mut seen = BTreeSet::new();
+        for (i, y) in self.year_ends.iter().enumerate() {
+            match v::parse_date(&y.date) {
+                None => e.add(format!("year_ends.{i}.date"), "invalid_date"),
+                // A tax year is made of whole VAT periods.
+                Some(d) if cal.is_some_and(|c| filings::vat_period(c, d).end != d) => {
+                    e.add(format!("year_ends.{i}.date"), "not_period_end")
+                }
+                Some(d) if !seen.insert(d) => e.add(format!("year_ends.{i}.date"), "duplicate"),
+                _ => {}
+            }
+            if !YEAR_END_REASONS.contains(&y.reason.as_str()) {
+                e.add(format!("year_ends.{i}.reason"), "invalid");
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (i, a) in self.actual_use.iter().enumerate() {
+            match v::parse_date(&a.year_end) {
+                None => e.add(format!("actual_use.{i}.year_end"), "invalid_date"),
+                Some(d) if cal.is_some_and(|c| tax_year(self, c, d).1 != d) => {
+                    e.add(format!("actual_use.{i}.year_end"), "not_year_end")
+                }
+                Some(d) if !seen.insert(d) => e.add(format!("actual_use.{i}.year_end"), "duplicate"),
+                _ => {}
+            }
+            if !ACTUAL_USE_METHODS.contains(&a.method.as_str()) {
+                e.add(format!("actual_use.{i}.method"), "invalid");
+            }
+            match a.percent {
+                Some(p) => e.decimal(&format!("actual_use.{i}.percent"), p, Decimal::ZERO, Decimal::ONE_HUNDRED, 0),
+                None if a.method != "outputs" => e.add(format!("actual_use.{i}.percent"), "required"),
+                None => {}
+            }
+        }
         if let Some(s) = &self.special {
             if !KINDS.contains(&s.kind.as_str()) {
                 e.add("special.kind", "invalid");
@@ -119,8 +198,35 @@ impl Settings {
         self.special.as_ref().filter(|s| s.covers(start))
     }
 
-    /// The first VAT period start whose figures differ between `self` and `other` (a changed approval).
-    fn first_change(&self, other: &Settings) -> Option<Date> {
+    /// The tax year ending on `d` ends with deregistration: there is no next one.
+    fn deregistered_on(&self, d: Date) -> bool {
+        self.year_ends.iter().any(|y| y.reason == "deregistration" && v::parse_date(&y.date) == Some(d))
+    }
+
+    /// The first day whose figures or entries differ between `self` and `other`, with the field that moves it.
+    fn first_change(&self, other: &Settings, cal: Option<&Calendar>) -> Option<(Date, &'static str)> {
+        let mut out: Vec<(Date, &'static str)> =
+            self.special_change(other).map(|d| (d, "special.from")).into_iter().collect();
+        let Some(cal) = cal else { return out.into_iter().min() };
+        let both = [(self, other), (other, self)];
+        // A year end moves the tax years after it; one changed by deregistration reports in its own, final, period.
+        for (s, o) in both {
+            for d in s.year_ends.iter().filter(|y| !o.year_ends.contains(y)).filter_map(|y| v::parse_date(&y.date)) {
+                out.push((filings::vat_period(cal, reported_on(s, d)).start, "year_ends"));
+            }
+        }
+        for (s, o) in both {
+            for d in
+                s.actual_use.iter().filter(|a| !o.actual_use.contains(a)).filter_map(|a| v::parse_date(&a.year_end))
+            {
+                out.push((filings::vat_period(cal, reported_on(s, d)).start, "actual_use"));
+            }
+        }
+        out.into_iter().min()
+    }
+
+    /// The first VAT period start whose figures differ between two approvals.
+    fn special_change(&self, other: &Settings) -> Option<Date> {
         let key = |s: &Settings| {
             s.special.as_ref().map(|x| {
                 (x.kind.clone(), x.percent, v::parse_date(&x.from), x.until.as_deref().and_then(v::parse_date))
@@ -171,12 +277,18 @@ async fn put_settings(
 ) -> AppResult<Json<Settings>> {
     ctx.require(Role::Admin)?;
     s.normalize();
-    s.validate()?;
+    let cal = filings::settings(&st.db, ctx.id).await?;
+    if cal.is_none() && !(s.year_ends.is_empty() && s.actual_use.is_empty()) {
+        return Err(AppError::conflict("not_configured", "Set up the tax calendar first"));
+    }
+    s.validate(cal.as_ref())?;
     let before = load(&st, &ctx).await?;
-    // Filed periods and closed books keep the percentage they were filed with.
-    if let (Some(changed), Some(locked)) = (s.first_change(&before), filings::locked_until(&st.db, ctx.id).await?) {
+    // Filed periods and closed books keep the figures they were filed with.
+    if let (Some((changed, field)), Some(locked)) =
+        (s.first_change(&before, cal.as_ref()), filings::locked_until(&st.db, ctx.id).await?)
+    {
         if changed <= locked {
-            return Err(AppError::field("special.from", "period_locked"));
+            return Err(AppError::field(field, "period_locked"));
         }
     }
     let mut tx = ctx.begin(&st.db).await?;
@@ -189,8 +301,13 @@ async fn put_settings(
         .await?;
     tx.commit().await?;
     let special = s.special.as_ref().map(|x| x.kind.as_str());
-    ctx.audit(&st.db, "tax.recovery_updated", json!({ "exempt_supplies": s.exempt_supplies, "special": special }))
-        .await;
+    let counts = (s.year_ends.len(), s.actual_use.len());
+    ctx.audit(
+        &st.db,
+        "tax.recovery_updated",
+        json!({ "exempt_supplies": s.exempt_supplies, "special": special, "year_ends": counts.0, "actual_use": counts.1 }),
+    )
+    .await;
     Ok(Json(s))
 }
 
@@ -209,15 +326,36 @@ pub fn whole_percent(part: Decimal, whole: Decimal) -> Option<Decimal> {
 }
 
 /// The VAT tax year holding `d` (Art. 55(1)-(3)): the calendar year for monthly periods; for quarterly ones the year
-/// ending with the quarter that ends in January, February or March.
-// shortcut: the year ends of Art. 55(4)-(5) (deregistration, joining or leaving a tax group, years the FTA sets) are
-// not modelled; add a year-end override in the recovery settings when a customer needs one.
-pub fn tax_year(cal: &Calendar, d: Date) -> (Date, Date) {
+/// ending with the quarter that ends in January, February or March. A year end of Art. 55(4)-(5) or 58(13) cuts it:
+/// the year ends that day and the next one starts the day after.
+// shortcut: a first tax year that starts on registration is taken as a whole year (the Art. 55(12) threshold is not
+// reduced for it); record an "fta" year end if the FTA set a different one.
+pub fn tax_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
     let end_month =
         if cal.vat_months == 1 { 12 } else { (u8::from(filings::vat_period(cal, d).end.month()) as i32 - 1) % 3 + 1 };
     let index = d.year() * 12 + u8::from(d.month()) as i32 - 1;
     let end_index = index + (end_month - 1 - index).rem_euclid(12);
-    (filings::first_of(end_index - 11), filings::last_of(end_index))
+    let (mut start, mut end) = (filings::first_of(end_index - 11), filings::last_of(end_index));
+    for cut in s.year_ends.iter().filter_map(|y| v::parse_date(&y.date)) {
+        if start <= cut && cut < d {
+            start = cut.next_day().unwrap_or(cut);
+        } else if d <= cut && cut < end {
+            end = cut;
+        }
+    }
+    (start, end)
+}
+
+/// The day the adjustments of the tax year ending `year_end` are reported and booked on: the first day of the next tax
+/// year, whose first VAT period carries them (Art. 55(9), 58(16)); after deregistration there is no next year, so the
+/// year's last day, in the final return.
+fn reported_on(s: &Settings, year_end: Date) -> Date {
+    if s.deregistered_on(year_end) { year_end } else { year_end.next_day().unwrap_or(year_end) }
+}
+
+/// Whole months from `start` to `end`, both included (tax years are made of whole VAT periods).
+fn months(start: Date, end: Date) -> i32 {
+    (end.year() - start.year()) * 12 + u8::from(end.month()) as i32 - u8::from(start.month()) as i32 + 1
 }
 
 /// Input tax of a range, by what it is used for.
@@ -268,12 +406,105 @@ impl std::ops::AddAssign for Supplies {
     }
 }
 
-/// The documents a calculation reads: issued invoices and booked expenses (any dates; documents brought over from
-/// another app are skipped, as in the return), and capital assets sold as `(date, proceeds)`.
+/// The documents a calculation reads: issued invoices and booked expenses (documents brought over from another app are
+/// skipped, as in the return), capital assets sold as `(date, proceeds)`, and the assets under the capital assets
+/// scheme. A return passes the expenses of the tax years it computes only (`filings::vat_inputs`).
 pub struct Docs<'a> {
     pub invoices: Vec<&'a Stored>,
     pub expenses: &'a [StoredExpense],
     pub disposals: &'a [(Date, Decimal)],
+    pub capital: &'a [CapitalAsset],
+}
+
+/// A fixed asset under the capital assets scheme (Art. 57-58), as the register stores it (`ledger::AssetData`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CapitalScheme {
+    /// A building or part of one: adjusted over 10 tax years, other assets over 5 (Art. 58(1)).
+    pub building: bool,
+    /// The day the asset is first used in the business; Year 1 is the tax year holding it (Art. 58(1), (14), (17)).
+    /// Default: the acquisition date.
+    pub first_use: Option<String>,
+    /// W, the input tax on the asset (Art. 58(4)). Default: the capitalised purchase's, blocked tax left out.
+    pub input_tax: Option<Decimal>,
+    /// X, the percentage recovered in Year 1 after its wash-up (Art. 58(5)), recorded in the register. Default for a
+    /// purchase used only for taxable (100) or exempt (0) supplies; one used for both records Year 1's percentage, so
+    /// no return has to read Year 1's purchases again.
+    pub initial_percent: Option<Decimal>,
+    /// What the asset is used for from a year of the scheme on (2 to 10); other years keep the year before's use.
+    pub uses: Vec<CapitalUse>,
+    /// Required once it is disposed of: "taxable", "exempt" or "non_business", what the years left count as
+    /// (Art. 58(12)).
+    pub disposal: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CapitalUse {
+    pub year: u32,
+    /// `expenses::ATTRIBUTIONS`.
+    pub attribution: String,
+}
+
+const DISPOSALS: [&str; 3] = ["taxable", "exempt", "non_business"];
+
+impl CapitalScheme {
+    pub fn intervals(&self) -> u32 {
+        if self.building { 10 } else { 5 }
+    }
+
+    /// Field errors under `capital_scheme.*`; W and X are required without a purchase to take them from (`purchase`:
+    /// its use), X also for a purchase used for both.
+    pub fn validate(&self, e: &mut Errors, acquired: Option<Date>, purchase: Option<&str>, disposed: bool) {
+        if let Some(f) = &self.first_use {
+            match (v::parse_date(f), acquired) {
+                (None, _) => e.add("capital_scheme.first_use", "invalid_date"),
+                (Some(f), Some(a)) if f < a => e.add("capital_scheme.first_use", "out_of_range"),
+                _ => {}
+            }
+        }
+        let max = Decimal::from(1_000_000_000_000_i64);
+        match self.input_tax {
+            Some(w) => e.decimal("capital_scheme.input_tax", w, Decimal::ZERO, max, 2),
+            None if purchase.is_none() => e.add("capital_scheme.input_tax", "required"),
+            None => {}
+        }
+        match self.initial_percent {
+            Some(x) => e.decimal("capital_scheme.initial_percent", x, Decimal::ZERO, Decimal::ONE_HUNDRED, 0),
+            None if !matches!(purchase, Some("taxable" | "exempt")) => {
+                e.add("capital_scheme.initial_percent", "required")
+            }
+            None => {}
+        }
+        let mut years = BTreeSet::new();
+        for (i, u) in self.uses.iter().enumerate() {
+            if !(2..=self.intervals()).contains(&u.year) || !years.insert(u.year) {
+                e.add(format!("capital_scheme.uses.{i}.year"), "out_of_range");
+            }
+            if !crate::expenses::ATTRIBUTIONS.contains(&u.attribution.as_str()) {
+                e.add(format!("capital_scheme.uses.{i}.attribution"), "invalid");
+            }
+        }
+        match self.disposal.as_deref() {
+            None if disposed => e.add("capital_scheme.disposal", "required"),
+            Some(d) if !DISPOSALS.contains(&d) => e.add("capital_scheme.disposal", "invalid"),
+            _ => {}
+        }
+    }
+}
+
+/// An asset under the scheme with what the calculation needs (`ledger::capital`).
+#[derive(Clone, Debug)]
+pub struct CapitalAsset {
+    pub id: Uuid,
+    pub name: String,
+    pub scheme: CapitalScheme,
+    pub first_use: Date,
+    /// W.
+    pub input_tax: Decimal,
+    /// The capitalised purchase's use (`ATTRIBUTIONS`), for an asset from one.
+    pub attribution: Option<String>,
+    pub disposed: Option<Date>,
 }
 
 fn in_range(d: Option<Date>, start: Date, end: Date) -> bool {
@@ -396,7 +627,7 @@ impl Apportionment {
 
 /// The apportionment of the VAT period `[start, end]` (Art. 55(6)-(8)).
 pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Apportionment {
-    let supplies_basis = tax_year(cal, start).0 > supplies_basis_after();
+    let supplies_basis = tax_year(s, cal, start).0 > supplies_basis_after();
     let it = docs.input_tax(start, end);
     let sup = supplies_basis.then(|| docs.supplies(start, end));
     let (method, reference, percent) = match s.special_for(start) {
@@ -420,7 +651,7 @@ pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date)
     }
 }
 
-/// The wash-up of a tax year (Art. 55(9)-(10)).
+/// The wash-up of a tax year (Art. 55(9)-(10)) and its actual-use adjustment (Art. 55(11)-(12)).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Annual {
     pub year_start: String,
@@ -435,6 +666,28 @@ pub struct Annual {
     pub recoverable: Decimal,
     /// `recoverable - recovered`: positive is more input tax, in box 9's adjustment column.
     pub adjustment: Decimal,
+    /// Only when an actual use is recorded for the year.
+    pub actual_use: Option<ActualUseFigures>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ActualUseFigures {
+    pub method: String,
+    /// `None`: "outputs" with no supplies in the year.
+    pub percent: Option<Decimal>,
+    /// Residual input tax recoverable at that percentage.
+    pub recoverable: Decimal,
+    /// AED 250,000, in proportion for a tax year shorter than 12 months (Art. 55(12)).
+    pub threshold: Decimal,
+    /// `recoverable - Annual.recoverable` when it exceeds the threshold either way, else 0.
+    pub adjustment: Decimal,
+}
+
+impl Annual {
+    /// Both adjustments, in box 9's adjustment column of the first return of the next tax year.
+    pub fn total(&self) -> Decimal {
+        self.adjustment + self.actual_use.as_ref().map_or(Decimal::ZERO, |a| a.adjustment)
+    }
 }
 
 /// The VAT periods of `[start, end]`.
@@ -450,16 +703,11 @@ fn periods(cal: &Calendar, start: Date, end: Date) -> Vec<filings::Period> {
     out
 }
 
-/// The wash-up reported in the VAT period starting on `period_start`: `Some` when that period opens a tax year and the
-/// year before it held residual input tax. Periods under an alternative method are left out: the approved method
-/// governs their wash-up too (VATGIT1 2.4: a special method "will be applied for each tax period ... as well as for
-/// the annual wash-up adjustment"), and with one approved percentage there is nothing to wash up.
-pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, period_start: Date) -> Option<Annual> {
-    let year_end = period_start.previous_day()?;
-    let (year_start, end) = tax_year(cal, year_end);
-    if end != year_end {
-        return None;
-    }
+/// The wash-up of the tax year `[year_start, year_end]`, also when there is nothing to wash up. Periods under an
+/// alternative method are left out: the approved method governs their wash-up too (VATGIT1 2.4: a special method "will
+/// be applied for each tax period ... as well as for the annual wash-up adjustment"), and with one approved percentage
+/// there is nothing to wash up; being based on actual use, it needs no actual-use adjustment either.
+fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date, Date)) -> Annual {
     let supplies_basis = year_start > supplies_basis_after();
     let (mut it, mut sup, mut recovered) = (InputTax::default(), Supplies::default(), Decimal::ZERO);
     for p in periods(cal, year_start, year_end) {
@@ -471,14 +719,30 @@ pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, period_start: Date) -> 
         sup += a.supplies.unwrap_or_default();
         recovered += a.recoverable;
     }
-    // Art. 55(9)-(10) compare the year's recovery with the year's percentage: residual tax that nets to nil (a
-    // purchase and its credit note) can still have been recovered at different percentages.
-    if it.residual.is_zero() && recovered.is_zero() {
-        return None;
-    }
     let percent = standard_percent(supplies_basis, &it, &sup);
     let recoverable = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
-    Some(Annual {
+    let actual_use = s.actual_use.iter().find(|a| v::parse_date(&a.year_end) == Some(year_end)).map(|a| {
+        let percent = a.percent.or_else(|| {
+            let x = docs.supplies(year_start, year_end);
+            whole_percent(x.taxable, x.total)
+        });
+        let actual = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
+        let threshold =
+            round2(ACTUAL_USE_THRESHOLD * Decimal::from(months(year_start, year_end).min(12)) / Decimal::from(12));
+        let difference = actual - recoverable;
+        ActualUseFigures {
+            method: a.method.clone(),
+            percent,
+            recoverable: actual,
+            threshold,
+            adjustment: if percent.is_some() && difference.abs() > threshold {
+                difference
+            } else {
+                round2(Decimal::ZERO)
+            },
+        }
+    });
+    Annual {
         year_start: year_start.to_string(),
         year_end: year_end.to_string(),
         basis: if supplies_basis { "supplies" } else { "input_tax" },
@@ -489,27 +753,159 @@ pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, period_start: Date) -> 
         recovered,
         recoverable,
         adjustment: recoverable - recovered,
-    })
+        actual_use,
+    }
 }
 
-/// What a VAT return shows: the period's apportionment and the wash-up it reports.
+/// The wash-up of a tax year, when it held residual input tax: Art. 55(9)-(10) compare the year's recovery with the
+/// year's percentage, so residual tax that nets to nil (a purchase and its credit note) can still need one.
+pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Option<Annual> {
+    Some(year(s, cal, docs, y)).filter(|w| !(w.input_tax.residual.is_zero() && w.recovered.is_zero()))
+}
+
+/// The tax year whose adjustments the VAT period `[start, end]` reports (`reported_on`).
+// shortcut: a single-period tax year that both follows a year end and ends with deregistration reports only the
+// earlier year's wash-up here; enter the other by hand in box 9's adjustment if that ever happens.
+fn year_reported_in(s: &Settings, cal: &Calendar, start: Date, end: Date) -> Option<(Date, Date)> {
+    [start.previous_day(), Some(end)]
+        .into_iter()
+        .flatten()
+        .map(|d| tax_year(s, cal, d))
+        .find(|y| (start..=end).contains(&reported_on(s, y.1)))
+}
+
+/// The percentage residual input tax is finally recovered at for the tax year `y`: an approved alternative method's,
+/// the actual use when its adjustment applies, else the year's wash-up percentage.
+fn year_percent(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Decimal {
+    if let Some(x) = s.special_for(y.0).filter(|x| x.kind == "alternative") {
+        return x.percent;
+    }
+    let w = year(s, cal, docs, y);
+    match &w.actual_use {
+        Some(a) if !a.adjustment.is_zero() => a.percent.unwrap_or_default(),
+        _ => w.percent,
+    }
+}
+
+/// One year of the capital assets scheme for one asset (Art. 58(6)-(12)).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct CapitalAdjustment {
+    pub asset_id: Uuid,
+    pub name: String,
+    /// The year of the scheme (2 to `intervals`) and its tax year.
+    pub year: u32,
+    pub intervals: u32,
+    pub year_start: String,
+    pub year_end: String,
+    /// W, X and Q.
+    pub input_tax: Decimal,
+    pub initial_percent: Decimal,
+    pub percent: Decimal,
+    /// Deemed use of a year left after the asset was disposed of, reported in the disposal's period (Art. 58(12), (15)).
+    pub after_disposal: bool,
+    /// R - Z = W × (Q - X) / intervals: positive is more input tax, in box 9's adjustment column.
+    pub adjustment: Decimal,
+}
+
+/// The years of the scheme of every asset reported on a day `wanted` accepts, each with that day. Only those years'
+/// percentages are worked out: a return reads the purchases of the tax years it reports only.
+pub fn capital_adjustments(
+    s: &Settings,
+    cal: &Calendar,
+    docs: &Docs,
+    wanted: impl Fn(Date) -> bool,
+) -> Vec<(Date, CapitalAdjustment)> {
+    let mut out = Vec::new();
+    for a in docs.capital {
+        let n = a.scheme.intervals();
+        let mut y = tax_year(s, cal, a.first_use);
+        // A purchase used for both records X (validated); one used for one kind of supply recovered 100% or nothing.
+        let x = a.scheme.initial_percent.unwrap_or(if a.attribution.as_deref() == Some("taxable") {
+            Decimal::ONE_HUNDRED
+        } else {
+            Decimal::ZERO
+        });
+        let mut used = a.attribution.clone().unwrap_or_else(|| {
+            (if x == Decimal::ONE_HUNDRED {
+                "taxable"
+            } else if x.is_zero() {
+                "exempt"
+            } else {
+                "residual"
+            })
+            .into()
+        });
+        for k in 2..=n {
+            let Some(next) = y.1.next_day() else { break };
+            y = tax_year(s, cal, next);
+            if let Some(u) = a.scheme.uses.iter().find(|u| u.year == k) {
+                used.clone_from(&u.attribution);
+            }
+            let (how, on, after_disposal) = match (a.disposed, a.scheme.disposal.as_deref()) {
+                (Some(d), Some(how)) if d < y.0 => (how, d, true),
+                _ => (used.as_str(), reported_on(s, y.1), false),
+            };
+            if !wanted(on) {
+                continue;
+            }
+            let q = match how {
+                "taxable" => Decimal::ONE_HUNDRED,
+                "residual" => year_percent(s, cal, docs, y),
+                _ => Decimal::ZERO, // exempt, or not in the course of business
+            };
+            let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
+            out.push((
+                on,
+                CapitalAdjustment {
+                    asset_id: a.id,
+                    name: a.name.clone(),
+                    year: k,
+                    intervals: n,
+                    year_start: y.0.to_string(),
+                    year_end: y.1.to_string(),
+                    input_tax: a.input_tax,
+                    initial_percent: x,
+                    percent: q,
+                    after_disposal,
+                    adjustment,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// What a VAT return shows: the period's apportionment and the adjustments it reports.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Figures {
     #[serde(flatten)]
     pub period: Apportionment,
     pub annual: Option<Annual>,
+    pub capital_assets: Vec<CapitalAdjustment>,
+    /// The wash-up, actual-use and capital assets adjustments together: box 9's computed adjustment.
+    pub adjustment: Decimal,
 }
 
 /// The figures of the return for `[start, end]`, or `None` for a company that apportions nothing (it has not said it
-/// makes exempt supplies and no purchase of the period, nor a wash-up, uses anything but "taxable").
+/// makes exempt supplies, no purchase of the period uses anything but "taxable", and it reports no adjustment).
 pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Option<Figures> {
     let used = s.exempt_supplies || docs.expenses(start, end).any(|e| e.data.attribution != "taxable");
-    let annual = annual(s, cal, docs, start);
-    (used || annual.is_some()).then(|| Figures { period: period(s, cal, docs, start, end), annual })
+    let annual = year_reported_in(s, cal, start, end).and_then(|y| annual(s, cal, docs, y));
+    let capital_assets: Vec<CapitalAdjustment> =
+        capital_adjustments(s, cal, docs, |on| start <= on && on <= end).into_iter().map(|x| x.1).collect();
+    let adjustment = annual.as_ref().map_or(Decimal::ZERO, Annual::total)
+        + capital_assets.iter().map(|c| c.adjustment).sum::<Decimal>();
+    (used || annual.is_some() || !capital_assets.is_empty()).then(|| Figures {
+        period: period(s, cal, docs, start, end),
+        annual,
+        capital_assets,
+        adjustment,
+    })
 }
 
 /// Ledger entries: at the end of each VAT period holding residual input tax, the part not recovered moves from 1300
-/// to 7260 (a cost); on the first day of each tax year after one that has ended, the wash-up difference.
+/// to 7260 (a cost); once a tax year has ended, its wash-up and actual-use adjustments, and the capital assets scheme
+/// adjustments, on the day they are reported on (`reported_on`).
 pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<Posting> {
     let entry = |date: Date, memo: String, amount: Decimal| {
         let (debit, credit) = if amount > Decimal::ZERO {
@@ -542,12 +938,22 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
         if !lost.is_zero() {
             out.push(entry(p.end, format!("Residual input VAT not recovered ({}%)", a.percent), lost));
         }
-        years.insert(tax_year(cal, start).1);
+        years.insert(tax_year(s, cal, start));
     }
-    for year_end in years.into_iter().filter(|e| *e < today) {
-        let next = year_end + Duration::days(1);
-        if let Some(w) = annual(s, cal, docs, next).filter(|w| !w.adjustment.is_zero()) {
-            out.push(entry(next, format!("Input VAT annual adjustment, tax year to {year_end}"), -w.adjustment));
+    for y in years.into_iter().filter(|y| reported_on(s, y.1) <= today) {
+        let Some(w) = annual(s, cal, docs, y) else { continue };
+        let on = reported_on(s, y.1);
+        if !w.adjustment.is_zero() {
+            out.push(entry(on, format!("Input VAT annual adjustment, tax year to {}", y.1), -w.adjustment));
+        }
+        if let Some(a) = w.actual_use.filter(|a| !a.adjustment.is_zero()) {
+            out.push(entry(on, format!("Input VAT actual-use adjustment, tax year to {}", y.1), -a.adjustment));
+        }
+    }
+    for (on, c) in capital_adjustments(s, cal, docs, |on| on <= today) {
+        if !c.adjustment.is_zero() {
+            let memo = format!("Capital assets scheme, {}: year {} of {}", c.name, c.year, c.intervals);
+            out.push(entry(on, memo, -c.adjustment));
         }
     }
     out
@@ -557,6 +963,7 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
 mod tests {
     use super::*;
     use std::str::FromStr;
+    use time::Duration;
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
@@ -592,15 +999,27 @@ mod tests {
     fn tax_years_follow_the_stagger() {
         // Quarters Feb-Apr, May-Jul, Aug-Oct, Nov-Jan: the year ends on 31 January.
         let q = cal(3, "2026-02-01");
-        assert_eq!(tax_year(&q, day("2026-06-15")), (day("2026-02-01"), day("2027-01-31")));
-        assert_eq!(tax_year(&q, day("2027-01-31")), (day("2026-02-01"), day("2027-01-31")));
+        assert_eq!(tax_year(&Settings::default(), &q, day("2026-06-15")), (day("2026-02-01"), day("2027-01-31")));
+        assert_eq!(tax_year(&Settings::default(), &q, day("2027-01-31")), (day("2026-02-01"), day("2027-01-31")));
         // Quarters Mar-May, ...: the one ending in February.
-        assert_eq!(tax_year(&cal(3, "2026-03-01"), day("2026-03-01")), (day("2026-03-01"), day("2027-02-28")));
+        assert_eq!(
+            tax_year(&Settings::default(), &cal(3, "2026-03-01"), day("2026-03-01")),
+            (day("2026-03-01"), day("2027-02-28"))
+        );
         // Calendar quarters end in March.
-        assert_eq!(tax_year(&cal(3, "2026-01-01"), day("2026-02-10")), (day("2025-04-01"), day("2026-03-31")));
-        assert_eq!(tax_year(&cal(3, "2026-01-01"), day("2026-04-01")), (day("2026-04-01"), day("2027-03-31")));
+        assert_eq!(
+            tax_year(&Settings::default(), &cal(3, "2026-01-01"), day("2026-02-10")),
+            (day("2025-04-01"), day("2026-03-31"))
+        );
+        assert_eq!(
+            tax_year(&Settings::default(), &cal(3, "2026-01-01"), day("2026-04-01")),
+            (day("2026-04-01"), day("2027-03-31"))
+        );
         // Monthly: the calendar year.
-        assert_eq!(tax_year(&cal(1, "2026-05-01"), day("2026-05-20")), (day("2026-01-01"), day("2026-12-31")));
+        assert_eq!(
+            tax_year(&Settings::default(), &cal(1, "2026-05-01"), day("2026-05-20")),
+            (day("2026-01-01"), day("2026-12-31"))
+        );
     }
 
     fn expense(date: &str, vat: &str, attribution: &str) -> StoredExpense {
@@ -642,8 +1061,8 @@ mod tests {
                 [expense(day, a, "taxable"), expense(day, b, "exempt"), expense(day, r, "residual")]
             })
             .collect();
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
-        let s = Settings { exempt_supplies: true, special: None };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let s = Settings { exempt_supplies: true, ..Default::default() };
         let got: Vec<(Decimal, Decimal)> = ["2026-04-01", "2026-07-01", "2026-10-01", "2027-01-01"]
             .iter()
             .map(|start| {
@@ -657,8 +1076,10 @@ mod tests {
             got,
             [(d("40"), d("4000000")), (d("50"), d("6000000")), (d("50"), d("4000000")), (d("10"), d("500000"))]
         );
-        assert!(annual(&s, &cal, &docs, day("2027-01-01")).is_none(), "not the first period of a tax year");
-        let w = annual(&s, &cal, &docs, day("2027-04-01")).unwrap();
+        assert!(year_reported_in(&s, &cal, day("2027-01-01"), day("2027-03-31")).is_none(), "not the first period");
+        let fy = (day("2026-04-01"), day("2027-03-31"));
+        assert_eq!(year_reported_in(&s, &cal, day("2027-04-01"), day("2027-06-30")), Some(fy));
+        let w = annual(&s, &cal, &docs, fy).unwrap();
         assert_eq!(
             (w.percent, w.recovered, w.recoverable, w.adjustment),
             (d("33"), d("14500000"), d("11550000"), d("-2950000"))
@@ -694,6 +1115,7 @@ mod tests {
                 from: "2026-04-01".into(),
                 until: None,
             }),
+            ..Default::default()
         };
         let s16 = specified("specified");
         let q1 = period(&s16, &cal, &docs, day("2026-04-01"), day("2026-06-30"));
@@ -701,10 +1123,10 @@ mod tests {
             (q1.method.as_str(), q1.percent, q1.recoverable, q1.reference.as_deref()),
             ("specified", d("30"), d("3000000"), Some("FTA-1"))
         );
-        let w16 = annual(&s16, &cal, &docs, day("2027-04-01")).unwrap();
+        let w16 = annual(&s16, &cal, &docs, fy).unwrap();
         assert_eq!((w16.recovered, w16.recoverable, w16.adjustment), (d("10500000"), d("11550000"), d("1050000")));
         // An alternative method (Art. 55(13)-(14)) governs its periods' wash-up too: nothing left to wash up.
-        assert!(annual(&specified("alternative"), &cal, &docs, day("2027-04-01")).is_none());
+        assert!(annual(&specified("alternative"), &cal, &docs, fy).is_none());
     }
 
     #[test]
@@ -715,11 +1137,11 @@ mod tests {
             expense("2026-04-10", "300", "taxable"),
             expense("2026-04-12", "100", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
         let s = Settings::default();
         let march = period(&s, &cal, &docs, day("2026-03-01"), day("2026-03-31"));
         assert_eq!((march.computed, march.percent, march.recoverable), (false, d("0"), d("0.00")));
-        let w = annual(&s, &cal, &docs, day("2027-01-01")).unwrap();
+        let w = annual(&s, &cal, &docs, (day("2026-01-01"), day("2026-12-31"))).unwrap();
         assert_eq!((w.percent, w.recoverable, w.adjustment), (d("75"), d("75.00"), d("75.00")));
         assert!(for_return(&s, &cal, &docs, day("2026-05-01"), day("2026-05-31")).is_none(), "nothing to apportion");
     }
@@ -731,7 +1153,7 @@ mod tests {
             period(
                 &Settings::default(),
                 &q,
-                &Docs { invoices: vec![], expenses: &[], disposals: &[] },
+                &Docs { invoices: vec![], expenses: &[], disposals: &[], capital: &[] },
                 day(start),
                 day(start) + Duration::days(80),
             )
@@ -798,7 +1220,7 @@ mod tests {
             // A used car sold for 21,000 bought for 10,500: box 1 takes 21,000 less 500 VAT on the margin.
             sale("2028-05-13", "N", "21000", "00100000", Some("10500")),
         ];
-        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[] };
+        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[], capital: &[] };
         let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
         assert_eq!((sup.taxable, sup.total), (d("26500.00"), d("30500.00")));
         assert_eq!(whole_percent(sup.taxable, sup.total), Some(d("87")));
@@ -813,7 +1235,7 @@ mod tests {
         margin.data.treatment = "margin_goods".into();
         margin.data.net_amount = d("100000");
         let expenses = [zero, margin, expense("2026-05-10", "50", "residual"), expense("2026-05-10", "50", "taxable")];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
         let it = docs.input_tax(day("2026-05-01"), day("2026-05-31"));
         assert_eq!((it.residual, it.net), (d("50.00"), d("1000.00")), "only the purchase with VAT");
     }
@@ -832,9 +1254,9 @@ mod tests {
             expense("2026-08-10", "600", "taxable"),
             expense("2026-08-10", "400", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[] };
-        let s = Settings { exempt_supplies: true, special: None };
-        let w = annual(&s, &cal, &docs, day("2027-04-01")).expect("a wash-up");
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        let w = annual(&s, &cal, &docs, (day("2026-04-01"), day("2027-03-31"))).expect("a wash-up");
         assert_eq!((w.input_tax.residual, w.recovered, w.adjustment), (d("0.00"), d("-200.00"), d("200.00")));
     }
 
@@ -849,20 +1271,294 @@ mod tests {
                 from: from.into(),
                 until: until.map(Into::into),
             }),
+            ..Default::default()
         };
         let s = sp("2026-04-01", Some("2027-03-31"), "40");
         assert!(s.special_for(day("2026-01-01")).is_none());
         assert!(s.special_for(day("2026-04-01")).is_some());
         assert!(s.special_for(day("2027-04-01")).is_none());
-        assert_eq!(s.first_change(&s), None);
+        assert_eq!(s.special_change(&s), None);
         let renamed =
             Settings { special: s.special.clone().map(|x| Special { reference: "FTA-2".into(), ..x }), ..s.clone() };
-        assert_eq!(s.first_change(&renamed), None, "a new reference changes no figure");
-        assert_eq!(s.first_change(&sp("2026-04-01", None, "40")), Some(day("2027-04-01")));
-        assert_eq!(s.first_change(&sp("2026-07-01", Some("2027-03-31"), "45")), Some(day("2026-04-01")));
-        assert_eq!(s.first_change(&Settings::default()), Some(day("2026-04-01")));
-        assert!(sp("2026-04-02", None, "40").validate().is_err(), "periods start on the 1st");
-        assert!(sp("2026-04-01", None, "40.5").validate().is_err(), "a whole number");
-        assert!(sp("2026-04-01", Some("2026-03-31"), "40").validate().is_err());
+        assert_eq!(s.special_change(&renamed), None, "a new reference changes no figure");
+        assert_eq!(s.special_change(&sp("2026-04-01", None, "40")), Some(day("2027-04-01")));
+        assert_eq!(s.special_change(&sp("2026-07-01", Some("2027-03-31"), "45")), Some(day("2026-04-01")));
+        assert_eq!(s.special_change(&Settings::default()), Some(day("2026-04-01")));
+        assert!(sp("2026-04-02", None, "40").validate(None).is_err(), "periods start on the 1st");
+        assert!(sp("2026-04-01", None, "40.5").validate(None).is_err(), "a whole number");
+        assert!(sp("2026-04-01", Some("2026-03-31"), "40").validate(None).is_err());
+    }
+
+    fn docs_of<'a>(invoices: &'a [Stored], expenses: &'a [StoredExpense], capital: &'a [CapitalAsset]) -> Docs<'a> {
+        Docs { invoices: invoices.iter().collect(), expenses, disposals: &[], capital }
+    }
+
+    /// VATGIT1 2.4 "Actual use adjustment", continuing Company A: the outputs-based method gives 40M / (40M + 360M) =
+    /// 10% of AED 35M residual input tax = 3.5M against 11.55M from the wash-up; the variance exceeds AED 250,000, so
+    /// the first return of the next year reduces input tax by 2,950,000 + 8,050,000 = 11,000,000.
+    #[test]
+    fn the_fta_guide_actual_use_example() {
+        let cal = cal(3, "2026-04-01");
+        let quarters = [
+            ("2026-05-15", "2000000", "3000000", "10000000"),
+            ("2026-08-15", "3000000", "3000000", "12000000"),
+            ("2026-11-15", "3000000", "3000000", "8000000"),
+            ("2027-02-15", "1000000", "9000000", "5000000"),
+        ];
+        let expenses: Vec<StoredExpense> = quarters
+            .iter()
+            .flat_map(|(day, a, b, r)| {
+                [expense(day, a, "taxable"), expense(day, b, "exempt"), expense(day, r, "residual")]
+            })
+            .collect();
+        let sales = [
+            sale("2026-06-10", "S", "40000000", "00000000", None),
+            sale("2026-06-10", "E", "360000000", "00000000", None),
+        ];
+        let docs = docs_of(&sales, &expenses, &[]);
+        let fy = (day("2026-04-01"), day("2027-03-31"));
+        let actual = |method: &str, percent: Option<&str>| Settings {
+            exempt_supplies: true,
+            actual_use: vec![ActualUse {
+                year_end: "2027-03-31".into(),
+                method: method.into(),
+                percent: percent.map(d),
+            }],
+            ..Default::default()
+        };
+        for s in [actual("outputs", None), actual("floorspace", Some("10"))] {
+            let w = annual(&s, &cal, &docs, fy).unwrap();
+            let a = w.actual_use.clone().unwrap();
+            assert_eq!((w.recoverable, w.adjustment), (d("11550000.00"), d("-2950000.00")));
+            assert_eq!(
+                (a.percent, a.recoverable, a.threshold, a.adjustment),
+                (Some(d("10")), d("3500000.00"), d("250000.00"), d("-8050000.00"))
+            );
+            assert_eq!(w.total(), d("-11000000.00"));
+            let f = for_return(&s, &cal, &docs, day("2027-04-01"), day("2027-06-30")).unwrap();
+            assert_eq!(f.adjustment, d("-11000000.00"), "box 9's adjustment column");
+            // The ledger books both on the first day of the next tax year: the year's 7260 ends at 35M - 3.5M.
+            let lost: Decimal = postings(&s, &cal, &docs, day("2027-04-01"))
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == acct::VAT_NOT_RECOVERED)
+                .map(|l| l.debit - l.credit)
+                .sum();
+            assert_eq!(lost, d("31500000.00"));
+        }
+        // An approved alternative method is based on actual use: no adjustment (VATGIT1 2.4).
+        let alt = Settings {
+            special: Some(Special {
+                kind: "alternative".into(),
+                reference: "FTA-1".into(),
+                percent: d("10"),
+                from: "2026-04-01".into(),
+                until: None,
+            }),
+            ..actual("floorspace", Some("10"))
+        };
+        assert!(annual(&alt, &cal, &docs, fy).is_none());
+    }
+
+    /// VATGIT1's table: an adjustment only when the variance exceeds AED 250,000, either way.
+    #[test]
+    fn actual_use_threshold() {
+        let cal = cal(1, "2026-01-01");
+        // Residual 10M at 9% = 900,000 by the standard method.
+        let expenses = [
+            expense("2026-03-10", "9", "taxable"),
+            expense("2026-03-10", "91", "exempt"),
+            expense("2026-03-10", "10000000", "residual"),
+        ];
+        let docs = docs_of(&[], &expenses, &[]);
+        let year = (day("2026-01-01"), day("2026-12-31"));
+        let at = |percent: &str| {
+            let s = Settings {
+                actual_use: vec![ActualUse {
+                    year_end: "2026-12-31".into(),
+                    method: "floorspace".into(),
+                    percent: Some(d(percent)),
+                }],
+                ..Default::default()
+            };
+            annual(&s, &cal, &docs, year).unwrap().actual_use.unwrap().adjustment
+        };
+        assert_eq!(at("5"), d("-400000.00"), "900,000 against 500,000");
+        assert_eq!(at("7"), d("0.00"), "900,000 against 700,000");
+        assert_eq!(at("12"), d("300000.00"), "900,000 against 1,200,000");
+        assert_eq!(at("8"), d("0.00"), "900,000 against 800,000");
+        // 25M at 4% = 1M; at 5% = 1.25M: exactly AED 250,000 does not exceed it.
+        let expenses = [
+            expense("2026-03-10", "4", "taxable"),
+            expense("2026-03-10", "96", "exempt"),
+            expense("2026-03-10", "25000000", "residual"),
+        ];
+        let docs = docs_of(&[], &expenses, &[]);
+        let s = Settings {
+            actual_use: vec![ActualUse {
+                year_end: "2026-06-30".into(),
+                method: "sectoral".into(),
+                percent: Some(d("5")),
+            }],
+            year_ends: vec![YearEnd { date: "2026-06-30".into(), reason: "tax_group_joined".into() }],
+            ..Default::default()
+        };
+        // A six-month tax year: the threshold is half (Art. 55(12)), so 250,000 exceeds it.
+        let w = annual(&s, &cal, &docs, tax_year(&s, &cal, day("2026-03-10"))).unwrap();
+        let a = w.actual_use.unwrap();
+        assert_eq!((w.year_end.as_str(), a.threshold, a.adjustment), ("2026-06-30", d("125000.00"), d("250000.00")));
+        let full = Settings {
+            year_ends: vec![],
+            actual_use: vec![ActualUse { year_end: "2026-12-31".into(), ..s.actual_use[0].clone() }],
+            ..s
+        };
+        assert_eq!(annual(&full, &cal, &docs, year).unwrap().actual_use.unwrap().adjustment, d("0.00"));
+    }
+
+    #[test]
+    fn year_ends_cut_the_tax_year_and_move_the_wash_up() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let ends = |reason: &str| Settings {
+            year_ends: vec![YearEnd { date: "2026-09-30".into(), reason: reason.into() }],
+            ..Default::default()
+        };
+        let s = ends("tax_group_left");
+        assert_eq!(tax_year(&s, &q, day("2026-05-01")), (day("2026-04-01"), day("2026-09-30")));
+        assert_eq!(tax_year(&s, &q, day("2026-09-30")), (day("2026-04-01"), day("2026-09-30")));
+        assert_eq!(tax_year(&s, &q, day("2026-10-01")), (day("2026-10-01"), day("2027-03-31")));
+        assert_eq!(tax_year(&s, &q, day("2027-04-01")), (day("2027-04-01"), day("2028-03-31")));
+        // Its wash-up: in the first period of the next tax year.
+        assert_eq!(
+            year_reported_in(&s, &q, day("2026-10-01"), day("2026-12-31")),
+            Some((day("2026-04-01"), day("2026-09-30")))
+        );
+        assert_eq!(year_reported_in(&s, &q, day("2026-07-01"), day("2026-09-30")), None);
+        // Deregistration: no next year, the final return carries it.
+        let s = ends("deregistration");
+        assert_eq!(
+            year_reported_in(&s, &q, day("2026-07-01"), day("2026-09-30")),
+            Some((day("2026-04-01"), day("2026-09-30")))
+        );
+        assert_eq!(reported_on(&s, day("2026-09-30")), day("2026-09-30"));
+        // A year end that is not a VAT period end, or an actual use that is not for a tax year, is refused.
+        let bad = Settings {
+            year_ends: vec![YearEnd { date: "2026-08-31".into(), reason: "fta".into() }],
+            actual_use: vec![ActualUse { year_end: "2026-12-31".into(), method: "floorspace".into(), percent: None }],
+            ..Default::default()
+        };
+        let Err(AppError::Validation(fields)) = bad.validate(Some(&q)) else { panic!("refused") };
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(f, c)| (f.as_str(), *c)).collect();
+        assert_eq!(
+            fields,
+            [
+                ("year_ends.0.date", "not_period_end"),
+                ("actual_use.0.year_end", "not_year_end"),
+                ("actual_use.0.percent", "required")
+            ]
+        );
+        // Changes reach the period that reports them.
+        let s = ends("tax_group_joined");
+        assert_eq!(s.first_change(&Settings::default(), Some(&q)), Some((day("2026-10-01"), "year_ends")));
+        let with_use = Settings {
+            actual_use: vec![ActualUse { year_end: "2026-09-30".into(), method: "outputs".into(), percent: None }],
+            ..s.clone()
+        };
+        assert_eq!(with_use.first_change(&s, Some(&q)), Some((day("2026-10-01"), "actual_use")));
+        assert_eq!(
+            ends("deregistration").first_change(&Settings::default(), Some(&q)),
+            Some((day("2026-07-01"), "year_ends"))
+        );
+    }
+
+    fn asset(
+        id: uuid::Uuid,
+        scheme: CapitalScheme,
+        first_use: &str,
+        w: &str,
+        attribution: Option<&str>,
+    ) -> CapitalAsset {
+        CapitalAsset {
+            id,
+            name: "Tower".into(),
+            scheme,
+            first_use: day(first_use),
+            input_tax: d(w),
+            attribution: attribution.map(Into::into),
+            disposed: None,
+        }
+    }
+
+    /// Art. 58(8)-(11): R - Z = W / 10 (building) × (Q - X). A commercial building (X = 100%) let as housing (exempt)
+    /// from year 3 gives back a tenth of its VAT a year; sold (exempt) in year 6, the four years left are settled in
+    /// the sale's period (58(12), (15)).
+    #[test]
+    fn capital_assets_scheme() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let s = Settings::default();
+        let id = uuid::Uuid::now_v7();
+        let building = CapitalScheme {
+            building: true,
+            uses: vec![CapitalUse { year: 3, attribution: "exempt".into() }],
+            ..Default::default()
+        };
+        let mut a = asset(id, building, "2026-05-10", "1000000", Some("taxable"));
+        let rows =
+            |a: &CapitalAsset| capital_adjustments(&s, &q, &docs_of(&[], &[], std::slice::from_ref(a)), |_| true);
+        let got = rows(&a);
+        assert_eq!(got.len(), 9, "years 2 to 10");
+        let first: Vec<(Date, u32, &str, Decimal, Decimal, Decimal)> = got
+            .iter()
+            .take(3)
+            .map(|(on, c)| (*on, c.year, c.year_start.as_str(), c.initial_percent, c.percent, c.adjustment))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                (day("2028-04-01"), 2, "2027-04-01", d("100"), d("100"), d("0.00")),
+                (day("2029-04-01"), 3, "2028-04-01", d("100"), d("0"), d("-100000.00")),
+                (day("2030-04-01"), 4, "2029-04-01", d("100"), d("0"), d("-100000.00")),
+            ]
+        );
+        a.disposed = Some(day("2032-06-15")); // year 7 (April 2032 - March 2033)
+        a.scheme.disposal = Some("exempt".into());
+        let got = rows(&a);
+        let in_sale_period: Decimal =
+            got.iter().filter(|(on, _)| *on == day("2032-06-15")).map(|(_, c)| c.adjustment).sum();
+        assert_eq!(in_sale_period, d("-300000.00"), "years 8 to 10, deemed exempt");
+        assert!(got.iter().filter(|(_, c)| c.after_disposal).all(|(_, c)| c.year >= 8));
+        assert_eq!(got.iter().find(|(_, c)| c.year == 7).unwrap().0, day("2033-04-01"), "the sale's year itself");
+
+        // Another asset (5 years) entered by hand: W 500,000, 40% recovered in year 1, used only for taxable supplies
+        // from year 2: R - Z = 500,000 / 5 × (100% - 40%) = 60,000 more input tax a year.
+        let manual = CapitalScheme {
+            initial_percent: Some(d("40")),
+            input_tax: Some(d("500000")),
+            uses: vec![CapitalUse { year: 2, attribution: "taxable".into() }],
+            ..Default::default()
+        };
+        let m = asset(id, manual, "2026-05-10", "500000", None);
+        let got: Vec<Decimal> = rows(&m).iter().map(|(_, c)| c.adjustment).collect();
+        assert_eq!(got, [d("60000.00"); 4]);
+
+        // Used for both: X is year 1's percentage as recorded, Q each year's wash-up percentage, read from that
+        // year's purchases only.
+        let expenses = [expense("2027-06-10", "100", "taxable"), expense("2027-06-10", "300", "exempt")];
+        let recorded = CapitalScheme { initial_percent: Some(d("75")), ..Default::default() };
+        let both = asset(id, recorded, "2026-05-10", "500000", Some("residual"));
+        let year2 = |on: Date| on == day("2028-04-01");
+        let c = capital_adjustments(&s, &q, &docs_of(&[], &expenses, std::slice::from_ref(&both)), year2);
+        assert_eq!(c.len(), 1, "only the year reported");
+        assert_eq!((c[0].1.initial_percent, c[0].1.percent, c[0].1.adjustment), (d("75"), d("25"), d("-50000.00")));
+
+        // The return of the first period of the next tax year carries it, the ledger books it that day.
+        let docs = docs_of(&[], &[], std::slice::from_ref(&a));
+        let f = for_return(&s, &q, &docs, day("2029-04-01"), day("2029-06-30")).unwrap();
+        assert_eq!((f.capital_assets.len(), f.adjustment), (1, d("-100000.00")));
+        let p = postings(&s, &q, &docs, day("2029-04-01"));
+        assert_eq!(p.len(), 1, "year 3 only: year 2 is nil, year 4 not over");
+        assert_eq!(
+            (p[0].date, p[0].lines[0].account.as_str(), p[0].lines[0].debit),
+            (day("2029-04-01"), acct::VAT_NOT_RECOVERED, d("100000.00"))
+        );
     }
 }

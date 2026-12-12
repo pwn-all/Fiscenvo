@@ -97,10 +97,21 @@ export type FixedAsset = {
 	notes?: string | null;
 	reversal?: Reversal;
 	corrects?: string;
+	capital_scheme?: CapitalScheme | null;
 	accumulated_depreciation: string;
 	net_book_value: string;
 	monthly_depreciation: string;
 	schedule: { date: string; amount: string }[];
+};
+
+/** An asset under the capital assets scheme (docs/TAX-FILING.md "Capital assets scheme"). */
+export type CapitalScheme = {
+	building: boolean;
+	first_use?: string | null;
+	input_tax?: string | null;
+	initial_percent?: string | null;
+	uses: { year: number; attribution: 'taxable' | 'exempt' | 'residual' }[];
+	disposal?: 'taxable' | 'exempt' | 'non_business' | null;
 };
 
 /** Account name in the current language: default accounts are translated, custom ones kept. */

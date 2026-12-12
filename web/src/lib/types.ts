@@ -498,7 +498,11 @@ export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: strin
 export type VatRecoverySettings = {
 	exempt_supplies: boolean;
 	special: { kind: 'specified' | 'alternative'; reference: string; percent: string; from: string; until?: string | null } | null;
+	year_ends: { date: string; reason: VatYearEndReason }[];
+	actual_use: { year_end: string; method: ActualUseMethod; percent?: string | null }[];
 };
+export type VatYearEndReason = 'deregistration' | 'tax_group_joined' | 'tax_group_left' | 'business_transfer' | 'fta';
+export type ActualUseMethod = 'outputs' | 'transaction_count' | 'floorspace' | 'sectoral';
 type InputTaxSplit = { taxable: string; exempt: string; residual: string; residual_box10: string };
 type SuppliesSplit = { taxable: string; total: string; capital_assets: string };
 /** A VAT return's apportionment (`vat.recovery`), with the wash-up it reports. */
@@ -525,7 +529,23 @@ export type VatRecovery = {
 		recovered: string;
 		recoverable: string;
 		adjustment: string;
+		actual_use: { method: ActualUseMethod; percent: string | null; recoverable: string; threshold: string; adjustment: string } | null;
 	} | null;
+	capital_assets: {
+		asset_id: string;
+		name: string;
+		year: number;
+		intervals: number;
+		year_start: string;
+		year_end: string;
+		input_tax: string;
+		initial_percent: string;
+		percent: string;
+		after_disposal: boolean;
+		adjustment: string;
+	}[];
+	/** Box 9's computed adjustment: the yearly correction, actual use and capital assets together. */
+	adjustment: string;
 };
 
 export type FilingKind = 'vat' | 'ct' | 'excise';

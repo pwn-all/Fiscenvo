@@ -105,7 +105,7 @@ filing reference stay encrypted.
 | 5 | Exempt (`E`) sales. |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **The FTA prefills this from customs**; our figure is for reconciliation. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Manual adjustment to imports. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction. |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
 | 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
@@ -186,17 +186,25 @@ The recovered residual tax goes into box 9 (standard-rated purchases, VAT paid a
 and imported goods); the amount column takes the same percentage of the net value. A purchase marked "Both" that
 carries no input tax (zero-rated, out of scope, margin goods) has nothing to apportion and adds nothing.
 
-**The tax year (Art. 55(1)-(3)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
-March end the tax year then (the stagger); monthly periods make up the calendar year.
-
+**The tax year (Art. 55(1)-(5)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
+March end the tax year then (the stagger); monthly periods make up the calendar year. It ends early (Art. 55(4)) on
+deregistration (the last day as a taxable person), on joining a tax group (the day before) or leaving one (the last
+day as a member); Art. 58(13) adds a transfer of the business, and Art. 55(5) lets the FTA set the year in any other
+case. Record these in the recovery settings (step *Tax years*) as the last day of the shortened year, which must end
+a VAT period (`not_period_end`); the next tax year starts the day after. The shortened year has its own wash-up and
+actual use, and a new tax year started that way counts for the switch to the supplies basis ("the first Tax year
+commencing after 1 October 2027"). The year's adjustments go in the first period of the next tax year; after
+deregistration there is none, so they go in the final return (judgement call: Art. 55(9) names only the first period
+of the next year).
 **The yearly correction (Art. 55(9)-(10)).** In the first return of the next tax year, Fiscenvo recalculates the
 percentage over the whole year and compares the residual tax recoverable at it with what the year's returns
 recovered, also when the year's residual tax nets to nil (a purchase and its credit note recovered at different
 percentages). The difference goes in **box 9's adjustment column** (VATGIT1: "in the adjustments' column in its first VAT
 return of the following tax year"; the FTA "VAT User Guide | Returns" (2021) lists "end of year adjustments to the
-recoverable Tax" for the adjustment column of the expenses section). Neither names box 9 or 10: Fiscenvo uses box 9,
-the box of tax-invoiced expenses, since box 10 recovers reverse-charge VAT. Your own box 9 adjustment is added to it,
-never replaced. The return shows both calculations in the *Partial exemption* card.
+recoverable Tax and/or adjustments under the Capital Assets Scheme" for the adjustment column of the expenses section,
+and under box 9 asks to "include any required adjustments to the Recoverable Tax under the 'Adjustment (AED)'
+column"). Your own box 9 adjustment is added to it, never replaced. The return shows the calculations in the
+*Partial exemption* card.
 
 **FTA-approved percentage (Art. 55(13)-(18)).** In the same settings: the reference of the FTA notification, the
 percentage (a whole number), and the first (and, when it expires, last) day it applies.
@@ -210,15 +218,73 @@ percentage (a whole number), and the first (and, when it expires, last) day it a
 
 A change that would alter a filed VAT period or closed books is refused (`422 special.from: period_locked`).
 
-**Not computed:** the actual-use adjustment of Art. 55(11) (more than AED 250,000 a year between the standard result
-and actual use) needs an actual-use method; the card reminds you to enter it in box 9's adjustment. The tax-year ends
-of Art. 55(4)-(5) (deregistration, joining or leaving a tax group, years the FTA sets), the capital assets scheme, and
-the year's periods filed before you used Fiscenvo are not included in the correction.
+**Actual use (Art. 55(11)-(12)).** After a tax year, the recovery the wash-up gives is compared with the recovery "a
+calculation ... which reflects the actual use of the Goods and Services" would give; VATGIT1 2.4 requires that
+calculation to use one of the special methods (outputs, transaction count, floor space, sectoral). In the recovery
+settings (step *Tax years*) record, per tax year, the method and the percentage it gives; for the outputs method the
+percentage may be left out and Fiscenvo takes the year's taxable supplies over all supplies, as the supplies-based
+percentage counts them. The residual input tax of the year at that percentage, less what the wash-up recovers, is
+the difference; when it **exceeds** AED 250,000 either way (a tax year shorter than 12 months: in proportion to its
+months, Art. 55(12)), it is added to box 9's adjustment in the same return as the wash-up. VATGIT1's example: residual
+AED 35,000,000, wash-up 33% = 11,550,000, outputs 40M / (40M + 360M) = 10% = 3,500,000, so 8,050,000 less input tax on
+top of the 2,950,000 wash-up (`recovery.rs` tests). Under an FTA-approved alternative method there is no actual-use
+adjustment ("the special method is based on actual use"). When the difference is not above the threshold the card
+still shows it with 0.
+
+**Not computed:** the year's periods filed before you used Fiscenvo are not in the correction; a first tax year that
+starts on registration is treated as a whole year for the threshold (record an `fta` year end if the FTA set one).
 
 **Ledger.** Residual input tax is debited to 1300 with the purchase; at the end of each VAT period the part not
-recovered moves to **7260 Input VAT not recovered (partial exemption)**, a cost. The yearly correction posts the
-difference between 1300 and 7260 on the first day of the next tax year, once the year has ended. Input tax of
-purchases used only for exempt supplies is part of the purchase's own cost ([LEDGER.md](LEDGER.md)).
+recovered moves to **7260 Input VAT not recovered (partial exemption)**, a cost. The yearly correction and the
+actual-use adjustment post the difference between 1300 and 7260 on the first day of the next tax year (the last day
+of the year after deregistration), once the year has ended. Input tax of purchases used only for exempt supplies is
+part of the purchase's own cost ([LEDGER.md](LEDGER.md)).
+
+## Capital assets scheme
+
+Executive Regulation Art. 57 (Clause 1 replaced by Cabinet Decision No. 149 of 2026 from 1 October 2026) and Art. 58
+(replaced by Cabinet Decision No. 100 of 2024); Decree-Law Art. 60. Texts checked on 12 December 2026 against the
+consolidated Executive Regulation "as published by the Ministry of Finance" on tax.gov.ae (September 2026 edition).
+
+**What qualifies (Art. 57).** "A business asset with a cost amounting to AED 5,000,000 or more, excluding Tax, on which
+Tax is payable and which has an estimated useful life equal or longer than" 10 years (a building or part of one) or 5
+years (other assets). Stock for resale never qualifies; staged payments for a building, its construction or fitting
+out, or goods assembled from parts count together (Art. 57(3)). In the fixed asset register, tick **Under the VAT
+capital assets scheme** on the asset; the form suggests it when the cost is AED 5,000,000 or more and the useful life
+60 months or more. Fiscenvo does not refuse a smaller asset: staged payments can make one qualify.
+
+**The figures (Art. 58).** The asset is monitored over 10 (buildings) or 5 consecutive tax years from its first use
+in the business (58(1)); the tax year of first use is Year 1 (58(3), (14), (17)).
+
+| Letter | Meaning | In Fiscenvo |
+| ------ | ------- | ----------- |
+| W | Input tax incurred on the asset in Year 1 (58(4)) | A capitalised purchase's input tax (blocked tax left out); entered for an asset added by hand |
+| X | The percentage recovered in Year 1, after its wash-up (58(5)) | From the purchase's use: taxable 100, exempt 0. Recorded in the register for a purchase used for both (Year 1's final percentage, shown in the first return of Year 2) and for an asset added by hand, so a return never reads Year 1's purchases again |
+| Q | The percentage of recoverable tax for the asset in each later year (58(6)) | From the asset's use that year: taxable 100, exempt or not for business 0, both: the year's final percentage (an approved alternative method's, the actual use when its adjustment applies, else the wash-up percentage) |
+
+The asset keeps its Year 1 use until you record a **change of use** from a year (2 to 10). Each year from Year 2,
+R − Z = W/10 × Q − W/10 × X (buildings; W/5 for other assets): positive is more input tax, negative less
+(58(7)-(11)). It goes in **box 9's adjustment column** of the first return of the next tax year (58(16), Art. 55(9);
+the FTA "VAT User Guide | Returns" lists "adjustments under the Capital Assets Scheme" for that column), with a row per
+asset in the return's *Partial exemption* card, also when it is nil (the register of 58(4)).
+
+**Disposal (58(2), (12), (15)).** When the asset is sold or written off before the end, say how the disposal is taxed:
+the years after the year of disposal count as used for taxable supplies (a taxable sale), exempt supplies (an exempt
+sale) or not in the course of business, and their adjustments go in the return of the period of the disposal. The
+year of disposal itself is adjusted on its own use at its end. On deregistration with a deemed supply of the asset,
+record it as disposed of on the last day with the deemed supply's treatment.
+
+Example (`vat_recovery` test): a commercial building bought for AED 20,000,000 + 1,000,000 VAT in May 2023 (tax years
+April to March), all recovered (X = 100%), let as housing (exempt) from Year 3: Q = 0, so −100,000 in the return from
+1 April 2026; sold in May 2026 (exempt), Years 5 to 10 count as exempt: −600,000 more in the return for April to June
+2026.
+
+**Ledger.** The same day as the return: more input tax debits 1300 and credits 7260, less input tax the reverse
+(source `vat_recovery`).
+
+**Not modelled:** the transfer of the asset with a business or into a tax group (58(13): the new owner continues the
+scheme; record the year end and the disposal as you agree with your adviser), and a Year 1 in another app (enter W and
+X by hand; adjustments of years before you used Fiscenvo are booked in its ledger too, so add the asset with care).
 
 ## Imported goods
 
@@ -249,8 +315,8 @@ excise only; VAT on the same goods is recorded here, and the two taxes stay sepa
 
 | Method | Path | Who | Body / result |
 | ------ | ---- | --- | ------------- |
-| GET | `/api/companies/:cid/tax-settings/recovery` | members with Tax access | `{ exempt_supplies, special: null \| { kind: "specified" \| "alternative", reference, percent, from, until } }` |
-| PUT | `/api/companies/:cid/tax-settings/recovery` | admin (API tokens: `full`) | the same; `422` field errors (`special.percent` a whole number 0-100, `special.from` the 1st of a month, `period_locked`); the change is kept in the tax settings history and audited as `tax.recovery_updated` |
+| GET | `/api/companies/:cid/tax-settings/recovery` | members with Tax access | `{ exempt_supplies, special: null \| { kind: "specified" \| "alternative", reference, percent, from, until }, year_ends: [{ date, reason: "deregistration" \| "tax_group_joined" \| "tax_group_left" \| "business_transfer" \| "fta" }], actual_use: [{ year_end, method: "outputs" \| "transaction_count" \| "floorspace" \| "sectoral", percent? }] }` |
+| PUT | `/api/companies/:cid/tax-settings/recovery` | admin (API tokens: `full`) | the same; `422` field errors (`special.percent` a whole number 0-100, `special.from` the 1st of a month, `year_ends.N.date: not_period_end \| duplicate`, `actual_use.N.year_end: not_year_end \| duplicate`, `actual_use.N.percent` a whole number 0-100, required unless `outputs`; `year_ends` / `actual_use: too_many` above 50; `special.from`, `year_ends` or `actual_use: period_locked` when the change would alter a filed VAT period or closed books); `409 not_configured` for year ends or actual use without a VAT calendar; the change is kept in the tax settings history and audited as `tax.recovery_updated` |
 
 ## Review workflow
 

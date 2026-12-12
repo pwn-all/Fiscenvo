@@ -327,11 +327,12 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let mut inp = inputs(st, ctx, p).await?;
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     let s = recovery::load(st, ctx).await?;
-    let from = p.start.previous_day().map_or(p.start, |d| recovery::tax_year(&cal, d).0);
-    let expenses = expenses::load_range(st, ctx, Some(from), Some(p.end)).await?;
-    let disposals = ledger::capital_disposals(st, ctx).await?;
+    // The purchases of the tax year before the period (its wash-up) up to the period's end; the scheme's assets bring
+    // their own purchase.
+    let from = p.start.previous_day().map_or(p.start, |d| recovery::tax_year(&s, &cal, d).0);
+    let (expenses, disposals, capital) = ledger::recovery_sources(st, ctx, from, p.end).await?;
     let invoices = inp.invoices.iter().chain(&inp.others).collect();
-    let docs = recovery::Docs { invoices, expenses: &expenses, disposals: &disposals };
+    let docs = recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital };
     inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     Ok(inp)
 }
@@ -456,8 +457,9 @@ fn vat_figures(
     out_vat += a("7");
     push("8", Some(out_amount), Some(out_vat), Some(out_adj));
     let (in9, in10) = (get("9"), get("10"));
-    // The partial exemption wash-up goes in box 9's adjustment column (VATGIT1; Executive Regulation Art. 55(9)-(10)).
-    let wash_up = inp.recovery.as_ref().and_then(|r| r.annual.as_ref()).map_or_else(zero, |w| w.adjustment);
+    // The partial exemption wash-up and actual-use adjustments and the capital assets scheme go in box 9's adjustment
+    // column (Executive Regulation Art. 55(9)-(11), 58(15)-(16); VATGIT1; FTA "VAT User Guide | Returns" (2021), box 9).
+    let wash_up = inp.recovery.as_ref().map_or_else(zero, |r| r.adjustment);
     push("9", Some(in9.0), Some(in9.1), Some(a("9") + wash_up));
     push("10", Some(in10.0), Some(in10.1), Some(a("10")));
     let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + a("10"));

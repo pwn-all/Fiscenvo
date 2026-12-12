@@ -1,12 +1,13 @@
 <script lang="ts">
-	// Fixed asset register: manual assets and capitalised expenses, depreciation schedule, disposal.
+	// Fixed asset register: manual assets and capitalised expenses, depreciation schedule, disposal, and the VAT
+	// capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
 	import { untrack } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { accountName, type Account, type FixedAsset } from '#lib/ledger.ts';
+	import { accountName, type Account, type CapitalScheme, type FixedAsset } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -37,14 +38,17 @@
 	});
 
 	// Add / edit ------------------------------------------------------------------------------
-	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string };
+	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string };
 	let open = $state(false);
 	let editing = $state<FixedAsset | null>(null);
 	let f = $state<Form>(blank());
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 	function blank(): Form {
-		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '' };
+		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '', ...scheme(null) };
+	}
+	function scheme(c: CapitalScheme | null | undefined) {
+		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '' };
 	}
 	let correcting = $state(false);
 	const frozen = $derived(adjusting && !!editing && !correcting);
@@ -62,13 +66,18 @@
 					disposed: !!a.disposed,
 					disposed_on: a.disposed ?? today(),
 					proceeds: a.proceeds,
-					notes: a.notes ?? ''
+					notes: a.notes ?? '',
+					...scheme(a.capital_scheme)
 				}
 			: blank();
 		errors = {};
 		open = true;
 	}
 	const fromExpense = $derived(editing?.source === 'expense');
+	// Executive Regulation Art. 57(1): AED 5,000,000 or more excluding VAT, 5 years or more (10 for a building).
+	const casCandidate = $derived(Number(f.cost) >= 5_000_000 && Number(f.useful_life_months) >= 60);
+	const intervals = $derived(f.building ? 10 : 5);
+	const attributions = $derived((['taxable', 'exempt', 'residual'] as const).map((v) => ({ value: v, label: t(`vr.attr.${v}`) })));
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -83,7 +92,17 @@
 			paid_from: f.paid_from,
 			disposed: f.disposed ? f.disposed_on : undefined,
 			proceeds: f.disposed ? f.proceeds || '0' : undefined,
-			notes: f.notes || undefined
+			notes: f.notes || undefined,
+			capital_scheme: f.cas
+				? {
+						building: f.building,
+						first_use: f.first_use || null,
+						input_tax: f.input_tax || null,
+						initial_percent: f.initial_percent || null,
+						uses: f.uses.filter((u) => u.year <= intervals),
+						disposal: f.disposed ? f.disposal || null : null
+					}
+				: null
 		};
 		try {
 			if (editing && correcting) await post(`${base}/${editing.id}/reverse`, { replacement: body });
@@ -182,6 +201,29 @@
 					<Field id="fa-proceeds" label={t('lg.assets.proceeds')} bind:value={f.proceeds} inputmode="decimal" dir="ltr" error={errors.proceeds} disabled={frozen && !!editing?.disposed} />
 				</div>
 			{/if}
+			<label class="check"><input type="checkbox" bind:checked={f.cas} /><span>{t('vr.cas.on')}</span></label>
+			{#if f.cas}
+				<p class="small muted">{t('vr.cas.how')}</p>
+				<label class="check"><input type="checkbox" bind:checked={f.building} /><span>{t('vr.cas.building')}</span></label>
+				<div class="grid c2">
+					<Field id="fa-first-use" label={t('vr.cas.first_use')} type="date" bind:value={f.first_use} optional hint={t('vr.cas.first_use_hint')} error={errors['capital_scheme.first_use']} />
+					<Field id="fa-w" label={t('vr.cas.input_tax')} bind:value={f.input_tax} inputmode="decimal" dir="ltr" optional={fromExpense} hint={fromExpense ? t('vr.cas.from_purchase') : undefined} error={errors['capital_scheme.input_tax']} />
+					<Field id="fa-x" label={t('vr.cas.initial_percent')} bind:value={f.initial_percent} inputmode="numeric" dir="ltr" maxlength={3} optional={fromExpense} hint={fromExpense ? t('vr.cas.x_hint') : undefined} error={errors['capital_scheme.initial_percent']} />
+				</div>
+				{#each f.uses as u, i (i)}
+					<div class="row line">
+						<Field id="fa-uy-{i}" label={t('vr.cas.from_year')} bind:value={u.year} options={Array.from({ length: intervals - 1 }, (_, k) => ({ value: k + 2, label: String(k + 2) }))} error={errors[`capital_scheme.uses.${i}.year`]} />
+						<Field id="fa-ua-{i}" label={t('vr.cas.use')} bind:value={u.attribution} options={attributions} error={errors[`capital_scheme.uses.${i}.attribution`]} />
+						<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (f.uses = f.uses.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+					</div>
+				{/each}
+				<div><button type="button" class="btn" onclick={() => f.uses.push({ year: 2, attribution: 'exempt' })}><Icon name="plus" size={18} />{t('vr.cas.add_use')}</button></div>
+				{#if f.disposed}
+					<Field id="fa-disposal" label={t('vr.cas.disposal')} bind:value={f.disposal} options={[{ value: '', label: '—' }, ...(['taxable', 'exempt', 'non_business'] as const).map((v) => ({ value: v, label: t(`vr.cas.disposal.${v}`) }))]} error={errors['capital_scheme.disposal']} />
+				{/if}
+			{:else if casCandidate}
+				<p class="alert small">{t('vr.cas.candidate')}</p>
+			{/if}
 			<Field id="fa-notes" label={t('exp.notes')} type="textarea" rows={2} bind:value={f.notes} optional error={errors.notes} />
 		</fieldset>
 		{#if editing?.schedule.length}
@@ -238,5 +280,9 @@
 	}
 	details summary {
 		cursor: pointer;
+	}
+	.line {
+		align-items: flex-end;
+		flex-wrap: wrap;
 	}
 </style>
