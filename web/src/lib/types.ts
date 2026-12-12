@@ -130,6 +130,8 @@ export type Company = {
 	profile: CompanyProfile;
 	/** What this member reaches in each area (owners: everything). Missing in a till's offline copy. */
 	access?: Partial<Record<Area, Level>>;
+	/** This member clocks in as one of the company's employees (docs/ATTENDANCE.md). */
+	clocks?: boolean;
 };
 
 export type Customer = {

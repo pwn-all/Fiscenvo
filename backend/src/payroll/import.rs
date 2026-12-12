@@ -346,6 +346,7 @@ pub async fn import_register(
                 start: f.to_string(),
                 end: t.to_string(),
                 employer_costs: r.employer_costs,
+                attendance: None,
             });
         }
     }

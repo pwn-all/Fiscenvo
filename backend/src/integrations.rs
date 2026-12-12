@@ -411,7 +411,9 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "hooks"
                 || first == "pos"
                 || tail == "marketplaces/import"))
-        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
+        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"))
+        // Who clocks as which employee decides whose time a member sees: a settings change.
+        || (*method == Method::PUT && tail.starts_with("attendance/people/"));
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
         Scope::Write if critical => Err(insufficient(t.scope)),
@@ -1349,11 +1351,15 @@ mod tests {
             (Method::POST, "/automation/run"),
             (Method::POST, "/inbox"),
             (Method::POST, "/hooks"),
+            (Method::PUT, "/attendance/settings"),
+            (Method::PUT, "/attendance/people/x"),
+            (Method::POST, "/attendance/timesheets/x/approve"),
         ] {
             assert!(!ok(Scope::Write, m.clone(), &p(tail)), "{tail}");
             assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
         }
         assert!(ok(Scope::Write, Method::GET, &p("/inbox")), "reading the inbox status stays allowed");
+        assert!(ok(Scope::Write, Method::POST, &p("/attendance/me/punch")), "clocking is an ordinary write");
         assert!(ok(Scope::Write, Method::POST, &p("/invoices/x/payment-link")));
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));

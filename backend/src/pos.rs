@@ -180,7 +180,10 @@ fn can_sell(ctx: &CompanyCtx) -> AppResult<()> {
 /// for the app shell, and the point of sale, whose handlers keep a cashier to its own sessions and receipts.
 pub fn cashier_route(method: &Method, path: &str) -> bool {
     let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
-    (*method == Method::GET && (tail.is_empty() || tail == "logo")) || tail == "pos" || tail.starts_with("pos/")
+    (*method == Method::GET && (tail.is_empty() || tail == "logo"))
+        || tail == "pos"
+        || tail.starts_with("pos/")
+        || crate::company::own_time(method, tail)
 }
 
 /// The invoice engine asks for an accountant. The POS builds every document itself, from catalogue prices

@@ -12,6 +12,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PayrollImport from '#lib/components/PayrollImport.svelte';
+	import { hm } from '#lib/attendance.ts';
 
 	type Tab = 'runs' | 'employees' | 'gratuity' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -138,6 +139,27 @@
 			busy = '';
 		}
 	}
+
+	// Approved attendance timesheets: added to a line (or taken back out) on the admin's click, never silently.
+	async function applyAttendance(ids: string[], remove = false) {
+		if (!run) return;
+		busy = 'attendance';
+		try {
+			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/attendance`, { employee_ids: ids, remove }));
+			toast(remove ? t('att.prl.removed') : t('att.prl.applied'));
+		} catch (e) {
+			lineErrors = fieldErrors(e);
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+	const pending = $derived(
+		(run?.attendance ?? []).filter((a) => {
+			const line = run?.lines.find((l) => l.employee_id === a.employee_id);
+			return JSON.stringify(line?.attendance?.timesheets ?? []) !== JSON.stringify(a.suggested.timesheets);
+		})
+	);
 
 	async function downloadSif() {
 		if (!run) return;
@@ -445,6 +467,31 @@
 					</tfoot>
 				</table>
 			</div>
+			{#if run.status === 'draft' && (run.attendance?.length || run.lines.some((l) => l.attendance))}
+				<section class="stack tight" aria-labelledby="prl-att">
+					<div class="row between">
+						<span id="prl-att" class="section-title">{t('att.prl.title')}</span>
+						{#if pending.length > 1}<button class="btn sm" disabled={!!busy} onclick={() => applyAttendance(pending.map((a) => a.employee_id))}>{t('att.prl.apply_all')}</button>{/if}
+					</div>
+					<ul class="list">
+						{#each run.lines.filter((l) => l.attendance || run?.attendance?.some((a) => a.employee_id === l.employee_id)) as l (l.employee_id)}
+							{@const s = run.attendance?.find((a) => a.employee_id === l.employee_id)?.suggested ?? l.attendance!}
+							<li class="row between">
+								<span class="stack tight">
+									<span class="strong">{l.name} · {s.months.map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ')}</span>
+									<span class="small muted">{t('att.prl.line', { hours: hm(s.overtime_minutes), overtime: amt(s.overtime), days: s.unpaid_days, half: s.half_pay_days, deduction: amt(s.deductions) })}</span>
+								</span>
+								<span class="row">
+									{#if l.attendance}<span class="badge ok">{t('att.prl.in_run')}</span>{/if}
+									{#if pending.some((a) => a.employee_id === l.employee_id)}<button class="btn sm primary" disabled={!!busy} onclick={() => applyAttendance([l.employee_id])}>{l.attendance ? t('att.prl.update') : t('att.prl.apply')}</button>{/if}
+									{#if l.attendance}<button class="btn sm ghost" disabled={!!busy} onclick={() => applyAttendance([l.employee_id], true)}>{t('att.prl.remove')}</button>{/if}
+								</span>
+							</li>
+						{/each}
+					</ul>
+					<p class="small muted">{t('att.prl.hint')}</p>
+				</section>
+			{/if}
 			{#if run.reimbursements?.length}
 				<section class="stack tight">
 					<span class="section-title">{t('ecl.prl.title')}</span>
@@ -498,6 +545,7 @@
 		<span class="section-title">{t('prl.section_employment')}</span>
 		<div class="grid c2">
 			<Field id="emp-title" label={t('prl.f_designation')} bind:value={emp.designation} optional error={empErrors.designation} />
+			<Field id="emp-dept" label={t('att.department')} bind:value={emp.department} optional error={empErrors.department} />
 			<Field id="emp-join" label={t('prl.f_joining')} type="date" bind:value={emp.joining_date} error={empErrors.joining_date} />
 			<Field id="emp-end" label={t('prl.f_end')} type="date" bind:value={emp.end_date} optional error={empErrors.end_date} />
 		</div>

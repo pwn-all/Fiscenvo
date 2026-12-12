@@ -217,6 +217,7 @@ role cannot be given by invitation.
 | Approve, reopen, submit and mark returns as filed | Yes | Yes | | |
 | Approve or reject expenses | Yes | Yes | | |
 | Payroll (employees, pay runs, WPS files) | Yes | Yes | | |
+| Everyone's time and attendance: schedules, corrections, leave, timesheet approval | Yes | Yes | | |
 | Company settings: profile, e-invoicing, tax and filing, email server, AI, accounting basis, chart of accounts | Yes | Yes | | |
 | Read the company audit log | Yes | Yes | | |
 | Full backup export | Yes | Yes | | |
@@ -229,7 +230,8 @@ role cannot be given by invitation.
 Notes:
 
 - Two restricted roles sit below viewer and see no books: a **cashier** only works the point of sale
-  (their own register sessions and receipts), an **employee** only submits their own expense claims.
+  (their own register sessions and receipts), an **employee** only submits their own expense claims and
+  records their own time and leave.
 - Accountants and viewers never see employees or individual pay. Their books (ledger reports, profit
   and loss, balance sheet, Corporate Tax, the FAF, management packs) leave payroll out unless an owner or
   admin gives them payroll **Totals only** (see "Access per area" below); then their figures equal the
@@ -254,6 +256,7 @@ areas follow the app's menu:
 | Accounting | Journals, the chart of accounts, fixed assets, budgets, ledger reports |
 | Tax returns and filing | VAT, Corporate Tax and Excise returns, tax settings, the VAT report |
 | Payroll | Employees, pay runs, WPS files; for an accountant or a viewer, only whether the payroll totals are in their books |
+| Time and attendance | Everyone's clocking, leave, timesheets, schedules and the working calendar (owners and admins only; each member's own clock is never restricted) |
 | Dashboard and reports | The dashboard, custom reports, management packs |
 | Settings and integrations | Company profile, e-invoicing, email server, AI, API tokens, webhooks, plugins, messengers, import and export |
 | Team and audit log | The Team page: invitations, revoking, access, the audit log, key rotation (the members' names stay visible in pickers) |
@@ -335,6 +338,28 @@ Tokens can reach only companies where AI is switched on (section 13). A token ca
 team, keys, tokens, the AI switch or backups. Every action through a token is in the audit log with
 the token's name. To stop a token, choose **Revoke** next to it. Owners and admins see every token
 that reaches their company and can cut any of them off.
+
+### Time and attendance
+
+Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
+
+1. In **Payroll → Employees**, make sure every employee exists. Add their department if you want hours by
+   department.
+2. In **Time → Setup**:
+   - choose how annual leave days are counted (calendar or working days: the Labour Law does not say);
+   - check the overtime rates (never below the law's);
+   - add a work schedule;
+   - add the year's UAE public holidays (confirm the moon-sighting dates when they are announced);
+   - under **People**, link each employee to the member who clocks in as them. Give staff who only clock
+     in and claim expenses the **employee** role.
+3. Employees tap **Clock in**, **Start break**, **End break** and **Clock out**. They ask for corrections
+   and leave on the same page; nothing changes until an owner or admin approves it on **Time → Today**.
+4. After the month ends, approve each employee's month in **Time → Timesheets**. The approved month is
+   locked. Export it to CSV or Excel.
+5. In the payroll run, choose **Add to the run** under "From approved timesheets" to add overtime, unpaid
+   days and half-pay sick days to the run.
+
+Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
 
 ---
 

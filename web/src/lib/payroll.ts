@@ -5,6 +5,8 @@ export type EmployeeInput = {
 	person_id: string;
 	nationality: string;
 	designation?: string;
+	/** For attendance reports by department. */
+	department?: string;
 	joining_date: string;
 	end_date?: string;
 	routing_code: string;
@@ -38,7 +40,10 @@ export type RunLine = {
 	employer_costs?: string;
 	gross: string;
 	net: string;
+	/** What approved attendance timesheets added to this line (docs/ATTENDANCE.md "Payroll"). */
+	attendance?: AttendanceApplied | null;
 };
+export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number };
 export type Run = {
 	id: string;
 	month: string;
@@ -53,6 +58,8 @@ export type Run = {
 	paid_by?: string;
 	source?: 'imported' | null;
 	employer_costs?: string;
+	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
+	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
 };
 export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source'> & { employees: number; gross: string; deductions: string; net: string };
 

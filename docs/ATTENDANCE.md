@@ -1,0 +1,386 @@
+# Time and attendance
+
+Employees clock in and out from their phone. The company sets working hours, public holidays and other
+changes to the calendar. Managers approve corrections, leave and each month's timesheet. Approved
+timesheets suggest overtime pay and unpaid days to payroll.
+
+- UI: **Time** (`/c/:cid/time`).
+- Code: `backend/src/attendance.rs` (storage, routes, tools) and `backend/src/attendance/calc.rs` (the
+  arithmetic, unit tested).
+- Migration: `0087_attendance.sql`.
+- Project time ([PROJECTS.md](PROJECTS.md)) is separate: it records billable work per project. Attendance
+  records presence and working hours per employee.
+
+## Who does what
+
+| | Employee (any member linked to an employee record) | Owner and admins with the attendance area |
+| - | - | - |
+| Clock | Clock in and out, take breaks, add a note | Add or correct anyone's shift, with a reason |
+| Corrections | Ask for one; it counts only once approved | Approve or reject (a reason is required to reject) |
+| Leave | Request it, cancel it while it waits | Approve or reject it, record it for someone, cancel it |
+| Timesheet | See their own month | Approve a month once it has ended, reopen it |
+| Setup, reports | – | Schedules, calendar, rules, people, reports and exports |
+
+- **Employees see only their own time.** The `attendance/me…` routes find the member's employee record
+  through `employees.user_id` and never take an employee id from the request. A member with the
+  `employee` role reaches these routes, the bell and their expense claims; everything else answers
+  `403` ([SECURITY-MODEL.md](SECURITY-MODEL.md#roles)). A cashier who is also an employee clocks the
+  same way.
+- **Linking.** An admin links each employee to the member who clocks as them in **Time → Setup →
+  People**. A member is linked to at most one employee of a company. Employees come from Payroll.
+- **Nobody decides on their own time.** Only the owner may approve or correct their own requests,
+  corrections, leave or timesheet. This is the same rule as for expense claims.
+- **Managers are the owner and admins.** There is no separate team-lead role.
+
+## Access area
+
+Attendance is an area of its own, **Time and attendance** (`attendance` in
+[SECURITY-MODEL.md → Access per area](SECURITY-MODEL.md#access-per-area)).
+
+- Everyone's attendance includes sick leave and lateness, which is personal data. So, like payroll, only
+  owners and admins reach it. An owner can lower an admin's access to view or none.
+- A member's own clock is outside the areas, so a restriction never takes it away.
+- **Pay belongs to Payroll.** Overtime amounts are calculated only in a payroll run (payroll area) and
+  in the report's overtime cost column. That column is filled only for members who also reach payroll.
+  The attendance area shows hours and days, never money.
+- A payroll run's suggestions show the hours they pay for, so payroll shows them too.
+
+## Schedules and the calendar
+
+**Schedules.**
+- A schedule has working days with a start, an end and an unpaid break. An end at or before the start
+  ends the next day (a night shift).
+- Normal hours are the span minus the break. Days without hours are weekly rest days.
+- The first schedule applies to everyone without their own.
+- A schedule marked **shift work** gets no night premium (Art. 19(3)).
+
+**Warnings, not refusals.** The Cabinet may allow longer hours in some sectors (Art. 17(2)), so the app
+warns instead of refusing in these cases:
+- a day of more than 8 normal hours, or a week of more than 48 (Art. 17(1));
+- a day of more than 5 hours with less than an hour of breaks (Art. 18).
+
+**Calendar exceptions.** Each applies to a date range, for the whole company or for chosen employees.
+
+| Kind | Effect |
+| ---- | ------ |
+| `holiday` | Public holiday: no work expected, paid (Art. 28(1)); work on it is holiday work |
+| `day_off` | No work expected (a day the company gives) |
+| `short_day` | Normal hours for the day (`hours`); the day ends earlier by the difference |
+| `ramadan` | Two hours less each working day (`hours` to give more; less is refused), Executive Regulation Art. 15(2) |
+| `event` | A meeting or training at `start`–`end`; `extra: true` adds it to the required time, so working it counts as overtime |
+
+- **Order of resolution.** First a holiday or a day off. Then the lowest of short day and Ramadan; a
+  holiday beats Ramadan. Events add on top.
+- **Ramadan for everyone.** The reduction applies to every private-sector employee, Muslim or not
+  (MOHRE, u.ae guidance), without a cut in pay.
+- **Public holidays.**
+  - **Time → Setup → Calendar → UAE public holidays** suggests the year's list from Cabinet Resolution
+    No. 27 of 2024: New Year, Eid Al Fitr, Arafah Day, Eid Al Adha, Hijri New Year, the Prophet's
+    Birthday and National Day. Ramadan is suggested too.
+  - Islamic holidays follow the moon sighting. Their expected dates are built in only for 2027 and
+    marked **Moon sighting**.
+  - Nothing is added until an admin confirms the list, with any dates changed.
+  - Fixed holidays are suggested for any year.
+- **Approved months keep their calendar.** Changing an exception inside a month with an approved
+  timesheet is refused (`409 timesheet_approved`).
+
+## Clocking
+
+- **One tap.**
+  - The big button is **Clock in**, **Clock out** or **End break**; **Start break** sits next to it
+    while the employee is clocked in.
+  - The page shows today's plan (hours, holiday, events, reduced hours) and the running total.
+  - The server's clock time is used, never the device's.
+- **Each punch records:**
+  - the kind (`in`, `break_start`, `break_end`, `out`) and the time in UAE time;
+  - its source: `app`, `api`, `manager` (a correction), `request` (an approved edit) or `auto` (a
+    forgotten clock-out closed);
+  - an optional note;
+  - and, only if the company switched it on, the network it came from.
+- **Network, not location.**
+  - **Keep the network each punch comes from** stores the network part of the address only:
+    IPv4 /24, IPv6 /48 (for example `94.200.12.0/24`).
+  - That is enough to tell the office network from elsewhere, not to identify a device or a person's
+    whereabouts.
+  - No GPS location is ever taken; the employee may type a note such as "client site, Al Quoz" instead.
+  - It is off by default, and the employee sees when it is on.
+  - This follows the data-minimisation principle of the UAE Personal Data Protection Law (Federal
+    Decree-Law No. 45 of 2021).
+- **Breaks.** Breaks are not working time (Art. 18). When the employee clocked no break on a day of more
+  than 5 hours worked, the schedule's break is taken off.
+- **Forgotten clock-outs.**
+  - **Forgotten.** A shift still open 16 hours after its clock-in is treated as forgotten. No legal day
+    is longer: 8 normal hours, at most 2 of overtime, and the breaks.
+  - **Reminder.** The employee's bell reminds them from one hour after their planned end.
+  - **Clocking out** of a forgotten shift is refused (`409 forgotten`).
+  - **Clocking in** closes the forgotten shift at its planned end (never before its last punch), marked
+    `auto`, and opens the new one. The day shows **No clock-out** and counts to the planned end until a
+    correction is approved.
+- **Corrections.**
+  - **By the employee.** They propose the times of a past shift, or of a day they forgot to clock, with
+    a reason. Nothing changes until a manager approves (`pending` until then). A rejected request for a
+    missing day leaves nothing behind.
+  - **By a manager.** A manager adds, changes or deletes a shift with a reason. A shift without a
+    clock-out stays open, so a manager can clock someone in.
+  - **Kept and audited.** Every change keeps the previous punches, who made it, when and why with the
+    shift. The audit log records the shift and employee ids only (`attendance.corrected`,
+    `attendance.request_approved`, …).
+
+## Leave
+
+| Kind | Pay | Source |
+| ---- | --- | ------ |
+| `annual` | Full | Decree-Law 33/2021 Art. 29 |
+| `sick` | 15 days full, 30 half, the rest unpaid, 90 days a service year; unpaid during probation | Art. 31(2)–(3) |
+| `maternity` | 45 days full, 15 half; further leave unpaid | Art. 30(1)–(2) |
+| `parental` | Full (5 working days within 6 months of the birth) | Art. 32 |
+| `bereavement` | Full (5 days for a spouse, 3 for close family) | Art. 32 |
+| `study` | Full (10 working days a year after 2 years, at the employer's discretion) | Art. 32(2) |
+| `national_service` | Full | Art. 32 |
+| `unpaid` | Unpaid; not service | Art. 33 |
+| `other` | Paid or unpaid, as agreed | – |
+
+- **Hajj leave is not in the law.** Decree-Law 33/2021 has no Hajj leave (u.ae still lists it, carried
+  over from the 1980 law). Record it as `other` or `unpaid`, as agreed.
+- **Requests.** An employee requests leave, and a manager approves or rejects it. A manager can also
+  record leave directly, for example a sick day phoned in.
+- **Refusals.** Overlapping leave is refused (`422 from: overlap`), and so is leave in a month with an
+  approved timesheet.
+- **On the calendar.** Approved leave fills the attendance calendar and is never counted as absence.
+  A public holiday inside a leave stays a holiday.
+- **Annual leave balance** (Art. 29(1)), as of today:
+  - nothing in the first six months;
+  - 2 days for each month of service from six months to a year;
+  - after a year, 30 days a year, the last part-year pro rata (30 × days of service / 365).
+- **What reduces it.**
+  - Unpaid leave is not service (Art. 33(2)).
+  - Unpaid absence (absent days of approved timesheets) is treated the same way. The law has no express
+    rule for leave; Art. 51(4) excludes it for the gratuity.
+- **Balance** = earned + adjustment − approved annual leave.
+  - The per-person **adjustment** carries in leave from before the app, or corrects the balance.
+  - Leave carried forward needs the employer's approval and is limited to half the year's leave
+    (Art. 29(5), Executive Regulation Art. 19(1)). The app does not expire carried leave.
+- **Counting days.** The law says "thirty days" and does not say whether these are calendar or working
+  days, so the app asks: **Setup → Rules → Count annual leave in**.
+  - **Calendar days** count rest days and public holidays inside the leave as part of it (Art. 29(7)).
+  - **Working days** is more favourable, which Art. 29(7) allows.
+  - Until the company chooses, calendar days are counted, and the leave tab says so.
+  - Other leave counts calendar days.
+- **Sick leave.**
+  - Sick leave counts per service year, from the joining anniversary. The law says "per year" and does
+    not define it.
+  - The probation end is set per person. Sick days on or before it are unpaid (Art. 31(2)).
+  - The employee is reminded to send the medical report within 3 working days (Art. 31(1)).
+  - Unpaid sick leave for misconduct (Executive Regulation Art. 20) is recorded as unpaid leave.
+
+## Timesheets
+
+A month's figures per employee, from the schedule, the calendar, the shifts and approved leave. Days
+before joining or after leaving are left out.
+
+| Figure | Meaning |
+| ------ | ------- |
+| expected | Required minutes on working days (normal plus required events); 0 on leave |
+| worked | Clocked time without breaks (and without the schedule's break, see above) |
+| overtime | Minutes beyond the day's normal hours on a working day or a day off, outside 22:00–04:00 |
+| night | Overtime between 22:00 and 04:00 (none for shift work, Art. 19(3)); the last minutes worked are the overtime |
+| rest_day | All work on the weekly rest day (Art. 19(4)) |
+| holiday | All work on a public holiday (Art. 28(2)) |
+| late, early | Minutes after the start (beyond the grace minutes) and before the end |
+| absent_days | Working days that have ended with no work, no leave and no request waiting |
+| paid / half-pay / unpaid leave days | Calendar days of approved leave by pay |
+| over_daily_cap | Days with more than 2 hours of overtime (Art. 19(1); allowed only to prevent serious loss, Executive Regulation Art. 15(3)) |
+
+- **Approval.** A manager approves a month once it has ended (`409 period_open` before), and once no
+  edit request, pending leave or open shift is left in it (`409 unresolved`).
+  - The approval stores the month's figures: they no longer change.
+  - Shifts, leave and calendar changes in that month are refused (`409 timesheet_approved`) until it is
+    reopened.
+- **Reopening** is refused while a payroll run uses the timesheet (`409 in_payroll`); take it out of
+  the run first.
+- **Late and early minutes are only reported.** They are never deducted automatically: a deduction is a
+  disciplinary penalty under the company's work regulations, not arithmetic.
+
+## Overtime pay (payroll)
+
+Decree-Law 33/2021:
+- **Overtime** (Art. 19(2)): the hourly wage plus at least 25%.
+- **Night** (Art. 19(3)): between 22:00 and 04:00, plus at least 50%.
+- **Rest day** (Art. 19(4)): another day off, or the day's wage plus at least 50% of the basic wage.
+- **Public holiday** (Art. 28(2)): another day off, or the day's wage plus at least 50% of the basic
+  wage.
+
+**The hourly wage** is the monthly wage / 30 (Art. 67: a month is 30 days) / the normal hours of the
+schedule's average working day.
+- The law gives no formula; basic ÷ 30 ÷ 8 is common practice.
+- **Basic or fixed wage.** By default it is the basic wage (Art. 19(2) bases both the hourly wage and the
+  premium on it). Art. 19(4) and 28(2) say "the wage of that day", which may mean the full wage, so a
+  company can choose **basic plus fixed allowances** (more generous, and safe under either reading).
+- **Company rates.** The company sets its own multiples, never below the law: 1.25, 1.5, 1.5 and 1.5
+  (`422 policy.rates.*: out_of_range`).
+- **Time off instead of pay.** The company can give rest-day and holiday work back as another day off;
+  record that day off in the calendar.
+- **Overtime-exempt employees.** Executive Regulation Art. 15(4) exempts supervisors with the
+  employer's authority (and others) from the maximum hours. Whether overtime pay falls away too is a
+  reading the app does not make: it is a per-person setting (**Overtime not paid**), off by default.
+- **Worked example** (unit test `overtime_pay_follows_article_19`), basic AED 6,000 and an 8-hour day,
+  so the hourly wage is AED 25:
+
+  | Work | Pay |
+  | ---- | --- |
+  | 2 h overtime × 1.25 | 62.50 |
+  | 2 h at night × 1.5 | 75 |
+  | An 8-hour rest day × 1.5 | 300 |
+  | An 8-hour public holiday × 1.5 | 300 |
+
+## Payroll
+
+A draft payroll run lists, per employee, what their approved timesheets up to the run's month suggest:
+
+| Suggestion | Added to the line |
+| ---------- | ----------------- |
+| Overtime pay | variable pay |
+| Unpaid leave and absent days | unpaid leave days (pro rata fixed pay, the SIF "unpaid leave days" field) |
+| Half-pay sick and maternity days | deductions: half a day's fixed wage each (fixed monthly / 30 / 2; the "wage" of Arts. 30 and 31 includes allowances) |
+
+- **Nothing is added silently.** An admin clicks **Add to the run** per employee, or **Add all**
+  (`POST /payroll/runs/:id/attendance`).
+- **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again
+  replaces them instead of adding twice, and **Take out** reverses them exactly.
+- **Each timesheet goes into one run only.** Earlier months not yet paid are offered too, for companies
+  that pay overtime a month late.
+- **WPS stays correct.**
+  - Overtime is variable income.
+  - Unpaid days reduce the fixed income pro rata and appear in the SIF's unpaid leave field.
+  - Deductions come off variable pay first ([PAYROLL.md](PAYROLL.md#wps-salary-information-file-sif)).
+  - The gratuity counts the unpaid days as before.
+- **Unpaid sick days** beyond 45 count as unpaid leave days.
+
+## Reports and exports
+
+- **The report.** `GET /attendance/report?from=YYYY-MM&to=YYYY-MM&format=json|csv|xlsx` (12 months at
+  most) gives hours per employee and month (approved figures, or the current ones), totals per
+  department, and overtime cost for members who reach payroll.
+- **Exports.** **Time → Timesheets → CSV / Excel** exports the month with the shared `io.rs` CSV and XLSX
+  writers.
+- **Department.** It is a field of the employee record (Payroll → Employees).
+- **Cost uses today's pay.** The report's overtime cost uses the employee's current pay; the payroll run
+  uses the pay on the run.
+
+## Notification bell
+
+- **Employees:** "You are still clocked in since …", from one hour after the planned end, or once the
+  shift is forgotten.
+- **Owners and admins with the attendance area:** the number of edit and leave requests waiting.
+- **Employees and cashiers** who clock get the bell for this reminder only. No CRM tasks or company
+  notices are shown to them.
+
+## Data and encryption
+
+| Table | Plaintext | Sealed with the company key |
+| ----- | --------- | --------------------------- |
+| `employees.user_id` | the member linked to the employee | – |
+| `attendance_settings` | company, version | rules, schedules, calendar, per-person schedule, probation, exemption, leave adjustment |
+| `attendance_shifts` | id, employee, the UAE date it starts, open, an edit request waiting | punches (times, sources, notes, networks), the request, the change history |
+| `leave_requests` | id, employee, status | kind, dates, note, pay, decision |
+| `attendance_timesheets` | id, employee, month | the approved figures, who approved and when |
+
+- **Rotation and backup.** All sealed columns are re-encrypted on key rotation (`attendance::ROTATED`)
+  and are in the full backup. A restore keeps a member link only for people the restoring member shares
+  a company with.
+- **Records are kept.** An employee with shifts or leave cannot be deleted (`409 employee_has_attendance`);
+  set the last working day instead. Decree-Law Art. 13(1) requires workers' records to be kept for at
+  least two years after the end of service.
+
+## API
+
+`/api/companies/:cid/attendance/…`. Times are RFC 3339; minutes are integers; dates `YYYY-MM-DD`;
+months `YYYY-MM`.
+
+**The member's own time** (any role, linked; no area):
+
+| Method | Path | Body / result |
+| ------ | ---- | ------------- |
+| GET | `me?month=` | `{ linked: false }`, or `{ linked, employee, now, today: { plan, line, leave }, state, open, remind, month, sheet: { days, totals, status }, shifts, leave, balances, record_network, annual_leave_days }` |
+| POST | `me/punch` | `{ action: in\|break_start\|break_end\|out, note? }` → as `GET me`. `409 already_in`, `not_in`, `forgotten`, `invalid_order`, `not_employed`, `timesheet_approved`; `404 not_linked` |
+| POST | `me/requests` | `{ shift_id? \| date, punches: [{ kind, at }], reason }`: an edit request (closed punches only). `422 punches: required\|invalid_order\|not_chronological\|too_long\|open\|wrong_day\|future`; `409 shift_running` |
+| POST | `me/leave` | `{ kind, from, to?, note? }` → `201`, pending. `422 kind\|from: overlap\|not_employed`, `to: out_of_range` |
+| DELETE | `me/leave/:id` | Cancels a pending request |
+
+**Managing** (owner or admin, attendance area; `own_request` when deciding on one's own time unless owner):
+
+| Method | Path | Body / result |
+| ------ | ---- | ------------- |
+| GET, PUT | `settings` | `{ version, policy: { grace_minutes, annual_leave_days, record_network, rates: { overtime, night, rest_day, holiday, basis, pay_rest_days } }, schedules, exceptions }`; GET adds `people` and `minimum`. `409 changed` on a stale version |
+| PUT | `people/:employee_id` | `{ user_id, schedule_id, probation_end, overtime_exempt, annual_adjustment }`. `422 user_id: not_member\|linked_elsewhere` |
+| GET | `holidays?year=` | Suggested public holidays `{ kind, name, from, to, moon }` |
+| GET | `team` | Today: `people` (state, since, line, plan), `requests` (edit requests), `leave` (pending) |
+| POST | `shifts` | `{ employee_id, date, punches, reason }` → `201` |
+| PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes |
+| POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ comment? }` (required to reject) → as `team` |
+| GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave |
+| POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` |
+| DELETE | `leave/:id` | Cancels pending or approved leave |
+| GET | `timesheets?month=` | `{ month, closed, employees: [{ employee_id, name, department, totals, status }] }` |
+| GET | `timesheets/:employee_id?month=` | `{ employee, month, closed, sheet, shifts, leave, balances }` |
+| POST | `timesheets/:employee_id/approve`, `…/reopen` | `{ month }`. `409 period_open`, `unresolved`, `already_approved`, `in_payroll` |
+| GET | `report?from=&to=&format=json\|csv\|xlsx` | See above |
+
+**Payroll** (owner or admin, payroll area):
+
+| Method | Path | Body / result |
+| ------ | ---- | ------------- |
+| POST | `/payroll/runs/:id/attendance` | `{ employee_ids, remove? }` on a draft run → the run, with `attendance` suggestions and each line's applied `attendance` |
+
+**Assistant and MCP tools** (owner and admin):
+- `get_attendance_today`: who is in, and the requests waiting;
+- `get_timesheets`: a month's figures per employee.
+
+## Legal sources
+
+Federal Decree-Law No. 33 of 2021 on the Regulation of Labour Relations, as amended (by Decree-Laws 14 of
+2022, 20 of 2023 and 9 of 2024, none touching these articles), and its Executive Regulation (Cabinet
+Resolution No. 1 of 2022).
+
+- **Read:** MOHRE's consolidated English text (16 October 2025 edition, through an archived copy).
+  uaelegislation.gov.ae and mohre.gov.ae could not be reached directly.
+- **Checked against:** the u.ae guidance pages on working hours, leave, Ramadan and public holidays.
+- **The Arabic text prevails** (Art. 66); it was not compared.
+- **Holidays:** Cabinet Resolution No. 27 of 2024. The 2027 dates are the press's expected dates
+  (December 2026), to be confirmed at the moon sighting.
+- **Amendments:** none were found from 2025 or 2026 for these articles, up to about October 2026.
+
+| Rule | Article |
+| ---- | ------- |
+| 8 hours a day, 48 a week | Decree-Law Art. 17(1) |
+| Breaks: at least an hour within 5 consecutive hours, not working time | Art. 18 |
+| Ramadan: 2 hours less a day | Executive Regulation Art. 15(2) |
+| Overtime: 2 hours a day, 144 hours of total work in 3 weeks | Art. 19(1) (the 3-week total is not checked) |
+| Overtime +25% on the basic wage | Art. 19(2) |
+| Night 22:00–04:00 +50%, not for shift workers | Art. 19(3) |
+| Rest-day work: another day or +50% | Art. 19(4) |
+| Paid weekly rest day | Art. 21 |
+| Public holidays paid; work: another day or +50% | Art. 28 |
+| Annual leave, holidays inside it, carry-forward | Art. 29, Executive Regulation Arts. 18–19 |
+| Maternity | Art. 30 |
+| Sick leave | Art. 31, Executive Regulation Art. 20 |
+| Other leave | Art. 32 |
+| Unpaid leave not service | Art. 33(2) |
+| A month is 30 days | Art. 67 |
+| Records kept 2 years after the end | Art. 13(1) |
+
+## Limits
+
+- **Not modelled:**
+  - part-time pro-rata leave (Executive Regulation Art. 18);
+  - juveniles' hours (Art. 5);
+  - the midday outdoor work ban;
+  - the 3-week cap of 144 total hours;
+  - more than two consecutive rest days worked (Art. 19(5)).
+- **Half days of leave** are not supported.
+- **Leave balances at the end of service:** cash in lieu of leave at termination (on the basic wage,
+  Art. 29(9)) is not calculated.
+- **Attachments:** medical certificates are not attached to sick leave.
+- **Shifts and days:** a shift belongs to the day it starts. Rotating rosters are schedules marked shift
+  work, not per-day rosters.
+- **Mid-month approval:** a month can only be approved once it has ended.

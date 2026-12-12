@@ -40,13 +40,16 @@ pub enum Area {
     Accounting,
     Tax,
     Payroll,
+    /// Time and attendance: schedules, everyone's clocking, leave and timesheets (docs/ATTENDANCE.md). Each
+    /// member's own clock is outside the areas (`attendance/me`).
+    Attendance,
     Reports,
     Settings,
     Team,
 }
 
 impl Area {
-    pub const ALL: [Area; 13] = [
+    pub const ALL: [Area; 14] = [
         Area::Sales,
         Area::Purchases,
         Area::Inventory,
@@ -57,6 +60,7 @@ impl Area {
         Area::Accounting,
         Area::Tax,
         Area::Payroll,
+        Area::Attendance,
         Area::Reports,
         Area::Settings,
         Area::Team,
@@ -81,7 +85,8 @@ pub fn role_level(role: Role, area: Area) -> Level {
     match (role, area) {
         (Role::Owner | Role::Admin, _) => Level::Full,
         (Role::Cashier, Area::Pos) => Level::Full,
-        (Role::Cashier | Role::Employee, _) | (_, Area::Payroll) => Level::None,
+        // Everyone's attendance holds sick leave and lateness: personal data, like pay.
+        (Role::Cashier | Role::Employee, _) | (_, Area::Payroll | Area::Attendance) => Level::None,
         (Role::Viewer, _) | (Role::Accountant, Area::Team) => Level::View,
         (Role::Accountant, _) => Level::Full,
     }
@@ -167,6 +172,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Public exchange rates, which forms of every area pre-fill (docs/FX-RATES.md); choosing the provider
         // is the settings area.
         ["fx"] => Some(Scope::Shell),
+        // A member's own clock, leave and timesheet (attendance.rs finds their employee record; others' never).
+        ["attendance", "me", ..] => Some(Scope::Shell),
         // Mixed records, filtered by area in their handlers (crm.rs `notifications`, trash.rs).
         ["notifications"] | ["trash", ..] => Some(Scope::Shell),
         // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
@@ -208,7 +215,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         ["ledger" | "budgets", ..] => one(Accounting),
         ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
+        // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),
+        ["attendance", ..] => one(Attendance),
         _ => None,
     }
 }
@@ -245,7 +254,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         _ => {
-            let modules: [(&[Tool], Area); 14] = [
+            let modules: [(&[Tool], Area); 15] = [
                 (crate::agent::TOOLS, Sales),
                 (crate::items::TOOLS, Sales),
                 (crate::sales::TOOLS, Sales),
@@ -260,6 +269,7 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
                 (crate::ledger::TOOLS, Accounting),
                 (crate::budgets::TOOLS, Accounting),
                 (crate::payroll::TOOLS, Payroll),
+                (crate::attendance::TOOLS, Attendance),
             ];
             modules.iter().find(|(set, _)| set.iter().any(|t| t.name == name)).and_then(|(_, a)| one(*a))
         }
@@ -417,6 +427,11 @@ mod tests {
         assert!(route_allowed(&no_team, &Method::GET, &path("fx")), "public exchange rates, for every area's forms");
         assert!(!route_allowed(&no_team, &Method::GET, &path("fx-settings")), "the provider is a setting");
         assert!(!route_allowed(&no_team, &Method::POST, &path("fx-settings/test")));
+        let no_time = limits_of(&[(Area::Attendance, Level::None)]);
+        assert!(route_allowed(&no_time, &Method::POST, &path("attendance/me/punch")), "one's own clock");
+        assert!(!route_allowed(&no_time, &Method::GET, &path("attendance/team")));
+        assert!(!route_allowed(&no_time, &Method::GET, &path("attendance/report")));
+        assert!(route_allowed(&no_time, &Method::POST, &path("payroll/runs/x/attendance")), "payroll's");
     }
 
     #[test]
@@ -426,6 +441,8 @@ mod tests {
         assert_eq!(role_level(Role::Accountant, Area::Bank), Level::Full);
         assert_eq!(role_level(Role::Viewer, Area::Sales), Level::View);
         assert_eq!(role_level(Role::Admin, Area::Payroll), Level::Full);
+        assert_eq!(role_level(Role::Accountant, Area::Attendance), Level::None);
+        assert_eq!(role_level(Role::Admin, Area::Attendance), Level::Full);
         let e = effective(Role::Accountant, &limits_of(&[(Area::Bank, Level::View)]));
         assert_eq!((e[&Area::Bank], e[&Area::Payroll], e[&Area::Sales]), (Level::View, Level::None, Level::Full));
         assert!(limits(Role::Owner, r#"{"sales":"none"}"#).unwrap().is_empty(), "owners are never restricted");

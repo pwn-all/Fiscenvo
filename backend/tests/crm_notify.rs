@@ -194,9 +194,14 @@ async fn timed_tasks_reminders_and_the_bell() {
             .contains(&"Follow up with Omar".into())
     );
     assert_eq!(viewer.ok("GET", &format!("{base}/notifications?notices=true"), None).await["tasks"], json!([]));
+    // Below viewer the bell holds only one's own clock-out reminder (docs/ATTENDANCE.md): no CRM, no notices.
     for b in [&mut employee, &mut cashier] {
-        let (status, _) = b.call("GET", &format!("{base}/notifications"), None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "no CRM below viewer");
+        let bell = b.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
+        assert_eq!(
+            (&bell["tasks"], &bell["notices"], &bell["low_stock"]),
+            (&json!([]), &json!([]), &json!(0)),
+            "{bell}"
+        );
     }
 
     // --- Reminders at the due time, once; a new time re-arms ---------------------------------------------

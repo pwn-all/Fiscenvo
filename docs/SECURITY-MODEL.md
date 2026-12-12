@@ -83,11 +83,14 @@ flowchart TD
 | Role | Reaches |
 | ---- | ------- |
 | Owner | Everything, including admins, key rotation and the recovery key |
-| Admin | Everything but the above; payroll; deciding on expense and claim approvals |
-| Accountant | Reads everything except payroll, and writes the books (payroll totals only if granted, see below) |
-| Viewer | Reads everything except payroll (payroll totals only if granted, see below) |
+| Admin | Everything but the above; payroll; everyone's time and attendance; deciding on expense and claim approvals |
+| Accountant | Reads everything except payroll and others' attendance, and writes the books (payroll totals only if granted, see below) |
+| Viewer | Reads everything except payroll and others' attendance (payroll totals only if granted, see below) |
 | Cashier | The point of sale only: its own register sessions and receipts ([POS.md](POS.md)); no books |
-| Employee | The company's name and their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)); nothing else |
+| Employee | The company's name, their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)) and their own time and leave ([ATTENDANCE.md](ATTENDANCE.md)); nothing else |
+
+Any member linked to an employee record (any role) clocks in and out and sees only their own time: the
+`attendance/me` routes find the record from the member, never from the request (`employees.user_id`).
 
 **How the employee role is enforced.** The employee restriction is **access control on the server,
 not cryptography**.
@@ -95,7 +98,9 @@ not cryptography**.
 - An employee holds the company key, wrapped for them like any other member's. They need it: their
   claims and receipts are sealed with it, and the server opens it from their session for each request.
 - Every company request is checked before any handler runs. For an employee, `CompanyCtx` allows only
-  the company name, the logo and `/claims`, and refuses everything else with `403`. A route added later
+  the company name, the logo, `/claims`, their own time (`/attendance/me`) and the bell (`GET
+  /notifications`, which shows them only their own clock-out reminder), and refuses everything else with
+  `403`. A route added later
   is therefore closed to employees by default.
 - Every non-HTTP way into a company refuses employees (and cashiers, the other role below viewer):
   `CompanyCtx::load` serves consolidation, the practice view, MCP, messengers, assistants and plugin grants.
@@ -111,8 +116,8 @@ employee role, not viewer, when they only need to claim expenses.
 ### Access per area
 
 Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
-2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, reports,
-settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
+2.12): sales, purchases, inventory, point of sale, CRM, projects, bank, accounting, tax, payroll, time and
+attendance, reports, settings, team. Each area is **full** (the role's own access, the default), **view** or **none**, and
 payroll can also be **totals** (`memberships.access`, migration 0074; code in `backend/src/access.rs`).
 
 - **Restrict-only, with one grant.** A stored level is always below the role's own (`access::role_level`);
@@ -128,6 +133,11 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   actuals, consolidation and management packs, when `access::split` says so: always for an owner or an
   admin (also with payroll restricted: they approve returns, whose figures must be complete), and for an
   accountant or a viewer only with the grant.
+- **Time and attendance.** Everyone's attendance holds sick leave and lateness, personal data like pay, so
+  the area is the owner's and admins' only, like payroll (an accountant's or a viewer's role closes it,
+  which is not a restriction for whole-company copies). A member's own clock (`attendance/me`) belongs to
+  no area, so no restriction removes it. Overtime amounts are payroll's: the attendance report fills its
+  cost column only for members who also reach payroll ([ATTENDANCE.md](ATTENDANCE.md#access-area)).
   Without them those figures leave salaries out (the FAF says so with `payroll_not_included`). The grant
   opens no payroll page: employees, individual pay, runs and their lines, WPS files and the `payroll`
   report source stay owner and admin only, and the member's menu keeps payroll closed. It is not a

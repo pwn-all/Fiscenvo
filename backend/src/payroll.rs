@@ -44,6 +44,8 @@ pub struct EmployeeData {
     pub person_id: String,
     pub nationality: String,
     pub designation: Option<String>,
+    /// For attendance reports by department.
+    pub department: Option<String>,
     pub joining_date: String,
     pub end_date: Option<String>,
     /// CBUAE routing code (9 digits) of the bank or exchange house that pays the employee.
@@ -86,6 +88,7 @@ impl EmployeeData {
             e.add("nationality", "invalid");
         }
         e.opt_text("designation", &self.designation, 120);
+        e.opt_text("department", &self.department, 120);
         let joining = v::parse_date(&self.joining_date);
         if joining.is_none() {
             e.add("joining_date", if self.joining_date.is_empty() { "required" } else { "invalid_date" });
@@ -113,7 +116,7 @@ impl EmployeeData {
         e.finish()
     }
 
-    fn active_in(&self, start: Date, end: Date) -> Option<(Date, Date)> {
+    pub(crate) fn active_in(&self, start: Date, end: Date) -> Option<(Date, Date)> {
         let join = v::parse_date(&self.joining_date)?;
         let leave = self.end_date.as_deref().and_then(v::parse_date);
         let (from, to) = (join.max(start), leave.map_or(end, |l| l.min(end)));
@@ -182,6 +185,43 @@ pub struct RunLine {
     pub paid_fixed: Option<Decimal>,
     /// Employer costs on top of pay (e.g. pension contributions), booked as salary cost and accrued.
     pub employer_costs: Decimal,
+    /// What approved attendance timesheets added to this line (docs/ATTENDANCE.md "Payroll").
+    pub attendance: Option<Applied>,
+}
+
+/// Amounts approved timesheets added to a run line, kept so they can be taken back out exactly.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Applied {
+    pub timesheets: Vec<Uuid>,
+    pub months: Vec<String>,
+    /// Overtime, night, rest-day and public-holiday work (added to `variable`).
+    pub overtime: Decimal,
+    /// Half-pay sick and maternity days (added to `deductions`).
+    pub deductions: Decimal,
+    /// Unpaid leave and unpaid absence days (added to `leave_days`).
+    pub unpaid_days: u32,
+    /// The hours behind the amounts, in minutes.
+    pub overtime_minutes: u32,
+    pub half_pay_days: u32,
+}
+
+/// What a line's approved timesheets suggest (Decree-Law 33/2021: overtime Art. 19, holidays Art. 28, sick
+/// pay Art. 31, maternity Art. 30). Half-pay days take half a day's wage off, a day being the fixed monthly
+/// wage / 30 (the "wage" of those articles includes allowances, unlike the basic wage of overtime).
+fn suggest(line: &RunLine, sheets: &[&crate::attendance::Sheet], rates: &crate::attendance::calc::Rates) -> Applied {
+    let mut a = Applied::default();
+    for s in sheets {
+        let t = &s.data.totals;
+        a.timesheets.push(s.id);
+        a.months.push(month_key(s.month));
+        a.overtime += crate::attendance::calc::overtime_pay(t, rates, line.basic, line.fixed, s.data.overtime_exempt);
+        a.deductions += round2(line.fixed * Decimal::from(t.half_pay_days) / Decimal::from(60));
+        a.unpaid_days += t.unpaid_leave_days + t.absent_days;
+        a.overtime_minutes += t.overtime + t.night + t.rest_day + t.holiday;
+        a.half_pay_days += t.half_pay_days;
+    }
+    a
 }
 
 impl RunLine {
@@ -332,9 +372,9 @@ pub fn gratuity(basic: Decimal, joining: Date, as_of: Date, unpaid_days: u32, st
 // Storage
 // ---------------------------------------------------------------------------
 
-struct Employee {
-    id: Uuid,
-    data: EmployeeData,
+pub(crate) struct Employee {
+    pub(crate) id: Uuid,
+    pub(crate) data: EmployeeData,
 }
 
 impl Employee {
@@ -346,7 +386,7 @@ impl Employee {
     }
 }
 
-async fn load_employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
+pub(crate) async fn load_employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
     let rows = sqlx::query("SELECT id, data FROM employees WHERE company_id = $1 ORDER BY created_at")
         .bind(ctx.id)
         .fetch_all(&st.db)
@@ -362,7 +402,7 @@ async fn load_employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employ
     Ok(all)
 }
 
-async fn load_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Employee> {
+pub(crate) async fn load_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Employee> {
     let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
@@ -475,7 +515,53 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let total: Decimal = claims.iter().filter_map(|c| c["amount"].as_str()?.parse::<Decimal>().ok()).sum();
     j["reimbursements"] = json!(claims);
     j["totals"]["reimbursements"] = json!(round2(total));
+    if run.status == "draft" {
+        let suggested = attendance_suggestions(st, ctx, run).await?;
+        j["attendance"] =
+            json!(suggested.into_iter().map(|(e, a)| json!({ "employee_id": e, "suggested": a })).collect::<Vec<_>>());
+    }
     Ok(j)
+}
+
+/// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
+/// timesheets another run took. Nothing is added until an admin applies it.
+async fn attendance_suggestions(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Vec<(Uuid, Applied)>> {
+    let (sheets, rates) = crate::attendance::approved_until(st, ctx, run.month).await?;
+    if sheets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let taken: Vec<Uuid> = load_runs(st, ctx)
+        .await?
+        .iter()
+        .filter(|r| r.id != run.id)
+        .flat_map(|r| r.data.lines.iter().filter_map(|l| l.attendance.as_ref()).flat_map(|a| a.timesheets.clone()))
+        .collect();
+    Ok(run
+        .data
+        .lines
+        .iter()
+        .filter_map(|l| {
+            let mine: Vec<&crate::attendance::Sheet> =
+                sheets.iter().filter(|s| s.employee_id == l.employee_id && !taken.contains(&s.id)).collect();
+            (!mine.is_empty()).then(|| (l.employee_id, suggest(l, &mine, &rates)))
+        })
+        .collect())
+}
+
+/// Whether a payroll run took this approved timesheet's figures (it is then not reopened).
+pub(crate) async fn uses_timesheet(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, sheet: Uuid) -> AppResult<bool> {
+    let rows =
+        sqlx::query("SELECT id, month, status, data, updated_at FROM payroll_runs WHERE company_id = $1 FOR SHARE")
+            .bind(ctx.id)
+            .fetch_all(conn)
+            .await?;
+    for r in &rows {
+        let run = decode_run(ctx, r)?;
+        if run.data.lines.iter().filter_map(|l| l.attendance.as_ref()).any(|a| a.timesheets.contains(&sheet)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PayrollSettings> {
@@ -802,6 +888,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payroll/runs/{id}/approve", post(post_approve))
         .route("/api/companies/{cid}/payroll/runs/{id}/paid", post(post_paid))
         .route("/api/companies/{cid}/payroll/runs/{id}/sif", get(get_sif))
+        .route("/api/companies/{cid}/payroll/runs/{id}/attendance", post(post_attendance))
         .route("/api/companies/{cid}/payroll/gratuity", get(get_gratuity))
         .route("/api/companies/{cid}/payroll/import", post(import::import_register))
         .route("/api/companies/{cid}/payroll/import-presets", axum::routing::put(import::put_presets))
@@ -899,6 +986,20 @@ async fn delete_employee(
         return Err(AppError::conflict(
             "employee_has_payroll",
             "Employees with payroll history cannot be deleted; set an end date",
+        ));
+    }
+    // Attendance records are employment records too (docs/ATTENDANCE.md).
+    let timed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM attendance_shifts WHERE employee_id = $1) \
+             OR EXISTS (SELECT 1 FROM leave_requests WHERE employee_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if timed {
+        return Err(AppError::conflict(
+            "employee_has_attendance",
+            "Employees with attendance or leave records cannot be deleted; set an end date",
         ));
     }
     sqlx::query("DELETE FROM employees WHERE id = $1 AND company_id = $2")
@@ -1014,6 +1115,62 @@ async fn post_approve(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let run = approve_run(&st, &ctx, id).await?;
+    Ok(Json(run_json(&st, &ctx, &run).await?))
+}
+
+#[derive(Deserialize)]
+struct ApplyIn {
+    employee_ids: Vec<Uuid>,
+    #[serde(default)]
+    remove: bool,
+}
+
+/// Adds approved timesheets' suggestions to draft run lines (or takes them back out): the amounts added
+/// before are reversed first, so applying twice never counts twice.
+async fn post_attendance(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ApplyIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut run = load_run(&st, &ctx, id).await?;
+    if run.status != "draft" {
+        return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
+    }
+    let suggested = attendance_suggestions(&st, &ctx, &run).await?;
+    let mut e = Errors::default();
+    let mut changed = 0;
+    for (i, line) in run.data.lines.iter_mut().enumerate().filter(|(_, l)| req.employee_ids.contains(&l.employee_id)) {
+        if let Some(old) = line.attendance.take() {
+            line.variable = (line.variable - old.overtime).max(Decimal::ZERO);
+            line.deductions = (line.deductions - old.deductions).max(Decimal::ZERO);
+            line.leave_days = line.leave_days.saturating_sub(old.unpaid_days);
+        }
+        if !req.remove {
+            if let Some((_, a)) = suggested.iter().find(|(emp, _)| *emp == line.employee_id) {
+                line.variable += a.overtime;
+                line.deductions += a.deductions;
+                line.leave_days += a.unpaid_days;
+                line.attendance = Some(a.clone());
+            }
+        }
+        if line.leave_days > line.days() {
+            e.add(format!("lines.{i}.leave_days"), "out_of_range");
+        }
+        if line.net() < Decimal::ZERO {
+            e.add(format!("lines.{i}.deductions"), "exceeds_pay");
+        }
+        changed += 1;
+    }
+    e.finish()?;
+    save_run(&st, &ctx, &run, "draft").await?;
+    ctx.audit(
+        &st.db,
+        "payroll.attendance_applied",
+        json!({ "run_id": id, "employees": changed, "remove": req.remove }),
+    )
+    .await;
     Ok(Json(run_json(&st, &ctx, &run).await?))
 }
 

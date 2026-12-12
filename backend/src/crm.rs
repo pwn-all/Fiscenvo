@@ -1039,8 +1039,10 @@ async fn notifications(
     let now = OffsetDateTime::now_utc();
     let me = HashMap::from([(ctx.auth.user_id, ctx.auth.name.clone())]);
     let mut tasks = Vec::new();
-    // Each part only for a member who reaches its area (`access.rs`).
-    let due = if ctx.reaches(Area::Crm, false) {
+    // Each part only for a member who reaches its area (`access.rs`); below viewer (an employee, a cashier)
+    // only their own clock-out reminder.
+    let staff = ctx.role >= Role::Viewer;
+    let due = if staff && ctx.reaches(Area::Crm, false) {
         tasks_where(&st, &ctx, Some(ctx.auth.user_id), Some(now.to_offset(UAE).date())).await?
     } else {
         Vec::new()
@@ -1057,13 +1059,20 @@ async fn notifications(
     }
     let mut body = json!({ "tasks": tasks });
     if q.notices {
-        body["notices"] = if ctx.reaches(Area::Tax, false) {
+        let mut notices = if staff && ctx.reaches(Area::Tax, false) {
             crate::filings::overview_data(&st, &ctx).await?["notices"].take()
         } else {
             json!([])
         };
-        let low =
-            if ctx.reaches(Area::Inventory, false) { crate::inventory::low_stock_count(&st, &ctx).await? } else { 0 };
+        if let Some(list) = notices.as_array_mut() {
+            list.extend(crate::attendance::notices(&st, &ctx).await?);
+        }
+        body["notices"] = notices;
+        let low = if staff && ctx.reaches(Area::Inventory, false) {
+            crate::inventory::low_stock_count(&st, &ctx).await?
+        } else {
+            0
+        };
         body["low_stock"] = json!(low);
     }
     Ok(Json(body))
