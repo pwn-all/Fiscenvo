@@ -28,6 +28,7 @@
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
 	import { paginate } from '#lib/paging.ts';
 	import { seesAll } from '#lib/access.ts';
+	import { settingsTabs, type Tab } from '#lib/settings.ts';
 
 	import SmtpSettings from '#lib/components/SmtpSettings.svelte';
 	import AgentSettings from '#lib/components/AgentSettings.svelte';
@@ -47,7 +48,6 @@
 	import AutomationRules from '#lib/components/AutomationRules.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
-	type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'customize' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
 	const cid = $derived(page.params.cid!);
 	// Company settings need the settings area (docs/SECURITY-MODEL.md "Access per area"); the tax tab, the tax area.
 	const manage = $derived(isAdmin() && level('settings') === 'full');
@@ -251,25 +251,7 @@
 		if (tab === 'security' && !sessions) loadSessions();
 	});
 
-	const everyTab = $derived<{ id: Tab; label: string }[]>([
-		{ id: 'company', label: t('set.tab_company') },
-		{ id: 'einvoicing', label: t('set.tab_einvoicing') },
-		...(manage ? [{ id: 'email' as const, label: t('smtp.tab') }] : []),
-		{ id: 'payments', label: t('set.tab_payments') },
-		{ id: 'tax', label: t('set.tab_tax') },
-		{ id: 'ai', label: t('set.tab_ai') },
-		...(managePacks ? [{ id: 'packs' as const, label: t('mp.tab') }] : []),
-		...(manage ? [{ id: 'customize' as const, label: t('cz.tab') }] : []),
-		{ id: 'integrations', label: t('intg.tab') },
-		...(manage ? [{ id: 'services' as const, label: t('svc.tab') }] : []),
-		...(manage ? [{ id: 'plugins' as const, label: t('plg.tab') }] : []),
-		{ id: 'data', label: t('set.tab_data') },
-		{ id: 'security', label: t('set.tab_security') },
-		{ id: 'preferences', label: t('set.tab_preferences') }
-	]);
-	const tabs = $derived(
-		personal ? everyTab.filter((x) => x.id === 'security' || x.id === 'preferences') : everyTab.filter((x) => x.id !== 'tax' || level('tax') !== 'none')
-	);
+	const tabs = $derived(settingsTabs());
 	const monthOpts = $derived(
 		Array.from({ length: 12 }, (_, i) => ({
 			value: i + 1,

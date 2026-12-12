@@ -27,7 +27,8 @@
 	}
 </script>
 
-<Modal bind:open title={cur?.title ?? ''} onclose={() => dialog.current && finish(false)}>
+<!-- Never guarded: asking here would replace the question being answered. -->
+<Modal bind:open title={cur?.title ?? ''} dirty={false} onclose={() => dialog.current && finish(false)}>
 	<form class="stack" onsubmit={submit}>
 		{#if cur?.body}<p class="muted">{cur.body}</p>{/if}
 		{#if cur?.password}

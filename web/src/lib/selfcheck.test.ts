@@ -1703,3 +1703,75 @@ test('fuzz_receipt_parser', async (t) => {
 			await timed(line.slice(0, 8), () => parseReceiptText(`${line}\n`.repeat(5), TODAY));
 	});
 });
+
+import { fold as foldSearch, search } from './quicksearch.ts';
+import { isEdit, lightDismiss } from './dismiss.ts';
+
+test('quick search: labels then English keywords, prefixes first, no case, accents or Arabic letter forms', () => {
+	const items = [
+		{ label: 'Factures récurrentes', en: 'Recurring invoices Sales' },
+		{ label: 'Factures', en: 'Invoices Sales' },
+		{ label: 'Nouvelle facture', en: 'New invoice' },
+		{ label: 'فاتورة جديدة', en: 'New invoice' },
+		{ label: 'إعدادات الشركة', en: 'Company Settings' }
+	];
+	const labels = (q: string) => search(items, q).map((i) => i.label);
+	assert.deepEqual(labels('FACT'), ['Factures récurrentes', 'Factures', 'Nouvelle facture'], 'the label starting with it, then a word of it');
+	assert.deepEqual(labels('recurr'), ['Factures récurrentes'], 'accents and case do not matter');
+	assert.deepEqual(labels('invoice'), ['Factures', 'Factures récurrentes', 'Nouvelle facture', 'فاتورة جديدة'], 'English keywords: prefix first');
+	assert.deepEqual(labels('new inv'), ['Nouvelle facture', 'فاتورة جديدة']);
+	assert.deepEqual(labels('invoice new'), ['Nouvelle facture', 'فاتورة جديدة'], 'every word, in any order');
+	assert.deepEqual(labels('فاتوره'), ['فاتورة جديدة'], 'ة typed as ه');
+	assert.deepEqual(labels('اعدادات'), ['إعدادات الشركة'], 'alef with or without hamza');
+	assert.deepEqual(labels('ture'), ['Factures récurrentes', 'Factures', 'Nouvelle facture'], 'inside a word, last');
+	assert.deepEqual(labels(''), items.map((i) => i.label), 'nothing typed: everything, in order');
+	assert.deepEqual(labels(' - '), [], 'punctuation alone matches nothing');
+	assert.deepEqual(labels('xyz'), []);
+	assert.equal(foldSearch('  Ünïcödé  '), 'unicode');
+});
+
+test('modals: a tap on the backdrop dismisses, a drag out of the box does not; touch swipe down on the handle; search fields are no edits', () => {
+	let closed = 0;
+	const d = Object.assign(new EventTarget(), {
+		style: { translate: '' },
+		getBoundingClientRect: () => ({ left: 100, right: 300, top: 100, bottom: 300 }),
+		closest: (): unknown => null
+	});
+	const off = lightDismiss(d as unknown as HTMLDialogElement, () => closed++);
+	const fire = (type: string, x: number, y: number, pointerType = 'mouse') => d.dispatchEvent(Object.assign(new Event(type), { clientX: x, clientY: y, pointerType }));
+	fire('pointerdown', 10, 10);
+	fire('click', 10, 10);
+	assert.equal(closed, 1, 'pressed and released on the backdrop');
+	fire('pointerdown', 150, 150);
+	fire('click', 10, 10);
+	assert.equal(closed, 1, 'pressed inside, released on the backdrop');
+	fire('pointerdown', 10, 10);
+	fire('click', 150, 150);
+	assert.equal(closed, 1, 'pressed on the backdrop, released inside');
+	fire('pointerdown', 150, 150, 'touch');
+	fire('pointerup', 150, 300, 'touch');
+	assert.equal(closed, 1, 'a swipe that does not start on the handle');
+
+	d.closest = () => d; // pressed on the [data-handle] header
+	fire('pointerdown', 150, 110, 'touch');
+	fire('pointermove', 150, 160, 'touch');
+	assert.equal(d.style.translate, '0 50px', 'the sheet follows the finger');
+	fire('pointerup', 150, 160, 'touch');
+	assert.equal(closed, 1, 'a short swipe springs back');
+	assert.equal(d.style.translate, '');
+	fire('pointerdown', 150, 110, 'touch');
+	fire('pointerup', 150, 250, 'touch');
+	assert.equal(closed, 2, 'a swipe down dismisses');
+	fire('pointerdown', 150, 110);
+	fire('pointerup', 150, 250);
+	assert.equal(closed, 2, 'a mouse drag is no swipe');
+	off();
+	fire('pointerdown', 10, 10);
+	fire('click', 10, 10);
+	assert.equal(closed, 2, 'listeners removed');
+
+	const edit = (target: unknown) => isEdit({ target } as unknown as Event);
+	assert.equal(edit({ type: 'text' }), true);
+	assert.equal(edit({ type: 'select-one' }), true);
+	assert.equal(edit({ type: 'search' }), false, 'a filter loses no work');
+});

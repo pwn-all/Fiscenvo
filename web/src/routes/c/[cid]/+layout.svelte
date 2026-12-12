@@ -5,9 +5,12 @@
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
-	import { app, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
-	import { areasOf } from '#lib/access.ts';
-	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { app, canWrite, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
+	import { areaOf, areasOf } from '#lib/access.ts';
+	import { t, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import { en } from '#lib/i18n/dicts.ts';
+	import { lightDismiss } from '#lib/dismiss.ts';
+	import { settingsTabs } from '#lib/settings.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
 	import type { Company } from '#lib/types.ts';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
@@ -15,6 +18,8 @@
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Assistant from '#lib/components/Assistant.svelte';
 	import Bell from '#lib/components/Bell.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import QuickSearch, { type Target } from '#lib/components/QuickSearch.svelte';
 
 	let { children }: { children: Snippet } = $props();
 	// Viewers, cashiers and employees keep no books (a cashier only sells at the point of sale, an employee
@@ -96,26 +101,27 @@
 		);
 	}
 
-	type NavItem = { href: string; label: string; icon: IconName; exact?: boolean; badge?: number };
-	type NavGroup = { key: string; label: string; icon: IconName; items: NavItem[] };
-	const link = (path: string, label: string, icon: IconName): NavItem => ({ href: `/c/${cid}${path}`, label, icon });
-	const home = $derived<NavItem>({ href: `/c/${cid}`, label: t('nav.dashboard'), icon: 'home', exact: true });
-	const invoices = $derived(link('/invoices', t('nav.invoices'), 'file'));
-	const documents = $derived(link('/documents', t('nav.documents'), 'upload'));
-	const customers = $derived(link('/customers', t('nav.customers'), 'users'));
-	const claims = $derived<NavItem>({ ...link('/claims', t('nav.claims'), 'wallet'), badge: claimCount });
+	// `en`: the English label, which the quick search also matches.
+	type NavItem = Target & { exact?: boolean; badge?: number };
+	type NavGroup = { key: string; label: string; en: string; icon: IconName; items: NavItem[] };
+	const link = (path: string, key: Key, icon: IconName): NavItem => ({ href: `/c/${cid}${path}`, label: t(key), en: en[key], icon });
+	const home = $derived<NavItem>({ ...link('', 'nav.dashboard', 'home'), exact: true });
+	const invoices = $derived(link('/invoices', 'nav.invoices', 'file'));
+	const documents = $derived(link('/documents', 'nav.documents', 'upload'));
+	const customers = $derived(link('/customers', 'nav.customers', 'users'));
+	const claims = $derived<NavItem>({ ...link('/claims', 'nav.claims', 'wallet'), badge: claimCount });
 	// Self-service: the member's own HR record (docs/PEOPLE.md), when HR linked one to their login.
-	const profile = $derived(link('/profile', t('hr.me_title'), 'id'));
+	const profile = $derived(link('/profile', 'hr.me_title', 'id'));
 	// A cashier sees no books: the till and its sessions are all there is (docs/POS.md).
 	const cashier = $derived(app.company?.role === 'cashier');
-	const till = $derived(link('/pos', t('pos.nav'), 'cart'));
+	const till = $derived(link('/pos', 'pos.nav', 'cart'));
 	// Time and attendance: everyone's own clock (any role linked to an employee record), and the team's for owners
 	// and admins with the attendance area (docs/ATTENDANCE.md).
-	const time = $derived(link('/time', t('att.nav'), 'clock'));
+	const time = $derived(link('/time', 'att.nav', 'clock'));
 	const clocks = $derived(!!app.company?.clocks);
 	const showTime = $derived(clocks || (isAdmin() && level('attendance') !== 'none'));
 	// Areas an owner or admin closed to this member are left out (docs/SECURITY-MODEL.md "Access per area").
-	const reachable = (i: NavItem) => areasOf(i.href).every((a) => level(a) !== 'none');
+	const reachable = (i: NavItem) => areasOf(i.href.split('?')[0]!).every((a) => level(a) !== 'none');
 	const withAccess = (entries: (NavItem | NavGroup)[]) =>
 		entries.flatMap((e): (NavItem | NavGroup)[] => ('items' in e ? (e.items.some(reachable) ? [{ ...e, items: e.items.filter(reachable) }] : []) : reachable(e) ? [e] : []));
 	// An employee reaches only their own claims, time, profile and security settings; a cashier only the till (and time).
@@ -125,41 +131,70 @@
 		{
 			key: 'sales',
 			label: t('nav.sales'),
+			en: en['nav.sales'],
 			icon: 'file',
-			items: [invoices, link('/pos', t('pos.nav'), 'cart'), link('/quotes', t('nav.quotes'), 'clipboard'), link('/orders', t('so.nav'), 'clipboard'), link('/deliveries', t('dlv.nav'), 'box'), link('/recurring', t('nav.recurring'), 'repeat'), link('/marketplaces', t('mkt.nav'), 'globe'), customers, link('/crm', t('crm.nav'), 'kanban'), link('/items', t('nav.items'), 'box'), link('/projects', t('pj.nav'), 'clock')]
+			items: [invoices, link('/pos', 'pos.nav', 'cart'), link('/quotes', 'nav.quotes', 'clipboard'), link('/orders', 'so.nav', 'clipboard'), link('/deliveries', 'dlv.nav', 'box'), link('/recurring', 'nav.recurring', 'repeat'), link('/marketplaces', 'mkt.nav', 'globe'), customers, link('/crm', 'crm.nav', 'kanban'), link('/items', 'nav.items', 'box'), link('/projects', 'pj.nav', 'clock')]
 		},
 		{
 			key: 'purchases',
 			label: t('nav.purchases'),
+			en: en['nav.purchases'],
 			icon: 'receipt',
 			items: [
-				link('/expenses', t('nav.expenses'), 'receipt'),
+				link('/expenses', 'nav.expenses', 'receipt'),
 				documents,
-				link('/purchases', t('nav.incoming'), 'inbox'),
-				link('/purchase-orders', t('nav.purchase_orders'), 'cart'),
-				link('/suppliers', t('sup.nav'), 'building'),
-				link('/supplier-payments', t('spay.nav'), 'send'),
+				link('/purchases', 'nav.incoming', 'inbox'),
+				link('/purchase-orders', 'nav.purchase_orders', 'cart'),
+				link('/suppliers', 'sup.nav', 'building'),
+				link('/supplier-payments', 'spay.nav', 'send'),
 				claims,
-				link('/inventory', t('stk.nav'), 'database'),
-				{ ...link('/approvals', t('nav.approvals'), 'approve'), badge: approvalCount }
+				link('/inventory', 'stk.nav', 'database'),
+				{ ...link('/approvals', 'nav.approvals', 'approve'), badge: approvalCount }
 			]
 		},
-		link('/files', t('fl.nav'), 'folder'),
-		link('/bank', t('nav.bank'), 'bank'),
-		link('/tax', t('nav.tax'), 'chart'),
-		link('/accounting', t('nav.accounting'), 'book'),
+		link('/files', 'fl.nav', 'folder'),
+		link('/bank', 'nav.bank', 'bank'),
+		link('/tax', 'nav.tax', 'chart'),
+		link('/accounting', 'nav.accounting', 'book'),
 		{
 			key: 'people',
 			label: t('nav.people'),
+			en: en['nav.people'],
 			icon: 'users',
-			items: [link('/people', t('hr.nav'), 'users'), link('/recruitment', t('rcr.nav'), 'briefcase'), link('/payroll', t('nav.payroll'), 'wallet')]
+			items: [link('/people', 'hr.nav', 'users'), link('/recruitment', 'rcr.nav', 'briefcase'), link('/payroll', 'nav.payroll', 'wallet')]
 		},
 		...(showTime ? [time] : [])
 	]));
-	const settings = $derived(link('/settings', t('nav.settings'), 'sliders'));
-	const team = $derived(link('/team', t('nav.team'), 'shield'));
-	const trash = $derived(link('/trash', t('nav.trash'), 'trash'));
-	const pages = $derived([...nav.flatMap((e) => ('items' in e ? e.items : [e])), ...(isEmployee() ? [settings] : cashier ? [] : [team, settings, trash].filter(reachable))]);
+	const settings = $derived(link('/settings', 'nav.settings', 'sliders'));
+	const team = $derived(link('/team', 'nav.team', 'shield'));
+	const trash = $derived(link('/trash', 'nav.trash', 'trash'));
+	const pages = $derived<NavItem[]>([
+		...nav.flatMap((e) => ('items' in e ? e.items.map((i) => ({ ...i, section: e.label, en: `${i.en} ${e.en}` })) : [e])),
+		...(isEmployee() ? [settings] : cashier ? [] : [team, settings, trash].filter(reachable))
+	]);
+	// Quick search: the pages above, the settings tabs, and the main "new …" actions where the member may create.
+	const creates = $derived(
+		(
+			[
+				['/invoices/new', 'inv.new'],
+				['/quotes/new', 'sq.new'],
+				['/orders/new', 'so.new'],
+				['/deliveries/new', 'dlv.new'],
+				['/customers?new=1', 'cust.new'],
+				['/items?new=1', 'items.new'],
+				['/expenses?new=1', 'exp.new'],
+				['/purchase-orders/new', 'po.new'],
+				['/projects?new=1', 'pj.new']
+			] as const
+		)
+			.map(([path, key]) => link(path, key, 'plus'))
+			.filter((i) => reachable(i) && canWrite(areaOf(i.href.split('?')[0]!)))
+	);
+	const targets = $derived<Target[]>([
+		...pages,
+		...(cashier ? [] : settingsTabs().map((x) => ({ href: `${settings.href}?tab=${x.id}`, label: x.label, en: `${x.en} ${en['nav.settings']}`, icon: settings.icon, section: settings.label }))),
+		...(isEmployee() || cashier ? [] : creates)
+	]);
 	const active = (item: NavItem) =>
 		item.exact ? page.url.pathname === item.href : page.url.pathname.startsWith(item.href);
 	const openIn = (g: NavGroup) => g.items.find(active);
@@ -223,7 +258,33 @@
 	});
 
 	const toggleTheme = () => applyTheme(ui.theme === 'dark' ? 'light' : 'dark');
+
+	// Quick search: the palette (desktop, Ctrl/⌘+K or /) and the field atop the phone's sheet.
+	let finding = $state(false);
+	let sheetQuery = $state('');
+	// Pages read `?new` and `?tab` when they mount: a pick on the page already open mounts it again.
+	let mount = $state(0);
+	async function go(href: string) {
+		finding = false;
+		sheet.close();
+		const to = new URL(href, location.origin);
+		const again = to.pathname === page.url.pathname && to.search !== page.url.search;
+		await goto(href);
+		if (again) mount++;
+	}
+	function hotkey(e: KeyboardEvent) {
+		const el = e.target as HTMLElement;
+		const typing = el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+		const asked = ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') || (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey);
+		// Not over an open modal or sheet: picking would leave its work behind without asking.
+		if (!asked || status !== 'ready' || document.querySelector('dialog[open]')) return;
+		e.preventDefault();
+		finding = true;
+	}
+	$effect(() => lightDismiss(sheet, () => sheet.close()));
 </script>
+
+<svelte:window onkeydown={hotkey} />
 
 {#snippet brandMark()}
 	{#if logo}<img src={logo} alt="" class="logo" />{:else}<Mark size={36} />{/if}
@@ -244,7 +305,7 @@
 		</button>
 
 		<nav class="pills" aria-label={t('nav.menu')}>
-			{#each nav as entry ('items' in entry ? entry.key : entry.href)}
+			{#each nav as entry, i ('items' in entry ? entry.key : entry.href)}
 				{#if 'items' in entry}
 					{@const current = openIn(entry)}
 					<button type="button" class="pill" class:on={!!current} popovertarget="nav-{entry.key}" title={entry.label} style:view-transition-name={current ? 'nav-pill' : undefined}>
@@ -253,9 +314,14 @@
 					</button>
 				{:else}
 					{@const on = active(entry)}
-					<a href={entry.href} class="pill" aria-current={on ? 'page' : undefined} title={entry.label} style:view-transition-name={on ? 'nav-pill' : undefined}>
+					<a href={entry.href} class="pill" class:first={i === 0} aria-current={on ? 'page' : undefined} title={entry.label} style:view-transition-name={on ? 'nav-pill' : undefined}>
 						<Icon name={entry.icon} size={19} /><span class="txt">{entry.label}</span>
 					</a>
+				{/if}
+				{#if i === 0}
+					<button type="button" class="pill find" aria-label={t('common.search')} aria-haspopup="dialog" title="{t('common.search')} (Ctrl+K)" onclick={() => (finding = true)}>
+						<Icon name="search" size={19} />
+					</button>
 				{/if}
 			{/each}
 		</nav>
@@ -353,7 +419,7 @@
 				</div>
 			</div>
 		{:else if !offLimits}
-			{@render children()}
+			{#key mount}{@render children()}{/key}
 		{/if}
 	</main>
 
@@ -378,28 +444,42 @@
 		</button>
 	</nav>
 
-	<dialog class="sheet" bind:this={sheet} aria-label={t('nav.menu')}>
-		<div class="grabber" aria-hidden="true"></div>
-		<div class="tiles">
-			{#each pages as item (item.href)}
-				<a href={item.href} class="tile" aria-current={active(item) ? 'page' : undefined}>
-					<span class="tile-icon"><Icon name={item.icon} />{#if item.badge}<span class="dot" aria-hidden="true"></span>{/if}</span>{item.label}{#if item.badge}<span class="sr-only"> ({item.badge})</span>{/if}
-				</a>
-			{/each}
-		</div>
-		<div class="sheet-list">
-			{#each others as c (c.id)}
-				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
-			{/each}
-			{#if others.length}<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>{/if}
-			<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
-			<div class="menu-item plain"><LangSwitch /></div>
-			{@render themeButton()}
-			<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
-			{#if app.me}<p class="small muted me">{app.me.user.name} · {app.me.user.email}</p>{/if}
-		</div>
-		<button type="button" class="btn block" onclick={() => sheet.close()}>{t('common.close')}</button>
+	<dialog class="sheet" bind:this={sheet} aria-label={t('nav.menu')} onclose={() => (sheetQuery = '')}>
+		<!-- Search and close stay on top while the sheet scrolls; swipe the header down to close. The header takes
+		     focus on opening: the search field would raise the phone's keyboard over the tiles. -->
+		<!-- svelte-ignore a11y_autofocus -->
+		<header class="sheet-head" data-handle tabindex="-1" autofocus>
+			<div class="grabber" aria-hidden="true"></div>
+			<div class="row find">
+				<div class="grow"><QuickSearch items={targets} onpick={go} bind:query={sheetQuery} /></div>
+				<button type="button" class="btn ghost icon" aria-label={t('common.close')} onclick={() => sheet.close()}><Icon name="x" /></button>
+			</div>
+		</header>
+		{#if !sheetQuery.trim()}
+			<div class="tiles">
+				{#each pages as item (item.href)}
+					<a href={item.href} class="tile" aria-current={active(item) ? 'page' : undefined}>
+						<span class="tile-icon"><Icon name={item.icon} />{#if item.badge}<span class="dot" aria-hidden="true"></span>{/if}</span>{item.label}{#if item.badge}<span class="sr-only"> ({item.badge})</span>{/if}
+					</a>
+				{/each}
+			</div>
+			<div class="sheet-list">
+				{#each others as c (c.id)}
+					<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
+				{/each}
+				{#if others.length}<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>{/if}
+				<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
+				<div class="menu-item plain"><LangSwitch /></div>
+				{@render themeButton()}
+				<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
+				{#if app.me}<p class="small muted me">{app.me.user.name} · {app.me.user.email}</p>{/if}
+			</div>
+		{/if}
 	</dialog>
+
+	<Modal bind:open={finding} title={t('common.search')} dirty={false}>
+		<QuickSearch items={targets} onpick={go} all autofocus />
+	</Modal>
 </div>
 
 <style>
@@ -510,6 +590,9 @@
 	.nav-menu {
 		width: 260px;
 	}
+	.pill.find {
+		padding: 0 13px;
+	}
 	.actions {
 		display: flex;
 		align-items: center;
@@ -547,6 +630,17 @@
 		cursor: default;
 	}
 
+	/* The dashboard pill keeps only its house icon unless it is the current page: room for the search button. */
+	.pill.first:not([aria-current='page']) {
+		padding: 0 14px;
+	}
+	.pill.first:not([aria-current='page']) .txt {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+	}
 	/* Russian and Spanish labels do not fit even in the 1440px header: their inactive pills always keep only the icon. */
 	.pill:is(:lang(ru), :lang(es)):not([aria-current='page']):not(.on) {
 		padding: 0 14px;
@@ -757,7 +851,7 @@
 			width: 100vw;
 			max-width: 100vw;
 			max-height: 88dvh;
-			padding: 10px var(--s2) calc(var(--s2) + env(safe-area-inset-bottom));
+			padding: 0 var(--s2) calc(var(--s2) + env(safe-area-inset-bottom));
 			border: 0;
 			border-start-start-radius: 28px;
 			border-start-end-radius: 28px;
@@ -776,10 +870,22 @@
 			transform: translateY(100%);
 		}
 	}
+	.sheet-head {
+		position: sticky;
+		top: 0;
+		z-index: 1;
+		padding-block: 10px 4px;
+		background: var(--surface);
+		outline: none;
+		touch-action: none;
+	}
+	.sheet-head .find {
+		align-items: start;
+	}
 	.grabber {
 		width: 40px;
 		height: 5px;
-		margin: 0 auto 4px;
+		margin: 0 auto 8px;
 		border-radius: 3px;
 		background: var(--surface-3);
 	}
