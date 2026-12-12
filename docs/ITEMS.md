@@ -84,7 +84,15 @@ type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'excise' | 's
   location_id; location_on_hand /* units at that location after it */; source_id; reference };
 ```
 
-`409 stock_not_tracked` when recording a movement for an item without stock tracking.
+`409 stock_not_tracked` when recording a movement for an item without stock tracking. A movement
+changes the average cost of every later sale, so it may not be dated in or before the end of the last
+closed period (a filed VAT period or closed books), even in an earlier period that is still open
+(`409 period_locked`).
+
+Stock tracking and the catalogue cost shape an item's stock postings back to its first movement:
+tracking cannot be turned off once the item has stock history (`409 stock_history`; archive it
+instead), and turning it on or changing the cost is refused when it would change postings in a closed
+period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
 
 ## Valuation
 
@@ -105,7 +113,8 @@ cost formula; one average per item keeps the Inventory account equal to the valu
 - Excise on goods that stay in stock and the cost of digital tax stamps are added to the value of the
   units on hand (value-only `excise` and `stamps` movements, IAS 2.10–11; [EXCISE.md](EXCISE.md#ledger)).
   With no units on hand they stay an expense.
-- Same-day order: opening, receipts, transfers, adjustments, returns, sales.
+- Same-day order: opening, receipts, transfers, adjustments, returns, sales; events of one kind in the
+  order they were recorded.
 - Selling or writing off the last units clears the value exactly, so no cents linger.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
@@ -196,8 +205,9 @@ chosen items. Book quantities are as at the end of the count date and refresh un
 sales issued meanwhile are taken into account. Counters enter what they found (empty = not counted,
 no change), submit, and an **admin or the owner approves**: each difference becomes a stock
 adjustment at the location on the count date, valued at the average cost and posted Dr/Cr 1200
-Inventory against 5100 Stock adjustments. Approval is refused for a date in a filed VAT period
-(`409 period_locked`) and happens once (`409 status`). Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
+Inventory against 5100 Stock adjustments. Approval is refused for a date in or before a closed period
+(`409 period_locked`) and happens once (`409 status`). Edits of one sheet are saved one at a time, so two
+people counting different shelves never overwrite each other. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
 given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11), so invoice
 those instead of writing them off.
 

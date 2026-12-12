@@ -22,11 +22,19 @@ the order is billed (turned into a purchase).
   - stock-tracked catalogue items get a stock receipt at the order price in AED, at the order's
     delivery location (`location_id`, "Deliver to"), unless the receipt names another; without one,
     at the receiver's default location ([ITEMS.md](ITEMS.md#locations));
-  - until the order is billed, the receipt is owed to the supplier (Dr Inventory, Cr Accounts payable).
+  - until the order is billed, the receipt is owed to the supplier (Dr Inventory, Cr Accounts payable);
+  - the stock receipts and the order are saved together: a second receipt of the same units at the same
+    moment (another tab, a retry) gets `409 purchase_order_changed` and books nothing.
 - **Billing** creates the purchase (an expense):
   - it covers what was received, or the whole order when nothing was received;
   - it uses category `cost_of_sales` when stock-tracked items are on the order;
-  - a foreign supplier is booked as reverse charge, with VAT self-assessed at 5%;
+  - VAT is rounded once per category, as on the order's PDF and in its totals;
+  - a foreign supplier is booked as reverse charge, with VAT self-assessed at 5% of the lines that would
+    be standard rated here (S, AE); zero-rated, exempt and out-of-scope lines add none. One purchase has
+    one treatment: an order mixing categories reports its whole net in that treatment's box (the VAT is
+    right); record such a bill as one expense per category when the return needs the amounts split;
+  - the purchase and the billed mark are saved together (also when a supplier e-invoice bills the order):
+    a second bill at the same moment gets `409 purchase_order_changed` and records nothing;
   - the stock receipts are linked to the purchase: on the purchase's date its cost of the received goods
     clears what the receipts left owed (Dr 2000 / Cr 5000), so stock is not paid for twice and the
     receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings));
@@ -68,7 +76,8 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   - fees a marketplace kept from a payout ([MARKETPLACES.md](MARKETPLACES.md)): never, they are booked from
     the settlement.
 - **Who decides:** admins and the owner. Nobody decides on their own expense, except the owner.
-  Rejecting needs a reason; approving takes an optional comment.
+  Rejecting needs a reason; approving takes an optional comment. The decision sends the `updated_at` of
+  the version that was reviewed: an expense edited since (or trashed) gets `409 expense_changed`.
 - **Effect:** pending and rejected expenses stay out of the VAT return, the ledger, Corporate Tax, the
   dashboard and the CSV export. `expenses::load_range` returns approved expenses only.
   - Lists and backups still include them, marked `approval: "pending" | "rejected"`. Restoring a
@@ -94,8 +103,8 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | GET | `/api/companies/:cid/expense-approvals` | viewer | `{ settings, pending, rejected }` with `submitted_by_name` and `can_decide` |
 | GET | `/api/companies/:cid/expense-approvals/count` | viewer | `{ pending, rejected }`: expenses this member can decide, and their own rejected ones |
 | PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` |
-| POST | `/api/companies/:cid/expenses/:id/approve` | admin | `{ comment? }` |
-| POST | `/api/companies/:cid/expenses/:id/reject` | admin | `{ comment }` (required) |
+| POST | `/api/companies/:cid/expenses/:id/approve` | admin | `{ comment?, updated_at? }` |
+| POST | `/api/companies/:cid/expenses/:id/reject` | admin | `{ comment, updated_at? }` (comment required) |
 
 ## AI tools
 

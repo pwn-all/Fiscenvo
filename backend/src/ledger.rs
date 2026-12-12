@@ -306,6 +306,18 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
     all
 }
 
+/// The chart with the company's own bank accounts (1011… from the bank module) in it.
+pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<Vec<Account>> {
+    let mut all = chart(s);
+    for (code, name) in crate::bank::ledger_codes(st, ctx).await? {
+        if !all.iter().any(|a| a.code == code) {
+            all.push(Account { code, name, kind: AccountType::Asset, custom: false });
+        }
+    }
+    all.sort_by(|a, b| a.code.cmp(&b.code));
+    Ok(all)
+}
+
 /// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
 pub(crate) fn kind_by_code(code: &str) -> AccountType {
     match code.as_bytes().first() {
@@ -320,8 +332,11 @@ pub(crate) fn kind_by_code(code: &str) -> AccountType {
 pub(crate) struct Chart(pub(crate) HashMap<String, Account>);
 
 impl Chart {
-    pub(crate) fn new(s: &LedgerSettings) -> Self {
-        Self(chart(s).into_iter().map(|a| (a.code.clone(), a)).collect())
+    fn of(all: Vec<Account>) -> Self {
+        Self(all.into_iter().map(|a| (a.code.clone(), a)).collect())
+    }
+    pub(crate) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        Ok(Self::of(full_chart(st, ctx, &settings(st, ctx).await?).await?))
     }
     fn get(&self, code: &str) -> Account {
         self.0.get(code).cloned().unwrap_or_else(|| Account {
@@ -355,7 +370,9 @@ pub fn spread(amount: Decimal, start: Date, end: Date) -> Vec<(Date, Decimal)> {
         let share = if seg_end == end {
             left
         } else {
-            round2(amount * Decimal::from((seg_end - cursor).whole_days() + 1) / total)
+            // Never past what is left: rounding up small shares must not leave a negative last one.
+            let share = round2(amount * Decimal::from((seg_end - cursor).whole_days() + 1) / total);
+            if amount.is_sign_negative() { share.max(left) } else { share.min(left) }
         };
         left -= share;
         out.push((seg_end, share));
@@ -542,13 +559,22 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             let applied: Decimal =
                 s.doc.payments.iter().filter(|p| p.applied_with.is_some()).map(|p| round2(p.amount * fx)).sum();
             let mut open = gross - applied;
+            // Sales of all receipts together: the last one that earns takes the rounding of the others.
+            let mut sales_left = if gross.is_zero() { Decimal::ZERO } else { round2(open * net / gross) };
             // The earliest receipt is the sale, whatever order the receipts were recorded in (e.g. a Stripe sync).
             let mut receipts = payments_aed(s, gross, t.due.is_zero());
             receipts.sort_by_key(|r| r.0);
             for (d, aed, account) in receipts {
                 let earned = aed.min(open);
                 open -= earned;
-                let sales = if gross.is_zero() { Decimal::ZERO } else { round2(earned * net / gross) };
+                let sales = if gross.is_zero() || earned.is_zero() {
+                    Decimal::ZERO
+                } else if open.is_zero() {
+                    sales_left
+                } else {
+                    round2(earned * net / gross)
+                };
+                sales_left -= sales;
                 let p = entry(
                     d,
                     kind,
@@ -1372,7 +1398,7 @@ pub struct Books {
 
 impl Books {
     pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
-        Ok(Self { chart: Chart::new(&settings(st, ctx).await?), src: sources(st, ctx).await? })
+        Ok(Self { chart: Chart::load(st, ctx).await?, src: sources(st, ctx).await? })
     }
 
     pub fn profit_and_loss(&self, from: Date, to: Date, basis: Basis) -> ProfitAndLoss {
@@ -1474,7 +1500,7 @@ pub async fn profit_and_loss(
     to: Date,
     basis: Basis,
 ) -> AppResult<ProfitAndLoss> {
-    let chart = Chart::new(&settings(st, ctx).await?);
+    let chart = Chart::load(st, ctx).await?;
     Ok(profit_and_loss_of(&sources(st, ctx).await?, &chart, from, to, basis))
 }
 
@@ -1643,14 +1669,16 @@ async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResu
     }
     let sources = sources(st, ctx).await?;
     let postings = derive(&sources, basis);
-    Ok(ReportCtx { chart: Chart::new(&s), basis, sources, postings, from, to, year_start })
+    Ok(ReportCtx { chart: Chart::of(full_chart(st, ctx, &s).await?), basis, sources, postings, from, to, year_start })
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let s = settings(&st, &ctx).await?;
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
-    Ok(Json(json!({ "basis": s.basis, "accounts": chart(&s), "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
-                    "books_closed_until": closed.map(|d| d.to_string()) })))
+    Ok(Json(
+        json!({ "basis": s.basis, "accounts": full_chart(&st, &ctx, &s).await?, "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
+                    "books_closed_until": closed.map(|d| d.to_string()) }),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -1702,7 +1730,7 @@ async fn close_books(st: &AppState, ctx: &CompanyCtx, until: Option<Date>, reaso
 
 /// Income measured on the cash basis over the last 12 months, for the cash-basis limit.
 async fn recent_cash_income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Decimal> {
-    let (chart, today) = (Chart::new(&settings(st, ctx).await?), invoices::today());
+    let (chart, today) = (Chart::load(st, ctx).await?, invoices::today());
     Ok(income_total(&postings(st, ctx, Basis::Cash).await?, &chart, today - Duration::days(365), today))
 }
 
@@ -1740,8 +1768,8 @@ async fn add_account(
     let mut e = Errors::default();
     if a.code.len() != 4 || !a.code.bytes().all(|b| b.is_ascii_digit()) || a.code.starts_with('0') {
         e.add("code", "invalid");
-    } else if chart(&s).iter().any(|x| x.code == a.code) {
-        e.add("code", "taken");
+    } else if full_chart(&st, &ctx, &s).await?.iter().any(|x| x.code == a.code) {
+        e.add("code", "taken"); // a bank account's code included
     } else if kind_by_code(&a.code) != a.kind {
         e.add("type", "invalid"); // 1xxx assets, 2xxx liabilities, 3xxx equity, 4xxx income, 5xxx-9xxx costs
     }
@@ -1750,15 +1778,15 @@ async fn add_account(
     s.accounts.push(a.clone());
     save_settings(&st, &ctx, &s).await?;
     ctx.audit(&st.db, "ledger.account_added", json!({ "code": a.code })).await;
-    Ok((StatusCode::CREATED, Json(json!(chart(&s)))).into_response())
+    Ok((StatusCode::CREATED, Json(json!(full_chart(&st, &ctx, &s).await?))).into_response())
 }
 
 async fn accounts(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Json<Value>> {
     let r = report_ctx(&st, &ctx, &q).await?;
     let balances = net_by_account(&r.postings, None, r.to);
-    let s = settings(&st, &ctx).await?;
     Ok(Json(json!(
-        chart(&s)
+        full_chart(&st, &ctx, &settings(&st, &ctx).await?)
+            .await?
             .into_iter()
             .map(|a| {
                 let b = balances.get(&a.code).copied().unwrap_or_default();
@@ -1844,7 +1872,7 @@ async fn create_journal(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     data.reverses = None;
-    data.validate(&Chart::new(&settings(&st, &ctx).await?))?;
+    data.validate(&Chart::load(&st, &ctx).await?)?;
     let id = insert_journal(&st, &ctx, &data).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
 }
@@ -1862,7 +1890,17 @@ async fn reverse_journal(
     Input(body): Input<ReverseIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let all = load_journals(&st, &ctx).await?;
+    // Held through the insert: a second reversal at once would pass the check below too.
+    let lease = crate::try_lock(&st.db, &format!("journal-reverse:{id}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("already_reversed", "This journal is being reversed right now"))?;
+    let done = reverse_locked(&st, &ctx, id, body).await;
+    lease.release().await;
+    Ok((StatusCode::CREATED, Json(json!({ "id": done? }))).into_response())
+}
+
+async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: ReverseIn) -> AppResult<Uuid> {
+    let all = load_journals(st, ctx).await?;
     let j = all.iter().find(|j| j.id == id).ok_or_else(AppError::not_found)?;
     if all.iter().any(|x| x.data.reverses == Some(id)) || j.data.reverses.is_some() {
         return Err(AppError::conflict("already_reversed", "This journal is already reversed"));
@@ -1879,9 +1917,8 @@ async fn reverse_journal(
             .collect(),
         reverses: Some(id),
     };
-    data.validate(&Chart::new(&settings(&st, &ctx).await?))?;
-    let new_id = insert_journal(&st, &ctx, &data).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": new_id }))).into_response())
+    data.validate(&Chart::load(st, ctx).await?)?;
+    insert_journal(st, ctx, &data).await
 }
 
 fn asset_json(a: &Asset, today: Date) -> Value {
@@ -1944,7 +1981,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     if a.paid_from.is_empty() {
         a.paid_from = acct::BANK.into();
     }
-    validate_asset(&a, &Chart::new(&settings(st, ctx).await?), None)?;
+    validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     let id = Uuid::now_v7();
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, manual_asset(id, &a).as_ref())).await?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -1973,7 +2010,7 @@ async fn update_asset(
     Input(mut a): Input<AssetData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let chart = Chart::new(&settings(&st, &ctx).await?);
+    let chart = Chart::load(&st, &ctx).await?;
     let stored = load_assets(&st, &ctx).await?;
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
     let (row_id, expense_id, after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
@@ -2209,7 +2246,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         .collect(),
                     reverses: None,
                 };
-                data.validate(&Chart::new(&settings(st, ctx).await?))?;
+                data.validate(&Chart::load(st, ctx).await?)?;
                 let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
                 let id = insert_journal(st, ctx, &data).await?;
                 let summary = format!("Journal entry {}: {} (AED {total})", data.date, data.memo);
@@ -2355,7 +2392,7 @@ mod tests {
     }
 
     fn chart0() -> Chart {
-        Chart::new(&LedgerSettings::default())
+        Chart::of(chart(&LedgerSettings::default()))
     }
 
     fn all_balanced(ps: &[Posting]) {
@@ -2371,6 +2408,10 @@ mod tests {
         assert_eq!(s[0], (day("2027-01-31"), d("10191.78"))); // 31/365
         assert_eq!(s.iter().map(|x| x.1).sum::<Decimal>(), d("120000"));
         assert_eq!(spread(d("100"), day("2026-12-20"), day("2026-12-20")), vec![(day("2026-12-20"), d("100"))]);
+        // Small amounts: rounded-up shares stop at what is left, the last month is never negative.
+        let tiny: Vec<Decimal> =
+            spread(d("0.02"), day("2026-01-01"), day("2026-04-01")).into_iter().map(|x| x.1).collect();
+        assert_eq!(tiny, vec![d("0.01"), d("0.01"), d("0.00"), d("0.00")]);
     }
 
     #[test]
@@ -2501,6 +2542,19 @@ mod tests {
         let revenue = |from, to| pl_of(&ps, &chart0(), day(from), day(to), Basis::Cash).revenue;
         assert_eq!(revenue("2026-11-01", "2026-11-30"), d("1000"));
         assert_eq!(revenue("2026-12-01", "2026-12-31"), Decimal::ZERO, "the later receipt is a customer credit");
+        // Paid in three parts: the last receipt takes the rounding, so sales and VAT match the invoice.
+        let inv = invoice(
+            "invoice",
+            "2026-11-01",
+            "10",
+            None,
+            &[("2026-11-02", "3.50"), ("2026-11-03", "3.50"), ("2026-11-04", "3.50")],
+        );
+        let ps = invoice_postings(&inv, Basis::Cash);
+        all_balanced(&ps);
+        let tb = trial_balance(&ps, &chart0(), day("2026-11-30"), Basis::Cash);
+        let row = |code: &str| tb.rows.iter().find(|r| r.code == code).map(|r| r.debit - r.credit).unwrap_or_default();
+        assert_eq!((row(acct::SALES), row(acct::VAT_OUTPUT)), (d("-10.00"), d("-0.50")));
     }
 
     #[test]

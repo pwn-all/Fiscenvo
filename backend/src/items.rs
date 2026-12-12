@@ -456,10 +456,11 @@ impl Valuation {
 }
 
 /// Weighted moving average over the whole company (locations split quantities, not cost). Same-day
-/// events apply opening → receipts → transfers → adjustments → returns → sales. `start_average`
+/// events apply opening → receipts → transfers → adjustments → returns → sales, each kind in the order
+/// its sources were created (ids are UUIDv7), whatever order they were read in. `start_average`
 /// (the catalogue cost) values sales made before the first receipt.
 pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
-    events.sort_by_key(|e| (e.date, e.kind as u8));
+    events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
     let (mut qty, mut avg, mut val) = (Decimal::ZERO, start_average, Decimal::ZERO);
     let mut locations: BTreeMap<Uuid, Decimal> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
@@ -532,7 +533,7 @@ pub struct StoredMovement {
 }
 
 pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
-    let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1")
+    let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1 ORDER BY id")
         .bind(ctx.id)
         .fetch_all(&st.db)
         .await?;
@@ -791,7 +792,35 @@ fn item_json(item: &Item, val: Option<&Valuation>) -> Value {
     out
 }
 
-pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m: MovementData) -> AppResult<Uuid> {
+pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: MovementData) -> AppResult<Uuid> {
+    let m = checked_movement(st, ctx, item, m).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
+        .await;
+    Ok(id)
+}
+
+/// A movement changes the average cost of every later sale of the item, so it may not be dated in or
+/// before a closed period (a filed VAT period or closed books): the cost of sales filed there would move.
+pub(crate) async fn ensure_after_locked(st: &AppState, ctx: &CompanyCtx, date: Date) -> AppResult<()> {
+    if crate::filings::locked_until(&st.db, ctx.id).await?.is_some_and(|until| date <= until) {
+        return Err(AppError::conflict(
+            "period_locked",
+            "Stock dated on or before a closed period would change its cost of sales: date it after it",
+        ));
+    }
+    Ok(())
+}
+
+/// The checks of `record_movement`, for a caller that inserts on its own transaction (`insert_movement`).
+pub async fn checked_movement(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    item: &Item,
+    mut m: MovementData,
+) -> AppResult<MovementData> {
     ctx.require(Role::Accountant)?;
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
@@ -801,7 +830,7 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
         return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
     }
     if let Some(d) = v::parse_date(&m.date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // stock postings land on this date
+        ensure_after_locked(st, ctx, d).await?; // stock postings land on this date
         crate::excise::ensure_open(st, ctx, d, &[item.id]).await?;
     }
     m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
@@ -814,12 +843,7 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, mut m
             }
         }
     }
-    let mut tx = ctx.begin(&st.db).await?;
-    let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
-        .await;
-    Ok(id)
+    Ok(m)
 }
 
 /// Stores a checked movement on the caller's transaction (stock counts record theirs with the approval).
@@ -1109,6 +1133,36 @@ async fn read(
     Ok(Json(detail(&st, &ctx, id).await?))
 }
 
+/// Stock tracking and the catalogue cost (which values sales before the first receipt) shape the item's
+/// stock postings back to its first movement. Turning tracking off would drop its history from the books
+/// (`409 stock_history`); turning it on or changing the cost may not change a closed period (`409 period_locked`).
+async fn ensure_stock_kept(st: &AppState, ctx: &CompanyCtx, old: &Item, new: &ItemData) -> AppResult<()> {
+    let (was, is) = (old.data.track_stock, new.track_stock);
+    if (!was && !is) || (was == is && old.data.cost == new.cost) {
+        return Ok(());
+    }
+    let entries = async |i: &Item| -> AppResult<(bool, std::collections::BTreeSet<(Date, String)>)> {
+        let vals = valuations(st, ctx, std::slice::from_ref(i)).await?;
+        let Some(v) = vals.get(&i.id) else { return Ok((false, Default::default())) };
+        Ok((
+            !v.history.is_empty(),
+            item_postings(i, v).into_iter().map(|p| (p.date, format!("{:?}", p.lines))).collect(),
+        ))
+    };
+    let (history, before) = entries(old).await?;
+    if !is {
+        return match history {
+            true => Err(AppError::conflict(
+                "stock_history",
+                "This item has stock history: stock tracking stays on (archive the item instead)",
+            )),
+            false => Ok(()),
+        };
+    }
+    let (_, after) = entries(&Item { data: new.clone(), ..old.clone() }).await?;
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, before.symmetric_difference(&after).map(|e| e.0)).await
+}
+
 /// An item as an edit sends it: with `updated_at` of the version the edit started from, the save is
 /// refused (`409 item_changed`) if someone changed the item since; without it, the last write wins.
 #[derive(Deserialize)]
@@ -1131,7 +1185,8 @@ async fn update(
     data.validate()?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
-    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data.excise).await?;
+    ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
+    crate::excise::ensure_item_unchanged(&st, &ctx, id, &data).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query(
@@ -1598,6 +1653,14 @@ mod tests {
         let v = value(vec![ev(1, EventKind::Sale, "-5", None), ev(2, EventKind::Receipt, "3", Some("10"))], d("20"));
         assert_eq!((v.on_hand, v.average, v.value), (d("-2"), d("20"), d("-40.00")));
         assert_eq!(stock(&item_postings(&item, &v)), d("-40.00"));
+        // Two receipts on one day settling units sold short: the one recorded first settles them,
+        // whatever order the database returned them in.
+        let (first, second) = (ev(2, EventKind::Receipt, "5", Some("10")), ev(2, EventKind::Receipt, "5", Some("20")));
+        let sold = ev(1, EventKind::Sale, "-5", None);
+        let a = value(vec![sold.clone(), first.clone(), second.clone()], d("15"));
+        let b = value(vec![second, first, sold], d("15"));
+        assert_eq!((a.average, a.value), (b.average, b.value));
+        assert_eq!((a.average, a.value), (d("20"), d("100.00")));
     }
 
     #[test]

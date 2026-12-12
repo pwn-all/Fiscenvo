@@ -677,3 +677,164 @@ async fn bank_match_calls_stripe_outside_the_line_lock() {
     assert_eq!(ceo.ok("GET", &inv_path, None).await["online_payment"]["active"], false);
     assert_eq!(*locked.lock().unwrap(), [false], "switched off once, with the line released");
 }
+
+/// Bank account codes are allocated once each (around custom accounts) and belong to the chart; a transfer
+/// between accounts in two currencies books its spread; a new rate leaves posted lines alone; two lines
+/// never settle one bill; reverse-charge expenses from rules self-assess their VAT; an import undone while
+/// a line of it is categorised never leaves a categorised line behind.
+#[tokio::test]
+async fn bank_codes_fx_and_races() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("fx-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, bank) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/bank"));
+
+    // --- Codes: around a custom account, distinct when created at once, part of the chart ----------
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({ "code": "1011", "name": "Float", "type": "asset" })),
+    )
+    .await;
+    let main = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main" }))).await;
+    assert_eq!(main["ledger_code"], "1010");
+    let (accounts, mut tab) = (format!("{bank}/accounts"), ceo.clone());
+    let (usd, savings) = tokio::join!(
+        ceo.ok("POST", &accounts, Some(json!({ "name": "USD", "currency": "USD", "exchange_rate": "3.6725" }))),
+        tab.ok("POST", &accounts, Some(json!({ "name": "Savings" })))
+    );
+    let (usd_code, savings_code) = (usd["ledger_code"].as_str().unwrap(), savings["ledger_code"].as_str().unwrap());
+    let mut codes = [usd_code, savings_code];
+    codes.sort();
+    assert_eq!(codes, ["1012", "1013"], "the custom 1011 is skipped, each account has its own code");
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/ledger/accounts"),
+            Some(json!({ "code": usd_code, "name": "X", "type": "asset" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")));
+    let chart = ceo.ok("GET", &format!("{base}/ledger/settings"), None).await;
+    assert!(chart["accounts"].as_array().unwrap().iter().any(|a| a["code"] == usd_code && a["name"] == "USD"));
+    let opening = json!({ "date": "2026-12-01", "memo": "Savings opening", "lines": [
+        { "account": savings_code, "debit": "500" }, { "account": "3000", "credit": "500" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(opening)).await;
+
+    // --- A USD → AED transfer: AED 36,725 at the book rate left, AED 36,400 arrived ----------------
+    let import = |id: &Value, content: &str| {
+        (
+            format!("{bank}/accounts/{}/import", id["id"].as_str().unwrap()),
+            json!({ "content": content, "filename": "s" }),
+        )
+    };
+    let head = "Transaction Date;Description;Ref No.;Debit;Credit\n";
+    let (path, body) = import(&usd, &format!("{head}05/12/2026;TRANSFER TO MAIN;U1;10,000.00;\n"));
+    ceo.ok("POST", &path, Some(body)).await;
+    ceo.ok(
+        "POST",
+        &format!("{bank}/rules"),
+        Some(json!({ "contains": "aws emea", "direction": "out", "supplier": "Amazon Web Services EMEA",
+                     "category": "software", "treatment": "reverse_charge", "auto": true })),
+    )
+    .await;
+    let (path, body) = import(
+        &main,
+        &format!(
+            "{head}06/12/2026;TRANSFER FROM USD;A1;;36,400.00\n07/12/2026;GULF SUPPLIES;P1;1,050.00;\n\
+             07/12/2026;GULF SUPPLIES 2;P2;1,050.00;\n08/12/2026;AWS EMEA;W1;100.00;\n"
+        ),
+    );
+    ceo.ok("POST", &path, Some(body)).await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = |r: &str| format!("{bank}/transactions/{}", tx[r]["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{}/categorise", line("U1")), Some(json!({ "account": "1010" }))).await;
+    ceo.ok("POST", &format!("{}/categorise", line("A1")), Some(json!({ "account": usd_code }))).await;
+    let tb = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-06"), None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"]);
+        tb["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let n = |k: &str| r[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+                (r["code"].as_str().unwrap().to_string(), (n("debit") - n("credit")).to_string())
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let before = tb(&mut ceo).await;
+    assert_eq!(
+        (before["1010"].as_str(), before[usd_code].as_str(), before["7300"].as_str()),
+        ("36400.00", "-36725.00", "325.00"),
+        "the AED account shows what arrived, the spread is an FX loss: {before:?}"
+    );
+    // A new rate is for lines categorised from now on.
+    let renamed = json!({ "name": "USD", "currency": "USD", "exchange_rate": "3.70" });
+    ceo.ok("PUT", &format!("{bank}/accounts/{}", usd["id"].as_str().unwrap()), Some(renamed)).await;
+    assert_eq!(tb(&mut ceo).await, before, "posted lines keep their rate");
+
+    // --- Reverse charge from a rule: the 5% is self-assessed -------------------------------------
+    let expenses = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let aws = expenses.as_array().unwrap().iter().find(|e| e["supplier_name"] == "Amazon Web Services EMEA").unwrap();
+    assert_eq!(
+        (aws["treatment"].as_str(), aws["net_amount"].as_str(), aws["vat_amount"].as_str()),
+        (Some("reverse_charge"), Some("100.00"), Some("5.00"))
+    );
+
+    // --- Two lines matched to one bill at once: one wins ----------------------------------------
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-12-07", "supplier_name": "Gulf Supplies", "document_number": "G-7", "description": "Stock",
+                         "category": "other", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" })),
+        )
+        .await;
+    let to_bill = json!({ "links": [{ "kind": "expense", "id": bill["id"] }] });
+    let (p1, p2, mut tab) = (format!("{}/match", line("P1")), format!("{}/match", line("P2")), ceo.clone());
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &p1, Some(to_bill.clone())), tab.call("POST", &p2, Some(to_bill.clone())));
+    assert_eq!([a.0, b.0].iter().filter(|s| **s == StatusCode::OK).count(), 1, "{} / {}", a.1, b.1);
+    let matched = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions?status=matched"), None).await);
+    assert_eq!(["P1", "P2"].iter().filter(|r| matched.contains_key(**r)).count(), 1, "one line settles the bill");
+
+    // --- Undoing an import while one of its lines is categorised ---------------------------------
+    let (path, body) = import(&main, &format!("{head}09/12/2026;BANK FEE;X1;12.00;\n"));
+    let imported = ceo.ok("POST", &path, Some(body)).await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let categorise = format!("{bank}/transactions/{}/categorise", tx["X1"]["id"].as_str().unwrap());
+    let undo = format!("{bank}/imports/{}", imported["import_id"].as_str().unwrap());
+    let mut tab = ceo.clone();
+    let (c, u) = tokio::join!(
+        ceo.call("POST", &categorise, Some(json!({ "account": "7100" }))),
+        tab.call("DELETE", &undo, None)
+    );
+    let left = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions?status=categorised"), None).await);
+    let fee_posted = left.contains_key("X1");
+    assert!(
+        (u.0 == StatusCode::NO_CONTENT && !fee_posted) || (u.0 == StatusCode::CONFLICT && fee_posted),
+        "undone and gone, or refused and kept: {:?} {} / {:?} {}",
+        c.0,
+        c.1,
+        u.0,
+        u.1
+    );
+}

@@ -258,8 +258,9 @@ async fn update_location(
     let main = old.main;
     d.normalize();
     d.validate(main)?;
-    // Duty status is read from the flag for the whole history: it cannot flip once excise returns are filed.
-    if old.data.designated_zone.is_some() != d.designated_zone.is_some()
+    // Duty status (and whether a zone clears customs: EX200 box 3 or 4) is read from the flags for the whole
+    // history: they cannot flip once excise returns are filed.
+    if (old.data.designated_zone.is_some(), old.data.zone_customs) != (d.designated_zone.is_some(), d.zone_customs)
         && !crate::excise::filed_periods(&st.db, ctx.id).await?.is_empty()
     {
         return Err(AppError::conflict(
@@ -850,6 +851,13 @@ async fn put_count(
     Input(req): Input<CountSheetIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Edits of one sheet run one at a time, each on the lines the previous one saved.
+    sqlx::query("SELECT 1 FROM stock_counts WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
     let mut c: Stored<CountDoc> = load_one(&st, &ctx, COUNTS, id).await?;
     if c.status != "draft" {
         return Err(not_allowed(&c.status));
@@ -869,7 +877,6 @@ async fn put_count(
     c.doc.notes = req.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     e.opt_text("notes", &c.doc.notes, 1000);
     e.finish()?;
-    let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, COUNTS, &c, "draft").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock_count.updated", json!({ "count_id": id })).await;
@@ -905,7 +912,7 @@ async fn count_action(
             ctx.require(Role::Admin)?;
             let date = v::parse_date(&c.doc.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
             // The adjustments reach the books on the count date.
-            crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+            items::ensure_after_locked(&st, &ctx, date).await?;
             let ids: Vec<Uuid> = c.doc.lines.iter().map(|l| l.item_id).collect();
             crate::excise::ensure_open(&st, &ctx, date, &ids).await?;
             let catalogue = items::load_items(&st, &ctx).await?;

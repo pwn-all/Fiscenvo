@@ -19,14 +19,15 @@ principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries pay
 tax stamps ([EXCISE.md](EXCISE.md#ledger)), 6100–7900 operating
 costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
-session closes), 8000 Corporate Tax. Admins add custom 4-digit accounts; the first digit fixes the type
-(1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
+session closes), 8000 Corporate Tax. Each bank account of the bank module has its own code (1010, 1011,
+…, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (not a
+code a bank account has); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 
 ## Two bases
 
 | | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
 |---|---|---|
-| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received, earliest receipt first whatever order they were recorded in; money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
+| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
 | Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision: gratuity is a cost when, and only as far as, money leaves a bank or cash account (10xx) against it, paid from 2300 or from another liability a journal moved it to first (e.g. 2200); money coming back (e.g. a reversed payment) undoes the cost |
@@ -39,7 +40,7 @@ The company setting is the default; every report and `profit_and_loss` can show 
 
 A document whose period does not lie entirely in its own month is spread over the period by days,
 one share per calendar month dated at the month's last day inside the period (rounding goes to the
-last share). Relative to the document date:
+last share; a rounded-up share never exceeds what is left, so no share is negative). Relative to the document date:
 
 - shares after the document wait in **1400 Prepaid expenses** (costs) or **2400 Deferred revenue**
   (invoices issued ahead, customer advances);
@@ -139,7 +140,8 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
 ## Journals
 
 Balanced manual entries (opening balances, accruals, corrections). They are never edited or deleted:
-**Reverse** posts the opposite entry, so the audit trail stays complete. Neither a journal nor its
+**Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
+one sent at the same moment, gets `409 already_reversed`). Neither a journal nor its
 reversal can be dated in a filed VAT period (`409 period_locked`).
 
 ## Amendments

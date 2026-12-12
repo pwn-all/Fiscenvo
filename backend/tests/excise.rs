@@ -436,6 +436,17 @@ async fn excise_from_import_to_filed_return() {
     let (status, err) =
         ceo.call("PUT", &format!("{stock}/locations/{zone}"), Some(json!({ "name": "Jebel Ali bonded" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+    let customs =
+        json!({ "name": "Jebel Ali bonded", "code": "JA", "designated_zone": "DZ-0001", "zone_customs": true });
+    let (status, err) = ceo.call("PUT", &format!("{stock}/locations/{zone}"), Some(customs)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")), "box 3 stays box 3");
+    // Registration settings that would move the filed return's events stay as they are.
+    let mut settings = ceo.ok("GET", &format!("{base}/excise/settings"), None).await;
+    settings["registered_from"] = json!("2026-11-01");
+    let (status, err) = ceo.call("PUT", &format!("{base}/excise/settings"), Some(settings.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+    settings["registered_from"] = json!("2026-01-01");
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await; // nothing filed moves
     let content = ceo.ok("GET", &faf, None).await["content"].as_str().unwrap().to_string();
     assert!(content.contains(",06-10-2026,14-11-2026,Duty suspended"), "tax payment date of the release");
 }
@@ -533,6 +544,34 @@ async fn stamp_coverage_is_used_once() {
     let refused: Vec<&Value> = [&a, &b].into_iter().filter(|r| !r.0.is_success()).map(|r| &r.1).collect();
     assert_eq!(refused.len(), 1, "{a:?} {b:?}");
     assert_eq!(refused[0]["error"], "stamps_missing", "{a:?} {b:?}");
+
+    // A shortfall an admin allowed never holds up a document that puts no units on the market.
+    let invoice = |customer: &Value, date: &str, export: bool| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date,
+                "currency": if export { "USD" } else { "AED" }, "exchange_rate": if export { Some("3.6725") } else { None },
+                "payment_means": "30", "transaction_flags": if export { "00000001" } else { "00000000" }, "location_id": zone,
+                "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": if export { "1" } else { "4" },
+                            "unit_code": "H87", "unit_price": "30", "tax_category": if export { "Z" } else { "S" }, "item_id": cigs }] })
+    };
+    let short = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice(&oasis, "2026-11-11", false))).await;
+    let short_id = short["id"].as_str().unwrap();
+    ceo.ok(
+        "POST",
+        &format!("{stamps}/override"),
+        Some(json!({ "source_id": short_id, "reason": "Stamped by the producer" })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{base}/invoices/{short_id}/issue"), None).await;
+    let globex = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Globex Inc", "legal_name": "Globex Inc",
+                          "address": { "street": "Main St", "city": "City", "region": "NY", "country": "US" } })),
+        )
+        .await;
+    let export = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice(&globex, "2026-11-12", true))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", export["id"].as_str().unwrap()), None).await;
 }
 
 /// Review fixes: a debit note and a price-only credit note move no goods, so they are no excise release,

@@ -17,6 +17,8 @@
 		sessionStorage.removeItem('bankfeed_pending');
 		const pending = JSON.parse(raw ?? 'null') as { cid: string; id: string; at: number } | null;
 		const params = Object.fromEntries(page.url.searchParams);
+		// The code and state stay out of the history and of a reload.
+		history.replaceState(history.state, '', '/bank-feeds/callback');
 		if (!pending || Date.now() - pending.at > 15 * 60_000) {
 			error = t('bf.callback_failed');
 			return;

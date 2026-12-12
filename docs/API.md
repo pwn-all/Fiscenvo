@@ -2,7 +2,7 @@
 
 All endpoints live under `/api` and exchange JSON (`Content-Type: application/json`).
 Money, quantities and rates are **decimal strings** (`"1050.00"`), never floats.
-Dates are `YYYY-MM-DD`, timestamps are RFC 3339 strings.
+Dates are `YYYY-MM-DD` in the years 1900–2199 (anything else is `invalid_date`), timestamps are RFC 3339 strings.
 
 ## Feature modules
 
@@ -179,7 +179,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch` |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed`, `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `exchange_rate_mismatch` |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |

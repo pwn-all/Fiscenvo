@@ -267,3 +267,87 @@ async fn catalogue_ai_and_inventory() {
     let item = ceo.ok("GET", &format!("{items}/{laptop_id}"), None).await;
     assert_eq!((item["name"].as_str(), item["stock"]["on_hand"].as_str()), (Some("Laptop 14"), Some("11")));
 }
+
+/// Stock shapes the cost of every later sale: once a VAT period is filed, nothing dated before its end
+/// moves stock, tracking never goes off with history behind it, and turning it on (or a new catalogue
+/// cost) may not change a filed period.
+#[tokio::test]
+async fn stock_history_stays_and_filed_periods_hold() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("hist-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let item = |name: &str, tracked: bool| json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "852852", "cost": "15", "track_stock": tracked });
+    let widget =
+        ceo.ok("POST", &format!("{base}/items"), Some(item("Widget", true))).await["id"].as_str().unwrap().to_string();
+    let gadget =
+        ceo.ok("POST", &format!("{base}/items"), Some(item("Gadget", false))).await["id"].as_str().unwrap().to_string();
+    let movements = format!("{base}/items/{widget}/movements");
+    let receipt = |date: &str| json!({ "kind": "receipt", "date": date, "quantity": "10", "unit_cost": "20" });
+    ceo.ok("POST", &movements, Some(receipt("2026-03-02"))).await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    for (id, date) in [(&widget, "2026-03-10"), (&gadget, "2026-03-12")] {
+        let draft = ceo
+            .ok(
+                "POST",
+                &format!("{base}/invoices"),
+                Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED",
+                              "payment_means": "30", "transaction_flags": "00000000",
+                              "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "852852", "quantity": "2", "unit_code": "H87",
+                                          "unit_price": "50", "tax_category": "S", "item_id": id }] })),
+            )
+            .await;
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    }
+    let march = format!("{base}/filings/vat/2026-03-01");
+    for check in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{march}/confirm"), Some(json!({ "item": check }))).await;
+    }
+    ceo.ok("POST", &format!("{march}/approve"), None).await;
+    ceo.ok("POST", &format!("{march}/mark-filed"), Some(json!({ "reference": "FTA-VAT-3", "filed_at": "2026-04-20" })))
+        .await;
+
+    // February is not filed, but a receipt there would re-cost March's sale.
+    let (status, err) = ceo.call("POST", &movements, Some(receipt("2026-02-20"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    ceo.ok("POST", &movements, Some(receipt("2026-04-02"))).await;
+    // Tracking stays on while there is history: off, its stock and cost of sales would vanish.
+    let mut w = ceo.ok("GET", &format!("{base}/items/{widget}"), None).await;
+    w["track_stock"] = json!(false);
+    let (status, err) = ceo.call("PUT", &format!("{base}/items/{widget}"), Some(w.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("stock_history")));
+    // A new catalogue cost that values nothing already sold is fine.
+    w["track_stock"] = json!(true);
+    w["cost"] = json!("18");
+    ceo.ok("PUT", &format!("{base}/items/{widget}"), Some(w)).await;
+    // Turning tracking on for an item sold in March would post cost of sales into it.
+    let mut g = ceo.ok("GET", &format!("{base}/items/{gadget}"), None).await;
+    g["track_stock"] = json!(true);
+    let (status, err) = ceo.call("PUT", &format!("{base}/items/{gadget}"), Some(g)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}

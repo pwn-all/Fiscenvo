@@ -148,9 +148,6 @@ impl PoLine {
     fn net(&self, qty: Decimal) -> Decimal {
         round2(qty * self.unit_price)
     }
-    fn vat(&self, qty: Decimal) -> Decimal {
-        round2(self.net(qty) * calc::charged_rate(&self.tax_category) / Decimal::ONE_HUNDRED)
-    }
 }
 
 /// What a user edits while the order is a draft.
@@ -296,11 +293,22 @@ pub struct PoTotals {
     pub received_net: Decimal,
 }
 
+/// VAT rounded once per category, as on the order's PDF and on an invoice (`calc::compute`).
+fn vat_of(lines: &[PoLine], qty: impl Fn(&PoLine) -> Decimal) -> Decimal {
+    calc::CATEGORIES
+        .iter()
+        .map(|c| {
+            let taxable: Decimal = lines.iter().filter(|l| l.tax_category == *c).map(|l| l.net(qty(l))).sum();
+            round2(taxable * calc::charged_rate(c) / Decimal::ONE_HUNDRED)
+        })
+        .sum()
+}
+
 impl PoDoc {
     pub fn totals(&self) -> PoTotals {
         let lines = &self.input.lines;
         let net: Decimal = lines.iter().map(|l| l.net(l.quantity)).sum();
-        let vat: Decimal = lines.iter().map(|l| l.vat(l.quantity)).sum();
+        let vat = vat_of(lines, |l| l.quantity);
         PoTotals {
             net,
             vat,
@@ -411,18 +419,30 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Po> {
 
 async fn save(st: &AppState, ctx: &CompanyCtx, po: &mut Po) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, po).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes the order if nobody wrote it since it was loaded (`409 purchase_order_changed`): two receipts or
+/// bills of one order at once never both land.
+async fn save_in(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &mut Po) -> AppResult<()> {
     po.updated_at = sqlx::query_scalar(
-        "UPDATE purchase_orders SET status = $3, expense_id = $4, data = $5, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+        "UPDATE purchase_orders SET status = $3, expense_id = $4, data = $5, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(po.id)
     .bind(ctx.id)
     .bind(&po.status)
     .bind(po.expense_id)
     .bind(seal_doc(&ctx.dek, "purchase_orders", po.id, &po.doc))
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    .bind(po.updated_at)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        AppError::conflict("purchase_order_changed", "This purchase order was changed meanwhile; reload it")
+    })?;
     Ok(())
 }
 
@@ -584,11 +604,18 @@ async fn remove(
         return Err(not_allowed(&po.status));
     }
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("DELETE FROM purchase_orders WHERE id = $1 AND company_id = $2")
+    let gone = sqlx::query("DELETE FROM purchase_orders WHERE id = $1 AND company_id = $2 AND updated_at = $3")
         .bind(id)
         .bind(ctx.id)
+        .bind(po.updated_at)
         .execute(&mut *tx)
         .await?;
+    if gone.rows_affected() == 0 {
+        return Err(AppError::conflict(
+            "purchase_order_changed",
+            "This purchase order was changed meanwhile; reload it",
+        ));
+    }
     tx.commit().await?;
     ctx.audit(&st.db, "purchase_order.deleted", json!({ "purchase_order_id": id, "number": po.number })).await;
     Ok(StatusCode::NO_CONTENT)
@@ -682,7 +709,7 @@ fn compose(company: &str, po: &Po, message: Option<&str>) -> (String, String) {
 
 pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
-    let mut po = load(st, ctx, id).await?;
+    let po = load(st, ctx, id).await?;
     if !allowed(&po.status, "send") {
         return Err(not_allowed(&po.status));
     }
@@ -738,6 +765,8 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
             format!("The email was not sent: {err}"),
         ));
     }
+    // The email took a while: what it changes goes onto the order as it is now (a receipt may have landed).
+    let mut po = load(st, ctx, id).await?;
     if po.status == "draft" {
         po.status = "sent".into();
     }
@@ -810,7 +839,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     let location = crate::inventory::location_for(st, ctx, req.location_id.or(po.doc.input.location_id)).await?;
     let fx = po.doc.input.fx();
     let catalogue = items::load_items(st, ctx).await?;
-    let mut movements = Vec::new();
+    let mut checked = Vec::new();
     for r in &wanted {
         let line = &po.doc.input.lines[r.line];
         let Some(item) = line.item_id.and_then(|iid| catalogue.iter().find(|i| i.id == iid)) else { continue };
@@ -827,14 +856,32 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
             location_id: Some(location),
             ..Default::default()
         };
-        movements.push(items::record_movement(st, ctx, item, m).await?);
+        checked.push((item.id, items::checked_movement(st, ctx, item, m).await?));
+    }
+    // The stock and the order change together: a second receipt of the same units at once (or a retry
+    // after a failure) finds the order changed and books nothing.
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut movements = Vec::new();
+    for (item, m) in &checked {
+        movements.push(items::insert_movement(&mut tx, ctx, *item, m).await?);
     }
     for r in &wanted {
         po.doc.input.lines[r.line].received += r.quantity;
     }
-    po.doc.receipts.push(Receipt { date, lines: wanted, movements, by: ctx.auth.name.clone(), at: now() });
+    po.doc.receipts.push(Receipt {
+        date,
+        lines: wanted,
+        movements: movements.clone(),
+        by: ctx.auth.name.clone(),
+        at: now(),
+    });
     po.status = po.doc.receipt_status().into();
-    save(st, ctx, &mut po).await?;
+    save_in(&mut tx, ctx, &mut po).await?;
+    tx.commit().await?;
+    for (mid, (item, m)) in movements.iter().zip(&checked) {
+        ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item, "movement_id": mid, "kind": m.kind }))
+            .await;
+    }
     ctx.audit(&st.db, "purchase_order.received", json!({ "purchase_order_id": id, "status": po.status })).await;
     Ok(po)
 }
@@ -863,19 +910,23 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
     let any_received = d.lines.iter().any(|l| l.received > Decimal::ZERO);
     let qty = |l: &PoLine| if any_received { l.received } else { l.quantity };
     let net: Decimal = d.lines.iter().map(|l| l.net(qty(l))).sum();
-    let vat: Decimal = d.lines.iter().map(|l| l.vat(qty(l))).sum();
+    let vat = vat_of(&d.lines, qty);
     let stock = d
         .lines
         .iter()
         .any(|l| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).is_some_and(|i| i.data.track_stock));
     let first = d.lines.first().map_or("S", |l| l.tax_category.as_str());
     let foreign = d.supplier.country != "AE";
-    // A foreign supplier charges no UAE VAT: the buyer self-accounts for it (reverse charge).
+    // A foreign supplier charges no UAE VAT: the buyer self-accounts for it (reverse charge), at 5% on what
+    // would be standard rated here; zero-rated, exempt and out-of-scope lines add none.
+    // shortcut: one expense, one treatment: a bill mixing categories reports its whole net in the box of
+    // the treatment (the VAT is right); split it into one expense per category if returns need the amounts.
     let (treatment, vat_amount) = match (foreign, vat.is_zero(), first) {
-        (true, _, _) => (
-            "reverse_charge",
-            d.lines.iter().map(|l| round2(l.net(qty(l)) * Decimal::from(5) / Decimal::ONE_HUNDRED)).sum(),
-        ),
+        (true, _, _) => {
+            let taxable: Decimal =
+                d.lines.iter().filter(|l| matches!(l.tax_category.as_str(), "S" | "AE")).map(|l| l.net(qty(l))).sum();
+            ("reverse_charge", round2(taxable * Decimal::new(5, 2)))
+        }
         (false, false, _) => ("standard", vat),
         (false, true, "Z") => ("zero", Decimal::ZERO),
         (false, true, "E") => ("exempt", Decimal::ZERO),
@@ -921,25 +972,35 @@ pub async fn bill_po(
     }
     data.normalize();
     let day = data.validate()?;
-    let expense = expenses::insert(st, ctx, data, day, None).await?;
-    let po = link_bill(st, ctx, po, &expense).await?;
+    let mut po = po;
+    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None).await?;
+    claim_bill(&mut tx, ctx, &mut po, expense.id).await?;
+    tx.commit().await?;
+    expenses::inserted(st, ctx, &expense).await;
+    billed(st, ctx, &po, &expense).await?;
     Ok((po, expense))
 }
 
-/// Marks an order billed by `expense` (from the order itself or a supplier e-invoice). Its stock
-/// receipts move onto the purchase once the purchase is in the books (now, or when approved).
-pub async fn link_bill(st: &AppState, ctx: &CompanyCtx, mut po: Po, expense: &StoredExpense) -> AppResult<Po> {
+/// Marks an order billed by `expense` (from the order itself or a supplier e-invoice) on the transaction
+/// that records the expense: an order billed meanwhile (`409 purchase_order_changed`) rolls the expense back,
+/// so it is never in the books twice.
+pub async fn claim_bill(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &mut Po, expense: Uuid) -> AppResult<()> {
     if !allowed(&po.status, "bill") {
         return Err(not_allowed(&po.status));
     }
     po.status = "billed".into();
-    po.expense_id = Some(expense.id);
-    save(st, ctx, &mut po).await?;
+    po.expense_id = Some(expense);
+    save_in(db, ctx, po).await
+}
+
+/// Once the bill is committed: its stock receipts move onto the purchase once the purchase is in the
+/// books (now, or when approved).
+pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense) -> AppResult<()> {
     if expense.approval.is_none() {
-        link_stock(st, ctx, &po, expense.id).await?;
+        link_stock(st, ctx, po, expense.id).await?;
     }
     ctx.audit(&st.db, "purchase_order.billed", json!({ "purchase_order_id": po.id, "expense_id": expense.id })).await;
-    Ok(po)
+    Ok(())
 }
 
 async fn link_stock(st: &AppState, ctx: &CompanyCtx, po: &Po, expense_id: Uuid) -> AppResult<()> {
@@ -1121,11 +1182,15 @@ async fn notify_decided(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, appr
 #[serde(default)]
 struct DecisionIn {
     comment: Option<String>,
+    /// `updated_at` of the version the approver reviewed: a decision on an expense edited since is refused.
+    updated_at: Option<String>,
 }
 
-async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, comment: Option<String>) -> AppResult<Value> {
+async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: DecisionIn) -> AppResult<Value> {
     ctx.require(Role::Admin)?;
+    let comment = req.comment;
     let mut e = expenses::load_one(st, ctx, id).await?;
+    let reviewed = v::version(&req.updated_at)?.unwrap_or(e.updated_at);
     match (e.approval.as_deref(), approve) {
         (Some("pending"), _) | (Some("rejected"), true) => {}
         _ => return Err(AppError::conflict("not_pending", "This expense is not waiting for approval")),
@@ -1153,15 +1218,24 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, commen
     };
     let approval = (!approve).then(|| "rejected".to_string());
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
-        "UPDATE expenses SET approval = $3, approval_enc = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    // Only the version that was reviewed, still waiting and not in the trash: an edit meanwhile (which may
+    // change the amount) needs a new look.
+    let decided = sqlx::query(
+        "UPDATE expenses SET approval = $3, approval_enc = $4, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND updated_at = $5 AND approval = $6 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(&approval)
     .bind(seal_doc(&ctx.dek, "expenses-approval", id, &decision))
+    .bind(reviewed)
+    .bind(e.approval.as_deref())
     .execute(&mut *tx)
     .await?;
+    if decided.rows_affected() == 0 {
+        return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
+    }
     tx.commit().await?;
     ctx.audit(&st.db, if approve { "expense.approved" } else { "expense.rejected" }, json!({ "expense_id": id })).await;
     if approve {
@@ -1191,7 +1265,7 @@ async fn approve(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(decide(&st, &ctx, id, true, req.comment).await?))
+    Ok(Json(decide(&st, &ctx, id, true, req).await?))
 }
 
 async fn reject(
@@ -1200,7 +1274,7 @@ async fn reject(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<DecisionIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(decide(&st, &ctx, id, false, req.comment).await?))
+    Ok(Json(decide(&st, &ctx, id, false, req).await?))
 }
 
 /// The approval queue: pending and rejected expenses with who submitted them.
@@ -1527,6 +1601,13 @@ mod tests {
         let e = bill_data(&po, &[], "2026-12-05".into());
         assert_eq!((e.treatment.as_str(), e.vat_amount), ("reverse_charge", d("0.50")));
         assert!(e.validate().is_ok());
+        // Only on what would be standard rated here: the zero-rated line adds none.
+        po.doc.input.lines[0].received = Decimal::ZERO;
+        let e = bill_data(&po, &[], "2026-12-05".into());
+        assert_eq!((e.net_amount, e.vat_amount), (d("125.00"), d("1.25")));
+        // VAT is rounded per category, as on the PDF: 2 × 1.10 at 5% is 0.11, not 0.06 + 0.06.
+        let po = order(vec![line("1", "1.10", "S"), line("1", "1.10", "S")]);
+        assert_eq!((po.doc.totals().vat, po.doc.totals().total), (d("0.11"), d("2.31")));
     }
 
     #[test]

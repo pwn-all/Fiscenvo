@@ -11,8 +11,8 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 
 | From the old app | Here |
 | ---------------- | ---- |
-| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The receivables and payables control accounts stay on 1100 and 2000: later payments of the open documents clear those, so another target blocks the import. |
-| Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. A trial balance that cannot be read (or comes back empty while there are open documents) blocks the import. |
+| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The receivables and payables control accounts stay on 1100 and 2000: later payments of the open documents clear those, so another target (a new account included) blocks the import. Our bank accounts' codes (1010, 1011, …) are targets too. |
+| Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. A trial balance that cannot be read (or comes back empty while there are open documents) blocks the import. A cut-over in a filed VAT period or in closed books is refused at import (`409 period_locked`). |
 | Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
 | Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source **as of the cut-over** to the fils (Xero and QuickBooks report today's balance; what was paid or credited after the cut-over is added back). |
@@ -42,7 +42,8 @@ out of VAT.
 - **VAT.** They are left out of VAT returns here: their VAT was reported in the old app.
 - **E-invoicing.** They are never submitted (`409 imported`) and show a "Brought over" badge.
 - **Numbering.** Our invoice and credit-note sequences continue after the highest imported number. A
-  number that already exists here gets the source as a suffix (`INV-0001-XERO`) and the report says so.
+  number that already exists here gets the source as a suffix (`INV-0001-XERO`, then `-2`, `-3`… if that
+  is taken too) and the report says so.
 - **Dashboard.** Their revenue is not counted again; what is still due counts in receivables.
 
 ### The checks
@@ -70,8 +71,9 @@ document's balance. Tally works from the vouchers in the export.
 
 ## Security
 
-- The OAuth `state` is 256 random bits, stored only as a SHA-256 hash, single use, bound to the company
-  and the user who started, and valid for 30 minutes. A callback with any other state is refused.
+- The OAuth `state` is 256 random bits, stored only as a SHA-256 hash, single use (claimed before the
+  code is exchanged, so the same callback arriving twice goes on once and never fails the move), bound to
+  the company and the user who started, and valid for 30 minutes. A callback with any other state is refused.
 - Access and refresh tokens are sealed with the company key (like every company record) and kept only
   during the move: they are deleted when the import is done or fails, and every move row is deleted
   after 24 hours whatever its state.

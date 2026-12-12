@@ -127,7 +127,8 @@ transaction, and one import runs per company at a time (`409 busy`).
   `*.my.salesforce.com`; Salesforce's `instance_url` must be on `*.salesforce.com` (or `.salesforce.mil`)
   and `nextRecordsUrl` a path on it. Every call goes through the server's outbound policy (https only,
   data residency, no redirects).
-- The Salesforce `state` is 256 random bits, kept as a SHA-256 hash, single use, bound to the company and
+- The Salesforce `state` is 256 random bits, kept as a SHA-256 hash, single use (claimed before the code
+  exchange: the same callback arriving twice goes on once), bound to the company and
   the user who started, valid for 30 minutes. PKCE uses S256.
 - Audited: `crm.import_connected` (app), `crm.import_failed` (app), `crm.imported` (app, counts). No
   names, amounts or credentials go into the audit log.

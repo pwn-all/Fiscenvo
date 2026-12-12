@@ -24,6 +24,8 @@ struct Fake {
     endless: bool,
     /// A connect request signals the first and waits for the second before answering.
     hold: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// The consent "page" is a script, not an https address.
+    script_redirect: bool,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -72,7 +74,8 @@ async fn fake_bridge() -> (String, Shared) {
                     return deny();
                 }
                 if b["provider"] == "demo-redirect" {
-                    let url = format!("https://consent.example/authorize?state={}", b["state"].as_str().unwrap());
+                    let scheme = if f1.lock().unwrap().script_redirect { "javascript:alert(1)//" } else { "https://" };
+                    let url = format!("{scheme}consent.example/authorize?state={}", b["state"].as_str().unwrap());
                     return (StatusCode::OK, Json(json!({ "status": "redirect", "redirect_url": url, "pending": "pend-1" })));
                 }
                 if b["credentials"]["client_secret"] == "wrong" {
@@ -342,7 +345,15 @@ async fn bank_feeds_through_the_bridge() {
     );
     assert_eq!(acct.call("POST", &format!("{feeds}/{id}/sync"), None).await.0, StatusCode::CONFLICT, "not connected");
 
-    // --- Consent redirect: the state must be ours ----------------------------------------------------------
+    // --- Consent redirect: an https page only, and the state must be ours -------------------------------
+    fake.lock().unwrap().script_redirect = true;
+    let (status, err) = ceo.call("POST", &feeds, Some(json!({ "provider": "demo-redirect" }))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("bank_unavailable")),
+        "never sent to the browser"
+    );
+    fake.lock().unwrap().script_redirect = false;
     let r = ceo.ok("POST", &feeds, Some(json!({ "provider": "demo-redirect" }))).await;
     assert_eq!(r["status"], "redirect");
     let pending = r["id"].as_str().unwrap().to_string();

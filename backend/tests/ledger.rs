@@ -242,4 +242,24 @@ async fn ledger_end_to_end() {
     assert_eq!(tb["total_debit"], tb["total_credit"]);
     assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 3);
     assert_eq!(ceo.ok("GET", &format!("{l}/settings"), None).await["basis"], "cash");
+
+    // Two reversals of one journal at once: only one is posted.
+    let twice = ceo
+        .ok(
+            "POST",
+            &format!("{l}/journals"),
+            Some(json!({ "date": "2027-02-01", "memo": "Posted twice?", "lines": [
+                { "account": "6900", "debit": "70" }, { "account": "1010", "credit": "70" } ] })),
+        )
+        .await;
+    let reverse = format!("{l}/journals/{}/reverse", twice["id"].as_str().unwrap());
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(
+        ceo.call("POST", &reverse, Some(json!({ "date": "2027-02-02" }))),
+        tab.call("POST", &reverse, Some(json!({ "date": "2027-02-02" })))
+    );
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [201, 409], "{} / {}", a.1, b.1);
+    assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 5);
 }

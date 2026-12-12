@@ -436,7 +436,8 @@ async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
             data.connection = v["connection"].as_str().map(str::to_string);
             "connected"
         }
-        Some("redirect") if redirect => {
+        // The browser is sent there: a bank's consent page, never another scheme (`javascript:` would run here).
+        Some("redirect") if redirect && v["redirect_url"].as_str().is_some_and(|u| u.starts_with("https://")) => {
             data.pending = v["pending"].as_str().map(str::to_string);
             data.state_hash = Some(crypto::hex(&crypto::sha256(state.as_bytes())));
             data.credentials = (!req.credentials.is_empty()).then_some(req.credentials);
