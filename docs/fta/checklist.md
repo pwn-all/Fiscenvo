@@ -33,11 +33,11 @@ requirements titled Requirements Document for Tax Accounting Software?"**
   the internal controls of RD 3.2.2 (with the partial answers below), audit trails (RD 3.2.3) and
   archival (RD 3.2.4, partly). It exports the VAT return as `.xlsx`, JSON and CSV, but not as the
   encrypted, non-editable file with vendor credentials, nor as `.xml` (RD 3.1 and section 5), does not file
-  returns on the FTA portal automatically (RD 3.1.1, section 5), and does not issue self-billed invoices
-  (RD 3.1). See
-  [Gaps](#gaps) 1–3 and the RD summary table [below](#requirements-document-section-3-summary).
+  returns on the FTA portal automatically (RD 3.1.1, section 5). Self-billed invoices (RD 3.1) are
+  issued ([Gap 3](#gaps), closed). See
+  [Gaps](#gaps) 1–2 and the RD summary table [below](#requirements-document-section-3-summary).
 - **Where:** [test-cases.md](test-cases.md) cases 2–5; [TAX-FILING.md](../TAX-FILING.md) "Can it file on
-  EmaraTax automatically?"; [E-INVOICING.md](../E-INVOICING.md) ("Not yet supported: … self-billing").
+  EmaraTax automatically?"; [E-INVOICING.md](../E-INVOICING.md) (self-billing, margin scheme and disclosed agents).
 
 ### Test Data
 
@@ -135,8 +135,8 @@ the software operates?"**
 
 **2.10 "If yes, please provide a copy of the user manual."**
 
-- **Answer: Yes**, as the PDF of `docs/manual/en.md` and `docs/manual/ar.md`. Before sending, render the
-  Arabic manual again after translating the sections updated on 12 December 2026 ([Gap 15](#gaps)).
+- **Answer: Yes**, as the PDF of `docs/manual/en.md` and `docs/manual/ar.md`, rendered by
+  `scripts/manual-pdf.mjs` from the current text ([Gap 15](#gaps)).
 
 ### System Access
 
@@ -380,7 +380,7 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | 3.1 Non-editable VAT return file in the format of the Appendix, automatically | Partly | `.xlsx`, JSON and CSV in EmaraTax box order, editable, no `.xml`, no encryption ([Gap 1](#gaps)) |
 | 3.1 Automatic production of a FAF by a user | Yes | 2.3 |
 | 3.1 Tax invoices, credit/debit notes | Yes | test cases 12, 13 |
-| 3.1 Self-billed invoices | No | [Gap 3](#gaps) |
+| 3.1 Self-billed invoices | Yes | **Invoices → Self-billed**; self-billed credit notes not yet ([Gap 3](#gaps)) |
 | 3.1.1 Reporting facility for VAT returns; filing automatically | Yes; No | Filing: [Gap 2](#gaps) |
 | 3.1 Audit automation, self-test of tax data | Yes | VAT return data checks, FAF check, reconciliation |
 | 3.2.4 (1) Reliability of processed data | Yes | 2.15–2.20 |
@@ -419,8 +419,9 @@ the numbers used elsewhere stay valid.
    is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
    FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says
    the integration "is not an immediate need" (p. 13).
-3. **Self-billed invoices (RD 3.1).** Not supported ([E-INVOICING.md](../E-INVOICING.md)); on the roadmap
-   with the other PINT AE scenarios (margin scheme, disclosed agent). Check again before applying.
+3. *Closed 12 December 2026:* self-billed invoices (RD 3.1). **Invoices → Self-billed** issues the tax invoice
+   on the supplier's behalf as PINT AE (validated against the official Schematron), with the margin scheme and
+   disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)). Left: self-billed credit notes (`261`).
 4. *Closed 12 December 2026:* duplicate purchases (2.17). Left: CSV imports of purchases and backup
    restores still skip only a row with the same supplier, number **and date**, so the same number on
    another date is imported without the confirmation; to be aligned with the reworked export and import.
@@ -446,11 +447,9 @@ the numbers used elsewhere stay valid.
 14. **Test data (2.2, 2.4, Section 3).** The FTA's test data and desired FAF have not been received, so
     "identical to the desired output" cannot be confirmed, and the required FAF copy cannot be attached
     yet.
-15. **Arabic manual.** Sections 2.1, 4.5, 5.2, 5.3, 5.7, 6.2, 6.4, 6.8, 8, 9, 10 and 14.5 of the English
-    manual were corrected or added on 12 December 2026 (password history, debit notes, permit numbers,
-    imported goods by customs treatment, partial exemption, the Excise FAF, the file check, amendment
-    history, the wider period lock). The Arabic manual still has the earlier text
-    there and must be translated again (DeepL, then terminology review) before the manual is sent.
+15. *Closed 12 December 2026:* Arabic manual. The sections of the English manual corrected or added on
+    12 December 2026 were translated again into `docs/manual/ar.md` (DeepL with the UAE tax glossary). A
+    native speaker's terminology review is still advisable before the manual is sent.
 16. *Closed 12 December 2026:* partial exemption (test case 1, item 14). Each purchase says what its
     input tax is used for (taxable, exempt or both); the VAT return computes the standard-method
     percentage per period (Executive Regulation Art. 55(6)-(8) as amended by Cabinet Decisions 100/2024
