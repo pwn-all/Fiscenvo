@@ -21,6 +21,7 @@
 	} from '#lib/types.ts';
 	import type { ProjectList } from '#lib/projects.ts';
 	import Field from './Field.svelte';
+	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Picker from './Picker.svelte';
@@ -460,7 +461,7 @@
 			<div class:ai={ai('currency')}><Field id="ex-currency" label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
-					<Field id="ex-fx" label={t('ed.exchange_rate')} bind:value={x.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: x.currency })} error={errors.exchange_rate} />
+					<FxRate {cid} id="ex-fx" label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
 				</div>
 			{/if}
 			<div class:ai={ai('net_amount')}><Field id="ex-net" label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>

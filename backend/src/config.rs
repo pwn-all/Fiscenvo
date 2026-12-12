@@ -70,6 +70,8 @@ pub struct Config {
     pub plugins: crate::plugins::PluginConfig,
     /// Local mode: the data folder of this install (`local.rs`); `None` on a server.
     pub local: Option<PathBuf>,
+    /// Exchange rates: `FX_PROVIDER`, `FX_API_KEY`, `FX_API_URL` (docs/FX-RATES.md).
+    pub fx: crate::fx::FxConfig,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -149,6 +151,7 @@ impl Config {
             migrate: crate::migrate::MigrateConfig::from_env(),
             plugins: crate::plugins::PluginConfig::from_env(),
             local: None,
+            fx: crate::fx::FxConfig::from_env(),
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -205,6 +208,9 @@ impl Config {
             if !https_or_local(url) {
                 bad.push(format!("{name} must be https unless it points to this machine (got {url})"));
             }
+        }
+        if let Some(u) = self.fx.url.as_ref().filter(|u| !https_or_local(u)) {
+            bad.push(format!("FX_API_URL must be https unless it points to this machine (got {u})"));
         }
         if let Some(b) = self.bank_bridge.as_ref().filter(|b| !https_or_local(&b.url)) {
             bad.push(format!("BANK_BRIDGE_URL must be https unless it points to this machine (got {})", b.url));
@@ -304,6 +310,7 @@ pub(crate) mod tests {
             migrate: Default::default(),
             plugins: Default::default(),
             local: None,
+            fx: Default::default(),
         }
     }
 

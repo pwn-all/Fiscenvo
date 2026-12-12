@@ -30,7 +30,7 @@ groups.
 
 | Group | What | Why |
 | ----- | ---- | --- |
-| `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
+| `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections, the exchange-rate provider and its key; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
 | `members` | Members, pending invitations, assistant chats | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
 | `links` | Public share links, customer portals and the answers given on them | Their keys are in links already sent; share again. Applied portal answers are already in the quotes. |
 | `logs` | The audit log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry. |
@@ -40,6 +40,9 @@ groups.
 
 Plugin installs are restored only when the server has the same plugin package; the check shows how many
 are skipped.
+
+Exchange rates (`fx_rates`) are not company data: public rates, fetched again when needed
+([FX-RATES.md](FX-RATES.md#cache)).
 
 ## Format (version 2)
 

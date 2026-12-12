@@ -38,12 +38,15 @@ export type Figures = {
 	time_cost: string;
 	margin: string;
 	margin_percent: string | null;
-	used_amount: string;
+	/** AED; null on a project in another currency when no exchange rate could be had. */
+	used_amount: string | null;
 	hours_used_percent: string | null;
 	amount_used_percent: string | null;
 	fee_remaining: string | null;
 };
-export type Project = ProjectData & { id: string; customer_name: string | null; figures: Figures; created_at: string; updated_at: string };
+/** The rate the figures valued billable time at (projects in another currency, docs/FX-RATES.md). */
+export type ProjectFx = { rate: string; short: string; rate_date: string };
+export type Project = ProjectData & { id: string; customer_name: string | null; figures: Figures; fx?: ProjectFx | null; created_at: string; updated_at: string };
 export type Member = { id: string; name: string };
 export type TimeEntry = {
 	id: string;

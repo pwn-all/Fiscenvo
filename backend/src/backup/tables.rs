@@ -130,6 +130,7 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("portal_files", "files of customer portal links (excluded)"),
     ("webhook_deliveries", "webhook delivery log (excluded)"),
     ("backup_chunks", "backup parts in transit"),
+    ("fx_rates", "public exchange rates, fetched again when needed"),
 ];
 
 /// Columns of the `companies` row a restore brings back. The rest are listed in `SKIPPED_COLUMNS`.
@@ -173,6 +174,7 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.calls_enc", "secrets", "The phone calling account"),
     ("companies.migrate_enc", "secrets", "Own sign-in apps for moves from other apps: Settings → Services"),
     ("companies.bridge_enc", "secrets", "The bank bridge connection: Settings → Services"),
+    ("companies.fx_enc", "secrets", "The exchange-rate provider and its API key: Settings → Services"),
     ("plugin_installs.secrets_enc", "secrets", "Plugins' secret settings: enter them again"),
     ("calls.account_sealed", "secrets", "The calling account copied into a call"),
     ("calls.voicemail", "transient", "Voicemail text sealed to a finished call's own key"),

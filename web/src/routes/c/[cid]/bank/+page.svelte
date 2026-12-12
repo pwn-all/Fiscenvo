@@ -10,6 +10,7 @@
 	import { CURRENCIES, EXPENSE_CATEGORIES, EXPENSE_TREATMENTS, type AiSettings } from '#lib/types.ts';
 	import type { BankAccount, BankImport, BankOverview, BankRule, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
+	import FxRate from '#lib/components/FxRate.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -410,7 +411,7 @@
 			<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
 			<Field id="ba-currency" label={t('bank.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} error={formErrors.currency} />
 			{#if form.currency !== 'AED'}
-				<Field id="ba-rate" label={t('bank.rate', { currency: form.currency })} bind:value={form.exchange_rate} inputmode="decimal" dir="ltr" error={formErrors.exchange_rate} />
+				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
 			<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />
 			<Field id="ba-od" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />

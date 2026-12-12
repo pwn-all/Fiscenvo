@@ -1,0 +1,13 @@
+{
+  "disclaimer": "Usage subject to terms: https://openexchangerates.org/terms",
+  "license": "https://openexchangerates.org/license",
+  "timestamp": 1796428799,
+  "base": "USD",
+  "rates": {
+    "AED": 3.6725,
+    "EUR": 0.92584,
+    "GBP": 0.772271,
+    "INR": 92.979354,
+    "USD": 1
+  }
+}

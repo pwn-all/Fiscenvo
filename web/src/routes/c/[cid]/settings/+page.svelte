@@ -38,6 +38,7 @@
 	import MessengerBots from '#lib/components/MessengerBots.svelte';
 	import MigrationApps from '#lib/components/MigrationApps.svelte';
 	import BridgeSettings from '#lib/components/BridgeSettings.svelte';
+	import FxSettings from '#lib/components/FxSettings.svelte';
 	import EinvoicingSetup from '#lib/components/EinvoicingSetup.svelte';
 	import PaymentsSetup from '#lib/components/PaymentsSetup.svelte';
 	import LocalAccess from '#lib/components/LocalAccess.svelte';
@@ -407,6 +408,7 @@
 				<MessengerBots {cid} />
 				<MigrationApps {cid} />
 				<BridgeSettings {cid} />
+				<FxSettings {cid} />
 			</div>
 		{:else}<div class="alert">{t('svc.admin_only')}</div>{/if}
 	{:else if tab === 'plugins'}

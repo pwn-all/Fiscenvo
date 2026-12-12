@@ -65,6 +65,8 @@ pub fn test_config(url: String) -> Config {
             ..Default::default()
         },
         local: None,
+        // No live exchange-rate calls: tests that need rates serve them (`fake_fx`).
+        fx: fiscenvo::fx::FxConfig { url: Some("http://127.0.0.1:9".into()), ..Default::default() },
     }
 }
 

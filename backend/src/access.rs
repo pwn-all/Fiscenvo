@@ -164,6 +164,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // voice, and automation (which skips restricted members).
         [""] | ["logo"] | ["members"] | ["ai", ..] if !write => Some(Scope::Shell),
         ["chats" | "voice" | "automation", ..] => Some(Scope::Shell),
+        // Public exchange rates, which forms of every area pre-fill (docs/FX-RATES.md); choosing the provider
+        // is the settings area.
+        ["fx"] => Some(Scope::Shell),
         // Mixed records, filtered by area in their handlers (crm.rs `notifications`, trash.rs).
         ["notifications"] | ["trash", ..] => Some(Scope::Shell),
         // A plugin's buttons and widgets on any page run with this member's access (`tool_allowed` and the
@@ -176,7 +179,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             "" | "logo" | "einvoicing" | "ai" | "smtp" | "tokens" | "webhooks" | "hooks" | "plugins" | "messengers",
             ..,
         ] => one(Settings),
-        ["payment-settings" | "setup", ..] => one(Settings),
+        ["payment-settings" | "setup" | "fx-settings", ..] => one(Settings),
         // Whole-company copies: every area must be visible.
         ["export" | "import" | "migrate" | "archive" | "backup", ..] => Some(Scope::In(Settings, &Area::ALL)),
         ["custom-reports" | "report-packs", ..] => Some(Scope::In(Reports, &Area::ALL)),
@@ -228,6 +231,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
     match name {
         // trash.rs checks the area of each record.
         "list_trash" | "restore_from_trash" => Some(Scope::Shell),
+        // Public exchange rates (as `GET fx`).
+        "get_exchange_rate" => Some(Scope::Shell),
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),
@@ -402,6 +407,9 @@ mod tests {
         assert!(!route_allowed(&no_team, &Method::GET, &path("audit")));
         assert!(route_allowed(&no_team, &Method::POST, &path("plugins/x/actions/send")), "tools decide");
         assert!(!route_allowed(&no_team, &Method::PUT, &path("plugins/x/settings")));
+        assert!(route_allowed(&no_team, &Method::GET, &path("fx")), "public exchange rates, for every area's forms");
+        assert!(!route_allowed(&no_team, &Method::GET, &path("fx-settings")), "the provider is a setting");
+        assert!(!route_allowed(&no_team, &Method::POST, &path("fx-settings/test")));
     }
 
     #[test]

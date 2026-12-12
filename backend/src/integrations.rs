@@ -324,7 +324,8 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
 
 /// Company paths a token never reaches: team, keys, tokens, the company's mail server, bank feeds, and
 /// the in-app chat (whose confirmations are meant for a person), phone calls, plugins, the first-setup
-/// checklist and the full backup (a decrypted copy of everything, confirmed with a person's password).
+/// checklist, the full backup (a decrypted copy of everything, confirmed with a person's password) and the
+/// exchange-rate provider with its key (Settings → Services, like the rest of that tab).
 const SESSION_ONLY: &[&str] = &[
     "members",
     "invitations",
@@ -342,6 +343,7 @@ const SESSION_ONLY: &[&str] = &[
     "plugins",
     "setup",
     "backup",
+    "fx-settings",
 ];
 /// Settings, changed with PUT, need the full scope (so does any PUT to a path ending in `/settings`).
 const SETTINGS: &[&str] =

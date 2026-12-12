@@ -165,9 +165,11 @@ The limit applies to the **combined discount of each line**. Line and order disc
 The admin lists the currencies the till takes in the settings, each with its rate (AED per unit) and the
 day it was published. UAE law fixes the rate: amounts in another currency are converted to AED at the
 **Central Bank of the UAE's rate on the date of supply** (Decree-Law Art. 69), the rate as published, with
-its decimals (FTA public clarification VATP004; the previous day's rate until the day's is out). The app
-cannot fetch it, so the admin enters it every day; a sale in a currency, or foreign cash on an AED sale, is
-refused once the rate is older than the day before the sale (`409 rate_outdated`). The rates replaced are
+its decimals (FTA public clarification VATP004; the previous day's rate until the day's is out). **Use
+today's Central Bank rates** in the settings fills every currency's rate and publication day from the Central
+Bank's own publication ([FX-RATES.md](FX-RATES.md)); the admin saves them each day (or types a rate). A sale
+in a currency, or foreign cash on an AED sale, is refused once the rate is older than the day before the
+sale (`409 rate_outdated`). The rates replaced are
 kept (the last 100), so a sale is priced at the rate of **its own day**: an offline sale sent the next day
 takes the rate entered for the day it was made, not the one entered since.
 
@@ -479,7 +481,8 @@ Sale errors besides the invoice's own (`422 lines.N.*`, `customer.*`):
 - Prices always come from the catalogue: there is no open-price line (offline, the till's copy of it).
 - Foreign cash is booked at the AED value of the day it was taken; the exchange difference when it is banked
   is not computed (as for foreign-currency payments, [LEDGER.md](LEDGER.md)). The float and cash in/out are
-  AED only. Rates are entered by hand: the app does not fetch the Central Bank's rates.
+  AED only. The day's Central Bank rates are filled in by a button in the settings and saved by an admin, not
+  refreshed on their own ([FX-RATES.md](FX-RATES.md)).
 - Offline: one device per register session; refunds, a card terminal, business buyers and closing need the
   network; a refused offline sale stops the queue until a manager drops it.
 - A business buyer's e-invoice is not submitted to the ASP automatically. Submit it from the invoice page.

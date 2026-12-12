@@ -698,8 +698,9 @@ pub struct Figures {
     pub time_cost: Decimal,
     pub margin: Decimal,
     pub margin_percent: Option<Decimal>,
-    /// Time at its billing rate (else its cost rate) plus expenses, AED.
-    pub used_amount: Decimal,
+    /// Time at its billing rate (else its cost rate) plus expenses, AED; `None` on a project in another
+    /// currency when no rate could be had for its billable time.
+    pub used_amount: Option<Decimal>,
     pub hours_used_percent: Option<Decimal>,
     pub amount_used_percent: Option<Decimal>,
     /// Fixed fee not invoiced yet (drafts included), in the project currency.
@@ -710,15 +711,19 @@ fn percent(part: Decimal, whole: Option<Decimal>) -> Option<Decimal> {
     whole.filter(|w| !w.is_zero()).map(|w| (part * Decimal::ONE_HUNDRED / w).round_dp(1))
 }
 
-pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Billed]) -> Figures {
+/// `fx`: AED per unit of the project currency (1 for AED), from the company's exchange-rate provider.
+pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Billed], fx: Option<Decimal>) -> Figures {
     let minutes = |f: &dyn Fn(&Entry) -> bool| hours(entries.iter().filter(|e| f(e)).map(|e| e.data.minutes).sum());
     let revenue: Decimal = billed.iter().filter(|b| b.issued).map(|b| b.aed).sum();
     let expenses: Decimal = costs.iter().map(|c| c.aed).sum();
     let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
     let margin = revenue - expenses - time_cost;
-    let time_used: Decimal =
-        entries.iter().map(|e| if e.data.rate.is_some() { e.data.value() } else { e.data.cost() }).sum();
-    let used_amount = time_used + expenses;
+    // Billable time is valued in the project currency; its cost and the expenses are AED (review agy#42).
+    let time_used: Option<Decimal> = entries
+        .iter()
+        .map(|e| if e.data.rate.is_some() { fx.map(|r| round2(e.data.value() * r)) } else { Some(e.data.cost()) })
+        .sum();
+    let used_amount = time_used.map(|t| t + expenses);
     let all_hours = minutes(&|_| true);
     Figures {
         hours: all_hours,
@@ -734,7 +739,7 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
         margin_percent: percent(margin, Some(revenue).filter(|r| *r > Decimal::ZERO)),
         used_amount,
         hours_used_percent: percent(all_hours, p.budget_hours),
-        amount_used_percent: percent(used_amount, p.budget_amount),
+        amount_used_percent: used_amount.and_then(|u| percent(u, p.budget_amount)),
         fee_remaining: p.fixed_fee.map(|f| (f - billed.iter().map(|b| b.amount).sum::<Decimal>()).max(Decimal::ZERO)),
     }
 }
@@ -757,7 +762,7 @@ impl Book {
         })
     }
 
-    fn figures(&self, p: &Project) -> Figures {
+    fn figures(&self, p: &Project, rates: &Rates) -> Figures {
         let entries: Vec<&Entry> = self.entries.iter().filter(|e| e.project_id == p.id).collect();
         let costs: Vec<Cost> = self
             .expenses
@@ -781,8 +786,31 @@ impl Book {
                     .collect::<Vec<_>>()
             })
             .collect();
-        figures(&p.data, &entries, &costs, &billed)
+        let fx =
+            if p.data.currency == "AED" { Some(Decimal::ONE) } else { rates.get(&p.data.currency).map(|q| q.rate) };
+        figures(&p.data, &entries, &costs, &billed, fx)
     }
+}
+
+/// Today's rate of each project currency but AED, at the company's exchange-rate provider (docs/FX-RATES.md).
+/// A currency it has no rate for is left out: its projects show no amount used.
+type Rates = HashMap<String, crate::fx::Quote>;
+
+async fn project_rates(st: &AppState, ctx: &CompanyCtx, projects: &[&Project]) -> Rates {
+    let mut out = Rates::new();
+    for p in projects.iter().filter(|p| p.data.currency != "AED") {
+        let cur = &p.data.currency;
+        if out.contains_key(cur) {
+            continue;
+        }
+        match crate::fx::lookup(st, ctx, false, cur, invoices::today()).await {
+            Ok(q) => {
+                out.insert(cur.clone(), q);
+            }
+            Err(e) => tracing::debug!("no {cur} rate for project figures: {e:?}"),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,10 +1122,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/timesheet", get(get_timesheet).put(put_timesheet))
 }
 
-fn summary(p: &Project, f: &Figures, customers: &HashMap<Uuid, String>) -> Value {
+fn summary(p: &Project, book: &Book, rates: &Rates, customers: &HashMap<Uuid, String>) -> Value {
     let mut out = serde_json::to_value(p).expect("project serialises");
     out["customer_name"] = json!(p.data.customer_id.and_then(|c| customers.get(&c)));
-    out["figures"] = json!(f);
+    out["figures"] = json!(book.figures(p, rates));
+    // The rate the figures valued billable time at.
+    out["fx"] = json!(rates.get(&p.data.currency));
     out
 }
 
@@ -1109,7 +1139,8 @@ async fn list_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
     let projects = load_projects(st, ctx).await?;
     let book = Book::load(st, ctx, None).await?;
     let names = customer_names(st, ctx).await?;
-    Ok(projects.iter().map(|p| summary(p, &book.figures(p), &names)).collect())
+    let rates = project_rates(st, ctx, &projects.iter().collect::<Vec<_>>()).await;
+    Ok(projects.iter().map(|p| summary(p, &book, &rates, &names)).collect())
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -1131,7 +1162,8 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let book = Book::load(st, ctx, Some(id)).await?;
     let (names, customers) = (member_names(st, ctx).await?, customer_names(st, ctx).await?);
     let projects = HashMap::from([(p.id, &p)]);
-    let mut out = summary(&p, &book.figures(&p), &customers);
+    let rates = project_rates(st, ctx, &[&p]).await;
+    let mut out = summary(&p, &book, &rates, &customers);
     out["entries"] = json!(book.entries.iter().map(|e| e.json(&projects, &names)).collect::<Vec<_>>());
     out["expenses"] = json!(
         book.expenses
@@ -1654,7 +1686,7 @@ mod tests {
             Billed { aed: d("-100"), amount: d("-100"), issued: true },
             Billed { aed: d("600"), amount: d("600"), issued: false },
         ];
-        let f = figures(&p, &refs, &costs, &billed);
+        let f = figures(&p, &refs, &costs, &billed, Some(Decimal::ONE));
         assert_eq!((f.hours, f.billable_hours, f.unbilled_hours), (d("4.5"), d("3.5"), d("1.5")));
         assert_eq!(f.unbilled_time, d("600.00"));
         assert_eq!((f.revenue, f.draft, f.expenses, f.unbilled_expenses), (d("1000"), d("600"), d("500"), d("200")));
@@ -1662,12 +1694,19 @@ mod tests {
         assert_eq!(f.margin, d("-175.00"));
         assert_eq!(f.margin_percent, Some(d("-17.5")));
         // 3.5 billable hours at 400 + 1 hour at cost 150 + expenses 500.
-        assert_eq!(f.used_amount, d("2050.00"));
+        assert_eq!(f.used_amount, Some(d("2050.00")));
         assert_eq!((f.hours_used_percent, f.amount_used_percent), (Some(d("45.0")), Some(d("41.0"))));
         assert_eq!(f.fee_remaining, None);
         p.billing = "fixed_fee".into();
         p.fixed_fee = Some(d("2000"));
-        assert_eq!(figures(&p, &refs, &costs, &billed).fee_remaining, Some(d("400")));
+        assert_eq!(figures(&p, &refs, &costs, &billed, Some(Decimal::ONE)).fee_remaining, Some(d("400")));
+        // A USD project (review agy#42): 3.5 h × USD 400 = USD 1,400 at 3.6725 is AED 5,141.50, plus 1 hour at
+        // cost (AED 150) and AED 500 of expenses; without a rate the amount used is unknown, not mixed.
+        p.currency = "USD".into();
+        let f = figures(&p, &refs, &costs, &billed, Some(d("3.6725")));
+        assert_eq!((f.used_amount, f.amount_used_percent), (Some(d("5791.50")), Some(d("115.8"))));
+        let f = figures(&p, &refs, &costs, &billed, None);
+        assert_eq!((f.used_amount, f.amount_used_percent, f.time_cost), (None, None, d("675.00")));
     }
 
     #[test]

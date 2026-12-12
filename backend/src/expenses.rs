@@ -126,6 +126,10 @@ pub struct ExpenseData {
     pub customs_release: bool,
     /// Project the cost belongs to (project profitability, re-billing).
     pub project_id: Option<Uuid>,
+    /// The Central Bank publication its exchange rate is, set when saved (docs/FX-RATES.md); `None`: typed by
+    /// hand or AED.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx_source: Option<crate::fx::Source>,
 }
 
 impl Default for ExpenseData {
@@ -163,6 +167,7 @@ impl Default for ExpenseData {
             customs: "reverse_charge".into(),
             customs_release: false,
             project_id: None,
+            fx_source: None,
         }
     }
 }
@@ -679,6 +684,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     let mut data = body.data;
     data.normalize();
     data.paid_account = None;
+    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let date = data.validate()?;
     if !body.allow_duplicate {
         ensure_not_recorded(&st, &ctx, &data, None).await?;
@@ -696,6 +702,7 @@ pub async fn update(
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
     data.normalize();
+    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     let date = data.validate()?;
     let mut e = load_one(&st, &ctx, id).await?;
     // Without the client's version, at least nothing written since this request read the expense is lost.

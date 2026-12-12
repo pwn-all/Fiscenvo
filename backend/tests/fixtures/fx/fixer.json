@@ -1,0 +1,14 @@
+{
+  "success": true,
+  "historical": true,
+  "date": "2026-12-04",
+  "timestamp": 1796428799,
+  "base": "EUR",
+  "rates": {
+    "AED": 3.966667,
+    "EUR": 1,
+    "GBP": 0.83413,
+    "INR": 100.427,
+    "USD": 1.0801
+  }
+}

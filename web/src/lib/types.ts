@@ -258,6 +258,8 @@ export type InvoiceInput = {
 };
 
 export type Invoice = InvoiceInput & {
+	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
+	fx_source?: { provider: string; date: string };
 	id: string;
 	status: 'draft' | 'issued';
 	payment_status: 'unpaid' | 'partial' | 'paid';
@@ -423,6 +425,8 @@ export type ExpenseInput = {
 	project_id?: string | null;
 };
 export type Expense = ExpenseInput & {
+	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
+	fx_source?: { provider: string; date: string };
 	id: string;
 	created_at: string;
 	updated_at: string;

@@ -379,7 +379,8 @@ To create and issue an invoice:
    | Out of scope | Not a supply for VAT |
    | Reverse charge | Domestic reverse charge (gold, electronic devices, hydrocarbons); needs the customer's TRN |
 
-4. For a foreign currency, enter the exchange rate to AED (up to 6 decimals).
+4. For a foreign currency, Fiscenvo fills in the Central Bank of the UAE's rate for the date of supply. You
+   can type another rate (up to 6 decimals); see section 4.8.
 5. Save. The draft is checked on every save, and problems are shown next to the field to fix.
 6. Choose **Issue** and confirm.
 
@@ -513,6 +514,26 @@ A draft can be edited or moved to the trash. An issued invoice or credit note ca
 deleted, by anyone: every correction is a new document (section 9.3).
 
 > Screenshot: an issued tax invoice with the Record payment, Create credit note and Send e-invoice actions
+
+### 4.8 Exchange rates
+
+VAT law converts an amount in another currency to AED at the rate approved by the Central Bank of the UAE
+on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoice shows the rate applied.
+
+- On invoices, quotes, recurring templates, expenses and purchase orders, the exchange-rate field fills in
+  the Central Bank's rate for the document's date (the supply date, else the issue date) and shows where it
+  is from, for example "CBUAE, 11 Dec 2026". On a weekend, a public holiday or before the day's rates are
+  published (around 18:00), it takes the latest earlier publication and says so.
+- You can type another rate, for example the rate Customs applied to imported goods. The field then shows
+  the Central Bank's rate with a **Use** button and a reminder that VAT needs the Central Bank's rate.
+- An issued invoice shows the rate and, when it is the Central Bank's, its publication date. The invoice and
+  the expense keep this source in their history.
+- Bank accounts in another currency and project figures use the provider an owner or admin chose in
+  **Settings → Services → Exchange rates**: the Central Bank (the default), the European Central Bank, or a
+  service that needs your own API key (Open Exchange Rates, ExchangeRate-API, Fixer, currencylayer). Tax
+  documents always use the Central Bank's rate.
+- At the point of sale, **Use today's Central Bank rates** in the till settings fills in each currency's
+  rate. Save them each day.
 
 ---
 

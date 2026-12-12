@@ -19,6 +19,7 @@ Each module documents its own endpoints and behaviour:
 | Items and inventory: locations, transfers, stock counts, reorder points, stock valuation | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`) |
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
+| Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Notification bell: the member's tasks due today or earlier, dashboard notices | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
@@ -473,7 +474,8 @@ type Invoice = {
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
   issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date
   currency: string;               // ISO 4217, default "AED"
-  exchange_rate?: string;         // to AED, max 6 decimals, required when currency != AED
+  exchange_rate?: string;         // to AED, max 6 decimals; when currency != AED and left out, the Central
+                                  // Bank of the UAE's rate for the date of supply (FX-RATES.md), else required
   transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
   purchase_order?: string; buyer_reference?: string;
   period_start?: string; period_end?: string;            // required for summary invoices (flag 4)
@@ -633,6 +635,40 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 (generic connector, see `docs/E-INVOICING.md`). `api_key` is write-only; omit it to keep the stored key, which is
 kept only while `endpoint_url` stays the same (a new URL needs the key again, so it is never sent to another host).
 
+## Exchange rates
+
+Daily rates for amounts in other currencies ([FX-RATES.md](FX-RATES.md)). Rates are public data: every
+member (viewer and up) reads them whatever their area restrictions, API tokens included. Choosing the provider
+is the settings area, owners and admins, browser sessions only.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/fx?currency=USD&date=YYYY-MM-DD&purpose=vat` | – | `Quote`. `date` defaults to today (a later date takes today's); `purpose`: `vat` (default, the Central Bank of the UAE's rate, the one VAT law requires) or `books` (the company's provider) |
+| GET | `/api/companies/:cid/fx-settings` | – | `{provider, own, has_api_key, ready, default, vat_provider: "cbuae", providers: [{id, name, short, keyed, vat, server_key, allowed}]}` |
+| PUT | `/api/companies/:cid/fx-settings` | `{provider, api_key?}` | same as GET. `api_key` is write-only, kept when left out for the same provider; a new key is tried first. `422 provider: invalid \| residency_blocked`, `api_key: required \| invalid`, `fx_key_rejected` |
+| POST | `/api/companies/:cid/fx-settings/test` | – | `Quote` for USD today, asked of the provider past the cache |
+
+```ts
+type Quote = {
+  provider: string;   // cbuae, ecb, openexchangerates, exchangerate_api, fixer, currencylayer
+  name: string;       // "Central Bank of the UAE"
+  short: string;      // "CBUAE", for "CBUAE, 11 Dec 2026"
+  currency: string;
+  rate: string;       // AED for one unit, as published (CBUAE) or crossed and rounded to 6 decimals
+  rate_date: string;  // the publication used: the asked day or the latest one before it (weekend, holiday, before 18:00)
+  date: string;       // the day asked for
+  vat: boolean;       // the Central Bank's rate
+};
+```
+
+Errors: `422 fx_currency_unsupported`, `404 fx_not_published` (nothing in the week up to the date), `502
+fx_unavailable`, `409 fx_key_missing`, `422 fx_key_rejected`, `422 fx_provider_refused` (the provider's
+reason in `message`), `429 rate_limited` (120 provider calls an hour per company), `403 residency_blocked`.
+Invoices and expenses carry `fx_source: {provider, date}` when their rate is exactly a Central Bank
+publication of the week up to their date of supply (set by the server on save); projects in another
+currency carry `fx` (the `Quote` their figures used). The assistant and MCP tool `get_exchange_rate` takes
+`{currency, date?, purpose?}` and answers a `Quote`.
+
 ## First-setup checklist
 
 The "Set up services" step of the onboarding wizard and the dashboard's "Finish setting up" card
@@ -640,12 +676,13 @@ The "Set up services" step of the onboarding wizard and the dashboard's "Finish 
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/setup` | – | `{steps: {email, einvoicing, ai, payments, phone, messengers, bank, migrate, crm, team: "done" \| "skipped" \| "todo"}, dismissed}` |
+| GET | `/api/companies/:cid/setup` | – | `{steps: {email, einvoicing, ai, payments, phone, messengers, bank, fx, migrate, crm, team: "done" \| "skipped" \| "todo"}, dismissed}` |
 | PUT | `/api/companies/:cid/setup` | `{step, state: "done" \| "skipped" \| "todo"}` and/or `{dismissed: bool}` | same as GET. `422 step: required \| invalid`, `state: required \| invalid`; `todo` clears a mark |
 
 A step is `done` while its service is configured, whatever was marked: an SMTP server, an e-invoicing
 provider other than `none`, AI switched on, a Stripe key or an enabled plugin granted `payments.provider`,
-the company's own Twilio account, messengers on or the company's own bot, a bank account, records moved
+the company's own Twilio account, messengers on or the company's own bot, a bank account, an exchange-rate
+provider chosen in Settings (`fx`), records moved
 from Zoho Books, QuickBooks, Xero or Tally, a customer (not in the trash), an invitation or a second
 member. Otherwise it is what an owner or admin marked (`done` also covers services that need nothing set,
 such as calls on the server's Twilio account).
@@ -828,7 +865,8 @@ type ExpenseInput = {
   description: string;         // required
   category: ExpenseCategory;
   currency: string;             // default "AED"
-  exchange_rate?: string;       // required when currency != AED
+  exchange_rate?: string;       // when currency != AED: left out, the Central Bank of the UAE's rate for `date`
+                                // (FX-RATES.md); required when none can be had
   net_amount: string;           // excl. VAT, >= 0
   vat_amount: string;           // charged (standard) or self-assessed (reverse_charge/import_goods); 0 otherwise
   treatment: ExpenseTreatment;

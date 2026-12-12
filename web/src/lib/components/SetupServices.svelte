@@ -16,6 +16,7 @@
 	import PhoneSettings from './PhoneSettings.svelte';
 	import MessengerBots from './MessengerBots.svelte';
 	import BridgeSettings from './BridgeSettings.svelte';
+	import FxSettings from './FxSettings.svelte';
 	import MigrateWizard from './MigrateWizard.svelte';
 	import MigrationApps from './MigrationApps.svelte';
 
@@ -33,6 +34,7 @@
 		phone: 'phone',
 		messengers: 'chat',
 		bank: 'bank',
+		fx: 'globe',
 		migrate: 'database',
 		crm: 'kanban',
 		team: 'users'
@@ -140,6 +142,8 @@
 									<a class="btn" href="/c/{cid}/bank"><Icon name="bank" size={18} />{t('onb.bank.open')}</a>
 								</div>
 								<BridgeSettings {cid} ondone={refresh} />
+							{:else if id === 'fx'}
+								<FxSettings {cid} ondone={refresh} />
 							{:else if id === 'migrate'}
 								<MigrateWizard {cid} />
 								<MigrationApps {cid} ondone={refresh} />

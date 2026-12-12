@@ -196,7 +196,7 @@ pub const TOOLS: &[Tool] = &[
                     "principal_id": { "type": "string" },
                     "issue_date": { "type": "string", "description": "YYYY-MM-DD, default today" },
                     "currency": { "type": "string", "description": "default AED" },
-                    "exchange_rate": { "type": "string", "description": "to AED, required if currency is not AED" },
+                    "exchange_rate": { "type": "string", "description": "AED per unit; default: the Central Bank of the UAE's rate for the date of supply" },
                     "notes": { "type": "string" },
                     "lines": { "type": "array", "items": line_schema() }
                 }),
