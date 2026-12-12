@@ -5,7 +5,8 @@ import { computeTotals, decimalInput, lineNet, fmtCents, percentOf, sumAmounts, 
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
-import { addMonths, licenceNotice, lowStockNotice } from './notices.ts';
+import { addMonths, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { niceTicks } from './chart.ts';
@@ -339,6 +340,55 @@ test('inventory: reorder suggestions grouped by supplier, unassigned last; low-s
 	assert.equal(locName([{ id: 'a', main: true, name: '', archived: false }], 'a', 'Main'), 'Main', 'the unnamed main location');
 	assert.equal(lowStockNotice(0, '2026-12-11', '/x', 'Go'), null);
 	assert.deepEqual(lowStockNotice(3, '2026-12-11', '/x', 'Go'), { code: 'low_stock', date: '2026-12-11', n: 3, href: '/x', cta: 'Go', key: 'low_stock:2026-12-11', tone: 'warn' });
+});
+
+test('task due times: quick choices, form fields, severity', () => {
+	const at = (y: number, m: number, d: number, h: number, min = 0) => new Date(y, m - 1, d, h, min);
+	assert.deepEqual(quickDue(at(2026, 12, 12, 11, 0), { hours: 5 }), { date: '2026-12-12', time: '16:00' }, 'call back in 5 hours at 11:00');
+	assert.deepEqual(quickDue(at(2026, 12, 12, 22, 30), { hours: 2 }), { date: '2026-12-13', time: '00:30' });
+	assert.deepEqual(quickDue(at(2026, 12, 31, 18, 45), { tomorrow: 9 }), { date: '2027-01-01', time: '09:00' });
+	assert.deepEqual(dueFields('2026-12-12', '', '2026-12-10'), { due_date: '2026-12-12', due_at: null }, 'date-only');
+	assert.deepEqual(dueFields('', '', '2026-12-10'), { due_date: null, due_at: null });
+	assert.deepEqual(dueFields('2026-12-12', '16:00', 'x'), { due_date: '2026-12-12', due_at: at(2026, 12, 12, 16).toISOString() }, 'local time');
+	assert.equal(dueFields('', '16:00', '2026-12-10').due_at, at(2026, 12, 10, 16).toISOString(), 'a time alone is today');
+	const now = Date.parse('2026-12-12T12:00:00Z');
+	const timed = (min: number) => ({ due_date: '2026-12-12', due_at: new Date(now + min * 60_000).toISOString() });
+	assert.equal(taskSeverity(timed(30), now, '2026-12-12'), 'info', 'later today');
+	assert.equal(taskSeverity(timed(0), now, '2026-12-12'), 'warning', 'due now');
+	assert.equal(taskSeverity(timed(-29), now, '2026-12-12'), 'warning');
+	assert.equal(taskSeverity(timed(-30), now, '2026-12-12'), 'critical', 'overdue');
+	assert.equal(taskSeverity({ due_date: '2026-12-12', due_at: null }, now, '2026-12-12'), 'warning', 'due today');
+	assert.equal(taskSeverity({ due_date: '2026-12-11', due_at: null }, now, '2026-12-12'), 'critical');
+	assert.deepEqual(becameDue([{ id: 'a', ...timed(-1) }, { id: 'b', ...timed(-5) }, { id: 'c', ...timed(1) }, { id: 'd', due_date: '2026-12-12', due_at: null }], now - 120_000, now).map((x) => x.id), ['a']);
+});
+
+test('notification bell: by severity, then the soonest; a count for due tasks, else a dot', () => {
+	const now = Date.parse('2026-12-12T12:00:00Z');
+	const task = (id: string, due_date: string, min: number | null) => ({ id, due_date, due_at: min === null ? null : new Date(now + min * 60_000).toISOString() });
+	const golive: Notice = { code: 'einvoicing_golive', date: '2027-07-01' };
+	const items = bellItems(
+		[task('later', '2026-12-12', 120), task('today', '2026-12-12', null), task('now', '2026-12-12', -5), task('late', '2026-12-12', -90), task('yesterday', '2026-12-11', null)],
+		[golive, lowStockNotice(3, '2026-12-12', '/x', 'Go')!, licenceNotice('2026-12-01', '2026-12-12')!, licenceNotice('2027-01-05', '2026-12-12')!],
+		now,
+		'2026-12-12'
+	);
+	assert.deepEqual(
+		items.map((i) => `${i.severity}:${'task' in i ? i.task.id : i.notice.code}`),
+		[
+			'critical:licence_expired', // 1 Dec
+			'critical:yesterday', // end of 11 Dec
+			'critical:late', // 10:30
+			'warning:now', // 11:55
+			'warning:today', // any time today: after the timed ones
+			'warning:low_stock', // today, after the tasks
+			'warning:licence_expiry', // 5 Jan
+			'info:later',
+			'info:einvoicing_golive'
+		]
+	);
+	assert.deepEqual(bellMark(items), { count: 4, severity: 'critical' }, 'four tasks due or overdue, red');
+	assert.deepEqual(bellMark(bellItems([task('later', '2026-12-12', 60)], [golive], now, '2026-12-12')), { count: 0, severity: 'info' }, 'a dot only');
+	assert.equal(bellMark([]), null);
 });
 
 test('replies read aloud: markdown stripped, long answers cut at a sentence', () => {

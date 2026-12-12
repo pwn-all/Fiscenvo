@@ -2572,6 +2572,7 @@ async fn apply_outcome(
             title,
             notes: Some(format!("{}: {summary}", c.data.name)),
             due_date: due,
+            due_at: None,
             assignee_id: None,
             customer_id: Some(t.customer),
             deal_id: t.deal,

@@ -325,11 +325,6 @@ async fn housekeeping_round(st: &AppState) {
         Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
         Err(e) => tracing::warn!("reminders failed: {e:?}"),
     }
-    match crm::send_reminders(st).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!("sent {n} task reminder(s)"),
-        Err(e) => tracing::warn!("task reminders failed: {e:?}"),
-    }
     match contracts::send_reminders(st).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),

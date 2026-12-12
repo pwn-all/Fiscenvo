@@ -2,12 +2,10 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.ts';
-	import { app, errorText, isAdmin, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
 	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
-	import Notices from '#lib/components/Notices.svelte';
-	import { licenceNotice, lowStockNotice } from '#lib/notices.ts';
 	import CashflowChart from '#lib/components/CashflowChart.svelte';
 	import AgingGauge from '#lib/components/AgingGauge.svelte';
 	import Amount from '#lib/components/Amount.svelte';
@@ -69,14 +67,6 @@
 		return Math.min(1, Math.max(0, (n! - s!) / Math.max(d! - s!, 1)));
 	});
 	const firstName = $derived(app.me?.user.name.split(' ')[0] ?? '');
-	// Licence renewal first (it needs an action), then the regulatory notices.
-	const notices = $derived(
-		[
-			licenceNotice(app.company?.profile.licence_expiry, today(), isAdmin() ? `/c/${cid}/settings?tab=company#co-licence_expiry` : undefined),
-			lowStockNotice(data?.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
-			...(filings?.notices ?? [])
-		].filter((n) => n !== null)
-	);
 	const profile = $derived(app.company?.profile);
 
 	const months = $derived(data ? data.monthly.slice(-range) : []);
@@ -160,10 +150,6 @@
 			{/each}
 		</div>
 	</div>
-
-	{#if notices.length}
-		<div class="notices"><Notices {notices} {cid} compact /></div>
-	{/if}
 
 	{#key cid}<div class="finish-setup"><FinishSetup {cid} /></div>{/key}
 
@@ -342,7 +328,6 @@
 	.head {
 		align-items: flex-end;
 	}
-	.notices,
 	.finish-setup:not(:empty) {
 		margin-block-end: var(--s2);
 	}
@@ -682,7 +667,6 @@
 		.page.wide {
 			padding: var(--s1) 0 0;
 		}
-		.notices,
 		.plugins {
 			padding: 0 var(--s2);
 		}

@@ -34,6 +34,7 @@ async fn main() {
     }
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(alerts::worker(state.clone()));
+    tokio::spawn(fiscenvo::crm::worker(state.clone()));
     tokio::spawn(fiscenvo::messengers::on_start(state.clone()));
     tokio::spawn(fiscenvo::messengers::worker(state.clone()));
     tokio::spawn(fiscenvo::outreach::on_start(state.clone()));

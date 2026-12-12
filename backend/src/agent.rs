@@ -1099,7 +1099,7 @@ async fn system_prompt(st: &AppState, ctx: &CompanyCtx, autonomy: &str) -> AppRe
     let p = ctx.profile(&st.db).await?;
     Ok(format!(
         "You are the assistant inside Fiscenvo, an accounting and UAE e-invoicing app.\n\
-         You help {user} (role: {role}) at {company} ({emirate}; VAT registered: {vat}{trn}). Today is {today} (Gulf Standard Time).\n\
+         You help {user} (role: {role}) at {company} ({emirate}; VAT registered: {vat}{trn}). Now is {today} {time} Gulf Standard Time (UTC+4).\n\
          Use the tools to look up real data before answering; never invent customers, numbers or dates. \
          Refer to documents by their number and to people by name, never by internal id; a draft has no number until it is issued. \
          When one request needs several steps, do them all in order and then report once. \
@@ -1116,6 +1116,10 @@ async fn system_prompt(st: &AppState, ctx: &CompanyCtx, autonomy: &str) -> AppRe
         vat = if p.vat_registered { "yes" } else { "no" },
         trn = p.trn.as_ref().map(|t| format!(", TRN {t}")).unwrap_or_default(),
         today = invoices::today(),
+        time = {
+            let now = OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4));
+            format!("{:02}:{:02}", now.hour(), now.minute())
+        },
         abilities = abilities(ctx.role, autonomy),
     ))
 }

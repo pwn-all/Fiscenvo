@@ -300,7 +300,7 @@
 								<input type="checkbox" checked={x.done} disabled={!canWrite()} aria-label={t('crm.task_done_label', { title: x.title })} onchange={() => toggleTask(x)} />
 								<button type="button" class="grow stack tight item" onclick={() => ((editingTask = x), (taskOpen = true))}>
 									<span class="strong" class:done={x.done}>{x.title}</span>
-									<span class="small muted">{#if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}{#if x.assignee_name} · {x.assignee_name}{/if}</span>
+									<span class="small muted">{#if x.due_at}{t('crm.due', { date: dateTime(x.due_at) })}{:else if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}{#if x.assignee_name} · {x.assignee_name}{/if}</span>
 								</button>
 								{#if x.overdue}<span class="badge danger">{t('crm.overdue')}</span>{/if}
 							</li>

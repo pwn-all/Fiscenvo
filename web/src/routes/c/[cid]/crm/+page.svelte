@@ -5,7 +5,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money } from '#lib/format.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
 	import { neighbour, totals, type Contract, type CrmSettings, type Deal, type Member, type Stage, type Task } from '#lib/crm.ts';
 	import DealForm from '#lib/components/DealForm.svelte';
 	import TaskForm from '#lib/components/TaskForm.svelte';
@@ -103,6 +103,17 @@
 	});
 	$effect(() => {
 		if (tab === 'contracts' && !contracts) untrack(loadContracts);
+	});
+	// A task link (from the notification bell) opens that task, also when the page is already open.
+	$effect(() => {
+		const want = page.url.searchParams.get('task');
+		if (want)
+			untrack(async () => {
+				tab = 'tasks';
+				await loadTasks();
+				const found = tasks?.find((x) => x.id === want);
+				if (found) openTask(found);
+			});
 	});
 
 	const byStage = $derived(
@@ -408,7 +419,7 @@
 							<button type="button" class="grow stack tight linkish" onclick={() => openTask(x)}>
 								<span class="strong" class:done={x.done}>{x.title}</span>
 								<span class="small muted">
-									{#if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}
+									{#if x.due_at}{t('crm.due', { date: dateTime(x.due_at) })}{:else if x.due_date}{t('crm.due', { date: date(x.due_date) })}{/if}
 									{#if x.assignee_name} · {x.assignee_name}{/if}
 									{#if x.customer_id} · {customers.find((c) => c.id === x.customer_id)?.name ?? ''}{/if}
 									{#if x.deal_id} · {deals.find((d) => d.id === x.deal_id)?.title ?? ''}{/if}

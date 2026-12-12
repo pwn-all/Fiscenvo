@@ -50,3 +50,9 @@ export function addDays(ymd: string, days: number): string {
 	d.setUTCDate(d.getUTCDate() + days);
 	return d.toISOString().slice(0, 10);
 }
+
+/** Time of day of a moment in the user's time zone ("16:00"). */
+export function clock(value: string): string {
+	const d = new Date(value);
+	return Number.isNaN(d.getTime()) ? value : new Intl.DateTimeFormat(intlLocale(), { timeStyle: 'short' }).format(d);
+}

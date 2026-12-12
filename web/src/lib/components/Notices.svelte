@@ -1,36 +1,25 @@
 <script lang="ts">
 	// Notices (regulatory deadlines from GET /filings, licence renewal). Each can be dismissed; the
 	// choice is remembered per company on this device, keyed by notice so a new date shows again.
-	// `compact`: one soft strip of pills (dashboard) instead of full-width alerts.
 	import { fade } from 'svelte/transition';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
-	import type { Notice } from '#lib/notices.ts';
+	import { dismissedNotices, dismissNotice, noticeId as id, noticeTone as tone, type Notice } from '#lib/notices.ts';
 	import Icon from './Icon.svelte';
 
-	let { notices, cid, compact = false }: { notices: Notice[]; cid: string; compact?: boolean } = $props();
+	let { notices, cid }: { notices: Notice[]; cid: string } = $props();
 
-	const storeKey = $derived(`notices_dismissed:${cid}`);
+	const read = () => dismissedNotices(cid);
 	let dismissed = $state<string[]>(read());
-	function read(): string[] {
-		try {
-			return JSON.parse(localStorage.getItem(`notices_dismissed:${cid}`) ?? '[]');
-		} catch {
-			return [];
-		}
-	}
-	const id = (n: Notice) => n.key ?? `${n.code}:${n.date}`;
-	const tone = (n: Notice) => n.tone ?? (n.code === 'einvoicing_golive' ? 'info' : 'warn');
 	const shown = $derived(notices.filter((n) => !dismissed.includes(id(n))));
 
 	function dismiss(n: Notice) {
-		dismissed = [...dismissed, id(n)].slice(-50);
-		localStorage.setItem(storeKey, JSON.stringify(dismissed));
+		dismissed = dismissNotice(cid, n);
 	}
 </script>
 
 {#if shown.length}
-	<ul class="notices" class:compact>
+	<ul class="notices">
 		{#each shown as n (id(n))}
 			<li class="notice {tone(n)}" role="status" out:fade={{ duration: 180 }}>
 				<Icon name={tone(n) === 'info' ? 'check' : 'alert'} size={16} />
@@ -91,45 +80,5 @@
 	.close:hover {
 		background: var(--surface-3);
 		color: var(--text);
-	}
-	.compact {
-		flex-direction: row;
-		flex-wrap: wrap;
-	}
-	.compact .notice {
-		padding-block: 4px;
-		border-radius: 999px;
-		background: var(--surface);
-		border: 1px solid var(--border);
-		color: var(--muted);
-		font-size: 0.84rem;
-	}
-	.compact .notice.danger {
-		color: var(--text);
-		border-color: color-mix(in srgb, var(--danger) 45%, transparent);
-	}
-	.compact .notice.warn:has(.btn) {
-		color: var(--text);
-		border-color: color-mix(in srgb, var(--warn) 40%, transparent);
-	}
-	.compact .btn {
-		min-height: 30px;
-	}
-	/* Phones: one row that scrolls sideways instead of half a screen of notices. */
-	@media (max-width: 639px) {
-		.compact {
-			flex-wrap: nowrap;
-			overflow-x: auto;
-			scrollbar-width: none;
-			scroll-snap-type: x mandatory;
-		}
-		.compact .notice {
-			flex: none;
-			flex-wrap: wrap;
-			width: min(300px, 80vw);
-			border-radius: 18px;
-			padding-block: 8px;
-			scroll-snap-align: start;
-		}
 	}
 </style>

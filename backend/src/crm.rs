@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
-use time::{Date, Duration, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime, PrimitiveDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::agent::ChatAction;
@@ -24,6 +24,8 @@ use crate::{AppState, contracts, customers, rfc3339, sales};
 
 pub const NOTE_KINDS: [&str; 4] = ["note", "call", "meeting", "email"];
 const STAGE_KINDS: [&str; 3] = ["open", "won", "lost"];
+/// Gulf Standard Time (no daylight saving): the day a task is due, "today" and times without an offset.
+const UAE: UtcOffset = time::macros::offset!(+4);
 
 // ---------------------------------------------------------------------------
 // Model
@@ -131,6 +133,8 @@ struct Task {
     id: Uuid,
     assignee_id: Option<Uuid>,
     due_date: Option<Date>,
+    /// A timed task's exact moment (`due_date` is then its UAE date); `None` for a date-only task.
+    due_at: Option<OffsetDateTime>,
     done: bool,
     data: TaskData,
     created_at: OffsetDateTime,
@@ -200,7 +204,20 @@ async fn load_deals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Deal>> {
 }
 
 async fn load_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Deal> {
-    load_deals(st, ctx).await?.into_iter().find(|d| d.id == id).ok_or_else(AppError::not_found)
+    let r = sqlx::query(
+        "SELECT data, created_at, updated_at FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    Ok(Deal {
+        id,
+        data: open_doc(&ctx.dek, "crm_deals", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
 }
 
 async fn save_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: &DealData, new: bool) -> AppResult<()> {
@@ -245,11 +262,26 @@ async fn load_notes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Note>> {
 }
 
 async fn load_tasks(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Task>> {
+    tasks_where(st, ctx, None, None).await
+}
+
+/// Tasks, the soonest due first (on one day the timed ones, then those due any time that day); only those
+/// assigned to `user`, and only open ones due by `due_by`, when given. Filtered before anything is unsealed.
+async fn tasks_where(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    user: Option<Uuid>,
+    due_by: Option<Date>,
+) -> AppResult<Vec<Task>> {
     let rows = sqlx::query(
-        "SELECT id, assignee_id, due_date, done, data, created_at FROM crm_tasks WHERE company_id = $1 \
-         AND deleted_at IS NULL ORDER BY done, due_date NULLS LAST, created_at",
+        "SELECT id, assignee_id, due_date, due_at, done, data, created_at FROM crm_tasks WHERE company_id = $1 \
+         AND deleted_at IS NULL AND ($2::uuid IS NULL OR assignee_id = $2) \
+         AND ($3::date IS NULL OR (NOT done AND due_date <= $3)) \
+         ORDER BY done, due_date NULLS LAST, due_at NULLS LAST, created_at",
     )
     .bind(ctx.id)
+    .bind(user)
+    .bind(due_by)
     .fetch_all(&st.db)
     .await?;
     rows.iter()
@@ -259,6 +291,7 @@ async fn load_tasks(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Task>> {
                 id,
                 assignee_id: r.get("assignee_id"),
                 due_date: r.get("due_date"),
+                due_at: r.get("due_at"),
                 done: r.get("done"),
                 data: open_doc(&ctx.dek, "crm_tasks", id, r.get::<Vec<u8>, _>("data").as_slice())?,
                 created_at: r.get("created_at"),
@@ -425,12 +458,20 @@ fn note_json(n: &Note) -> Value {
             "source": n.data.source, "created_at": rfc3339(n.created_at) })
 }
 
-fn task_json(t: &Task, names: &HashMap<Uuid, String>, today: Date) -> Value {
+/// Past due: a timed task from its exact time on, a date-only task from the next UAE day.
+fn overdue(due_date: Option<Date>, due_at: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
+    match due_at {
+        Some(at) => at < now,
+        None => due_date.is_some_and(|d| d < now.to_offset(UAE).date()),
+    }
+}
+
+fn task_json(t: &Task, names: &HashMap<Uuid, String>, now: OffsetDateTime) -> Value {
     json!({ "id": t.id, "title": t.data.title, "notes": t.data.notes, "customer_id": t.data.customer_id,
             "deal_id": t.data.deal_id, "assignee_id": t.assignee_id,
             "assignee_name": t.assignee_id.and_then(|u| names.get(&u).cloned()),
-            "due_date": t.due_date.map(|d| d.to_string()), "done": t.done,
-            "overdue": !t.done && t.due_date.is_some_and(|d| d < today), "source": t.data.source,
+            "due_date": t.due_date.map(|d| d.to_string()), "due_at": t.due_at.map(rfc3339), "done": t.done,
+            "overdue": !t.done && overdue(t.due_date, t.due_at, now), "source": t.data.source,
             "created_at": rfc3339(t.created_at) })
 }
 
@@ -450,6 +491,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/crm/tasks", get(list_tasks).post(create_task))
         .route("/api/companies/{cid}/crm/tasks/{id}", axum::routing::put(update_task).delete(remove_task))
         .route("/api/companies/{cid}/customers/{id}/timeline", get(timeline))
+        .route("/api/companies/{cid}/notifications", get(notifications))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
@@ -810,23 +852,52 @@ pub struct TaskIn {
     pub title: String,
     pub notes: Option<String>,
     pub due_date: Option<String>,
+    /// A due time (ISO 8601; UAE time without an offset). It replaces `due_date`, which becomes its UAE date.
+    pub due_at: Option<String>,
     pub assignee_id: Option<Uuid>,
     pub customer_id: Option<Uuid>,
     pub deal_id: Option<Uuid>,
     pub done: Option<bool>,
 }
 
-async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<(TaskData, Option<Date>, Uuid)> {
+/// A moment in ISO 8601 ("2026-12-12T16:00:00+04:00", "…Z"), or UAE wall-clock time without an offset
+/// ("2026-12-12T16:00"), to the minute.
+fn parse_due_at(s: &str) -> Option<OffsetDateTime> {
+    use time::format_description::well_known::Iso8601;
+    let s = s.trim();
+    let at = OffsetDateTime::parse(s, &Iso8601::DEFAULT)
+        .or_else(|_| PrimitiveDateTime::parse(s, &Iso8601::DEFAULT).map(|p| p.assume_offset(UAE)))
+        .ok()?;
+    let at = at.replace_second(0).ok()?.replace_nanosecond(0).ok()?;
+    (2000..=2100).contains(&at.year()).then_some(at)
+}
+
+type Due = (Option<Date>, Option<OffsetDateTime>);
+
+async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<(TaskData, Due, Uuid)> {
     let mut e = Errors::default();
     let title = req.title.trim().to_string();
     e.text("title", &title, 1, 300);
     let notes = req.notes.clone().filter(|x| !x.trim().is_empty());
     e.opt_text("notes", &notes, 5000);
-    let due = req.due_date.as_deref().filter(|x| !x.trim().is_empty());
-    let due_date = due.and_then(v::parse_date);
-    if due.is_some() && due_date.is_none() {
-        e.add("due_date", "invalid_date");
-    }
+    let given = |x: &Option<String>| x.clone().filter(|x| !x.trim().is_empty());
+    let due = match (given(&req.due_at), given(&req.due_date)) {
+        (Some(at), _) => {
+            let at = parse_due_at(&at);
+            if at.is_none() {
+                e.add("due_at", "invalid_date");
+            }
+            (at.map(|t| t.to_offset(UAE).date()), at)
+        }
+        (None, Some(d)) => {
+            let date = v::parse_date(&d);
+            if date.is_none() {
+                e.add("due_date", "invalid_date");
+            }
+            (date, None)
+        }
+        (None, None) => (None, None),
+    };
     let assignee = req.assignee_id.unwrap_or(ctx.auth.user_id);
     if !is_member(st, ctx, assignee).await? {
         e.add("assignee_id", "invalid");
@@ -842,25 +913,23 @@ async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<
         e.add("deal_id", "invalid");
     }
     e.finish()?;
-    Ok((
-        TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None },
-        due_date,
-        assignee,
-    ))
+    Ok((TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None }, due, assignee))
 }
 
 pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let (data, due, assignee) = check_task(st, ctx, &req).await?;
+    let (data, (due_date, due_at), assignee) = check_task(st, ctx, &req).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, done, data) VALUES ($1, $2, $3, $4, false, $5)",
+        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data) \
+         VALUES ($1, $2, $3, $4, $5, false, $6)",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(assignee)
-    .bind(due)
+    .bind(due_date)
+    .bind(due_at)
     .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
     .execute(&mut *tx)
     .await?;
@@ -872,7 +941,7 @@ pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppRes
 async fn task_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let names = members(st, ctx).await?;
     let t = load_tasks(st, ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
-    Ok(task_json(&t, &names, invoices::today()))
+    Ok(task_json(&t, &names, OffsetDateTime::now_utc()))
 }
 
 #[derive(Deserialize, Default)]
@@ -886,12 +955,12 @@ struct TaskQuery {
 }
 
 pub async fn tasks_json(st: &AppState, ctx: &CompanyCtx, mine: bool, include_done: bool) -> AppResult<Vec<Value>> {
-    let (names, today) = (members(st, ctx).await?, invoices::today());
-    Ok(load_tasks(st, ctx)
+    let (names, now) = (members(st, ctx).await?, OffsetDateTime::now_utc());
+    Ok(tasks_where(st, ctx, mine.then_some(ctx.auth.user_id), None)
         .await?
         .iter()
-        .filter(|t| (!mine || t.assignee_id == Some(ctx.auth.user_id)) && (include_done || !t.done))
-        .map(|t| task_json(t, &names, today))
+        .filter(|t| include_done || !t.done)
+        .map(|t| task_json(t, &names, now))
         .collect())
 }
 
@@ -924,22 +993,24 @@ async fn update_task(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let old = load_tasks(&st, &ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
-    let (mut data, due, assignee) = check_task(&st, &ctx, &req).await?;
+    let (mut data, (due_date, due_at), assignee) = check_task(&st, &ctx, &req).await?;
     data.source = old.data.source; // an edit keeps where an imported task came from
     let done = req.done.unwrap_or(old.done);
     let mut tx = ctx.begin(&st.db).await?;
-    // A new due date or assignee gets a fresh reminder.
+    // A new due date, time (a snooze) or assignee gets a fresh reminder.
     sqlx::query(
-        "UPDATE crm_tasks SET data = $3, due_date = $4, assignee_id = $5, done = $6, updated_at = now(), \
-         reminded_on = CASE WHEN due_date IS DISTINCT FROM $4 OR assignee_id IS DISTINCT FROM $5 THEN NULL ELSE reminded_on END \
+        "UPDATE crm_tasks SET data = $3, due_date = $4, assignee_id = $5, done = $6, due_at = $7, updated_at = now(), \
+         reminded_on = CASE WHEN due_date IS DISTINCT FROM $4 OR due_at IS DISTINCT FROM $7 \
+         OR assignee_id IS DISTINCT FROM $5 THEN NULL ELSE reminded_on END \
          WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
-    .bind(due)
+    .bind(due_date)
     .bind(assignee)
     .bind(done)
+    .bind(due_at)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -947,6 +1018,42 @@ async fn update_task(
         ctx.audit(&st.db, "crm.task_done", json!({ "task_id": id })).await;
     }
     Ok(Json(task_out(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NotificationsQuery {
+    /// Also the dashboard's notices: regulatory deadlines and the low-stock count (heavier; the app asks on
+    /// navigation, not on its minute refresh).
+    notices: bool,
+}
+
+/// The notification bell: the caller's own open tasks due today or earlier (UAE day), with the customer's
+/// name and the deal's title. Employees and cashiers never reach it (`company::employee_route`).
+async fn notifications(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<NotificationsQuery>,
+) -> AppResult<Json<Value>> {
+    let now = OffsetDateTime::now_utc();
+    let me = HashMap::from([(ctx.auth.user_id, ctx.auth.name.clone())]);
+    let mut tasks = Vec::new();
+    for t in tasks_where(&st, &ctx, Some(ctx.auth.user_id), Some(now.to_offset(UAE).date())).await? {
+        let mut out = task_json(&t, &me, now);
+        if let Some(c) = t.data.customer_id {
+            out["customer_name"] = json!(customers::load(&st.db, &ctx, c).await.ok().map(|c| c.data.name));
+        }
+        if let Some(d) = t.data.deal_id {
+            out["deal_title"] = json!(load_deal(&st, &ctx, d).await.ok().map(|d| d.data.title));
+        }
+        tasks.push(out);
+    }
+    let mut body = json!({ "tasks": tasks });
+    if q.notices {
+        body["notices"] = crate::filings::overview_data(&st, &ctx).await?["notices"].take();
+        body["low_stock"] = json!(crate::inventory::low_stock_count(&st, &ctx).await?);
+    }
+    Ok(Json(body))
 }
 
 async fn remove_task(
@@ -1022,22 +1129,23 @@ async fn timeline(
 // Reminders (no company key: only plaintext dates, counts and addresses)
 // ---------------------------------------------------------------------------
 
-/// Emails each assignee once a day about their tasks that are due or overdue. Returns emails sent.
+/// Emails each assignee when tasks come due: a timed task at its time, a date-only task on its day, then
+/// once a day while overdue (`reminded_on`; a new due date, time or assignee re-arms it). The tasks are
+/// claimed before the email goes, so with several instances each reminder is sent once. Returns emails sent.
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
-    let today = invoices::today();
     let rows = sqlx::query(
-        "SELECT t.assignee_id, u.email, count(*) AS n FROM crm_tasks t \
-         JOIN memberships m ON m.company_id = t.company_id AND m.user_id = t.assignee_id \
-         JOIN users u ON u.id = t.assignee_id \
-         WHERE NOT t.done AND t.deleted_at IS NULL AND t.due_date <= $1 AND (t.reminded_on IS NULL OR t.reminded_on < $1) \
-         GROUP BY t.assignee_id, u.email",
+        "WITH due AS (UPDATE crm_tasks t SET reminded_on = $1 FROM memberships m \
+           WHERE m.company_id = t.company_id AND m.user_id = t.assignee_id AND NOT t.done AND t.deleted_at IS NULL \
+           AND t.due_date <= $1 AND (t.due_at IS NULL OR t.due_at <= now()) \
+           AND (t.reminded_on IS NULL OR t.reminded_on < $1) RETURNING t.assignee_id) \
+         SELECT u.email, count(*) AS n FROM due JOIN users u ON u.id = due.assignee_id GROUP BY u.email",
     )
-    .bind(today)
+    .bind(invoices::today())
     .fetch_all(&st.db)
     .await?;
     let mut sent = 0;
     for r in rows {
-        let (user, email, n): (Uuid, String, i64) = (r.get("assignee_id"), r.get("email"), r.get("n"));
+        let (email, n): (String, i64) = (r.get("email"), r.get("n"));
         let body = format!(
             "You have {n} task(s) due or overdue in Fiscenvo. Open Sales → CRM → Tasks to see them.\n\n\
              لديك {n} مهمة مستحقة أو متأخرة في Fiscenvo. افتح المبيعات ← إدارة العملاء ← المهام لعرضها.{}",
@@ -1046,16 +1154,20 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         if crate::mail::send_later(st, vec![email], "Tasks due / مهام مستحقة".into(), body) {
             sent += 1;
         }
-        sqlx::query(
-            "UPDATE crm_tasks SET reminded_on = $2 WHERE assignee_id = $1 AND NOT done AND deleted_at IS NULL \
-             AND due_date <= $2 AND (reminded_on IS NULL OR reminded_on < $2)",
-        )
-        .bind(user)
-        .bind(today)
-        .execute(&st.db)
-        .await?;
     }
     Ok(sent)
+}
+
+/// Task reminders every minute, so a task due at 16:00 reminds at 16:00 (housekeeping runs hourly).
+pub async fn worker(st: AppState) {
+    loop {
+        match send_reminders(&st).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("sent {n} task reminder(s)"),
+            Err(e) => tracing::warn!("task reminders failed: {e:?}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,12 +1244,14 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_task",
-        description: "Create a follow-up task with an optional due date, for the user or another member (by email), linked to a customer or deal.",
+        description: "Create a follow-up task with an optional due date or time, for the user or another member (by email), linked to a customer or deal. The assignee is reminded by email when it comes due. For \"in 5 hours\" use due_in_minutes.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "title": { "type": "string" }, "due_date": { "type": "string", "description": "YYYY-MM-DD" },
+                json!({ "title": { "type": "string" }, "due_date": { "type": "string", "description": "YYYY-MM-DD, for a task due any time that day" },
+                        "due_at": { "type": "string", "description": "date and time, ISO 8601 with offset (2026-12-12T16:00:00+04:00); without an offset it is UAE time" },
+                        "due_in_minutes": { "type": "integer", "description": "due this many minutes from now (5 hours = 300)" },
                         "assignee_email": { "type": "string" }, "customer": { "type": "string", "description": "customer id or name" },
                         "deal": { "type": "string", "description": "deal id or title" }, "notes": { "type": "string" } }),
                 &["title"],
@@ -1291,7 +1405,14 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     Some(d) => Some(find_deal(st, ctx, &d).await?),
                     None => None,
                 };
-                let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), assignee_id, customer_id, deal_id, done: None };
+                let due_at = match s("due_in_minutes") {
+                    Some(m) => match m.parse::<i64>() {
+                        Ok(m) if (1..=527_040).contains(&m) => Some(rfc3339(OffsetDateTime::now_utc() + Duration::minutes(m))),
+                        _ => return Err(AppError::field("due_in_minutes", "invalid")),
+                    },
+                    None => s("due_at"),
+                };
+                let req = TaskIn { title: s("title").unwrap_or_default(), notes: s("notes"), due_date: s("due_date"), due_at, assignee_id, customer_id, deal_id, done: None };
                 let t = insert_task(st, ctx, req).await?;
                 Ok((json!({ "created": t }), card(format!("Task: {}", t["title"].as_str().unwrap_or_default()), format!("/c/{}/crm?tab=tasks", ctx.id))))
             }
@@ -1311,6 +1432,26 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_times_read_in_uae_time_and_overdue_by_the_minute() {
+        let at = |s: &str| parse_due_at(s).map(rfc3339);
+        assert_eq!(at("2026-12-12T16:00:00+04:00").as_deref(), Some("2026-12-12T16:00:00+04:00"));
+        assert_eq!(at("2026-12-12T12:00:00.000Z").as_deref(), Some("2026-12-12T12:00:00Z"));
+        assert_eq!(at("2026-12-12T16:00").as_deref(), Some("2026-12-12T16:00:00+04:00"), "no offset: UAE time");
+        assert_eq!(at("2026-12-12T16:05:42+04:00").as_deref(), Some("2026-12-12T16:05:00+04:00"), "to the minute");
+        let late = parse_due_at("2026-12-12T22:30:00Z").unwrap();
+        assert_eq!(late.to_offset(UAE).date().to_string(), "2026-12-13", "the due date is the UAE day");
+        assert_eq!(at("tomorrow"), None);
+        assert_eq!(at("2026-12-12"), None, "a date alone is due_date");
+        let now = parse_due_at("2026-12-12T16:00:00+04:00").unwrap();
+        let day = |d: &str| v::parse_date(d);
+        assert!(!overdue(day("2026-12-12"), None, now), "a date-only task is due all day");
+        assert!(overdue(day("2026-12-11"), None, now));
+        assert!(!overdue(day("2026-12-12"), Some(now + Duration::minutes(1)), now));
+        assert!(overdue(day("2026-12-12"), Some(now - Duration::minutes(1)), now));
+        assert!(!overdue(None, None, now));
+    }
 
     #[test]
     fn pipeline_needs_open_won_and_lost_stages() {

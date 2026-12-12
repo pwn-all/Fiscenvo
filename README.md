@@ -228,8 +228,11 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
 **CRM and AI outreach**
 
 - A **CRM** with a customer timeline (notes, calls, meetings and every quote, invoice and payment), deals
-  on a pipeline with your own stages (Kanban, also right-to-left), and tasks with reminders
-  ([details](docs/CRM.md)).
+  on a pipeline with your own stages (Kanban, also right-to-left), and tasks due on a day or at a time
+  ("call back in 5 hours") with an email reminder when they come due ([details](docs/CRM.md)).
+- A **notification bell** next to your avatar: your tasks due now and later today (done or snooze in one
+  tap), licence renewal, low stock and tax deadlines, the most urgent first, with a toast and an optional
+  browser alert when a task comes due ([details](docs/CRM.md#notification-bell)).
 - **Move your CRM in** from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24 or
   Kommo: export files with ready presets, or a direct connection with a token (Salesforce through your own
   app); companies, people, deals, notes and tasks keep their links, stages and owners are matched, and a

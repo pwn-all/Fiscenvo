@@ -38,6 +38,8 @@ export type Task = {
 	assignee_id: string | null;
 	assignee_name: string | null;
 	due_date: string | null;
+	/** The exact moment of a timed task (then `due_date` is its UAE day). */
+	due_at: string | null;
 	done: boolean;
 	overdue: boolean;
 	created_at: string;

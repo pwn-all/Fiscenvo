@@ -2,7 +2,8 @@
 
 The CRM keeps the relationship with each customer in one place: a **timeline** of notes, calls,
 meetings and emails next to what happened in sales (quotes, invoices, payments, contracts), **deals**
-moving through a configurable pipeline, and follow-up **tasks** with email reminders. **Contracts**
+moving through a configurable pipeline, and follow-up **tasks** due on a day or at a time, with email
+reminders and a **notification bell**. **Contracts**
 (PDF or photo) are stored encrypted with their key terms and linked to invoices or expenses. From a bank
 line, an invoice payment or an invoice, the app assembles the answer to a bank's
 *"what was this payment for?"*: the invoice, the contract, the customer's details and a cover letter in
@@ -17,10 +18,11 @@ mapped: [CRM-IMPORT.md](CRM-IMPORT.md). Imported deals, notes and tasks carry `s
 (`"salesforce:deal:006…"`); an edit keeps it.
 
 Code: `backend/src/crm.rs`, `backend/src/contracts.rs` (contracts and justification), `pdf::bundle`
-(cover letter + embedded PDFs and images), migration `0028_crm.sql`. UI:
-`web/src/routes/c/[cid]/crm` (Sales → CRM), `web/src/routes/c/[cid]/customers/[id]` (customer page),
-`web/src/routes/c/[cid]/justify` (bank response), components `{DealForm,TaskForm,ContractForm}.svelte`,
-strings `web/src/lib/i18n/modules/crm.ts`.
+(cover letter + embedded PDFs and images), migrations `0028_crm.sql` and `0070_crm_task_time.sql` (task
+times). UI: `web/src/routes/c/[cid]/crm` (Sales → CRM), `web/src/routes/c/[cid]/customers/[id]` (customer
+page), `web/src/routes/c/[cid]/justify` (bank response), components `{DealForm,TaskForm,ContractForm}.svelte`
+and `Bell.svelte` (notifications, logic in `web/src/lib/notify.ts`), strings
+`web/src/lib/i18n/modules/crm.ts` and `notify.ts`.
 
 ## Pipeline and deals
 
@@ -65,16 +67,55 @@ note there nor restore it.
 
 ## Tasks and reminders
 
-A task has a title, notes, a due date, an assignee (a member) and optional customer and deal links.
-`GET /crm/tasks?scope=mine` (default) lists the caller's open tasks; `scope=all`, `include_done=true`,
-`customer_id` and `deal_id` widen or narrow it. Tasks past their due date are flagged `overdue`.
+A task has a title, notes, an assignee (a member), optional customer and deal links, and is due on a
+**day** (`due_date`) or at a **time** (`due_at`). A time is a moment (ISO 8601; without an offset it is UAE
+time, UTC+4, no daylight saving), kept to the minute; the task's `due_date` is then its UAE day, which is
+the day the server uses for "today" everywhere. Tasks imported from another CRM, and older ones, are
+date-only. The form has a date and an optional time, and quick choices: in 1, 2 or 5 hours and tomorrow
+9:00 (so "call back in 5 hours" at 11:00 is today 16:00). The browser enters and shows times in its own
+time zone, the same as UAE time for a UAE user.
 
-The hourly housekeeping job emails each assignee **once a day** while they have tasks due or overdue,
-through the instance mailer. Contracts send owners and admins an email **once a week** while the
-notice date (end date − notice days) or the end date is within 7 days. Reminders run without any
-company key, so they read only plaintext dates, flags and addresses, and the emails contain a count
-and where to look, never titles, names or amounts. Changing a task's due date or assignee, or a
-contract's dates, re-arms its reminder.
+`GET /crm/tasks?scope=mine` (default) lists the caller's open tasks, the soonest due first (on one day the
+timed ones, then those due any time that day); `scope=all`, `include_done=true`, `customer_id` and
+`deal_id` widen or narrow it. A task is `overdue` from its exact time, or, date-only, from the next UAE day.
+
+Reminders run every minute: each assignee gets one email when tasks come due (a timed task at its time, a
+date-only task on its day) and then **once a day** while they stay overdue, through the instance mailer.
+Each task remembers the UAE day it last reminded (`reminded_on`); a new due date, time or assignee
+(snoozing is a new time) re-arms it. The tasks are claimed in the same statement that selects them, so with
+several instances every reminder goes out once. Contracts send owners and admins an email **once a week**
+(hourly housekeeping) while the notice date (end date − notice days) or the end date is within 7 days.
+Reminders run without any company key, so they read only plaintext dates, times, flags and addresses, and
+the emails contain a count and where to look, never titles, names or amounts. Changing a contract's dates
+re-arms its reminder.
+
+## Notification bell
+
+A bell next to the avatar (top right, also on phones) lists what needs the member's attention:
+
+- their own CRM tasks due today or earlier, with the time, customer and deal and a link that opens the
+  task; **Done** and **Snooze 1 hour** (the due time moves an hour on, from now or from a later due time,
+  which re-arms the email reminder); accountants and above, as for any task edit;
+- the company notices that used to sit on the dashboard: trade licence renewal (3 months before expiry),
+  items at or below their reorder point and the regulatory deadlines from `GET /filings`. Each can be
+  dismissed on this device (the tax page shares the dismissals); it comes back at its next stage.
+
+Every item has a severity, shown as a badge with an icon and a word, and the list is sorted by it, then by
+time (the most overdue first; a date counts from the end of its day):
+
+| Severity | Items |
+| -------- | ----- |
+| Critical (red) | task overdue (a timed task 30 minutes after its time, a date-only task from the next day), licence expired |
+| Warning (amber) | task due now (its time came within 30 minutes) or due today, licence expiring, low stock, deadlines |
+| Info (blue) | task due later today, the e-invoicing go-live date |
+
+The bell shows the number of tasks due or overdue, else a dot when anything else waits, in the colour of
+the most severe item. It refreshes on every navigation (with the notices) and every minute (tasks only).
+When a timed task comes due while the app is open, a toast says so, and, if the member switched on
+**Browser alerts** in the panel (stored on the device; the browser asks for permission), a system
+notification with the task's title shows too. Employees and cashiers have no bell.
+
+There is no web push: nothing arrives while the app is closed (the email reminder covers that).
 
 ## Contracts
 
@@ -144,7 +185,7 @@ its payments, and on payment events of the customer timeline.
 | `crm_settings` | company, updated | stages, private notes setting |
 | `crm_deals` | id, company, timestamps, trash | everything else (title, customer, value, stage, history, links) |
 | `crm_notes` | id, company, timestamps, trash | customer, deal, kind, text, author |
-| `crm_tasks` | id, company, assignee, due date, done, reminded on, timestamps, trash | title, notes, customer, deal |
+| `crm_tasks` | id, company, assignee, due date, due time, done, reminded on, timestamps, trash | title, notes, customer, deal |
 | `contracts` | id, company, mime, size, end date, notice date, reminded on, timestamps, trash | `data`: terms, links, file name, suggestion; `file_enc`: the file (AAD `contracts-file:id`) |
 
 All five encrypted columns are re-encrypted on key rotation (`crm::ROTATED`, `contracts::ROTATED`).
@@ -179,8 +220,9 @@ All paths are under `/api/companies/:cid`.
 | POST | `/crm/notes` | `{customer_id?, deal_id?, kind?, text}` | `201 Note` |
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
-| POST | `/crm/tasks` | `{title, notes?, due_date?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
+| POST | `/crm/tasks` | `{title, notes?, due_date?, due_at?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
 | PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204` |
+| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?}` |
 | GET | `/customers/:id/timeline` | – | events, newest first |
 | GET | `/contracts` | `?customer_id&invoice_id` | `Contract[]` |
 | POST | `/contracts` | terms + `{file, filename}` | `201 Contract` |
@@ -195,6 +237,13 @@ All paths are under `/api/companies/:cid`.
 `probability_override`, `weighted_value`, `customer_name`, `owner_name`, `history`, `quote_ids`,
 `invoice_ids`. `Contract` adds `state`, `customer_name`, `mime`, `size`, `suggestion`.
 
+`Task` is `{id, title, notes, customer_id, deal_id, assignee_id, assignee_name, due_date, due_at, done,
+overdue, source, created_at}`; `due_at` (RFC 3339, `null` for a date-only task) wins over `due_date` on
+input (`422 due_at: invalid_date`); an edit sends the whole task, and one without `due_at` is date-only. `GET /notifications` returns the caller's own open tasks due by today
+(UAE day), each with `customer_name` and `deal_title`; with `notices=true` also the `notices` of
+`GET /filings` and the `low_stock` count of the dashboard (heavier, so the app asks only on navigation).
+Viewer and above (employees and cashiers get `403`); a read API token sees the token owner's tasks.
+
 ## AI tools (in-app assistant and MCP)
 
 | Tool | Access | Role |
@@ -204,6 +253,9 @@ All paths are under `/api/companies/:cid`.
 | `add_customer_note`, `create_deal`, `move_deal_stage`, `create_task` | write | accountant |
 
 Customers and deals can be named instead of given by id; an ambiguous name is refused (`ambiguous`).
+`create_task` takes `due_date`, `due_at` (ISO 8601, UAE time without an offset) or `due_in_minutes`
+(1 to 366 days' worth; "remind me to call Omar back in 5 hours" is 300), and the in-app assistant's prompt
+carries the current UAE time.
 
 ## Not yet
 

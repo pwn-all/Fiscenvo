@@ -34,3 +34,22 @@ export function lowStockNotice(count: number | undefined, today: string, href: s
 	if (!count) return null;
 	return { code: 'low_stock', date: today, n: count, href, cta, key: `low_stock:${today}`, tone: 'warn' };
 }
+
+/** What a dismissal remembers: the notice and its stage or date, so a new one shows again. */
+export const noticeId = (n: Notice) => n.key ?? `${n.code}:${n.date}`;
+export const noticeTone = (n: Notice) => n.tone ?? (n.code === 'einvoicing_golive' ? 'info' : 'warn');
+
+/** Notices dismissed in this company on this device. */
+export function dismissedNotices(cid: string): string[] {
+	try {
+		return JSON.parse(localStorage.getItem(`notices_dismissed:${cid}`) ?? '[]');
+	} catch {
+		return [];
+	}
+}
+
+export function dismissNotice(cid: string, n: Notice): string[] {
+	const list = [...dismissedNotices(cid), noticeId(n)].slice(-50);
+	localStorage.setItem(`notices_dismissed:${cid}`, JSON.stringify(list));
+	return list;
+}

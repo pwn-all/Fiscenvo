@@ -4,7 +4,9 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { today } from '#lib/format.ts';
 	import type { Deal, Member, Task } from '#lib/crm.ts';
+	import { dueFields, localParts, quickDue } from '#lib/notify.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -32,10 +34,13 @@
 
 	const initial = () => {
 		const s = task ? $state.snapshot(task) : null;
+		// A timed task shows its moment in this browser's day and time.
+		const at = s?.due_at ? localParts(new Date(s.due_at)) : null;
 		return {
 			title: s?.title ?? '',
 			notes: s?.notes ?? '',
-			due_date: s?.due_date ?? '',
+			due_date: at?.date ?? s?.due_date ?? '',
+			due_time: at?.time ?? '',
 			assignee_id: s?.assignee_id ?? app.me?.user.id ?? '',
 			customer_id: s?.customer_id ?? customerId,
 			deal_id: s?.deal_id ?? dealId,
@@ -48,13 +53,26 @@
 	let errors = $state<Record<string, string>>({});
 	const readonly = !canWrite();
 	const dealOptions = $derived(deals.filter((x) => !d.customer_id || x.customer_id === d.customer_id));
+	// "Call back in 5 hours" at 11:00 is today 16:00.
+	const quick = [
+		{ label: t('ntf.in_1h'), choice: { hours: 1 } },
+		{ label: t('ntf.in_2h'), choice: { hours: 2 } },
+		{ label: t('ntf.in_5h'), choice: { hours: 5 } },
+		{ label: t('ntf.tomorrow_at', { time: '9:00' }), choice: { tomorrow: 9 } }
+	];
+	function pick(choice: { hours: number } | { tomorrow: number }) {
+		const due = quickDue(new Date(), choice);
+		d.due_date = due.date;
+		d.due_time = due.time;
+	}
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
+		const { due_time, ...rest } = d;
 		const body = {
-			...d,
+			...rest,
 			notes: d.notes.trim() || null,
-			due_date: d.due_date || null,
+			...dueFields(d.due_date, due_time, today()),
 			assignee_id: d.assignee_id || null,
 			customer_id: d.customer_id || null,
 			deal_id: d.deal_id || null
@@ -88,8 +106,18 @@
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	<fieldset class="stack plain" disabled={readonly}>
 		<Field id="task-title" label={t('crm.task_title')} bind:value={d.title} error={errors.title} maxlength={300} />
+		<div class="stack tight">
+			<div class="grid c2">
+				<Field id="task-due" label={t('crm.task_due')} type="date" bind:value={d.due_date} optional error={errors.due_date} />
+				<Field id="task-time" label={t('ntf.task_time')} type="time" bind:value={d.due_time} optional error={errors.due_at} />
+			</div>
+			{#if !readonly}
+				<div class="row" role="group" aria-label={t('ntf.quick')}>
+					{#each quick as q (q.label)}<button type="button" class="btn sm" onclick={() => pick(q.choice)}><Icon name="clock" size={14} />{q.label}</button>{/each}
+				</div>
+			{/if}
+		</div>
 		<div class="grid c2">
-			<Field id="task-due" label={t('crm.task_due')} type="date" bind:value={d.due_date} optional error={errors.due_date} />
 			<Field
 				id="task-assignee"
 				label={t('crm.task_assignee')}

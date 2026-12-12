@@ -47,6 +47,7 @@ import * as pos from './modules/pos.ts';
 import * as printer from './modules/printer.ts';
 import * as services from './modules/services.ts';
 import * as onboarding from './modules/onboarding.ts';
+import * as notify from './modules/notify.ts';
 
 export const en = {
 	...coreEn,
@@ -93,6 +94,7 @@ export const en = {
 	...printer.en,
 	...services.en,
 	...onboarding.en,
+	...notify.en,
 	...marketplaces.en,
 };
 
@@ -145,5 +147,6 @@ export const ar: Record<Key, string> = {
 	...printer.ar,
 	...services.ar,
 	...onboarding.ar,
+	...notify.ar,
 	...marketplaces.ar,
 };

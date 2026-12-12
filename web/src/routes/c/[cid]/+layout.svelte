@@ -12,6 +12,7 @@
 	import Mark from '#lib/components/Mark.svelte';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Assistant from '#lib/components/Assistant.svelte';
+	import Bell from '#lib/components/Bell.svelte';
 
 	let { children }: { children: Snippet } = $props();
 	// Viewers, cashiers and employees keep no books (a cashier only sells at the point of sale, an employee
@@ -231,6 +232,8 @@
 		{/each}
 
 		<div class="actions">
+			<!-- Employees and cashiers reach no CRM or company notices: no bell. -->
+			{#if status === 'ready' && !isEmployee() && !cashier}{#key cid}<Bell {cid} />{/key}{/if}
 			<button type="button" class="avatar" popovertarget="account-menu" aria-label={app.me?.user.name ?? t('nav.account')}>{initials}</button>
 		</div>
 	</header>
