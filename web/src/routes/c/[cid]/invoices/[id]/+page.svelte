@@ -122,15 +122,15 @@
 	const cents = (n: number) => Math.round(n * 100) / 100;
 	// Refunds waiting for their provider hold part of the credit.
 	const creditLeft = $derived(cents(Number(inv?.totals.due ?? 0) - refunds.filter((r) => r.status === 'pending').reduce((a, r) => a + Number(r.amount), 0)));
-	const refundOpts = $derived([
-		{ value: '', label: t('rf.other'), hint: t('rf.other_hint') },
-		...receipts.map(({ p, left }) => ({
+	/** Online payments to refund to; `cap` limits what each shows as refundable (an overpayment refund). */
+	const receiptOpts = (cap = Infinity) =>
+		receipts.map(({ p, left }) => ({
 			value: p.id,
 			label: t('rf.payment', { amount: money(p.amount, inv?.currency), reference: p.reference ?? '' }),
-			hint: t('rf.payment_hint', { left: money(String(left), inv?.currency) }),
+			hint: t('rf.payment_hint', { left: money(String(Math.min(left, cap)), inv?.currency) }),
 			badge: date(p.date)
-		}))
-	]);
+		}));
+	const refundOpts = $derived([{ value: '', label: t('rf.other'), hint: t('rf.other_hint') }, ...receiptOpts()]);
 
 	/** An invoice's online payments, with what each can still refund. */
 	function receiptsOf(o: Invoice) {
@@ -447,7 +447,8 @@
 
 					{#if inv.kind === 'invoice'}
 						{@const link = inv.online_payment?.active ? inv.online_payment : null}
-						{#if link || Number(inv.totals.due) > 0}
+						<!-- A paid invoice has nothing left to pay online; its link shows again if something becomes due. -->
+						{#if Number(inv.totals.due) > 0}
 							<section class="card stack tight">
 								<h2>{t('olp.title')}</h2>
 								{#if link}
@@ -579,7 +580,7 @@
 <Modal bind:open={overOpen} title={t('ovp.refund')}>
 	<form class="stack" onsubmit={submitOver} novalidate>
 		<p class="small muted">{t('ovp.explain', { amount: money(String(overLeft), inv?.currency) })}</p>
-		<Picker id="ovp-to" label={t('rf.to')} bind:value={refundTo} options={refundOpts.slice(1)} onchange={pickRefund} />
+		<Picker id="ovp-to" label={t('rf.to')} bind:value={refundTo} options={receiptOpts(overLeft)} onchange={pickRefund} />
 		<Field id="ovp-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (overOpen = false)}>{t('common.cancel')}</button>
