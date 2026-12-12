@@ -761,6 +761,8 @@ mod tests {
             purchase_price: purchase_price.map(d),
             order_line: None,
             deposit_id: None,
+            lots: Vec::new(),
+            components: Vec::new(),
         };
         Stored {
             id: uuid::Uuid::now_v7(),

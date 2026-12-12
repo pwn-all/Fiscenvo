@@ -97,7 +97,8 @@ A bell next to the avatar (top right, also on phones) lists what needs the membe
   task; **Done** and **Snooze 1 hour** (the due time moves an hour on, from now or from a later due time,
   which re-arms the email reminder); accountants and above, as for any task edit;
 - the company notices that used to sit on the dashboard: trade licence renewal (3 months before expiry),
-  items at or below their reorder point and the regulatory deadlines from `GET /filings`. Each can be
+  items at or below their reorder point, batches expired or expiring within the warning window
+  ([ITEMS.md](ITEMS.md#batches-serials-and-bins)) and the regulatory deadlines from `GET /filings`. Each can be
   dismissed on this device (the tax page shares the dismissals); it comes back at its next stage;
 - for members with the sales area, delivery notes with goods not yet invoiced (`to_invoice: { count,
   overdue }`), critical once past the 14-day tax invoice deadline (Decree-Law Art. 67(1),
@@ -111,7 +112,7 @@ time (the most overdue first; a date counts from the end of its day):
 | Severity | Items |
 | -------- | ----- |
 | Critical (red) | task overdue (a timed task 30 minutes after its time, a date-only task from the next day), licence expired |
-| Warning (amber) | task due now (its time came within 30 minutes) or due today, licence expiring, low stock, deadlines |
+| Warning (amber) | task due now (its time came within 30 minutes) or due today, licence expiring, low stock, expiring batches, deadlines |
 | Info (blue) | task due later today, the e-invoicing go-live date |
 
 The bell shows the number of tasks due or overdue, else a dot when anything else waits, in the colour of
@@ -228,7 +229,7 @@ All paths are under `/api/companies/:cid`.
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
 | POST | `/crm/tasks` | `{title, notes?, due_date?, due_at?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
 | PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204` |
-| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?}` |
+| GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?}` |
 | GET | `/customers/:id/timeline` | – | events, newest first |
 | GET | `/contracts` | `?customer_id&invoice_id` | `Contract[]` |
 | POST | `/contracts` | terms + `{file, filename}` | `201 Contract` |
@@ -247,7 +248,8 @@ All paths are under `/api/companies/:cid`.
 overdue, source, created_at}`; `due_at` (RFC 3339, `null` for a date-only task) wins over `due_date` on
 input (`422 due_at: invalid_date`); an edit sends the whole task, and one without `due_at` is date-only. `GET /notifications` returns the caller's own open tasks due by today
 (UAE day), each with `customer_name` and `deal_title`; with `notices=true` also the `notices` of
-`GET /filings` and the `low_stock` count of the dashboard (heavier, so the app asks only on navigation).
+`GET /filings`, the `low_stock` count of the dashboard and the `expiring` count of batches (both 0 without access to
+Inventory; heavier, so the app asks only on navigation).
 Viewer and above (employees and cashiers get `403`); a read API token sees the token owner's tasks.
 
 ## AI tools (in-app assistant and MCP)

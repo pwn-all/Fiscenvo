@@ -2,6 +2,7 @@
 import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 import type { Area, Level } from './access.ts';
+import type { LotLine } from './items.ts';
 
 export type Role = 'owner' | 'admin' | 'accountant' | 'viewer' | 'cashier' | 'employee';
 export type Emirate = 'AUH' | 'DXB' | 'SHJ' | 'AJM' | 'UAQ' | 'RAK' | 'FUJ';
@@ -183,6 +184,8 @@ export type Line = {
 	order_line?: { id: string; line: number } | null;
 	/** Deducts the advance invoiced on this deposit (a negative line, quantity -1). */
 	deposit_id?: string | null;
+	/** Batches or serial numbers of a tracked item (frozen by the server on issue). */
+	lots?: LotLine[];
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */

@@ -552,6 +552,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
                 source_id: e.source_id,
                 reference: e.reference,
                 expense_linked: false,
+                lots: Vec::new(),
             };
             (e.item_id, ev)
         })
@@ -573,6 +574,7 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
             source_id: id,
             reference: r.order_ref.clone().unwrap_or_default(),
             expense_linked: false,
+            lots: Vec::new(),
         };
         out.push((r.item_id, ev));
     }
@@ -1112,7 +1114,7 @@ pub enum Pending<'a> {
 /// Units of each item that need stamps: every unit released from a designated zone or sold in the UAE
 /// from a duty-paid location, counted once. Releases by transfer (`t`) and UAE sales from duty-paid
 /// locations (`s`) are mostly the same units, so the larger of the two counts.
-// shortcut: counted per item, not per batch, because stock has no batches; check per batch once it has.
+// shortcut: counted per item, not per batch; check per batch (`Valuation::places`) if the FTA asks for it per pack.
 fn stamps_needed(b: &Books, pending: Option<&Pending>) -> HashMap<Uuid, Decimal> {
     let main = b.main();
     let (mut zone_sales, mut t, mut s): (HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>, HashMap<Uuid, Decimal>) =

@@ -412,7 +412,9 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "einvoicing/test"
                 || first == "pos"
                 || tail == "marketplaces/import"))
-        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"))
+        // `stock/options`: per-location costing changes every cost of sales from its date.
+        || ((*method == Method::PUT || *method == Method::PATCH)
+            && (SETTINGS.contains(&first) || last == "settings" || tail == "stock/options"))
         // Who clocks as which employee decides whose time a member sees: a settings change.
         || (*method == Method::PUT && tail.starts_with("attendance/people/"));
     match t.scope {
@@ -1347,6 +1349,7 @@ mod tests {
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
         }
         assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
+        assert!(!ok(Scope::Write, Method::PUT, &p("/stock/options")), "per-location costing is a setting");
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),

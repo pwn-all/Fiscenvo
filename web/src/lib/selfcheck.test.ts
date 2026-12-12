@@ -5,7 +5,8 @@ import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, s
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
-import { addMonths, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { formatDuration, parseDuration } from './projects.ts';
@@ -358,6 +359,24 @@ test('inventory: reorder suggestions grouped by supplier, unassigned last; low-s
 	assert.equal(locName([{ id: 'a', main: true, name: '', archived: false }], 'a', 'Main'), 'Main', 'the unnamed main location');
 	assert.equal(lowStockNotice(0, '2026-12-11', '/x', 'Go'), null);
 	assert.deepEqual(lowStockNotice(3, '2026-12-11', '/x', 'Go'), { code: 'low_stock', date: '2026-12-11', n: 3, href: '/x', cta: 'Go', key: 'low_stock:2026-12-11', tone: 'warn' });
+	assert.equal(expiringNotice(0, '2026-12-11', '/x', 'Go'), null);
+	assert.equal(expiringNotice(2, '2026-12-11', '/x', 'Go')?.key, 'expiring_stock:2026-12-11');
+});
+
+test('batches: what is left to assign, expiry against the warning window', () => {
+	assert.equal(lotsLeft('5', [{ lot: 'A', quantity: '2' }, { lot: 'B', quantity: '1.5' }]), 1.5);
+	assert.equal(lotsLeft('-3', [{ lot: 'A', quantity: '3' }]), 0, 'a negative adjustment counts by its size');
+	assert.equal(lotsLeft('1', [{ lot: 'S1', quantity: '1' }, { lot: 'S2', quantity: '1' }]), -1, 'too many serials');
+	assert.equal(lotsLeft('0.3', [{ quantity: '0.1' }, { quantity: '0.2' }]), 0, 'no floating-point leftovers');
+	const s = [{ lot: 'S1', quantity: '1' }, { lot: 'S2', quantity: '1' }, { lot: 'S3', quantity: '1' }];
+	assert.deepEqual(trimLots(s, '2'), s.slice(0, 2), 'a credit note for 2 of 3 serials keeps the first two');
+	assert.deepEqual(trimLots([{ lot: 'A', quantity: '5' }, { lot: 'B', quantity: '5' }], '7'), [{ lot: 'A', quantity: '5' }, { lot: 'B', quantity: '2' }]);
+	assert.deepEqual(trimLots(s, ''), s, 'nothing trimmed while the quantity is empty');
+	assert.equal(expiryState(null, '2026-12-12', 30), null);
+	assert.equal(expiryState('2026-12-11', '2026-12-12', 30), 'expired');
+	assert.equal(expiryState('2026-12-12', '2026-12-12', 30), 'expiring', 'expires today: still sellable today');
+	assert.equal(expiryState('2027-01-11', '2026-12-12', 30), 'expiring', 'the last day of the window');
+	assert.equal(expiryState('2027-01-12', '2026-12-12', 30), null);
 });
 
 test('task due times: quick choices, form fields, severity', () => {

@@ -14,6 +14,9 @@
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import LotsEditor from '#lib/components/LotsEditor.svelte';
+	import type { Item, LotLine } from '#lib/items.ts';
+	import type { Locations } from '#lib/inventory.ts';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -87,20 +90,32 @@
 
 	// --- Receive -------------------------------------------------------------------------------------
 	let receiveOpen = $state(false);
-	let rcv = $state<{ date: string; qty: string[] }>({ date: today(), qty: [] });
+	let rcv = $state<{ date: string; qty: string[]; lots: LotLine[][] }>({ date: today(), qty: [], lots: [] });
 	let rcvErrs = $state<Record<string, string>>({});
+	// Batches, serial numbers and bins of what arrives (tracked items, locations with bins).
+	let catalogue = $state<Item[]>([]);
+	let locs = $state<Locations | null>(null);
+	const trackingOf = (i: number) => catalogue.find((x) => x.id === po?.lines[i]?.item_id)?.tracking ?? 'none';
+	const rcvBins = $derived(locs?.locations.find((l) => l.id === (po?.location_id || locs?.default_location_id))?.bins ?? []);
+	const lotsFor = (i: number) => !!po?.lines[i]?.item_id && catalogue.find((x) => x.id === po!.lines[i]!.item_id)?.track_stock && (trackingOf(i) !== 'none' || rcvBins.length > 0);
 	const outstanding = (i: number) => {
 		const l = po!.lines[i]!;
 		return Math.max(0, Number(l.quantity) - Number(l.received ?? 0));
 	};
 	function openReceive() {
-		rcv = { date: today(), qty: po!.lines.map((_, i) => String(outstanding(i))) };
+		rcv = { date: today(), qty: po!.lines.map((_, i) => String(outstanding(i))), lots: po!.lines.map(() => []) };
 		rcvErrs = {};
 		receiveOpen = true;
+		if (!locs) {
+			get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
+			get<Locations>(`/api/companies/${cid}/stock/locations`).then((x) => (locs = x), () => {});
+		}
 	}
 	async function receive(e: SubmitEvent) {
 		e.preventDefault();
-		const lines = rcv.qty.map((q, line) => ({ line, quantity: q.trim() || '0' })).filter((l) => Number(l.quantity) !== 0);
+		const lines = rcv.qty
+			.map((q, line) => ({ line, quantity: q.trim() || '0', lots: lotsFor(line) && rcv.lots[line]?.length ? rcv.lots[line] : undefined }))
+			.filter((l) => Number(l.quantity) !== 0);
 		busy = 'receive';
 		try {
 			po = await post<PurchaseOrder>(`${base}/receive`, { date: rcv.date, lines });
@@ -111,8 +126,9 @@
 			const raw = fieldErrors(err);
 			rcvErrs = Object.fromEntries(
 				Object.entries(raw).map(([k, v]) => {
-					const m = /^lines\.(\d+)\./.exec(k);
-					return [m ? `qty.${lines[Number(m[1])]?.line}` : k, v];
+					const m = /^lines\.(\d+)\.(.*)$/.exec(k);
+					const line = m && lines[Number(m[1])]?.line;
+					return [m ? (m[2]!.startsWith('lots') ? `l${line}.${m[2]}` : `qty.${line}`) : k, v];
 				})
 			);
 			toastError(err);
@@ -325,6 +341,24 @@
 									{#if rcvErrs[`qty.${i}`]}<span class="err small" role="alert">{tc('v', rcvErrs[`qty.${i}`])}</span>{/if}
 								</td>
 							</tr>
+							{#if lotsFor(i) && outstanding(i) > 0 && Number(rcv.qty[i]) > 0}
+								<tr class="lots-row">
+									<td colspan="4">
+										<LotsEditor
+											{cid}
+											id="po-lots-{i}"
+											item_id={l.item_id!}
+											tracking={trackingOf(i)}
+											direction="in"
+											bins={rcvBins}
+											quantity={rcv.qty[i] ?? '0'}
+											bind:value={() => rcv.lots[i] ?? [], (v) => (rcv.lots[i] = v)}
+											errors={rcvErrs}
+											prefix="l{i}.lots"
+										/>
+									</td>
+								</tr>
+							{/if}
 						{/each}
 					</tbody>
 				</table>
@@ -351,6 +385,9 @@
 </Modal>
 
 <style>
+	.lots-row td {
+		padding-block-start: 0;
+	}
 	.layout {
 		display: grid;
 		gap: var(--s3);

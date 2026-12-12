@@ -32,7 +32,9 @@ use crate::{AppState, expenses, inventory, invoices, rfc3339};
 pub const ITEM_TYPES: [&str; 3] = ["G", "S", "B"];
 /// UN/ECE Rec 20 units offered by the invoice editor.
 pub const UNIT_CODES: [&str; 9] = ["H87", "C62", "HUR", "DAY", "MON", "KGM", "MTR", "LTR", "E48"];
-pub const MOVEMENT_KINDS: [&str; 3] = ["opening", "receipt", "adjustment"];
+pub const MOVEMENT_KINDS: [&str; 4] = ["opening", "receipt", "adjustment", "move"];
+/// How a stock item's units are told apart: not at all, by batch (lot, with an expiry date) or by serial number.
+pub const TRACKING: [&str; 3] = ["none", "batch", "serial"];
 
 // ---------------------------------------------------------------------------
 // Catalogue
@@ -74,6 +76,89 @@ pub struct ItemData {
     pub category: Option<String>,
     /// What a scanner reads (EAN/UPC or the shop's own code); the point of sale finds items by it or the SKU.
     pub barcode: Option<String>,
+    /// Stock items: `none`, `batch` (lots with expiry dates) or `serial` (one number per unit), `TRACKING`.
+    pub tracking: String,
+    /// Not stock-tracked: a kit, whose sale issues these stock items. Stock-tracked: its bill of materials,
+    /// what an assembly order consumes to make one unit (docs/ITEMS.md "Kits and assembly").
+    pub components: Vec<Component>,
+    /// Kilograms per unit: landed costs can be shared by weight.
+    pub weight: Option<Decimal>,
+}
+
+/// One stock item in a kit or a bill of materials, per unit of the parent.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Component {
+    pub item_id: Uuid,
+    pub quantity: Decimal,
+}
+
+/// Which units of a document line or movement: a batch or serial number (`lot`), a bin of the location, how
+/// many (always positive: the line says in or out), and the batch's expiry date when it comes in.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LotLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    pub quantity: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+}
+
+impl LotLine {
+    /// Trims the codes; an empty one means none.
+    pub fn normalize(lots: &mut [LotLine]) {
+        let code = |c: &mut Option<String>| *c = c.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        for l in lots {
+            code(&mut l.lot);
+            code(&mut l.bin);
+            code(&mut l.expiry);
+        }
+    }
+
+    /// The first `quantity` units of `lots` (a partial return of a line: what comes back by default).
+    pub fn first(lots: &[LotLine], quantity: Decimal) -> Vec<LotLine> {
+        let mut left = quantity;
+        let mut out = Vec::new();
+        for l in lots {
+            if left <= Decimal::ZERO {
+                break;
+            }
+            let q = l.quantity.min(left);
+            left -= q;
+            out.push(LotLine { quantity: q, ..l.clone() });
+        }
+        out
+    }
+
+    /// The shape: a lot or serial of at most 40 printable characters, a bin of at most 20, a positive
+    /// quantity, an expiry date.
+    pub fn check(lots: &[LotLine], e: &mut Errors, prefix: &str) {
+        if lots.len() > 1000 {
+            e.add(prefix.trim_end_matches('.'), "too_many");
+        }
+        let ok = |x: &Option<String>, n: usize| {
+            x.as_ref().is_none_or(|x| x.chars().count() <= n && !x.chars().any(char::is_control))
+        };
+        for (i, l) in lots.iter().enumerate() {
+            if !ok(&l.lot, 40) {
+                e.add(format!("{prefix}{i}.lot"), "invalid");
+            }
+            if !ok(&l.bin, 20) {
+                e.add(format!("{prefix}{i}.bin"), "invalid");
+            }
+            if l.quantity <= Decimal::ZERO {
+                e.add(format!("{prefix}{i}.quantity"), "out_of_range");
+            } else {
+                e.decimal(&format!("{prefix}{i}.quantity"), l.quantity, Decimal::ZERO, Decimal::from(MAX), 4);
+            }
+            if l.expiry.as_deref().is_some_and(|d| v::parse_date(d).is_none()) {
+                e.add(format!("{prefix}{i}.expiry"), "invalid_date");
+            }
+        }
+    }
 }
 
 /// A reorder point at one location (docs/ITEMS.md "Reorder points").
@@ -110,6 +195,9 @@ impl Default for ItemData {
             archived: false,
             category: None,
             barcode: None,
+            tracking: "none".into(),
+            components: Vec::new(),
+            weight: None,
         }
     }
 }
@@ -137,6 +225,15 @@ impl ItemData {
             self.exemption_code = None;
         }
         self.barcode = self.barcode.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        self.tracking = self.tracking.trim().to_ascii_lowercase();
+        if self.tracking.is_empty() || !self.track_stock {
+            self.tracking = "none".into();
+        }
+    }
+
+    /// A kit: no stock of its own, its sale issues its components.
+    pub fn is_kit(&self) -> bool {
+        !self.track_stock && !self.components.is_empty()
     }
 
     /// Field errors, so suggestions can carry them without failing the whole request.
@@ -205,6 +302,29 @@ impl ItemData {
             e.add("exemption_code", "required");
         }
         e.opt("barcode", &self.barcode, |b| b.len() <= 64 && b.bytes().all(|c| c.is_ascii_graphic()), "invalid");
+        if !TRACKING.contains(&self.tracking.as_str()) {
+            e.add("tracking", "invalid");
+        }
+        if self.components.len() > 50 {
+            e.add("components", "too_many");
+        }
+        for (i, c) in self.components.iter().enumerate() {
+            if self.components[..i].iter().any(|x| x.item_id == c.item_id) {
+                e.add(format!("components.{i}.item_id"), "invalid");
+            }
+            if c.quantity <= Decimal::ZERO {
+                e.add(format!("components.{i}.quantity"), "out_of_range");
+            } else {
+                e.decimal(&format!("components.{i}.quantity"), c.quantity, Decimal::ZERO, max, 4);
+            }
+        }
+        if !self.components.is_empty() && (self.item_type == "S" || self.excise.is_some()) {
+            // Services carry no stock; excise goods are produced and consumed through their excise events.
+            e.add("components", "invalid");
+        }
+        if let Some(w) = self.weight {
+            e.decimal("weight", w, Decimal::ZERO, max, 4);
+        }
         e.0
     }
 
@@ -270,6 +390,7 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
         return Err(AppError::Validation(errors));
     }
     check_rule_locations(st, ctx, &list).await?;
+    crate::assembly::check_components(st, ctx, &list, &[]).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut out = Vec::new();
     for data in list {
@@ -330,6 +451,12 @@ pub struct MovementData {
     pub excise: Option<String>,
     /// The customs declaration of an import (FAF PermitNo, String[20]).
     pub permit_no: Option<String>,
+    /// Batches, serials and bins of the units (`LotLine`); for a move, where they are taken from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<LotLine>,
+    /// A move: the bin of the same location the units go to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_bin: Option<String>,
 }
 
 impl MovementData {
@@ -342,7 +469,29 @@ impl MovementData {
             e.add("date", if self.date.is_empty() { "required" } else { "invalid_date" });
         }
         let max = Decimal::from(MAX);
-        if self.kind == "adjustment" {
+        LotLine::normalize(&mut self.lots);
+        LotLine::check(&self.lots, &mut e, "lots.");
+        self.to_bin = self.to_bin.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        if self.kind != "move" {
+            self.to_bin = None;
+        }
+        if self.kind == "move" {
+            // Between bins of one location: no value, no ledger, no excise event.
+            self.unit_cost = None;
+            self.expense_id = None;
+            self.excise = None;
+            if self.quantity <= Decimal::ZERO {
+                e.add("quantity", "out_of_range");
+            } else {
+                e.decimal("quantity", self.quantity, Decimal::ZERO, max, 4);
+            }
+            match &self.to_bin {
+                None => e.add("to_bin", "required"),
+                Some(b) if b.chars().count() > 20 => e.add("to_bin", "invalid"),
+                Some(_) => {}
+            }
+            e.opt_text("reason", &self.reason, 500);
+        } else if self.kind == "adjustment" {
             self.unit_cost = None;
             self.expense_id = None;
             if self.quantity.is_zero() {
@@ -373,6 +522,9 @@ impl MovementData {
         {
             e.add("excise", "invalid");
         }
+        if self.lots.iter().map(|l| l.quantity).sum::<Decimal>() > self.quantity.abs() {
+            e.add("lots", "mismatch");
+        }
         e.finish()
     }
 }
@@ -385,16 +537,28 @@ pub enum EventKind {
     Receipt,
     /// Units leaving (−) or reaching (+) a location on a transfer: no change of company stock or value.
     Transfer,
+    /// Units moved between bins of one location (put-away, picking): quantities per bin only.
+    Move,
+    /// Components consumed (−) or a finished item produced (+) by an assembly order (`unit_cost` set on +).
+    Assembly,
     /// Excise on goods that stay in stock, capitalised (value only, `unit_cost` holds the AED amount).
     Excise,
     /// Cost of digital tax stamps applied to the goods, capitalised (value only, like `Excise`).
     Stamps,
+    /// Freight, duty, insurance or clearing allocated to received goods (value only, like `Excise`).
+    Landed,
     Adjustment,
     Return,
     Sale,
     /// Goods handed over on a delivery note (docs/SALES-ORDERS.md): a sale's cost at the delivery date; the
     /// invoice that bills them later moves nothing.
     Delivery,
+}
+
+impl EventKind {
+    fn value_only(self) -> bool {
+        matches!(self, EventKind::Excise | EventKind::Stamps | EventKind::Landed)
+    }
 }
 
 /// One change of quantity, stored or derived. `quantity` is signed: + in, − out.
@@ -408,6 +572,8 @@ pub struct Event {
     pub source_id: Uuid,
     pub reference: String,
     pub expense_linked: bool,
+    /// Which batches, serials and bins the units are (quantities positive); the rest has none.
+    pub lots: Vec<LotLine>,
 }
 
 /// An event after valuation: `value` is the signed AED change of the stock account.
@@ -420,12 +586,15 @@ pub struct Applied {
     pub unit_cost: Decimal,
     pub value: Decimal,
     pub on_hand: Decimal,
+    /// The average cost after it: the company's, or the location's once costs are kept per location.
     pub average: Decimal,
     pub location_id: Uuid,
     /// Units at `location_id` after this event.
     pub location_on_hand: Decimal,
     pub source_id: Uuid,
     pub reference: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lots: Vec<LotLine>,
     #[serde(skip)]
     pub expense_linked: bool,
     /// Part of `value` that corrects cost of sales: a receipt settling units sold before they arrived.
@@ -433,10 +602,81 @@ pub struct Applied {
     pub variance: Decimal,
 }
 
+impl Applied {
+    /// The signed quantity per (bin, lot) this event moved at its location; what no lot line names has neither.
+    pub fn parts(&self) -> Vec<(Option<&str>, Option<&str>, Decimal)> {
+        let sign = if self.quantity < Decimal::ZERO { -Decimal::ONE } else { Decimal::ONE };
+        let mut rest = self.quantity.abs();
+        let mut out: Vec<(Option<&str>, Option<&str>, Decimal)> =
+            self.lots.iter().map(|l| (l.bin.as_deref(), l.lot.as_deref(), sign * l.quantity)).collect();
+        rest -= self.lots.iter().map(|l| l.quantity).sum::<Decimal>();
+        if !rest.is_zero() {
+            out.push((None, None, sign * rest));
+        }
+        out
+    }
+}
+
 /// Dates as YYYY-MM-DD (the `time` crate's default serialisation is a tuple).
 fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(d)
 }
+
+/// Quantity, value and average cost of one costing pool: the whole company, or (once costs are kept per
+/// location) one location or one transfer in transit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pool {
+    pub qty: Decimal,
+    pub val: Decimal,
+    pub avg: Decimal,
+}
+
+impl Pool {
+    /// Units coming in at `unit_cost` (value `change`). Units sold before they arrived were costed at the
+    /// average of the day; this cost settles them and the difference corrects cost of sales (IAS 2.34), so
+    /// the value stays quantity × average. Units still short keep the average they were sold at. Returns
+    /// the variance.
+    fn inflow(&mut self, quantity: Decimal, unit_cost: Decimal, change: Decimal) -> Decimal {
+        let after = self.qty + quantity;
+        let variance = if self.qty < Decimal::ZERO {
+            if after >= Decimal::ZERO {
+                self.avg = unit_cost;
+            }
+            round2(after * self.avg) - (self.val + change)
+        } else {
+            self.avg = if self.qty.is_zero() { unit_cost } else { (self.val + change) / after };
+            Decimal::ZERO
+        };
+        self.qty = after;
+        self.val += change + variance;
+        variance
+    }
+
+    /// Value of `quantity` (signed) leaving or returning at the average; the last units clear the value exactly,
+    /// so no cents linger.
+    fn at_average(&self, quantity: Decimal) -> Decimal {
+        if (self.qty + quantity).is_zero() { -self.val } else { round2(quantity * self.avg) }
+    }
+}
+
+/// Lot details read from the movements: the expiry the first receipt stated, and when it first came in.
+#[derive(Serialize, Clone, Debug)]
+pub struct LotInfo {
+    #[serde(serialize_with = "ymd_opt")]
+    pub expiry: Option<Date>,
+    #[serde(serialize_with = "ymd")]
+    pub received: Date,
+}
+
+fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => s.collect_str(d),
+        None => s.serialize_none(),
+    }
+}
+
+/// Units at one place: (location, bin, lot).
+pub type Place = (Uuid, Option<String>, Option<String>);
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Valuation {
@@ -447,6 +687,17 @@ pub struct Valuation {
     /// Units per location (transfers sent but not received are in none of them).
     pub locations: BTreeMap<Uuid, Decimal>,
     pub history: Vec<Applied>,
+    /// Units per location, bin and lot (non-zero only).
+    #[serde(skip)]
+    pub places: BTreeMap<Place, Decimal>,
+    #[serde(skip)]
+    pub lot_info: BTreeMap<String, LotInfo>,
+    /// Costing pools: one (`Uuid::nil()`) for the company, or per location and transfer in transit once
+    /// averages are kept per location (`per_location`).
+    #[serde(skip)]
+    pub pools: BTreeMap<Uuid, Pool>,
+    #[serde(skip)]
+    pub per_location: bool,
 }
 
 impl Valuation {
@@ -456,61 +707,113 @@ impl Valuation {
     pub fn at(&self, location: Uuid) -> Decimal {
         self.locations.get(&location).copied().unwrap_or_default()
     }
+    /// The average cost units leave `location` at.
+    pub fn average_at(&self, location: Uuid) -> Decimal {
+        match self.per_location {
+            true => self.pools.get(&location).map_or(self.average, |p| p.avg.round_dp(4)),
+            false => self.average,
+        }
+    }
 }
 
-/// Weighted moving average over the whole company (locations split quantities, not cost). Same-day
-/// events apply opening → receipts → transfers → adjustments → returns → sales, each kind in the order
-/// its sources were created (ids are UUIDv7), whatever order they were read in. `start_average`
+/// Weighted moving average (IAS 2.25, 2.27): one average per item for the whole company, or from
+/// `per_location_from` on, one per location (docs/ITEMS.md "Valuation"). Same-day events apply opening →
+/// receipts → transfers → bin moves → assemblies → value-only costs → adjustments → returns → sales, each kind
+/// in the order its sources were created (ids are UUIDv7), whatever order they were read in. `start_average`
 /// (the catalogue cost) values sales made before the first receipt.
-pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
+pub fn value(events: Vec<Event>, start_average: Decimal) -> Valuation {
+    value_with(events, start_average, None)
+}
+
+pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_from: Option<Date>) -> Valuation {
     events.sort_by_key(|e| (e.date, e.kind as u8, e.source_id));
-    let (mut qty, mut avg, mut val) = (Decimal::ZERO, start_average, Decimal::ZERO);
+    let company = Uuid::nil();
+    let mut pools: BTreeMap<Uuid, Pool> =
+        BTreeMap::from([(company, Pool { avg: start_average, ..Default::default() })]);
+    let mut split = false;
+    let mut qty = Decimal::ZERO;
     let mut locations: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    // Units sent on each transfer and not received yet.
+    let mut transit: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    let mut places: BTreeMap<Place, Decimal> = BTreeMap::new();
+    let mut lot_info: BTreeMap<String, LotInfo> = BTreeMap::new();
     let mut history = Vec::with_capacity(events.len());
     for e in events {
-        let here = locations.entry(e.location).or_default();
-        *here += e.quantity;
-        let location_on_hand = *here;
+        if !split && per_location_from.is_some_and(|d| e.date >= d) {
+            split = true;
+            pools = split_pool(pools.remove(&company).unwrap_or_default(), &locations, &transit);
+        }
+        // A location (or transfer) without a pool yet starts at the company's current average.
+        let company_avg = |pools: &BTreeMap<Uuid, Pool>| {
+            let (q, v) = pools.values().fold((Decimal::ZERO, Decimal::ZERO), |(q, v), p| (q + p.qty, v + p.val));
+            if q > Decimal::ZERO { v / q } else { pools.values().last().map_or(start_average, |p| p.avg) }
+        };
+        let key = if split { e.location } else { company };
+        if !pools.contains_key(&key) {
+            let avg = company_avg(&pools);
+            pools.insert(key, Pool { avg, ..Default::default() });
+        }
         let mut variance = Decimal::ZERO;
         let (unit_cost, change) = match e.kind {
-            EventKind::Transfer => (avg, Decimal::ZERO),
-            // Added to the value of the units on hand; with none on hand it stays an expense.
-            EventKind::Excise | EventKind::Stamps => {
+            EventKind::Move => (pools[&key].avg, Decimal::ZERO),
+            EventKind::Transfer if !split => (pools[&key].avg, Decimal::ZERO),
+            // Per location: the units take the cost they left with into transit, and from there to the destination.
+            EventKind::Transfer => {
+                let (from, to) =
+                    if e.quantity < Decimal::ZERO { (e.location, e.source_id) } else { (e.source_id, e.location) };
+                let q = e.quantity.abs();
+                let avg = company_avg(&pools);
+                let source = pools.get(&from).copied().unwrap_or(Pool { avg, ..Default::default() });
+                let moved = -source.at_average(-q);
+                let p = pools.entry(from).or_insert(source);
+                p.qty -= q;
+                p.val -= moved;
+                let start = Pool { avg: source.avg, ..Default::default() };
+                let unit = if q.is_zero() { source.avg } else { moved / q };
+                variance = pools.entry(to).or_insert(start).inflow(q, unit, moved);
+                (unit, Decimal::ZERO)
+            }
+            // Added to the value of the units on hand; with none on hand nothing is capitalised.
+            k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
-                if qty <= Decimal::ZERO {
+                let p = pools.get_mut(&key).expect("pool");
+                if p.qty <= Decimal::ZERO {
                     (amount, Decimal::ZERO)
                 } else {
                     let change = round2(amount);
-                    avg = (val + change) / qty;
+                    p.val += change;
+                    p.avg = p.val / p.qty;
                     (amount, change)
                 }
             }
-            EventKind::Opening | EventKind::Receipt => {
-                let c = e.unit_cost.unwrap_or(avg);
+            EventKind::Opening | EventKind::Receipt | EventKind::Assembly if e.quantity > Decimal::ZERO => {
+                let p = pools.get_mut(&key).expect("pool");
+                let c = e.unit_cost.unwrap_or(p.avg);
                 let change = round2(e.quantity * c);
-                let after = qty + e.quantity;
-                if qty < Decimal::ZERO {
-                    // Units sold before they arrived were costed at the average of the day; this receipt's
-                    // cost settles them and the difference corrects cost of sales (IAS 2.34), so the value
-                    // stays quantity × average. Units still short keep the average they were sold at.
-                    if after >= Decimal::ZERO {
-                        avg = c;
-                    }
-                    variance = round2(after * avg) - (val + change);
-                } else {
-                    avg = if qty.is_zero() { c } else { (val + change) / after };
-                }
+                variance = p.inflow(e.quantity, c, change);
                 (c, change)
             }
-            // Selling or writing off the last units clears the value exactly, so no cents linger.
-            _ if (qty + e.quantity).is_zero() => (avg, -val),
-            _ => (avg, round2(e.quantity * avg)),
+            _ => {
+                let p = pools.get_mut(&key).expect("pool");
+                let change = p.at_average(e.quantity);
+                p.qty += e.quantity;
+                p.val += change;
+                (p.avg, change)
+            }
         };
-        if e.kind != EventKind::Transfer {
+        // Quantities: company-wide (transfers and bin moves change none), per location, per bin and lot.
+        if !matches!(e.kind, EventKind::Transfer | EventKind::Move) {
             qty += e.quantity;
         }
-        val += change + variance;
-        history.push(Applied {
+        if e.kind == EventKind::Transfer {
+            *transit.entry(e.source_id).or_default() -= e.quantity;
+        }
+        let here = locations.entry(e.location).or_default();
+        if e.kind != EventKind::Move {
+            *here += e.quantity;
+        }
+        let location_on_hand = *here;
+        let applied = Applied {
             date: e.date,
             kind: e.kind,
             quantity: e.quantity,
@@ -518,15 +821,68 @@ pub fn value(mut events: Vec<Event>, start_average: Decimal) -> Valuation {
             value: change + variance,
             variance,
             on_hand: qty,
-            average: avg.round_dp(4),
+            average: pools.get(&key).map_or(start_average, |p| p.avg).round_dp(4),
             location_id: e.location,
             location_on_hand,
             source_id: e.source_id,
             reference: e.reference,
+            lots: e.lots,
             expense_linked: e.expense_linked,
-        });
+        };
+        for (bin, lot, q) in applied.parts() {
+            *places.entry((e.location, bin.map(str::to_string), lot.map(str::to_string))).or_default() += q;
+        }
+        if applied.quantity > Decimal::ZERO && !matches!(e.kind, EventKind::Transfer | EventKind::Move) {
+            for l in &applied.lots {
+                let Some(lot) = &l.lot else { continue };
+                let info = lot_info.entry(lot.clone()).or_insert(LotInfo { expiry: None, received: e.date });
+                if info.expiry.is_none() {
+                    info.expiry = l.expiry.as_deref().and_then(v::parse_date);
+                }
+            }
+        }
+        history.push(applied);
     }
-    Valuation { on_hand: qty, average: avg.round_dp(4), value: round2(val), locations, history }
+    places.retain(|_, q| !q.is_zero());
+    let value: Decimal = pools.values().map(|p| p.val).sum();
+    let average = match split {
+        false => pools.get(&company).map_or(start_average, |p| p.avg),
+        true if qty > Decimal::ZERO => value / qty,
+        true => history.last().map_or(start_average, |a| a.average),
+    };
+    Valuation {
+        on_hand: qty,
+        average: average.round_dp(4),
+        value: round2(value),
+        locations,
+        history,
+        places,
+        lot_info,
+        pools,
+        per_location: split,
+    }
+}
+
+/// The company pool split into one per location and per transfer in transit when averages start being kept
+/// per location: each part quantity × the company average, the rounding rest to the largest part, so the
+/// stock value does not change on the switch.
+fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<Uuid, Decimal>) -> BTreeMap<Uuid, Pool> {
+    let mut out: BTreeMap<Uuid, Pool> = locations
+        .iter()
+        .chain(transit.iter())
+        .filter(|(_, q)| !q.is_zero())
+        .map(|(k, q)| (*k, Pool { qty: *q, val: round2(*q * c.avg), avg: c.avg }))
+        .collect();
+    let rest = c.val - out.values().map(|p| p.val).sum::<Decimal>();
+    if !rest.is_zero() {
+        match out.values_mut().max_by_key(|p| p.qty.abs()) {
+            Some(p) => p.val += rest,
+            None => {
+                out.insert(Uuid::nil(), Pool { val: rest, ..c });
+            }
+        }
+    }
+    out
 }
 
 pub struct StoredMovement {
@@ -573,6 +929,8 @@ pub async fn valuations_at(
     }
     // Everything recorded before locations existed is at the main location.
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
+    let per_location_from =
+        inventory::settings(st, ctx).await?.location_costing_from.as_deref().and_then(v::parse_date);
     let mut push = |item: Uuid, e: Event| {
         if let Some(list) = events.get_mut(&item).filter(|_| until.is_none_or(|u| e.date <= u)) {
             list.push(e);
@@ -583,25 +941,48 @@ pub async fn valuations_at(
         let kind = match m.data.kind.as_str() {
             "opening" => EventKind::Opening,
             "receipt" => EventKind::Receipt,
+            "move" => EventKind::Move,
             _ => EventKind::Adjustment,
         };
-        push(
-            m.item_id,
-            Event {
-                date,
-                kind,
-                quantity: m.data.quantity,
-                unit_cost: m.data.unit_cost,
-                location: m.data.location_id.unwrap_or(main),
-                source_id: m.id,
-                reference: m.data.reason.clone().unwrap_or_default(),
-                expense_linked: m.data.expense_id.is_some(),
-            },
-        );
+        let location = m.data.location_id.unwrap_or(main);
+        let event = |quantity: Decimal, lots: Vec<LotLine>| Event {
+            date,
+            kind,
+            quantity,
+            unit_cost: m.data.unit_cost,
+            location,
+            source_id: m.id,
+            reference: m.data.reason.clone().unwrap_or_default(),
+            expense_linked: m.data.expense_id.is_some(),
+            lots,
+        };
+        if kind == EventKind::Move {
+            // Out of the bins it names (or no bin), into `to_bin`: the same units, the same lots.
+            let mut into = m.data.lots.clone();
+            if into.is_empty() {
+                into.push(LotLine { quantity: m.data.quantity, ..Default::default() });
+            }
+            into.iter_mut().for_each(|l| l.bin.clone_from(&m.data.to_bin));
+            push(m.item_id, event(-m.data.quantity, m.data.lots.clone()));
+            push(m.item_id, event(m.data.quantity, into));
+        } else {
+            push(m.item_id, event(m.data.quantity, m.data.lots.clone()));
+        }
     }
     for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
         let (Some(date), Some((kind, sign))) = (v::parse_date(&s.doc.input.issue_date), stock_effect(s)) else {
             continue;
+        };
+        let event = |quantity: Decimal, lots: Vec<LotLine>| Event {
+            date,
+            kind,
+            quantity,
+            unit_cost: None,
+            location: s.doc.input.location_id.unwrap_or(main),
+            source_id: s.id,
+            reference: s.number.clone().unwrap_or_default(),
+            expense_linked: false,
+            lots,
         };
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
@@ -609,19 +990,11 @@ pub async fn valuations_at(
             if kind == EventKind::Sale && l.order_line.is_some() {
                 continue;
             }
-            push(
-                item,
-                Event {
-                    date,
-                    kind,
-                    quantity: sign * l.quantity,
-                    unit_cost: None,
-                    location: s.doc.input.location_id.unwrap_or(main),
-                    source_id: s.id,
-                    reference: s.number.clone().unwrap_or_default(),
-                    expense_linked: false,
-                },
-            );
+            // A kit issues (or takes back) its components as they were when the document was issued.
+            for c in &l.components {
+                push(c.item_id, event(sign * l.quantity * c.quantity, Vec::new()));
+            }
+            push(item, event(sign * l.quantity, l.lots.clone()));
         }
     }
     for (item, e) in inventory::transfer_events(st, ctx).await? {
@@ -633,7 +1006,13 @@ pub async fn valuations_at(
     for (item, e) in crate::excise::cost_events(st, ctx).await? {
         push(item, e);
     }
-    Ok(events.into_iter().map(|(id, ev)| (id, value(ev, tracked[&id].data.cost.unwrap_or_default()))).collect())
+    for (item, e) in crate::assembly::events(st, ctx).await? {
+        push(item, e);
+    }
+    Ok(events
+        .into_iter()
+        .map(|(id, ev)| (id, value_with(ev, tracked[&id].data.cost.unwrap_or_default(), per_location_from)))
+        .collect())
 }
 
 /// What an issued document does to stock: an invoice sells, a credit note for a cancelled supply or
@@ -652,7 +1031,29 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
     let mut out: Vec<Posting> = Vec::new();
     for a in &val.history {
         let (other, source, memo) = match a.kind {
-            EventKind::Transfer => continue, // moves units between locations: no value changes
+            // Bin moves change nothing; assemblies post one entry per order (`assembly::postings`).
+            EventKind::Move | EventKind::Assembly => continue,
+            // No value changes, except a transfer settling units sold short at its destination (`variance`).
+            EventKind::Transfer => (acct::COST_OF_SALES, "stock", "Stock transfer"),
+            // Nothing left on hand to carry it: the cost of goods already sold (IAS 2.34), owed until cleared.
+            EventKind::Landed if a.value.is_zero() => {
+                if !a.unit_cost.is_zero() {
+                    out.push(Posting {
+                        date: a.date,
+                        source: "stock",
+                        source_id: Some(a.source_id),
+                        reference: a.reference.clone(),
+                        memo: format!("Landed cost of goods sold: {}", item.data.name),
+                        lines: vec![
+                            PostLine::debit(acct::COST_OF_SALES, a.unit_cost.round_dp(2)),
+                            PostLine::credit(acct::PAYABLES, a.unit_cost.round_dp(2)),
+                        ],
+                    });
+                }
+                continue;
+            }
+            // Owed until the purchase that charged it reaches the books (`assembly::postings`).
+            EventKind::Landed => (acct::PAYABLES, "stock", "Landed cost"),
             EventKind::Excise if a.value > Decimal::ZERO => (acct::EXCISE_TAX, "excise", "Excise capitalised"),
             // Duty-paid goods moved into a designated zone: the deducted excise leaves their cost.
             EventKind::Excise => (acct::EXCISE_TAX, "excise", "Excise deducted from cost"),
@@ -734,7 +1135,7 @@ fn billed_receipts(
 /// When a billed receipt's debt is cleared, per basis: on the purchase's posting date (its date, or the
 /// payment date on the cash basis), but never before the receipt. Goods paid for in an earlier period are
 /// thus reclassified when they arrive, in the receipt's open period, and a filed period never changes.
-fn clearing_dates(e: &StoredExpense, receipt: Date) -> Vec<(Basis, Date)> {
+pub(crate) fn clearing_dates(e: &StoredExpense, receipt: Date) -> Vec<(Basis, Date)> {
     [Basis::Accrual, Basis::Cash]
         .into_iter()
         .filter_map(|b| {
@@ -754,6 +1155,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .flatten()
         .map(|p| (None, p))
         .collect();
+    out.extend(crate::assembly::postings(st, ctx, &vals).await?);
     let links: HashMap<Uuid, Uuid> = if vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked) {
         load_movements(st, ctx).await?.into_iter().filter_map(|m| m.data.expense_id.map(|e| (m.id, e))).collect()
     } else {
@@ -797,15 +1199,28 @@ fn item_json(item: &Item, val: Option<&Valuation>) -> Value {
     let mut out = serde_json::to_value(item).expect("item serialises");
     out["stock"] = match val {
         Some(v) => json!({ "on_hand": v.on_hand, "average": v.average, "value": v.value, "low": is_low(item, v),
-                           "locations": v.locations, "in_transit": v.in_transit() }),
+                           "locations": v.locations, "in_transit": v.in_transit(), "lots": lot_balances(v) }),
         None => Value::Null,
     };
     out
 }
 
+/// Units per location, bin and batch or serial, with the batch's expiry (`stock.lots`).
+pub fn lot_balances(v: &Valuation) -> Vec<Value> {
+    v.places
+        .iter()
+        .filter(|((_, bin, lot), _)| bin.is_some() || lot.is_some())
+        .map(|((loc, bin, lot), q)| {
+            let expiry = lot.as_ref().and_then(|l| v.lot_info.get(l)).and_then(|i| i.expiry).map(|d| d.to_string());
+            json!({ "location_id": loc, "bin": bin, "lot": lot, "quantity": q, "expiry": expiry })
+        })
+        .collect()
+}
+
 pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: MovementData) -> AppResult<Uuid> {
-    let m = checked_movement(st, ctx, item, m).await?;
+    let mut m = checked_movement(st, ctx, item, m).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
     let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
@@ -855,6 +1270,30 @@ pub async fn checked_movement(
         }
     }
     Ok(m)
+}
+
+/// The batches, serials and bins of a checked movement, on the transaction that stores it (`lots::resolve`):
+/// opening stock and receipts bring theirs, adjustments bring or take them, a move takes them from where
+/// they are into `to_bin` of the same location.
+pub async fn resolve_lots(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    item: &Item,
+    m: &mut MovementData,
+    field: &str,
+) -> AppResult<()> {
+    let (Some(location), Some(date)) = (m.location_id, v::parse_date(&m.date)) else { return Ok(()) };
+    if let Some(bin) = &m.to_bin {
+        let bins =
+            inventory::load_locations(st, ctx).await?.into_iter().find(|l| l.id == location).map(|l| l.data.bins);
+        if !bins.unwrap_or_default().contains(bin) {
+            return Err(AppError::field("to_bin", "invalid"));
+        }
+    }
+    let quantity = if m.kind == "move" { -m.quantity } else { m.quantity };
+    let want = crate::lots::Want { item_id: item.id, quantity, lots: &mut m.lots, field: field.into() };
+    crate::lots::resolve(st, ctx, conn, location, date, vec![want], false).await
 }
 
 /// Stores a checked movement on the caller's transaction (stock counts record theirs with the approval).
@@ -1151,6 +1590,17 @@ async fn read(
 /// (`409 stock_history`); turning it on or changing the cost may not change a closed period (`409 period_locked`).
 async fn ensure_stock_kept(st: &AppState, ctx: &CompanyCtx, old: &Item, new: &ItemData) -> AppResult<()> {
     let (was, is) = (old.data.track_stock, new.track_stock);
+    // Units already in stock carry no batch or serial: an item may start tracking batches at any time (those
+    // units are taken last), anything else needs it to hold no units anywhere.
+    if was && is && old.data.tracking != new.tracking && !(old.data.tracking == "none" && new.tracking == "batch") {
+        let vals = valuations(st, ctx, std::slice::from_ref(old)).await?;
+        if vals.get(&old.id).is_some_and(|v| !v.on_hand.is_zero() || !v.places.is_empty()) {
+            return Err(AppError::conflict(
+                "stock_on_hand",
+                "This item has units in stock: count them out (or sell them) before changing how they are told apart",
+            ));
+        }
+    }
     if (!was && !is) || (was == is && old.data.cost == new.cost) {
         return Ok(());
     }
@@ -1198,6 +1648,7 @@ async fn update(
     data.validate()?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
+    crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
     ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
     crate::excise::ensure_item_unchanged(&st, &ctx, id, &data).await?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -1379,7 +1830,10 @@ pub const TOOLS: &[Tool] = &[
                 json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
                         "unit_cost": { "type": "string", "description": "AED per unit excluding VAT" },
                         "date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "expense_id": { "type": "string" },
-                        "location": { "type": "string", "description": LOCATION_HINT } }),
+                        "location": { "type": "string", "description": LOCATION_HINT },
+                        "lot": { "type": "string", "description": "batch number, for items tracked by batch" },
+                        "expiry": { "type": "string", "description": "the batch's expiry date, YYYY-MM-DD" },
+                        "serials": { "type": "array", "items": { "type": "string" }, "description": "one serial number per unit, for items tracked by serial" } }),
                 &["item", "quantity", "unit_cost"],
             )
         },
@@ -1393,7 +1847,9 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({ "item": { "type": "string", "description": "item id, name or SKU" }, "quantity": { "type": "string" },
                         "reason": { "type": "string" }, "date": { "type": "string" },
-                        "location": { "type": "string", "description": LOCATION_HINT } }),
+                        "location": { "type": "string", "description": LOCATION_HINT },
+                        "lot": { "type": "string", "description": "batch number (batch-tracked items)" },
+                        "serials": { "type": "array", "items": { "type": "string" }, "description": "serial numbers (serial-tracked items)" } }),
                 &["item", "quantity", "reason"],
             )
         },
@@ -1472,7 +1928,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let item = find_item(st, ctx, &s("item").unwrap_or_default()).await?;
                 let receipt = name == "record_stock_receipt";
                 let dec = |k: &str| s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+                let mut lots: Vec<LotLine> = input["serials"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str())
+                    .map(|x| LotLine { lot: Some(x.to_string()), quantity: Decimal::ONE, ..Default::default() })
+                    .collect();
+                if let Some(lot) = s("lot").filter(|_| lots.is_empty()) {
+                    let quantity = dec("quantity").unwrap_or_default().abs();
+                    lots.push(LotLine { lot: Some(lot), quantity, expiry: s("expiry"), ..Default::default() });
+                }
                 let m = MovementData {
+                    lots,
                     kind: if receipt { "receipt" } else { "adjustment" }.into(),
                     date: s("date").unwrap_or_else(today),
                     quantity: dec("quantity").unwrap_or_default(),
@@ -1527,6 +1995,7 @@ mod tests {
             source_id: Uuid::now_v7(),
             reference: String::new(),
             expense_linked: false,
+            lots: Vec::new(),
         }
     }
 
@@ -1768,6 +2237,57 @@ mod tests {
         assert!(is_low(&item, &v), "location b holds 3, at its reorder point");
         assert_eq!(rules(&item).len(), 1, "per-location points replace the overall one");
         assert!(item_postings(&item, &v).iter().all(|p| p.memo != "Stock adjustment: Paper"));
+    }
+
+    #[test]
+    fn per_location_averages_from_their_date_and_landed_costs_join_the_stock_value() {
+        let (a, b, empty) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let at = |mut e: Event, l: Uuid| {
+            e.location = l;
+            e
+        };
+        let transfer = Uuid::now_v7();
+        let mut send = at(ev(5, EventKind::Transfer, "-2", None), a);
+        let mut receive = at(ev(6, EventKind::Transfer, "2", None), b);
+        (send.source_id, receive.source_id) = (transfer, transfer);
+        let events = vec![
+            at(ev(1, EventKind::Receipt, "10", Some("10")), a),
+            at(ev(2, EventKind::Receipt, "10", Some("20")), b), // one company average: 15
+            at(ev(3, EventKind::Receipt, "10", Some("30")), b), // per location from the 3rd: b 20 @ 22.5
+            at(ev(4, EventKind::Sale, "-1", None), a),          // a sells at its 15
+            send,                                               // 2 @ 15 leave a…
+            receive,                                            // …and reach b: 22 @ 21.8182
+            at(ev(7, EventKind::Sale, "-1", None), b),
+            at(ev(8, EventKind::Landed, "0", Some("7")), a), // freight on a's 7 units: 16 each
+            at(ev(8, EventKind::Landed, "0", Some("5")), empty), // nothing there: cost of sales
+        ];
+        let from = Date::from_calendar_date(2026, time::Month::March, 3).unwrap();
+        let v = value_with(events.clone(), Decimal::ZERO, Some(from));
+        let values: Vec<Decimal> = v.history.iter().map(|a| a.value).collect();
+        assert_eq!(
+            values,
+            vec![d("100.00"), d("200.00"), d("300.00"), d("-15.00"), d("0"), d("0"), d("-21.82"), d("7.00"), d("0")]
+        );
+        assert_eq!((v.on_hand, v.value), (d("28"), d("570.18")));
+        assert_eq!((v.average_at(a), v.average_at(b)), (d("16"), d("21.8182")));
+        assert!(v.per_location && v.pools[&a].qty == d("7") && v.pools[&b].val == d("458.18"));
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData { name: "Tiles".into(), item_type: "G".into(), track_stock: true, ..Default::default() },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let posts = item_postings(&item, &v);
+        assert!(posts.iter().all(Posting::is_balanced));
+        let sum = |account: &str| -> Decimal {
+            posts.iter().flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
+        };
+        assert_eq!(sum(acct::INVENTORY), v.value, "1200 equals the valuation");
+        assert_eq!(sum(acct::COST_OF_SALES), d("15") + d("21.82") + d("5"), "two sales and the freight with no units");
+        // The same events with one company average: the 3rd's receipt and the transfer change nothing per place.
+        let one = value(events, Decimal::ZERO);
+        assert!(!one.per_location && one.average_at(a) == one.average);
+        assert_eq!(one.history[3].value, d("-20.00"), "(100 + 200 + 300) / 30 = 20");
     }
 
     #[test]

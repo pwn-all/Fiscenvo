@@ -182,6 +182,11 @@ no manufacturing or HR beyond payroll and time and attendance. Those connect thr
   counts with variances and approval posted to the books, reorder points that turn into purchase orders
   to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
   ([details](docs/ITEMS.md#locations)).
+- **Batches with expiry dates, serial numbers and bins**: first expiry first out, expiry alerts and report,
+  unique and traceable serials, GS1 DataMatrix scanning in the forms and at the point of sale; **kits** sold as
+  one line, **assembly and disassembly** orders with labour, **landed costs** (freight, duty, insurance,
+  clearing) shared by quantity, value or weight, and optional **average cost per location** (IAS 2)
+  ([details](docs/ITEMS.md#batches-serials-and-bins)).
 - A **point of sale** for shops and counters, full screen on a tablet, phone or desktop: category tiles,
   barcode scanners and the camera, VAT-inclusive prices, discounts within a cashier limit, cash with change,
   card (through a terminal plugin or recorded by hand) and split payments, other currencies at the Central
@@ -689,6 +694,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Purchase orders with receipts into stock; expense approvals; employee expense claims
 - [x] Inventory across locations: transfers, stock counts with approval, reorder points to purchase orders,
       stock valuation as at a date
+- [x] Batches with expiry, serial numbers, bins, kits and assembly, landed costs, per-location average cost
 - [x] Projects, time tracking and timesheets with invoicing of unbilled work and profitability
 - [x] Multiple instances (shared rate limits and replay protection), security alerts, JSON logs,
       dependency and code scanning

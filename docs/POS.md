@@ -20,7 +20,11 @@ Code: `backend/src/pos.rs`, migration `0056_pos.sql`. UI: `web/src/routes/c/[cid
 2. **Ring up items.** Tap a tile, choose a category, type a search, or scan. A keyboard-wedge scanner works
    anywhere on the screen. The camera button reads barcodes with the browser's own `BarcodeDetector` (no
    extra library). Where the browser has no detector or the camera is refused, the code is typed. Codes match
-   an item's **barcode**, then its **SKU**.
+   an item's **barcode**, then its **SKU**; a code that is neither goes to `GET /pos/scan?code=`, which also
+   reads GS1 DataMatrix codes (GTIN, batch, expiry, serial) and batch or serial numbers, and adds the item with
+   that batch or serial. A serial-tracked item asks for its serial; batches not scanned are taken first expiry
+   first out ([ITEMS.md](ITEMS.md#batches-serials-and-bins)). Sale lines carry `lots`; a refund line can say
+   which serials or batches come back (`lots`, default: the first ones sold on that line).
 3. **Adjust.** Change quantities with − / + or type them (decimals for weighed goods). Add a line discount
    or an order discount (both in percent, within your limit). Choose a customer instead of the walk-in
    customer.
@@ -271,6 +275,10 @@ These cover Executive Regulation Art. 59(2) for a simplified tax invoice. A busi
 the buyer's name, address and TRN (Art. 59(1)). A refund receipt adds the original number and date and the
 reason. The A4 PDF of the same document stays available from the invoice page.
 
+A sale made offline keeps the batches and serials the till named where they are still in stock when it is sent,
+and leaves the rest unassigned instead of refusing it (`offline` on the document); an online sale must name
+serials that are in stock.
+
 ## Card terminals
 
 A card terminal comes from a **terminal plugin** (`provides.terminal`, permission `pos.terminal`, which only an
@@ -400,7 +408,8 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 | ------ | ---- | ---- | ---- | ------- |
 | GET | `/pos` | any | – | `PosState`: settings, this member's limits and open session (with running X figures) |
 | PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
-| GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand` (no cost) |
+| GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand, tracking` (no cost) |
+| GET | `/pos/scan?code=` | cashier, accountant+ | – | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }`: what a scanned code is (active AED items) |
 | GET | `/pos/customers?q=` | any | – | up to 20 `{ id, name, trn, consumer }` matching name, legal name or TRN (`q` of 2+ characters, else `[]`) |
 | GET | `/pos/sessions` | any | – | `SessionSummary[]`, newest first (200); a cashier gets its own only |
 | POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open`; `422 register: required \| invalid` once registers are set up |

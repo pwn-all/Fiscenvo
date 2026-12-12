@@ -231,6 +231,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     ledger::ROTATED,
     items::ROTATED,
     inventory::ROTATED,
+    crate::assembly::ROTATED,
     excise::ROTATED,
     sales::ROTATED,
     crate::orders::ROTATED,

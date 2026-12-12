@@ -1,6 +1,6 @@
 <script lang="ts">
 	// The notification bell next to the avatar: the member's CRM tasks due today or earlier and the
-	// company notices (licence renewal, low stock, regulatory deadlines), the most severe first. Refreshes on
+	// company notices (licence renewal, low stock, expiring batches, regulatory deadlines), the most severe first. Refreshes on
 	// navigation (with the notices) and every minute (tasks only); a task coming due while the app is open
 	// shows a toast and, when switched on here, a browser notification. No web push: nothing arrives while
 	// the app is closed.
@@ -11,7 +11,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clock, date, dateTime, today } from '#lib/format.ts';
 	import type { Task } from '#lib/crm.ts';
-	import { dismissedNotices, dismissNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
+	import { dismissedNotices, dismissNotice, expiringNotice, licenceNotice, lowStockNotice, noticeId, toInvoiceNotice, type Notice } from '#lib/notices.ts';
 	import { becameDue, bellItems, bellMark, type BellItem, type Severity } from '#lib/notify.ts';
 	import Icon from './Icon.svelte';
 
@@ -20,7 +20,7 @@
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
-	let server = $state<{ notices: Notice[]; low_stock: number; to_invoice?: ToInvoice | null }>({ notices: [], low_stock: 0 });
+	let server = $state<{ notices: Notice[]; low_stock: number; expiring: number; to_invoice?: ToInvoice | null }>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
 	let now = $state(Date.now());
@@ -31,11 +31,11 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; to_invoice?: ToInvoice | null }>(
+			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null }>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
-			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, to_invoice: r.to_invoice };
+			if (r.notices) server = { notices: r.notices, low_stock: r.low_stock ?? 0, expiring: r.expiring ?? 0, to_invoice: r.to_invoice };
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
 		}
@@ -68,6 +68,7 @@
 			licenceNotice(app.company?.profile.licence_expiry, today(), isAdmin() ? `/c/${cid}/settings?tab=company#co-licence_expiry` : undefined),
 			lowStockNotice(server.low_stock, today(), `/c/${cid}/inventory?tab=reorder`, t('stk.view_reorder')),
 			toInvoiceNotice(server.to_invoice, today(), `/c/${cid}/deliveries?filter=to_invoice`, t('dlv.view_to_invoice')),
+			expiringNotice(server.expiring, today(), `/c/${cid}/inventory?tab=lots`, t('lot.view_expiring')),
 			...server.notices
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))
 	);

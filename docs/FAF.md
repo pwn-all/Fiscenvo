@@ -257,7 +257,7 @@ Five tables, in this order:
    | WarehouseID | The FTA zone number of a designated zone, else the location's code or name |
    | ProductCode | SKU, else the item id |
    | ExciseRate | The rate on the movement date: percent for ad valorem goods, AED per litre for sweetened drinks |
-   | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment |
+   | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Bin move, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment (excise goods are never assembled, so assembly rows do not occur) |
    | MovementDetails | Quantity, the location's balance after it, the document reference |
    | TransferID | The transfer number (`TR-…`) |
    | TransactionDate | The movement date |

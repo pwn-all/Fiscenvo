@@ -428,6 +428,8 @@ mod tests {
             purchase_price: None,
             order_line: None,
             deposit_id: None,
+            lots: Vec::new(),
+            components: Vec::new(),
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

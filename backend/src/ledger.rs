@@ -67,6 +67,9 @@ pub mod acct {
     pub const STOCK_ADJUSTMENTS: &str = "5100";
     pub const EXCISE_TAX: &str = "5150";
     pub const TAX_STAMPS: &str = "5160";
+    /// Labour and production overhead added to the cost of assembled goods (IAS 2.12): a credit against the
+    /// costs booked where they were incurred, until the goods are sold.
+    pub const PRODUCTION_ABSORBED: &str = "5180";
     pub const RENT: &str = "6100";
     pub const UTILITIES: &str = "6200";
     pub const SALARIES: &str = "6300";
@@ -131,6 +134,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::STOCK_ADJUSTMENTS, "Stock adjustments", AccountType::Expense),
     (acct::EXCISE_TAX, "Excise tax", AccountType::Expense),
     (acct::TAX_STAMPS, "Digital tax stamps", AccountType::Expense),
+    (acct::PRODUCTION_ABSORBED, "Production costs absorbed into stock", AccountType::Expense),
     (acct::RENT, "Rent", AccountType::Expense),
     (acct::UTILITIES, "Utilities", AccountType::Expense),
     (acct::SALARIES, "Salaries and wages", AccountType::Expense),
@@ -2375,6 +2379,8 @@ mod tests {
             purchase_price: None,
             order_line: None,
             deposit_id: None,
+            lots: Vec::new(),
+            components: Vec::new(),
         };
         Stored {
             id: Uuid::now_v7(),

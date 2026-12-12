@@ -13,6 +13,8 @@
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
+	import Picker from './Picker.svelte';
+	import LotsEditor from './LotsEditor.svelte';
 
 	let { cid, locations, items }: { cid: string; locations: Location[]; items: Item[] } = $props();
 
@@ -29,6 +31,11 @@
 	const active = $derived(locations.filter((l) => !l.archived));
 	const name = (id: string) => locName(locations, id, t('stk.main'));
 	const itemName = (id: string) => items.find((i) => i.id === id)?.name ?? '—';
+	const trackingOf = (id: string) => items.find((i) => i.id === id)?.tracking ?? 'none';
+	const binsOf = (id: string) => locations.find((l) => l.id === id)?.bins ?? [];
+	const fromBins = $derived(binsOf(f.from_location_id));
+	const toBins = $derived(binsOf(f.to_location_id));
+	const lotText = (l: { lot?: string | null; bin?: string | null; quantity: string }) => [l.lot, l.bin].filter(Boolean).join(' · ') + (l.lot && Number(l.quantity) === 1 ? '' : ` × ${num(l.quantity)}`);
 
 	async function load() {
 		try {
@@ -44,7 +51,7 @@
 
 	function start() {
 		current = null;
-		f = { from_location_id: active[0]?.id ?? '', to_location_id: active[1]?.id ?? '', lines: [{ item_id: '', quantity: '' }], notes: '' };
+		f = { from_location_id: active[0]?.id ?? '', to_location_id: active[1]?.id ?? '', lines: [{ item_id: '', quantity: '', lots: [] }], notes: '' };
 		errs = {};
 		editing = true;
 		open = true;
@@ -59,7 +66,7 @@
 
 	function edit() {
 		const x = current!;
-		f = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines.map((l) => ({ ...l })), notes: x.notes ?? '' };
+		f = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines.map((l) => ({ ...l, lots: (l.lots ?? []).map((y) => ({ ...y })) })), notes: x.notes ?? '' };
 		errs = {};
 		editing = true;
 	}
@@ -81,7 +88,16 @@
 		if (Object.keys(local).length) return;
 		busy = true;
 		try {
-			const body = { ...f, lines: f.lines.map((l) => ({ item_id: l.item_id, quantity: l.quantity.trim() })), notes: f.notes.trim() || undefined };
+			const body = {
+				...f,
+				lines: f.lines.map((l) => ({
+					item_id: l.item_id,
+					quantity: l.quantity.trim(),
+					lots: l.lots?.length && (trackingOf(l.item_id) !== 'none' || fromBins.length) ? l.lots : undefined,
+					to_bin: toBins.length ? l.to_bin || null : null
+				})),
+				notes: f.notes.trim() || undefined
+			};
 			const x = current
 				? await put<Transfer>(`/api/companies/${cid}/stock/transfers/${current.id}`, body)
 				: await post<Transfer>(`/api/companies/${cid}/stock/transfers`, body);
@@ -154,17 +170,38 @@
 			<fieldset class="stack tight">
 				<legend class="small muted">{t('stk.lines')}</legend>
 				{#each f.lines as l, i (i)}
-					<div class="row line">
-						<div class="grow">
-							<Field id="tr-item-{i}" label={t('stk.item')} bind:value={l.item_id} options={[{ value: '', label: '—' }, ...items.map((it) => ({ value: it.id, label: it.sku ? `${it.name} · ${it.sku}` : it.name }))]} error={errs[`lines.${i}.item_id`]} />
+					{@const tr = trackingOf(l.item_id)}
+					<div class="tline stack tight">
+						<div class="row line">
+							<div class="grow">
+								<Field id="tr-item-{i}" label={t('stk.item')} bind:value={l.item_id} options={[{ value: '', label: '—' }, ...items.map((it) => ({ value: it.id, label: it.sku ? `${it.name} · ${it.sku}` : it.name }))]} error={errs[`lines.${i}.item_id`]} oninput={() => (l.lots = [])} />
+							</div>
+							<div class="qty"><Field id="tr-qty-{i}" label={t('stk.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errs[`lines.${i}.quantity`]} /></div>
+							{#if toBins.length}
+								<div class="to-bin"><Picker id="tr-bin-{i}" label={t('lot.to_bin')} value={l.to_bin ?? ''} options={[{ value: '', label: t('lot.no_bin') }, ...toBins.map((b) => ({ value: b, label: b }))]} onchange={(v) => (l.to_bin = v || null)} error={errs[`lines.${i}.to_bin`]} /></div>
+							{/if}
+							{#if f.lines.length > 1}
+								<button type="button" class="btn ghost sm icon" aria-label={t('stk.remove_line')} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={16} /></button>
+							{/if}
 						</div>
-						<div class="qty"><Field id="tr-qty-{i}" label={t('stk.quantity')} bind:value={l.quantity} inputmode="decimal" dir="ltr" error={errs[`lines.${i}.quantity`]} /></div>
-						{#if f.lines.length > 1}
-							<button type="button" class="btn ghost sm icon" aria-label={t('stk.remove_line')} onclick={() => f.lines.splice(i, 1)}><Icon name="trash" size={16} /></button>
+						{#if l.item_id && (tr !== 'none' || fromBins.length)}
+							<LotsEditor
+								{cid}
+								id="tr-lots-{i}"
+								item_id={l.item_id}
+								tracking={tr}
+								direction="out"
+								bins={fromBins}
+								quantity={l.quantity}
+								bind:value={() => l.lots ?? [], (v) => (l.lots = v)}
+								location_id={f.from_location_id}
+								errors={errs}
+								prefix="lines.{i}.lots"
+							/>
 						{/if}
 					</div>
 				{/each}
-				<div><button type="button" class="btn sm" onclick={() => f.lines.push({ item_id: '', quantity: '' })}><Icon name="plus" size={16} />{t('stk.add_line')}</button></div>
+				<div><button type="button" class="btn sm" onclick={() => f.lines.push({ item_id: '', quantity: '', lots: [] })}><Icon name="plus" size={16} />{t('stk.add_line')}</button></div>
 			</fieldset>
 			<Field id="tr-notes" label={t('stk.notes')} type="textarea" rows={2} bind:value={f.notes} optional maxlength={1000} error={errs.notes} />
 			<div class="row end">
@@ -188,7 +225,18 @@
 				<table class="table">
 					<thead><tr><th>{t('stk.item')}</th><th class="num">{t('stk.quantity')}</th></tr></thead>
 					<tbody>
-						{#each current.lines as l, i (l.item_id + i)}<tr><td>{itemName(l.item_id)}</td><td class="num">{num(l.quantity)}</td></tr>{/each}
+						{#each current.lines as l, i (l.item_id + i)}
+							<tr>
+								<td>
+									<span class="stack tiny">
+										<span>{itemName(l.item_id)}</span>
+										{#if l.lots?.length}<span class="small muted mono" dir="ltr">{l.lots.map(lotText).join(', ')}</span>{/if}
+										{#if l.to_bin}<span class="small muted">{t('lot.to_bin')}: <span dir="ltr">{l.to_bin}</span></span>{/if}
+									</span>
+								</td>
+								<td class="num">{num(l.quantity)}</td>
+							</tr>
+						{/each}
 					</tbody>
 				</table>
 			</div>
@@ -236,6 +284,13 @@
 	}
 	.qty {
 		width: 8rem;
+	}
+	.to-bin {
+		width: 10rem;
+	}
+	.tline {
+		padding-block-end: var(--s1);
+		border-block-end: 1px solid var(--border);
 	}
 	.actions {
 		align-items: flex-end;
