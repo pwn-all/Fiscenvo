@@ -241,7 +241,7 @@ All paths are under `/api/companies/:cid`.
 | POST | `/contracts/:id/read` | – | `Contract` with `suggestion` |
 | POST | `/justification` | `{bank_tx_id}` or `{invoice_id, payment_id?}`, `contract_ids?` | `Facts` |
 | POST | `/justification/draft` | as above | `{letter_en, letter_ar}` |
-| POST | `/justification/pdf`, `/justification/zip` | as above + `letter_en?, letter_ar?` | `application/pdf`, `application/zip` |
+| POST | `/justification/pdf`, `/justification/zip` | as above + `letter_en?, letter_ar?` | `application/pdf`, `application/zip` (`409 busy` for the PDF while two other PDFs are being checked for 30 s) |
 
 `Deal` adds to its fields `stage_name`, `stage_kind`, `probability` (effective),
 `probability_override`, `weighted_value`, `customer_name`, `owner_name`, `history`, `quote_ids`,

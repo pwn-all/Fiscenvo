@@ -851,6 +851,25 @@ mod files {
         with_objects(&[objects.concat(), o])
     }
 
+    /// Object stream 4 of `body` in zlib under `dict`, its filter given by object 5 (`/FlateDecode`) after it, or
+    /// after an unmatched `[` when `dict` names the filter itself: what the dictionary reading once missed.
+    fn hidden_objstm(body: &[u8]) -> Vec<Vec<u8>> {
+        let after = |dict: &str| {
+            let mut p = stream_object(&[], dict, &zlib(body));
+            let at = p.windows(7).rposition(|w| w == b"trailer").unwrap();
+            p.splice(at..at, b"5 0 obj\n/FlateDecode\nendobj\n".iter().copied());
+            p
+        };
+        vec![
+            stream_object(&[b"9 0 obj\n[ 1 2\nendobj\n"], "/N 1 /First 4 /Filter /FlateDecode", &zlib(body)),
+            after("/Type /ObjStm /N 1 /First 4 /Filter %x\n 5 0 R"),
+            after("/Type /ObjStm /N 1 /First 4 /Filter\x00[5 0 R]"),
+            after("/Type /ObjStm /N 1 /First 4 /Filter [/Fl %x\n 5 0 R]"),
+            after("/Type /ObjStm /N 1 /First 4 /F %x\n 5 0 R"),
+            after("/Type /ObjStm /N 1 /First 4 /F\x00 5 0 R"),
+        ]
+    }
+
     /// A stream (an object stream when `objstm`) of `body` in zlib, then in ASCIIHex (`hex`) or ASCII85 broken
     /// into lines, under abbreviated or full filter names.
     fn ascii_flate(body: &[u8], objstm: bool, hex: bool) -> Vec<u8> {
@@ -958,7 +977,11 @@ mod files {
             stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/F 5 0 R", &zlib(b"q Q")),
             stream_object(&[], "/F /FlateDecode", &zlib(b"q Q")),
             stream_object(&[], "/Filter [/AHx /AHx /AHx /AHx /AHx]", b"30>"),
-        ];
+        ]
+        .into_iter()
+        // Nesting behind an unmatched `[`, or a filter given by reference after a comment or NUL.
+        .chain(hidden_objstm(nested.as_bytes()))
+        .collect::<Vec<_>>();
         let passed: Vec<usize> = (0..refused.len()).filter(|i| embeddable(&refused[*i])).collect();
         assert!(passed.is_empty(), "these should be refused: {passed:?}");
         // A Flate bomb behind `stream` and a lone CR.
@@ -998,6 +1021,9 @@ mod files {
                 [&p[..at], &p[at + 1..]].concat()
             },
             stream_object(&[], "/Filter [/FlateDecode /Fl]", &zlib(&zlib(b"BT /F1 12 Tf (Hello) Tj ET"))),
+            // Comments and NUL between a key and its value, and an unmatched `[` before a stream.
+            stream_object(&[], "/Filter %c\n /FlateDecode", &zlib(b"q Q")),
+            stream_object(&[b"9 0 obj\n[ 1\nendobj\n"], "/Filter\x00[/FlateDecode %c\n]", &zlib(b"q Q")),
             // `/Fl` and `/N` in stream data are no dictionary; a signature's `/Filter`, a thread's `/F` (its first
             // bead), an outline's `/First` and an appearance's `/N` are none of a stream's.
             stream_object(&[], "", b"BI /W 1 /H 1 /F /Fl /N 1 /First 2 ID x EI /Fl \n"),
@@ -1035,6 +1061,7 @@ mod files {
         }
         corpus
             .push(with_objects(&[format!("4 0 obj\n<< (a\\) {} (b) % (\n>>\nendobj\n", "[".repeat(100)).into_bytes()]));
+        corpus.extend(hidden_objstm(js));
         fuzz("pdf active content", s, DICT, corpus, 3000, pdf_target);
     }
 
@@ -1177,7 +1204,10 @@ mod files {
             stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/Type /ObjStm /N 1 /First 4 /Filter 5 0 R", &zlib(js)),
             stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/N 1 /First 4 /Filter [5 0 R]", &zlib(js)),
             stream_object(&[], "/Type /ObjStm /N 1 /First 4 /F /FlateDecode", &zlib(js)),
-        ];
+        ]
+        .into_iter()
+        .chain(hidden_objstm(js))
+        .collect::<Vec<_>>();
         let passed: Vec<usize> = (0..active.len()).filter(|i| !crate::recruit::pdf_active(&active[*i])).collect();
         assert!(passed.is_empty(), "active PDFs passed: {passed:?}");
         let benign = [

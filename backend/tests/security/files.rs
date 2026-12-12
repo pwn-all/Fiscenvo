@@ -686,8 +686,9 @@ async fn upload_types_and_sizes() {
 // 4. PDF and image bombs
 // ---------------------------------------------------------------------------------------------------------
 
-fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
+async fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
     fiscenvo::pdf::set_probe_program(env!("CARGO_BIN_EXE_fiscenvo"));
+    let slot = fiscenvo::pdf::ProbeSlot::take().await.expect("a probe slot");
     let cover = fiscenvo::pdf::Cover {
         title: "Bundle".into(),
         letter_en: "Enclosed".into(),
@@ -697,7 +698,7 @@ fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
     // The blocking pool's stack size: a reader recursing per nesting level overflows it.
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
-        .spawn(move || fiscenvo::pdf::bundle(&cover, &[a]))
+        .spawn(move || fiscenvo::pdf::bundle(&cover, &[a], &slot))
         .unwrap()
         .join()
         .expect("the bundle thread did not panic")
@@ -739,14 +740,17 @@ async fn pdf_and_image_bombs() {
     {
         assert!(embeddable(pdf), "{what}: the guard passes it");
         let started = Instant::now();
-        assert_eq!(fiscenvo::pdf::readable(pdf), !refused, "{what}: the probe");
+        let slot = fiscenvo::pdf::ProbeSlot::take().await.unwrap();
+        assert_eq!(fiscenvo::pdf::readable(pdf, &slot), !refused, "{what}: the probe");
         within(what, started, Duration::from_secs(40));
     }
     for (what, pdf) in [("a page tree that loops", looped), ("2,000 deep", deep)] {
-        let out = bundle(Attachment::Pdf { name: "tree.pdf".into(), bytes: pdf }).expect(what);
+        let out = bundle(Attachment::Pdf { name: "tree.pdf".into(), bytes: pdf }).await.expect(what);
         assert!(out.starts_with(b"%PDF-"), "{what}: the bundle goes on");
     }
-    assert!(fiscenvo::pdf::readable(PDF), "an ordinary PDF passes the probe");
+    let slot = fiscenvo::pdf::ProbeSlot::take().await.unwrap();
+    assert!(fiscenvo::pdf::readable(PDF, &slot), "an ordinary PDF passes the probe");
+    drop(slot);
     use fiscenvo::pdf::declared_pixels;
     assert_eq!(declared_pixels(PNG), Some(1));
     assert_eq!(declared_pixels(&png_of(100_000, 100_000)), Some(10_000_000_000));
@@ -773,7 +777,7 @@ async fn pdf_and_image_bombs() {
         ),
     ] {
         let started = Instant::now();
-        let out = bundle(a).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let out = bundle(a).await.unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(out.starts_with(b"%PDF-"), "{what}");
         within(what, started, Duration::from_secs(30));
     }

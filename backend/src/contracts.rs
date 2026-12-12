@@ -929,7 +929,8 @@ async fn bundle_pdf(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
             }
         })
         .collect();
-    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &attachments))
+    let slot = crate::pdf::ProbeSlot::take().await?;
+    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &attachments, &slot))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?
         .map_err(AppError::internal)?;

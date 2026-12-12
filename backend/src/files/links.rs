@@ -366,15 +366,11 @@ async fn sign(
     }
     // The signed copy certifies that the document follows its audit trail page: one it could not embed fails here
     // (never parsed in this process: a crafted file would stop the server).
-    if mime == "application/pdf"
-        && !tokio::task::spawn_blocking({
-            let pdf = bytes.clone();
-            move || crate::pdf::readable(&pdf)
-        })
-        .await
-        .unwrap_or(false)
-    {
-        return Err(AppError::conflict("file_type", "This PDF cannot be read; save it again as a PDF and retry"));
+    if mime == "application/pdf" {
+        let (slot, pdf) = (crate::pdf::ProbeSlot::take().await?, bytes.clone());
+        if !tokio::task::spawn_blocking(move || crate::pdf::readable(&pdf, &slot)).await.unwrap_or(false) {
+            return Err(AppError::conflict("file_type", "This PDF cannot be read; save it again as a PDF and retry"));
+        }
     }
     let hash = crypto::hex(&crypto::sha256(&bytes));
     let item = Uuid::new_v4();
@@ -767,7 +763,8 @@ async fn signed_copy(
     } else {
         crate::pdf::Attachment::Image { name: ver.filename.clone(), mime, bytes }
     };
-    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &[attachment]))
+    let slot = crate::pdf::ProbeSlot::take().await?;
+    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &[attachment], &slot))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?
         .map_err(AppError::internal)?;
