@@ -2,6 +2,7 @@
 //! sorting and a chart), run in memory over the decrypted records the app already loads. There is no
 //! query language: every field name is checked against the source's allow-list, and results are
 //! capped at `MAX_ROWS` (docs/REPORTS.md).
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -54,10 +55,12 @@ impl Kind {
     }
 }
 
+#[derive(Clone)]
 pub struct Field {
-    pub key: &'static str,
-    /// English, for exports and packs; the web app translates the key.
-    pub label: &'static str,
+    /// A source's own field, or `cf.<key>` for a custom field (docs/CUSTOMIZATION.md).
+    pub key: Cow<'static, str>,
+    /// English, for exports and packs; the web app translates the key (a custom field's label is the company's).
+    pub label: Cow<'static, str>,
     pub kind: Kind,
     /// Offered for grouping.
     pub group: bool,
@@ -66,17 +69,17 @@ pub struct Field {
 }
 
 const fn field(key: &'static str, label: &'static str, kind: Kind) -> Field {
-    Field { key, label, kind, group: false, values: &[] }
+    Field { key: Cow::Borrowed(key), label: Cow::Borrowed(label), kind, group: false, values: &[] }
 }
 
 /// A text field offered for grouping.
 const fn grouping(key: &'static str, label: &'static str) -> Field {
-    Field { key, label, kind: Kind::Text, group: true, values: &[] }
+    Field { key: Cow::Borrowed(key), label: Cow::Borrowed(label), kind: Kind::Text, group: true, values: &[] }
 }
 
 /// A grouping field with a fixed set of values.
 const fn choice(key: &'static str, label: &'static str, values: &'static [&'static str]) -> Field {
-    Field { key, label, kind: Kind::Text, group: true, values }
+    Field { key: Cow::Borrowed(key), label: Cow::Borrowed(label), kind: Kind::Text, group: true, values }
 }
 
 const DATE: Field = field("date", "Date", Kind::Date);
@@ -87,6 +90,7 @@ const NET_AED: Field = field("net_aed", "Net (AED)", Kind::Money);
 const VAT_AED: Field = field("vat_aed", "VAT (AED)", Kind::Money);
 const RECOVERABLE: Field = field("recoverable_vat_aed", "Recoverable VAT (AED)", Kind::Money);
 
+#[derive(Clone)]
 pub struct Source {
     pub key: &'static str,
     pub label: &'static str,
@@ -94,7 +98,7 @@ pub struct Source {
     pub admin: bool,
     /// The date periods and month or quarter grouping use (`None`: the source has no dates).
     pub date: Option<&'static str>,
-    pub fields: &'static [Field],
+    pub fields: Cow<'static, [Field]>,
 }
 
 pub const SOURCES: &[Source] = &[
@@ -103,7 +107,7 @@ pub const SOURCES: &[Source] = &[
         label: "Invoices and credit notes",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             field("number", "Number", Kind::Text),
             choice("kind", "Type", &["invoice", "credit_note"]),
@@ -120,14 +124,14 @@ pub const SOURCES: &[Source] = &[
             field("total_aed", "Total (AED)", Kind::Money),
             field("balance_aed", "Balance due (AED)", Kind::Money),
             field("days_overdue", "Days overdue", Kind::Number),
-        ],
+        ]),
     },
     Source {
         key: "expenses",
         label: "Expenses",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             grouping("supplier", "Supplier"),
             field("supplier_trn", "Supplier TRN", Kind::Text),
@@ -144,14 +148,14 @@ pub const SOURCES: &[Source] = &[
             RECOVERABLE,
             field("total_aed", "Total (AED)", Kind::Money),
             field("paid_date", "Paid on", Kind::Date),
-        ],
+        ]),
     },
     Source {
         key: "payments",
         label: "Payments received",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             field("number", "Invoice", Kind::Text),
             CUSTOMER,
@@ -161,14 +165,14 @@ pub const SOURCES: &[Source] = &[
             CURRENCY,
             field("amount", "Amount", Kind::Amount),
             field("amount_aed", "Amount (AED)", Kind::Money),
-        ],
+        ]),
     },
     Source {
         key: "customers",
         label: "Customers",
         admin: false,
         date: None,
-        fields: &[
+        fields: Cow::Borrowed(&[
             field("customer", "Customer", Kind::Text),
             CUSTOMER_ID,
             field("legal_name", "Legal name", Kind::Text),
@@ -180,14 +184,14 @@ pub const SOURCES: &[Source] = &[
             field("invoices", "Invoices", Kind::Number),
             field("revenue_aed", "Revenue (AED)", Kind::Money),
             field("balance_aed", "Balance due (AED)", Kind::Money),
-        ],
+        ]),
     },
     Source {
         key: "postings",
         label: "Ledger postings",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             grouping("account", "Account"),
             field("account_name", "Account name", Kind::Text),
@@ -198,14 +202,14 @@ pub const SOURCES: &[Source] = &[
             field("debit", "Debit", Kind::Money),
             field("credit", "Credit", Kind::Money),
             field("net", "Debit minus credit", Kind::Money),
-        ],
+        ]),
     },
     Source {
         key: "vat",
         label: "VAT lines",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             choice("side", "Side", &["output", "input"]),
             field("number", "Number", Kind::Text),
@@ -231,14 +235,14 @@ pub const SOURCES: &[Source] = &[
             field("taxable_aed", "Taxable amount (AED)", Kind::Money),
             VAT_AED,
             RECOVERABLE,
-        ],
+        ]),
     },
     Source {
         key: "time",
         label: "Projects and time",
         admin: false,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             DATE,
             grouping("project", "Project"),
             CUSTOMER,
@@ -251,14 +255,14 @@ pub const SOURCES: &[Source] = &[
             CURRENCY,
             field("value", "Billable value", Kind::Amount),
             field("cost_aed", "Cost (AED)", Kind::Money),
-        ],
+        ]),
     },
     Source {
         key: "payroll",
         label: "Payroll",
         admin: true,
         date: Some("date"),
-        fields: &[
+        fields: Cow::Borrowed(&[
             field("date", "Month", Kind::Date),
             grouping("employee", "Employee"),
             choice("status", "Status", &["draft", "approved", "paid"]),
@@ -267,12 +271,59 @@ pub const SOURCES: &[Source] = &[
             field("deductions", "Deductions", Kind::Money),
             field("net", "Net pay", Kind::Money),
             field("employer_costs", "Employer costs", Kind::Money),
-        ],
+        ]),
     },
 ];
 
 pub fn source(key: &str) -> Option<&'static Source> {
     SOURCES.iter().find(|s| s.key == key)
+}
+
+/// The custom fields' record type of a source (docs/CUSTOMIZATION.md).
+fn custom_record(source: &str) -> Option<&'static str> {
+    match source {
+        "invoices" => Some("sales"),
+        "expenses" => Some("purchase"),
+        "customers" => Some("customer"),
+        _ => None,
+    }
+}
+
+/// A source with the company's custom fields as `cf.<key>` fields: numbers add up, dates group by month,
+/// choices, yes/no and text group. Links are left out (ids, not names).
+pub fn with_custom(src: &'static Source, defs: &crate::custom_fields::Defs) -> Source {
+    let Some(record) = custom_record(src.key) else { return src.clone() };
+    let mut fields = src.fields.to_vec();
+    for f in defs.of(record).filter(|f| f.kind != "link") {
+        let kind = match f.kind.as_str() {
+            "number" => Kind::Number,
+            "date" => Kind::Date,
+            _ => Kind::Text,
+        };
+        let group = ["text", "choice", "yes_no"].contains(&f.kind.as_str());
+        fields.push(Field {
+            key: Cow::Owned(format!("cf.{}", f.key)),
+            label: Cow::Owned(f.label.clone()),
+            kind,
+            group,
+            values: &[],
+        });
+    }
+    Source { fields: Cow::Owned(fields), ..src.clone() }
+}
+
+/// Adds a record's custom field values to its row, by the kinds `with_custom` gave them.
+fn add_custom(r: &mut Rec, src: &Source, values: &crate::custom_fields::Values) {
+    for f in src.fields.iter().filter(|f| f.key.starts_with("cf.")) {
+        let Some(v) = values.get(&f.key[3..]) else { continue };
+        let text = crate::custom_fields::text(v);
+        let cell = match f.kind {
+            Kind::Number => text.parse().map_or(Cell::Empty, Cell::Num),
+            Kind::Date => day(&text),
+            _ => t(text),
+        };
+        r.insert(f.key.clone(), cell);
+    }
 }
 
 fn field_of<'a>(src: &'a Source, key: &str) -> Option<&'a Field> {
@@ -411,14 +462,15 @@ impl Def {
     }
 }
 
-/// Checks a definition against its source's allow-list and the member's role.
-pub fn check(def: &Def, role: Role) -> AppResult<&'static Source> {
-    let src = source(&def.source).ok_or_else(|| AppError::field("source", "invalid"))?;
+/// Checks a definition against its source's allow-list (with the company's custom fields) and the
+/// member's role.
+pub fn check(def: &Def, role: Role, custom: &crate::custom_fields::Defs) -> AppResult<Source> {
+    let src = with_custom(source(&def.source).ok_or_else(|| AppError::field("source", "invalid"))?, custom);
     if src.admin && role < Role::Admin {
         return Err(AppError::forbidden());
     }
     let mut e = Errors::default();
-    let usable = |k: &str| field_of(src, k).filter(|f| f.kind != Kind::Id);
+    let usable = |k: &str| field_of(&src, k).filter(|f| f.kind != Kind::Id);
     if def.columns.len() > 20 {
         e.add("columns", "too_many");
     }
@@ -456,7 +508,7 @@ pub fn check(def: &Def, role: Role) -> AppResult<&'static Source> {
         if values.is_empty() {
             continue;
         }
-        if field_of(src, key).is_none() {
+        if field_of(&src, key).is_none() {
             e.add(format!("filters.{name}"), "not_supported");
         } else if values.len() > 50 || values.iter().any(|x| x.chars().count() > 200) {
             e.add(format!("filters.{name}"), "too_many");
@@ -466,7 +518,7 @@ pub fn check(def: &Def, role: Role) -> AppResult<&'static Source> {
         Some(g) => {
             let ok = match g.as_str() {
                 "month" | "quarter" => src.date.is_some(),
-                k => field_of(src, k).is_some_and(|f| f.group),
+                k => field_of(&src, k).is_some_and(|f| f.group),
             };
             if !ok {
                 e.add("group_by", "invalid");
@@ -563,7 +615,11 @@ impl Serialize for Cell {
 }
 
 /// One record of a source, by field key.
-pub type Rec = HashMap<&'static str, Cell>;
+pub type Rec = HashMap<Cow<'static, str>, Cell>;
+
+fn rec<const N: usize>(cells: [(&'static str, Cell); N]) -> Rec {
+    cells.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect()
+}
 
 fn t(s: impl Into<String>) -> Cell {
     let s = s.into();
@@ -616,7 +672,7 @@ fn keep(src: &Source, f: &Filters, range: Option<(Date, Date)>, r: &Rec) -> bool
     }
     f.lists()
         .iter()
-        .all(|(_, key, values)| values.is_empty() || matches!(r.get(key), Some(Cell::Text(s)) if values.contains(s)))
+        .all(|(_, key, values)| values.is_empty() || matches!(r.get(*key), Some(Cell::Text(s)) if values.contains(s)))
 }
 
 /// Records in one currency (or a source without currencies): amounts in own currency add up.
@@ -633,7 +689,7 @@ fn aggregate(src: &Source, a: &Agg, recs: &[&Rec]) -> Cell {
     if f.kind == Kind::Amount && !one_currency(recs) {
         return Cell::Empty; // dirhams and dollars do not add up
     }
-    let values: Vec<Decimal> = recs.iter().filter_map(|r| r.get(f.key).and_then(Cell::num)).collect();
+    let values: Vec<Decimal> = recs.iter().filter_map(|r| r.get(&*f.key).and_then(Cell::num)).collect();
     let sum: Decimal = values.iter().sum();
     match (a.func.as_str(), values.len()) {
         ("sum", _) if f.kind == Kind::Number => n(sum),
@@ -668,7 +724,7 @@ fn grouped(src: &Source, def: &Def, g: &str, kept: &[&Rec]) -> Table {
     let label = match g {
         "month" => "Month",
         "quarter" => "Quarter",
-        key => field_of(src, key).map_or(key, |f| f.label),
+        key => field_of(src, key).map_or(key, |f| &f.label),
     };
     let mut columns =
         vec![Column { key: g.into(), field: g.into(), func: None, kind: Kind::Text, label: label.into() }];
@@ -679,7 +735,7 @@ fn grouped(src: &Source, def: &Def, g: &str, kept: &[&Rec]) -> Table {
             Some(f) if a.func == "sum" => (f.kind, format!("Sum of {}", f.label)),
             Some(f) => (f.kind, format!("Average of {}", f.label)),
         };
-        let key = f.map_or("count", |f| f.key);
+        let key = f.map_or("count", |f| &f.key);
         columns.push(Column { key: a.key(), field: key.into(), func: Some(a.func.clone()), kind, label });
     }
     let row = |key: Cell, recs: &[&Rec]| -> Vec<Cell> {
@@ -693,14 +749,20 @@ fn listed(src: &Source, def: &Def, kept: &[&Rec]) -> Table {
     let fields: Vec<&Field> = def.columns.iter().filter_map(|c| field_of(src, c)).collect();
     let columns = fields
         .iter()
-        .map(|f| Column { key: f.key.into(), field: f.key.into(), func: None, kind: f.kind, label: f.label.into() })
+        .map(|f| Column {
+            key: f.key.to_string(),
+            field: f.key.to_string(),
+            func: None,
+            kind: f.kind,
+            label: f.label.to_string(),
+        })
         .collect();
     let rows =
-        kept.iter().map(|r| fields.iter().map(|f| r.get(f.key).cloned().unwrap_or(Cell::Empty)).collect()).collect();
+        kept.iter().map(|r| fields.iter().map(|f| r.get(&*f.key).cloned().unwrap_or(Cell::Empty)).collect()).collect();
     let sum = |f: &Field| match f.kind {
-        Kind::Money => n(round2(kept.iter().filter_map(|r| r.get(f.key).and_then(Cell::num)).sum())),
+        Kind::Money => n(round2(kept.iter().filter_map(|r| r.get(&*f.key).and_then(Cell::num)).sum())),
         Kind::Amount if one_currency(kept) => {
-            n(round2(kept.iter().filter_map(|r| r.get(f.key).and_then(Cell::num)).sum()))
+            n(round2(kept.iter().filter_map(|r| r.get(&*f.key).and_then(Cell::num)).sum()))
         }
         _ => Cell::Empty,
     };
@@ -764,7 +826,7 @@ fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today:
     let due = s.doc.input.due_date.as_deref().and_then(v::parse_date);
     let late = due.filter(|_| status == "overdue").map_or(0, |d| (today - d).whole_days());
     let (net_aed, vat_aed) = s.doc.booked_aed();
-    Rec::from([
+    rec([
         ("date", day(&s.doc.input.issue_date)),
         ("number", opt(&s.number)),
         ("kind", t(&s.kind)),
@@ -793,7 +855,14 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
     Ok(match src.key {
         "invoices" => {
             let customers = invoices::customer_map(st, ctx).await?;
-            invoices::load_all(st, ctx).await?.iter().map(|s| invoice_rec(s, &customers, today)).collect()
+            let all = invoices::load_all(st, ctx).await?;
+            all.iter()
+                .map(|s| {
+                    let mut r = invoice_rec(s, &customers, today);
+                    add_custom(&mut r, src, &s.doc.input.custom_fields);
+                    r
+                })
+                .collect()
         }
         "expenses" => {
             let projects = project_names().await?;
@@ -804,7 +873,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                     let (x, tot) = (&e.data, e.data.totals());
                     let sign = if x.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
                     let project = x.project_id.and_then(|id| projects.get(&id));
-                    Rec::from([
+                    let mut r = rec([
                         ("date", day(&x.date)),
                         ("supplier", t(&x.supplier_name)),
                         ("supplier_trn", opt(&x.supplier_trn)),
@@ -821,7 +890,9 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
                         ("total_aed", n(tot.total_aed)),
                         ("paid_date", x.paid_date().map_or(Cell::Empty, Cell::Date)),
-                    ])
+                    ]);
+                    add_custom(&mut r, src, &x.custom_fields);
+                    r
                 })
                 .collect()
         }
@@ -831,7 +902,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued() && s.kind == "invoice") {
                 // Applied credit notes move no money: they are not payments received.
                 for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
-                    out.push(Rec::from([
+                    out.push(rec([
                         ("date", day(&p.date)),
                         ("number", opt(&s.number)),
                         ("customer", t(s.customer_name(&customers))),
@@ -866,7 +937,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 .iter()
                 .map(|c| {
                     let (count, revenue, balance) = stats.get(&c.id).copied().unwrap_or_default();
-                    Rec::from([
+                    let mut r = rec([
                         ("customer", t(&c.data.name)),
                         ("customer_id", t(c.id.to_string())),
                         ("legal_name", opt(&c.data.legal_name)),
@@ -878,7 +949,9 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("invoices", n(Decimal::from(count))),
                         ("revenue_aed", n(round2(revenue))),
                         ("balance_aed", n(round2(balance))),
-                    ])
+                    ]);
+                    add_custom(&mut r, src, &c.data.custom_fields);
+                    r
                 })
                 .collect()
         }
@@ -897,7 +970,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         AccountType::Income => "income",
                         AccountType::Expense => "expense",
                     };
-                    out.push(Rec::from([
+                    out.push(rec([
                         ("date", Cell::Date(p.date)),
                         ("account", t(&l.account)),
                         ("account_name", t(a.name)),
@@ -926,7 +999,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 let tot = s.doc.totals();
                 for b in tot.breakdown {
                     let margin_vat = if b.category == crate::calc::MARGIN { tot.margin_vat_aed } else { Decimal::ZERO };
-                    out.push(Rec::from([
+                    out.push(rec([
                         ("date", date.clone()),
                         ("side", t("output")),
                         ("number", opt(&s.number)),
@@ -941,7 +1014,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             }
             for e in expenses::load_range(st, ctx, None, None).await?.iter().filter(|e| e.imported.is_none()) {
                 let tot = e.data.totals();
-                out.push(Rec::from([
+                out.push(rec([
                     ("date", day(&e.data.date)),
                     ("side", t("input")),
                     ("number", opt(&e.data.document_number)),
@@ -972,7 +1045,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                     } else {
                         "unbilled"
                     };
-                    Rec::from([
+                    rec([
                         ("date", day(&e.data.date)),
                         ("project", p.map_or(Cell::Empty, |p| t(&p.data.name))),
                         (
@@ -996,7 +1069,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             .await?
             .into_iter()
             .map(|(month, status, l)| {
-                Rec::from([
+                rec([
                     ("date", Cell::Date(month)),
                     ("employee", t(&l.name)),
                     ("status", t(status)),
@@ -1015,9 +1088,9 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
 /// Runs a definition for this member: checked against the allow-list and their role, over their
 /// records, with relative periods resolved today.
 pub async fn execute(st: &AppState, ctx: &CompanyCtx, def: &Def, limit: usize) -> AppResult<Output> {
-    let src = check(def, ctx.role)?;
+    let src = check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?)?;
     let range = def.filters.range(invoices::today(), ledger::year_end_month(st, ctx).await?);
-    Ok(query(src, def, &records(st, ctx, src).await?, range, limit))
+    Ok(query(&src, def, &records(st, ctx, &src).await?, range, limit))
 }
 
 /// The result as a table for CSV, XLSX and PDF, with the totals as a last, bold row.
@@ -1092,13 +1165,13 @@ async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Saved> {
     Ok(saved)
 }
 
-fn validate(def: &mut Def, ctx: &CompanyCtx) -> AppResult<()> {
+async fn validate(st: &AppState, def: &mut Def, ctx: &CompanyCtx) -> AppResult<()> {
     normalize(def);
     (def.saved_by, def.saved_payroll) = (Some(ctx.role), Some(ctx.payroll_totals));
     if def.name.is_empty() || def.name.chars().count() > 100 {
         return Err(AppError::field("name", if def.name.is_empty() { "required" } else { "too_long" }));
     }
-    check(def, ctx.role).map(|_| ())
+    check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?).map(|_| ())
 }
 
 async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, def: &Def, new: bool) -> AppResult<()> {
@@ -1128,10 +1201,12 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
 }
 
 /// The allow-list, for the builder.
-async fn sources_route(ctx: CompanyCtx) -> Json<Value> {
+async fn sources_route(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let custom = crate::custom_fields::load(&st, &ctx).await?;
     let sources: Vec<Value> = SOURCES
         .iter()
         .map(|s| {
+            let s = with_custom(s, &custom);
             let fields: Vec<Value> = s
                 .fields
                 .iter()
@@ -1143,12 +1218,12 @@ async fn sources_route(ctx: CompanyCtx) -> Json<Value> {
                     "date": s.date.is_some(), "fields": fields })
         })
         .collect();
-    Json(json!({ "periods": PERIODS, "sources": sources, "max_rows": MAX_ROWS, "preview_rows": PREVIEW_ROWS }))
+    Ok(Json(json!({ "periods": PERIODS, "sources": sources, "max_rows": MAX_ROWS, "preview_rows": PREVIEW_ROWS })))
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut def): Input<Def>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    validate(&mut def, &ctx)?;
+    validate(&st, &mut def, &ctx).await?;
     let id = Uuid::now_v7();
     store(&st, &ctx, id, &def, true).await?;
     ctx.audit(&st.db, "custom_report.created", json!({ "report_id": id })).await;
@@ -1171,7 +1246,7 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     load(&st, &ctx, id).await?;
-    validate(&mut def, &ctx)?;
+    validate(&st, &mut def, &ctx).await?;
     store(&st, &ctx, id, &def, false).await?;
     ctx.audit(&st.db, "custom_report.updated", json!({ "report_id": id })).await;
     Ok(Json(load(&st, &ctx, id).await?.to_json()))
@@ -1286,7 +1361,7 @@ mod tests {
     }
 
     fn inv(date: &str, customer: &str, status: &str, currency: &str, net: &str, net_aed: &str) -> Rec {
-        Rec::from([
+        rec([
             ("date", day(date)),
             ("number", t(format!("INV-{date}"))),
             ("customer", t(customer)),
@@ -1353,7 +1428,7 @@ mod tests {
             vec![agg("count", None), agg("sum", Some("net_aed")), agg("avg", Some("net_aed")), agg("sum", Some("net"))];
         d.filters.status = vec!["paid".into(), "unpaid".into(), "overdue".into()];
         let range = Some((date!(2026 - 01 - 01), date!(2026 - 03 - 31)));
-        check(&d, Role::Viewer).unwrap();
+        check(&d, Role::Viewer, &Default::default()).unwrap();
         let out = query(src, &d, &recs, range, 100);
         let keys: Vec<&str> = out.columns.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, ["month", "count", "sum_net_aed", "avg_net_aed", "sum_net"]);
@@ -1403,7 +1478,7 @@ mod tests {
     fn accounts_group_with_their_names() {
         let src = source("postings").unwrap();
         let line = |code: &str, name: &str, debit: &str| {
-            Rec::from([
+            rec([
                 ("date", Cell::Date(date!(2026 - 05 - 01))),
                 ("account", t(code)),
                 ("account_name", t(name)),
@@ -1415,17 +1490,17 @@ mod tests {
         d.group_by = Some("account".into());
         d.aggregates = vec![agg("sum", Some("debit"))];
         d.filters.account = vec!["6100".into()];
-        check(&d, Role::Accountant).unwrap();
+        check(&d, Role::Accountant, &Default::default()).unwrap();
         assert_eq!(query(src, &d, &recs, None, 10).rows, vec![vec![t("6100 Rent"), n(dec("150"))]]);
     }
 
     #[test]
     fn every_name_is_checked_against_the_allow_list() {
-        let field_err = |d: &Def| match check(d, Role::Owner) {
+        let field_err = |d: &Def| match check(d, Role::Owner, &Default::default()) {
             Err(AppError::Validation(f)) => f.into_iter().map(|(k, c)| format!("{k}:{c}")).collect::<Vec<_>>(),
             other => panic!("expected field errors, got {:?}", other.map(|s| s.key)),
         };
-        assert!(matches!(check(&def("sql"), Role::Owner), Err(AppError::Validation(_))));
+        assert!(matches!(check(&def("sql"), Role::Owner, &Default::default()), Err(AppError::Validation(_))));
         let mut d = def("invoices");
         assert_eq!(field_err(&d), ["columns:required"]);
         d.columns = vec!["number".into(), "data; DROP TABLE invoices".into(), "customer_id".into(), "number".into()];
@@ -1464,8 +1539,11 @@ mod tests {
         // Payroll is for owners and admins only.
         let mut d = def("payroll");
         d.columns = vec!["employee".into(), "net".into()];
-        assert!(matches!(check(&d, Role::Accountant), Err(AppError::Api { status: StatusCode::FORBIDDEN, .. })));
-        assert!(check(&d, Role::Admin).is_ok());
+        assert!(matches!(
+            check(&d, Role::Accountant, &Default::default()),
+            Err(AppError::Api { status: StatusCode::FORBIDDEN, .. })
+        ));
+        assert!(check(&d, Role::Admin, &Default::default()).is_ok());
     }
 
     #[test]

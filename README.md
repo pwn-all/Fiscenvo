@@ -208,6 +208,12 @@ no manufacturing or HR beyond payroll. Those connect through the API, MCP and we
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
   summary on a weekly, monthly, quarterly or yearly schedule ([details](docs/REPORTS.md)).
+- **Custom fields** on customers, items, invoices and quotes, purchases, projects, deals and employees
+  (text, number, date, yes/no, choices, links, email, web address; required, defaults, English and Arabic
+  labels), in forms, lists, exports and imports, reports, the API and the assistant, encrypted with the
+  record; printed on the PDF on request. **Automation rules**: "when an invoice is paid / overdue, a quote
+  is accepted, a deal moves… and the conditions hold, then email, notify, create a task, set a field or
+  call a webhook", with a run log, a dry run and loop and flood guards ([details](docs/CUSTOMIZATION.md)).
 - **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
   the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
@@ -679,6 +685,7 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Plugins: signed WebAssembly packages with per-permission consent, an SDK and an example
 - [x] Point of sale with register sessions, barcode scanning, 80 mm receipts and Z reports
 - [x] Margin scheme, disclosed agent and self-billing PINT AE scenarios
+- [x] Custom fields and automation rules (no scripting language)
 - [ ] Native adapters for popular ASPs
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
 - [ ] DBSC device-bound sessions

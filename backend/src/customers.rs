@@ -36,6 +36,9 @@ pub struct CustomerData {
     /// Date of the written agreement with this contact, as our supplier, that we raise the tax invoices for its
     /// supplies to us and it does not (Executive Regulation Art. 59(9)(b)): self-billed invoices need it.
     pub self_billing_agreed: Option<String>,
+    /// Custom fields (docs/CUSTOMIZATION.md), checked by `custom_fields::check` where people enter them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl CustomerData {
@@ -162,8 +165,9 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
 async fn create(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(data): Input<CustomerData>,
+    Input(mut data): Input<CustomerData>,
 ) -> AppResult<(StatusCode, Json<Customer>)> {
+    crate::custom_fields::check(&st, &ctx, "customer", None, &mut data.custom_fields).await?;
     Ok((StatusCode::CREATED, Json(insert(&st, &ctx, data).await?)))
 }
 
@@ -229,6 +233,7 @@ pub async fn update(
     let mut data = body.data;
     data.normalize();
     data.validate()?;
+    let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "customers", id, &data).await?;
@@ -249,6 +254,7 @@ pub async fn update(
     })?;
     tx.commit().await?;
     ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
     Ok(Json(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) }))
 }
 

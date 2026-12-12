@@ -2354,6 +2354,7 @@ mod tests {
             gtin: None,
             project_id: None,
             purchase_price: None,
+            attributes: Vec::new(),
         };
         Stored {
             id: Uuid::now_v7(),

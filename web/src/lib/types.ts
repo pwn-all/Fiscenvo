@@ -155,6 +155,8 @@ export type Customer = {
 	notes?: string;
 	/** Date of the written self-billing agreement with this contact as our supplier (Executive Regulation Art. 59(9)). */
 	self_billing_agreed?: string;
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
 
@@ -177,6 +179,8 @@ export type Line = {
 	project_id?: string | null;
 	/** Profit margin scheme: what one unit cost to buy. */
 	purchase_price?: string;
+	/** The item's custom fields printed on the issued invoice (PINT AE item attributes); set by the server. */
+	attributes?: { name: string; name_ar?: string; value: string }[];
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
@@ -255,9 +259,13 @@ export type InvoiceInput = {
 	principal_id?: string;
 	/** Profit margin scheme: the user confirmed the conditions of Executive Regulation Art. 29. */
 	margin_confirmed?: boolean;
+	/** Custom fields of sales documents (docs/CUSTOMIZATION.md); never in the PINT AE XML. */
+	custom_fields?: Record<string, unknown>;
 };
 
 export type Invoice = InvoiceInput & {
+	/** Custom fields marked "print", frozen when issued (docs/CUSTOMIZATION.md). */
+	printed?: { name: string; name_ar?: string; value: string }[];
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
 	fx_source?: { provider: string; date: string };
 	id: string;
@@ -305,6 +313,8 @@ export type InvoiceSummary = {
 	einvoice_status: EinvoiceStatus;
 	overdue: boolean;
 	debit_note?: boolean;
+	/** In the invoice list: the document's custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 
 export type Member = {
@@ -423,6 +433,8 @@ export type ExpenseInput = {
 	customs_release?: boolean;
 	/** Project the cost belongs to (profitability, re-billing). */
 	project_id?: string | null;
+	/** Custom fields of purchases (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type Expense = ExpenseInput & {
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */

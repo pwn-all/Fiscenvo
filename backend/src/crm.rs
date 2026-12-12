@@ -90,6 +90,9 @@ pub struct DealData {
     pub history: Vec<StageChange>,
     /// Where an imported deal came from ("salesforce:deal:006…"), for traceability (docs/CRM-IMPORT.md).
     pub source: Option<String>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -371,6 +374,8 @@ pub struct DealIn {
     pub stage: Option<String>,
     pub probability: Option<u8>,
     pub notes: Option<String>,
+    /// Absent: an edit keeps the deal's values.
+    pub custom_fields: Option<crate::custom_fields::Values>,
 }
 
 /// Applies and validates an edit (or a new deal when `d` is the default).
@@ -417,6 +422,9 @@ async fn apply_deal(st: &AppState, ctx: &CompanyCtx, s: &Settings, d: &mut DealD
         && customers::load(&st.db, ctx, c).await.is_err()
     {
         e.add("customer_id", "invalid");
+    }
+    if let Some(values) = req.custom_fields {
+        d.custom_fields = values;
     }
     d.owner_id = req.owner_id.or(d.owner_id).or(Some(ctx.auth.user_id));
     if let Some(o) = d.owner_id
@@ -564,9 +572,11 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
     let s = settings(st, ctx).await?;
     let mut d = DealData::default();
     apply_deal(st, ctx, &s, &mut d, req).await?;
+    crate::custom_fields::check(st, ctx, "deal", None, &mut d.custom_fields).await?;
     let id = Uuid::now_v7();
     save_deal(st, ctx, id, &d, true).await?;
     ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
+    crate::rules::emit(st, ctx.id, "deal", id, "created", &[], &[]).await;
     one_deal(st, ctx, id).await
 }
 
@@ -600,14 +610,25 @@ async fn update_deal(
     ctx.require(Role::Accountant)?;
     let s = settings(&st, &ctx).await?;
     let mut d = load_deal(&st, &ctx, id).await?.data;
+    let stage = d.stage.clone();
     apply_deal(&st, &ctx, &s, &mut d, req).await?;
+    let changed = crate::custom_fields::check(&st, &ctx, "deal", Some(id), &mut d.custom_fields).await?;
     save_deal(&st, &ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "deal", id, "updated", &changed, &[]).await;
+    if d.stage != stage {
+        crate::rules::emit(&st, ctx.id, "deal", id, "stage_changed", &[], &[]).await;
+    }
     Ok(Json(one_deal(&st, &ctx, id).await?))
 }
 
 /// Moves a deal to another stage (the Kanban drag).
 pub async fn set_stage(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str) -> AppResult<Value> {
+    set_stage_by(st, ctx, id, stage, &[]).await
+}
+
+/// `set_stage`, by the automation rules in `chain` when it is not empty (their loop guard).
+pub async fn set_stage_by(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str, chain: &[Uuid]) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let s = settings(st, ctx).await?;
     let d = load_deal(st, ctx, id).await?.data;
@@ -621,11 +642,15 @@ pub async fn set_stage(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str) -
         stage: Some(stage.to_string()),
         probability: d.probability,
         notes: d.notes.clone(),
+        custom_fields: None,
     };
-    let mut d = d;
+    let (mut d, was) = (d.clone(), d.stage);
     apply_deal(st, ctx, &s, &mut d, req).await?;
     save_deal(st, ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.stage_changed", json!({ "deal_id": id, "stage": stage })).await;
+    if d.stage != was {
+        crate::rules::emit(st, ctx.id, "deal", id, "stage_changed", &[], chain).await;
+    }
     one_deal(st, ctx, id).await
 }
 
@@ -1055,7 +1080,8 @@ async fn notifications(
         }
         tasks.push(out);
     }
-    let mut body = json!({ "tasks": tasks });
+    // Notices automation rules sent this member (`rules.rs`), for records of areas they reach.
+    let mut body = json!({ "tasks": tasks, "alerts": crate::rules::notices(&st, &ctx).await? });
     if q.notices {
         body["notices"] = if ctx.reaches(Area::Tax, false) {
             crate::filings::overview_data(&st, &ctx).await?["notices"].take()

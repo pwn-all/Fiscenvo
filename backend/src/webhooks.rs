@@ -131,8 +131,9 @@ pub fn signature(secret: &str, ts: i64, body: &str) -> String {
 /// Records `kind` for every active endpoint of the company subscribed to it. Best effort, after the
 /// change committed (like `audit`). `data` holds only `object`, `id`, `number`, `status`-style fields.
 pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
-    // Plugins hear the same events, with or without webhook endpoints.
+    // Plugins and automation rules hear the same events, with or without webhook endpoints.
     crate::plugins::jobs::enqueue_event(st, company, kind, &data).await;
+    crate::rules::on_webhook_event(st, company, kind, &data).await;
     if st.cfg.webhooks.key.is_none() {
         return;
     }
@@ -153,6 +154,35 @@ pub async fn emit(st: &AppState, company: Uuid, kind: &str, data: Value) {
         .await;
     if let Err(e) = res {
         tracing::warn!("webhook event {kind} not recorded: {e}");
+    }
+}
+
+/// Records `kind` for one active endpoint of the company (an automation rule's "call a webhook"), whatever
+/// events it subscribes to; `false` when it is not there, paused or webhooks are off. Thin like `emit`.
+pub async fn emit_to(st: &AppState, company: Uuid, endpoint: Uuid, kind: &str, data: Value) -> bool {
+    if st.cfg.webhooks.key.is_none() {
+        return false;
+    }
+    let res = sqlx::query(
+        "WITH target AS (SELECT e.id FROM webhook_endpoints e WHERE e.id = $5 AND e.company_id = $2 AND e.active \
+                         AND e.token_id IS NULL), \
+              event AS (INSERT INTO webhook_events (id, company_id, type, data) \
+                        SELECT $1, $2, $3, $4::jsonb WHERE EXISTS (SELECT 1 FROM target) RETURNING id) \
+         INSERT INTO webhook_deliveries (id, endpoint_id, event_id) SELECT gen_random_uuid(), t.id, e.id FROM target t, event e",
+    )
+    .bind(Uuid::now_v7())
+    .bind(company)
+    .bind(kind)
+    .bind(data.to_string())
+    .bind(endpoint)
+    .execute(&st.db)
+    .await;
+    match res {
+        Ok(r) => r.rows_affected() > 0,
+        Err(e) => {
+            tracing::warn!("webhook event {kind} not recorded: {e}");
+            false
+        }
     }
 }
 

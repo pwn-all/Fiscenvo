@@ -613,8 +613,16 @@ None of these gives the server a way to read company data on its own:
 - **MCP.** AI assistants act through the same registry of tools and the same validation, permissions and
   audit as the app. Critical tools need the full scope; in the in-app chat they also need a click on
   Confirm, unless an admin chose "act without asking".
-- **Automation** (recurring invoices, reminders, bank rules) runs only while a member is signed in, or
-  when an API token calls it. There is no background decryption.
+- **Automation** (recurring invoices, reminders, bank rules, automation rules) runs only while a member is
+  signed in, or when an API token calls it. There is no background decryption.
+- **Custom fields and automation rules** ([CUSTOMIZATION.md](CUSTOMIZATION.md)). Field values are sealed
+  inside each record and the definitions as a company setting. A rule acts as the member who last saved
+  it: the visiting member's company key opens the records, but the rule's role and access per area are
+  its saver's as of each run, so saving a rule never lends it more than its saver has, and a saver who
+  loses access stops it. Emails and bell notices go only to members who may see the record's area.
+  Plaintext is limited to identifiers (rule trigger, record ids, outcome codes, the keys of changed
+  fields while an event waits). Rules never run on their own changes (a chain guard) and are rate-limited
+  per company. Share links and the portal show only the fields printed on the document.
 - **Share links** ([SALES.md](SALES.md)).
   - The document snapshot is encrypted with a random AES-256-GCM key. That key is stored sealed with the
     company key, so recurring emails and reminders can reuse the link.

@@ -1358,6 +1358,7 @@ async fn plan(
             closed_at: (stage_kind != "open").then(|| close.unwrap_or(created.date().min(today)).to_string()),
             history: vec![StageChange { stage, at: rfc3339(created), by: Some(me) }],
             source: x.source("deal", &k),
+            custom_fields: Default::default(),
         };
         x.deals.insert(d.id.trim().to_string(), (id, customer));
         x.deal_names.add(&title, (id, customer));

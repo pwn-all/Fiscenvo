@@ -125,10 +125,10 @@ async fn export_backup(
     Ok(download("application/json", name, serde_json::to_string_pretty(&backup).expect("serialises")))
 }
 
-pub(crate) fn csv(header: &[&str], rows: impl Iterator<Item = Vec<Value>>) -> String {
+pub(crate) fn csv<S: AsRef<str>>(header: &[S], rows: impl Iterator<Item = Vec<Value>>) -> String {
     // The BOM makes Excel open UTF-8 (Arabic names) correctly.
     let mut out = String::from("\u{feff}");
-    out += &header.join(",");
+    out += &header.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(",");
     out += "\n";
     for r in rows {
         out += &r.iter().map(csv_cell).collect::<Vec<_>>().join(",");
@@ -143,41 +143,61 @@ async fn export_csv(
     Path((_, file)): Path<(Uuid, String)>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
+    // Custom fields follow the fixed columns as `cf_<key>`, the header the imports read back.
+    let fields = crate::custom_fields::load(&st, &ctx).await?;
+    let custom = |record: &str| -> Vec<(String, String)> {
+        fields.of(record).map(|f| (f.key.clone(), format!("cf_{}", f.key))).collect()
+    };
+    let with = |head: &[&str], extra: &[(String, String)]| -> Vec<String> {
+        head.iter().map(|h| h.to_string()).chain(extra.iter().map(|(_, h)| h.clone())).collect()
+    };
+    let cells = |extra: &[(String, String)], values: &crate::custom_fields::Values| -> Vec<Value> {
+        extra.iter().map(|(k, _)| json!(values.get(k).map(crate::custom_fields::text))).collect()
+    };
     let body = match file.as_str() {
         "customers.csv" => {
             let rows = customers::load_all(&st.db, &ctx).await?;
+            let extra = custom("customer");
             csv(
-                &[
-                    "name",
-                    "legal_name",
-                    "kind",
-                    "trn",
-                    "email",
-                    "phone",
-                    "street",
-                    "city",
-                    "emirate",
-                    "region",
-                    "country",
-                    "postal_code",
-                ],
+                &with(
+                    &[
+                        "name",
+                        "legal_name",
+                        "kind",
+                        "trn",
+                        "email",
+                        "phone",
+                        "street",
+                        "city",
+                        "emirate",
+                        "region",
+                        "country",
+                        "postal_code",
+                    ],
+                    &extra,
+                ),
                 rows.into_iter().map(|c| {
                     let d = c.data;
                     let a = d.address;
-                    vec![
-                        json!(d.name),
-                        json!(d.legal_name),
-                        json!(d.kind),
-                        json!(d.trn),
-                        json!(d.email),
-                        json!(d.phone),
-                        json!(a.street),
-                        json!(a.city),
-                        json!(a.emirate),
-                        json!(a.region),
-                        json!(a.country),
-                        json!(a.postal_code),
+                    let more = cells(&extra, &d.custom_fields);
+                    [
+                        vec![
+                            json!(d.name),
+                            json!(d.legal_name),
+                            json!(d.kind),
+                            json!(d.trn),
+                            json!(d.email),
+                            json!(d.phone),
+                            json!(a.street),
+                            json!(a.city),
+                            json!(a.emirate),
+                            json!(a.region),
+                            json!(a.country),
+                            json!(a.postal_code),
+                        ],
+                        more,
                     ]
+                    .concat()
                 }),
             )
         }
@@ -185,23 +205,27 @@ async fn export_csv(
             let customers: HashMap<Uuid, String> =
                 customers::load_all(&st.db, &ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
             let rows = invoices::load_all(&st, &ctx).await?;
+            let extra = custom("sales");
             csv(
-                &[
-                    "number",
-                    "kind",
-                    "status",
-                    "issue_date",
-                    "due_date",
-                    "customer",
-                    "currency",
-                    "net",
-                    "vat",
-                    "total",
-                    "total_aed",
-                    "paid",
-                    "due",
-                    "einvoice_status",
-                ],
+                &with(
+                    &[
+                        "number",
+                        "kind",
+                        "status",
+                        "issue_date",
+                        "due_date",
+                        "customer",
+                        "currency",
+                        "net",
+                        "vat",
+                        "total",
+                        "total_aed",
+                        "paid",
+                        "due",
+                        "einvoice_status",
+                    ],
+                    &extra,
+                ),
                 rows.into_iter().map(|s| {
                     let t = s.doc.totals();
                     let customer = s
@@ -210,65 +234,78 @@ async fn export_csv(
                         .as_ref()
                         .map(|c| c.data.name.clone())
                         .or_else(|| s.doc.input.customer_id.and_then(|id| customers.get(&id).cloned()));
-                    vec![
-                        json!(s.number),
-                        json!(s.kind),
-                        json!(s.status),
-                        json!(s.doc.input.issue_date),
-                        json!(s.doc.input.due_date),
-                        json!(customer),
-                        json!(s.doc.input.currency),
-                        json!(t.tax_exclusive),
-                        json!(t.tax_total),
-                        json!(t.tax_inclusive),
-                        json!(t.tax_inclusive_aed),
-                        json!(t.paid),
-                        json!(t.due),
-                        json!(s.doc.einvoice.status),
+                    [
+                        vec![
+                            json!(s.number),
+                            json!(s.kind),
+                            json!(s.status),
+                            json!(s.doc.input.issue_date),
+                            json!(s.doc.input.due_date),
+                            json!(customer),
+                            json!(s.doc.input.currency),
+                            json!(t.tax_exclusive),
+                            json!(t.tax_total),
+                            json!(t.tax_inclusive),
+                            json!(t.tax_inclusive_aed),
+                            json!(t.paid),
+                            json!(t.due),
+                            json!(s.doc.einvoice.status),
+                        ],
+                        cells(&extra, &s.doc.input.custom_fields),
                     ]
+                    .concat()
                 }),
             )
         }
         "expenses.csv" => {
             let rows = expenses::load_range(&st, &ctx, None, None).await?;
+            let extra = custom("purchase");
             csv(
-                &[
-                    "date",
-                    "supplier_name",
-                    "supplier_trn",
-                    "supplier_country",
-                    "document_number",
-                    "description",
-                    "category",
-                    "treatment",
-                    "currency",
-                    "net_amount",
-                    "vat_amount",
-                    "recoverable_percent",
-                    "net_aed",
-                    "recoverable_vat_aed",
-                    "total_aed",
-                ],
+                &with(
+                    &[
+                        "date",
+                        "supplier_name",
+                        "supplier_trn",
+                        "supplier_country",
+                        "document_number",
+                        "description",
+                        "category",
+                        "treatment",
+                        "currency",
+                        "net_amount",
+                        "vat_amount",
+                        "recoverable_percent",
+                        "net_aed",
+                        "recoverable_vat_aed",
+                        "total_aed",
+                    ],
+                    &extra,
+                ),
                 rows.into_iter().map(|e| {
                     let t = e.data.totals();
                     let d = e.data;
-                    vec![
-                        json!(d.date),
-                        json!(d.supplier_name),
-                        json!(d.supplier_trn),
-                        json!(d.supplier_country),
-                        json!(d.document_number),
-                        json!(d.description),
-                        json!(d.category),
-                        json!(d.treatment),
-                        json!(d.currency),
-                        json!(d.net_amount),
-                        json!(d.vat_amount),
-                        json!(d.recoverable_percent),
-                        json!(t.net_aed),
-                        json!(t.recoverable_vat_aed),
-                        json!(t.total_aed),
+                    let more = cells(&extra, &d.custom_fields);
+                    [
+                        vec![
+                            json!(d.date),
+                            json!(d.supplier_name),
+                            json!(d.supplier_trn),
+                            json!(d.supplier_country),
+                            json!(d.document_number),
+                            json!(d.description),
+                            json!(d.category),
+                            json!(d.treatment),
+                            json!(d.currency),
+                            json!(d.net_amount),
+                            json!(d.vat_amount),
+                            json!(d.recoverable_percent),
+                            json!(t.net_aed),
+                            json!(t.recoverable_vat_aed),
+                            json!(t.total_aed),
+                        ],
+                        more,
                     ]
+                    .concat()
                 }),
             )
         }
@@ -527,16 +564,42 @@ impl CustomerIndex {
     }
 }
 
+/// Columns `cf_<key>` of a spreadsheet row (as the CSV exports write them) become `custom_fields.<key>`.
+fn lift_custom(mut row: Value) -> Value {
+    if let Some(o) = row.as_object_mut() {
+        let keys: Vec<String> = o.keys().filter(|k| k.starts_with("cf_")).cloned().collect();
+        for k in keys {
+            let v = o.remove(&k).unwrap_or_default();
+            if !o.get("custom_fields").is_some_and(Value::is_object) {
+                o.insert("custom_fields".into(), json!({}));
+            }
+            o["custom_fields"][&k[3..]] = v;
+        }
+    }
+    row
+}
+
+/// Checks the custom fields of an imported row like a new record entered by hand.
+async fn import_fields(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    defs: &crate::custom_fields::Defs,
+    record: &str,
+    values: &mut crate::custom_fields::Values,
+) -> AppResult<()> {
+    crate::custom_fields::check_values(st, ctx, defs, record, values, crate::custom_fields::Mode::Create).await
+}
+
 /// Parses, normalises and validates one customer row.
 fn customer_row(row: Value) -> AppResult<CustomerData> {
-    let mut d: CustomerData = serde_json::from_value(row).map_err(|_| AppError::field("_", "invalid"))?;
+    let mut d: CustomerData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     d.normalize();
     d.validate()?;
     Ok(d)
 }
 
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
-    let mut d: ExpenseData = serde_json::from_value(row).map_err(|_| AppError::field("_", "invalid"))?;
+    let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     d.normalize();
     let date = d.validate()?;
     if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
@@ -605,10 +668,15 @@ async fn import_customers(
     ctx.require(Role::Accountant)?;
     too_many(req.rows.len())?;
     let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
+    let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
     let mut valid = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
-        match customer_row(row) {
+        let parsed = match customer_row(row) {
+            Ok(mut d) => import_fields(&st, &ctx, &defs, "customer", &mut d.custom_fields).await.map(|_| d),
+            Err(e) => Err(e),
+        };
+        match parsed {
             Err(e) => report.error("customers", i, e),
             Ok(d) if index.find(&d).is_some() => report.skipped += 1,
             Ok(d) => {
@@ -641,10 +709,17 @@ async fn import_expenses(
     let mut seen: HashSet<(String, String, String)> =
         // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
         expenses::load_range_all(&st, &ctx, None, None).await?.iter().map(|e| expense_key(&e.data)).collect();
+    let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
     let mut valid = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
-        match expense_row(row, &filed) {
+        let parsed = match expense_row(row, &filed) {
+            Ok((mut d, date)) => {
+                import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await.map(|_| (d, date))
+            }
+            Err(e) => Err(e),
+        };
+        match parsed {
             Err(e) => report.error("expenses", i, e),
             Ok((d, date)) => {
                 if seen.insert(expense_key(&d)) {

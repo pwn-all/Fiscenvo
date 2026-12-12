@@ -57,6 +57,20 @@ pub struct Line {
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
+    /// The item's custom fields marked "print", frozen when the document is issued: on the PDF and as PINT AE
+    /// item attributes (IBG-32). Set by the app only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<Attribute>,
+}
+
+/// A custom field printed on a document (docs/CUSTOMIZATION.md): its English and Arabic label and the value.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Attribute {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_ar: Option<String>,
+    pub value: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -103,6 +117,9 @@ pub struct InvoiceInput {
     /// line (eligible goods, how they were bought, no tax invoice showing VAT). Asked on issue; the app cannot
     /// know how the goods were bought.
     pub margin_confirmed: bool,
+    /// Custom fields of sales documents (docs/CUSTOMIZATION.md); never in the PINT AE XML.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl Default for InvoiceInput {
@@ -129,6 +146,7 @@ impl Default for InvoiceInput {
             location_id: None,
             principal_id: None,
             margin_confirmed: false,
+            custom_fields: Default::default(),
         }
     }
 }
@@ -227,6 +245,9 @@ pub struct InvoiceDoc {
     /// The Central Bank publication its exchange rate is (docs/FX-RATES.md); `None`: typed by hand or AED.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fx_source: Option<crate::fx::Source>,
+    /// Its custom fields marked "print", frozen on issue like the buyer (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub printed: Vec<Attribute>,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -780,7 +801,12 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
     Ok(Json(
         all.iter()
             .filter(|s| q.kind.as_deref().is_none_or(|k| k == s.kind))
-            .map(|s| s.summary(s.customer_name(&customers), today))
+            .map(|s| {
+                // The list's optional columns and filters (docs/CUSTOMIZATION.md); summaries elsewhere leave them out.
+                let mut v = s.summary(s.customer_name(&customers), today);
+                v["custom_fields"] = json!(s.doc.input.custom_fields);
+                v
+            })
             .collect(),
     ))
 }
@@ -827,9 +853,29 @@ async fn read(
     Ok(Json(out))
 }
 
-async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input<InvoiceInput>) -> AppResult<Response> {
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut input): Input<InvoiceInput>,
+) -> AppResult<Response> {
+    sales_fields(&st, &ctx, None, &mut input).await?;
     let (s, customer) = insert_draft(&st, &ctx, input).await?;
     Ok((StatusCode::CREATED, Json(s.to_json(Some(&customer)))).into_response())
+}
+
+/// Custom fields of a sales document as people enter them (docs/CUSTOMIZATION.md); a self-billed invoice is
+/// the supplier's document and carries none.
+pub async fn sales_fields(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    input: &mut InvoiceInput,
+) -> AppResult<Vec<String>> {
+    if input.kind == "self_billed" {
+        input.custom_fields.clear();
+        return Ok(Vec::new());
+    }
+    crate::custom_fields::check(st, ctx, "invoice", id, &mut input.custom_fields).await
 }
 
 /// `insert_draft` inside the caller's transaction, returning the new id (a recurring run commits its
@@ -901,6 +947,9 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
     .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": id, "kind": doc.input.kind })).await;
+    if doc.input.kind != "self_billed" {
+        crate::rules::emit(st, ctx.id, "invoice", id, "created", &[], &[]).await;
+    }
     let s = Stored {
         id,
         kind: doc.input.kind.clone(),
@@ -928,6 +977,7 @@ pub async fn update(
     if s.issued() {
         return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
     }
+    let changed = sales_fields(&st, &ctx, Some(id), &mut input).await?;
     if input.kind != s.kind {
         return Err(AppError::field("kind", "invalid"));
     }
@@ -938,6 +988,9 @@ pub async fn update(
     s.doc.fx_source = fx_source;
     save(&st, &ctx, &mut s).await?;
     ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
+    if s.kind != "self_billed" {
+        crate::rules::emit(&st, ctx.id, "invoice", id, "updated", &changed, &[]).await;
+    }
     Ok(Json(s.to_json(Some(&customer))))
 }
 
@@ -1032,6 +1085,9 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.doc.seller = Some(Box::new(seller));
     s.doc.customer = Some(customer);
     s.doc.principal = principal;
+    if s.kind != "self_billed" {
+        crate::custom_fields::freeze(st, ctx, &mut s.doc).await?;
+    }
     pint_ae::check(&s.doc)?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the

@@ -411,7 +411,10 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "hooks"
                 || first == "pos"
                 || tail == "marketplaces/import"))
-        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"));
+        || ((*method == Method::PUT || *method == Method::PATCH) && (SETTINGS.contains(&first) || last == "settings"))
+        // Custom field definitions are a setting; automation rules email customers and call webhooks.
+        || (*method == Method::PUT && tail == "custom-fields")
+        || (first == "automation-rules" && !read);
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
         Scope::Write if critical => Err(insufficient(t.scope)),
@@ -1354,6 +1357,11 @@ mod tests {
             assert!(ok(Scope::Full, m, &p(tail)), "{tail}");
         }
         assert!(ok(Scope::Write, Method::GET, &p("/inbox")), "reading the inbox status stays allowed");
+        assert!(!ok(Scope::Write, Method::PUT, &p("/custom-fields")), "field definitions are a setting");
+        assert!(ok(Scope::Write, Method::PUT, &p("/custom-fields/values/customer/x")), "values are record data");
+        assert!(!ok(Scope::Write, Method::POST, &p("/automation-rules")), "rules act on their own");
+        assert!(ok(Scope::Full, Method::PUT, &p("/automation-rules/x")));
+        assert!(ok(Scope::Read, Method::GET, &p("/automation-rules")));
         assert!(ok(Scope::Write, Method::POST, &p("/invoices/x/payment-link")));
         assert!(!ok(Scope::Full, Method::POST, &p("/members/x/regrant")));
         assert!(!ok(Scope::Full, Method::GET, &p("/tokens")));

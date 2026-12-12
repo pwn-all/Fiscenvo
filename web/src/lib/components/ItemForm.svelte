@@ -13,6 +13,7 @@
 	import Picker from './Picker.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 
 	let {
 		cid,
@@ -45,7 +46,8 @@
 			excise: s.excise,
 			archived: s.archived,
 			category: s.category,
-			barcode: s.barcode
+			barcode: s.barcode,
+			custom_fields: { ...s.custom_fields }
 		};
 	};
 	let d = $state<ItemData>(initial());
@@ -270,6 +272,8 @@
 			</fieldset>
 		{/if}
 	{/if}
+
+	<CustomFields {cid} record="item" bind:values={d.custom_fields} {errors} fresh={!item} idp="it-cf" />
 
 	<div class="row between">
 		{#if item}

@@ -14,6 +14,7 @@ import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, in
 import { byCode, cardDue, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, quickCash, receiptNumber, sameAmount, shelfPrice, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
+import { customColumns, display, passes, pruneValues, type FieldDef } from './custom.ts';
 import { readFileSync } from 'node:fs';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
@@ -1049,4 +1050,20 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.equal(seesAll(levels({ payroll: 'none' }), true), false, 'an admin without payroll');
 	assert.equal(seesAll(levels({ payroll: 'none', sales: 'none' }), false), false);
 	assert.equal(seesAll(levels({ settings: 'view' }), true), true, 'a view of settings is enough to read');
+});
+
+test('custom fields: list filters, import columns, display and pruning', () => {
+	const f = (key: string, type: FieldDef['type'], extra: Partial<FieldDef> = {}): FieldDef => ({
+		key, record: 'customer', label: key, type, options: [], required: false, print: false, list: true, ...extra
+	});
+	const defs = [f('tier', 'choice', { options: ['Gold', 'Silver'], label: 'Tier', label_ar: 'الفئة' }), f('vip', 'yes_no'), f('tags', 'multi_choice', { options: ['VIP', 'Export'] })];
+	assert.equal(passes({ tier: 'Gold', vip: true, tags: ['VIP'] }, { tier: 'Gold', vip: 'yes', tags: 'VIP' }), true);
+	assert.equal(passes({ tier: 'Gold' }, { vip: 'no' }), true, 'unset yes/no is no');
+	assert.equal(passes({ tier: 'Silver' }, { tier: 'Gold' }), false);
+	assert.equal(passes(undefined, { tier: '' }), true);
+	assert.deepEqual(customColumns(['Name', 'cf_vip', ' tier ', 'الفئة'], defs, 'customer'), [{ index: 2, key: 'tier' }, { index: 1, key: 'vip' }]);
+	assert.deepEqual(customColumns(['cf_tier'], defs, 'item'), [], 'other record types');
+	assert.equal(display(defs[1]!, true, (b) => (b ? 'Yes' : 'No')), 'Yes');
+	assert.equal(display(defs[2]!, ['VIP', 'Export'], () => ''), 'VIP, Export');
+	assert.deepEqual(pruneValues(defs, 'customer', { tier: 'Gold', gone: 1, vip: '', tags: [] }), { tier: 'Gold' });
 });

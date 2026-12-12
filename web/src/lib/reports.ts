@@ -1,6 +1,6 @@
 // Custom reports and management packs (docs/REPORTS.md). The server owns the allow-list of sources and
 // fields (`GET /custom-reports/sources`); this file only types it and labels values.
-import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
+import { i18n, intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 import { date, monthLabel, num } from '#lib/format.ts';
 
 export type Kind = 'text' | 'date' | 'money' | 'amount' | 'number' | 'id';
@@ -69,7 +69,15 @@ export function starter(src: SourceInfo): ReportDef {
 	return { name: '', source: src.key, columns, filters: emptyFilters(), group_by: null, aggregates: [], sort: null, chart: null };
 }
 
-export const fieldLabel = (key: string) => tc('rb.f', key);
+/** Custom fields' labels by `cf.<key>` (docs/CUSTOMIZATION.md), registered when the builder loads. */
+const customLabels = new Map<string, { label: string; label_ar?: string | null }>();
+export function rememberCustom(fields: { key: string; label: string; label_ar?: string | null }[]) {
+	for (const f of fields) customLabels.set(`cf.${f.key}`, f);
+}
+export const fieldLabel = (key: string) => {
+	const f = customLabels.get(key);
+	return f ? (i18n.locale === 'ar' && f.label_ar ? f.label_ar : f.label) : tc('rb.f', key);
+};
 
 export function columnLabel(c: Column): string {
 	if (!c.func) return c.field === 'month' || c.field === 'quarter' ? tc('rb.group', c.field) : fieldLabel(c.field);

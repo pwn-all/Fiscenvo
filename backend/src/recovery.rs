@@ -759,6 +759,7 @@ mod tests {
             gtin: None,
             project_id: None,
             purchase_price: purchase_price.map(d),
+            attributes: Vec::new(),
         };
         Stored {
             id: uuid::Uuid::now_v7(),

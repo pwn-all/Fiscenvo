@@ -14,6 +14,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -214,6 +215,7 @@
 				<PoForm {cid} order={po} onsaved={(x) => (po = x)} />
 			{/key}
 		{:else}
+			{#key po.updated_at}<div class="cf"><CustomValues {cid} object="purchase_order" id={po.id} values={po.custom_fields} editable={canWrite()} /></div>{/key}
 			<div class="layout">
 				<section class="card stack">
 					<div class="grid c2 facts">
@@ -344,6 +346,9 @@
 </Modal>
 
 <style>
+	.cf:not(:empty) {
+		margin-block-end: var(--s2);
+	}
 	.layout {
 		display: grid;
 		gap: var(--s3);

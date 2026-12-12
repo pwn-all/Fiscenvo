@@ -19,6 +19,7 @@
 	import CallPanel from '#lib/components/CallPanel.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import History from '#lib/components/History.svelte';
+	import CustomValues from '#lib/components/CustomValues.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
 
 	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls' | 'portal';
@@ -203,6 +204,8 @@
 				<a href="/c/{cid}/invoices/{o.invoice_id}">{t('cust.overpaid', { amount: money(o.amount, o.currency), number: o.number ?? '' })}</a>
 			</p>
 		{/each}
+
+		{#key customer.updated_at}<div class="cf"><CustomValues {cid} object="customer" id={customer.id} values={customer.custom_fields} /></div>{/key}
 
 		<div class="tabs seg" role="tablist" aria-label={customer.name}>
 			{#each TABS.filter((x) => x !== 'portal' || canWrite()) as x (x)}
@@ -422,6 +425,9 @@
 {/if}
 
 <style>
+	.cf:not(:empty) {
+		margin-block-end: var(--s2);
+	}
 	.back {
 		display: inline-flex;
 		align-items: center;

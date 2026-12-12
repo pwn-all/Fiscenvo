@@ -23,6 +23,7 @@
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Picker from './Picker.svelte';
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
@@ -51,7 +52,7 @@
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
 	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'debit_note' | 'project_id' | 'customs_release';
-	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey>]: string }>;
+	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
 		supplier_name: expense?.supplier_name ?? '',
@@ -77,6 +78,8 @@
 		Object.entries(p ?? {}).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k]) => k);
 	const prefilled = () => Object.fromEntries(filledFrom(prefill).map((k) => [k, String(prefill![k as keyof ExpenseInput])]));
 	let x = $state<Form>({ ...initial(), ...prefilled() });
+	// svelte-ignore state_referenced_locally
+	let custom = $state<Record<string, unknown>>({ ...(expense?.custom_fields ?? prefill?.custom_fields ?? {}) });
 	// Read once, like `initial()`: the parent remounts the form per expense.
 	const initialMore = () => ({
 		period: !!expense?.service_start,
@@ -315,7 +318,8 @@
 			attribution: x.attribution as ExpenseInput['attribution'],
 			customs: x.treatment === 'import_goods' ? (x.customs as ExpenseInput['customs']) : undefined,
 			customs_release: release,
-			project_id: more.project_id || null
+			project_id: more.project_id || null,
+			custom_fields: custom
 		};
 		busy = true;
 		error = '';
@@ -592,6 +596,8 @@
 
 		<div class:ai={ai('notes')}><Field id="ex-notes" label={t('exp.notes')} type="textarea" rows={2} bind:value={x.notes} optional error={errors.notes} /></div>
 	</fieldset>
+
+	{#if !readOnly}<CustomFields {cid} record="purchase" bind:values={custom} {errors} fresh={!expense} idp="ex-cf" />{/if}
 
 	<div class="row between">
 		{#if ondelete && !readOnly}<button type="button" class="btn danger" onclick={ondelete}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}

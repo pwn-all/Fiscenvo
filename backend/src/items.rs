@@ -74,6 +74,9 @@ pub struct ItemData {
     pub category: Option<String>,
     /// What a scanner reads (EAN/UPC or the shop's own code); the point of sale finds items by it or the SKU.
     pub barcode: Option<String>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 /// A reorder point at one location (docs/ITEMS.md "Reorder points").
@@ -110,6 +113,7 @@ impl Default for ItemData {
             archived: false,
             category: None,
             barcode: None,
+            custom_fields: Default::default(),
         }
     }
 }
@@ -260,9 +264,17 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     let mut errors = Vec::new();
     let mut list = list;
     let prefix = list.len() > 1;
+    let fields = crate::custom_fields::load(st, ctx).await?;
     for (i, d) in list.iter_mut().enumerate() {
         d.normalize();
-        for (field, code) in d.errors() {
+        let mut found = d.errors();
+        let mode = crate::custom_fields::Mode::Create;
+        match crate::custom_fields::check_values(st, ctx, &fields, "item", &mut d.custom_fields, mode).await {
+            Err(AppError::Validation(v)) => found.extend(v),
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        for (field, code) in found {
             errors.push((if prefix { format!("items.{i}.{field}") } else { field }, code));
         }
     }
@@ -285,6 +297,9 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     }
     tx.commit().await?;
     ctx.audit(&st.db, "item.created", json!({ "item_ids": out.iter().map(|i| i.id).collect::<Vec<_>>() })).await;
+    for i in &out {
+        crate::rules::emit(st, ctx.id, "item", i.id, "created", &[], &[]).await;
+    }
     Ok(out)
 }
 
@@ -1183,6 +1198,7 @@ async fn update(
     let mut data = body.data;
     data.normalize();
     data.validate()?;
+    let changed = crate::custom_fields::check(&st, &ctx, "item", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
     ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
@@ -1205,6 +1221,7 @@ async fn update(
     })?;
     tx.commit().await?;
     ctx.audit(&st.db, "item.updated", json!({ "item_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "item", id, "updated", &changed, &[]).await;
     Ok(Json(detail(&st, &ctx, id).await?))
 }
 

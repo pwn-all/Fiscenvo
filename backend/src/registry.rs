@@ -73,6 +73,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crm::TOOLS,
     contracts::TOOLS,
     crate::fx::TOOLS,
+    crate::custom_fields::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -149,6 +150,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(crate::fx::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::custom_fields::call(st, ctx, name, input)).await {
         return r;
     }
     Ok((json!({ "error": "unknown tool" }), None))
@@ -247,6 +251,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::pos::ROTATED,
     crate::marketplaces::ROTATED,
     crate::fx::ROTATED,
+    crate::custom_fields::ROTATED,
+    crate::rules::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -289,7 +295,7 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
 }
 
 /// Due work that needs the company key: recurring invoices, reminders, bank rules, plugin jobs,
-/// customer portals, management packs.
+/// customer portals, automation rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({
         "sales": sales::automate(st, ctx).await?,
@@ -300,6 +306,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "plugins": crate::plugins::jobs::run_due(st, Some(ctx.id)).await?,
         // Customer portals show the books as the steps above left them (payments synced, invoices issued).
         "portal": crate::portal::automate(st, ctx).await?,
+        // Automation rules act on the records as the steps above left them (invoices issued, payments synced).
+        "rules": crate::rules::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))
@@ -366,6 +374,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::pos::routes())
         .merge(crate::marketplaces::routes())
         .merge(crate::fx::routes())
+        .merge(crate::custom_fields::routes())
+        .merge(crate::rules::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

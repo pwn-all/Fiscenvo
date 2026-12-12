@@ -30,7 +30,7 @@ use crate::calc::{self, Totals};
 use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
 use crate::customers::{self, Customer};
 use crate::error::{AppError, AppResult};
-use crate::invoices::{self, InvoiceInput, Stored};
+use crate::invoices::{self, Attribute, InvoiceInput, Stored};
 use crate::mail::Outgoing;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
@@ -317,7 +317,8 @@ async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: Invoice
 
 pub async fn insert_quote(st: &AppState, ctx: &CompanyCtx, input: InvoiceInput) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let input = checked_quote_input(st, ctx, input).await?;
+    let mut input = checked_quote_input(st, ctx, input).await?;
+    crate::custom_fields::check(st, ctx, "quote", None, &mut input.custom_fields).await?;
     let id = Uuid::now_v7();
     let doc = QuoteDoc { input, created_by: Some(ctx.auth.user_id), ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
@@ -396,9 +397,11 @@ async fn update_quote(
         return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
     }
     q.doc.input = checked_quote_input(&st, &ctx, input).await?;
+    let changed = crate::custom_fields::check(&st, &ctx, "quote", Some(id), &mut q.doc.input.custom_fields).await?;
     q.doc.customer = None; // re-frozen on the next send
     save_quote(&st, &ctx, &mut q).await?;
     ctx.audit(&st.db, "quote.updated", json!({ "quote_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "quote", id, "updated", &changed, &[]).await;
     Ok(Json(quote_json(&st, &ctx, &q).await?))
 }
 
@@ -438,9 +441,13 @@ async fn set_quote_status(
         "declined" => q.doc.declined_at = Some(now()),
         _ => {}
     }
+    let accepted = req.status == "accepted" && q.status != "accepted";
     q.status = req.status;
     save_quote(&st, &ctx, &mut q).await?;
     ctx.audit(&st.db, "quote.status", json!({ "quote_id": id, "status": q.status })).await;
+    if accepted {
+        crate::rules::emit(&st, ctx.id, "quote", id, "accepted", &[], &[]).await;
+    }
     Ok(Json(quote_json(&st, &ctx, &q).await?))
 }
 
@@ -572,6 +579,13 @@ fn us_as_buyer(p: &CompanyProfile) -> Customer {
 /// The printable form of an invoice or credit note (drafts too, for the download button).
 pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<pdf::Doc> {
     let totals = s.doc.totals();
+    // An issued document prints what was frozen on issue; a draft, its fields as they are now.
+    let fields = if s.issued() || s.kind == "self_billed" {
+        s.doc.printed.clone()
+    } else {
+        let defs = crate::custom_fields::load(st, ctx).await?;
+        crate::custom_fields::printed(st, ctx, &defs, "sales", &s.doc.input.custom_fields).await
+    };
     let seller = match s.doc.seller.clone() {
         Some(p) => *p,
         None => ctx.profile(&st.db).await?,
@@ -614,10 +628,11 @@ pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -
             buyer.as_ref().is_some_and(|c| crate::pint_ae::consumer(&s.doc.input, &c.data))
         },
         buyer,
+        fields,
     })
 }
 
-fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>) -> pdf::Doc {
+fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>, fields: Vec<Attribute>) -> pdf::Doc {
     pdf::Doc {
         kind: "quote".into(),
         draft: false,
@@ -631,6 +646,7 @@ fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>) -> pdf:
         uuid: None,
         simplified: false,
         principal: None,
+        fields,
     }
 }
 
@@ -640,13 +656,16 @@ async fn quote_print(st: &AppState, ctx: &CompanyCtx, q: &Quote) -> AppResult<pd
         (None, Some(c)) => customers::load(&st.db, ctx, c).await.ok(),
         _ => None,
     };
-    Ok(quote_doc(q, ctx.profile(&st.db).await?, buyer))
+    let defs = crate::custom_fields::load(st, ctx).await?;
+    let fields = crate::custom_fields::printed(st, ctx, &defs, "sales", &q.doc.input.custom_fields).await;
+    Ok(quote_doc(q, ctx.profile(&st.db).await?, buyer, fields))
 }
 
 /// Every quote that left draft, for the customer portal: its customer, id, row and printable form.
 pub(crate) async fn portal_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid, Value, pdf::Doc)>> {
     let (seller, customers, today) =
         (ctx.profile(&st.db).await?, invoices::customer_map(st, ctx).await?, invoices::today());
+    let defs = crate::custom_fields::load(st, ctx).await?;
     let mut out = Vec::new();
     for q in load_quotes(st, ctx).await? {
         let Some(c) = q.doc.input.customer_id.filter(|_| q.status != "draft") else { continue };
@@ -657,7 +676,8 @@ pub(crate) async fn portal_quotes(st: &AppState, ctx: &CompanyCtx) -> AppResult<
             "version": rfc3339(q.updated_at),
         });
         let buyer = q.doc.customer.clone().or_else(|| customers.get(&c).cloned());
-        out.push((c, q.id, row, quote_doc(&q, seller.clone(), buyer)));
+        let fields = crate::custom_fields::printed(st, ctx, &defs, "sales", &q.doc.input.custom_fields).await;
+        out.push((c, q.id, row, quote_doc(&q, seller.clone(), buyer, fields)));
     }
     Ok(out)
 }
@@ -693,7 +713,8 @@ pub(crate) async fn apply_portal_answers(st: &AppState, ctx: &CompanyCtx) -> App
         .await?;
         let mut q = decode_quote(ctx, &row)?;
         let at = Some(rfc3339(r.get("created_at")));
-        if r.get::<String, _>("decision") == "accepted" {
+        let accepted = r.get::<String, _>("decision") == "accepted";
+        if accepted {
             q.doc.accepted_at = at;
         } else {
             q.doc.declined_at = at;
@@ -705,6 +726,9 @@ pub(crate) async fn apply_portal_answers(st: &AppState, ctx: &CompanyCtx) -> App
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if accepted {
+            crate::rules::emit(st, ctx.id, "quote", q.id, "accepted", &[], &[]).await;
+        }
         applied += 1;
     }
     Ok(applied)
@@ -748,7 +772,16 @@ async fn quote_pdf(
 /// sale's purchase prices and margin VAT (Executive Regulation Art. 29(7): the buyer is shown no VAT).
 fn for_customer(mut json: Value) -> Value {
     let o = json.as_object_mut().expect("document is an object");
-    for k in ["created_by", "online_refunds", "expense_id", "imported_cutover", "location_id", "margin_confirmed"] {
+    // Custom fields are the company's own notes; only those printed (`printed`, line `attributes`) are the customer's.
+    for k in [
+        "created_by",
+        "online_refunds",
+        "expense_id",
+        "imported_cutover",
+        "location_id",
+        "margin_confirmed",
+        "custom_fields",
+    ] {
         o.remove(k);
     }
     for line in o.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
@@ -768,6 +801,7 @@ fn for_customer(mut json: Value) -> Value {
         if let Some(p) = o.get_mut(party).and_then(Value::as_object_mut) {
             p.remove("notes");
             p.remove("self_billing_agreed");
+            p.remove("custom_fields");
         }
     }
     let pay =
@@ -816,7 +850,12 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 kind,
                 id,
                 number: q.number.clone(),
-                json: for_customer(q.to_json(customer.as_ref(), invoices::today())),
+                // What its PDF prints of the custom fields, as an issued invoice carries it (`printed`).
+                json: {
+                    let mut j = for_customer(q.to_json(customer.as_ref(), invoices::today()));
+                    j["printed"] = json!(print.fields);
+                    j
+                },
                 seller: print.seller.clone(),
                 customer_email: customer.and_then(|c| c.data.email),
                 currency: q.doc.input.currency.clone(),
@@ -1607,6 +1646,8 @@ async fn checked_recurring(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData
     d.template.supply_date = None;
     invoices::normalize(&mut d.template);
     invoices::validate(&d.template)?;
+    // The invoices it makes carry the template's custom fields: checked as an invoice's.
+    invoices::sales_fields(st, ctx, None, &mut d.template).await?;
     let customer = customers::load(&st.db, ctx, d.template.customer_id.unwrap())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
@@ -2505,6 +2546,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 mod tests {
     use super::*;
     use time::macros::date;
+
+    #[test]
+    fn customers_see_printed_fields_only() {
+        let doc = json!({ "custom_fields": { "internal": "x" }, "printed": [{ "name": "PO", "value": "1" }],
+            "customer": { "name": "Oasis", "custom_fields": { "tier": "Gold" } },
+            "lines": [{ "description": "Desk", "attributes": [{ "name": "Colour", "value": "Red" }] }] });
+        let shown = for_customer(doc);
+        assert!(shown.get("custom_fields").is_none() && shown["customer"].get("custom_fields").is_none());
+        assert_eq!(
+            (shown["printed"][0]["value"].as_str(), shown["lines"][0]["attributes"][0]["value"].as_str()),
+            (Some("1"), Some("Red"))
+        );
+    }
 
     fn schedule(freq: &str, start: &str) -> RecurringData {
         RecurringData { frequency: freq.into(), start_date: start.into(), ..Default::default() }

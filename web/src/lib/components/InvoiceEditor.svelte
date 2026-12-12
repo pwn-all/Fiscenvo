@@ -28,6 +28,7 @@
 	import Modal from './Modal.svelte';
 	import CustomerForm from './CustomerForm.svelte';
 	import Icon from './Icon.svelte';
+	import CustomFields from './CustomFields.svelte';
 	import type { Item } from '#lib/items.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import type { ProjectList } from '#lib/projects.ts';
@@ -65,10 +66,10 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed'
+				'margin_confirmed', 'custom_fields'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
-			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as InvoiceInput;
+			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
 		}
 		const issue = today();
 		const terms = app.company?.profile.payment_terms_days ?? 30;
@@ -82,7 +83,8 @@
 			// We pay a self-billed invoice: a credit transfer would need the supplier's IBAN (ibr-192-ae).
 			payment_means: kind === 'self_billed' ? '42' : '30',
 			credit_note: kind === 'credit_note' ? { reason_code: 'DL8.61.1.C' } : undefined,
-			lines: [emptyLine()]
+			lines: [emptyLine()],
+			custom_fields: {}
 		};
 	}
 
@@ -275,7 +277,9 @@
 				gtin: opt(l.gtin),
 				purchase_price: l.tax_category === 'N' ? opt(l.purchase_price) : undefined
 			})),
-			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined
+			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined,
+			// A self-billed invoice is the supplier's document: the company's sales fields are not on it.
+			custom_fields: inv.kind === 'self_billed' ? {} : inv.custom_fields
 		};
 	}
 
@@ -558,6 +562,10 @@
 				<button type="button" class="btn" onclick={() => inv.lines.push(emptyLine(flags[MARGIN]))}><Icon name="plus" size={18} />{t('ed.add_line')}</button>
 			</div>
 		</section>
+
+		{#if inv.kind !== 'self_billed'}
+			<section class="card"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
+		{/if}
 
 		<details class="card more">
 			<summary class="strong">{t('ed.more_options')}</summary>

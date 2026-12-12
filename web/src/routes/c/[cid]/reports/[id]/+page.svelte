@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { loadFields } from '#lib/custom.ts';
 	// Custom report builder and viewer (docs/REPORTS.md): data, filters, grouping and totals, sorting and a
 	// chart, with a live preview the server computes. Viewers see the saved result only.
 	import { untrack } from 'svelte';
@@ -18,6 +19,7 @@
 		emptyFilters,
 		FILTERS,
 		fieldLabel,
+		rememberCustom,
 		outputKeys,
 		starter,
 		valueLabel,
@@ -82,6 +84,7 @@
 				get<Account[]>(`/api/companies/${c}/ledger/accounts`).catch(() => [] as Account[])
 			]);
 			[meta, customers, accounts] = [m, cs, as];
+			rememberCustom(await loadFields(c).catch(() => []));
 			def = rid === 'new' ? starter(m.sources[0]!) : fromServer(await get<SavedReport>(`/api/companies/${c}/custom-reports/${rid}`));
 			saved = rid === 'new' ? '' : JSON.stringify(def);
 			currencyText = def.filters.currency.join(', ');

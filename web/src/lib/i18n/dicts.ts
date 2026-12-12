@@ -54,6 +54,7 @@ import * as backup from './modules/backup.ts';
 import * as vatrecovery from './modules/vatrecovery.ts';
 import * as local from './modules/local.ts';
 import * as fx from './modules/fx.ts';
+import * as customize from './modules/customize.ts';
 
 export const en = {
 	...coreEn,
@@ -108,6 +109,7 @@ export const en = {
 	...backup.en,
 	...vatrecovery.en,
 	...fx.en,
+	...customize.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -167,4 +169,5 @@ export const ar: Record<Key, string> = {
 	...backup.ar,
 	...vatrecovery.ar,
 	...fx.ar,
+	...customize.ar,
 };

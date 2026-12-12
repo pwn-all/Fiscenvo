@@ -73,6 +73,9 @@ pub struct ProjectData {
     /// Exemption reason of an exempt (`E`) project's lines (`invoices::EXEMPTION_CODES`).
     pub exemption_code: Option<String>,
     pub members: Vec<MemberRate>,
+    /// Custom fields (docs/CUSTOMIZATION.md).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_fields: crate::custom_fields::Values,
 }
 
 impl Default for ProjectData {
@@ -94,6 +97,7 @@ impl Default for ProjectData {
             tax_category: "S".into(),
             exemption_code: None,
             members: Vec::new(),
+            custom_fields: Default::default(),
         }
     }
 }
@@ -420,6 +424,7 @@ pub async fn insert_project(st: &AppState, ctx: &CompanyCtx, mut data: ProjectDa
     data.normalize();
     data.validate()?;
     check_links(st, ctx, &data).await?;
+    crate::custom_fields::check(st, ctx, "project", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let now: OffsetDateTime =
@@ -431,6 +436,7 @@ pub async fn insert_project(st: &AppState, ctx: &CompanyCtx, mut data: ProjectDa
             .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "project.created", json!({ "project_id": id })).await;
+    crate::rules::emit(st, ctx.id, "project", id, "created", &[], &[]).await;
     Ok(Project { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 
@@ -1211,6 +1217,7 @@ async fn update(
     data.normalize();
     data.validate()?;
     check_links(&st, &ctx, &data).await?;
+    let changed = crate::custom_fields::check(&st, &ctx, "project", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE projects SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING id")
         .bind(id)
@@ -1221,6 +1228,7 @@ async fn update(
         .ok_or_else(AppError::not_found)?;
     tx.commit().await?;
     ctx.audit(&st.db, "project.updated", json!({ "project_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "project", id, "updated", &changed, &[]).await;
     Ok(Json(detail(&st, &ctx, id).await?))
 }
 

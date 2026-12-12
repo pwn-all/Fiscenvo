@@ -25,6 +25,8 @@ export type ProjectData = {
 	/** Exemption reason of an exempt (E) project. */
 	exemption_code?: string | null;
 	members: MemberRate[];
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 export type Figures = {
 	hours: string;
@@ -87,7 +89,8 @@ export const emptyProject = (vatRegistered: boolean): ProjectData => ({
 	billing: 'project_rate',
 	currency: 'AED',
 	tax_category: vatRegistered ? 'S' : 'O',
-	members: []
+	members: [],
+	custom_fields: {}
 });
 
 /** "1.5", "1,5", "1:30" or "90m" → minutes; null when not a duration. */

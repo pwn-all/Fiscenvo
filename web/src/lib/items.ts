@@ -29,6 +29,8 @@ export type ItemData = {
 	category?: string;
 	/** What a scanner reads (EAN/UPC or the shop's own code). */
 	barcode?: string;
+	/** Custom fields (docs/CUSTOMIZATION.md). */
+	custom_fields?: Record<string, unknown>;
 };
 /** `locations`: units per location id; `in_transit`: sent on a transfer, not received yet. */
 export type Stock = { on_hand: string; average: string; value: string; low: boolean; locations: Record<string, string>; in_transit: string };
@@ -64,6 +66,7 @@ export const emptyItem = (vatRegistered: boolean): ItemData => ({
 	currency: 'AED',
 	tax_category: vatRegistered ? 'S' : 'O',
 	track_stock: false,
+	custom_fields: {},
 	archived: false
 });
 

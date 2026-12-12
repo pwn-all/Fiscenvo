@@ -10,6 +10,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import CustomFields from '#lib/components/CustomFields.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PayrollImport from '#lib/components/PayrollImport.svelte';
 
@@ -164,14 +165,15 @@
 		basic: '',
 		housing: '0',
 		transport: '0',
-		other_allowances: '0'
+		other_allowances: '0',
+		custom_fields: {}
 	});
 	let emp = $state<EmployeeInput & { id?: string }>(blank());
 	let empOpen = $state(false);
 	let empErrors = $state<Record<string, string>>({});
 
 	function editEmployee(e: Employee | null) {
-		emp = e ? { ...e } : blank();
+		emp = e ? { ...e, custom_fields: { ...e.custom_fields } } : blank();
 		empErrors = {};
 		empOpen = true;
 	}
@@ -511,6 +513,7 @@
 			<Field id="emp-iban" label={t('prl.f_iban')} bind:value={emp.iban} dir="ltr" error={empErrors.iban} />
 		</div>
 		<Field id="emp-notes" label={t('prl.f_notes')} type="textarea" bind:value={emp.notes} optional error={empErrors.notes} />
+		<CustomFields {cid} record="employee" bind:values={emp.custom_fields} errors={empErrors} fresh={!emp.id} idp="emp-cf" />
 		<div class="row between">
 			{#if emp.id}<button type="button" class="btn ghost danger" onclick={deleteEmployee}><Icon name="trash" size={18} />{t('common.delete')}</button>{:else}<span></span>{/if}
 			<span class="row">

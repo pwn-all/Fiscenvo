@@ -43,9 +43,11 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
+| Custom fields and automation rules | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), plus the company's due plugin jobs (each with its plugin's own background grant;
+reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), automation rules
+(`rules: {ran, failed, skipped}`, [CUSTOMIZATION.md](CUSTOMIZATION.md#when-rules-run)), plus the company's due plugin jobs (each with its plugin's own background grant;
 the answer's `plugins` counts those run, not those deferred behind a busy plugin) and management packs (`packs: {sent, failed}`, [REPORTS.md](REPORTS.md)). The app calls it when a member opens it; an API token with the full scope can
 call it from a scheduler (it issues and emails due invoices). The server never holds a company key on its own, except for companies with linked messenger
 chats ([MESSENGERS.md](MESSENGERS.md)), the autonomous assistant on ([OUTREACH.md](OUTREACH.md)) or a
@@ -314,7 +316,9 @@ for an accountant's or a viewer's `payroll` also `totals`.
   refused to a restricted member.
 - Areas of note: the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
-  `/report-packs` need every area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
+  `/report-packs` need every area; `GET /custom-fields` is open to every member (the forms of every area
+read it), its `PUT` and `/automation-rules` are the `settings` area, `/custom-fields/values/:object/:id`
+the object's area; `/customers/:id/timeline` needs `crm` and `sales`; `/history/:kind/:id`
   the kind's area; `/projects` needs `projects`, `sales` and `purchases` (`/projects/:id/invoice` `sales`,
   `projects`, `purchases`), time entries, the timer and the timesheet `projects` only. `GET /members` (the
   names for pickers) stays readable, as `{user_id, name}` only without the `team` area; invitations,
@@ -406,6 +410,11 @@ Field errors use these codes: `required`, `too_short`, `too_long`, `invalid`, `i
 
 `GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id`.
 
+Every record people edit (customers, items, invoices, credit notes, quotes, expenses, purchase orders,
+projects, deals, employees) carries `custom_fields`, its values of the company's custom fields
+([CUSTOMIZATION.md](CUSTOMIZATION.md)); an issued invoice changes them through
+`PUT /custom-fields/values/invoice/:id`.
+
 `PUT` takes the customer as read, with its `updated_at`: if the customer changed since, nothing is saved
 and the answer is `409 customer_changed` (reload and retry). Without `updated_at` the last write wins (both
 versions are kept in the history). Items (`PUT /items/:id`, `409 item_changed`) and expenses
@@ -427,6 +436,8 @@ type Customer = {
   notes?: string;
   self_billing_agreed?: string;    // YYYY-MM-DD: the written self-billing agreement with this supplier (needs trn,
                                    // 422 trn: required); self-billed invoices need it (E-INVOICING.md "Self-billing")
+  custom_fields?: Record<string, string | boolean | string[]>; // the company's custom fields (CUSTOMIZATION.md),
+                                   // checked on save: 422 custom_fields.<key>: invalid | required | invalid_choice | …
 };
 ```
 
