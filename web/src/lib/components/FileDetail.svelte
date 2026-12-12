@@ -220,7 +220,8 @@
 			toastError(e);
 		}
 	}
-	async function copy(url: string) {
+	async function copy(url: string | null) {
+		if (!url) return;
 		await navigator.clipboard.writeText(url);
 		toast(t('fl.copied'));
 	}
@@ -293,7 +294,7 @@
 				<section class="panel stack">
 					<h3>{t('fl.sign')}</h3>
 					{#if signed}
-						<LinkReady url={signed.url} emailed={signSend ? signed.emailed : undefined} email={signed.email} />
+						<LinkReady url={signed.url ?? ''} emailed={signSend ? signed.emailed : undefined} email={signed.email} />
 					{:else}
 						<p class="small muted">{t('fl.sign_intro')}</p>
 						<p class="small law">{t('fl.sign_law')}</p>
@@ -402,7 +403,7 @@
 									</span>
 								</span>
 								{#if st === 'open'}
-									<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>
+									{#if l.url}<button class="btn sm icon ghost" aria-label={t('fl.copy')} onclick={() => copy(l.url)}><Icon name="copy" size={16} /></button>{/if}
 									{#if f.can_write}<button class="btn sm ghost" onclick={() => revoke(l)}>{t('fl.revoke')}</button>{/if}
 								{/if}
 							</li>

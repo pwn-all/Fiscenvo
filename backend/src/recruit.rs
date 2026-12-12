@@ -181,15 +181,21 @@ struct Application {
 // ---------------------------------------------------------------------------
 
 /// PDF names that run code or carry other files when the document is opened. Matched as name tokens
-/// (followed by a delimiter), so a random byte run inside a compressed stream rarely trips them.
+/// (followed by a PDF delimiter or whitespace, ISO 32000-1 7.2.2, or the end), so a random byte run inside a
+/// compressed stream rarely trips them. The one check of every PDF that arrives from outside and is opened in
+/// the browser: careers CVs, employees' own documents (people.rs), supplier invoices (supplier_portal.rs).
 // shortcut: names inside compressed object streams or written with #-escapes are not seen, and nothing is
 // virus-scanned; plug in a scanner (ClamAV) when the hosting has one.
 pub fn pdf_active(bytes: &[u8]) -> bool {
     const NAMES: [&[u8]; 7] =
         [b"/JavaScript", b"/JS", b"/Launch", b"/EmbeddedFile", b"/EmbeddedFiles", b"/RichMedia", b"/XFA"];
-    NAMES
-        .iter()
-        .any(|n| bytes.windows(n.len() + 1).any(|w| w.starts_with(n) && b" \t\r\n\x0c/<[(>".contains(&w[n.len()])))
+    const END: &[u8] = b"\x00 \t\r\n\x0c()<>[]{}/%";
+    NAMES.iter().any(|n| {
+        bytes
+            .windows(n.len())
+            .enumerate()
+            .any(|(i, w)| w == *n && bytes.get(i + n.len()).is_none_or(|b| END.contains(b)))
+    })
 }
 
 /// A CV from a data URL: PDF, PNG, JPEG or WebP by its first bytes (never by its name), at most 3 MB, and no
@@ -260,13 +266,16 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Applicant> {
     })
 }
 
-/// Opens the applications that arrived sealed to the careers key since a member last looked.
+/// Opens the applications that arrived sealed to the careers key since a member last looked, a few at a time:
+/// each holds a CV of up to 3 MB, and a busy careers page can collect hundreds before anyone looks.
 async fn open_pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
-    let rows = sqlx::query("SELECT id, sealed FROM applicants WHERE company_id = $1 AND sealed IS NOT NULL")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
-    if rows.is_empty() {
+    const BATCH: i64 = 10;
+    let pending: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM applicants WHERE company_id = $1 AND sealed IS NOT NULL)")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    if !pending {
         return Ok(());
     }
     let enc: Vec<u8> = sqlx::query_scalar("SELECT secret_enc FROM careers WHERE company_id = $1")
@@ -276,39 +285,52 @@ async fn open_pending(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
         .ok_or_else(|| AppError::internal("sealed applications without a careers key"))?;
     let secret = crypto::decrypt_key(&ctx.dek, &careers_aad(ctx.id), &enc)?;
     let first = people::load_settings(st, ctx).await?.stages.first().map(|s| s.id.clone()).unwrap_or_default();
-    let mut tx = ctx.begin(&st.db).await?;
-    for r in &rows {
-        let id: Uuid = r.get("id");
-        let plain = crypto::open_sealed(&secret, &sealed_aad(ctx.id, id), r.get::<Vec<u8>, _>("sealed").as_slice())?;
-        let a: Application =
-            serde_json::from_slice(&plain).map_err(|_| AppError::internal("unreadable sealed application"))?;
-        let cv = crypto::b64u_decode(&a.cv).ok_or_else(|| AppError::internal("unreadable sealed application"))?;
-        let data = ApplicantData {
-            name: a.name,
-            email: Some(a.email),
-            phone: a.phone,
-            message: a.message,
-            source: "careers".into(),
-            consent_at: Some(a.consent_at),
-            cv_name: a.cv_name,
-            cv_mime: Some(a.cv_mime),
-            ..Default::default()
-        };
-        // Still sealed: another request may have opened it since the read above.
-        sqlx::query(
-            "UPDATE applicants SET data = $3, cv_file_enc = $4, sealed = NULL, stage = $5, updated_at = now() \
-             WHERE id = $1 AND company_id = $2 AND sealed IS NOT NULL",
+    loop {
+        // Rows another request is opening are skipped: it stores them.
+        let mut tx = ctx.begin(&st.db).await?;
+        let rows = sqlx::query(
+            "SELECT id, sealed FROM applicants WHERE company_id = $1 AND sealed IS NOT NULL \
+             ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED",
         )
-        .bind(id)
         .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "applicants", id, &data))
-        .bind(crypto::encrypt(&ctx.dek, cv_aad(id).as_bytes(), &cv))
-        .bind(&first)
-        .execute(&mut *tx)
+        .bind(BATCH)
+        .fetch_all(&mut *tx)
         .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for r in &rows {
+            let id: Uuid = r.get("id");
+            let plain =
+                crypto::open_sealed(&secret, &sealed_aad(ctx.id, id), r.get::<Vec<u8>, _>("sealed").as_slice())?;
+            let a: Application =
+                serde_json::from_slice(&plain).map_err(|_| AppError::internal("unreadable sealed application"))?;
+            let cv = crypto::b64u_decode(&a.cv).ok_or_else(|| AppError::internal("unreadable sealed application"))?;
+            let data = ApplicantData {
+                name: a.name,
+                email: Some(a.email),
+                phone: a.phone,
+                message: a.message,
+                source: "careers".into(),
+                consent_at: Some(a.consent_at),
+                cv_name: a.cv_name,
+                cv_mime: Some(a.cv_mime),
+                ..Default::default()
+            };
+            sqlx::query(
+                "UPDATE applicants SET data = $3, cv_file_enc = $4, sealed = NULL, stage = $5, updated_at = now() \
+                 WHERE id = $1 AND company_id = $2",
+            )
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "applicants", id, &data))
+            .bind(crypto::encrypt(&ctx.dek, cv_aad(id).as_bytes(), &cv))
+            .bind(&first)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
     }
-    tx.commit().await?;
-    Ok(())
 }
 
 async fn load_applicants(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Applicant>> {
@@ -511,7 +533,6 @@ async fn apply(
         .await?
         .ok_or_else(AppError::not_found)?;
     let company: Uuid = r.get("company_id");
-    st.guard.hit(&format!("careers-apply-page:{id}"), 200, 86_400).await?;
     if req.website.is_some() {
         return Ok(private(json!({ "received": true }), StatusCode::ACCEPTED));
     }
@@ -535,6 +556,8 @@ async fn apply(
     }
     e.finish()?;
     let (cv, mime) = parse_cv(req.cv.as_deref().unwrap_or_default())?;
+    // Counted only for an application that is stored: bots and broken forms do not use up the page's day.
+    st.guard.hit(&format!("careers-apply-page:{id}"), 200, 86_400).await?;
     let application = Application {
         name: req.name,
         email: req.email,
@@ -1164,6 +1187,9 @@ mod tests {
         assert_eq!(err(b"%PDF-1.7\n<< /S /Launch /F (cmd.exe) >>"), "active_content");
         assert_eq!(err(b"%PDF-1.7\n<< /Names << /EmbeddedFiles 3 0 R >> >>"), "active_content");
         assert!(parse_cv(&data_url(b"%PDF-1.7\n/JSONData is not a script name")).is_ok(), "a name token, not a prefix");
+        for tail in [b"[/JS]".as_slice(), b"<</S/JavaScript%c\n>>", b"/JS)", b"/XFA}", b"/Launch\x00", b"/JS"] {
+            assert!(pdf_active(&[b"%PDF-1.7\n".as_slice(), tail].concat()), "{}", String::from_utf8_lossy(tail));
+        }
         let mut big = b"%PDF-1.7\n".to_vec();
         big.resize(CV_MAX + 1, b' ');
         assert_eq!(err(&big), "too_large");

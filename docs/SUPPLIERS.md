@@ -56,8 +56,9 @@ revoked), email it (bilingual, to the profile's email), copy, update or revoke i
   `supplier-portal:{id}`, `X-Portal-Proof` header, only the proof's hash stored, `404` for an unknown id or a
   wrong proof, `410 portal_gone` when revoked or expired, rate limits, `no-store`, `noindex`).
 - What the supplier **sends** cannot be encrypted with the link key by the server (it does not hold it). Each
-  link therefore has its own X25519 key pair: the server checks the file (a PDF by its signature, XML must parse
-  as a UBL invoice or credit note; anything else is refused and never stored) and seals it at once to the link's
+  link therefore has its own X25519 key pair: the server checks the file (a PDF by its signature and without
+  active content, refused like a careers CV since the inbox opens it in the browser: `recruit::pdf_active`; XML
+  must parse as a UBL invoice or credit note; anything else is refused and never stored) and seals it at once to the link's
   public key (`crypto::seal`, AAD `supplier-upload:{company}:{id}`); a note is sealed the same way. The secret
   key is sealed with the company key (`supplier_portals.upload_secret_enc`, re-encrypted by key rotation), so
   only a member's request opens them, re-encrypts them with the company key in the inbox and drops the sealed
@@ -190,7 +191,7 @@ Public (header `X-Portal-Proof`):
 | ------ | ---- | ------- |
 | GET | `/api/supplier-portal/:id` | `{ nonce, data, expires_at, refreshed_at, answers: { po_id, decision, at }[], uploads: { id, po_id, kind, at, received }[] }` |
 | POST | `/api/supplier-portal/:id/orders/:po` | `{ decision: "accepted" \| "rejected", version, note? }` → `{ po_id, decision }`; `409 order_changed \| order_closed` |
-| POST | `/api/supplier-portal/:id/invoices` | `{ po_id, filename, file }` (a data URL) → `202 { id, status: "received" }`; `422 file: invalid \| invalid_type \| invalid_document \| too_large`, `409 order_closed` |
+| POST | `/api/supplier-portal/:id/invoices` | `{ po_id, filename, file }` (a data URL) → `202 { id, status: "received" }`; `422 file: invalid \| invalid_type \| invalid_document \| active_content \| too_large`, `409 order_closed` |
 
 The decrypted page: `{ v: 1, generated_at, logo, buyer: { name, legal_name_ar, trn, email, phone, website,
 brand_color }, supplier: { name }, orders: { id, number, status, issue_date, expected_date, currency, net, vat,

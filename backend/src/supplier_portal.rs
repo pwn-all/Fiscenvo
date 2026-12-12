@@ -871,10 +871,13 @@ struct UploadIn {
     file: String,
 }
 
-/// What a file is: a PDF, or a UBL invoice or credit note (PINT AE) that parses. Anything else is refused and
-/// never stored.
+/// What a file is: a PDF without active content (it opens inline in the inbox: `recruit::pdf_active`), or a UBL
+/// invoice or credit note (PINT AE) that parses. Anything else is refused and never stored.
 fn kind_of(bytes: &[u8]) -> AppResult<&'static str> {
     if bytes.starts_with(b"%PDF-") {
+        if crate::recruit::pdf_active(bytes) {
+            return Err(AppError::field("file", "active_content"));
+        }
         return Ok("pdf");
     }
     let text = std::str::from_utf8(bytes).map_err(|_| AppError::field("file", "invalid_type"))?;
@@ -969,6 +972,10 @@ mod tests {
     #[test]
     fn only_pdf_and_ubl_invoices_are_taken() {
         assert_eq!(kind_of(b"%PDF-1.7 ...").unwrap(), "pdf");
+        assert!(
+            kind_of(b"%PDF-1.7\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>").is_err(),
+            "active content"
+        );
         for bad in [&b"\x89PNG\r\n\x1a\n"[..], b"MZ\x90\x00", b"<html><body>hi</body></html>", b"   "] {
             assert!(kind_of(bad).is_err(), "{bad:?}");
         }

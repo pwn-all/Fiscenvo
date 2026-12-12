@@ -337,6 +337,12 @@ async fn revoke(
     .bind(uid)
     .execute(&mut *tx)
     .await?;
+    // Nor their employee record: self-service (people.rs, attendance.rs) does not come back with a new invitation.
+    sqlx::query("UPDATE employees SET user_id = NULL WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?;
     crate::integrations::drop_orphans(&mut tx).await?;
     let version = rotate(&mut tx, &ctx).await?;
     tx.commit().await?;

@@ -40,7 +40,7 @@
 </script>
 
 {#if made}
-	<LinkReady url={made.url} />
+	<LinkReady url={made.url ?? ''} />
 {:else}
 	<form class="stack" onsubmit={create}>
 		<p class="small muted">{intro}</p>

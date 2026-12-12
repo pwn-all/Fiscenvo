@@ -38,7 +38,8 @@ People extends the payroll employee; it does not duplicate it.
   dates, bank, pay.
 - The new `employees.hr_enc` holds the HR profile.
 - `employees.user_id` links the employee's own login: the same link time and attendance uses for clocking
-  (set here or in **Time → Setup → People**).
+  (set here or in **Time → Setup → People**). Revoking the member's access to the company clears the link, so
+  inviting them again does not bring self-service back until HR links them again.
 
 People reads and writes the person fields and the HR profile, never the pay. Payroll keeps reading and
 writing everything it did. Each side saves under the row lock and keeps the other side's fields.
@@ -91,7 +92,8 @@ Each document has:
 - a number;
 - an issue date and an expiry date;
 - an optional note, for example the issuing country or emirate;
-- an optional sealed file: PDF, PNG, JPEG or WebP, up to 5 MB, recognised by its content.
+- an optional sealed file: PDF, PNG, JPEG or WebP, up to 5 MB, recognised by its content. A PDF with active
+  content is refused as on the careers form (`file: active_content`): HR opens these files in the browser.
 
 The kinds are passport, residence visa, Emirates ID, work permit / labour card, health insurance, driving
 licence and other. When a document becomes current, it replaces the current one of the same kind, which is
@@ -133,12 +135,14 @@ and 7.
   - The email holds a count, never names or numbers. The server holds no company key, so it works only from
     plaintext calendar metadata: the document's kind, status and expiry date, plus the stage already sent.
     Contract reminders work the same way.
-  - Each round is audited (`people.expiry_reminder`, with the count).
+  - Each round is audited (`people.expiry_reminder`, with the count). Without a mail server, or nobody to
+    tell, no stage is spent: the reminder goes out once mail is set up (the bell shows the documents meanwhile).
 - **Bell.** `GET /notifications?notices=true` returns `hr_documents: {expiring, pending}` to owners and to
   admins who reach People. `expiring` counts current documents within the largest stage, or expired.
   `pending` counts uploads waiting for HR.
-- **Leavers.** Once a last working day is set, the employee's documents stop reminding and leave the bell and
-  the report (`reminded = 0`). Clearing the date turns the reminders back on.
+- **Leavers.** Once a last working day is set, in People or in Payroll, the employee's documents stop reminding
+  and leave the bell and the report (`reminded = 0`), uploads waiting for HR included. Clearing the date turns
+  the reminders back on.
 - **Report.** People → Documents lists the uploads to check and the current documents of current employees,
   soonest expiry first, with a filter of 30, 60 or 90 days. The assistant reads the same report
   (`list_expiring_documents`).
@@ -148,7 +152,9 @@ and 7.
 HR links an employee to a member's login. This is usually a member invited with the **Employee** role. That
 member gets **My profile** (`/c/:cid/profile`; the Employee role sees only it and their expense claims):
 
-- they read their profile, manager, contract dates, work contacts and documents;
+- they read their profile, manager, contract dates, work contacts and documents; HR's own notes are left out
+  (the onboarding and offboarding checklist, the last working day before HR tells them, the admin-only custom
+  fields and Payroll's readiness);
 - they update their own contacts and emergency contact (`PUT /people/me`). This applies at once and is
   audited (`people.self_updated`), without an approval step: these are their own details;
 - they upload a renewed document with its file (`POST /people/me/documents`, 30 an hour). It waits as
@@ -198,13 +204,14 @@ key, so applications already sent stay readable.
   - **Download only.** The app never shows a CV inline; it downloads it as an attachment, under the app's
     strict Content-Security-Policy and `nosniff`. There is no antivirus scanning (see Limitations).
 - **Spam.**
-  - Five tries an hour per address and 200 a day per page; the sixth answers `429`.
+  - Five tries an hour per address and 200 stored applications a day per page (the honeypot and refused
+    forms do not count against the page); over either answers `429`.
   - A honeypot field that people never see: a bot that fills it is thanked and nothing is stored.
   - The position must be open (`job_id: closed`).
 - **Sealing.** No member is present to hold the company key. The server therefore seals each application,
   CV included, at once to the careers key pair (X25519); the secret key is sealed with the company key. The
   next owner or admin who lists applicants opens the pending applications into records sealed with the
-  company key, as the inbound e-invoice inbox does.
+  company key, as the inbound e-invoice inbox does, ten at a time (each carries a CV of up to 3 MB).
 
 ### Pipeline
 
@@ -290,7 +297,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `PUT`, `DELETE /people/documents/:doc` | Edit (a new expiry date restarts the reminders) or delete. |
 | `GET /people/documents/:doc/file` | The file. |
 | `POST /people/documents/:doc/approve`, `/reject` | Decide an employee's upload; `reject` takes `{note}`. `409 not_pending` once decided. |
-| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
+| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields` and `payroll_ready`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
 | `POST /people/me/documents`, `GET /people/me/documents/:doc/file` | Upload a renewed document (`pending`, file required); read own files. |
 | `GET`, `POST /recruitment/jobs`, `PUT`, `DELETE /recruitment/jobs/:id` | Positions: `title`, `status`, `department`, `location`, `contract_type`, `description`. |
 | `GET`, `POST`, `DELETE /recruitment/careers` | The careers page: `{enabled, active, url, refreshed_at}`; `POST` publishes; `DELETE` takes it offline. |

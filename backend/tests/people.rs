@@ -37,9 +37,10 @@ async fn people_and_recruitment_end_to_end() {
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     let (smtp, inbox) = fake_smtp().await;
-    let mut cfg = test_config(url);
+    let mut cfg = test_config(url.clone());
     cfg.smtp_url = Some(smtp);
     let state = AppState::new(db.clone(), cfg);
+    let no_mail = AppState::new(db.clone(), test_config(url));
     let app = app(state.clone());
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let today = fiscenvo::invoices::today();
@@ -274,6 +275,18 @@ async fn people_and_recruitment_end_to_end() {
         )
         .await;
     assert_eq!(renewed["status"], "pending");
+    let (status, err) = ravi
+        .call(
+            "POST",
+            &p("people/me/documents"),
+            Some(json!({ "kind": "passport", "file": pdf(b"<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>") })),
+        )
+        .await;
+    assert_eq!(
+        (status, field(&err, "file").as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("active_content")),
+        "HR opens these in the browser"
+    );
     assert_eq!(
         ravi.call("GET", &p(&format!("people/me/documents/{}/file", id(&renewed))), None).await.0,
         StatusCode::OK
@@ -333,6 +346,8 @@ async fn people_and_recruitment_end_to_end() {
             .filter(|m| m.contains("employee document(s)"))
             .collect()
     };
+    fiscenvo::people::send_reminders(&no_mail).await.unwrap();
+    assert_eq!(reminded(&passport).await, None, "without a mail server the stage is not spent");
     fiscenvo::people::send_reminders(&state).await.unwrap();
     for _ in 0..100 {
         if !ours().is_empty() {
@@ -368,6 +383,30 @@ async fn people_and_recruitment_end_to_end() {
     assert_eq!(hr["checklist"][0]["settlement"], true);
     assert_eq!(reminded(&passport).await, Some(0));
     assert_eq!(sara.ok("GET", &p("notifications?notices=true"), None).await["hr_documents"]["expiring"], 0);
+    // Self-service shows neither HR's checklist nor the planned end date, the admin-only fields or Payroll's state.
+    let me = ravi.ok("GET", &p("people/me"), None).await;
+    for k in ["checklist", "end_date", "custom_fields", "payroll_ready"] {
+        assert!(me.get(k).is_none(), "{k}: {me}");
+    }
+    assert_eq!(me["work_email"], "ravi@falcon.ae");
+    // Payroll's end date drives the reminders too, an upload waiting for HR included.
+    let waiting = ravi
+        .ok(
+            "POST",
+            &p("people/me/documents"),
+            Some(json!({ "kind": "work_permit", "expires_on": day(15), "file": pdf(b"permit") })),
+        )
+        .await;
+    assert_eq!(reminded(&waiting).await, Some(0), "a leaver's upload does not remind");
+    let mut pay = ceo.ok("GET", &p(&format!("employees/{}", id(&ravi_p))), None).await;
+    pay["end_date"] = Value::Null;
+    let pay = ceo.ok("PUT", &p(&format!("employees/{}", id(&ravi_p))), Some(pay)).await;
+    assert_eq!((reminded(&passport).await, reminded(&waiting).await), (None, None), "staying after all");
+    sara.ok("POST", &p(&format!("people/documents/{}/approve", id(&waiting))), None).await;
+    let mut pay = pay;
+    pay["end_date"] = json!(day(10));
+    ceo.ok("PUT", &p(&format!("employees/{}", id(&ravi_p))), Some(pay)).await;
+    assert_eq!((reminded(&passport).await, reminded(&waiting).await), (Some(0), Some(0)));
 
     // --- Recruitment ---------------------------------------------------------------------------------------
     let job = sara
@@ -533,6 +572,13 @@ async fn people_and_recruitment_end_to_end() {
     sara.ok("DELETE", &p("recruitment/careers"), None).await;
     assert_eq!(visitor.call("GET", &format!("/api/careers/{link}"), None).await.0, StatusCode::NOT_FOUND);
 
+    // A member who leaves the company leaves their employee record too: HR saves the profile as it is, and a
+    // new invitation does not bring self-service back by itself.
+    ceo.ok("DELETE", &p(&format!("members/{}", uid("Lina"))), None).await;
+    let lina_hr = ceo.ok("GET", &p(&format!("people/{}", id(&lina_p))), None).await;
+    assert_eq!(lina_hr["user_id"], Value::Null);
+    ceo.ok("PUT", &p(&format!("people/{}", id(&lina_p))), Some(lina_hr)).await;
+
     // --- Key rotation re-encrypts all of it ---------------------------------------------------------------
     ceo.ok("POST", &p("rotate-key"), None).await;
     assert_eq!(ceo.ok("GET", &p(&format!("people/{}", id(&ravi_p))), None).await["assets"][0]["serial"], "PF-123");
@@ -549,4 +595,27 @@ async fn people_and_recruitment_end_to_end() {
         2,
         "opened after rotation"
     );
+    // A backlog is opened a batch at a time, all of it.
+    for n in 0..12 {
+        let mut f = form(pdf(b"backlog"));
+        f["email"] = json!(format!("backlog-{n}-{run}@example.ae"));
+        assert_eq!(Browser::new(&app).call("POST", &apply, Some(f)).await.0, StatusCode::ACCEPTED);
+    }
+    assert_eq!(ceo.ok("GET", &p("recruitment/applicants"), None).await.as_array().unwrap().len(), 14);
+    // The page's daily quota counts stored applications only: a bot or a broken form does not use it up.
+    sqlx::query(
+        "INSERT INTO rate_limits (key, hits, expires_at) VALUES ($1, 200, now() + interval '1 day') \
+         ON CONFLICT (key) DO UPDATE SET hits = 200, expires_at = now() + interval '1 day'",
+    )
+    .bind(format!("careers-apply-page:{link}"))
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut bot = form(pdf(b"cv"));
+    bot["website"] = json!("http://spam.example");
+    assert_eq!(Browser::new(&app).call("POST", &apply, Some(bot)).await.0, StatusCode::ACCEPTED);
+    let mut broken = form(pdf(b"cv"));
+    broken["consent"] = json!(false);
+    assert_eq!(Browser::new(&app).call("POST", &apply, Some(broken)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(Browser::new(&app).call("POST", &apply, Some(form(pdf(b"cv")))).await.0, StatusCode::TOO_MANY_REQUESTS);
 }

@@ -1418,7 +1418,9 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   moved to a folder that keeps it for less time, until the end of the year it was added plus those years.
   The law counts from the end of the tax period: if your financial year or a VAT quarter ends after
   31 December, choose one more year. Only an owner can shorten the period.
-- **Share by link**: with an expiry, an optional password and a download count; revoke it any time.
+- **Share by link**: with an expiry, an optional password and a download count; revoke it any time. Only
+  members who can change the file or folder see and copy its links. Moving a file or folder to the trash
+  revokes its links. A folder link leaves out files linked to an employee or an applicant: share those one by one.
 - **Request a signature**: the other person reads the PDF or image, types their name and accepts. A signed
   copy with an audit trail (time, IP address, the document's fingerprint) is added as the newest version.
   This is a simple electronic signature (Federal Decree-Law No. 46 of 2021). It suits quotes, NDAs,

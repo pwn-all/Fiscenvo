@@ -109,25 +109,21 @@ fn link_key(ctx: &CompanyCtx, id: Uuid, key_enc: &[u8]) -> AppResult<crypto::Sec
     Ok(crypto::decrypt_key(&ctx.dek, format!("file_links-key:{id}").as_bytes(), key_enc)?)
 }
 
-async fn password_hash(st: &AppState, password: String) -> AppResult<Vec<u8>> {
+// Argon2id through `auth::derive_keys`: bounded to the number of CPUs like logins.
+async fn password_hash(st: &AppState, password: &str) -> AppResult<Vec<u8>> {
     let salt: [u8; 16] = crypto::random_bytes();
-    let kdf = st.cfg.kdf;
-    let hash = tokio::task::spawn_blocking(move || crypto::derive_password_keys(&password, &salt, kdf).auth_hash)
-        .await
-        .map_err(|e| AppError::internal(e.to_string()))?;
+    let hash = crate::auth::derive_keys(st, password, &salt, st.cfg.kdf).await?.auth_hash;
     Ok([salt.as_slice(), &hash].concat())
 }
 
-async fn password_ok(st: &AppState, stored: Vec<u8>, password: String) -> AppResult<bool> {
+async fn password_ok(st: &AppState, stored: &[u8], password: &str) -> AppResult<bool> {
     if stored.len() != 48 {
         return Ok(false);
     }
-    let kdf = st.cfg.kdf;
-    tokio::task::spawn_blocking(move || {
-        crypto::ct_eq(&crypto::derive_password_keys(&password, &stored[..16], kdf).auth_hash, &stored[16..])
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))
+    Ok(crypto::ct_eq(
+        &crate::auth::derive_keys(st, password, &stored[..16], st.cfg.kdf).await?.auth_hash,
+        &stored[16..],
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +149,7 @@ async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value>
     let key = crypto::random_key();
     let has_password = n.password.is_some();
     let password = match n.password {
-        Some(p) => Some(password_hash(st, p).await?),
+        Some(p) => Some(password_hash(st, &p).await?),
         None => None,
     };
     let page = serde_json::to_vec(&n.page).expect("page serialises");
@@ -204,7 +200,7 @@ async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value>
         .bind(id)
         .fetch_one(&st.db)
         .await?;
-    link_json(st, ctx, &row)
+    link_json(st, ctx, &row, true)
 }
 
 #[derive(Deserialize, Default)]
@@ -269,8 +265,10 @@ async fn share_file(
     Ok(Json(create(&st, &ctx, n).await?))
 }
 
-/// A folder's files as they are now (not its subfolders). shortcut: the link holds a copy made when it was
-/// created; files added later need a new link (the server cannot re-encrypt without a member's visit).
+/// A folder's files as they are now (not its subfolders), without those linked to an employee or an applicant:
+/// a folder link's URL is shown to every member who may change the folder, People or not; such files are
+/// shared one by one. shortcut: the link holds a copy made when it was created; files added later need a new
+/// link (the server cannot re-encrypt without a member's visit).
 async fn share_folder(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -284,8 +282,11 @@ async fn share_folder(
         return Err(AppError::not_found());
     }
     let folder = tree.get(id).ok_or_else(AppError::not_found)?.data.name.clone();
-    let files: Vec<super::Stored> =
-        super::load_all(&st, &ctx).await?.into_iter().filter(|f| f.folder_id == Some(id) && !f.data.archived).collect();
+    let files: Vec<super::Stored> = super::load_all(&st, &ctx)
+        .await?
+        .into_iter()
+        .filter(|f| f.folder_id == Some(id) && !f.data.archived && !super::people_linked(&f.data.links))
+        .collect();
     if files.is_empty() {
         return Err(AppError::conflict("folder_empty", "There are no files in this folder to share"));
     }
@@ -362,6 +363,10 @@ async fn sign(
     let (vid, mime, ver, bytes) = super::version_bytes(&st, &ctx, id, None).await?;
     if !super::previewable(&mime) {
         return Err(AppError::conflict("file_type", "Only a PDF or an image can be signed"));
+    }
+    // The signed copy certifies that the document follows its audit trail page: one it could not embed fails here.
+    if mime == "application/pdf" && krilla::pdf::Pdf::new(bytes.clone()).is_err() {
+        return Err(AppError::conflict("file_type", "This PDF cannot be read; save it again as a PDF and retry"));
     }
     let hash = crypto::hex(&crypto::sha256(&bytes));
     let item = Uuid::new_v4();
@@ -532,28 +537,39 @@ const LINKS_SQL: &str = "SELECT l.id, l.kind, l.status, l.file_id, l.folder_id, 
      f.folder_id AS file_folder, f.data AS file_data FROM file_links l LEFT JOIN files f ON f.id = l.file_id \
      WHERE l.company_id = $1";
 
+/// The folder a link's file is in, or the folder it shares or uploads to.
+fn target(r: &sqlx::postgres::PgRow) -> Option<Uuid> {
+    if r.get::<Option<Uuid>, _>("file_id").is_some() { r.get("file_folder") } else { r.get("folder_id") }
+}
+
+fn for_me(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> bool {
+    r.get::<Option<Uuid>, _>("recipient_id") == Some(ctx.auth.user_id)
+}
+
 /// Whether this member sees a link: that of a file or a folder they see, or a request into a folder they see
-/// (or addressed to them).
-fn visible(ctx: &CompanyCtx, tree: &Tree, r: &sqlx::postgres::PgRow) -> bool {
+/// (or addressed to them); one linked to an employee or an applicant only through People, like the file.
+fn visible(ctx: &CompanyCtx, tree: &Tree, r: &sqlx::postgres::PgRow, d: &LinkData) -> bool {
     match r.get::<Option<Uuid>, _>("file_id") {
         Some(file) => {
             let shown = r
                 .get::<Option<Vec<u8>>, _>("file_data")
                 .and_then(|d| open_doc::<FileData>(&ctx.dek, "files", file, &d).ok())
-                .is_some_and(|d| super::shown(ctx, &d));
-            tree.reaches(ctx, r.get("file_folder"), false) && shown
+                .is_some_and(|d| super::shown(ctx, &d.links));
+            tree.reaches(ctx, target(r), false) && shown
         }
-        None => {
-            tree.reaches(ctx, r.get("folder_id"), false)
-                || r.get::<Option<Uuid>, _>("recipient_id") == Some(ctx.auth.user_id)
-        }
+        None => (tree.reaches(ctx, target(r), false) && super::shown(ctx, &d.links)) || for_me(ctx, r),
     }
 }
 
-fn link_json(st: &AppState, ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Value> {
+/// A link as a member sees it. `url` (the bearer key: whoever holds it downloads, signs or uploads) only for
+/// those who may change its file or folder (`can_write`) and for the member a request is addressed to.
+fn link_json(st: &AppState, ctx: &CompanyCtx, r: &sqlx::postgres::PgRow, manages: bool) -> AppResult<Value> {
     let id: Uuid = r.get("id");
-    let key = link_key(ctx, id, &r.get::<Vec<u8>, _>("key_enc"))?;
+    let url = (manages || for_me(ctx, r))
+        .then(|| link_key(ctx, id, &r.get::<Vec<u8>, _>("key_enc")).map(|k| url(st, id, &k)))
+        .transpose()?;
     let d: LinkData = open_doc(&ctx.dek, "file_links", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    let links: Vec<&RecordLink> = d.links.iter().filter(|l| super::sees_link(ctx, &l.kind)).collect();
     let file_name = match r.get::<Option<Vec<u8>>, _>("file_data") {
         Some(b) => Some(open_doc::<FileData>(&ctx.dek, "files", r.get("file_id"), &b)?.name),
         None => None,
@@ -561,15 +577,15 @@ fn link_json(st: &AppState, ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppR
     let expires: Option<OffsetDateTime> = r.get("expires_at");
     let at = |c: &str| r.get::<Option<OffsetDateTime>, _>(c).map(rfc3339);
     Ok(json!({
-        "id": id, "kind": r.get::<String, _>("kind"), "status": r.get::<String, _>("status"), "url": url(st, id, &key),
+        "id": id, "kind": r.get::<String, _>("kind"), "status": r.get::<String, _>("status"), "url": url, "can_write": manages,
         "file_id": r.get::<Option<Uuid>, _>("file_id"), "folder_id": r.get::<Option<Uuid>, _>("folder_id"), "file_name": file_name,
-        "recipient": d.name, "email": d.email, "title": d.title, "message": d.message, "links": d.links,
+        "recipient": d.name, "email": d.email, "title": d.title, "message": d.message, "links": links,
         "due_date": r.get::<Option<time::Date>, _>("due_date").map(|d| d.to_string()), "expires_at": at("expires_at"),
         "revoked": r.get::<Option<OffsetDateTime>, _>("revoked_at").is_some(),
         "expired": expires.is_some_and(|e| e <= OffsetDateTime::now_utc()), "uses": r.get::<i32, _>("uses"),
         "last_used_at": at("last_used_at"), "done_at": at("done_at"), "created_at": at("created_at"),
         "has_password": r.get::<bool, _>("has_password"), "evidence": d.evidence, "requested_by": d.requested_by,
-        "for_me": r.get::<Option<Uuid>, _>("recipient_id") == Some(ctx.auth.user_id),
+        "for_me": for_me(ctx, r),
     }))
 }
 
@@ -577,6 +593,7 @@ fn link_json(st: &AppState, ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppR
 pub async fn of_target(
     st: &AppState,
     ctx: &CompanyCtx,
+    tree: &Tree,
     file: Option<Uuid>,
     folder: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
@@ -588,7 +605,7 @@ pub async fn of_target(
     .bind(folder)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| link_json(st, ctx, r)).collect()
+    rows.iter().map(|r| link_json(st, ctx, r, super::can_write(ctx, tree, target(r)))).collect()
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
@@ -598,11 +615,14 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
         .bind(ctx.id)
         .fetch_all(&st.db)
         .await?;
-    rows.iter()
-        .filter(|r| visible(&ctx, &tree, r))
-        .map(|r| link_json(&st, &ctx, r))
-        .collect::<AppResult<Vec<_>>>()
-        .map(Json)
+    let mut out = Vec::new();
+    for r in &rows {
+        let d: LinkData = open_doc(&ctx.dek, "file_links", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        if visible(&ctx, &tree, r, &d) {
+            out.push(link_json(&st, &ctx, r, super::can_write(&ctx, &tree, target(r)))?);
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn revoke(
@@ -618,8 +638,13 @@ async fn revoke(
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
-    if !visible(&ctx, &tree, &row) {
+    let d: LinkData = open_doc(&ctx.dek, "file_links", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    if !visible(&ctx, &tree, &row, &d) {
         return Err(AppError::not_found());
+    }
+    // Revoking changes the folder's sharing: a member it is addressed to, or who only reads it, cannot.
+    if !super::can_write(&ctx, &tree, target(&row)) {
+        return Err(crate::access::restricted());
     }
     sqlx::query("UPDATE file_links SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL")
         .bind(id)
@@ -688,7 +713,15 @@ async fn signed_copy(
         .then(|| open(key, &raw[..12], &format!("files-link-answer:{id}"), &raw[12..]))
         .flatten()
         .and_then(|p| serde_json::from_slice::<Answer>(&p).ok())
-        .filter(|a| a.accepted && !a.typed_name.trim().is_empty() && a.typed_name.chars().count() <= 200);
+        .filter(|a| {
+            // The signer's page hashed what it showed: another document's acceptance is not this one's. A typed
+            // name is one line, so it cannot add lines to the audit trail.
+            a.accepted
+                && !a.typed_name.trim().is_empty()
+                && a.typed_name.chars().count() <= 200
+                && !a.typed_name.chars().any(char::is_control)
+                && data.hash.as_deref() == Some(a.sha256.as_str())
+        });
     let Some(answer) = answer else {
         // Not what the signing page sends: the link opens for signing again.
         sqlx::query(
@@ -800,8 +833,9 @@ pub fn audit_trail(e: &Value) -> (String, String) {
     (en, ar)
 }
 
-/// Uploads to a request become files in its folder (the top level when the folder went to the trash), linked
-/// to the request's records. An upload that is not a file the app accepts is dropped.
+/// Uploads to a request become files in its folder, linked to the request's records. When the folder went to
+/// the trash they go to the top level, unless the folder (or one above it) was restricted: then they wait for
+/// it to be restored (and go with it when it is purged). An upload that is not a file the app accepts is dropped.
 async fn receive(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -815,8 +849,14 @@ async fn receive(
             .bind(id)
             .fetch_all(&st.db)
             .await?;
-    let tree = Tree::load(st, ctx, false).await?;
-    let folder = folder.filter(|f| tree.live(Some(*f)));
+    let tree = Tree::load(st, ctx, true).await?;
+    let folder = if tree.live(folder) {
+        folder
+    } else if tree.chain(folder).is_none_or(|c| c.iter().any(|f| f.data.area.is_some() || !f.data.members.is_empty())) {
+        return Ok(0);
+    } else {
+        None
+    };
     let (mut n, mut first) = (0, None);
     for item in items {
         let mut tx = ctx.begin(&st.db).await?;
@@ -1062,11 +1102,14 @@ async fn authorize(st: &AppState, meta: &ReqMeta, headers: &HeaderMap, id: Uuid)
         if given.is_empty() {
             return Err(AppError::unauthorized("password_required"));
         }
-        // Per address and link: guessing is slow, and a stranger cannot lock the recipient out.
-        st.guard.hit(&format!("file-link-pw:{}:{id}", meta.ip), 10, 3600).await?;
-        if !password_ok(st, stored, given.to_string()).await? {
+        // Per address and link: guessing is slow, and a stranger cannot lock the recipient out. The page sends
+        // the password with every file it fetches, so a right one clears the count.
+        let tries = format!("file-link-pw:{}:{id}", meta.ip);
+        st.guard.hit(&tries, 10, 3600).await?;
+        if given.chars().count() > 200 || !password_ok(st, &stored, given).await? {
             return Err(AppError::unauthorized("wrong_password"));
         }
+        st.guard.reset(&tries).await;
     }
     Ok(r)
 }
@@ -1146,7 +1189,8 @@ async fn public_accept(
     let agent: String = meta.user_agent.chars().take(300).collect();
     let done = sqlx::query(
         "UPDATE file_links SET status = 'accepted', done_at = now(), answer = $2, answer_ip = $3, answer_agent = $4 \
-         WHERE id = $1 AND status = 'open' RETURNING done_at",
+         WHERE id = $1 AND status = 'open' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) \
+         RETURNING done_at",
     )
     .bind(id)
     .bind([nonce, data].concat())
@@ -1186,7 +1230,7 @@ async fn public_upload(
     let mut tx = st.db.begin().await?;
     let uses: i32 = sqlx::query_scalar(
         "UPDATE file_links SET uses = uses + 1, status = 'received', done_at = COALESCE(done_at, now()), last_used_at = now() \
-         WHERE id = $1 AND uses < $2 RETURNING uses",
+         WHERE id = $1 AND uses < $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) RETURNING uses",
     )
     .bind(id)
     .bind(MAX_UPLOADS)

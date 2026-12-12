@@ -104,7 +104,12 @@ file. It needs full access to purchases.
 All three kinds are zero-knowledge, like invoice share links and customer portals: the page and its files are
 encrypted (AES-256-GCM) with a random key that exists only in the link's URL fragment (`/f/{id}#{key}`, never
 sent to the server) and, sealed with the company key, in `file_links.key_enc`, so members can copy the link
-again. The page proves it holds the key with `X-Link-Proof: b64u(SHA-256("fiscenvo-files:" ‖ key))`; only
+again. Whoever holds that URL downloads, signs or uploads, so the links list shows it (`url`) only to members
+who may change the link's file or folder (`can_write`: an accountant or above with the files area in full and
+the folder's rules), and a request's URL also to the member it is addressed to; they alone revoke it
+(`403 area_restricted` otherwise). Links to records on a request show only those the member may see, and a
+request linked to an employee or an applicant is People's, like such a file. Moving a file or a folder to the
+trash revokes its links (restoring it does not bring them back). The page proves it holds the key with `X-Link-Proof: b64u(SHA-256("fiscenvo-files:" ‖ key))`; only
 SHA-256 of the proof is stored, so an id alone opens nothing. Whatever arrives through a link is encrypted by
 the visitor's browser with the same key, so the server cannot read it either; the next request of a member
 holding the company key (opening Files, the links list, or the company's automation) turns it into files.
@@ -114,10 +119,12 @@ rate limited per address.
 ### Share a file or a folder
 
 Expiry (7, 30, 90 days or a year), an optional **password** (at least 8 characters; an Argon2id verifier is
-stored, the page sends it in `X-Link-Password`; 10 wrong tries per address and link per hour), a **download
-count**, and **revocation**. A folder link holds the files directly in the folder when it was made (not its
-subfolders; at most 50 files and 100 MB); files added later need a new link, because the server cannot
-re-encrypt them without a member's visit.
+stored, the page sends it in `X-Link-Password` with every request; 10 wrong tries per address and link per
+hour, a right one clears the count; Argon2id runs within the server's KDF concurrency like logins), a
+**download count**, and **revocation**. A folder link holds the files directly in the folder when it was made
+(not its subfolders; at most 50 files and 100 MB), except files linked to an employee or an applicant: those
+are personal data, shared one by one. Files added later need a new link, because the server cannot re-encrypt
+them without a member's visit.
 
 ### Request a signature
 
@@ -128,8 +135,10 @@ member visit the signed copy becomes the file's newest version: an **audit trail
 Arabic: the document's SHA-256 as sent, the hash the signer's browser computed, who asked and when, the
 signer's name as given and as typed, the time, IP address and browser, the link id and what kind of signature
 this is), then the document exactly as sent. The evidence is kept with that version, sealed with the company
-key; the plaintext address and browser are cleared from the link then. Emailing the link is optional (the
-company's mail server, else the instance's).
+key; the plaintext address and browser are cleared from the link then. An acceptance whose hash is not the
+one of the document sent, or whose typed name is more than one line, is not stored: the link opens for signing
+again (`file.signature_invalid`). A PDF the signed copy could not include is refused when the signature is
+asked for (`409 file_type`). Emailing the link is optional (the company's mail server, else the instance's).
 
 #### What the law says, and what this signature fits
 
@@ -179,8 +188,10 @@ Ask a member, a contact (customer or supplier) or anyone with a name and an emai
 document by a deadline. The upload link takes up to 10 files (the same types and size as uploads); each file
 is encrypted in the uploader's browser and becomes a file in the chosen folder at the next member visit,
 linked to the contact asked and to any records named on the request, *uploaded by "name (upload link)"*. A
-file the app does not accept is dropped then (audited as `file.request_upload_refused`). If the folder went to
-the trash meanwhile, the file lands at the top level, so nothing is purged with the folder.
+file the app does not accept is dropped then (audited as `file.request_upload_refused`). Trashing the folder
+revokes the request; what arrived before lands at the top level, unless the folder (or one above it) was
+restricted to an area or to members: then it waits for the folder to be restored, and goes with it when the
+trash is purged.
 
 - **Email**: optional when creating; the link is always shown to copy.
 - **Reminders**: when the link was emailed, a reminder goes out when the deadline is two days away or past and
@@ -266,7 +277,7 @@ type FileItem = {
 type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
   retention_years: number | null; keep_years: number | null; can_write: boolean };
 type PublicLink = { id: string; kind: "share" | "signature" | "request"; status: "open" | "received" | "accepted" | "signed";
-  url: string; file_id: string | null; folder_id: string | null; file_name: string | null; recipient: string | null;
+  url: string | null /* the key: see Links */; can_write: boolean; file_id: string | null; folder_id: string | null; file_name: string | null; recipient: string | null;
   email: string | null; title: string | null; due_date: string | null; expires_at: string | null; revoked: boolean;
   expired: boolean; uses: number; last_used_at: string | null; done_at: string | null; created_at: string;
   has_password: boolean; evidence: object | null; requested_by: string; for_me: boolean };
@@ -288,10 +299,10 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | PUT | `/files/folders/:id` | same | `Folder` (`422 parent_id: invalid` for a cycle; `403 owner_only` to shorten retention) |
 | DELETE | `/files/folders/:id` | – | `204` to the trash (`409 folder_not_empty`) |
 | GET | `/files/links` | – | `PublicLink[]` (shares, signatures and requests the member sees) |
-| DELETE | `/files/links/:id` | – | `204` (revoked) |
+| DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
-| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image) |
+| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read) |
 | POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |
 
 Public, without a session (header `X-Link-Proof`, and `X-Link-Password` for a protected share):

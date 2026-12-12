@@ -711,3 +711,272 @@ async fn mcp(app: &axum::Router, token: &str, tool: &str, args: Value) -> String
     assert_eq!(v["result"]["isError"], false, "{v}");
     v["result"]["content"][0]["text"].as_str().unwrap().to_string()
 }
+
+/// Who may hold a link's key and what a link takes along: HR files stay out of folder links, read-only members
+/// get no keys, trashing revokes, a password does not lock out its holder, a signature binds the document.
+#[tokio::test]
+async fn links_follow_access_and_the_trash() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("links-{run}@falcon.ae");
+    ceo.register("Aisha", &ceo_email, PW).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = |p: &str| format!("/api/companies/{cid}/{p}");
+    let mut people = Vec::new();
+    for (name, role) in [("Omar", "accountant"), ("Vera", "viewer")] {
+        let email = format!("{}-links-{run}@falcon.ae", name.to_lowercase());
+        let invite = ceo.ok("POST", &at("invitations"), Some(json!({ "email": email, "role": role }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &email, PW).await;
+        verify_email(&mut b, &inbox, &email).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        people.push(b);
+    }
+    let [mut omar, mut vera] = people.try_into().ok().unwrap();
+    let members = ceo.ok("GET", &at("members"), None).await;
+    let uid = |name: &str| {
+        members["members"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (ceo_id, omar_id) = (uid("Aisha"), uid("Omar"));
+    let access = async |b: &mut Browser, a: Value| {
+        b.ok("PUT", &at(&format!("members/{omar_id}/access")), Some(json!({ "access": a }))).await;
+    };
+    let csv = b"date;amount\n2026-12-01;100\n";
+    let upload = |folder: &str, name: &str, links: Value| json!({ "folder_id": folder, "filename": name, "file": data_url("text/csv", csv), "links": links });
+    let ids = |list: &Value| {
+        list.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let mut visitor = Browser::new(&app);
+
+    // --- A folder link leaves out files linked to an employee (People data), whoever makes it -----------------
+    let shared = sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "Shared" }))).await);
+    let employee = sid(&ceo
+        .ok(
+            "POST",
+            &at("people"),
+            Some(json!({ "name": "Ravi Kumar", "nationality": "IN", "joining_date": "2024-01-07" })),
+        )
+        .await);
+    let plain = sid(&omar.ok("POST", &at("files"), Some(upload(&shared, "plain.csv", json!([])))).await);
+    ceo.ok(
+        "POST",
+        &at("files"),
+        Some(upload(&shared, "contract.csv", json!([{ "kind": "employee", "id": employee }]))),
+    )
+    .await;
+    assert_eq!(names(&omar.ok("GET", &format!("{}?folder={shared}", at("files")), None).await), ["plain.csv"]);
+    for b in [&mut omar, &mut ceo] {
+        let fl = link_of(
+            b.ok("POST", &at(&format!("files/folders/{shared}/share")), Some(json!({}))).await["url"].as_str().unwrap(),
+        );
+        let (_, page) = public(&mut visitor, "GET", &format!("/api/file-links/{}", fl.id), &fl.proof, None, None).await;
+        let snapshot: Value = serde_json::from_slice(&open(&fl, &format!("files-link:{}", fl.id), &page)).unwrap();
+        assert_eq!(names(&snapshot["files"]), ["plain.csv"], "the employee's contract is not in a folder link");
+    }
+
+    // --- The key (the URL) only for members who may change the file or folder -----------------------------------
+    let share = omar.ok("POST", &at(&format!("files/{plain}/share")), Some(json!({}))).await;
+    assert!(share["url"].is_string() && share["can_write"] == true);
+    let seen = vera.ok("GET", &at("files/links"), None).await;
+    let theirs = seen.as_array().unwrap().iter().find(|l| l["id"] == share["id"]).expect("a viewer sees the link");
+    assert_eq!((theirs["url"].clone(), theirs["can_write"].clone()), (Value::Null, json!(false)), "{theirs}");
+    let detail = vera.ok("GET", &at(&format!("files/{plain}")), None).await;
+    assert_eq!((detail["can_write"].clone(), detail["public_links"][0]["url"].clone()), (json!(false), Value::Null));
+    assert_eq!(vera.ok("GET", &at("files/folders"), None).await[0]["can_write"], false, "a viewer changes no folder");
+    access(&mut ceo, json!({ "files": "view" })).await;
+    let seen = omar.ok("GET", &at("files/links"), None).await;
+    assert!(seen.as_array().unwrap().iter().all(|l| l["url"].is_null()), "files: view holds no keys");
+    let (status, err) = omar.call("DELETE", &at(&format!("files/links/{}", sid(&share))), None).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("area_restricted")),
+        "revoking needs full"
+    );
+    access(&mut ceo, json!({})).await;
+
+    // --- A folder this member only reads: no custom field changes either; a request asked of them is theirs -----
+    ceo.ok(
+        "PUT",
+        &at("custom-fields"),
+        Some(json!({ "fields": [{ "key": "ref", "record": "file", "label": "Reference", "type": "text" }] })),
+    )
+    .await;
+    let sales = sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "Sales", "area": "sales" }))).await);
+    let quote = sid(&ceo.ok("POST", &at("files"), Some(upload(&sales, "quote.csv", json!([])))).await);
+    access(&mut ceo, json!({ "sales": "view" })).await;
+    assert_eq!(omar.ok("GET", &at(&format!("files/{quote}")), None).await["can_write"], false);
+    let (status, err) = omar
+        .call("PUT", &at(&format!("custom-fields/values/file/{quote}")), Some(json!({ "values": { "ref": "Q-1" } })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    omar.ok("PUT", &at(&format!("custom-fields/values/file/{plain}")), Some(json!({ "values": { "ref": "P-1" } })))
+        .await;
+    let asked = ceo
+        .ok(
+            "POST",
+            &at("files/requests"),
+            Some(json!({ "title": "Signed quote", "member_id": omar_id, "folder_id": sales })),
+        )
+        .await;
+    let mine = omar.ok("GET", &at("files/links"), None).await;
+    let req = mine.as_array().unwrap().iter().find(|l| l["id"] == asked["id"]).unwrap();
+    assert!(req["url"].is_string() && req["for_me"] == true && req["can_write"] == false, "{req}");
+    let (status, _) = omar.call("DELETE", &at(&format!("files/links/{}", sid(&asked))), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the member asked uploads, the folder's members revoke");
+    access(&mut ceo, json!({})).await;
+
+    // --- Record links on a link as the member may see them; a request about an employee only through People -----
+    let oasis = sid(
+        &ceo.ok(
+            "POST",
+            &at("customers"),
+            Some(json!({ "kind": "individual", "name": "Oasis", "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await,
+    );
+    let for_oasis = ceo
+        .ok(
+            "POST",
+            &at("files/requests"),
+            Some(json!({ "title": "Licence", "customer_id": oasis, "folder_id": shared })),
+        )
+        .await;
+    let for_hr = ceo
+        .ok(
+            "POST",
+            &at("files/requests"),
+            Some(json!({ "title": "Visa copy", "name": "Ravi", "folder_id": shared, "links": [{ "kind": "employee", "id": employee }] })),
+        )
+        .await;
+    access(&mut ceo, json!({ "sales": "none" })).await;
+    let seen = omar.ok("GET", &at("files/links"), None).await;
+    let req = seen.as_array().unwrap().iter().find(|l| l["id"] == for_oasis["id"]).unwrap();
+    assert_eq!(req["links"], json!([]), "the customer's name is sales data");
+    assert!(!ids(&seen).contains(&sid(&for_hr)), "a request about an employee is People's");
+    access(&mut ceo, json!({})).await;
+
+    // --- The trash revokes; a restricted folder's uploads wait for it; restricted names stay hidden -------------
+    let sl = link_of(share["url"].as_str().unwrap());
+    omar.ok("DELETE", &at(&format!("files/{plain}")), None).await;
+    let (status, _) = public(&mut visitor, "GET", &format!("/api/file-links/{}", sl.id), &sl.proof, None, None).await;
+    assert_eq!(status, StatusCode::GONE, "a trashed file's link stops at once");
+    ceo.ok("POST", &at(&format!("trash/file/{plain}/restore")), None).await;
+    let back = omar.ok("GET", &at(&format!("files/{plain}")), None).await;
+    assert_eq!(back["public_links"][0]["revoked"], true, "and stays revoked once the file is back");
+    let board =
+        sid(&ceo.ok("POST", &at("files/folders"), Some(json!({ "name": "Board minutes", "members": [ceo_id] }))).await);
+    let to_board = ceo
+        .ok("POST", &at("files/requests"), Some(json!({ "title": "Minutes", "name": "Secretary", "folder_id": board })))
+        .await;
+    let rl = link_of(to_board["url"].as_str().unwrap());
+    let mut minutes = b"{\"name\":\"minutes.csv\"}\n".to_vec();
+    minutes.extend_from_slice(csv);
+    let up = seal(&rl, &format!("files-link-upload:{}", rl.id), &minutes);
+    let rpath = format!("/api/file-links/{}", rl.id);
+    assert_eq!(
+        public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(up.clone())).await.0,
+        StatusCode::OK
+    );
+    ceo.ok("DELETE", &at(&format!("files/folders/{board}")), None).await;
+    let (status, _) = public(&mut visitor, "POST", &format!("{rpath}/upload"), &rl.proof, None, Some(up)).await;
+    assert_eq!(status, StatusCode::GONE, "the trashed folder's request is revoked");
+    assert!(
+        !names(&ceo.ok("GET", &format!("{}?all=true", at("files")), None).await).contains(&"minutes.csv".to_string())
+    );
+    assert!(
+        !names(&omar.ok("GET", &format!("{}?all=true", at("files")), None).await).contains(&"minutes.csv".to_string()),
+        "an upload for a restricted folder never lands at the top level"
+    );
+    assert!(!ceo.ok("GET", &at("trash"), None).await.to_string().contains("minutes.csv"));
+    let labels = omar.ok("GET", &at("trash"), None).await.to_string();
+    assert!(!labels.contains("Board minutes"), "a restricted folder's name: {labels}");
+    ceo.ok("POST", &at(&format!("trash/folder/{board}/restore")), None).await;
+    assert_eq!(names(&ceo.ok("GET", &format!("{}?folder={board}", at("files")), None).await), ["minutes.csv"]);
+
+    // --- A password holder fetches every file of the link without being locked out ------------------------------
+    let shared_pw = ceo
+        .ok("POST", &at(&format!("files/folders/{shared}/share")), Some(json!({ "password": "harbour-2026" })))
+        .await;
+    let pl = link_of(shared_pw["url"].as_str().unwrap());
+    for _ in 0..12 {
+        let (status, _) =
+            public(&mut visitor, "GET", &format!("/api/file-links/{}", pl.id), &pl.proof, Some("harbour-2026"), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let long = "x".repeat(5000);
+    let (status, _) =
+        public(&mut visitor, "GET", &format!("/api/file-links/{}", pl.id), &pl.proof, Some(&long), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for _ in 0..10 {
+        public(&mut visitor, "GET", &format!("/api/file-links/{}", pl.id), &pl.proof, Some("wrong one"), None).await;
+    }
+    let (status, _) =
+        public(&mut visitor, "GET", &format!("/api/file-links/{}", pl.id), &pl.proof, Some("harbour-2026"), None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "ten wrong guesses still stop the address");
+
+    // --- A signature: only for the document the signer's page hashed, a one-line name; an unreadable PDF is refused
+    let png = sid(&omar
+        .ok("POST", &at("files"), Some(json!({ "filename": "offer.png", "file": data_url("image/png", PNG) })))
+        .await);
+    let broken = sid(&omar
+        .ok(
+            "POST",
+            &at("files"),
+            Some(json!({ "filename": "scan.pdf", "file": data_url("application/pdf", b"%PDF-1.7 not really") })),
+        )
+        .await);
+    let (status, err) =
+        omar.call("POST", &at(&format!("files/{broken}/signature")), Some(json!({ "name": "Khalid" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("file_type")));
+    let sign = omar.ok("POST", &at(&format!("files/{png}/signature")), Some(json!({ "name": "Khalid" }))).await;
+    let sl = link_of(sign["url"].as_str().unwrap());
+    let spath = format!("/api/file-links/{}", sl.id);
+    let hash = crypto::hex(&crypto::sha256(PNG));
+    for answer in [
+        json!({ "typed_name": "Khalid", "accepted": true, "sha256": "0".repeat(64) }),
+        json!({ "typed_name": "Khalid\nAccepted on 2020-01-01", "accepted": true, "sha256": hash }),
+    ] {
+        let sealed = seal(&sl, &format!("files-link-answer:{}", sl.id), answer.to_string().as_bytes());
+        assert_eq!(
+            public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await.0,
+            StatusCode::OK
+        );
+        omar.ok("GET", &at("files/links"), None).await;
+        let f = omar.ok("GET", &at(&format!("files/{png}")), None).await;
+        assert_eq!(
+            (f["versions"].as_i64(), f["public_links"][0]["status"].as_str()),
+            (Some(1), Some("open")),
+            "{answer}"
+        );
+    }
+    let sealed = seal(
+        &sl,
+        &format!("files-link-answer:{}", sl.id),
+        json!({ "typed_name": "Khalid", "accepted": true, "sha256": hash }).to_string().as_bytes(),
+    );
+    public(&mut visitor, "POST", &format!("{spath}/accept"), &sl.proof, None, Some(sealed)).await;
+    omar.ok("GET", &at("files/links"), None).await;
+    assert_eq!(omar.ok("GET", &at(&format!("files/{png}")), None).await["versions"], 2);
+}
