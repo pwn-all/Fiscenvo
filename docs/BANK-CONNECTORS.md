@@ -19,7 +19,7 @@ development switch `ALLOW_INSECURE_ASP` is set) and is checked against data resi
 sealed with the company key (`companies.bridge_enc`, re-sealed by key rotation); the token is
 write-only, kept when not entered again only for the same URL. A connection belongs to the bridge that
 made it, so the bridge cannot change while the company has connections (`409 bank_feeds_connected`):
-disconnect them first. A connection made while the bridge was being changed is not stored (`409 bridge_changed`). Changes are audited as `bankfeed.bridge_saved` / `bankfeed.bridge_removed`.
+disconnect them first. A connection made while the bridge was being changed is not stored and is revoked at the bridge that made it, best effort (`409 bridge_changed`). Changes are audited as `bankfeed.bridge_saved` / `bankfeed.bridge_removed`.
 
 **The operator's bridge (environment)**, the default for companies without their own:
 

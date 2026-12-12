@@ -448,6 +448,12 @@ async fn a_company_bridge_set_in_the_panel() {
     });
     assert_eq!(changed, StatusCode::OK, "no connection yet");
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bridge_changed")));
+    let last = fake.lock().unwrap().calls.last().cloned().unwrap();
+    assert_eq!(
+        last,
+        ("revoke".into(), json!({ "provider": "demo", "connection": "conn-1" })),
+        "revoked at the old bridge"
+    );
     assert_eq!(ceo.ok("GET", &feeds, None).await["connections"], json!([]));
     assert_eq!(ceo.call("DELETE", &bridge, None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], false);

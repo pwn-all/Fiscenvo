@@ -447,7 +447,16 @@ async fn connect(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<
         return Err(Fail::Bridge("provider_unavailable").into());
     }
     let mut tx = ctx.begin(&st.db).await?;
-    if bridge_url_locked(&st, &ctx, &mut tx).await? != Some(b.0.url) {
+    if bridge_url_locked(&st, &ctx, &mut tx).await?.as_ref() != Some(&b.0.url) {
+        drop(tx);
+        // No feed will hold what the old bridge just made: revoked there, best effort (as `disconnect`).
+        let body = json!({ "provider": req.provider, "connection": data.connection.or(data.pending) });
+        if let Err(e) = send(&st, &b, Method::POST, "/v1/connections/revoke", Some(&body)).await {
+            tracing::warn!(
+                "bank feeds: revoking a connection after the bridge changed failed: {:?}",
+                AppError::from(e)
+            );
+        }
         return Err(AppError::conflict("bridge_changed", "The bank bridge changed while connecting; connect again"));
     }
     sqlx::query(
