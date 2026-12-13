@@ -74,6 +74,8 @@ export type Batch = {
 	total: string;
 	total_aed: string;
 	bills: number;
+	/** Supplier credit notes set against the bills (negative items). */
+	credit_notes: number;
 	suppliers: number;
 	execution_date: string;
 	note: string | null;

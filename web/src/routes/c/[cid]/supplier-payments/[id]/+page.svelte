@@ -161,7 +161,7 @@
 							<span class="small muted">{t('spay.reference')}: <span class="mono">{tr.ref}</span></span>
 							<span class="small">
 								{#each tr.items as i (i.expense_id)}
-									<span class="bill">{i.bill_number ?? date(i.bill_date)} · {money(i.amount, batch.currency)}</span>
+									<span class="bill">{Number(i.amount) < 0 ? `${t('spay.credit_note')} ` : ''}{i.bill_number ?? date(i.bill_date)} · {money(i.amount, batch.currency)}</span>
 								{/each}
 							</span>
 						</span>
