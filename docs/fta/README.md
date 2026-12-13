@@ -8,6 +8,7 @@ statements, reference letters, contacts, support centres) are not in this reposi
 | ---- | ------- |
 | [checklist.md](checklist.md) | Every item of the self-review checklist (Appendix 2 of the guidelines), with the answer, how Fiscenvo meets it, and where to see it: manual section, document, screen and test. It ends with the **gaps**. |
 | [test-cases.md](test-cases.md) | Every test case of Appendix 6 of the guidelines: the steps in Fiscenvo, the expected result, the evidence files and the screens. |
+| [requirements.md](requirements.md) | The Requirements Document line by line: the VAT and Excise return box mapping (Appendices 7 and 8), the key data elements (Appendices 1 and 2), each requirement of sections 3 to 5, and the findings. |
 | `backend/tests/fta_evidence.rs` | The evidence generator: books a new sample company through the API and writes the files the test cases ask for, with a `manifest.md`. |
 | `scripts/fta-screens.mjs` | Takes the screenshots listed in [test-cases.md](test-cases.md#screens) on a running server. |
 
