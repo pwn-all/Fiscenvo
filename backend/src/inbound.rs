@@ -593,7 +593,17 @@ async fn convert(
     if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
-    let data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
+    let mut data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
+    // A credit note reduces input tax in the period it is received (Decree-Law Art. 63(2)): one dated in a period
+    // already filed counts on the day it reached us, never back in the filed return.
+    let received = item.received_at.to_offset(time::macros::offset!(+4)).date();
+    if data.credit_note
+        && v::parse_date(&data.date).is_some_and(|d| d < received)
+        && crate::filings::is_locked(&st.db, ctx.id, v::parse_date(&data.date)).await?
+    {
+        data.notes = Some(format!("Supplier credit note {} dated {}, received {received}", p.number, data.date));
+        data.date = received.to_string();
+    }
     let date = data.validate()?;
     // One commit for the expense and the converted mark, and only from `ready`: a retry or a second tab
     // gets a 409 and its expense is rolled back.

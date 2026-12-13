@@ -213,6 +213,10 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
 
 const EMIRATE_BOXES: [(&str, &str); 7] =
     [("1a", "AUH"), ("1b", "DXB"), ("1c", "SHJ"), ("1d", "AJM"), ("1e", "UAQ"), ("1f", "RAK"), ("1g", "FUJ")];
+/// The VAT 201 box of standard-rated supplies made in `emirate` (1b when unknown).
+pub(crate) fn emirate_box(emirate: Option<&str>) -> &'static str {
+    EMIRATE_BOXES.iter().find(|(_, e)| Some(*e) == emirate).map_or("1b", |(b, _)| *b)
+}
 const VAT_ADJUSTABLE: [&str; 10] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
 pub const VAT_CHECKLIST: [&str; 5] =
     ["sales_complete", "purchases_complete", "imports_reverse_charge", "adjustments_reviewed", "figures_reconciled"];
@@ -365,17 +369,18 @@ fn vat_figures(
     adj: &BTreeMap<String, Decimal>,
     refund: bool,
 ) -> (Value, Vec<Check>) {
-    let emirate = profile.address.emirate.clone().unwrap_or_else(|| "DXB".into());
     let mut rows: BTreeMap<&str, (Decimal, Decimal)> = BTreeMap::new();
     let mut add = |b: &'static str, amount: Decimal, vat: Decimal| {
         let e = rows.entry(b).or_insert((zero(), zero()));
         e.0 += amount;
         e.1 += vat;
     };
-    let box1 = EMIRATE_BOXES.iter().find(|(_, e)| *e == emirate).map(|(b, _)| *b).unwrap_or("1b");
     let mut rc_sales = zero();
     let mut margin_scheme = false;
     for s in &inp.invoices {
+        // Box 1a-1g of the emirate of the establishment that made the supply (Executive Regulation Art. 72(2));
+        // documents issued before it was recorded, the company's.
+        let box1 = emirate_box(s.doc.input.emirate.as_deref().or(profile.address.emirate.as_deref()));
         let fx = s.doc.fx();
         let t = s.doc.totals();
         for b in t.breakdown {
@@ -553,7 +558,7 @@ fn vat_figures(
     check(&mut checks, "expense_import_suspended", "info", suspended);
 
     let mut figures = json!({
-        "emirate": emirate,
+        "emirate": profile.address.emirate.as_deref().unwrap_or("DXB"), // the company's; supplies may be elsewhere
         "boxes": boxes.iter().map(|b| json!({ "box": b.box_id, "amount": b.amount, "vat": b.vat, "adjustment": b.adjustment })).collect::<Vec<_>>(),
         "payable": due - recoverable,
         "refund_requested": refund && due - recoverable < Decimal::ZERO,

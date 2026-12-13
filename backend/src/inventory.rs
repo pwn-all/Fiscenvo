@@ -81,6 +81,9 @@ pub struct LocationData {
     pub zone_customs: bool,
     /// Bins (shelves, racks) inside the location that stock can be put away to and picked from; optional.
     pub bins: Vec<String>,
+    /// The emirate of this establishment (Executive Regulation Art. 72(2)): sales made from it go in its VAT 201
+    /// box 1a-1g. `None`: the company's emirate.
+    pub emirate: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -212,6 +215,7 @@ impl LocationData {
         self.address = self.address.take().map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
         self.designated_zone = self.designated_zone.take().map(|z| z.trim().to_string()).filter(|z| !z.is_empty());
         self.zone_customs &= self.designated_zone.is_some();
+        self.emirate = self.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
         let mut bins: Vec<String> = Vec::new();
         for b in self.bins.drain(..).map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
             if !bins.contains(&b) {
@@ -227,6 +231,9 @@ impl LocationData {
         e.opt_text("code", &self.code, 20);
         e.opt_text("address", &self.address, 500);
         e.opt_text("designated_zone", &self.designated_zone, 20); // FAF WarehouseID is String[20]
+        if self.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
+            e.add("emirate", "invalid");
+        }
         if main && self.archived {
             e.add("archived", "invalid"); // everything without a location belongs to it
         }

@@ -19,6 +19,7 @@
 		TX_FLAGS,
 		UNIT_CODES,
 		type Customer,
+		type Emirate,
 		type Invoice,
 		type InvoiceInput,
 		type Line
@@ -67,7 +68,7 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields'
+				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
@@ -207,6 +208,13 @@
 			!['DL8.61.1.A', 'DL8.61.1.D'].includes(inv.credit_note?.reason_code ?? '') &&
 			inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
 	);
+	// Establishments in more than one emirate: each sale names the one that makes it, its VAT 201 box 1a–1g
+	// (Executive Regulation Art. 72(2)). Left empty, issuing takes the location's emirate, else the company's.
+	const ownEmirate = $derived(app.company?.profile.address?.emirate);
+	const establishments = $derived([
+		...new Set([ownEmirate, ...(locs?.locations ?? []).filter((l) => !l.archived).map((l) => l.emirate)].filter((e): e is Emirate => !!e))
+	]);
+	const autoEmirate = $derived(locs?.locations.find((l) => l.id === inv.location_id)?.emirate ?? ownEmirate);
 	const askLocation = $derived(
 		(locs?.locations.filter((l) => !l.archived).length ?? 0) > 1 && inv.lines.some((l) => catalogue.find((i) => i.id === l.item_id)?.track_stock)
 	);
@@ -314,7 +322,9 @@
 			debit_note: isDebit && inv.debit_note
 				? { ...inv.debit_note, original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
 				: undefined,
-			supply_date: isDebit ? undefined : opt(inv.supply_date),
+			// A credit or debit note counts in the period of its own date (Decree-Law Art. 62(1), 63).
+			supply_date: isDebit || isCredit ? undefined : opt(inv.supply_date),
+			emirate: inv.emirate || undefined,
 			lines: inv.lines.map((l) => ({
 				...l,
 				description: l.description.trim(),
@@ -399,7 +409,7 @@
 				{#if !isCredit && mode !== 'template'}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
-				{#if mode === 'invoice' && !isDebit}
+				{#if mode === 'invoice' && !isDebit && !isCredit}
 					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional hint={t('ed.supply_hint')} error={errors.supply_date} />
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
@@ -419,6 +429,18 @@
 						bind:value={inv.location_id}
 						options={locs!.locations.filter((l) => !l.archived || l.id === inv.location_id).map((l) => ({ value: l.id, label: l.name || t('stk.main') }))}
 						error={errors.location_id}
+					/>
+				{/if}
+				{#if !selfBilled && (mode === 'invoice' || mode === 'template') && establishments.length > 1}
+					<Field
+						id="inv-emirate"
+						label={t('ed.emirate')}
+						bind:value={inv.emirate}
+						options={establishments.map((e) => ({ value: e, label: tc('emirate', e) }))}
+						placeholder={autoEmirate ? t('ed.emirate_auto', { emirate: tc('emirate', autoEmirate) }) : undefined}
+						optional
+						hint={t('ed.emirate_hint')}
+						error={errors.emirate}
 					/>
 				{/if}
 			</div>
