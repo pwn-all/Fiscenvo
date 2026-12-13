@@ -1062,7 +1062,7 @@ with a `reversal` and corrections still waiting for approval, drop `corrects`, a
 as already recorded. `409 already_reversed`, `not_posted` (waiting for approval or rejected: edit or delete it),
 `opening_balance` (brought over at a cut-over: correct it with a journal), `reconciled` (a bank line is matched
 to it: reset the line first), `claim_expense`, `landed_cost`, `correction_pending`, `period_locked` (any entry of
-it, or of the register entries of a capital purchase up to the day of the reversal, is dated in a closed period),
+it, or of the register entries of a capital purchase, later month-ends included, is dated in a closed period),
 `expense_changed`.
 
 ## Tax settings (compliance calendar)

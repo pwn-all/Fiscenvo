@@ -240,15 +240,18 @@ pub(crate) async fn insert_token_tx(
         if version != g.key_version {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
         }
-        // Read after that lock, which `team::require_password_change` holds while it sets the flag: a grant that
-        // waited for it sees the flag. No new grant until the password is changed.
-        let must_change: bool = sqlx::query_scalar("SELECT password_change_required FROM users WHERE id = $1")
-            .bind(user.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if must_change {
-            return Err(crate::auth::password_change_required());
-        }
+    }
+    // No new grant while an owner or admin of any company requires a password change. Locked after the companies,
+    // in `team::require_password_change`'s order (company, then user): a grant waits for one setting the flag in
+    // another company and sees it, and one setting it waits for this grant, then revokes it in its own company.
+    let must_change: bool = sqlx::query_scalar("SELECT password_change_required FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if must_change {
+        return Err(crate::auth::password_change_required());
+    }
+    for g in grants {
         sqlx::query("INSERT INTO token_company_keys (token_id, company_id, sealed_dek) VALUES ($1, $2, $3)")
             .bind(id)
             .bind(g.id)
