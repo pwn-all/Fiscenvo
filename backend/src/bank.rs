@@ -107,6 +107,62 @@ struct TxData {
     /// when the account's rate is changed later.
     #[serde(skip_serializing_if = "Option::is_none")]
     rate: Option<Decimal>,
+    /// The VAT treatment of income categorised to an income account (`INCOME_TREATMENTS`); `None` is exempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vat: Option<String>,
+}
+
+/// How income booked straight from a bank line is reported (docs/TAX-FILING.md "Income outside invoices"): exempt
+/// (box 5; the default, as for deposit interest, an exempt financial service: Executive Regulation Art. 42), zero-rated
+/// (box 4) or out of scope (no box, e.g. dividends or an insurance payout). A standard-rated supply needs a tax
+/// invoice (Decree-Law Art. 65): issue one and match the line to it.
+pub const INCOME_TREATMENTS: [&str; 3] = ["exempt", "zero", "out_of_scope"];
+
+/// Whether `code` is an income account of the chart (standard or the company's own).
+fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
+    ledger::DEFAULT_ACCOUNTS
+        .iter()
+        .find(|a| a.0 == code)
+        .map(|a| a.2)
+        .or_else(|| custom.iter().find(|c| c.code == code).map(|c| c.kind))
+        == Some(ledger::AccountType::Income)
+}
+
+/// Income booked straight from a bank line, in AED as its posting (money in positive), with its VAT treatment.
+#[derive(Clone, Debug)]
+pub struct Income {
+    pub id: Uuid,
+    pub date: Date,
+    pub aed: Decimal,
+    pub treatment: String,
+    pub counterparty: String,
+    pub reference: String,
+    pub description: String,
+}
+
+/// Every line categorised to an income account (`Income`), for the VAT return, the FTA Audit File and the
+/// partial exemption percentage.
+pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    let txs = load_txs(st, ctx, None, Some("categorised")).await?;
+    Ok(txs
+        .iter()
+        .filter(|t| t.data.account.as_deref().is_some_and(|c| is_income(c, &custom)))
+        .filter_map(|t| {
+            let a = accounts.get(&t.account_id)?;
+            let aed = round2(t.data.amount.abs() * t.rate(a));
+            Some(Income {
+                id: t.id,
+                date: t.date,
+                aed: if t.data.amount < Decimal::ZERO { -aed } else { aed },
+                treatment: t.data.vat.clone().unwrap_or_else(|| "exempt".into()),
+                counterparty: t.data.counterparty.clone().unwrap_or_default(),
+                reference: t.data.reference.clone().unwrap_or_default(),
+                description: t.data.description.clone(),
+            })
+        })
+        .collect())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1094,7 +1150,7 @@ fn tx_json(t: &Tx) -> Value {
         "id": t.id, "account_id": t.account_id, "import_id": t.import_id, "date": t.date.to_string(),
         "amount": t.data.amount, "description": t.data.description, "reference": t.data.reference,
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
-        "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note,
+        "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
     })
 }
 
@@ -1952,6 +2008,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             note: None,
             payout: None,
             rate: None,
+            vat: None,
             ..t.data.clone()
         };
         save_tx(st, ctx, t, from).await
@@ -1995,7 +2052,7 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
             return Err(AppError::field("links", "already_linked"));
         }
         t.data.payout = Some(id);
-        categorise_tx(st, ctx, t, acct::MARKETPLACE, Some(payout.label), None).await
+        categorise_tx(st, ctx, t, acct::MARKETPLACE, Some(payout.label), None, None).await
     }
     .await;
     lease.release().await;
@@ -2006,6 +2063,8 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
 struct CategoriseIn {
     account: String,
     note: Option<String>,
+    /// For an income account: its VAT treatment (`INCOME_TREATMENTS`, exempt when left out).
+    vat: Option<String>,
 }
 
 async fn categorise_tx(
@@ -2015,6 +2074,7 @@ async fn categorise_tx(
     code: &str,
     note: Option<String>,
     rule: Option<Uuid>,
+    vat: Option<String>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     // Moving a payout's line elsewhere unmatches the payout.
@@ -2030,10 +2090,19 @@ async fn categorise_tx(
     {
         return Err(AppError::field("account", "invalid"));
     }
+    // Input VAT is recovered through purchases only: a line on 1300 would claim VAT no return shows.
+    if code == acct::VAT_INPUT {
+        return Err(AppError::field("account", "vat_account"));
+    }
     if note.as_ref().is_some_and(|n| n.chars().count() > 500) {
         return Err(AppError::field("note", "too_long"));
     }
+    let income = is_income(code, &custom);
+    if vat.as_deref().is_some_and(|v| !income || !INCOME_TREATMENTS.contains(&v)) {
+        return Err(AppError::field("vat", "invalid"));
+    }
     let from = t.data.status();
+    t.data.vat = vat.filter(|v| v != "exempt");
     t.data.account = Some(code.to_string());
     t.data.rate = own.filter(|a| a.currency != AED).map(AccountData::rate);
     if code != acct::MARKETPLACE {
@@ -2054,7 +2123,7 @@ async fn categorise(
     Input(req): Input<CategoriseIn>,
 ) -> AppResult<Json<Value>> {
     let mut t = load_tx(&st, &ctx, id).await?;
-    categorise_tx(&st, &ctx, &mut t, &req.account, req.note, None).await?;
+    categorise_tx(&st, &ctx, &mut t, &req.account, req.note, None, req.vat).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -2430,7 +2499,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let Some(a) = accounts.get(&t.account_id) else { continue };
         if let Some((rid, rule)) = rules.iter().find(|(_, r)| r.matches(&t.data)) {
             let result = match (&rule.account, &rule.supplier, &rule.category) {
-                (Some(code), ..) => categorise_tx(st, ctx, t, code, None, Some(*rid)).await.map(|_| by_rule += 1),
+                (Some(code), ..) => categorise_tx(st, ctx, t, code, None, Some(*rid), None).await.map(|_| by_rule += 1),
                 (None, Some(supplier), Some(category)) if t.data.amount < Decimal::ZERO => {
                     let draft =
                         expense_draft(t, a, supplier, category, rule.treatment.as_deref().unwrap_or("standard"));
@@ -2583,12 +2652,14 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "categorise_bank_transaction",
         description: "Post a bank line straight to a ledger account: 7100 bank charges, 3200 owner drawings, 3000 capital paid in, \
-                      2100 VAT paid to or refunded by the FTA, 2600 Corporate Tax paid, 4100 other income, or another own bank account's code for a transfer.",
+                      2100 VAT paid to or refunded by the FTA, 2600 Corporate Tax paid, 4100 other income, or another own bank account's code for a transfer. \
+                      For an income account give vat: 'exempt' (the default, e.g. deposit interest), 'zero' or 'out_of_scope' (e.g. dividends).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
             obj(
-                json!({ "transaction_id": { "type": "string" }, "account": { "type": "string" }, "note": { "type": "string" } }),
+                json!({ "transaction_id": { "type": "string" }, "account": { "type": "string" }, "note": { "type": "string" },
+                        "vat": { "type": "string", "enum": INCOME_TREATMENTS } }),
                 &["transaction_id", "account"],
             )
         },
@@ -2685,7 +2756,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "categorise_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
                 let code = str_arg(input, "account").unwrap_or_default();
-                categorise_tx(st, ctx, &mut t, &code, str_arg(input, "note"), None).await?;
+                categorise_tx(st, ctx, &mut t, &code, str_arg(input, "note"), None, str_arg(input, "vat")).await?;
                 Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
             }
             "create_bank_rule" => {

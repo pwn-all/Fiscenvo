@@ -1053,6 +1053,7 @@ async fn ensure_recovery_unlocked(
     let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(()) };
     let s = crate::recovery::load(st, ctx).await?;
     let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
+    let income = crate::bank::income(st, ctx).await?;
     // Counted: two assets' identical adjustments on one day are two entries.
     let entries = |register: &[Asset]| -> BTreeMap<(Date, String), usize> {
         let (disposals, capital) = (disposals(register), capital(register, expenses));
@@ -1061,6 +1062,7 @@ async fn ensure_recovery_unlocked(
             expenses,
             disposals: &disposals,
             capital: &capital,
+            income: &income,
         };
         let mut out = BTreeMap::new();
         for p in crate::recovery::postings(&s, &cal, &docs, crate::filings::today()) {
@@ -1253,6 +1255,21 @@ impl JournalData {
     }
 }
 
+impl JournalData {
+    /// A manual journal may not post to the VAT accounts (1300, 2100): the VAT return reads documents, so VAT booked
+    /// by a journal would be in the books and in no return (docs/LEDGER.md "Journals"). Reversing an older journal
+    /// stays possible.
+    pub(crate) fn refuse_vat_accounts(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        for (i, l) in self.lines.iter().enumerate() {
+            if [acct::VAT_INPUT, acct::VAT_OUTPUT].contains(&l.account.as_str()) {
+                e.add(format!("lines.{i}.account"), "vat_account");
+            }
+        }
+        e.finish()
+    }
+}
+
 pub struct Journal {
     pub id: Uuid,
     pub data: JournalData,
@@ -1324,8 +1341,9 @@ pub struct Sources {
     journals: Vec<Journal>,
     /// Module postings with the only basis each belongs to (`None`: both).
     module: Vec<(Option<Basis>, Posting)>,
-    /// The VAT calendar and input tax apportionment settings, when the calendar is set (`recovery::postings`).
-    recovery: Option<Box<(crate::filings::Settings, crate::recovery::Settings)>>,
+    /// The VAT calendar and input tax apportionment settings, when the calendar is set, with the income booked from
+    /// bank lines (`recovery::postings`).
+    recovery: Option<Box<(crate::filings::Settings, crate::recovery::Settings, Vec<crate::bank::Income>)>>,
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
@@ -1339,7 +1357,11 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
         recovery: Box::pin(async {
             match crate::filings::settings(&st.db, ctx.id).await? {
-                Some(cal) => Ok::<_, AppError>(Some(Box::new((cal, crate::recovery::load(st, ctx).await?)))),
+                Some(cal) => Ok::<_, AppError>(Some(Box::new((
+                    cal,
+                    crate::recovery::load(st, ctx).await?,
+                    crate::bank::income(st, ctx).await?,
+                )))),
                 None => Ok(None),
             }
         })
@@ -1362,11 +1384,16 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     }));
     out.extend(src.journals.iter().filter_map(journal_posting));
     out.extend(src.module.iter().filter(|(b, _)| b.is_none_or(|b| b == basis)).map(|(_, p)| p.clone()));
-    if let Some((cal, s)) = src.recovery.as_deref() {
+    if let Some((cal, s, income)) = src.recovery.as_deref() {
         let (disposals, capital) = (disposals(&register), capital(&register, &src.expenses));
         let invoices = src.invoices.iter().collect();
-        let docs =
-            crate::recovery::Docs { invoices, expenses: &src.expenses, disposals: &disposals, capital: &capital };
+        let docs = crate::recovery::Docs {
+            invoices,
+            expenses: &src.expenses,
+            disposals: &disposals,
+            capital: &capital,
+            income,
+        };
         out.extend(crate::recovery::postings(s, cal, &docs, crate::filings::today()));
     }
     out.sort_by_key(|p| p.date);
@@ -2157,6 +2184,7 @@ async fn create_journal(
     ctx.require(Role::Accountant)?;
     data.reverses = None;
     data.validate(&Chart::load(&st, &ctx).await?)?;
+    data.refuse_vat_accounts()?;
     let id = insert_journal(&st, &ctx, &data).await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
 }
@@ -2543,7 +2571,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_journal_entry",
-        description: "Post a manual journal entry (opening balances, accruals, corrections). Lines must balance: total debits = total credits; each line is either a debit or a credit on an account code from get_trial_balance or the chart.",
+        description: "Post a manual journal entry (opening balances, accruals, corrections). Lines must balance: total debits = total credits; each line is either a debit or a credit on an account code from get_trial_balance or the chart. Never the VAT accounts 1300 or 2100: VAT is booked by invoices and purchases.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2653,6 +2681,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     reverses: None,
                 };
                 data.validate(&Chart::load(st, ctx).await?)?;
+                data.refuse_vat_accounts()?;
                 let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
                 let id = insert_journal(st, ctx, &data).await?;
                 let summary = format!("Journal entry {}: {} (AED {total})", data.date, data.memo);

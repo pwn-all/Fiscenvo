@@ -41,12 +41,15 @@ export const en = {
 	'faf.tax_agent_name': 'Tax agent name',
 	'faf.taan': 'Tax agent approval number (TAAN)',
 	'rf.title': 'Check a return file',
-	'rf.sub': 'Every VAT, Excise and Corporate Tax return file exported here (JSON, CSV, XLSX, XML or PDF) carries a seal. Choose a file to see whether it is still exactly as it was exported.',
+	'rf.sub': 'Every VAT, Excise and Corporate Tax return file exported here (JSON, CSV, XLSX, XML or PDF) carries a seal, and every FTA Audit File comes with its own .seal file. Choose a file (an FTA Audit File together with its .seal) to see whether it is still exactly as it was exported.',
 	'rf.pick': 'Choose a file',
 	'rf.status.unchanged': 'Unchanged: this {format} file is exactly as it was exported.',
 	'rf.status.changed': 'Changed: this {format} file was edited after it was exported. Export the return again.',
 	'rf.status.unknown_key': 'Sealed by another Fiscenvo server: it cannot be checked here.',
-	'rf.status.unsigned': 'No seal found: the file was not exported from Fiscenvo, was exported before return files were sealed, or was saved again in another program.'
+	'rf.status.unsigned': 'No seal found: the file was not exported from Fiscenvo, was exported before return files were sealed, or was saved again in another program.',
+	'faf.seal': 'Download the seal (.seal)',
+	'faf.seal_hint': 'Keep the .seal file with the FAF. Tax → Check a return file reads both and tells whether the FAF was changed; the FAF itself stays exactly in the FTA format.',
+	'rf.faf_needs_seal': 'This is an FTA Audit File: choose it together with its .seal file to check it.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -91,10 +94,13 @@ export const ar: Record<keyof typeof en, string> = {
 	'faf.tax_agent_name': 'اسم الوكيل الضريبي',
 	'faf.taan': 'رقم ترخيص الوكيل الضريبي (TAAN)',
 	'rf.title': 'التحقق من ملف إقرار ضريبي',
-	'rf.sub': 'يحمل كل ملف إقرار لضريبة القيمة المضافة أو الضريبة الانتقائية أو ضريبة الشركات يتم تصديره هنا (بصيغة JSON أو CSV أو XLSX أو XML أو PDF) ختمًا. اختر ملفًا لترى ما إذا كان لا يزال كما تم تصديره بالضبط.',
+	'rf.sub': 'يحمل كل ملف إقرار لضريبة القيمة المضافة أو الضريبة الانتقائية أو ضريبة الشركات يُصدَّر من هنا (JSON أو CSV أو XLSX أو XML أو PDF) ختمًا، ويُرفق بكل ملف تدقيق ضريبي ملف ختم ‎.seal خاص به. اختر ملفًا (وملف التدقيق مع ملف ‎.seal الخاص به) لترى ما إذا كان لا يزال كما تم تصديره بالضبط.',
 	'rf.pick': 'اختيار ملف',
 	'rf.status.unchanged': 'لم يتغير: هذا الملف {format} هو بالضبط كما تم تصديره.',
 	'rf.status.changed': 'تم التغيير: تم تعديل ملف {format} هذا بعد تصديره. قم بتصدير الإقرار مرة أخرى.',
 	'rf.status.unknown_key': 'مختومة بواسطة خادم Fiscenvo آخر: لا يمكن التحقق منها هنا.',
-	'rf.status.unsigned': 'لم يتم العثور على ختم: لم يتم تصدير الملف من Fiscenvo، أو تم تصديره قبل ختم ملفات الإقرارات، أو تم حفظه مرة أخرى في برنامج آخر.'
+	'rf.status.unsigned': 'لم يتم العثور على ختم: لم يتم تصدير الملف من Fiscenvo، أو تم تصديره قبل ختم ملفات الإقرارات، أو تم حفظه مرة أخرى في برنامج آخر.',
+	'faf.seal': 'تنزيل ملف الختم (‎.seal)',
+	'faf.seal_hint': 'احتفظ بملف ‎.seal مع ملف التدقيق. تقرأ أداة «التحقق من ملف إقرار» الملفين معًا وتبيّن ما إذا كان ملف التدقيق قد عُدّل، ويبقى ملف التدقيق نفسه بصيغة الهيئة تمامًا.',
+	'rf.faf_needs_seal': 'هذا ملف تدقيق ضريبي: اختره مع ملف الختم ‎.seal الخاص به للتحقق منه.'
 };

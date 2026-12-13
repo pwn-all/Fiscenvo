@@ -902,6 +902,20 @@ You can enter adjustments while the return is **Open** or **In review**:
 
 Totals are always calculated. Write the reason in **Notes for the team**.
 
+**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
+10,000 or less is corrected in the return of the period you find it in. Under **Corrections of earlier returns**
+choose **Add a correction** and enter the first day of the return corrected, the box, the net amount and the VAT
+of the correction (both negative to reduce), and what was wrong. The amounts go into the box's Amount and VAT
+columns, as the FTA's returns guide asks; the FTA Audit File codes them `OA` (output figures) or `IA` (boxes 9
+and 10). When the corrections of one period come to more than AED 10,000 of payable tax, the data checks warn:
+file a voluntary disclosure for that period instead.
+
+**Income outside invoices.** Income you post straight from a bank line to an income account (for example
+deposit interest to 4100 Other income) is in the return too: in box 5 when exempt (the default), box 4 when
+zero-rated, or in no box when out of scope (dividends, insurance payouts). Choose the treatment when you post the
+line. A standard-rated sale needs a tax invoice: issue it and match the line. Journal entries cannot post to the
+VAT accounts 1300 and 2100, because the return could not show that VAT.
+
 ### 6.4 Data checks
 
 Fiscenvo checks the period's data and lists what it finds:
@@ -1099,6 +1113,8 @@ admin gets a complete file.
    or recorded yet.
 4. Read the summary and the warnings (8.4 and 8.5). Fix what needs fixing and check again.
 5. Choose **Download FAF**. The file is named `<TRN>_FAF_<from>_<to>.csv`.
+6. Choose **Download the seal (.seal)** and keep that small file with the FAF. The FAF stays exactly in the
+   FTA's format; **Tax → Check a return file**, given both files, tells whether the FAF was changed.
 
 A company registered for excise also has an **Excise Tax** tab in the same card. It produces the
 Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf).

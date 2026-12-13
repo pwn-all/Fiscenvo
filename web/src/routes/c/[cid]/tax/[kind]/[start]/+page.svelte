@@ -11,6 +11,7 @@
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
 	import VatRecoveryCard from '#lib/components/VatRecoveryCard.svelte';
+	import VatCorrections from '#lib/components/VatCorrections.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -20,7 +21,8 @@
 		type Filing,
 		type FilingProvider,
 		type VatBox,
-		type VatBoxId
+		type VatBoxId,
+		type VatCorrection
 	} from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -39,6 +41,8 @@
 	let busy = $state<string | false>(false);
 	let adj = $state<Record<string, string>>({});
 	let adjErrors = $state<Record<string, string>>({});
+	let corrections = $state<VatCorrection[]>([]);
+	let corrErrors = $state<Record<string, string>>({});
 	let notes = $state('');
 	let sbr = $state(false);
 	let ctIn = $state<CtInputs>({ basis: 'accrual', cash_basis_approved: false, loss_continuity: true, turnover: '' });
@@ -63,6 +67,7 @@
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
 		}
 		adj = a;
+		corrections = (next.corrections ?? []).map((c) => ({ ...c }));
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
 		if (next.ct)
@@ -141,12 +146,16 @@
 			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
 		}
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
+		if (kind === 'vat') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0' }));
 		busy = 'save';
+		corrErrors = {};
 		try {
 			apply(await put<Filing>(base, body));
 			toast(t('common.saved'));
 		} catch (e) {
-			adjErrors = Object.fromEntries(Object.entries(fieldErrors(e)).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
+			const fields = fieldErrors(e);
+			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => k.startsWith('corrections')));
+			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
 			toastError(e);
 		} finally {
 			busy = false;
@@ -198,7 +207,13 @@
 
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
-		code.startsWith('expense_') || code === 'blocked_input_claimed' ? `/c/${cid}/expenses?open=${id}` : `/c/${cid}/invoices/${id}`;
+		code.startsWith('expense_') || code === 'blocked_input_claimed'
+			? `/c/${cid}/expenses?open=${id}`
+			: code === 'bank_income'
+				? `/c/${cid}/bank`
+				: code === 'correction_needs_voluntary_disclosure'
+					? `/c/${cid}/tax/vat/${id}`
+					: `/c/${cid}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -331,6 +346,10 @@
 			{/if}
 
 			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
+
+			{#if kind === 'vat' && (editable || corrections.length)}
+				<VatCorrections bind:corrections errors={corrErrors} {editable} />
+			{/if}
 
 			{#if f.excise}
 				<ExciseReturn {cid} ex={f.excise} {editable} bind:adj {adjErrors} />

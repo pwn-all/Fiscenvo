@@ -198,6 +198,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "stock_landed_seq",
     "self_billing_seq",
     "self_billing_credit_seq",
+    "excise_half_up_from",
     "payment_batch_seq",
     "vat_period_months",
     "vat_first_period_start",

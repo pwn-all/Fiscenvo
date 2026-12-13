@@ -1,0 +1,60 @@
+<script lang="ts">
+	// Corrections of earlier VAT returns reported in this one (docs/TAX-FILING.md "Corrections of earlier returns"): each
+	// goes in the Amount and VAT columns of its box, coded OA (output figures) or IA (boxes 9 and 10).
+	import { t } from '#lib/i18n/index.svelte.ts';
+	import type { VatCorrection } from '#lib/types.ts';
+	import Field from './Field.svelte';
+
+	let {
+		corrections = $bindable(),
+		errors,
+		editable
+	}: { corrections: VatCorrection[]; errors: Record<string, string>; editable: boolean } = $props();
+
+	const BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '6', '9', '10'];
+	const boxes = BOXES.map((b) => ({ value: b, label: `${b} · ${b === '9' || b === '10' ? 'IA' : 'OA'}` }));
+	const err = (i: number, f: string) => errors[`corrections.${i}.${f}`];
+</script>
+
+<section class="card stack">
+	<div class="stack tight">
+		<h2>{t('vc.title')}</h2>
+		<p class="small muted">{t('vc.hint')}</p>
+	</div>
+	{#each corrections as c, i (i)}
+		<div class="grid c3 row-item">
+			<Field id="vc-period-{i}" label={t('vc.period')} type="date" bind:value={c.period} readonly={!editable} error={err(i, 'period')} />
+			<Field id="vc-box-{i}" label={t('vc.box')} bind:value={c.box} options={boxes} disabled={!editable} error={err(i, 'box')} />
+			<Field id="vc-amount-{i}" label={t('vc.amount')} bind:value={c.amount} inputmode="decimal" readonly={!editable} error={err(i, 'amount')} />
+			<Field id="vc-vat-{i}" label={t('vc.vat')} bind:value={c.vat} inputmode="decimal" readonly={!editable} error={err(i, 'vat')} />
+			<div class="span2">
+				<Field id="vc-note-{i}" label={t('vc.note')} bind:value={c.note} maxlength={300} readonly={!editable} error={err(i, 'note')} />
+			</div>
+			{#if editable}
+				<div class="row end span3">
+					<button type="button" class="btn ghost sm" onclick={() => (corrections = corrections.filter((_, k) => k !== i))}>{t('vc.remove')}</button>
+				</div>
+			{/if}
+		</div>
+	{/each}
+	{#if editable}
+		<div>
+			<button type="button" class="btn" onclick={() => (corrections = [...corrections, { period: '', box: '1b', amount: '', vat: '', note: '' }])}>
+				{t('vc.add')}
+			</button>
+		</div>
+	{/if}
+</section>
+
+<style>
+	.row-item {
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.span2 {
+		grid-column: span 2;
+	}
+	.span3 {
+		grid-column: 1 / -1;
+	}
+</style>

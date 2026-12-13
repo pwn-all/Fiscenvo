@@ -7,6 +7,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use base64::Engine;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
@@ -736,6 +737,12 @@ async fn notes_counts_and_corrections() {
         content.contains(",20-12-2025,") && content.contains(",300.00,0.00,S,"),
         "pre-registration sale: no excise"
     );
+    // Sealed beside it (RD 3.1.3): the file check reads both.
+    let seal = file["seal"].as_str().unwrap();
+    let data = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(content));
+    let checked =
+        ceo.ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": data, "seal": seal }))).await;
+    assert_eq!(checked, json!({ "format": "faf", "status": "unchanged" }));
 }
 
 /// A negative box 7 correction saved while a deduction covered it cannot be approved once that deduction

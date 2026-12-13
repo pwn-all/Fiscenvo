@@ -181,6 +181,12 @@ one sent at the same moment, gets `409 already_reversed`). Neither a journal nor
 reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
 journal list reverses the entry and opens a copy of it to correct and save as a new journal.
 
+A manual journal (also one the assistant posts) cannot touch the VAT accounts 1300 and 2100 (`422
+lines.N.account: vat_account`): the VAT return reads documents, so VAT booked by a journal would be in the books
+and in no return. VAT comes from invoices and purchases, payments to the FTA are bank lines on 2100, and a
+correction of a filed return is entered on a later return ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)).
+Reversing an older journal that touched them stays possible.
+
 ## Amendments
 
 The FTA's Tax Accounting Software checklist asks that recorded entries are protected once a period is
@@ -337,7 +343,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/accounts?as_of` | viewer | `Account[]` with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
-| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }` |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }`; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |

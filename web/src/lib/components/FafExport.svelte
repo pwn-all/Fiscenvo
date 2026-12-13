@@ -27,6 +27,8 @@
 	let to = $state(end.toISOString().slice(0, 10));
 	let summary = $state<Summary | null>(null);
 	let busy = $state(false);
+	// The seal of the last download, saved as `<file>.seal` beside it (the FAF itself stays in the FTA format).
+	let seal = $state<{ name: string; text: string } | null>(null);
 
 	const query = $derived(`?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
 
@@ -44,9 +46,10 @@
 	async function download() {
 		busy = true;
 		try {
-			const res = await get<{ name: string; content: string; summary: Summary }>(`/api/companies/${cid}/${path}${query}`);
+			const res = await get<{ name: string; content: string; summary: Summary; seal: string }>(`/api/companies/${cid}/${path}${query}`);
 			summary = res.summary;
 			downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
+			seal = { name: `${res.name}.seal`, text: res.seal };
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -80,16 +83,24 @@
 	{#if excise}
 		<div class="tabs seg" role="tablist" aria-label={t('faf.title')}>
 			{#each ['vat', 'excise'] as const as k (k)}
-				<button role="tab" aria-selected={tax === k} onclick={() => ((tax = k), (summary = null))}>{t(`faf.tax_${k}`)}</button>
+				<button role="tab" aria-selected={tax === k} onclick={() => ((tax = k), (summary = null), (seal = null))}>{t(`faf.tax_${k}`)}</button>
 			{/each}
 		</div>
 	{/if}
 	<div class="row end-items">
-		<div class="grow"><Field id="faf-from" label={t('faf.from')} type="date" bind:value={from} oninput={() => (summary = null)} /></div>
-		<div class="grow"><Field id="faf-to" label={t('faf.to')} type="date" bind:value={to} oninput={() => (summary = null)} /></div>
+		<div class="grow"><Field id="faf-from" label={t('faf.from')} type="date" bind:value={from} oninput={() => ((summary = null), (seal = null))} /></div>
+		<div class="grow"><Field id="faf-to" label={t('faf.to')} type="date" bind:value={to} oninput={() => ((summary = null), (seal = null))} /></div>
 		<button type="button" class="btn" onclick={check} disabled={busy || !from || !to}>{t('faf.check')}</button>
 		<button type="button" class="btn primary" onclick={download} disabled={busy || !from || !to}><Icon name="download" size={18} />{t('faf.download')}</button>
 	</div>
+	{#if seal}
+		<div class="row">
+			<button type="button" class="btn" onclick={() => seal && downloadBlob(new Blob([seal.text], { type: 'text/plain' }), seal.name)}>
+				<Icon name="shield" size={18} />{t('faf.seal')}
+			</button>
+			<span class="small muted grow">{t('faf.seal_hint')}</span>
+		</div>
+	{/if}
 	{#if summary}
 		<div class="stack tight" role="status" aria-live="polite">
 			{#if summary.file && !summary.file.ok}

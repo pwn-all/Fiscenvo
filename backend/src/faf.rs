@@ -365,7 +365,19 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             money(if foreign { sign * d.vat_amount } else { Decimal::ZERO }),
         ]);
     }
-    out += &row(vec!["PurcDataEnd".into(), money(p_net), money(p_vat), expenses.len().to_string()]);
+    // Corrections of earlier returns reported in these returns: input tax (`IA`, boxes 9 and 10) and the output tax of
+    // the reverse charge (`OA`, boxes 3 and 6), dated on the last day of the return reporting them.
+    let mut p_count = expenses.len();
+    for (i, (reported, c)) in
+        snap.corrections.iter().enumerate().filter(|(_, (_, c))| ["3", "6", "9", "10"].contains(&c.box_id.as_str()))
+    {
+        (p_net, p_vat, p_count) = (p_net + c.amount, p_vat + c.vat, p_count + 1);
+        if ["9", "10"].contains(&c.box_id.as_str()) {
+            p_recoverable += c.vat;
+        }
+        out += &correction_row(*reported, c, i, true);
+    }
+    out += &row(vec!["PurcDataEnd".into(), money(p_net), money(p_vat), p_count.to_string()]);
 
     // 3. Supply listing: every invoice and credit note line, by invoice (tax) date. Each line's AED
     // value is its share of its tax category's total, rounded as the VAT return rounds it.
@@ -431,6 +443,45 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             ]);
         }
     }
+    // Income booked straight from bank lines, by its treatment (docs/TAX-FILING.md "Income outside invoices").
+    for i in &snap.income {
+        let code = match i.treatment.as_str() {
+            "zero" => "ZR",
+            "exempt" => "EX",
+            _ => "OS",
+        };
+        if code != "OS" {
+            reported_net += i.aed;
+        }
+        (s_net, s_count) = (s_net + i.aed, s_count + 1);
+        let id = i.id.to_string();
+        out += &row(vec![
+            text(&i.counterparty, 100),
+            String::new(),
+            date(i.date),
+            text(if i.reference.is_empty() { &id } else { &i.reference }, 50),
+            "1".into(),
+            text(&i.description, 250),
+            money(i.aed),
+            money(Decimal::ZERO),
+            code.into(),
+            String::new(),
+            "XXX".into(),
+            money(Decimal::ZERO),
+            money(Decimal::ZERO),
+        ]);
+    }
+    // Corrections of earlier returns to output figures (`OA`, boxes 1a-1g, 4 and 5).
+    for (i, (reported, c)) in
+        snap.corrections.iter().enumerate().filter(|(_, (_, c))| !["3", "6", "9", "10"].contains(&c.box_id.as_str()))
+    {
+        reported_net += c.amount;
+        if c.box_id.starts_with('1') {
+            reported_vat += c.vat;
+        }
+        (s_net, s_vat, s_count) = (s_net + c.amount, s_vat + c.vat, s_count + 1);
+        out += &correction_row(*reported, c, i, false);
+    }
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
     // 4. General ledger.
@@ -487,6 +538,22 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         "warnings": warnings,
     });
     Ok(Built { csv: out, summary })
+}
+
+/// A correction of an earlier return as a listing row (purchase listing when `purchase`), coded `OA` or `IA`.
+fn correction_row(reported: Date, c: &filings::Correction, i: usize, purchase: bool) -> String {
+    let what = text(&format!("Correction of the VAT return of {}: {}", c.period, c.note), 250);
+    let number = text(&format!("Correction {}", c.period), 50);
+    let mut cells = vec![String::new(), String::new(), date(reported), number];
+    if purchase {
+        cells.push(String::new()); // PermitNo
+    }
+    cells.extend([(i + 1).to_string(), what, money(c.amount), money(c.vat), c.code().into()]);
+    if !purchase {
+        cells.push(String::new()); // Country
+    }
+    cells.extend(["XXX".into(), money(Decimal::ZERO), money(Decimal::ZERO)]);
+    row(cells)
 }
 
 /// Table 1, Company Information, the same in the VAT and the Excise file (`trn`: the TRN of that tax).
@@ -594,7 +661,8 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     let trn = ctx.profile(&st.db).await?.trn.unwrap_or_else(|| "FAF".into());
     let name = format!("{trn}_FAF_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.exported", json!({ "from": q.from, "to": q.to, "ok": b.summary["ok"] })).await;
-    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary })))
+    let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
+    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary, "seal": seal })))
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +784,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             let Some((item, x)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
             let tax = match kind {
                 Some(k) => {
-                    let t = excise::tax(x, day, l.quantity).1;
+                    let t = excise::tax(x, day, l.quantity, b.half_up(day)).1;
                     if k == "export" { -t } else { t }
                 }
                 None => Decimal::ZERO,
@@ -867,7 +935,8 @@ async fn excise_export(
     let name = format!("{trn}_ExciseFAF_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.exported", json!({ "tax": "excise", "from": q.from, "to": q.to, "ok": b.summary["ok"] }))
         .await;
-    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary })))
+    let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
+    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary, "seal": seal })))
 }
 
 #[cfg(test)]

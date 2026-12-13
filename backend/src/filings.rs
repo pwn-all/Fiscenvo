@@ -214,6 +214,41 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
 const EMIRATE_BOXES: [(&str, &str); 7] =
     [("1a", "AUH"), ("1b", "DXB"), ("1c", "SHJ"), ("1d", "AJM"), ("1e", "UAQ"), ("1f", "RAK"), ("1g", "FUJ")];
 const VAT_ADJUSTABLE: [&str; 10] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
+/// Boxes a correction of an earlier return can go in: output figures (`OA`) and input figures (9, 10: `IA`).
+const CORRECTION_BOXES: [&str; 13] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "3", "4", "5", "6", "9", "10"];
+/// Above this net difference in payable tax for one earlier period a return cannot correct it: a voluntary disclosure
+/// is needed (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10).
+const CORRECTION_LIMIT: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
+
+/// An error of an earlier VAT return corrected in this one: its net amount and VAT go in the Amount and VAT columns of
+/// its box (FTA "VAT User Guide | Returns" (2021), boxes 1 and 9; the RD's tax codes `OA` and `IA`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Correction {
+    /// First day of the return being corrected.
+    pub period: String,
+    #[serde(rename = "box")]
+    pub box_id: String,
+    /// Net amount of the correction in AED, signed.
+    pub amount: Decimal,
+    /// Its VAT in AED, signed.
+    pub vat: Decimal,
+    pub note: String,
+}
+
+impl Correction {
+    /// The RD's tax code: `IA` for input tax (boxes 9 and 10), `OA` for output figures.
+    pub fn code(&self) -> &'static str {
+        if self.input() { "IA" } else { "OA" }
+    }
+    fn input(&self) -> bool {
+        self.box_id == "9" || self.box_id == "10"
+    }
+    /// What it changes the payable tax by.
+    fn payable(&self) -> Decimal {
+        if self.input() { -self.vat } else { self.vat }
+    }
+}
 pub const VAT_CHECKLIST: [&str; 5] =
     ["sales_complete", "purchases_complete", "imports_reverse_charge", "adjustments_reviewed", "figures_reconciled"];
 pub const CT_CHECKLIST: [&str; 5] =
@@ -296,6 +331,10 @@ struct Inputs {
     /// Input tax apportionment (VAT returns of a company with exempt supplies; `vat_inputs`). Boxed: these inputs
     /// live in futures the assistant and MCP nest deeply.
     recovery: Option<Box<recovery::Figures>>,
+    /// Income booked straight from bank lines dated in the period (`vat_inputs`).
+    income: Vec<crate::bank::Income>,
+    /// Corrections of earlier returns reported in this one.
+    corrections: Vec<Correction>,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
@@ -319,12 +358,23 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(st, ctx, p.start, p.end).await?;
-    Ok(Inputs { invoices, drafts, expenses, pending, others, recovery: None })
+    Ok(Inputs {
+        invoices,
+        drafts,
+        expenses,
+        pending,
+        others,
+        recovery: None,
+        income: Vec::new(),
+        corrections: Vec::new(),
+    })
 }
 
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
 async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
     let mut inp = inputs(st, ctx, p).await?;
+    let income = crate::bank::income(st, ctx).await?;
+    inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     let s = recovery::load(st, ctx).await?;
     // The purchases of the tax year before the period (its wash-up) up to the period's end; the scheme's assets bring
@@ -332,7 +382,8 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let from = p.start.previous_day().map_or(p.start, |d| recovery::tax_year(&s, &cal, d).0);
     let (expenses, disposals, capital) = ledger::recovery_sources(st, ctx, from, p.end).await?;
     let invoices = inp.invoices.iter().chain(&inp.others).collect();
-    let docs = recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital };
+    let docs =
+        recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital, income: &income };
     inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     Ok(inp)
 }
@@ -342,13 +393,18 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
 pub(crate) struct VatSnapshot {
     pub invoices: Vec<Stored>,
     pub expenses: Vec<StoredExpense>,
+    pub income: Vec<crate::bank::Income>,
+    /// Corrections reported in the returns of the dates, with the last day of the return reporting each.
+    pub corrections: Vec<(Date, Correction)>,
     pub drafts: usize,
     pub pending: usize,
     pub figures: Value,
 }
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
-    let inp = Box::pin(vat_inputs(st, ctx, &Period { start, end, due: end })).await?;
+    let mut inp = Box::pin(vat_inputs(st, ctx, &Period { start, end, due: end })).await?;
+    let corrections = corrections_in(st, ctx, start, end).await?;
+    inp.corrections = corrections.iter().map(|(_, c)| c.clone()).collect();
     let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
     Ok(VatSnapshot {
         drafts: inp.drafts.len(),
@@ -356,7 +412,33 @@ pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, e
         figures,
         invoices: inp.invoices,
         expenses: inp.expenses,
+        income: inp.income,
+        corrections,
     })
+}
+
+/// The corrections reported in the VAT returns whose periods lie in `[start, end]`.
+async fn corrections_in(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<Vec<(Date, Correction)>> {
+    let rows = sqlx::query(
+        "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = 'vat' \
+         AND period_start >= $2 AND period_end <= $3 ORDER BY period_start",
+    )
+    .bind(ctx.id)
+    .bind(start)
+    .bind(end)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (from, to): (Date, Date) = (r.get("period_start"), r.get("period_end"));
+        let aad = filing_aad(ctx.id, "vat", from);
+        let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &r.get::<Vec<u8>, _>("data"))
+            .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
+        let data: FilingData =
+            serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
+        out.extend(data.corrections.into_iter().map(|c| (to, c)));
+    }
+    Ok(out)
 }
 
 fn vat_figures(
@@ -432,6 +514,19 @@ fn vat_figures(
         add("9", net9, vat9);
         add("10", net10, vat10);
     }
+    // Income booked straight from a bank line, by its treatment (docs/TAX-FILING.md "Income outside invoices").
+    for i in &inp.income {
+        match i.treatment.as_str() {
+            "zero" => add("4", i.aed, zero()),
+            "exempt" => add("5", i.aed, zero()),
+            _ => {}
+        }
+    }
+    for c in &inp.corrections {
+        if let Some(b) = CORRECTION_BOXES.iter().find(|b| **b == c.box_id) {
+            add(b, round2(c.amount), round2(c.vat));
+        }
+    }
 
     let a = |b: &str| adj.get(b).copied().unwrap_or_else(zero);
     let get = |b: &str| rows.get(b).copied().unwrap_or((zero(), zero()));
@@ -472,6 +567,14 @@ fn vat_figures(
 
     let mut checks = Vec::new();
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
+    let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
+    check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
+    let mut by_period: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for c in &inp.corrections {
+        *by_period.entry(&c.period).or_default() += c.payable();
+    }
+    let over = by_period.iter().filter(|(_, net)| net.abs() > CORRECTION_LIMIT).map(|(p, _)| p.to_string()).collect();
+    check(&mut checks, "correction_needs_voluntary_disclosure", "warning", over);
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     let std_exp = || inp.expenses.iter().filter(|e| e.data.treatment == "standard");
     check(
@@ -675,6 +778,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     let mut checks = Vec::new();
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
+    let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
+    check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
+    let mut by_period: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for c in &inp.corrections {
+        *by_period.entry(&c.period).or_default() += c.payable();
+    }
+    let over = by_period.iter().filter(|(_, net)| net.abs() > CORRECTION_LIMIT).map(|(p, _)| p.to_string()).collect();
+    check(&mut checks, "correction_needs_voluntary_disclosure", "warning", over);
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     for w in &r.warnings {
         let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold"].contains(&w.as_str())
@@ -818,6 +929,8 @@ struct FilingData {
     tp_overrides: BTreeMap<Uuid, String>,
     /// CT: related-party transactions that have no document (loans, interest, benefits).
     tp_manual: Vec<transfer_pricing::Manual>,
+    /// VAT: errors of earlier returns corrected in this one.
+    corrections: Vec<Correction>,
 }
 
 struct Ctx {
@@ -943,7 +1056,9 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
 async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, Vec<Check>, Inputs)> {
     // Boxed: the assistant and MCP reach this deep inside their own futures.
     let inp = if f.kind == "vat" {
-        Box::pin(vat_inputs(st, ctx, &f.period)).await?
+        let mut inp = Box::pin(vat_inputs(st, ctx, &f.period)).await?;
+        inp.corrections = f.data.corrections.clone();
+        inp
     } else {
         inputs(st, ctx, &f.period).await?
     };
@@ -1016,7 +1131,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
         "checklist": checklist, "checks": checks,
-        "adjustments": f.data.adjustments, "notes": f.data.notes,
+        "adjustments": f.data.adjustments, "corrections": f.data.corrections, "notes": f.data.notes,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
         "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live),
@@ -1419,6 +1534,8 @@ fn editable(f: &Ctx) -> AppResult<()> {
 #[serde(default)]
 struct UpdateIn {
     adjustments: BTreeMap<String, Decimal>,
+    /// VAT: the corrections of earlier returns (left out: unchanged).
+    corrections: Option<Vec<Correction>>,
     notes: Option<String>,
     sbr_elected: Option<bool>,
     refund_requested: Option<bool>,
@@ -1460,12 +1577,37 @@ async fn update(
             e.decimal(&field, *val, Decimal::ZERO, max, 2);
         }
     }
+    let corrections = req.corrections.unwrap_or_else(|| f.data.corrections.clone());
+    if kind != "vat" && !corrections.is_empty() {
+        e.add("corrections", "invalid");
+    }
+    if corrections.len() > 50 {
+        e.add("corrections", "too_long");
+    }
+    for (i, c) in corrections.iter().enumerate() {
+        let field = |name: &str| format!("corrections.{i}.{name}");
+        match v::parse_date(&c.period) {
+            None => e.add(field("period"), "invalid_date"),
+            Some(d) if d >= f.period.start => e.add(field("period"), "out_of_range"), // an earlier return only
+            Some(_) => {}
+        }
+        if !CORRECTION_BOXES.contains(&c.box_id.as_str()) {
+            e.add(field("box"), "invalid");
+        }
+        e.decimal(&field("amount"), c.amount, -max, max, 2);
+        e.decimal(&field("vat"), c.vat, -max, max, 2);
+        if (c.box_id == "4" || c.box_id == "5") && !c.vat.is_zero() {
+            e.add(field("vat"), "out_of_range"); // zero-rated and exempt supplies carry no VAT
+        }
+        e.text(&field("note"), &c.note, 1, 300);
+    }
     e.opt_text("notes", &req.notes, 4000);
     if let Some(t) = req.ct.as_ref().and_then(|c| c.turnover) {
         e.decimal("ct.turnover", t, Decimal::ZERO, max, 2);
     }
     e.finish()?;
     f.data.adjustments = req.adjustments.into_iter().map(|(k, v)| (k, round2(v))).collect();
+    f.data.corrections = corrections;
     if kind == "excise" {
         excise::check_adjustments(&st, &ctx, &f.period, &f.data.adjustments).await?;
     }

@@ -173,7 +173,12 @@ export const en = {
 	'bank.archive_title': 'Archive this bank account?',
 	'bank.archive_body': 'It leaves imports, matching and account pickers. Its lines, postings and history stay, and you can unarchive it at any time.',
 	'bank.account_archived': 'Bank account archived',
-	'bank.account_unarchived': 'Bank account unarchived'
+	'bank.account_unarchived': 'Bank account unarchived',
+	'bank.income_vat': 'VAT treatment of this income',
+	'bank.income_vat.exempt': 'Exempt (box 5), e.g. deposit interest',
+	'bank.income_vat.zero': 'Zero-rated (box 4)',
+	'bank.income_vat.out_of_scope': 'Out of scope (not in the return), e.g. dividends',
+	'bank.income_vat_hint': 'A standard-rated supply needs a tax invoice: issue one and match this line to it.'
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -346,5 +351,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.archive_title': 'هل تريد أرشفة هذا الحساب المصرفي؟',
 	'bank.archive_body': 'يتم استبعاد عمليات الاستيراد والمطابقة واختيار الحسابات. أما الأسطر والتسجيلات والسجلات فتبقى، ويمكنك إزالة الأرشفة في أي وقت.',
 	'bank.account_archived': 'تمت أرشفة الحساب البنكي',
-	'bank.account_unarchived': 'تم إلغاء أرشفة الحساب البنكي'
+	'bank.account_unarchived': 'تم إلغاء أرشفة الحساب البنكي',
+	'bank.income_vat': 'المعاملة الضريبية لهذا الدخل',
+	'bank.income_vat.exempt': 'معفى (الخانة 5)، مثل فوائد الودائع',
+	'bank.income_vat.zero': 'خاضع لنسبة الصفر (الخانة 4)',
+	'bank.income_vat.out_of_scope': 'خارج النطاق (لا يُدرج في الإقرار)، مثل توزيعات الأرباح',
+	'bank.income_vat_hint': 'التوريد الخاضع للنسبة الأساسية يتطلب فاتورة ضريبية: أصدرها وطابق هذا البند معها.'
 };

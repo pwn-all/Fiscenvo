@@ -84,6 +84,11 @@ Fields: CustomerName, CustomerTRN, InvoiceDate, InvoiceNo, LineNo, ProductDescri
 SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
 
 - Country is filled only for zero-rated supplies to customers outside the UAE (exports).
+- After the documents: income booked straight from bank lines (one row each: the counterparty, the bank reference
+  as invoice number, `EX`, `ZR` or `OS` by its treatment, [TAX-FILING.md](TAX-FILING.md#income-outside-invoices)),
+  then the corrections of earlier returns to output figures (`OA`; boxes 3 and 6, and input tax `IA`, are in the
+  purchase listing), dated on the last day of the return reporting them, numbered `Correction <period>`
+  ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)).
 - A debit note is an invoice (an additional tax invoice, see [E-INVOICING.md](E-INVOICING.md#debit-notes)),
   so its lines are positive, under its own number and date.
 - Each line's AED amounts are its share of its tax category's total on the document. The VAT return
@@ -128,7 +133,9 @@ TransactionID (`T` plus the posting number), SourceDocumentID, SourceType, Debit
 | `ZR` | zero rated (Z) | zero rated |
 | `EX` | exempt (E) | exempt |
 | `RC` | reverse charge (AE) | reverse charge, imports of goods declared in the return |
-| `OS` | out of scope (O) | out of scope, other, goods under a customs suspension or in a designated zone (not imported for VAT yet, Executive Regulation Art. 47(1)) |
+| `OS` | out of scope (O); bank-line income out of scope | out of scope, other, goods under a customs suspension or in a designated zone (not imported for VAT yet, Executive Regulation Art. 47(1)) |
+| `OA` | correction of an earlier return's output figures (boxes 1a–1g, 4, 5) | correction of the reverse charge output tax (boxes 3, 6) |
+| `IA` | – | correction of an earlier return's input tax (boxes 9, 10) |
 
 Imported goods whose VAT was paid at customs are `SR`: an input tax paid like a standard-rated purchase and
 recovered in box 9 (RD Appendix 8: box 9 covers "other purchases for which VAT has been paid").
@@ -145,7 +152,8 @@ The check and the download return the same summary:
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
 
 The return figures are computed live for the period, from the same documents as the VAT return
-page, before any manual adjustments.
+page and the corrections of earlier returns reported in the returns of the period, before any manual
+adjustments.
 
 The file check is the output control of the FTA checklist ("notify users when the FAF is not
 generated correctly"): each problem names the file line, the FTA field and what is wrong
@@ -166,7 +174,17 @@ Warnings:
 | Method | Path | Who | Result |
 | ------ | ---- | --- | ------ |
 | GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, ledger, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
-| GET | `/api/companies/:cid/faf?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | `{ name: "<TRN>_FAF_<from>_<to>.csv", content, summary }`, and audits `faf.exported` |
+| GET | `/api/companies/:cid/faf?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | `{ name: "<TRN>_FAF_<from>_<to>.csv", content, summary, seal }`, and audits `faf.exported` |
+
+### Seal
+
+The RD says "The taxpayer should not be able to modify any value in the FAF" (3.1.3). Every export (VAT and
+Excise) carries `seal`: the [return-file seal](TAX-FILING.md#return-files) (`hmac-sha256:<key id>:<hex>`,
+format `faf`) over the CSV's exact bytes. Appendix 5 has no field for it and the file check refuses rows after
+the last table, so the seal is a file of its own: the app saves it as `<name>.seal` beside the FAF, and the FAF
+stays exactly in the FTA's format. **Tax → Check a return file** takes the FAF together with its `.seal`
+(`POST /filings/check-file` with `{ file, seal }`) and answers unchanged, changed or sealed by another server;
+a FAF without its seal reads as `{ format: "faf", status: "unsigned" }`.
 
 `422 to: out_of_range` when `to` is before `from` or the period is longer than five years.
 
@@ -293,7 +311,7 @@ Warnings: `excise_trn_missing`, `exports_not_deducted` (proof of export is off),
 | Method | Path | Who | Result |
 | ------ | ---- | --- | ------ |
 | GET | `/api/companies/:cid/faf/excise/check?from=&to=` | accountant+ | the summary: `{ from, to, version, tax: "excise", purchases, supplies, stock, ledger, ok, warnings }` |
-| GET | `/api/companies/:cid/faf/excise?from=&to=` | accountant+ | `{ name, content, summary }`, and audits `faf.exported` |
+| GET | `/api/companies/:cid/faf/excise?from=&to=` | accountant+ | `{ name, content, summary, seal }` ([seal](#seal)), and audits `faf.exported` |
 
 ### Key data elements (Certification Guidelines, test case 7)
 

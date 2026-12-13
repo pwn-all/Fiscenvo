@@ -414,6 +414,8 @@ pub struct Docs<'a> {
     pub expenses: &'a [StoredExpense],
     pub disposals: &'a [(Date, Decimal)],
     pub capital: &'a [CapitalAsset],
+    /// Income booked straight from bank lines (`bank::income`).
+    pub income: &'a [crate::bank::Income],
 }
 
 /// A fixed asset under the capital assets scheme (Art. 57-58), as the register stores it (`ledger::AssetData`).
@@ -569,6 +571,14 @@ impl Docs<'_> {
                     "E" => out.total += amount,
                     _ => {}
                 }
+            }
+        }
+        // Income from bank lines as its boxes show it: zero-rated is taxable, exempt is not (box 4 or 5).
+        for i in self.income.iter().filter(|i| start <= i.date && i.date <= end) {
+            match i.treatment.as_str() {
+                "zero" => (out.taxable, out.total) = (out.taxable + i.aed, out.total + i.aed),
+                "exempt" => out.total += i.aed,
+                _ => {}
             }
         }
         out.capital_assets = self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum();
@@ -1065,7 +1075,7 @@ mod tests {
                 [expense(day, a, "taxable"), expense(day, b, "exempt"), expense(day, r, "residual")]
             })
             .collect();
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings { exempt_supplies: true, ..Default::default() };
         let got: Vec<(Decimal, Decimal)> = ["2026-04-01", "2026-07-01", "2026-10-01", "2027-01-01"]
             .iter()
@@ -1141,7 +1151,7 @@ mod tests {
             expense("2026-04-10", "300", "taxable"),
             expense("2026-04-12", "100", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings::default();
         let march = period(&s, &cal, &docs, day("2026-03-01"), day("2026-03-31"));
         assert_eq!((march.computed, march.percent, march.recoverable), (false, d("0"), d("0.00")));
@@ -1157,7 +1167,7 @@ mod tests {
             period(
                 &Settings::default(),
                 &q,
-                &Docs { invoices: vec![], expenses: &[], disposals: &[], capital: &[] },
+                &Docs { invoices: vec![], expenses: &[], disposals: &[], capital: &[], income: &[] },
                 day(start),
                 day(start) + Duration::days(80),
             )
@@ -1224,10 +1234,24 @@ mod tests {
             // A used car sold for 21,000 bought for 10,500: box 1 takes 21,000 less 500 VAT on the margin.
             sale("2028-05-13", "N", "21000", "00100000", Some("10500")),
         ];
-        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[], capital: &[] };
+        let docs = Docs { invoices: sales.iter().collect(), expenses: &[], disposals: &[], capital: &[], income: &[] };
         let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
         assert_eq!((sup.taxable, sup.total), (d("26500.00"), d("30500.00")));
         assert_eq!(whole_percent(sup.taxable, sup.total), Some(d("87")));
+        // Income booked from bank lines counts as its box does: exempt interest (5), zero-rated (4), out of scope.
+        let line = |amount: &str, treatment: &str| crate::bank::Income {
+            id: uuid::Uuid::nil(),
+            date: day("2028-05-20"),
+            aed: d(amount),
+            treatment: treatment.into(),
+            counterparty: String::new(),
+            reference: String::new(),
+            description: String::new(),
+        };
+        let income = [line("4000", "exempt"), line("1000", "zero"), line("9000", "out_of_scope")];
+        let docs = Docs { income: &income, ..docs };
+        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
+        assert_eq!((sup.taxable, sup.total), (d("27500.00"), d("35500.00")));
     }
 
     #[test]
@@ -1239,7 +1263,7 @@ mod tests {
         margin.data.treatment = "margin_goods".into();
         margin.data.net_amount = d("100000");
         let expenses = [zero, margin, expense("2026-05-10", "50", "residual"), expense("2026-05-10", "50", "taxable")];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let it = docs.input_tax(day("2026-05-01"), day("2026-05-31"));
         assert_eq!((it.residual, it.net), (d("50.00"), d("1000.00")), "only the purchase with VAT");
     }
@@ -1258,7 +1282,7 @@ mod tests {
             expense("2026-08-10", "600", "taxable"),
             expense("2026-08-10", "400", "exempt"),
         ];
-        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[] };
+        let docs = Docs { invoices: vec![], expenses: &expenses, disposals: &[], capital: &[], income: &[] };
         let s = Settings { exempt_supplies: true, ..Default::default() };
         let w = annual(&s, &cal, &docs, (day("2026-04-01"), day("2027-03-31"))).expect("a wash-up");
         assert_eq!((w.input_tax.residual, w.recovered, w.adjustment), (d("0.00"), d("-200.00"), d("200.00")));
@@ -1294,7 +1318,7 @@ mod tests {
     }
 
     fn docs_of<'a>(invoices: &'a [Stored], expenses: &'a [StoredExpense], capital: &'a [CapitalAsset]) -> Docs<'a> {
-        Docs { invoices: invoices.iter().collect(), expenses, disposals: &[], capital }
+        Docs { invoices: invoices.iter().collect(), expenses, disposals: &[], capital, income: &[] }
     }
 
     /// VATGIT1 2.4 "Actual use adjustment", continuing Company A: the outputs-based method gives 40M / (40M + 360M) =

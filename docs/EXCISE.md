@@ -86,7 +86,12 @@ Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
   since 1 December 2019 (Cabinet Decision No. 55 of 2019, Art. 2); AED 1 per ml of e-liquid added from
   1 September 2026 by Cabinet Decision No. 137 of 2026 (Art. 2), which replaced it. The item's "content
   per unit" holds the number of cigarettes, grams or ml.
-- **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils.
+- **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils, both
+  half away from zero, as VAT rounds ("simple arithmetic rules", RD Appendix 2): 0.355 l × AED 0.79 = 0.28045
+  gives 0.2805. Until December 2026 the four decimals rounded a midpoint to even (0.2804): the movements of a
+  company up to the end of its last excise return approved, submitted or filed by then keep that rounding
+  (migration 0097, `companies.excise_half_up_from`), so those returns and their ledger entries never move.
+  Approved returns also keep their frozen figures whatever changes later.
 
 ## Taxable events and deductions
 
