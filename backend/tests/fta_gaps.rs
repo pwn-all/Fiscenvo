@@ -725,20 +725,115 @@ async fn vat_return_files_are_sealed() {
     let vat9 = nine.children().find(|c| c.has_tag_name("VAT")).and_then(|c| c.text());
     assert_eq!(vat9, Some("5.00"), "box 9 holds the purchase's VAT");
     assert!(!xml.contains("VendorFTARegistration"), "no registration number before certification");
+    assert!(!xml.contains("VendorName"), "no vendor name unless the operator sets one");
 
-    // With the vendor's FTA registration number set, every file carries it, still sealed.
+    // With the vendor's name and FTA registration number set, every file carries them, still sealed.
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
     let mut cfg = test_config(url.clone());
     cfg.fta_registration = Some("FTA-TAS-000123".into());
+    cfg.fta_vendor_name = Some("Gulf Software Vendor LLC".into());
     b.app = app(AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg));
     for (format, want) in [
-        ("json", "\"vendor_fta_registration\": \"FTA-TAS-000123\""),
-        ("csv", "\"vendor_fta_registration\",\"FTA-TAS-000123\""),
-        ("xlsx", "Vendor FTA registration FTA-TAS-000123"),
-        ("xml", "<VendorFTARegistration>FTA-TAS-000123</VendorFTARegistration>"),
+        ("json", ["\"vendor_fta_registration\": \"FTA-TAS-000123\"", "\"vendor_name\": \"Gulf Software Vendor LLC\""]),
+        ("csv", ["\"vendor_fta_registration\",\"FTA-TAS-000123\"", "\"vendor_name\",\"Gulf Software Vendor LLC\""]),
+        ("xlsx", ["Vendor FTA registration FTA-TAS-000123", "Vendor Gulf Software Vendor LLC"]),
+        (
+            "xml",
+            [
+                "<VendorFTARegistration>FTA-TAS-000123</VendorFTARegistration>",
+                "<VendorName>Gulf Software Vendor LLC</VendorName>",
+            ],
+        ),
     ] {
         let file = download(&b, &export(format)).await;
-        assert!(String::from_utf8_lossy(&file).contains(want), "{format}");
+        for want in want {
+            assert!(String::from_utf8_lossy(&file).contains(want), "{format}: {want}");
+        }
         assert_eq!(check(&mut b, &file).await["status"], "unchanged", "{format}");
     }
+}
+
+/// The Excise return and the Corporate Tax files carry the same seal as the VAT return, and the same check reads
+/// them: as exported they are unchanged, one byte edited they are changed.
+#[tokio::test]
+async fn excise_and_corporate_tax_files_are_sealed() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                         "activities": ["importer"], "export_evidence": true });
+    b.ok("PUT", &format!("{base}/excise/settings"), Some(excise)).await;
+    let ex = format!("{base}/filings/excise/2026-01-01");
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let files = [
+        ("json", format!("{ex}/export")),
+        ("csv", format!("{ex}/export?format=csv")),
+        ("xlsx", format!("{ex}/export?format=xlsx")),
+        ("pdf", format!("{ex}/export?format=pdf")),
+        ("json", format!("{ct}/export")),
+        ("csv", format!("{ct}/export?format=csv")),
+        ("csv", format!("{ct}/transfer-pricing?format=csv")),
+        ("xlsx", format!("{ct}/transfer-pricing?format=xlsx")),
+        ("pdf", format!("{ct}/transfer-pricing?format=pdf")),
+    ];
+    let check = async |b: &mut Browser, bytes: &[u8]| {
+        let file =
+            format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        b.ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": file }))).await
+    };
+    for (format, path) in &files {
+        let file = download(&b, path).await;
+        assert_eq!(check(&mut b, &file).await, json!({ "format": format, "status": "unchanged" }), "{path}");
+        // The JSON's form edited; elsewhere one letter's case flipped (inside the zip for the xlsx, whose checksum
+        // then breaks too).
+        let edited = if *format == "json" {
+            let mut doc: Value = serde_json::from_slice(&file).unwrap();
+            doc["form"] = json!("edited");
+            serde_json::to_vec_pretty(&doc).unwrap()
+        } else {
+            let from =
+                if *format == "xlsx" { file.windows(3).position(|w| w == b"<t>").unwrap() } else { file.len() / 4 };
+            let mut edited = file.clone();
+            edited[from + file[from..].iter().position(u8::is_ascii_alphabetic).unwrap()] ^= 0x20;
+            edited
+        };
+        assert_eq!(check(&mut b, &edited).await["status"], "changed", "{path}");
+    }
+    // Something appended after a PDF's seal (an incremental update) is a change too.
+    let mut pdf = download(&b, &files[3].1).await;
+    pdf.extend_from_slice(b"1 0 obj << >> endobj\n%%EOF\n");
+    assert_eq!(check(&mut b, &pdf).await["status"], "changed");
+}
+
+/// A file import and a purchase typed in at the same moment take the same lock (2.17): whichever takes it first
+/// records the bill, and the other sees it, so the document is recorded once.
+#[tokio::test]
+async fn an_import_and_a_purchase_typed_in_at_once() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let trn = Some("100111222333003");
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", &base["/api/companies/".len()..]))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut typist, mut importer) = (b.clone(), b.clone());
+    let (one, many) = (format!("{base}/expenses"), format!("{base}/import/expenses"));
+    let typed = tokio::spawn(async move {
+        typist.call("POST", &one, Some(expense("2026-03-01", "DEWA", trn, Some("INV-500")))).await
+    });
+    let rows = json!({ "rows": [expense("2026-03-02", "DEWA", trn, Some("INV-500"))] });
+    let imported = tokio::spawn(async move { importer.call("POST", &many, Some(rows)).await });
+    // Both wait for the lock (an import that did not take it would not wait here).
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    let ((typed, _), (status, report)) = (typed.await.unwrap(), imported.await.unwrap());
+    assert_eq!(status, StatusCode::OK, "{report}");
+    if report["created"]["expenses"] == 1 {
+        assert_eq!(typed, StatusCode::CONFLICT, "typed in after the import: a duplicate");
+    } else {
+        assert_eq!((typed, &report["duplicates"][0]["row"]), (StatusCode::CREATED, &json!(0)), "{report}");
+    }
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let recorded = list.as_array().unwrap().iter().filter(|e| e["document_number"] == "INV-500").count();
+    assert_eq!(recorded, 1);
 }

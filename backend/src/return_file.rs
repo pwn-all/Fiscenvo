@@ -1,12 +1,14 @@
-//! The VAT return as a file (FTA "Requirements Document for Tax Accounting Software", section 3.1 and section 5:
-//! the return file is produced by the software and must not be editable). The FTA has not published the
-//! encryption scheme or the credential format it means, so the files are not encrypted. Instead every export
-//! (JSON, CSV, XLSX, XML) carries a seal, an HMAC-SHA256 of its content under a key only this server holds,
-//! and `check` tells whether a file is still exactly as exported (docs/TAX-FILING.md "Return files").
+//! Return files (FTA "Requirements Document for Tax Accounting Software", section 3.1 and section 5: the return
+//! file is produced by the software and must not be editable). The FTA has not published the encryption scheme
+//! or the credential format it means, so the files are not encrypted. Instead every export of a VAT, Excise or
+//! Corporate Tax return (JSON, CSV, XLSX, XML, PDF) carries a seal, an HMAC-SHA256 of its content under a key
+//! only this server holds, and `check` tells whether a file is still exactly as exported (docs/TAX-FILING.md
+//! "Return files").
 
 use std::io::Read;
 
 use axum::extract::State;
+use axum::response::Response;
 use axum::{Json, Router, routing::post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
@@ -18,7 +20,7 @@ use crate::company::CompanyCtx;
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::filings::csv_cell;
-use crate::io::{Sheet, xlsx, xml_text};
+use crate::io::{self, Sheet, XLSX_TYPE, xlsx, xml_text};
 use crate::validate::Input;
 use crate::{AppState, version};
 
@@ -27,6 +29,8 @@ const PREFIX: &str = "hmac-sha256:";
 /// A return file is a few kilobytes.
 const MAX: usize = 1 << 20;
 const SHEET: &str = "xl/worksheets/sheet1.xml";
+/// The line a sealed PDF ends with, after its `%%EOF`: a comment, so readers skip it.
+const PDF_SEAL: &[u8] = b"\n%fiscenvo-seal ";
 pub const XML_TYPE: &str = "application/xml";
 
 pub fn routes() -> Router<AppState> {
@@ -102,8 +106,52 @@ pub fn csv(key: &Secret32, doc: &Value) -> String {
     for (k, v) in details(doc) {
         out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(&json!(v)));
     }
-    let s = seal(key, "csv", out.as_bytes());
-    out + &format!("{},{}\n", csv_cell(&json!("signature")), csv_cell(&json!(s)))
+    seal_csv(key, out)
+}
+
+/// `body` and a last row, `"signature","<seal>"`, over everything above it (a byte order mark aside, as `check` reads).
+pub fn seal_csv(key: &Secret32, body: String) -> String {
+    let s = seal(key, "csv", body.strip_prefix('\u{feff}').unwrap_or(&body).as_bytes());
+    body + &format!("{},{}\n", csv_cell(&json!("signature")), csv_cell(&json!(s)))
+}
+
+/// `sheet` as a workbook whose last row is the seal, over every part of the workbook but the seal's own text.
+fn seal_sheet(key: &Secret32, mut sheet: Sheet) -> Vec<u8> {
+    // Sealed like the check reads it: the workbook with the seal's text left out (`xlsx_parts`).
+    sheet.rows.push(vec!["Signature".into(), PREFIX.into()]);
+    let (content, _) = xlsx_parts(&xlsx(std::slice::from_ref(&sheet))).expect("the workbook just written");
+    let s = seal(key, "xlsx", &content);
+    *sheet.rows.last_mut().and_then(|r| r.last_mut()).expect("the signature cell") = s;
+    xlsx(&[sheet])
+}
+
+/// `pdf` with a last line holding the seal over every byte before it.
+fn seal_pdf(key: &Secret32, mut pdf: Vec<u8>) -> Vec<u8> {
+    let s = seal(key, "pdf", &pdf);
+    pdf.extend_from_slice(PDF_SEAL);
+    pdf.extend_from_slice(s.as_bytes());
+    pdf.push(b'\n');
+    pdf
+}
+
+/// A return's table (the Excise EX200 with its declarations, the Corporate Tax transfer pricing schedule) as a
+/// sealed CSV, XLSX or PDF named `name`.
+pub async fn table(
+    key: &Secret32,
+    format: &str,
+    name: &str,
+    title: &str,
+    notes: Vec<String>,
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> AppResult<Response> {
+    let (mime, body) = match format {
+        "csv" => ("text/csv; charset=utf-8", seal_csv(key, io::table_csv(&header, &rows)).into_bytes()),
+        "xlsx" => (XLSX_TYPE, seal_sheet(key, io::table_sheet(title, notes, header, rows))),
+        "pdf" => ("application/pdf", seal_pdf(key, io::table_pdf(title, notes, header, rows).await?)),
+        _ => return Err(AppError::field("format", "invalid")),
+    };
+    Ok(io::download(mime, format!("{name}.{format}"), body))
 }
 
 fn details(doc: &Value) -> Vec<(&'static str, String)> {
@@ -118,8 +166,10 @@ fn details(doc: &Value) -> Vec<(&'static str, String)> {
         ("software", text(&doc["generator"])),
         ("generated_at", text(&doc["generated_at"])),
     ];
-    if doc["vendor_fta_registration"].is_string() {
-        out.push(("vendor_fta_registration", text(&doc["vendor_fta_registration"])));
+    for k in ["vendor_name", "vendor_fta_registration"] {
+        if doc[k].is_string() {
+            out.push((k, text(&doc[k])));
+        }
     }
     out
 }
@@ -141,10 +191,13 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
         ),
         format!("{} · {}", text(&doc["generator"]), text(&doc["generated_at"])),
     ];
+    if let Some(n) = doc["vendor_name"].as_str() {
+        notes.push(format!("Vendor {n}"));
+    }
     if let Some(r) = doc["vendor_fta_registration"].as_str() {
         notes.push(format!("Vendor FTA registration {r}"));
     }
-    let mut sheet = Sheet {
+    let sheet = Sheet {
         title: "VAT Return (VAT 201)".into(),
         note: notes.join(" · "),
         header: ["Box", "Description", "Amount (AED)", "VAT amount (AED)", "Adjustment (AED)"]
@@ -154,12 +207,7 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
         rows,
         strong: vec![],
     };
-    // Sealed like the check reads it: the workbook with the seal's text left out (`xlsx_parts`).
-    sheet.rows.push(vec!["Signature".into(), PREFIX.into()]);
-    let (content, _) = xlsx_parts(&xlsx(std::slice::from_ref(&sheet))).expect("the workbook just written");
-    let s = seal(key, "xlsx", &content);
-    *sheet.rows.last_mut().and_then(|r| r.last_mut()).expect("the signature cell") = s;
-    xlsx(&[sheet])
+    seal_sheet(key, sheet)
 }
 
 /// The VAT 201 return as XML: the same content as the other files, the software's name and version, and the
@@ -175,7 +223,7 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
         "  <Software><Name>Fiscenvo</Name><Version>{}</Version>{}{}</Software>\n",
         xml_text(version::VERSION),
         el("Build", &doc["generator"]),
-        el("VendorFTARegistration", &doc["vendor_fta_registration"])
+        el("VendorName", &doc["vendor_name"]) + &el("VendorFTARegistration", &doc["vendor_fta_registration"])
     );
     x += &format!("  <Taxpayer>{}{}</Taxpayer>\n", el("LegalName", &t["legal_name"]), el("TRN", &t["trn"]));
     let p = &doc["period"];
@@ -214,12 +262,14 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
     format!("{x}<Signature>{s}</Signature>{tail}")
 }
 
-/// `{format, status}`: `unchanged` (exactly as this server exported it), `changed`, `unknown_key` (sealed by
-/// another server) or `unsigned` (no seal found: not a return file from this app, an export older than the
-/// seal, or a file saved again by another program).
+/// `{format, status}` of a return file (`json`, `csv`, `xlsx`, `xml` or `pdf`): `unchanged` (exactly as this server
+/// exported it), `changed`, `unknown_key` (sealed by another server) or `unsigned` (no seal found: not a return
+/// file from this app, an export older than the seal, or a file saved again by another program).
 pub fn check(key: &Secret32, bytes: &[u8]) -> Value {
     let (format, status) = if bytes.starts_with(b"PK\x03\x04") {
         ("xlsx", check_xlsx(key, bytes))
+    } else if bytes.starts_with(b"%PDF-") {
+        ("pdf", check_pdf(key, bytes))
     } else {
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&*text);
@@ -306,6 +356,15 @@ fn xlsx_parts(bytes: &[u8]) -> Result<(Vec<u8>, String), &'static str> {
     Ok((content, seal))
 }
 
+fn check_pdf(key: &Secret32, bytes: &[u8]) -> &'static str {
+    let Some(at) = bytes.windows(PDF_SEAL.len()).rposition(|w| w == PDF_SEAL) else { return "unsigned" };
+    // Nothing may follow the seal: an update appended to a PDF changes what a reader shows.
+    match std::str::from_utf8(&bytes[at + PDF_SEAL.len()..]).map(|s| s.trim_end_matches(['\r', '\n'])) {
+        Ok(s) if !s.contains(char::is_whitespace) => verdict(key, "pdf", &bytes[..at], Some(s)),
+        _ => "changed",
+    }
+}
+
 fn check_xlsx(key: &Secret32, bytes: &[u8]) -> &'static str {
     match xlsx_parts(bytes) {
         Ok((content, seal)) => verdict(key, "xlsx", &content, Some(&seal)),
@@ -320,7 +379,7 @@ struct FileIn {
     file: String,
 }
 
-/// Tells whether a VAT return file is still exactly as this server exported it. Nothing is stored.
+/// Tells whether a return file is still exactly as this server exported it. Nothing is stored.
 async fn check_file(State(st): State<AppState>, _ctx: CompanyCtx, Input(req): Input<FileIn>) -> AppResult<Json<Value>> {
     let bytes = req
         .file

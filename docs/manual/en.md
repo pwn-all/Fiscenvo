@@ -945,11 +945,12 @@ There is no public FTA filing interface, so the default is manual filing:
 
 1. Choose **Export JSON**, **Export CSV**, **XLSX** or **XML**. The figures are in EmaraTax box order;
    every file names your company and TRN, the tax period and the Fiscenvo version, and, once the
-   vendor is certified, its FTA registration number.
+   vendor is certified, the vendor's name and FTA registration number.
 2. File the return on EmaraTax.
 
-Every VAT return file carries a **seal** that only the Fiscenvo server can make. To see whether a file
-was changed after it was exported, open **Tax → Check a VAT return file** and choose the file:
+Every return file carries a **seal** that only the Fiscenvo server can make: the VAT return, the Excise
+return (EX200) and the Corporate Tax pack with its transfer pricing schedule, in every format. To see
+whether a file was changed after it was exported, open **Tax → Check a return file** and choose the file:
 
 | Answer | Meaning |
 | ------ | ------- |
@@ -1648,8 +1649,8 @@ A community build is not the accredited product (section 1).
 - **Period lock:** issuing an invoice dated in a filed VAT period is refused.
 - **Reconciliation:** the FAF check shows **Reconciles** for sales, purchases and the ledger, and any
   difference between the file and the filed return equals the adjustments entered in that return.
-- **Return files:** a VAT return file the company gives you shows **Unchanged** in **Tax → Check a VAT
-  return file** (6.6); edit one figure in a copy and it shows **Changed**.
+- **Return files:** a VAT, Excise or Corporate Tax file the company gives you shows **Unchanged** in
+  **Tax → Check a return file** (6.6); edit one figure in a copy and it shows **Changed**.
 - **Approval trail:** each filed return shows who approved it and when, and the FTA reference; the
   audit log has the matching `filing.approved` and `filing.filed` entries.
 - **Exports:** each FAF download appears as `faf.exported`.

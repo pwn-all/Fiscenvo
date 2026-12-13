@@ -181,7 +181,8 @@ Checklist: `movements_complete`, `zones_reconciled`, `deductions_evidenced`, `st
 `excise_stamp_overrides`.
 
 Exports: JSON (`form: "EX200"`, with the excise TRN), CSV, XLSX and PDF. The table exports have the
-boxes followed by every declaration line.
+boxes followed by every declaration line. Every file is sealed and can be checked in **Tax → Check a return file**
+([TAX-FILING.md](TAX-FILING.md#return-files)).
 
 ### Period lock
 

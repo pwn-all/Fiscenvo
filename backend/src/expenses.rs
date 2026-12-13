@@ -570,12 +570,7 @@ async fn ensure_not_recorded(
     if d.document_number.is_none() {
         return Ok(());
     }
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("expense_documents:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
-    // On the lock's own connection: saves waiting for the lock may hold every other one of the pool.
-    let all = load(tx, ctx, None, None, true, None).await?;
+    let all = documents_locked(tx, ctx).await?;
     let recorded = |e: &&StoredExpense| Some(e.id) != except && e.data.reversal.is_none();
     if all.iter().filter(recorded).any(|e| same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
@@ -584,6 +579,17 @@ async fn ensure_not_recorded(
         ));
     }
     Ok(())
+}
+
+/// Takes the per-company lock every save of a numbered purchase takes (manual entry and imports) and reads every
+/// expense on the lock's own connection: saves waiting for the lock may hold every other one of the pool. The lock
+/// ends with the transaction, committed or rolled back.
+pub(crate) async fn documents_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("expense_documents:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    load(tx, ctx, None, None, true, None).await
 }
 
 /// An expense as the API takes it: the document, `updated_at` of the version an edit started from, and
