@@ -415,13 +415,13 @@ decision: close it before applying, or state it in the form's remarks. Closed ga
 the numbers used elsewhere stay valid.
 
 1. **VAT return file (test cases 2–4; RD 3.1, section 5).** Exported as JSON, CSV, `.xlsx` and `.xml` in
-   EmaraTax VAT 201 order with the taxpayer's TRN, the period, the software name and version, and the
-   vendor's FTA registration number once `FTA_VENDOR_REGISTRATION` is set. Every file is sealed
-   (HMAC-SHA256, server-held key); **Tax → Check a VAT return file** detects a file changed after export
-   ([TAX-FILING.md](../TAX-FILING.md#return-files)). Left: not encrypted (the FTA has not published the
-   scheme or credential format); the registration number is assigned only at certification; the vendor
-   name is not written; Excise and CT files are not sealed. The RD's return layout (Appendix 8) is the 2017
-   ITAS form; Fiscenvo follows the current EmaraTax VAT 201 numbering.
+   EmaraTax VAT 201 order with the taxpayer's TRN, the period, the software name and version, and the vendor's
+   name and FTA registration number once `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` are set. Every VAT,
+   Excise and Corporate Tax return file is sealed (HMAC-SHA256, server-held key); **Tax → Check a return file**
+   detects a file changed after export ([TAX-FILING.md](../TAX-FILING.md#return-files)). Left: not encrypted
+   (the FTA has not published the scheme or credential format); the registration number is assigned only at
+   certification. The RD's return layout (Appendix 8) is the 2017 ITAS form; Fiscenvo follows the current
+   EmaraTax VAT 201 numbering, where boxes 2 and 7 mean other things than on the 2017 form.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
    FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says
@@ -431,13 +431,16 @@ the numbers used elsewhere stay valid.
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
    and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
    A self-billed credit note books a supplier credit note: set against the invoice's purchase while it is
-   unpaid, otherwise a refund; box 9 falls in its period. Left: payment batches do not net a supplier credit
-   note against its bill.
+   unpaid, otherwise a refund; box 9 falls in its period. Payment batches set supplier credit notes off against
+   the bills of the same supplier. Left: a credit note larger than what is left to pay waits for a later batch;
+   a self-billed credit note keeps the payment date it copied from its purchase if that purchase is paid by hand
+   on another date or matched to a bank line on its own.
 4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
    apply one rule (folded supplier and number, any date); the import preview lists such rows, including
    repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full
    backup goes into an empty company; the older JSON backup skips only a record already present (same
-   supplier, number and date).
+   supplier, number and date). The import checks and inserts under the lock manual entry takes, so a purchase
+   typed in at the same moment is recorded once (`fta_gaps.rs`, `an_import_and_a_purchase_typed_in_at_once`).
 5. *Closed 12 December 2026:* concurrency of expenses, customers and items (2.20).
 6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).
 7. *Closed 12 December 2026:* closing the books up to a date (2.22).
@@ -471,9 +474,11 @@ the numbers used elsewhere stay valid.
     (Art. 55(11)-(12)), in box 9's adjustment column; tax years that end early (Art. 55(4)-(5), 58(13)); an
     FTA-approved percentage (Art. 55(13)-(18)); the capital assets scheme (Art. 57-58: W, X, Q per asset over 5
     or 10 tax years, changes of use, disposal) in box 9's adjustment column; and the ledger entries (7260).
-    Left: the actual-use percentage is measured by the user with an FTA special method (the outputs method is
-    computed); a capital asset transferred with a business or into a tax group (Art. 58(13)) is not modelled
-    ([TAX-FILING.md](../TAX-FILING.md#partial-exemption)).
+    Capital assets that go with a business or into or out of a tax group follow Art. 58(13). Left: the
+    actual-use percentage is measured by the user with an FTA special method (the outputs method is computed);
+    for a VAT tax group only the members' side of such a transfer is modelled: the group's own return is not
+    prepared by Fiscenvo, so the group's years are entered by hand in box 9's adjustment
+    ([TAX-FILING.md](../TAX-FILING.md#capital-assets-scheme)).
 17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
     Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
     "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a

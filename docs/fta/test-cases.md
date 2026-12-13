@@ -74,8 +74,8 @@ transaction with its tax code), `invoices/*.pdf`.
 admin) → **Export JSON**, **Export CSV**, **XLSX** or **XML**.
 
 **Result: partly met.** The user produces the return file alone, from the approved snapshot, in one
-click. Every file is sealed (HMAC-SHA256 under a key the server holds), and **Tax → Check a VAT return
-file** tells whether it was changed after export. It is **not encrypted**. The RD (section 5, p. 11) describes the encryption
+click. Every file is sealed (HMAC-SHA256 under a key the server holds), and **Tax → Check a return
+file** (also for the Excise and Corporate Tax files) tells whether it was changed after export. It is **not encrypted**. The RD (section 5, p. 11) describes the encryption
 only as credentials the e-Tax portal would authenticate; no scheme or key has been published
 ([Gap 1](checklist.md#gaps)).
 
@@ -108,13 +108,13 @@ label, amount, VAT, adjustment).
 | Detail (verbatim) | In the export |
 | ----------------- | ------------- |
 | "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | When set (`FTA_VENDOR_REGISTRATION`): `vendor_fta_registration` (JSON), `VendorFTARegistration` (XML); assigned only at certification |
-| "Company Name - tax accounting software vendor name" | No |
+| "Company Name - tax accounting software vendor name" | When set (`FTA_VENDOR_NAME`): `vendor_name` (JSON, CSV), `VendorName` (XML), a line of the `.xlsx` header |
 | "Tax Accounting Software (TAS) name" | Yes: `generator` (JSON), row 2 of the `.xlsx` |
 | "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 0.1.0-beta.1 (official build …)`) |
 | "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` (JSON), row 2 of the `.xlsx` |
 
-**Result: partly met**: sealed, not encrypted ([Gap 1](checklist.md#gaps)). The vendor's registration number
-is written once it is assigned and set; the vendor name is not written yet.
+**Result: partly met**: sealed, not encrypted ([Gap 1](checklist.md#gaps)). The vendor's name and registration
+number are written once set; the number is assigned at certification.
 
 ## Case 5: Automatic filing on the e-Tax portal
 
