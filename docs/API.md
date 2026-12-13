@@ -1039,15 +1039,19 @@ original dates. With `replacement`, the corrected copy is checked as a new purch
 unless `allow_duplicate`; the original does not count), keeps the original's file, its supplier profile while
 the supplier stays and its bank account while `paid_at` stays, and needs approval like any new purchase. A copy
 that needs approval is entered `pending` and the purchase stays in the books (`reversed` is it, unchanged); an
-approver's approval of the copy reverses the purchase in the same transaction (`409 already_reversed` when
-another correction of it was approved first), a rejection leaves it. The
+approver's approval of the copy reverses the purchase in the same transaction, a rejection leaves it. While a copy
+waits, the purchase is not reversed again, with or without a copy (`409 correction_pending`); approving the copy is
+refused when the purchase changed since the copy was made (`409 correction_outdated`: its `corrects_version` is
+the version it was made from; reject it and correct the purchase again). The
 original gets `reversal.replaced_by`, the copy `corrects`, the original's History the change, and the audit log
 `expense.reversed`. A reversed purchase's file and supplier link are kept too (`PUT …/attachment` and
-`PUT …/supplier`: `409 already_reversed`). Imports (`POST /import/expenses`) skip rows with a `reversal`, drop
-`corrects`, and do not count reversed purchases as already recorded. `409 already_reversed`, `not_posted` (waiting for approval or rejected: edit or delete it),
+`PUT …/supplier`: `409 already_reversed`). Imports (`POST /import/expenses` and the JSON backup import) skip rows
+with a `reversal` and corrections still waiting for approval, drop `corrects`, and do not count reversed purchases
+as already recorded. `409 already_reversed`, `not_posted` (waiting for approval or rejected: edit or delete it),
 `opening_balance` (brought over at a cut-over: correct it with a journal), `reconciled` (a bank line is matched
-to it: reset the line first), `claim_expense`, `landed_cost`, `period_locked` (any entry of it, or of the register
-entries of a capital purchase, is dated in a closed period), `expense_changed`.
+to it: reset the line first), `claim_expense`, `landed_cost`, `correction_pending`, `period_locked` (any entry of
+it, or of the register entries of a capital purchase up to the day of the reversal, is dated in a closed period),
+`expense_changed`.
 
 ## Tax settings (compliance calendar)
 

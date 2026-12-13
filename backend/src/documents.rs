@@ -357,7 +357,7 @@ async fn convert(
     tx.commit().await?;
     expenses::inserted(&st, &ctx, &expense).await;
     ctx.audit(&st.db, "document.converted", json!({ "document_id": id, "expense_id": expense.id })).await;
-    Ok(Json(json!({ "document": out(&doc), "expense": expenses::to_json(&expense) })))
+    Ok(Json(json!({ "document": out(&doc), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
 async fn remove(

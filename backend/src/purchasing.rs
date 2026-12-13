@@ -1064,7 +1064,7 @@ async fn bill(
     Input(req): Input<BillIn>,
 ) -> AppResult<Json<Value>> {
     let (po, expense) = bill_po(&st, &ctx, id, req.date, req.document_number, req.category).await?;
-    Ok(Json(json!({ "purchase_order": po.to_json(), "expense": expenses::to_json(&expense) })))
+    Ok(Json(json!({ "purchase_order": po.to_json(), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
 /// The open order (sent or received, not billed) that a supplier invoice most likely bills: same
@@ -1272,6 +1272,13 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
                 Some(by) if by == Some(id) => None, // reversed with it already
                 Some(_) => return Err(gone()),
                 None => {
+                    // The version the correction was made from: an edit since would be undone by reversing it.
+                    if v::version(&e.data.corrects_version)?.is_some_and(|made| made != o.updated_at) {
+                        return Err(AppError::conflict(
+                            "correction_outdated",
+                            "The purchase this corrects was changed since: reject this correction and correct it again",
+                        ));
+                    }
                     expenses::ensure_reversible(st, ctx, &o).await?;
                     Some(o)
                 }
@@ -1334,7 +1341,7 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
         }
     }
     notify_decided(st, ctx, &e, approve, comment.as_deref()).await;
-    Ok(expenses::to_json(&e))
+    expenses::to_json_for(st, ctx, &e).await
 }
 
 async fn approve(

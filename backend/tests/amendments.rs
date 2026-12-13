@@ -926,21 +926,43 @@ async fn reverse_and_reenter_with_approvals_and_imports() {
     );
     assert_eq!(r["replacement"]["corrects"], p_id.as_str());
     let copy = r["replacement"]["id"].as_str().unwrap().to_string();
-    // A second correction of it (the first one, pending, holds the document number: confirmed as another).
+    // While it waits, no other reversal of the purchase: it would leave the correction nothing to reverse.
     let mut again = correction(&fixed, &p["updated_at"]);
     again["replacement"]["allow_duplicate"] = json!(true);
-    let r2 = acc.ok("POST", &format!("{e}/{p_id}/reverse"), Some(again)).await;
-    let rival = r2["replacement"]["id"].as_str().unwrap().to_string();
+    let got = error(acc.call("POST", &format!("{e}/{p_id}/reverse"), Some(again)).await);
+    assert_eq!(got, refused("correction_pending"), "a second correction");
+    let got = error(ceo.call("POST", &format!("{e}/{p_id}/reverse"), Some(json!({}))).await);
+    assert_eq!(got, refused("correction_pending"), "a plain reversal");
     assert_eq!(box9(&mut ceo).await, "50.00", "the purchase, not yet its correction");
-    // Rejected, the purchase stays; approved, the purchase is reversed with it.
+    // Rejected, the purchase stays; approved, the purchase is reversed with it, and the response carries the setting.
     ceo.ok("POST", &format!("{e}/{copy}/reject"), Some(json!({ "comment": "Check the meter" }))).await;
     assert_eq!(ceo.ok("GET", &format!("{e}/{p_id}"), None).await["reversal"], Value::Null);
-    ceo.ok("POST", &format!("{e}/{copy}/approve"), Some(json!({}))).await;
+    let approved = ceo.ok("POST", &format!("{e}/{copy}/approve"), Some(json!({}))).await;
+    assert_eq!(approved["adjusting_only"], true);
     let p = ceo.ok("GET", &format!("{e}/{p_id}"), None).await;
     assert_eq!(p["reversal"]["replaced_by"], copy.as_str());
     assert_eq!(box9(&mut ceo).await, "40.00", "the correction only");
-    let got = error(ceo.call("POST", &format!("{e}/{rival}/approve"), Some(json!({}))).await);
-    assert_eq!(got, refused("already_reversed"), "one purchase is corrected once");
+
+    // A correction made from an older version of the purchase is not approved: it would undo the change since.
+    let p2 = ceo.ok("POST", &e, Some(purchase("500", "25", "INV-6"))).await;
+    let p2_id = p2["id"].as_str().unwrap().to_string();
+    let mut fixed2 = p2.clone();
+    fixed2["net_amount"] = json!("450");
+    fixed2["vat_amount"] = json!("22.50");
+    let r = acc.ok("POST", &format!("{e}/{p2_id}/reverse"), Some(correction(&fixed2, &p2["updated_at"]))).await;
+    let copy2 = r["replacement"]["id"].as_str().unwrap().to_string();
+    let mut noted = p2.clone();
+    noted["notes"] = json!("Meter replaced");
+    ceo.ok("PUT", &format!("{e}/{p2_id}"), Some(noted)).await;
+    let got = error(ceo.call("POST", &format!("{e}/{copy2}/approve"), Some(json!({}))).await);
+    assert_eq!(got, refused("correction_outdated"));
+    assert_eq!(ceo.ok("GET", &format!("{e}/{p2_id}"), None).await["reversal"], Value::Null, "still in the books");
+
+    // A supplier relink answers with the setting too.
+    let dewa =
+        ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "DEWA", "trn": "100111222333003" }))).await;
+    let relinked = ceo.ok("PUT", &format!("{e}/{p2_id}/supplier"), Some(json!({ "supplier_id": dewa["id"] }))).await;
+    assert_eq!(relinked["adjusting_only"], true);
 
     // A reversed purchase keeps its file and its supplier link.
     let file = json!({ "file": format!("data:application/pdf;base64,{}", "JVBERi0xLjQK") });
@@ -978,4 +1000,152 @@ async fn reverse_and_reenter_with_approvals_and_imports() {
     assert!(imported("INV-4").is_empty(), "the reversed row is not imported");
     assert_eq!((imported("INV-5").len(), imported("INV-5")[0]["corrects"].clone()), (1, Value::Null));
     assert_eq!(imported("INV-3").iter().filter(|x| x["reversal"].is_null()).count(), 1, "entered again");
+
+    // The JSON backup import does the same, and leaves out a correction still waiting (unlinked, it would not
+    // reverse its original once approved).
+    let mut waiting = purchase("60", "3", "INV-7");
+    (waiting["approval"], waiting["corrects"]) = (json!("pending"), json!(p_id));
+    let mut linked = purchase("80", "4", "INV-8");
+    linked["corrects"] = json!(p_id);
+    let mut reversed = purchase("90", "4.50", "INV-9");
+    reversed["reversal"] = json!({ "at": "2026-11-11T00:00:00Z", "by": uuid::Uuid::now_v7(), "replaced_by": null });
+    let gone = ceo.ok("POST", &e, Some(purchase("40", "2", "INV-10"))).await;
+    ceo.ok("POST", &format!("{e}/{}/reverse", gone["id"].as_str().unwrap()), Some(json!({}))).await;
+    let backup = json!({ "format": "fiscenvo/backup", "version": 1,
+                         "expenses": [waiting, linked, reversed, purchase("40", "2", "INV-10")] });
+    let report = ceo.ok("POST", &format!("{base}/import/backup"), Some(json!({ "backup": backup }))).await;
+    assert_eq!((report["created"]["expenses"].as_u64(), report["skipped"].as_u64()), (Some(2), Some(2)), "{report}");
+    let list = ceo.ok("GET", &e, None).await;
+    let imported =
+        |n: &str| list.as_array().unwrap().iter().filter(|x| x["document_number"] == n).cloned().collect::<Vec<_>>();
+    assert!(imported("INV-7").is_empty() && imported("INV-9").is_empty(), "the waiting and the reversed rows");
+    assert_eq!((imported("INV-8").len(), imported("INV-8")[0]["corrects"].clone()), (1, Value::Null));
+    assert_eq!(imported("INV-10").iter().filter(|x| x["reversal"].is_null()).count(), 1, "entered again");
+}
+
+/// A token grant waiting on the company lock while an owner or admin requires a password change is refused once it
+/// gets the lock: no new grant while the change is pending.
+#[tokio::test]
+async fn no_grant_while_a_password_change_is_required() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("grant-{run}@falcon.ae");
+    ceo.register("Aisha Owner", &ceo_email, PW).await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let email = format!("omar-grant-{run}@falcon.ae");
+    let mut omar = member(&app, &inbox, &mut ceo, &base, &email, "accountant").await;
+    let omar_id: uuid::Uuid = omar.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().parse().unwrap();
+
+    // What `require_password_change` does, holding the company row while a token request waits for it.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1::uuid FOR UPDATE").bind(&cid).execute(&mut *tx).await.unwrap();
+    let body = json!({ "name": "Sheets", "scope": "read", "expires_days": 30 });
+    let (db_ref, tokens_url) = (&db, format!("{base}/tokens"));
+    let (made, _) = tokio::join!(omar.call("POST", &tokens_url, Some(body)), async move {
+        // The token's row references the company: its insert waits for the lock.
+        common::wait_blocked(db_ref, 1, "INSERT INTO api_tokens (id, user_id, company_id").await;
+        sqlx::query("UPDATE users SET password_change_required = true WHERE id = $1")
+            .bind(omar_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    assert_eq!((made.0, made.1["error"].as_str()), (StatusCode::FORBIDDEN, Some("password_change_required")));
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE user_id = $1")
+        .bind(omar_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(tokens, 0, "nothing was granted");
+}
+
+/// Reversals lock only what they post, and an asset overlay saved during a reversal of its purchase is refused.
+#[tokio::test]
+async fn reversal_dates_and_overlay_race() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha Owner", &format!("revd-{run}@falcon.ae"), PW).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let first = today.replace_day(1).unwrap();
+    let bought = (first - time::Duration::days(1)).replace_day(15).unwrap(); // mid last month
+    let next = (first + time::Duration::days(40)).replace_day(1).unwrap(); // next month, after today
+    let l = format!("{base}/ledger");
+    let van = json!({ "name": "Van", "acquired": bought.to_string(), "cost": "12000", "residual": "0", "useful_life_months": 12 });
+    let van_id = ceo.ok("POST", &format!("{l}/fixed-assets"), Some(van)).await["id"].as_str().unwrap().to_string();
+    let laptop = json!({ "date": bought.to_string(), "supplier_name": "Sharaf DG", "description": "Laptop", "category": "office",
+                         "currency": "AED", "net_amount": "6000", "vat_amount": "300", "treatment": "standard",
+                         "capitalize": true, "useful_life_months": 12 });
+    let laptop_id = ceo.ok("POST", &format!("{base}/expenses"), Some(laptop)).await["id"].as_str().unwrap().to_string();
+    // Next month's return is filed early: its month-end depreciation is after the reversal day, never posted.
+    let filing = format!("{base}/filings/vat/{next}");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{filing}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{filing}/approve"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{filing}/mark-filed"),
+        Some(json!({ "reference": "FTA-VAT-N", "filed_at": today.to_string() })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{l}/fixed-assets/{van_id}/reverse"), Some(json!({}))).await;
+
+    // The overlay of the laptop, saved while its purchase is being reversed, waits for the reversal and is refused.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM expenses WHERE id = $1::uuid FOR UPDATE")
+        .bind(&laptop_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (mut a, mut b) = (ceo.clone(), ceo.clone());
+    let reverse_lock = "SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE";
+    let overlay_lock = "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE";
+    let overlay = json!({ "name": "", "acquired": bought.to_string(), "cost": "0", "residual": "0", "useful_life_months": 12,
+                          "notes": "Serial 42" });
+    let (db_ref, reverse_url) = (&db, format!("{base}/expenses/{laptop_id}/reverse"));
+    let (reversed, saved, _) = tokio::join!(
+        a.call("POST", &reverse_url, Some(json!({}))),
+        async {
+            common::wait_blocked(db_ref, 1, reverse_lock).await;
+            b.call("PUT", &format!("{l}/fixed-assets/{laptop_id}"), Some(overlay)).await
+        },
+        async move {
+            common::wait_blocked(db_ref, 1, reverse_lock).await;
+            common::wait_blocked(db_ref, 1, overlay_lock).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(reversed.0, StatusCode::CREATED, "{}", reversed.1);
+    assert_eq!((saved.0, saved.1["error"].as_str()), (StatusCode::CONFLICT, Some("already_reversed")));
 }

@@ -300,7 +300,11 @@ data or keys.
   plugin grants and call tokens **lose this company for good** (their grants to it are deleted, and a token
   left with no company is deleted, as when a member is revoked), so the change does not bring them back;
   their grants to other companies keep working, since only those companies' owners and admins may judge
-  them (each can require the change there too). Repeating the request only signs the user out again, and
+  them (each can require the change there too). REST hook subscriptions of a token cut off this company
+  go with its grant (their foreign key to `token_company_keys` cascades). While the change is
+  pending, no new grant is made: a token, connector, messenger or plugin grant request already past sign-in
+  waits for the company row this request locks and is then refused (`403 password_change_required`,
+  `integrations::insert_token_tx`). Repeating the request only signs the user out again, and
   each time is in this company's audit log. The change is the ordinary one: the
   current password is proven, and the user's X25519 secret and TOTP secret are re-encrypted under the new
   KEK, so company keys sealed to the user stay readable; other sessions end, and the flag clears in the
