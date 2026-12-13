@@ -1137,6 +1137,7 @@ async fn corrections_of_earlier_returns_and_the_faf_seal() {
     // The FAF of the quarter lists them as OA and IA and still reconciles.
     let faf = b.ok("GET", &format!("{base}/faf?from=2026-04-01&to=2026-06-30"), None).await;
     assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    assert_eq!(faf["summary"]["purchases"]["lines"], 1, "the IA row counts as in PurcDataEnd");
     let content = faf["content"].as_str().unwrap().to_string();
     assert!(
         content.contains(",30-06-2026,Correction 2026-01-01,1,") && content.contains(",1000.00,50.00,OA,"),
@@ -1152,6 +1153,14 @@ async fn corrections_of_earlier_returns_and_the_faf_seal() {
     assert_eq!(checked, json!({ "format": "faf", "status": "unchanged" }));
     let edited = content.replacen(",1000.00,50.00,OA,", ",1000.00,40.00,OA,", 1);
     assert_eq!(b.ok("POST", &check, Some(json!({ "file": data(&edited), "seal": seal }))).await["status"], "changed");
+    // Saved again with other line ends or a byte order mark: still read as the FAF its seal names, and changed.
+    for resaved in [content.replace("\r\n", "\n"), format!("\u{feff}{content}")] {
+        let got = b.ok("POST", &check, Some(json!({ "file": data(&resaved), "seal": seal }))).await;
+        assert_eq!(got, json!({ "format": "faf", "status": "changed" }));
+    }
+    // An audit file of megabytes can be checked too.
+    let big = format!("{content}{}", "x".repeat(1_500_000));
+    assert_eq!(b.ok("POST", &check, Some(json!({ "file": data(&big), "seal": seal }))).await["status"], "changed");
     assert_eq!(
         b.ok("POST", &check, Some(json!({ "file": data(&content) }))).await,
         json!({ "format": "faf", "status": "unsigned" })

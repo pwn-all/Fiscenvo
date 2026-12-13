@@ -26,8 +26,10 @@ use crate::{AppState, version};
 
 const DOMAIN: &str = "fiscenvo/vat-return/v1";
 const PREFIX: &str = "hmac-sha256:";
-/// A return file is a few kilobytes.
-const MAX: usize = 1 << 20;
+/// The largest file the check reads (an FTA Audit File can be megabytes): about what the request body limit
+/// (`auth::BODY_LIMIT`, 8 MiB) holds once base64-encoded.
+// shortcut: a larger file cannot be checked; stream the upload if audit files grow past it.
+const MAX: usize = 6_000_000;
 const SHEET: &str = "xl/worksheets/sheet1.xml";
 /// The line a sealed PDF ends with, after its `%%EOF`: a comment, so readers skip it.
 const PDF_SEAL: &[u8] = b"\n%fiscenvo-seal ";
@@ -121,7 +123,8 @@ pub fn seal_csv(key: &Secret32, body: String) -> String {
 fn seal_sheet(key: &Secret32, mut sheet: Sheet) -> Vec<u8> {
     // Sealed like the check reads it: the workbook with the seal's text left out (`xlsx_parts`).
     sheet.rows.push(vec!["Signature".into(), PREFIX.into()]);
-    let (content, _) = xlsx_parts(&xlsx(std::slice::from_ref(&sheet))).expect("the workbook just written");
+    // Our own workbook: no size limit (a long Excise return is megabytes); only an upload is bounded.
+    let (content, _) = xlsx_parts(&xlsx(std::slice::from_ref(&sheet)), usize::MAX).expect("the workbook just written");
     let s = seal(key, "xlsx", &content);
     *sheet.rows.last_mut().and_then(|r| r.last_mut()).expect("the signature cell") = s;
     xlsx(&[sheet])
@@ -338,7 +341,7 @@ fn check_xml(key: &Secret32, text: &str) -> &'static str {
 /// text of the worksheet that starts with `hmac-sha256:`) left out; and the seal. So a part added (a second sheet,
 /// shared strings), removed, renamed or edited (styles, relationships, the seal's row) is a change. `Err` is the
 /// check's answer when the file cannot be read so.
-fn xlsx_parts(bytes: &[u8]) -> Result<(Vec<u8>, String), &'static str> {
+fn xlsx_parts(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, String), &'static str> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unsigned")?;
     // One part per central directory entry: two of one name would let a reader open another one than this check.
     let entries = bytes.windows(4).filter(|w| *w == b"PK\x01\x02").count();
@@ -346,13 +349,16 @@ fn xlsx_parts(bytes: &[u8]) -> Result<(Vec<u8>, String), &'static str> {
         return Err("changed");
     }
     let mut parts = std::collections::BTreeMap::new();
+    // `limit` bounds all the parts together, so a small upload cannot unpack into much more.
+    let mut left = limit;
     for i in 0..zip.len() {
         let mut part = zip.by_index(i).map_err(|_| "changed")?;
         let name = part.name().map_err(|_| "changed")?.to_string();
         let mut body = Vec::new();
-        // A broken checksum or an oversized part: edited inside the zip.
-        part.by_ref().take(MAX as u64 + 1).read_to_end(&mut body).map_err(|_| "changed")?;
-        if body.len() > MAX || parts.insert(name, body).is_some() {
+        // A broken checksum or parts too large: edited inside the zip.
+        part.by_ref().take(left.saturating_add(1) as u64).read_to_end(&mut body).map_err(|_| "changed")?;
+        left = left.checked_sub(body.len()).ok_or("changed")?;
+        if parts.insert(name, body).is_some() {
             return Err("changed");
         }
     }
@@ -384,7 +390,7 @@ fn check_pdf(key: &Secret32, bytes: &[u8]) -> &'static str {
 }
 
 fn check_xlsx(key: &Secret32, bytes: &[u8]) -> &'static str {
-    match xlsx_parts(bytes) {
+    match xlsx_parts(bytes, MAX) {
         Ok((content, seal)) => verdict(key, "xlsx", &content, Some(&seal)),
         Err(status) => status,
     }
@@ -413,7 +419,9 @@ async fn check_file(State(st): State<AppState>, _ctx: CompanyCtx, Input(req): In
         return Err(AppError::field("seal", "too_long"));
     }
     let key = key(&st.db).await?;
-    Ok(Json(match req.seal.filter(|_| bytes.starts_with(FAF_START)) {
+    // A seal file means an FTA Audit File, whatever its first bytes: one saved again (line ends, a byte order mark)
+    // is a changed one.
+    Ok(Json(match req.seal.filter(|s| !s.trim().is_empty()) {
         Some(seal) => check_faf(&key, &bytes, &seal),
         None => check(&key, &bytes),
     }))
@@ -567,6 +575,19 @@ mod tests {
         let twice = j.replacen("{\n", "{\n  \"figures\": { \"payable\": \"0.00\" },\n", 1);
         assert_eq!(status(twice.as_bytes()), "changed");
         assert_eq!(status(format!("{j}\n").as_bytes()), "unchanged", "a final line break is no change");
+    }
+
+    #[test]
+    fn a_workbook_of_megabytes_is_sealed_and_checked() {
+        let key = Secret32::new([3u8; 32]);
+        let row = |i: usize| {
+            vec!["EX201".into(), i.to_string(), "Cola 330 ml, imported through Jebel Ali".into(), "1.00".into()]
+        };
+        let header = ["Form", "Line", "Description", "Tax (AED)"].map(String::from).to_vec();
+        let sheet = io::table_sheet("Excise Tax Return (EX200)", vec![], header, (0..8_000).map(row).collect());
+        let book = seal_sheet(&key, sheet);
+        assert!(book.len() > 1 << 20, "{}", book.len());
+        assert_eq!(check(&key, &book)["status"], "unchanged");
     }
 
     #[test]

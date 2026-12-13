@@ -184,7 +184,8 @@ format `faf`) over the CSV's exact bytes. Appendix 5 has no field for it and the
 the last table, so the seal is a file of its own: the app saves it as `<name>.seal` beside the FAF, and the FAF
 stays exactly in the FTA's format. **Tax → Check a return file** takes the FAF together with its `.seal`
 (`POST /filings/check-file` with `{ file, seal }`) and answers unchanged, changed or sealed by another server;
-a FAF without its seal reads as `{ format: "faf", status: "unsigned" }`.
+a FAF without its seal reads as `{ format: "faf", status: "unsigned" }`. Files up to 6 MB can be checked (the
+request limit, base64-encoded); a FAF saved again by another program (line ends, a byte order mark) is changed.
 
 `422 to: out_of_range` when `to` is before `from` or the period is longer than five years.
 
