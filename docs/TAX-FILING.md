@@ -102,7 +102,7 @@ filing reference stay encrypted.
 
 | Box | Source in the app |
 | --- | ----------------- |
-| 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
+| 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
 | 2 | Tourist refunds. **Filled by the FTA** on EmaraTax; shown as 0. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
@@ -265,8 +265,8 @@ sees no change: every purchase stays "taxable".
   VAT count by their attribution like any other input tax.
 - For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
   (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
-  supplies of capital assets (disposal proceeds in the fixed asset register) and reverse-charge receipts, rounded the
-  same way. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
+  supplies of capital assets (invoice lines selling a fixed asset, and disposal proceeds recorded in the fixed asset
+  register before sales went on invoices) and reverse-charge receipts, rounded the same way. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
   are standard-rated supplies (Decree-Law Art. 43) at their box 1 value, the price less the VAT on the margin
   (VATGPM1 section 6.2); sales billed as a disclosed agent are the principal's and count for neither.
 - When it cannot be worked out (no attributed input tax, or no supplies on the 2028 basis), nothing of the residual tax
@@ -360,7 +360,8 @@ the FTA "VAT User Guide | Returns" lists "adjustments under the Capital Assets S
 asset in the return's *Partial exemption* card, also when it is nil (the register of 58(4)).
 
 **Disposal (58(2), (12), (15)).** When the asset is sold or written off before the end (other than with the business,
-below), say how the disposal is taxed:
+below), say how the disposal is taxed (a sale on an invoice sets it from the line: taxable for a standard-rated or
+zero-rated line, exempt for an exempt one; a credit note that takes the whole sale back clears it):
 the years after the year of disposal count as used for taxable supplies (a taxable sale), exempt supplies (an exempt
 sale) or not in the course of business, and their adjustments go in the return of the period of the disposal. The
 year of disposal itself is adjusted on its own use at its end. On deregistration with a deemed supply of the asset,
@@ -383,9 +384,9 @@ remaining years count as not for business, so nothing is deemed: the scheme carr
 
 | Who | In Fiscenvo |
 | --- | ----------- |
-| The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use in the return of the period holding it (58(15)); nothing after it. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
+| The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use up to that day (a year used for both takes its percentage up to the transfer only) in the return of the period holding it (58(15)); nothing after it, whatever tax group the seller joins or leaves later. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
 | The buyer | Add the asset by hand with **Received with a business: continues at year** (`continues`, 2 to 10 or 5), the first use the day after the transfer, and the seller's W and X from its register (58(4)-(5)): a transfer is not a supply, so the buyer's own purchase gives neither. The years from there are adjusted as usual. |
-| A member joining a VAT tax group | Record the `tax_group_joined` year end (the day before joining, Art. 55(4)(b)). The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. |
+| A member joining a VAT tax group | Record the `tax_group_joined` year end (the day before joining, Art. 55(4)(b)). The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
 | A member leaving it | Record the `tax_group_left` year end (the last day as a member, Art. 55(4)(c)); the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
 
 Example (tests `capital_assets_go_with_a_business_or_into_a_tax_group`, `capital_asset_transferred_with_the_business`):

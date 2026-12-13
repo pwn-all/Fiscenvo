@@ -306,8 +306,9 @@ async fn amendments_keep_before_and_after() {
     let van = ceo.ok("POST", &format!("{l}/fixed-assets"), Some(asset.clone())).await;
     let van_id = van["id"].as_str().unwrap().to_string();
     let mut sold = asset.clone();
+    // Written off: a sale for a price goes on an invoice (LEDGER.md "Selling a fixed asset").
     sold["disposed"] = json!("2026-12-31");
-    sold["proceeds"] = json!("50000");
+    sold["proceeds"] = json!("0");
     ceo.ok("PUT", &format!("{l}/fixed-assets/{van_id}"), Some(sold)).await;
     let h = ceo.ok("GET", &hist("fixed_assets", &van_id), None).await;
     assert_eq!(newest(&h, "disposed"), (Value::Null, json!("2026-12-31")));
@@ -716,7 +717,7 @@ async fn corrections_by_adjusting_entries_only() {
     x["cost"] = json!("65000");
     assert_eq!(error(ceo.call("PUT", &asset, Some(x)).await), refused("adjusting_entries_only"));
     let mut sold = van.clone();
-    (sold["notes"], sold["disposed"], sold["proceeds"]) = (json!("Sold"), json!("2026-12-10"), json!("59000"));
+    (sold["notes"], sold["disposed"], sold["proceeds"]) = (json!("Written off"), json!("2026-12-10"), json!("0"));
     ceo.ok("PUT", &asset, Some(sold.clone())).await;
     sold["disposed"] = json!("2026-12-11");
     assert_eq!(error(ceo.call("PUT", &asset, Some(sold)).await), refused("adjusting_entries_only"));

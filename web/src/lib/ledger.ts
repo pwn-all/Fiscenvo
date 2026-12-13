@@ -98,6 +98,8 @@ export type FixedAsset = {
 	reversal?: Reversal;
 	corrects?: string;
 	capital_scheme?: CapitalScheme | null;
+	/** Sold on an invoice (set by the server); `returned` when a credit note took the sale back. */
+	sale?: { invoice_id: string; date: string; proceeds: string; credited: string; returned: string | null } | null;
 	accumulated_depreciation: string;
 	net_book_value: string;
 	monthly_depreciation: string;

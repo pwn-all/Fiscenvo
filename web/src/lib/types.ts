@@ -183,6 +183,8 @@ export type Line = {
 	item_id?: string;
 	/** Project the line bills (project profitability). */
 	project_id?: string | null;
+	/** The fixed asset this line sells: its net is the disposal's proceeds (docs/LEDGER.md "Selling a fixed asset"). */
+	asset_id?: string | null;
 	/** Profit margin scheme: what one unit cost to buy. */
 	purchase_price?: string;
 	/** The sales order line (or standalone delivery note line) this line bills: goods billed this way left stock with their delivery note. */

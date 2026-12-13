@@ -112,6 +112,38 @@ derived, not run: a change to an asset is refused when it would alter any of its
 basis, dated in a closed period (`409 period_locked`); recording the disposal of an asset bought in a
 closed period is fine as long as the disposal and the depreciation it stops fall after it.
 
+### Selling a fixed asset
+
+A sale of a business asset is a supply (Federal Decree-Law No. 8 of 2017 Art. 5): it needs a tax invoice and
+its VAT. It is made on an invoice line that names the asset (`asset_id`, the register's id: a manual asset or
+a capitalised purchase), standard-rated, zero-rated or exempt (a residential building, bare land). **Sell on an
+invoice** in the asset's form opens such an invoice. When the invoice is issued, in the same transaction:
+
+| Where | What |
+| ----- | ---- |
+| Invoice (accrual) | Receivable and VAT (2100) as on any invoice; the line's net to **4100 Other income**, not 4000 Sales |
+| Register | The asset is disposed of at the invoice's tax date with the line's net (AED) as proceeds (`sale` on the asset). The disposal entry debits 4100 with those proceeds instead of the bank, and books cost (1500), accumulated depreciation (1590) and the gain (4100) or loss (7900) as before: 4100 keeps only the gain |
+| Cash basis | The receipts credit the line's share to 4100 (no sales); the register posts no disposal of its own |
+
+So the income, the bank and the VAT are counted once, and box 1 (or 4) and the FAF supply listing carry the sale.
+An asset already sold or disposed of is refused (`409 asset_disposed`); the sale cannot predate its acquisition
+(`422 issue_date: out_of_range`). In the register a disposal with proceeds is refused (`422 proceeds:
+invoice_required`): only a scrapping or write-off (no proceeds) is recorded there, or a transfer with the business,
+which is no supply (Decree-Law Art. 7(2)): its price with **Went with the business on** the same day under the
+capital assets scheme ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)). Disposals recorded with
+proceeds before this rule are kept as they are (no VAT was charged by Fiscenvo on them: the sale's own invoice,
+if any, was issued as an ordinary sale); editing other fields of such an asset is not refused.
+
+**Credit and debit notes.** A credit note of that invoice keeps the asset line and debits 4100 with the amount
+credited. Once the whole sale is credited the asset comes back on the credit note's date: the disposal entry
+stays on its day and its reversal (`Asset returned`) is posted on the credit note's, and depreciation goes on from
+there, skipping the months it was away (the rest of its life follows). A partial credit note only reduces the
+income. A debit note adds to the proceeds' income only. An asset an invoice sold cannot be reversed, deleted or
+un-capitalised while the sale stands (`409 sold_on_invoice`); an asset taken back once is not sold on an invoice
+again (shortcut: enter it anew). Under the capital assets scheme the sale sets the disposal treatment: taxable for
+a standard-rated or zero-rated line, exempt for an exempt one ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme));
+a return clears it.
+
 ## Credit notes, refunds and supplier credit notes
 
 - **Accrual:** a credit note reverses its invoice's entry on its date (debit sales and output VAT,
@@ -351,8 +383,8 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, a first disposal (with its capital assets scheme treatment) and the scheme's changes of use |
-| POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked` |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, a first disposal (with its capital assets scheme treatment) and the scheme's changes of use |
+| POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked`, `sold_on_invoice` |
 
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |

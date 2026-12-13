@@ -34,6 +34,7 @@
 	import LotsEditor from './LotsEditor.svelte';
 	import CustomFields from './CustomFields.svelte';
 	import type { ProjectList } from '#lib/projects.ts';
+	import type { FixedAsset } from '#lib/ledger.ts';
 
 	// `mode`: the same editor writes quotes and recurring-invoice templates; `onsave` then replaces
 	// the invoice API call and `extra` adds a section (e.g. the schedule) under the dates.
@@ -115,6 +116,13 @@
 
 	onMount(async () => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
+		// "Sell on an invoice" from the fixed asset register: one line for the asset (docs/LEDGER.md "Selling a fixed asset").
+		const asset = !invoice && kind === 'invoice' ? new URLSearchParams(location.search).get('asset') : null;
+		if (asset)
+			get<FixedAsset[]>(`/api/companies/${cid}/ledger/fixed-assets`).then((list) => {
+				const a = list.find((x) => x.id === asset);
+				if (a) inv.lines = [{ ...emptyLine(), description: t('lg.assets.sale_line', { name: a.name }), item_type: 'G', unit_code: 'H87', asset_id: a.id }];
+			}, () => {});
 		// Templates and quotes keep it too, so a recurring invoice issued by automation takes stock from there.
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {
 			locs = l;
@@ -552,6 +560,7 @@
 									</select>
 								</div>
 							{/if}
+							{#if line.asset_id}<p class="small muted desc"><span class="badge info">{t('lg.assets.sold_line')}</span></p>{/if}
 							<div class="field desc">
 								<label for="l{i}-desc">{t('line.description')}</label>
 								<input id="l{i}-desc" bind:value={line.description} aria-invalid={!!lineErr(i, 'description')} />

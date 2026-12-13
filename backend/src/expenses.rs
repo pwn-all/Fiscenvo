@@ -833,6 +833,10 @@ pub async fn update(
     // Neither the old nor the new version may post into a filed period.
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     ensure_open(&st, &ctx, &data, e.imported).await?;
+    // An asset an invoice sold stays an asset while that sale stands.
+    if e.data.capitalize && !data.capitalize {
+        crate::ledger::ensure_not_sold_id(&st, &ctx, id).await?;
+    }
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
     // Nor one kept as posted: what approvers decide on did not change.
@@ -1017,6 +1021,9 @@ pub async fn remove(
     }
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
+    if e.data.capitalize {
+        crate::ledger::ensure_not_sold_id(&st, &ctx, id).await?;
+    }
     crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1156,6 +1163,7 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
     if e.data.capitalize {
         filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(st, ctx, e).await?).await?;
         crate::ledger::ensure_scheme_kept(st, ctx, e.id, None).await?;
+        crate::ledger::ensure_not_sold_id(st, ctx, e.id).await?;
     }
     Ok(())
 }

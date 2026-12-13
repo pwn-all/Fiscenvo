@@ -56,6 +56,10 @@ pub struct Line {
     pub item_id: Option<Uuid>,
     /// Project the line bills (project profitability).
     pub project_id: Option<Uuid>,
+    /// The fixed asset this line sells (an id of the register: a manual asset or a capitalised purchase). Its net
+    /// is the disposal's proceeds and goes to the disposal, not to sales (docs/LEDGER.md "Selling a fixed asset").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<Uuid>,
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
@@ -826,6 +830,24 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         {
             e.add(f("deposit_id"), "invalid");
         }
+        // A fixed asset is sold on an ordinary invoice (or credited, or charged more on a debit note), once per
+        // document, as a supply of its own: standard-rated, zero-rated or exempt (a residential building, bare land).
+        if let Some(a) = l.asset_id {
+            if l.item_id.is_some()
+                || l.deposit_id.is_some()
+                || l.order_line.is_some()
+                || input.agent()
+                || input.margin()
+                || input.deposit
+                || input.kind == "self_billed"
+                || input.lines[..i].iter().any(|x| x.asset_id == Some(a))
+            {
+                e.add(f("asset_id"), "invalid");
+            }
+            if !["S", "Z", "E"].contains(&l.tax_category.as_str()) {
+                e.add(f("tax_category"), "invalid");
+            }
+        }
         // A discount on a negative line would be a negative allowance in the e-invoice.
         if l.deposit_id.is_some() && l.discount_percent.is_some_and(|d| !d.is_zero()) {
             e.add(f("discount_percent"), "invalid");
@@ -1233,6 +1255,10 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    // A fixed asset it sells leaves the register with it (or comes back with a credit note).
+    if s.doc.input.lines.iter().any(|l| l.asset_id.is_some()) {
+        crate::ledger::sell_assets(st, ctx, &mut tx, &s, original).await?;
+    }
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
     crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
