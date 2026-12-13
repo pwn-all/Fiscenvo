@@ -270,6 +270,8 @@ export type InvoiceInput = {
 	location_id?: string;
 	/** Disclosed agent billing: the contact we sell for (sets transaction flag 6). */
 	principal_id?: string;
+	/** The emirate of the establishment making the supply (VAT 201 box 1a–1g); set on issue when empty. */
+	emirate?: Emirate;
 	/** Profit margin scheme: the user confirmed the conditions of Executive Regulation Art. 29. */
 	margin_confirmed?: boolean;
 	/** The sales order it bills (or the deposit belongs to). */
@@ -377,6 +379,7 @@ export type VatReport = {
 	totals: { taxable_aed: string; tax_aed: string };
 	boxes: {
 		box1_standard: { taxable: string; vat: string };
+		box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[];
 		box4_zero: string;
 		box5_exempt: string;
 		out_of_scope: string;

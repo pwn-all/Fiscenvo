@@ -5,7 +5,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import type { Member } from '#lib/types.ts';
+	import { EMIRATES, type Member } from '#lib/types.ts';
 	import type { InventorySettings, Location, Locations, StockOptions } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -18,7 +18,7 @@
 	let members = $state<Member[]>([]);
 	let open = $state(false);
 	let editing = $state<Location | null>(null);
-	let f = $state({ name: '', code: '', address: '', archived: false, zone: false, designated_zone: '', zone_customs: false, bins: [] as string[] });
+	let f = $state({ name: '', code: '', address: '', emirate: '', archived: false, zone: false, designated_zone: '', zone_customs: false, bins: [] as string[] });
 	let bin = $state('');
 	let options = $state<StockOptions | null>(null);
 	let opt = $state({ from: '', days: '30' });
@@ -44,6 +44,7 @@
 			name: l?.name ?? '',
 			code: l?.code ?? '',
 			address: l?.address ?? '',
+			emirate: l?.emirate ?? '',
 			archived: l?.archived ?? false,
 			zone: !!l?.designated_zone,
 			designated_zone: l?.designated_zone ?? '',
@@ -68,6 +69,7 @@
 				name: f.name.trim(),
 				code: f.code.trim() || undefined,
 				address: f.address.trim() || undefined,
+				emirate: f.emirate || undefined,
 				archived: f.archived,
 				designated_zone: zone || undefined,
 				zone_customs: !!zone && f.zone_customs,
@@ -196,6 +198,17 @@
 		<Field id="loc-name" label={t('stk.location_name')} bind:value={f.name} maxlength={100} optional={editing?.main} placeholder={editing?.main ? t('stk.main') : t('stk.location_name_hint')} error={errs.name} />
 		<Field id="loc-code" label={t('stk.location_code')} bind:value={f.code} optional maxlength={20} dir="ltr" error={errs.code} />
 		<Field id="loc-address" label={t('stk.location_address')} type="textarea" rows={2} bind:value={f.address} optional maxlength={500} error={errs.address} />
+		<!-- Executive Regulation Art. 72(2): its sales go in its emirate's VAT 201 box (1a–1g). -->
+		<Field
+			id="loc-emirate"
+			label={t('stk.location_emirate')}
+			bind:value={f.emirate}
+			options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))}
+			placeholder={t('stk.location_emirate_company')}
+			optional
+			hint={t('stk.location_emirate_hint')}
+			error={errs.emirate}
+		/>
 		<fieldset class="stack tight">
 			<label class="check">
 				<input type="checkbox" bind:checked={f.zone} />

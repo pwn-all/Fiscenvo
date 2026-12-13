@@ -524,7 +524,8 @@ type Invoice = {
   type_code: string | null;       // 380, 480, 381, 81 or (self-billed) 389 and 261 — assigned on issue
   customer_id: string;
   customer: Customer | null;      // snapshot frozen on issue; live record for drafts
-  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date
+  issue_date: string; due_date?: string; supply_date?: string; // supply_date must be before issue_date; dropped
+                                  // on credit and debit notes, which count in the period of their own date
   currency: string;               // ISO 4217, default "AED"
   exchange_rate?: string;         // to AED, max 6 decimals; when currency != AED and left out, the Central
                                   // Bank of the UAE's rate for the date of supply (FX-RATES.md), else required
@@ -543,6 +544,11 @@ type Invoice = {
   location_id?: string;           // stock location goods leave from (credit notes: return to); when a line has
                                   // an item_id it is set on issue: this one if active, else the issuer's default
   principal_id?: string;          // disclosed agent billing: the customer we sell for; sets flag 6
+  emirate?: Emirate;              // the emirate of the establishment making the supply (Executive Regulation
+                                  // Art. 72(2)): its VAT 201 box 1a–1g; `422 emirate: invalid`. Set on issue when
+                                  // empty: the emirate of `location_id`'s location, else the company's; a credit or
+                                  // debit note copies its invoice's; none on documents issued before 13 Dec 2026
+                                  // (they count in the company's emirate)
   principal?: Customer | null;    // that principal: frozen on issue, live on a draft
   margin_confirmed: boolean;      // margin scheme (flag 3): the user confirms Executive Regulation Art. 29(1)-(3)
   sales_order_id?: string;        // the sales order it bills or takes an advance for
@@ -568,7 +574,9 @@ type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" 
 
 Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
 changed, `C` consideration altered, `D` goods or services returned, `E` tax charged in error,
-`VD` volume discount (no original invoice needed).
+`VD` volume discount (no original invoice needed). A credit note has no date of supply (`supply_date` is
+dropped when it is saved and when it is issued): its tax reduces output tax in the period of its own date
+(Federal Decree-Law 8/2017 Art. 63; TAX-FILING.md "Credit and debit notes: their own period").
 
 A **debit note** raises an issued invoice. PINT AE has no debit-note document (its code list allows
 only 380 and 480 for invoices), and the VAT Decree-Law asks for an additional tax invoice when the tax
@@ -597,7 +605,8 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
-period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?`.
+period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?,
+emirate?`.
 
 **PINT AE special scenarios** ([E-INVOICING.md](E-INVOICING.md#profit-margin-scheme)):
 
@@ -843,13 +852,15 @@ Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
 { from: string; to: string; emirate: Emirate;
   rows: { category: TaxCategory; rate: string | null; taxable_aed: string; tax_aed: string; documents: number }[];
   totals: { taxable_aed: string; tax_aed: string };
-  boxes: { box1_standard: { taxable: string; vat: string }; box4_zero: string; box5_exempt: string;
-           out_of_scope: string; reverse_charge: string } }
+  boxes: { box1_standard: { taxable: string; vat: string };   // all emirates together
+           box1_by_emirate: { emirate: Emirate; taxable: string; vat: string }[]; // as boxes 1a–1g split it
+           box4_zero: string; box5_exempt: string; out_of_scope: string; reverse_charge: string } }
 ```
 
 Issued invoices minus issued credit notes, selected as the VAT return selects them (docs/TAX-FILING.md): by tax
-point (`supply_date` when given, else `issue_date`), without documents brought over at a migration cut-over
-or billed as a disclosed agent.
+point (`supply_date` when given, else `issue_date`; a credit note's is its `issue_date`), without documents
+brought over at a migration cut-over or billed as a disclosed agent. Box 1 is by each document's `emirate` (the
+company's for documents without one).
 
 ## Misc
 

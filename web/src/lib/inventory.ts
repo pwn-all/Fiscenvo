@@ -1,5 +1,6 @@
 // Inventory across locations (backend/src/inventory.rs, docs/ITEMS.md "Locations").
 import type { Supplier } from './purchasing.ts';
+import type { Emirate } from './types.ts';
 import type { LotLine, Movement, Tracking } from './items.ts';
 
 export type Location = {
@@ -8,6 +9,8 @@ export type Location = {
 	name: string;
 	code?: string | null;
 	address?: string | null;
+	/** The emirate of this establishment: its sales go in that VAT 201 box; none: the company's. */
+	emirate?: Emirate | null;
 	archived: boolean;
 	/** FTA number of the designated zone this location is (docs/EXCISE.md). */
 	designated_zone?: string | null;

@@ -142,7 +142,8 @@ Choose **Add a company**. The wizard has five steps:
    checked: a TRN must have 15 digits in the FTA format, and an LEI is checked against its check digits
    and, when allowed, against the GLEIF register.
 3. **Address & contact**: the address, including the emirate. The emirate decides which VAT return box
-   (1a to 1g) your standard-rated sales go to.
+   (1a to 1g) your standard-rated sales go to, unless a sale is made by an establishment in another emirate
+   (6.2).
 4. **Branding & invoicing**: logo, invoice and credit note prefixes (default `INV-` and `CN-`),
    payment terms and bank details. The IBAN is checked.
 5. **Review**: check everything and create the company.
@@ -566,7 +567,9 @@ To correct or cancel an issued invoice:
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit
 left over can be used with **Apply to invoice** (another open invoice of the same customer, currency
 and exchange rate) or paid back with **Record refund**. Credit notes reduce the VAT return in the
-period of their own date.
+period of their own date, never in the period of the original supply (VAT Decree-Law Art. 63): a credit
+note has no date of supply. A credit note for a supply in a period you already filed is therefore issued in
+the current period and reduces the current return; the filed return does not change.
 
 **Debit notes.** When the tax on an issued invoice goes up (the price rises, the tax treatment
 changes, or too little VAT was charged), open the invoice and choose **Create debit note**. Fiscenvo
@@ -755,7 +758,10 @@ open it again to see their change, and make yours. Customers and items work the 
 ### 5.3 Supplier credit and debit notes
 
 Record a supplier's credit note as an expense and choose **Document → Credit note**. Enter the amounts
-as printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT.
+as printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT. They reduce the
+input VAT of the period in which you received the credit note (VAT Decree-Law Art. 63(2)): enter its date,
+or the day it arrived if that period is already filed. A received e-credit note dated in a filed period is
+recorded on the day it arrived.
 
 A supplier's debit note (an extra invoice that raises an earlier one) is recorded the same way with
 **Document → Debit note**: enter only the increase. It counts like any purchase.
@@ -846,6 +852,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   batch or serial is and its history, and the batches that expire soon; the bell warns about them too.
 - **Scanning.** Scan a GS1 DataMatrix code, a batch or a serial number in the invoice and receipt forms or at the
   point of sale: the item is added with that batch or serial.
+- **Emirate of a location.** A shop or branch in another emirate than your address gets its **Emirate** under
+  **Inventory → Locations**. Sales made from it then go in that emirate's VAT return box (6.2).
 - **Bins.** Under **Inventory → Locations** list a location's bins. Receipts and transfers put units into a bin;
   **Move** on the item shifts them between bins of one location. Counts list each bin and batch.
 - **Landed costs.** Record the freight, duty, insurance or clearing bill as a purchase as usual. Then, under
@@ -881,7 +889,7 @@ The return follows the EmaraTax VAT 201 layout:
 
 | Box | Source |
 | --- | ------ |
-| 1a–1g | Standard-rated sales minus credit notes, in the emirate of your address |
+| 1a–1g | Standard-rated sales minus credit notes, in the emirate of the establishment that made each sale |
 | 2 | Tourist refunds. Filled by the FTA on EmaraTax; shown as 0 |
 | 3 | Expenses with treatment Reverse charge (self-assessed VAT) |
 | 4 | Zero-rated sales |
@@ -896,6 +904,12 @@ The return follows the EmaraTax VAT 201 layout:
 
 Out-of-scope sales are not reported. Domestic reverse-charge supplies you made are shown for
 information only; ask your adviser how to report them.
+
+**Sales in several emirates.** Each sale goes in the box of the emirate of the establishment that made it
+(Executive Regulation Art. 72(2)). An invoice issued from a stock location with an emirate (5.10) takes that
+emirate; otherwise it takes the emirate of your address. When your address and your locations are in more
+than one emirate, the invoice editor shows **Place of supply (emirate)**, so you can choose it yourself. A
+credit note takes its invoice's emirate. The emirate is fixed when the invoice is issued.
 
 ### 6.3 Adjustments
 

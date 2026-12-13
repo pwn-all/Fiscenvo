@@ -21,7 +21,10 @@ export const en = {
 	'exp.debit_note_hint': 'A debit note is an extra invoice from the supplier that raises an earlier one: enter only the increase.',
 	'exp.original_document': 'Supplier invoice it adjusts',
 	'exp.permit_no': 'Customs declaration number',
-	'exp.permit_no_hint': 'The import permit on the customs declaration. It goes in the FTA Audit File.'
+	'exp.permit_no_hint': 'The import permit on the customs declaration. It goes in the FTA Audit File.',
+	'ed.emirate': 'Place of supply (emirate)',
+	'ed.emirate_auto': 'Automatic: {emirate}',
+	'ed.emirate_hint': 'The emirate of your establishment that makes this sale. Its standard-rated amounts go in that emirate’s box of the VAT return (1a–1g).'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -45,5 +48,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'exp.debit_note_hint': 'إشعار مدين هو فاتورة إضافية من المورد تُصدر لتعديل فاتورة سابقة: أدخل الزيادة فقط.',
 	'exp.original_document': 'فاتورة المورد التي يتم تعديلها',
 	'exp.permit_no': 'رقم البيان الجمركي',
-	'exp.permit_no_hint': 'تصريح الاستيراد الوارد في الإقرار الجمركي. يتم إدراجه في ملف تدقيق اتفاقية التجارة الحرة (FTA).'
+	'exp.permit_no_hint': 'تصريح الاستيراد الوارد في الإقرار الجمركي. يتم إدراجه في ملف تدقيق اتفاقية التجارة الحرة (FTA).',
+	'ed.emirate': 'مكان التوريد (الإمارة)',
+	'ed.emirate_auto': 'تلقائي: {emirate}',
+	'ed.emirate_hint': 'إمارة منشأتك التي تقوم بهذا البيع. تُدرج مبالغها الخاضعة للنسبة الأساسية في خانة تلك الإمارة في إقرار ضريبة القيمة المضافة (1a–1g).'
 };

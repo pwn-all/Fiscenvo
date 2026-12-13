@@ -158,6 +158,10 @@ pub struct InvoiceInput {
     /// Custom fields of sales documents (docs/CUSTOMIZATION.md); never in the PINT AE XML.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// The emirate of the establishment that makes the supply (Executive Regulation Art. 72(2)), the VAT 201 box
+    /// 1a-1g of its standard-rated lines. Set on issue when empty: its stock location's emirate, else the
+    /// company's. Documents issued without it count in the company's emirate.
+    pub emirate: Option<String>,
 }
 
 impl Default for InvoiceInput {
@@ -187,6 +191,7 @@ impl Default for InvoiceInput {
             sales_order_id: None,
             deposit: false,
             custom_fields: Default::default(),
+            emirate: None,
         }
     }
 }
@@ -637,11 +642,13 @@ pub fn normalize(input: &mut InvoiceInput) {
     if !margin {
         input.margin_confirmed = false;
     }
-    if input.debit_note.is_some() {
-        // The additional tax is due in the period the increase is identified (Art. 62(1)): the debit
-        // note's own date, never the original date of supply.
+    if input.debit_note.is_some() || input.credit() {
+        // The additional tax is due in the period the increase is identified (Art. 62(1)), and a credit note's tax
+        // reduces output tax in the period of the adjustment it records (Art. 63; FTA guide VATG001 section 12.4):
+        // the note's own date, never the original date of supply.
         input.supply_date = None;
     }
+    input.emirate = input.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
     if input.currency == "AED" {
         input.exchange_rate = None;
     }
@@ -708,6 +715,9 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     }
     if !v::is_currency(&input.currency) {
         e.add("currency", "invalid");
+    }
+    if input.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
+        e.add("emirate", "invalid");
     }
     match input.exchange_rate {
         None if input.currency != "AED" => e.add("exchange_rate", "required"),
@@ -1200,6 +1210,10 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             validate(&s.doc.input)?;
         }
     }
+    // A credit note drafted with a date of supply counts in the period it is issued all the same (as `normalize`).
+    if credit {
+        s.doc.input.supply_date = None;
+    }
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
     let mut dates: Vec<Date> =
@@ -1232,6 +1246,15 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
+    }
+    // The establishment making the supply (Executive Regulation Art. 72(2)), frozen: its location's, else ours.
+    if s.doc.input.emirate.is_none() && !self_billed {
+        let located = match s.doc.input.location_id {
+            Some(id) => crate::inventory::load_locations(st, ctx).await?.into_iter().find(|l| l.id == id),
+            None => None,
+        };
+        let ours = s.doc.seller.as_ref().and_then(|p| p.address.emirate.clone());
+        s.doc.input.emirate = located.and_then(|l| l.data.emirate).or(ours);
     }
 
     let seller = s.doc.seller.as_ref().unwrap();
@@ -1508,8 +1531,10 @@ pub fn note_input(
         period_end: period(&o.period_end),
         payment_means: o.payment_means.clone(),
         location_id: o.location_id, // returned goods go back where they left from
-        // A note for a margin-scheme or agent-billed sale is one too: same scheme, same principal.
+        // A note for a margin-scheme or agent-billed sale is one too: same scheme, same principal; and it corrects
+        // the supply of the same establishment (VAT 201 box 1a-1g).
         principal_id: o.principal_id,
+        emirate: o.emirate.clone(),
         margin_confirmed: o.margin_confirmed,
         // A credit note of an advance gives the advance back (2400), of a final invoice its deduction.
         sales_order_id: o.sales_order_id,
@@ -1987,6 +2012,8 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
     let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);
     let mut rows: Vec<(String, Option<Decimal>, Decimal, Decimal, u32)> =
         categories.map(|c| (c.to_string(), calc::display_rate(c), zero, zero, 0)).collect();
+    // Box 1 by the emirate of the establishment that made the supply, as the return splits it.
+    let mut box1: std::collections::BTreeMap<String, (Decimal, Decimal)> = Default::default();
     // The documents of the VAT return (VAT 201), by their tax point: the date of supply when given.
     for s in load_all(&st, &ctx).await?.iter().filter(|s| s.issued() && crate::filings::in_returns(s)) {
         let Some(date) = crate::filings::tax_date(s) else { continue };
@@ -1998,10 +2025,16 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
         for b in t.breakdown {
             // Margin-scheme sales: the price less the VAT on the margins, and that VAT (FTA guide VATGPM1 6.2).
             let margin_vat = if b.category == calc::MARGIN { t.margin_vat_aed } else { zero };
+            let (base, vat) =
+                (sign(s) * (round2(b.taxable * fx) - margin_vat), sign(s) * (round2(b.tax * fx) + margin_vat));
             if let Some(row) = rows.iter_mut().find(|r| r.0 == b.category) {
-                row.2 += sign(s) * (round2(b.taxable * fx) - margin_vat);
-                row.3 += sign(s) * (round2(b.tax * fx) + margin_vat);
-                row.4 += 1;
+                (row.2, row.3, row.4) = (row.2 + base, row.3 + vat, row.4 + 1);
+            }
+            if b.category == "S" || b.category == calc::MARGIN {
+                let emirate =
+                    s.doc.input.emirate.clone().or_else(|| profile.address.emirate.clone()).unwrap_or_default();
+                let e = box1.entry(emirate).or_insert((zero, zero));
+                (e.0, e.1) = (e.0 + base, e.1 + vat);
             }
         }
     }
@@ -2016,6 +2049,7 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
         "totals": { "taxable_aed": rows.iter().map(|r| r.2).sum::<Decimal>(), "tax_aed": rows.iter().map(|r| r.3).sum::<Decimal>() },
         "boxes": {
             "box1_standard": { "taxable": s_base, "vat": s_vat },
+            "box1_by_emirate": box1.iter().map(|(e, (t, v))| json!({ "emirate": e, "taxable": t, "vat": v })).collect::<Vec<_>>(),
             "box4_zero": get("Z").0, "box5_exempt": get("E").0, "out_of_scope": get("O").0, "reverse_charge": get("AE").0,
         },
     })))

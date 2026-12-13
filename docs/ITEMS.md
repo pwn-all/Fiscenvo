@@ -222,8 +222,12 @@ there.
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET | `/stock/locations` | viewer | `{ locations: Location[], default_location_id }` (this member's default), main first |
-| POST | `/stock/locations` | admin | `{ name, code?, address?, designated_zone?, zone_customs? }` → `201 Location` |
-| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed |
+| POST | `/stock/locations` | admin | `{ name, code?, address?, emirate?, designated_zone?, zone_customs? }` → `201 Location` |
+| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, emirate?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed |
+
+`emirate` (`AUH`, `DXB`, …; `422 emirate: invalid`) is the emirate of the establishment: invoices issued with
+the location and no `emirate` of their own take it, so their standard-rated sales go in its VAT 201 box 1a–1g
+([TAX-FILING.md](TAX-FILING.md#emirate-of-each-sale)); none means the company's emirate.
 
 A location with `designated_zone` (the FTA zone number, ≤ 20) is a designated zone for excise: goods held
 there are duty suspended ([EXCISE.md](EXCISE.md)). `zone_customs`: releases from it go through customs.

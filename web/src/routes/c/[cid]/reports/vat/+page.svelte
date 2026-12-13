@@ -94,8 +94,11 @@
 				<section class="card stack">
 					<h2>{t('rep.boxes')}</h2>
 					<dl class="boxes">
-						<dt>{t('rep.box1', { emirate: tc('emirate', report.emirate) })}</dt>
-						<dd class="num">{money(report.boxes.box1_standard.taxable)} · {t('tot.vat')} {money(report.boxes.box1_standard.vat)}</dd>
+						<!-- One row per emirate of the establishments that made the supplies (VAT 201 boxes 1a–1g). -->
+						{#each report.boxes.box1_by_emirate?.length ? report.boxes.box1_by_emirate : [{ emirate: report.emirate, ...report.boxes.box1_standard }] as b (b.emirate)}
+							<dt>{t('rep.box1', { emirate: tc('emirate', b.emirate) })}</dt>
+							<dd class="num">{money(b.taxable)} · {t('tot.vat')} {money(b.vat)}</dd>
+						{/each}
 						<dt>{t('rep.box4')}</dt>
 						<dd class="num">{money(report.boxes.box4_zero)}</dd>
 						<dt>{t('rep.box5')}</dt>

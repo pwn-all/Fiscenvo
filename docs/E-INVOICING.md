@@ -52,7 +52,7 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Zero-rated, exempt, out-of-scope lines | `Z`, `E` (+ exemption code `DL8.46.1`–`.4`), `O` | VAT breakdown per category |
 | Invoice that is entirely exempt or out of scope | automatic, printed as *Invoice* / *Credit Note* (no VAT, so not a tax invoice or tax credit note) | `480` (or `81` for credit notes) |
 | Domestic reverse charge | `AE` + goods type (`DL8.48.x`, BTAE-09) + GTIN; the document states that the recipient accounts for the VAT (see below) | buyer TRN required, line VAT 0, the statement as IBT-185 |
-| Tax credit note | from an issued invoice, with reason `DL8.61.1.A`–`E` or `VD` | `CreditNote` document, `381`/`81`, `BillingReference` |
+| Tax credit note | from an issued invoice, with reason `DL8.61.1.A`–`E` or `VD`; no date of supply, so it counts in the VAT period of its own date ([TAX-FILING.md](TAX-FILING.md#credit-and-debit-notes-their-own-period)) | `CreditNote` document, `381`/`81`, `BillingReference`, no `TaxPointDate` |
 | Debit note | from an issued invoice, with reason `DL8.61.1.B`, `C` or `E` (see below) | `Invoice` document, `380`/`480`, `BillingReference` |
 | Foreign currency | currency + exchange rate (≤ 6 decimals) | `TaxCurrencyCode AED`, `TaxExchangeRate`, VAT total in AED, BTAE-20 total in AED |
 | Exports to buyers not on Peppol | transaction flag 8 | predefined endpoint `9900000099`, delivery address |

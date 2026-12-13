@@ -1,6 +1,7 @@
 //! FTA Tax Accounting Software checklist (docs/fta/checklist.md): closing the books (2.22) across every
 //! module, fixed assets and payroll in a closed period, duplicate purchases (2.17) entered by hand, imported
-//! and restored, stale edits (2.20) and the sealed VAT return files (RD 3.1, section 5).
+//! and restored, stale edits (2.20), the sealed VAT return files (RD 3.1, section 5), and the RD crosswalk's D6
+//! (the period of credit notes) and D2 (box 1 by emirate).
 //! `DATABASE_URL_TEST=postgres://… cargo test --test fta_gaps`.
 mod common;
 
@@ -836,4 +837,177 @@ async fn an_import_and_a_purchase_typed_in_at_once() {
     let list = b.ok("GET", &format!("{base}/expenses"), None).await;
     let recorded = list.as_array().unwrap().iter().filter(|e| e["document_number"] == "INV-500").count();
     assert_eq!(recorded, 1);
+}
+
+/// The VAT 201 box `b` of a return: (amount, VAT).
+fn vat_box(ret: &Value, b: &str) -> (String, String) {
+    let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == b).unwrap();
+    (row["amount"].as_str().unwrap().to_string(), row["vat"].as_str().unwrap().to_string())
+}
+
+/// Confirms, approves and marks filed the VAT return of the quarter starting `start`.
+async fn file_vat(owner: &mut Browser, base: &str, start: &str, filed_at: &str) {
+    let path = format!("{base}/filings/vat/{start}");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        owner.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    owner.ok("POST", &format!("{path}/approve"), None).await;
+    owner.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": filed_at }))).await;
+}
+
+/// RD crosswalk D6: a tax credit note reduces output tax in the period of the adjustment it records, its own date,
+/// never the supply's (Decree-Law Art. 63; FTA guide VATG001 12.4); a supplier credit note reduces input tax in
+/// the period it is received (Art. 63(2)). A filed period keeps its figures and takes nothing new.
+#[tokio::test]
+async fn credit_notes_count_in_the_period_they_are_issued() {
+    let Some((_, mut owner, base, _)) = setup(true).await else { return };
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let sale = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-03-10", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let inv = id(&owner.ok("POST", &format!("{base}/invoices"), Some(sale)).await);
+    owner.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let bought = expense("2026-03-05", "Stationers", Some("100222333400003"), Some("S-1"));
+    owner.ok("POST", &format!("{base}/expenses"), Some(bought)).await;
+    file_vat(&mut owner, &base, "2026-01-01", "2026-04-10").await;
+    let q1 = format!("{base}/filings/vat/2026-01-01");
+    let filed = owner.ok("GET", &q1, None).await;
+    assert_eq!(
+        (vat_box(&filed, "1b"), vat_box(&filed, "9")),
+        (("1000.00".into(), "50.00".into()), ("100.00".into(), "5.00".into()))
+    );
+
+    // The credit note, dated in the second quarter with the original date of supply typed in: the date is dropped.
+    let mut cn = owner.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), None).await;
+    let cn_id = id(&cn);
+    (cn["issue_date"], cn["supply_date"]) = (json!("2026-04-15"), json!("2026-03-10"));
+    let saved = owner.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn)).await;
+    assert!(saved["supply_date"].is_null(), "{saved}");
+    owner.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    // A supplier credit note for the first quarter's purchase, received in the second; one dated in the filed
+    // quarter is refused.
+    let mut credit = expense("2026-04-20", "Stationers", Some("100222333400003"), Some("SCN-1"));
+    (credit["credit_note"], credit["original_document"]) = (json!(true), json!("S-1"));
+    owner.ok("POST", &format!("{base}/expenses"), Some(credit.clone())).await;
+    credit["date"] = json!("2026-03-31");
+    credit["document_number"] = json!("SCN-2");
+    assert_eq!(
+        code(owner.call("POST", &format!("{base}/expenses"), Some(credit)).await),
+        (StatusCode::CONFLICT, Some("period_locked".into()))
+    );
+
+    // A supplier's e-credit note dated in the filed quarter but received now counts on the day it is received.
+    let cn_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+<cbc:ID>SCN-9</cbc:ID><cbc:IssueDate>2026-03-20</cbc:IssueDate><cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode><cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>
+<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>S-1</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference>
+<cac:AccountingSupplierParty><cac:Party><cac:PartyTaxScheme><cbc:CompanyID>100222333400003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme><cac:PartyLegalEntity><cbc:RegistrationName>Stationers LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+<cac:TaxTotal><cbc:TaxAmount currencyID="AED">2.00</cbc:TaxAmount><cac:TaxSubtotal><cbc:TaxableAmount currencyID="AED">40.00</cbc:TaxableAmount><cbc:TaxAmount currencyID="AED">2.00</cbc:TaxAmount><cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>
+<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="AED">40.00</cbc:LineExtensionAmount><cbc:TaxExclusiveAmount currencyID="AED">40.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="AED">42.00</cbc:TaxInclusiveAmount><cbc:PayableAmount currencyID="AED">42.00</cbc:PayableAmount></cac:LegalMonetaryTotal>
+<cac:CreditNoteLine><cbc:ID>1</cbc:ID><cbc:CreditedQuantity unitCode="C62">1</cbc:CreditedQuantity><cbc:LineExtensionAmount currencyID="AED">40.00</cbc:LineExtensionAmount><cac:Item><cbc:Name>Paper returned</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item><cac:Price><cbc:PriceAmount currencyID="AED">40</cbc:PriceAmount></cac:Price></cac:CreditNoteLine>
+</CreditNote>"#;
+    let inbound = owner.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": cn_xml }))).await;
+    let converted = owner.ok("POST", &format!("{base}/inbound/{}/convert", id(&inbound)), Some(json!({}))).await;
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date().to_string();
+    let late = &converted["expense"];
+    assert_eq!((late["credit_note"].as_bool(), late["date"].as_str()), (Some(true), Some(today.as_str())), "{late}");
+
+    // The second quarter takes both credit notes; the filed first quarter is as it was filed.
+    let q2 = owner.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "1b"), ("-1000.00".into(), "-50.00".into()), "{q2}");
+    assert_eq!(vat_box(&q2, "9"), ("-100.00".into(), "-5.00".into()));
+    let filed_again = owner.ok("GET", &q1, None).await;
+    assert_eq!(filed_again["vat"], filed["vat"]);
+    // The VAT summary and the FTA Audit File follow the same period.
+    let summary = owner.ok("GET", &format!("{base}/reports/vat?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(summary["totals"]["tax_aed"], "-50.00", "{summary}");
+    let faf = owner.ok("GET", &format!("{base}/faf?from=2026-04-01&to=2026-06-30"), None).await;
+    let content = faf["content"].as_str().unwrap();
+    assert!(content.lines().any(|l| l.contains(",15-04-2026,") && l.contains(",-1000.00,-50.00,SR")), "{content}");
+    let check = owner.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(
+        (check["supplies"]["ok"].as_bool(), check["purchases"]["ok"].as_bool()),
+        (Some(true), Some(true)),
+        "{check}"
+    );
+}
+
+/// RD crosswalk D2: standard-rated supplies go in the box of the emirate of the establishment that makes them
+/// (Executive Regulation Art. 72(2)): a stock location's emirate, a chosen one, else the company's; frozen on issue.
+#[tokio::test]
+async fn standard_rated_supplies_go_in_the_emirate_of_the_establishment() {
+    let Some((_, mut owner, base, _)) = setup(true).await else { return };
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let (status, err) = owner
+        .call("POST", &format!("{base}/stock/locations"), Some(json!({ "name": "Nowhere", "emirate": "XYZ" })))
+        .await;
+    assert_eq!((status, err["fields"]["emirate"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let shop = owner
+        .ok("POST", &format!("{base}/stock/locations"), Some(json!({ "name": "Abu Dhabi shop", "emirate": "auh" })))
+        .await;
+    assert_eq!(shop["emirate"], "AUH");
+    let sale = |price: &str, extra: Value| {
+        let mut body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-05-10", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+            "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let issue = async |b: &mut Browser, body: Value| {
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    // The company's emirate (Dubai), the shop's (Abu Dhabi), and one chosen (Sharjah).
+    let head_office = issue(&mut owner, sale("1000", json!({}))).await;
+    let from_shop = issue(&mut owner, sale("2000", json!({ "location_id": shop["id"] }))).await;
+    let chosen = issue(&mut owner, sale("400", json!({ "location_id": shop["id"], "emirate": "SHJ" }))).await;
+    let emirates: Vec<&str> =
+        [&head_office, &from_shop, &chosen].iter().map(|i| i["emirate"].as_str().unwrap()).collect();
+    assert_eq!(emirates, ["DXB", "AUH", "SHJ"]);
+    let (status, err) =
+        owner.call("POST", &format!("{base}/invoices"), Some(sale("1", json!({ "emirate": "XX" })))).await;
+    assert_eq!((status, err["fields"]["emirate"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    // A credit note corrects the supply of the same establishment.
+    let cn = owner.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&from_shop)), None).await;
+    assert_eq!(cn["emirate"], "AUH");
+    let mut cn = cn;
+    (cn["lines"][0]["unit_price"], cn["issue_date"]) = (json!("500"), json!("2026-05-20"));
+    owner.ok("PUT", &format!("{base}/invoices/{}", id(&cn)), Some(cn.clone())).await;
+    owner.ok("POST", &format!("{base}/invoices/{}/issue", id(&cn)), None).await;
+    // The shop moves to Ajman: what it already sold stays in Abu Dhabi.
+    let mut moved = shop.clone();
+    moved["emirate"] = json!("AJM");
+    owner.ok("PUT", &format!("{base}/stock/locations/{}", id(&shop)), Some(moved)).await;
+
+    let ret = owner.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let boxes: Vec<(String, String)> = ["1a", "1b", "1c", "1d"].iter().map(|b| vat_box(&ret, b)).collect();
+    assert_eq!(
+        boxes,
+        [("1500.00", "75.00"), ("1000.00", "50.00"), ("400.00", "20.00"), ("0.00", "0.00")]
+            .map(|(a, v)| (a.to_string(), v.to_string())),
+        "{ret}"
+    );
+    assert_eq!(vat_box(&ret, "8").1, "145.00");
+    let summary = owner.ok("GET", &format!("{base}/reports/vat?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(
+        summary["boxes"]["box1_by_emirate"],
+        json!([{ "emirate": "AUH", "taxable": "1500.00", "vat": "75.00" }, { "emirate": "DXB", "taxable": "1000.00", "vat": "50.00" },
+               { "emirate": "SHJ", "taxable": "400.00", "vat": "20.00" }])
+    );
+    let check = owner.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(check["supplies"]["ok"], true, "{check}");
 }
