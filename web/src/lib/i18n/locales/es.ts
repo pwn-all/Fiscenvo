@@ -8379,4 +8379,11 @@ export const es: Record<string, string> = {
   "v.vat_account": "Las cuentas del IVA se contabilizan únicamente mediante facturas y compras (1300, 2100); el IVA pagado a la FTA se registra como una partida bancaria en la cuenta 2100",
   "spay.credit_note": "Nota de crédito",
   "spay.credits_hint": "Las notas de crédito pendientes de estos proveedores se compensan con sus facturas, empezando por las más antiguas, siempre que quede algún importe pendiente de pago: el lote las muestra y abona el resto.",
+  "lg.assets.proceeds_hint": "¿Se ha vendido por un precio determinado? Indíquelo en una factura, de modo que la venta incluya el IVA correspondiente. Deje el valor en 0 para un activo desguazado o amortizado.",
+  "lg.assets.sell": "Vender mediante factura",
+  "lg.assets.sold_on": "Se vende mediante una factura con fecha {date} por {amount} (sin IVA).",
+  "lg.assets.open_invoice": "Abra la factura",
+  "lg.assets.sale_line": "Venta de activos fijos: {name}",
+  "lg.assets.sold_line": "Venta de un activo fijo: su valor neto corresponde al producto de la enajenación",
+  "v.invoice_required": "Una venta a un precio determinado se incluye en una factura",
 };

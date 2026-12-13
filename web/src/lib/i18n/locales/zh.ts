@@ -7785,4 +7785,11 @@ export const zh: Record<string, string> = {
   "v.vat_account": "增值税账户仅通过发票和采购凭证进行记账（1300、2100）；向阿联酋联邦税务局（FTA）缴纳的增值税则作为2100账户下的银行往来明细。",
   "spay.credit_note": "信用凭证",
   "spay.credits_hint": "这些供应商的未结信用凭证将按“先到先结”的原则抵扣其账单（前提是尚有未付余额）：批量处理功能会显示这些凭证并支付剩余款项。",
+  "lg.assets.proceeds_hint": "以特定价格出售？请改在发票上开具，以便销售金额包含相应的增值税。若为报废或注销的资产，请填写0。",
+  "lg.assets.sell": "开具发票进行销售",
+  "lg.assets.sold_on": "销售凭证日期为{date}，金额为{amount}（不含增值税）。",
+  "lg.assets.open_invoice": "打开发票",
+  "lg.assets.sale_line": "固定资产出售：{name}",
+  "lg.assets.sold_line": "固定资产出售：其净额即为处置所得",
+  "v.invoice_required": "以特定价格完成的销售将记录在发票上",
 };
