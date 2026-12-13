@@ -1135,17 +1135,12 @@ fn reversed_assets(stored: &[StoredAsset], reversed: &[StoredExpense]) -> Vec<As
     manual.filter_map(|s| manual_asset(s.id, &s.data)).chain(capital).collect()
 }
 
-/// The dates of a capitalised purchase's register entries (acquisition, depreciation, disposal) that its reversal
-/// today posts on (`posted_until`).
+/// The dates of a capitalised purchase's register entries (acquisition, depreciation, disposal): its reversal reverses
+/// those up to the day it is made and removes the later ones (`derive`), and a return may be filed before its period
+/// ends, so every one of them must be open.
 pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Vec<Date>> {
     let register = assets(&load_assets(st, ctx).await?, std::slice::from_ref(e));
-    Ok(posted_until(changed_dates(register.iter().find(|a| a.id == e.id), None), invoices::today()))
-}
-
-/// The dates of a register entry that a reversal on `day` reverses: those up to that day. Later month-ends were not
-/// posted yet and a reversed asset is not depreciated for them (`derive`), so no closed period changes there.
-fn posted_until(dates: Vec<Date>, day: Date) -> Vec<Date> {
-    dates.into_iter().filter(|d| *d <= day).collect()
+    Ok(changed_dates(register.iter().find(|a| a.id == e.id), None))
 }
 
 /// Under "corrections by adjusting entries only" a posted asset keeps its acquisition, depreciation and a recorded
@@ -2450,7 +2445,8 @@ async fn reverse_asset(
             "This asset was capitalised from a purchase: reverse the purchase",
         ));
     }
-    let mut dates = posted_until(changed_dates(manual_asset(id, &s.data).as_ref(), None), invoices::today());
+    // Every entry of it: reversed up to today, removed after (`register_dates`).
+    let mut dates = changed_dates(manual_asset(id, &s.data).as_ref(), None);
     let replacement = match body.replacement {
         Some(mut r) => {
             if r.paid_from.is_empty() {

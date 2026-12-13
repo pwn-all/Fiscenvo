@@ -277,8 +277,8 @@ was). A reversed purchase is never edited, deleted or reversed again (`409 alrea
 capital purchase leaves the register; its acquisition, depreciation and disposal stay in the ledger with their
 reversal, up to the day of the reversal (it is not depreciated after it). Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
 entered again ([Journals](#journals)). Every entry of the reversal must be in an open period
-(`409 period_locked`): the entries up to the day of the reversal, which it reverses (later month-ends were not
-posted yet and a reversed asset is not depreciated for them), and so must the capital assets scheme adjustments the reversal takes away; a closed period
+(`409 period_locked`): the entries up to the day of the reversal, which it reverses, and the later month-ends,
+whose depreciation it removes (a return can be filed before its period ends), and so must the capital assets scheme adjustments the reversal takes away; a closed period
 is corrected by an entry dated in an open one.
 
 Not reversed so, and why: a purchase matched to a bank line (`409 reconciled`: reset the line, reverse and

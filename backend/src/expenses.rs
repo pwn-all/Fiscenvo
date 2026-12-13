@@ -1056,12 +1056,30 @@ async fn reverse(
         None => None,
     };
     let mut tx = ctx.begin(&st.db).await?;
-    // Under the purchase's row lock, which a correction's submission and approval also take (`reverse_tx`).
-    sqlx::query("SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
+    if replacement.is_some() {
+        // The duplicate check's lock before the row's, in the order an edit takes them: the other order deadlocks.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("expense_documents:{}", ctx.id))
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Under the purchase's row lock, which a correction's submission and approval also take (`reverse_tx`), read
+    // again: a reversal or an edit committed since the read above is not overtaken by a copy waiting for approval.
+    let now: Option<(Vec<u8>, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT data, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL \
+         AND approval IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (sealed, at) = now.ok_or_else(changed)?;
+    if open_doc::<ExpenseData>(&ctx.dek, "expenses", id, &sealed)?.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    if at != version {
+        return Err(changed());
+    }
     ensure_no_pending_correction(&mut tx, &ctx, id).await?;
     let copy = match replacement {
         Some((data, date, approval, allow_duplicate)) => {
