@@ -182,7 +182,8 @@ async fn closing_the_books_locks_every_module() {
     owner.ok("POST", &paid, Some(json!({ "date": "2026-03-31" }))).await;
     let mut sold = van.clone();
     sold["disposed"] = json!("2026-03-15");
-    sold["proceeds"] = json!("55000");
+    // A write-off: a sale with a price is an invoice line (RD D1).
+    sold["proceeds"] = json!("0");
     owner.ok("PUT", &format!("{l}/fixed-assets/{van_id}"), Some(sold)).await;
     let (status, file) = owner.call("GET", &format!("{base}/filings/vat/2026-01-01/export?format=xlsx"), None).await;
     let text = file.as_str().unwrap_or_default();
