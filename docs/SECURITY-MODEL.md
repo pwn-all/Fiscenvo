@@ -817,8 +817,8 @@ What the tests established and the code now enforces:
   with every name back to the last stream boundary. Filters are applied in their order, each Flate layer and
   ASCIIHex or ASCII85 under one budget; a dictionary with `/N` and `/First` is an object stream even without
   `/Type /ObjStm` (the reader goes by those two). Each dictionary is read from the tokens with its own keys: a
-  comment or NUL between a key and its value changes nothing, and an unmatched `[` or `<<` hides no later
-  dictionary. The guard refuses nesting past 64 (also brackets a reader
+  comment or NUL between a key and its value changes nothing, every value is followed to its end (so a name
+  that is a value, `/X /Filter`, is no key), and an unmatched `[` or `<<` hides no later dictionary. The guard refuses nesting past 64 (also brackets a reader
   sent into a comment or a string would see), a Flate stream that does not decode, filters it cannot follow
   (by reference, under `/F`, more than four, Flate after a filter it does not decode), and an object stream
   that is not plain Flate or holds a stream; the active-content check counts such object streams as active.
@@ -828,8 +828,9 @@ What the tests established and the code now enforces:
   space, 20 s of CPU and a 1 MiB stack (less than the server's 2 MiB), and is killed after 20 s. A failure, a
   signal or the timeout refuses the file (a "could not include" page in a bundle, `409 file_type` for a
   signature request), so a page tree that loops or runs thousands deep, which the guard cannot see, stops the
-  child and not the server. At most two children run at once: a request waits for its turn before any blocking
-  work starts (so waiting never holds a thread of the blocking pool), at most 30 s, then gets `409 busy`. Our own
+  child and not the server. At most two children run at once: a request with a PDF from outside to check waits
+  for its turn before any blocking work starts (so waiting never holds a thread of the blocking pool), at most
+  30 s, then gets `409 busy`; one with only images or our own PDFs does not wait. Our own
   invoices in a bundle skip both checks. On Windows (the desktop build) only the timeout applies.
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
   instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.

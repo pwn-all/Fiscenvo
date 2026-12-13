@@ -867,6 +867,10 @@ mod files {
             after("/Type /ObjStm /N 1 /First 4 /Filter [/Fl %x\n 5 0 R]"),
             after("/Type /ObjStm /N 1 /First 4 /F %x\n 5 0 R"),
             after("/Type /ObjStm /N 1 /First 4 /F\x00 5 0 R"),
+            // A name that is a value (`/X /Filter`) once swallowed the key after it.
+            stream_object(&[], "/X /Filter /N 1 /First 4 /Filter /FlateDecode", &zlib(body)),
+            after("/Type /ObjStm /N 1 /First 4 /X /Filter /Filter 5 0 R"),
+            after("/Type /ObjStm /N 1 /First 4 /X /Filter /F 5 0 R"),
         ]
     }
 
@@ -977,6 +981,12 @@ mod files {
             stream_object(&[b"5 0 obj\n/FlateDecode\nendobj\n"], "/F 5 0 R", &zlib(b"q Q")),
             stream_object(&[], "/F /FlateDecode", &zlib(b"q Q")),
             stream_object(&[], "/Filter [/AHx /AHx /AHx /AHx /AHx]", b"30>"),
+            {
+                let mut p = stream_object(&[], "/X /Filter /Filter 5 0 R", &zlib(b"q Q"));
+                let at = p.windows(7).rposition(|w| w == b"trailer").unwrap();
+                p.splice(at..at, b"5 0 obj\n/FlateDecode\nendobj\n".iter().copied());
+                p
+            },
         ]
         .into_iter()
         // Nesting behind an unmatched `[`, or a filter given by reference after a comment or NUL.
@@ -1023,6 +1033,9 @@ mod files {
             stream_object(&[], "/Filter [/FlateDecode /Fl]", &zlib(&zlib(b"BT /F1 12 Tf (Hello) Tj ET"))),
             // Comments and NUL between a key and its value, and an unmatched `[` before a stream.
             stream_object(&[], "/Filter %c\n /FlateDecode", &zlib(b"q Q")),
+            // Names that are values are no keys: `/F` here filters nothing, `/First` makes no object stream.
+            stream_object(&[], "/X /F /Filter /FlateDecode", &zlib(b"q Q")),
+            stream_object(&[], "/Sub /First /N 1 /Filter /FlateDecode", &zlib(format!("{} re", "[".repeat(100)).as_bytes())),
             stream_object(&[b"9 0 obj\n[ 1\nendobj\n"], "/Filter\x00[/FlateDecode %c\n]", &zlib(b"q Q")),
             // `/Fl` and `/N` in stream data are no dictionary; a signature's `/Filter`, a thread's `/F` (its first
             // bead), an outline's `/First` and an appearance's `/N` are none of a stream's.

@@ -1033,13 +1033,21 @@ struct Dict {
 /// whitespace (NUL too) between a key and its value change nothing, and an unmatched `[` or `<<` hides no later
 /// dictionary (each is closed on its own `>>`).
 fn dictionaries(pdf: &[u8]) -> (Vec<usize>, Vec<Dict>) {
-    /// What the value of `/Filter` or `/F` has shown so far.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Key {
+        Filter,
+        F,
+        Other,
+    }
+    /// What the value of the last key has shown so far: every value is followed, so a name that is a value
+    /// (`/X /Filter`) is never taken for a key, nor a key for a value.
     #[derive(Clone, Copy)]
     enum Value {
         Next,
         Number,
         Numbers,
-        Array,
+        /// An array, this deep.
+        Array(u32),
     }
     #[derive(Default)]
     struct Open {
@@ -1048,78 +1056,101 @@ fn dictionaries(pdf: &[u8]) -> (Vec<usize>, Vec<Dict>) {
         first: bool,
         filter: bool,
         f: bool,
-        /// The value being read: of `/F` (true) or `/Filter`.
-        value: Option<(bool, Value)>,
+        value: Option<(Key, Value)>,
     }
+    let flag = |d: &mut Open, k: Key| match k {
+        Key::Filter => d.filter = true,
+        Key::F => d.f = true,
+        Key::Other => {}
+    };
     let (mut bounds, mut dicts, mut open) = (Vec::new(), Vec::new(), std::collections::VecDeque::<Open>::new());
     for t in tokens(pdf) {
-        if matches!(t, Tok::Text(s) if s.starts_with(b"%")) {
-            continue; // a comment is whitespace to a reader
+        let at = match t {
+            Tok::Text(s) if s.starts_with(b"%") => continue, // a comment is whitespace to a reader
+            Tok::Stream(data, end) => {
+                bounds.extend([data, end]);
+                open.clear();
+                continue;
+            }
+            Tok::Open(at) | Tok::Close(at) => at,
+            _ => 0,
+        };
+        let (dict, array) =
+            (matches!(t, Tok::Open(_)) && pdf[at] == b'<', matches!(t, Tok::Open(_)) && pdf[at] == b'[');
+        let end = matches!(t, Tok::Close(_)) && pdf[at] == b']';
+        if matches!(t, Tok::Close(_)) && pdf[at] == b'>' {
+            if let Some(d) = open.pop_back() {
+                dicts.push(Dict { span: d.start..at + 2, objstm: d.n && d.first, filter: d.filter, f: d.f });
+            }
+            continue;
         }
         let w = match t {
             Tok::Word(s, e) => &pdf[s..e],
             _ => &[][..],
         };
-        let (array, end) =
-            (matches!(t, Tok::Open(at) if pdf[at] == b'['), matches!(t, Tok::Close(at) if pdf[at] == b']'));
-        // The token as (part of) the value the innermost dictionary waits for; read as usual when it is not.
-        let mut usual = true;
+        let (name, number) = (w.starts_with(b"/"), !w.is_empty() && w.iter().all(u8::is_ascii_digit));
         if let Some(d) = open.back_mut() {
-            if let Some((f, stage)) = d.value.take() {
-                let (name, number) = (w.starts_with(b"/"), !w.is_empty() && w.iter().all(u8::is_ascii_digit));
-                let mut follow = |next: Option<Value>, flag: bool, d: &mut Open| {
-                    usual = false;
-                    d.value = next.map(|v| (f, v));
-                    if flag {
-                        *(if f { &mut d.f } else { &mut d.filter }) = true;
+            // The token as (part of) the value of the last key, or as the next key.
+            let key = match d.value.take() {
+                None => true,
+                Some((k, Value::Next)) => {
+                    if k == Key::F && (name || array) {
+                        flag(d, k);
                     }
+                    if number {
+                        d.value = Some((k, Value::Number));
+                    } else if array {
+                        d.value = Some((k, Value::Array(1)));
+                    }
+                    // A name, a string, a dictionary (opened below) or a keyword is the whole value.
+                    false
+                }
+                Some((k, Value::Number)) if number => {
+                    d.value = Some((k, Value::Numbers));
+                    false
+                }
+                Some((k, Value::Numbers)) if w == b"R" => {
+                    flag(d, k);
+                    false
+                }
+                // The number was the value: this is the next key.
+                Some((_, Value::Number | Value::Numbers)) => true,
+                Some((k, Value::Array(depth))) => {
+                    if end {
+                        d.value = (depth > 1).then_some((k, Value::Array(depth - 1)));
+                    } else {
+                        d.value = Some((k, Value::Array(depth + u32::from(array))));
+                        // Anything but a name in an array of filters cannot be followed.
+                        if k == Key::Filter && !name {
+                            flag(d, k);
+                        }
+                    }
+                    false
+                }
+            };
+            if key && name {
+                let k = match names(w).next().map(|(n, _)| n).as_deref() {
+                    Some(b"Filter") => Key::Filter,
+                    Some(b"F") => Key::F,
+                    Some(b"N") => {
+                        d.n = true;
+                        Key::Other
+                    }
+                    Some(b"First") => {
+                        d.first = true;
+                        Key::Other
+                    }
+                    _ => Key::Other,
                 };
-                match stage {
-                    Value::Next if name => follow(None, f, d),
-                    Value::Next if number => follow(Some(Value::Number), false, d),
-                    Value::Next if array => follow(Some(Value::Array), f, d),
-                    Value::Number if number => follow(Some(Value::Numbers), false, d),
-                    Value::Numbers if w == b"R" => follow(None, true, d),
-                    Value::Array if name => follow(Some(Value::Array), false, d),
-                    Value::Array if end => follow(None, false, d),
-                    // Anything else in an array of filters cannot be followed; it is read as usual too.
-                    Value::Array => *(if f { &mut d.f } else { &mut d.filter }) = true,
-                    _ => {}
-                }
+                d.value = Some((k, Value::Next));
             }
         }
-        if !usual {
-            continue;
-        }
-        match t {
-            Tok::Stream(data, end) => {
-                bounds.extend([data, end]);
-                open.clear();
+        if dict {
+            // Thousands deep is no file a reader opens; the outermost, unclosed ones go first.
+            if open.len() == 4096 {
+                open.pop_front();
             }
-            Tok::Open(at) if pdf[at] == b'<' => {
-                // Thousands deep is no file a reader opens; the outermost, unclosed ones go first.
-                if open.len() == 4096 {
-                    open.pop_front();
-                }
-                open.push_back(Open { start: at, ..Default::default() });
-            }
-            Tok::Close(at) if pdf[at] == b'>' => {
-                if let Some(d) = open.pop_back() {
-                    dicts.push(Dict { span: d.start..at + 2, objstm: d.n && d.first, filter: d.filter, f: d.f });
-                }
-            }
-            Tok::Word(s, e) if pdf[s] == b'/' => {
-                if let Some(d) = open.back_mut() {
-                    match names(&pdf[s..e]).next().map(|(n, _)| n).as_deref() {
-                        Some(b"N") => d.n = true,
-                        Some(b"First") => d.first = true,
-                        Some(b"Filter") => d.value = Some((false, Value::Next)),
-                        Some(b"F") => d.value = Some((true, Value::Next)),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
+            open.push_back(Open { start: at, ..Default::default() });
         }
     }
     (bounds, dicts)
@@ -1326,6 +1357,15 @@ pub struct ProbeSlot {
 }
 
 impl ProbeSlot {
+    /// A slot when one of `attachments` is a PDF from outside (`bundle` probes those only), else none.
+    pub async fn for_bundle(attachments: &[Attachment]) -> crate::error::AppResult<Option<Self>> {
+        if attachments.iter().any(|a| matches!(a, Attachment::Pdf { .. })) {
+            Self::take().await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn take() -> crate::error::AppResult<Self> {
         match tokio::time::timeout(PROBE_WAIT, PROBES.acquire()).await {
             Ok(Ok(permit)) => Ok(Self { _permit: permit }),
@@ -1410,7 +1450,7 @@ fn embed(doc: &mut Document, pdf: Vec<u8>) -> bool {
 
 /// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
 /// page saying so instead of failing the whole bundle.
-pub fn bundle(c: &Cover, attachments: &[Attachment], slot: &ProbeSlot) -> Result<Vec<u8>, String> {
+pub fn bundle(c: &Cover, attachments: &[Attachment], slot: Option<&ProbeSlot>) -> Result<Vec<u8>, String> {
     let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
     let content = W - 2.0 * M;
     let top = M + 24.0;
@@ -1455,8 +1495,9 @@ pub fn bundle(c: &Cover, attachments: &[Attachment], slot: &ProbeSlot) -> Result
     let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for a in attachments {
         let failed = match a {
+            // Without a slot (`ProbeSlot::for_bundle`) an outside PDF cannot be probed, so it is not embedded.
             Attachment::Pdf { name, bytes } => {
-                (!(readable(bytes, slot) && embed(&mut doc, bytes.clone()))).then_some(name)
+                (!(slot.is_some_and(|s| readable(bytes, s)) && embed(&mut doc, bytes.clone()))).then_some(name)
             }
             Attachment::Own { name, bytes } => (!embed(&mut doc, bytes.clone())).then_some(name),
             Attachment::Image { name, mime, bytes } => {
@@ -1614,6 +1655,16 @@ mod tests {
         let busy = ProbeSlot::take().await.err().expect("no third slot");
         assert!(matches!(busy, crate::error::AppError::Api { code: "busy", .. }), "{busy:?}");
         assert_eq!(started.elapsed(), PROBE_WAIT);
+        // A bundle of images and our own PDFs probes nothing: it does not wait for a slot.
+        let (image, own) = (
+            Attachment::Image { name: "a.png".into(), mime: "image/png".into(), bytes: vec![] },
+            Attachment::Own { name: "a.pdf".into(), bytes: vec![] },
+        );
+        let started = tokio::time::Instant::now();
+        assert!(ProbeSlot::for_bundle(&[image, own]).await.unwrap().is_none());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        let outside = Attachment::Pdf { name: "a.pdf".into(), bytes: vec![] };
+        assert!(ProbeSlot::for_bundle(&[outside]).await.is_err(), "an outside PDF needs a slot");
         let waiting = tokio::spawn(ProbeSlot::take());
         tokio::time::sleep(PROBE_WAIT / 2).await;
         drop(a);
@@ -1637,9 +1688,9 @@ mod tests {
         };
         let n = pages(&ours);
         assert!(n > 1 && embeddable(&ours));
-        let own = bundle(&cover, &[Attachment::Own { name: "a.pdf".into(), bytes: ours.clone() }], &slot).unwrap();
+        let own = bundle(&cover, &[Attachment::Own { name: "a.pdf".into(), bytes: ours.clone() }], None).unwrap();
         assert_eq!(pages(&own), 1 + n, "embedded");
-        let outside = bundle(&cover, &[Attachment::Pdf { name: "a.pdf".into(), bytes: ours }], &slot).unwrap();
+        let outside = bundle(&cover, &[Attachment::Pdf { name: "a.pdf".into(), bytes: ours }], Some(&slot)).unwrap();
         assert_eq!(pages(&outside), 2, "a note instead");
     }
 
