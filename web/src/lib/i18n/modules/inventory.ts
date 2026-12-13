@@ -258,7 +258,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'stk.location_address': 'العنوان',
 	'stk.location_emirate': 'الإمارة',
 	'stk.location_emirate_company': 'إمارة الشركة',
-	'stk.location_emirate_hint': 'تُدرج المبيعات التي تتم من هذا الموقع في خانة هذه الإمارة في إقرار ضريبة القيمة المضافة (1a–1g).',
+	'stk.location_emirate_hint': 'تُدرج المبيعات المحققة من هذا الموقع في خانة هذه الإمارة في إقرار ضريبة القيمة المضافة (1أ–1ز).',
 	'stk.archive': 'مؤرشف',
 	'stk.archive_hint': 'لم تعد متوفرة للمستندات الجديدة. لكن مخزونها وسجلها يظلان كما هما.',
 	'stk.archived': 'مؤرشف',
