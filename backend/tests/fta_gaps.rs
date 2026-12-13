@@ -1011,3 +1011,149 @@ async fn standard_rated_supplies_go_in_the_emirate_of_the_establishment() {
     let check = owner.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
     assert_eq!(check["supplies"]["ok"], true, "{check}");
 }
+
+/// RD crosswalk D4: income booked straight from a bank line reaches the return by its VAT treatment (box 5 exempt by
+/// default, box 4 zero-rated, out of scope in no box) and the FAF supply listing; VAT accounts take no manual journal.
+#[tokio::test]
+async fn income_from_bank_lines_reaches_the_return() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let bank = format!("{base}/bank");
+    let account = b
+        .ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })))
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               10/02/2026;DEPOSIT INTEREST;I1;;1000.00;1000.00\n11/02/2026;DIVIDEND;D1;;500.00;1500.00\n\
+               12/02/2026;EXPORT COMMISSION;Z1;;300.00;1800.00\n13/02/2026;INTEREST REVERSAL;I2;100.00;;1700.00\n";
+    let import = format!("{bank}/accounts/{}/import", id(&account));
+    b.ok("POST", &import, Some(json!({ "content": csv, "filename": "s" }))).await;
+    let lines = b.ok("GET", &format!("{bank}/transactions"), None).await;
+    let line = |r: &str| id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == r).unwrap());
+    let categorise = |r: &str| format!("{bank}/transactions/{}/categorise", line(r));
+    // A VAT treatment is for income only, and 1300 takes no bank line (input VAT comes from purchases).
+    for (body, field, want) in [
+        (json!({ "account": "6600", "vat": "exempt" }), "vat", "invalid"),
+        (json!({ "account": "4100", "vat": "standard" }), "vat", "invalid"),
+        (json!({ "account": "1300" }), "account", "vat_account"),
+    ] {
+        let (status, err) = b.call("POST", &categorise("I1"), Some(body)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(want)), "{err}");
+    }
+    for (r, vat) in [("I1", None), ("D1", Some("out_of_scope")), ("Z1", Some("zero")), ("I2", None)] {
+        b.ok("POST", &categorise(r), Some(json!({ "account": "4100", "vat": vat }))).await;
+    }
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    let amount = |b: &str| {
+        q1["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == b).unwrap()["amount"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!((amount("5"), amount("4")), ("900.00".to_string(), "300.00".to_string()), "interest less its reversal");
+    let check = q1["checks"].as_array().unwrap().iter().find(|c| c["code"] == "bank_income").unwrap();
+    assert_eq!(check["count"], 3, "the dividend is out of scope: {check}");
+    // The FAF lists them and still reconciles with the return.
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
+    assert_eq!(faf["summary"]["supplies"]["ok"], true, "{}", faf["summary"]);
+    let content = faf["content"].as_str().unwrap();
+    for row in [
+        ",10-02-2026,I1,1,DEPOSIT INTEREST,1000.00,0.00,EX,",
+        ",12-02-2026,Z1,1,EXPORT COMMISSION,300.00,0.00,ZR,",
+        ",13-02-2026,I2,1,INTEREST REVERSAL,-100.00,0.00,EX,",
+        ",11-02-2026,D1,1,DIVIDEND,500.00,0.00,OS,",
+    ] {
+        assert!(content.contains(row), "{row}");
+    }
+    // A manual journal cannot book VAT the return would not show.
+    let journal = json!({ "date": "2026-02-20", "memo": "VAT", "lines": [{ "account": "2100", "debit": "50" }, { "account": "3000", "credit": "50" }] });
+    let (status, err) = b.call("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.account"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("vat_account"))
+    );
+}
+
+/// Corrections of earlier returns (RD codes OA and IA) go in the Amount and VAT columns of their boxes and the FAF
+/// listings; above AED 10,000 of payable tax for one period the return warns that a voluntary disclosure is needed.
+/// The FAF is sealed in a file of its own.
+#[tokio::test]
+async fn corrections_of_earlier_returns_and_the_faf_seal() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    let correction = |period: &str, b: &str, amount: &str, vat: &str| json!({ "period": period, "box": b, "amount": amount, "vat": vat, "note": "Invoice left out of the return" });
+    let (status, err) = b
+        .call(
+            "PUT",
+            &q2,
+            Some(json!({ "adjustments": {}, "corrections": [
+                correction("2026-04-01", "1b", "100", "5"), correction("2026-01-01", "7", "100", "5"),
+                correction("2026-01-01", "5", "100", "5"), { "period": "2026-01-01", "box": "9", "amount": "1", "vat": "0", "note": "" }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (
+            &err["fields"]["corrections.0.period"],
+            &err["fields"]["corrections.1.box"],
+            &err["fields"]["corrections.2.vat"]
+        ),
+        (&json!("out_of_range"), &json!("invalid"), &json!("out_of_range")),
+        "{err}"
+    );
+    assert!(err["fields"]["corrections.3.note"].is_string(), "{err}");
+    // The adjustment column of box 1 stays for bad debt relief: negative only (FTA VAT returns guide, box 1).
+    let (status, err) = b.call("PUT", &q2, Some(json!({ "adjustments": { "1b": "5" } }))).await;
+    assert_eq!(
+        (status, err["fields"]["adjustments.1b"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+
+    let fixes = json!([correction("2026-01-01", "1b", "1000", "50"), correction("2026-01-01", "9", "200", "10")]);
+    let f = b.ok("PUT", &q2, Some(json!({ "adjustments": {}, "corrections": fixes }))).await;
+    let cell = |f: &Value, b: &str, col: &str| {
+        f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == b).unwrap()[col].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        (cell(&f, "1b", "amount"), cell(&f, "1b", "vat"), cell(&f, "9", "vat")),
+        ("1000.00".into(), "50.00".into(), "10.00".into())
+    );
+    assert_eq!(f["corrections"], fixes);
+    let warned = |f: &Value| {
+        f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "correction_needs_voluntary_disclosure")
+    };
+    assert!(!warned(&f), "AED 40 of payable tax");
+    // AED 10,000.01 more for Q1: 10,040.01 in all, above the limit (Executive Regulation Art. 10).
+    let big = json!([
+        correction("2026-01-01", "1b", "1000", "50"),
+        correction("2026-01-01", "9", "200", "10"),
+        correction("2026-01-01", "1b", "200000.20", "10000.01")
+    ]);
+    let f = b.ok("PUT", &q2, Some(json!({ "adjustments": {}, "corrections": big }))).await;
+    let c =
+        f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "correction_needs_voluntary_disclosure").unwrap();
+    assert_eq!((&c["severity"], &c["refs"]), (&json!("warning"), &json!(["2026-01-01"])));
+    b.ok("PUT", &q2, Some(json!({ "adjustments": {}, "corrections": fixes }))).await;
+
+    // The FAF of the quarter lists them as OA and IA and still reconciles.
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    let content = faf["content"].as_str().unwrap().to_string();
+    assert!(
+        content.contains(",30-06-2026,Correction 2026-01-01,1,") && content.contains(",1000.00,50.00,OA,"),
+        "{content}"
+    );
+    assert!(content.contains(",200.00,10.00,IA,"), "{content}");
+    // Its seal is a file of its own: the FAF stays in the FTA format.
+    let seal = faf["seal"].as_str().unwrap().to_string();
+    assert!(seal.starts_with("hmac-sha256:") && !content.contains("hmac-sha256:"));
+    let data = |s: &str| format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(s));
+    let check = format!("{base}/filings/check-file");
+    let checked = b.ok("POST", &check, Some(json!({ "file": data(&content), "seal": seal }))).await;
+    assert_eq!(checked, json!({ "format": "faf", "status": "unchanged" }));
+    let edited = content.replacen(",1000.00,50.00,OA,", ",1000.00,40.00,OA,", 1);
+    assert_eq!(b.ok("POST", &check, Some(json!({ "file": data(&edited), "seal": seal }))).await["status"], "changed");
+    assert_eq!(
+        b.ok("POST", &check, Some(json!({ "file": data(&content) }))).await,
+        json!({ "format": "faf", "status": "unsigned" })
+    );
+}

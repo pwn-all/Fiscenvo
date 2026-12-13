@@ -245,26 +245,33 @@ fn minimum_price(item: &ExciseItem, date: Date) -> Decimal {
     if date < minimum_price_from(&item.category) { Decimal::ZERO } else { per * item.content.unwrap_or_default() }
 }
 
-/// Excise on one unit, rounded to four decimals as the FTA registers it (CD 197/2025, Art. 10(4)).
-/// The excise price is the higher of the standard price and the designated retail sales price less the
-/// tax included in it (Art. 11), and not below the minimum price.
-pub fn unit_tax(item: &ExciseItem, date: Date) -> Decimal {
+/// Excise on one unit, rounded to four decimals as the FTA registers it (CD 197/2025, Art. 10(4)), half away from
+/// zero like VAT ("simple arithmetic rules", RD Appendix 2); `half_up` false keeps the midpoint-to-even rounding the
+/// returns approved before that change were made with (`Books::half_up`). The excise price is the higher of the
+/// standard price and the designated retail sales price less the tax included in it (Art. 11), and not below the
+/// minimum price.
+pub fn unit_tax(item: &ExciseItem, date: Date, half_up: bool) -> Decimal {
     let price = |included: Decimal| {
         item.standard_price.unwrap_or_default().max(item.retail_price - included).max(minimum_price(item, date))
     };
-    match rate(item, date) {
+    let exact = match rate(item, date) {
         Rate::Percent(p) => {
             let r = p / Decimal::ONE_HUNDRED;
-            (price(item.retail_price * r / (Decimal::ONE + r)) * r).round_dp(4)
+            price(item.retail_price * r / (Decimal::ONE + r)) * r
         }
-        Rate::PerLitre(aed) => (item.volume_l.unwrap_or_default() * aed).round_dp(4),
+        Rate::PerLitre(aed) => item.volume_l.unwrap_or_default() * aed,
+    };
+    if half_up {
+        exact.round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+    } else {
+        exact.round_dp(4)
     }
 }
 
 /// `(value, tax)` of `quantity` units on `date`, in fils: the value is at the designated retail sales
 /// price, as the FTA's declarations show it.
-pub fn tax(item: &ExciseItem, date: Date, quantity: Decimal) -> (Decimal, Decimal) {
-    (round2(item.retail_price * quantity), round2(unit_tax(item, date) * quantity))
+pub fn tax(item: &ExciseItem, date: Date, quantity: Decimal, half_up: bool) -> (Decimal, Decimal) {
+    (round2(item.retail_price * quantity), round2(unit_tax(item, date, half_up) * quantity))
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +335,8 @@ pub struct Books {
     pub transfers: Vec<inventory::Stored<inventory::TransferDoc>>,
     /// Issued invoices and credit notes (empty when only stock events are needed).
     pub invoices: Vec<Stored>,
+    /// From this day excise per unit rounds half away from zero (`unit_tax`); `None`: always (migration 0097).
+    pub half_up_from: Option<Date>,
 }
 
 impl Books {
@@ -359,7 +368,16 @@ impl Books {
             movements: items::load_movements(st, ctx).await?,
             transfers: inventory::load_transfers(st, ctx).await?,
             invoices,
+            half_up_from: sqlx::query_scalar("SELECT excise_half_up_from FROM companies WHERE id = $1")
+                .bind(ctx.id)
+                .fetch_one(&st.db)
+                .await?,
         })
+    }
+
+    /// Whether excise per unit rounds half away from zero on `date` (`unit_tax`).
+    pub fn half_up(&self, date: Date) -> bool {
+        self.half_up_from.is_none_or(|from| date >= from)
     }
 
     /// The designated zone a location is, if it is one.
@@ -426,7 +444,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             }
             // shortcut: a deduction uses the rate and price of its own date, not of the payment it reverses;
             // the user corrects box 7 when they differ. Track the paid tax per batch to make it exact.
-            let (value, t) = tax(item, date, qty);
+            let (value, t) = tax(item, date, qty, b.half_up(date));
             out.push(Ev {
                 date,
                 item_id,
@@ -1517,15 +1535,15 @@ mod tests {
     fn ad_valorem_tax_is_half_the_designated_price_at_100_percent() {
         // CD 197/2025 Art. 11(2): at 100% the tax is half the designated retail sales price.
         let energy = good("energy", "10");
-        assert_eq!(unit_tax(&energy, date!(2026 - 10 - 01)), d("5"));
-        assert_eq!(tax(&energy, date!(2026 - 10 - 01), d("100")), (d("1000.00"), d("500.00")));
+        assert_eq!(unit_tax(&energy, date!(2026 - 10 - 01), true), d("5"));
+        assert_eq!(tax(&energy, date!(2026 - 10 - 01), d("100"), true), (d("1000.00"), d("500.00")));
         // A higher FTA standard price wins (Art. 11(1)(a)).
         let listed = ExciseItem { standard_price: Some(d("6")), ..energy.clone() };
-        assert_eq!(unit_tax(&listed, date!(2026 - 10 - 01)), d("6"));
+        assert_eq!(unit_tax(&listed, date!(2026 - 10 - 01), true), d("6"));
         // Before 2026, sweetened and carbonated drinks were 50% (CD 52/2019): 3 × 0.5 / 1.5 = 1.
         let cola = ExciseItem { volume_l: Some(d("0.33")), sugar_g: Some(d("10.6")), ..good("carbonated", "3") };
         assert_eq!(rate(&cola, date!(2025 - 12 - 31)), Rate::Percent(d("50")));
-        assert_eq!(unit_tax(&cola, date!(2025 - 12 - 31)), d("1"));
+        assert_eq!(unit_tax(&cola, date!(2025 - 12 - 31), true), d("1"));
     }
 
     #[test]
@@ -1542,9 +1560,13 @@ mod tests {
             "under 5 g, or artificial sweeteners only"
         );
         // Four decimals per unit, then fils on the total (Art. 10(4)): 0.33 × 1.09 = 0.3597.
-        assert_eq!(unit_tax(&drink("9"), day), d("0.3597"));
-        assert_eq!(tax(&drink("9"), day, d("24")).1, d("8.63"));
-        assert_eq!(tax(&drink("6"), day, d("1000")).1, d("260.70"));
+        assert_eq!(unit_tax(&drink("9"), day, true), d("0.3597"));
+        assert_eq!(tax(&drink("9"), day, d("24"), true).1, d("8.63"));
+        assert_eq!(tax(&drink("6"), day, d("1000"), true).1, d("260.70"));
+        // A midpoint rounds half away from zero, as VAT does: 0.355 × 0.79 = 0.28045 → 0.2805. Movements of the
+        // returns approved before that change keep midpoint-to-even (0.2804), so their figures do not move.
+        let can = ExciseItem { volume_l: Some(d("0.355")), ..drink("6") };
+        assert_eq!((unit_tax(&can, day, true), unit_tax(&can, day, false)), (d("0.2805"), d("0.2804")));
         // No accepted lab report (no sugar entered): the highest band (CD 197/2025, Art. 13(4)).
         let unreported = ExciseItem { volume_l: Some(d("0.33")), ..good("carbonated", "3") };
         assert_eq!(rate(&unreported, day), Rate::PerLitre(d("1.09")));
@@ -1557,16 +1579,16 @@ mod tests {
     fn minimum_excise_price_for_tobacco_since_2019_and_e_liquids_since_september_2026() {
         // CD 55/2019 (from 1 December 2019): 20 cigarettes at AED 0.4 → at least AED 8 excise price.
         let cheap = ExciseItem { content: Some(d("20")), ..good("cigarettes", "10") };
-        assert_eq!(unit_tax(&cheap, date!(2019 - 11 - 30)), d("5"), "before: half of 10");
-        assert_eq!(unit_tax(&cheap, date!(2019 - 12 - 01)), d("8"));
-        assert_eq!(unit_tax(&cheap, date!(2026 - 08 - 31)), d("8"));
+        assert_eq!(unit_tax(&cheap, date!(2019 - 11 - 30), true), d("5"), "before: half of 10");
+        assert_eq!(unit_tax(&cheap, date!(2019 - 12 - 01), true), d("8"));
+        assert_eq!(unit_tax(&cheap, date!(2026 - 08 - 31), true), d("8"));
         let shisha = ExciseItem { content: Some(d("250")), ..good("tobacco", "30") };
-        assert_eq!(unit_tax(&shisha, date!(2020 - 06 - 01)), d("25"), "250 g × 0.1");
+        assert_eq!(unit_tax(&shisha, date!(2020 - 06 - 01), true), d("25"), "250 g × 0.1");
         // CD 137/2026 (from 1 September 2026) adds e-liquids at AED 1 per ml.
         let liquid = ExciseItem { content: Some(d("10")), ..good("e_liquid", "12") };
-        assert_eq!(unit_tax(&liquid, date!(2026 - 08 - 31)), d("6"), "no minimum yet");
-        assert_eq!(unit_tax(&liquid, date!(2026 - 09 - 01)), d("10"), "10 ml × 1");
-        assert_eq!(unit_tax(&good("e_device", "100"), date!(2026 - 09 - 01)), d("50"), "no minimum for devices");
+        assert_eq!(unit_tax(&liquid, date!(2026 - 08 - 31), true), d("6"), "no minimum yet");
+        assert_eq!(unit_tax(&liquid, date!(2026 - 09 - 01), true), d("10"), "10 ml × 1");
+        assert_eq!(unit_tax(&good("e_device", "100"), date!(2026 - 09 - 01), true), d("50"), "no minimum for devices");
     }
 
     #[test]

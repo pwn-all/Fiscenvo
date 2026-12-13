@@ -13,14 +13,18 @@
 
 	async function pick(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
-		const file = input.files?.[0];
+		const files = [...(input.files ?? [])];
 		input.value = '';
+		// An FTA Audit File is checked with its `.seal` file, chosen with it.
+		const sealFile = files.find((f) => f.name.toLowerCase().endsWith('.seal'));
+		const file = files.find((f) => f !== sealFile);
 		if (!file) return;
 		busy = true;
 		result = null;
 		try {
-			const r = await post<Result>(`/api/companies/${cid}/filings/check-file`, { file: await dataUrl(file) });
-			result = { ...r, name: file.name };
+			const body = { file: await dataUrl(file), seal: sealFile ? await sealFile.text() : undefined };
+			const r = await post<Result>(`/api/companies/${cid}/filings/check-file`, body);
+			result = { ...r, name: sealFile ? `${file.name} + ${sealFile.name}` : file.name };
 		} catch (err) {
 			toastError(err);
 		} finally {
@@ -38,12 +42,16 @@
 	<div class="row">
 		<label class="btn" aria-disabled={busy}>
 			<Icon name="upload" size={18} />{t('rf.pick')}
-			<input class="sr-only" type="file" accept=".json,.csv,.xlsx,.xml,.pdf" onchange={pick} disabled={busy} />
+			<input class="sr-only" type="file" accept=".json,.csv,.xlsx,.xml,.pdf,.seal" multiple onchange={pick} disabled={busy} />
 		</label>
 		{#if result}<span class="small">{result.name}</span>{/if}
 	</div>
 	{#if result}
-		<div class="alert {tone(result.status)}" role="status" aria-live="polite">{tc('rf.status', result.status, { format: result.format.toUpperCase() })}</div>
+		<div class="alert {tone(result.status)}" role="status" aria-live="polite">
+			{result.format === 'faf' && result.status === 'unsigned' && !result.name.includes('.seal')
+				? t('rf.faf_needs_seal')
+				: tc('rf.status', result.status, { format: result.format === 'faf' ? 'FAF' : result.format.toUpperCase() })}
+		</div>
 	{/if}
 </section>
 

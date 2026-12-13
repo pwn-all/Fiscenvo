@@ -128,7 +128,19 @@ export const en = {
 	'vr.cas.continues_hint': 'The year of the scheme your first tax year with it is. Enter the seller’s VAT on the asset (W) and year 1 percentage (X).',
 	'vr.cas.candidate': 'This asset may be a capital asset under the VAT capital assets scheme (AED 5,000,000 or more without VAT, 5 years or more). If it is, tick the box above.',
 	'chk.expense_recovery_percent_unknown': 'VAT on shared costs, but no input VAT attributed to one kind of supply: the percentage cannot be worked out (0% until the yearly correction)',
-	'chk.expense_import_suspended': 'Imports under customs suspension or in a designated zone: record their release when the goods enter the UAE'
+	'chk.expense_import_suspended': 'Imports under customs suspension or in a designated zone: record their release when the goods enter the UAE',
+	'chk.bank_income': 'Income booked straight from bank lines, reported in box 4 (zero-rated) or box 5 (exempt): check its treatment',
+	'chk.correction_needs_voluntary_disclosure': 'Corrections of an earlier return change its payable tax by more than AED 10,000: file a voluntary disclosure for that period instead (Tax Procedures Executive Regulation, Art. 10)',
+	'vc.title': 'Corrections of earlier returns',
+	'vc.hint': 'An error of an earlier return that changes its payable tax by AED 10,000 or less is corrected here, in the Amount and VAT columns of its box (FTA code OA for output figures, IA for boxes 9 and 10). Above that, file a voluntary disclosure.',
+	'vc.period': 'Return corrected (first day)',
+	'vc.box': 'Box',
+	'vc.amount': 'Amount (AED)',
+	'vc.vat': 'VAT (AED)',
+	'vc.note': 'What was wrong',
+	'vc.add': 'Add a correction',
+	'vc.remove': 'Remove',
+	'v.vat_account': 'VAT accounts are booked by invoices and purchases only (1300, 2100); VAT paid to the FTA is a bank line on 2100'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -254,5 +266,17 @@ export const ar: Record<keyof typeof en, string> = {
 	'vr.cas.continues_hint': 'سنة النظام التي تمثلها أول سنة ضريبية لك مع الأصل. أدخل ضريبة البائع على الأصل (W) ونسبة السنة الأولى (X).',
 	'vr.cas.candidate': 'قد يُعتبر هذا الأصل من الأصول الرأسمالية بموجب نظام الأصول الرأسمالية الخاص بضريبة القيمة المضافة (5,000,000 درهم أو أكثر بدون ضريبة القيمة المضافة، ومدة 5 سنوات أو أكثر). إذا كان الأمر كذلك، فضع علامة في المربع أعلاه.',
 	'chk.expense_recovery_percent_unknown': 'ضريبة القيمة المضافة على التكاليف المشتركة، ولكن لا توجد ضريبة قيمة مضافة مدفوعة تُنسب إلى نوع واحد من التوريدات: لا يمكن حساب النسبة المئوية (0% حتى التصحيح السنوي)',
-	'chk.expense_import_suspended': 'الواردات الخاضعة للتعليق الجمركي أو الموجودة في منطقة مخصصة: تسجيل الإفراج عنها عند دخول البضائع إلى الإمارات العربية المتحدة'
+	'chk.expense_import_suspended': 'الواردات الخاضعة للتعليق الجمركي أو الموجودة في منطقة مخصصة: تسجيل الإفراج عنها عند دخول البضائع إلى الإمارات العربية المتحدة',
+	'chk.bank_income': 'دخل مسجّل مباشرة من بنود كشف الحساب البنكي، مُدرج في الخانة 4 (خاضع لنسبة الصفر) أو الخانة 5 (معفى): تحقّق من معاملته الضريبية',
+	'chk.correction_needs_voluntary_disclosure': 'تصحيحات إقرار سابق تغيّر الضريبة المستحقة عنه بأكثر من 10,000 درهم: قدّم إفصاحًا طوعيًا عن تلك الفترة بدلًا من ذلك (اللائحة التنفيذية لقانون الإجراءات الضريبية، المادة 10)',
+	'vc.title': 'تصحيحات الإقرارات السابقة',
+	'vc.hint': 'يُصحَّح هنا خطأ في إقرار سابق يغيّر الضريبة المستحقة عنه بمبلغ 10,000 درهم أو أقل، في عمودي المبلغ وضريبة القيمة المضافة للخانة المعنية (الرمز OA للمخرجات، وIA للخانتين 9 و10). وما زاد على ذلك يستلزم إفصاحًا طوعيًا.',
+	'vc.period': 'الإقرار المصحَّح (اليوم الأول)',
+	'vc.box': 'الخانة',
+	'vc.amount': 'المبلغ (درهم)',
+	'vc.vat': 'ضريبة القيمة المضافة (درهم)',
+	'vc.note': 'ما الخطأ',
+	'vc.add': 'إضافة تصحيح',
+	'vc.remove': 'إزالة',
+	'v.vat_account': 'تُسجَّل حسابات ضريبة القيمة المضافة (1300 و2100) من خلال الفواتير والمشتريات فقط؛ والضريبة المدفوعة للهيئة تُسجَّل كبند بنكي على الحساب 2100'
 };

@@ -40,6 +40,8 @@ export type BankTx = {
 	account?: string | null;
 	by?: 'auto' | 'rule' | null;
 	note?: string | null;
+	/** VAT treatment of income on an income account (exempt when absent). */
+	vat?: 'zero' | 'out_of_scope' | null;
 };
 export type BankSuggestion = {
 	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. `batch`: a supplier

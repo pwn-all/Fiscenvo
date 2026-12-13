@@ -105,8 +105,8 @@ filing reference stay encrypted.
 | 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
 | 2 | Tourist refunds. **Filled by the FTA** on EmaraTax; shown as 0. |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
-| 4 | Zero-rated (`Z`) sales. |
-| 5 | Exempt (`E`) sales. |
+| 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
+| 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **The FTA prefills this from customs**; our figure is for reconciliation. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Manual adjustment to imports. |
 | 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
@@ -188,7 +188,54 @@ with box 1 as a whole.
 | `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies; check how to report them. |
 | `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
+| `bank_income` | Income booked straight from bank lines is in box 4 or 5: check its treatment (information). |
+| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period change its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (warning; the reference is the period). |
 
+### Income outside invoices
+
+Income can be booked straight from a bank line to an income account (4100 Other income, or any income
+account): deposit interest, a dividend, an insurance payout. Such a line carries a VAT treatment (`vat` on
+`POST /bank/transactions/:id/categorise`, also offered in the app when the account is an income account):
+
+| Treatment | Box | FAF code | Use for |
+| --------- | --- | -------- | ------- |
+| `exempt` (default) | 5, amount | `EX` | Interest on deposits and other margin-free financial services, exempt under Executive Regulation Art. 42 |
+| `zero` | 4, amount | `ZR` | A zero-rated supply paid without an invoice |
+| `out_of_scope` | none | `OS` | Dividends, insurance payouts, grants: not a supply |
+
+The amount is the line's AED posting, money out negative (a reversed interest credit reduces box 5). A
+standard-rated supply needs a tax invoice (Decree-Law Art. 65): issue the invoice and match the line to it, so it
+is not offered here. The lines are in the FTA Audit File's supply listing (customer = the counterparty,
+invoice number = the bank reference) and, from tax years using the supplies-based partial exemption percentage,
+in that percentage. Lines categorised before this treatment existed count as exempt; a return approved before
+keeps its approved figures.
+
+VAT reaches the return only through documents, so the VAT accounts take no other entry: a manual journal on
+1300 or 2100 is refused (`422 lines.N.account: vat_account`, [LEDGER.md](LEDGER.md#journals)), and a bank line
+cannot be categorised to 1300 (`422 account: vat_account`). VAT paid to or refunded by the FTA is a bank line
+categorised to 2100. A VAT balance brought over from before the company used Fiscenvo goes on an account of its
+own (for example a custom liability "VAT of earlier periods"), not on 2100.
+
+### Corrections of earlier returns
+
+An error found in a return already filed is corrected in the return of the period it is found in, when it
+changes the payable tax of that earlier period by AED 10,000 or less; above that the taxpayer files a voluntary
+disclosure (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended by Cabinet Decision
+17/2026, Art. 10(1)-(2)). The FTA's *VAT User Guide | Returns* (August 2021, boxes 1 and 9) puts the net amount
+of the correction in the Amount column and its VAT in the VAT column of the box concerned; the Adjustment column
+of boxes 1a–1g is for bad debt relief and commercial property only and takes negative values only, while that of
+box 9 may be positive or negative. Fiscenvo follows that: the box 1 adjustment column still refuses positive
+values.
+
+A return's **corrections** (`corrections` on `PUT /filings/vat/:start`) are rows of `{ period, box, amount, vat,
+note }`: the first day of the return corrected (earlier than this one), the box (1a–1g, 3, 4, 5, 6 for output
+figures, the RD's code `OA`; 9 or 10 for input tax, `IA`), the signed net amount and VAT (none for boxes 4 and
+5), and what was wrong. They add to the box's Amount and VAT columns, appear in the FTA Audit File's supply
+listing (`OA`, boxes 1a–1g, 4, 5) or purchase listing (`IA`, and `OA` for boxes 3 and 6), dated on the last day
+of the reporting return, and the check `correction_needs_voluntary_disclosure` warns when the corrections of one
+earlier period change its payable tax (output VAT less input VAT) by more than AED 10,000 either way. A
+correction books nothing: the books were right and the return was not (a document missing from the books is
+recorded instead, dated in an open period, and lands in its box by itself).
 ## Partial exemption
 
 A company that also makes exempt supplies (residential rent, sales of residential buildings, bare land, local
@@ -414,8 +461,9 @@ stateDiagram-v2
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
   and does not run on a filed return.
-- **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return,
-  above that a voluntary disclosure. Filed returns cannot be reopened.
+- **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
+  ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a voluntary disclosure. Filed
+  returns cannot be reopened.
 
 ## Reminders
 

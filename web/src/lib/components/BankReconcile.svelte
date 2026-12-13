@@ -40,6 +40,9 @@
 	let ai = $state<AiBankSuggestion | null>(null);
 	let target = $state('');
 	let note = $state('');
+	// Income accounts (4xxx) carry a VAT treatment: exempt (box 5) unless chosen otherwise (docs/TAX-FILING.md).
+	let incomeVat = $state('exempt');
+	const income = $derived(/^4/.test(target));
 	let alsoRule = $state(false);
 	let ruleText = $state('');
 	let prefill = $state<Partial<ExpenseInput>>({});
@@ -87,7 +90,7 @@
 		e.preventDefault();
 		if (!target) return;
 		await act(async () => {
-			const updated = await post<BankTx>(`${base}/categorise`, { account: target, note: note || undefined });
+			const updated = await post<BankTx>(`${base}/categorise`, { account: target, note: note || undefined, vat: income ? incomeVat : undefined });
 			if (alsoRule && ruleText.trim().length >= 2) {
 				await post(`/api/companies/${cid}/bank/rules`, { contains: ruleText.trim(), direction: incoming ? 'in' : 'out', account: target, auto: true });
 				toast(t('bank.rule_saved'));
@@ -172,6 +175,7 @@
 				{/each}
 			{:else if tx.status === 'categorised'}
 				<span>{t('bank.categorised_to', { account: `${tx.account} · ${accountName(tx.account)}` })}</span>
+				{#if /^4/.test(tx.account ?? '')}<span class="small muted">{tc('bank.income_vat', tx.vat ?? 'exempt')}</span>{/if}
 				{#if tx.note}<span class="small muted">{tx.note}</span>{/if}
 			{:else}
 				<span class="muted">{t('bank.ignored_note')}</span>
@@ -231,6 +235,15 @@
 			{#if mode === 'post'}
 				<form class="stack tight card-inner" onsubmit={postToAccount}>
 					<Field id="br-account" label={t('bank.account')} bind:value={target} options={[{ value: '', label: t('common.select') }, ...options]} />
+					{#if income}
+						<Field
+							id="br-income-vat"
+							label={t('bank.income_vat')}
+							bind:value={incomeVat}
+							options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
+							hint={t('bank.income_vat_hint')}
+						/>
+					{/if}
 					<Field id="br-note" label={t('bank.note')} bind:value={note} optional maxlength={500} />
 					<label class="check"><input type="checkbox" bind:checked={alsoRule} onchange={() => (ruleText ||= (tx.counterparty || tx.description).split(/\s+/).slice(0, 2).join(' '))} /><span>{t('bank.also_rule')}</span></label>
 					{#if alsoRule}<Field id="br-rule" label={t('bank.rule_text')} bind:value={ruleText} />{/if}

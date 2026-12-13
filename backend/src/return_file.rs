@@ -31,6 +31,8 @@ const MAX: usize = 1 << 20;
 const SHEET: &str = "xl/worksheets/sheet1.xml";
 /// The line a sealed PDF ends with, after its `%%EOF`: a comment, so readers skip it.
 const PDF_SEAL: &[u8] = b"\n%fiscenvo-seal ";
+/// The first row of an FTA Audit File (VAT and Excise, `faf.rs`).
+const FAF_START: &[u8] = b"CompInfoStart\r\n";
 pub const XML_TYPE: &str = "application/xml";
 
 pub fn routes() -> Router<AppState> {
@@ -123,6 +125,13 @@ fn seal_sheet(key: &Secret32, mut sheet: Sheet) -> Vec<u8> {
     let s = seal(key, "xlsx", &content);
     *sheet.rows.last_mut().and_then(|r| r.last_mut()).expect("the signature cell") = s;
     xlsx(&[sheet])
+}
+
+/// The seal of an FTA Audit File, kept beside it as `<file>.seal`: Appendix 5 has no field for it and nothing may
+/// follow the last table (`faf::verify`), so the file the FTA reads stays exactly in its format (RD 3.1.3: "The
+/// taxpayer should not be able to modify any value in the FAF").
+pub fn faf_seal(key: &Secret32, csv: &[u8]) -> String {
+    format!("{}\n", seal(key, "faf", csv))
 }
 
 /// `pdf` with a last line holding the seal over every byte before it.
@@ -262,14 +271,17 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
     format!("{x}<Signature>{s}</Signature>{tail}")
 }
 
-/// `{format, status}` of a return file (`json`, `csv`, `xlsx`, `xml` or `pdf`): `unchanged` (exactly as this server
-/// exported it), `changed`, `unknown_key` (sealed by another server) or `unsigned` (no seal found: not a return
-/// file from this app, an export older than the seal, or a file saved again by another program).
+/// `{format, status}` of a return file (`json`, `csv`, `xlsx`, `xml`, `pdf`; an FTA Audit File, `faf`, is checked with
+/// its seal by `check_faf`): `unchanged` (exactly as this server exported it), `changed`, `unknown_key` (sealed by
+/// another server) or `unsigned` (no seal found: not a return file from this app, an export older than the seal, or
+/// a file saved again by another program).
 pub fn check(key: &Secret32, bytes: &[u8]) -> Value {
     let (format, status) = if bytes.starts_with(b"PK\x03\x04") {
         ("xlsx", check_xlsx(key, bytes))
     } else if bytes.starts_with(b"%PDF-") {
         ("pdf", check_pdf(key, bytes))
+    } else if bytes.starts_with(FAF_START) {
+        ("faf", "unsigned") // its seal is a file of its own (`check_faf`)
     } else {
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&*text);
@@ -280,6 +292,12 @@ pub fn check(key: &Secret32, bytes: &[u8]) -> Value {
         }
     };
     json!({ "format": format, "status": status })
+}
+
+/// An FTA Audit File and the content of its `.seal` file.
+pub fn check_faf(key: &Secret32, bytes: &[u8], seal: &str) -> Value {
+    let found = seal.split_whitespace().find(|t| t.starts_with(PREFIX));
+    json!({ "format": "faf", "status": verdict(key, "faf", bytes, found) })
 }
 
 fn check_json(key: &Secret32, text: &str) -> &'static str {
@@ -377,6 +395,8 @@ fn check_xlsx(key: &Secret32, bytes: &[u8]) -> &'static str {
 struct FileIn {
     /// The file as a data URL.
     file: String,
+    /// For an FTA Audit File: the text of its `.seal` file.
+    seal: Option<String>,
 }
 
 /// Tells whether a return file is still exactly as this server exported it. Nothing is stored.
@@ -389,7 +409,14 @@ async fn check_file(State(st): State<AppState>, _ctx: CompanyCtx, Input(req): In
     if bytes.len() > MAX {
         return Err(AppError::field("file", "too_large"));
     }
-    Ok(Json(check(&key(&st.db).await?, &bytes)))
+    if req.seal.as_ref().is_some_and(|s| s.len() > 1000) {
+        return Err(AppError::field("seal", "too_long"));
+    }
+    let key = key(&st.db).await?;
+    Ok(Json(match req.seal.filter(|_| bytes.starts_with(FAF_START)) {
+        Some(seal) => check_faf(&key, &bytes, &seal),
+        None => check(&key, &bytes),
+    }))
 }
 
 #[cfg(test)]

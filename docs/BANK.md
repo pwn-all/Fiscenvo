@@ -129,7 +129,9 @@ payment money in), and its lines are reconciled the same way:
 
 Only categorised lines post from the bank module (matched documents post themselves): money in
 debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
-money out the other way round. Accounts in another currency convert at the account's AED rate, the
+money out the other way round. A line on an income account also carries its VAT treatment and lands in box 5
+(exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
+([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)). Accounts in another currency convert at the account's AED rate, the
 rate of the day the line was categorised: changing the account's rate later converts only lines
 categorised after it (posted lines, filed periods included, keep theirs). A transfer between two own
 accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
@@ -179,7 +181,7 @@ All under `/api/companies/:cid/bank`.
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
-| POST | `/transactions/:id/categorise` | `{ account, note? }` | line |
+| POST | `/transactions/:id/categorise` | `{ account, note?, vat? }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise. `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
 | POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` |

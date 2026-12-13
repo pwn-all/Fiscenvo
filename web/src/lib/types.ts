@@ -580,6 +580,8 @@ export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null;
 export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
+export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string };
+
 export type Filing = {
 	kind: FilingKind;
 	period_start: string;
@@ -589,6 +591,8 @@ export type Filing = {
 	checklist: ChecklistItem[];
 	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[] }[];
 	adjustments: Record<string, string>;
+	/** VAT: corrections of earlier returns reported in this one. */
+	corrections?: VatCorrection[];
 	notes?: string;
 	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
 	approved?: { by: string; at: string };
