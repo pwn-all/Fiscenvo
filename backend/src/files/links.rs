@@ -763,8 +763,9 @@ async fn signed_copy(
     } else {
         crate::pdf::Attachment::Image { name: ver.filename.clone(), mime, bytes }
     };
-    let slot = crate::pdf::ProbeSlot::take().await?;
-    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &[attachment], &slot))
+    let attachments = [attachment];
+    let slot = crate::pdf::ProbeSlot::for_bundle(&attachments).await?;
+    let pdf = tokio::task::spawn_blocking(move || crate::pdf::bundle(&cover, &attachments, slot.as_ref()))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?
         .map_err(AppError::internal)?;

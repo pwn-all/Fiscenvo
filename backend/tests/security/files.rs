@@ -688,7 +688,7 @@ async fn upload_types_and_sizes() {
 
 async fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
     fiscenvo::pdf::set_probe_program(env!("CARGO_BIN_EXE_fiscenvo"));
-    let slot = fiscenvo::pdf::ProbeSlot::take().await.expect("a probe slot");
+    let slot = fiscenvo::pdf::ProbeSlot::for_bundle(std::slice::from_ref(&a)).await.expect("a probe slot");
     let cover = fiscenvo::pdf::Cover {
         title: "Bundle".into(),
         letter_en: "Enclosed".into(),
@@ -698,7 +698,7 @@ async fn bundle(a: fiscenvo::pdf::Attachment) -> Result<Vec<u8>, String> {
     // The blocking pool's stack size: a reader recursing per nesting level overflows it.
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
-        .spawn(move || fiscenvo::pdf::bundle(&cover, &[a], &slot))
+        .spawn(move || fiscenvo::pdf::bundle(&cover, &[a], slot.as_ref()))
         .unwrap()
         .join()
         .expect("the bundle thread did not panic")
