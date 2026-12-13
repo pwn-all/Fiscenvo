@@ -74,6 +74,7 @@
 		open = true;
 	}
 	const fromExpense = $derived(editing?.source === 'expense');
+	const sold = $derived(editing?.sale && !editing.sale.returned ? editing.sale : null);
 	// Executive Regulation Art. 57(1): AED 5,000,000 or more excluding VAT, 5 years or more (10 for a building).
 	const casCandidate = $derived(Number(f.cost) >= 5_000_000 && Number(f.useful_life_months) >= 60);
 	const intervals = $derived(f.building ? 10 : 5);
@@ -90,8 +91,8 @@
 			residual: f.residual || '0',
 			useful_life_months: Number(f.useful_life_months),
 			paid_from: f.paid_from,
-			disposed: f.disposed ? f.disposed_on : undefined,
-			proceeds: f.disposed ? f.proceeds || '0' : undefined,
+			disposed: f.disposed && !sold ? f.disposed_on : undefined,
+			proceeds: f.disposed && !sold ? f.proceeds || '0' : undefined,
 			notes: f.notes || undefined,
 			capital_scheme: f.cas
 				? {
@@ -196,12 +197,18 @@
 					<Field id="fa-paid" label={t('lg.assets.paid_from')} bind:value={f.paid_from} options={accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))} error={errors.paid_from} disabled={frozen} />
 				{/if}
 			</div>
-			<label class="check"><input type="checkbox" bind:checked={f.disposed} disabled={frozen && !!editing?.disposed} /><span>{t('lg.assets.dispose')}</span></label>
-			{#if f.disposed}
-				<div class="grid c2">
-					<Field id="fa-disposed" label={t('lg.assets.disposed')} type="date" bind:value={f.disposed_on} error={errors.disposed} disabled={frozen && !!editing?.disposed} />
-					<Field id="fa-proceeds" label={t('lg.assets.proceeds')} bind:value={f.proceeds} inputmode="decimal" dir="ltr" error={errors.proceeds} disabled={frozen && !!editing?.disposed} />
-				</div>
+			{#if sold}
+				<!-- Sold on an invoice: the invoice holds the supply and its VAT, the register the disposal. -->
+				<div class="alert">{t('lg.assets.sold_on', { date: date(sold.date), amount: money(sold.proceeds) })} <a href="/c/{cid}/invoices/{sold.invoice_id}">{t('lg.assets.open_invoice')}</a></div>
+			{:else}
+				<label class="check"><input type="checkbox" bind:checked={f.disposed} disabled={frozen && !!editing?.disposed} /><span>{t('lg.assets.dispose')}</span></label>
+				{#if f.disposed}
+					<div class="grid c2">
+						<Field id="fa-disposed" label={t('lg.assets.disposed')} type="date" bind:value={f.disposed_on} error={errors.disposed} disabled={frozen && !!editing?.disposed} />
+						<Field id="fa-proceeds" label={t('lg.assets.proceeds')} bind:value={f.proceeds} inputmode="decimal" dir="ltr" error={errors.proceeds} hint={t('lg.assets.proceeds_hint')} disabled={frozen && !!editing?.disposed} />
+					</div>
+				{/if}
+				{#if editing && !editing.disposed}<p class="small"><a href="/c/{cid}/invoices/new?asset={editing.id}">{t('lg.assets.sell')}</a></p>{/if}
 			{/if}
 			<label class="check"><input type="checkbox" bind:checked={f.cas} /><span>{t('vr.cas.on')}</span></label>
 			{#if f.cas}

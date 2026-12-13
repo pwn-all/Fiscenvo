@@ -163,13 +163,23 @@ async fn ledger_end_to_end() {
         )
         .await;
     let van_id = van["id"].as_str().unwrap();
+    // Sold on an invoice (a supply with its VAT) and paid the same day: the register takes the disposal from it.
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-31", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Van", "item_type": "G", "hs_code": "870421", "quantity": "1",
+                                     "unit_code": "H87", "unit_price": "50000", "tax_category": "S", "asset_id": van_id }] })),
+        )
+        .await;
+    let sale_id = sale["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/invoices/{sale_id}/issue"), None).await;
     ceo.ok(
-        "PUT",
-        &format!("{l}/fixed-assets/{van_id}"),
-        Some(
-            json!({ "name": "Van", "acquired": "2026-01-10", "cost": "60000", "residual": "0", "useful_life_months": 60,
-                     "disposed": "2026-12-31", "proceeds": "50000" }),
-        ),
+        "POST",
+        &format!("{base}/invoices/{sale_id}/payments"),
+        Some(json!({ "date": "2026-12-31", "amount": "52500", "method": "30" })),
     )
     .await;
     let laptop_id = laptop["id"].as_str().unwrap();

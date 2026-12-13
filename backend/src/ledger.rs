@@ -558,6 +558,9 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
         .map(|(l, lt)| advance_aed(l, lt))
         .sum::<Decimal>();
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
+    // Lines selling a fixed asset: other income, which the disposal clears (`asset_postings`), never sales.
+    let asset_net: Decimal =
+        s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum();
     let reference = s.number.clone().unwrap_or_default();
     let credit_note = s.kind == "credit_note";
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
@@ -571,7 +574,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 PostLine::debit(acct::DEFERRED_REVENUE, advance),
                 PostLine::credit(acct::VAT_OUTPUT, vat),
             ];
-            let net = net + advance;
+            doc.push(PostLine::credit(acct::OTHER_INCOME, asset_net));
+            let net = net + advance - asset_net;
             match revenue_schedule(s, issue, net).filter(|_| !agent && !s.doc.input.deposit) {
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
@@ -632,13 +636,17 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             receipts.sort_by_key(|r| r.0);
             // Sales follow the running total received, so each receipt's part stays within it and the parts add
             // up to the sales of the whole.
-            let (mut received, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+            let (mut received, mut booked, mut other_booked) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
             for (d, aed, account) in receipts {
                 let earned = aed.min(open);
                 open -= earned;
                 received += earned;
                 let sales = if gross.is_zero() { Decimal::ZERO } else { round2(received * net / gross) - booked };
                 booked += sales;
+                // An asset's sale counts as other income when received, as a disposal recorded in the register did.
+                let other =
+                    if gross.is_zero() { Decimal::ZERO } else { round2(received * asset_net / gross) - other_booked };
+                other_booked += other;
                 let p = entry(
                     d,
                     kind,
@@ -647,7 +655,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                     &format!("{memo}: {who}"),
                     vec![
                         PostLine::debit(account, aed),
-                        PostLine::credit(revenue, sales),
+                        PostLine::credit(revenue, sales - other),
+                        PostLine::credit(acct::OTHER_INCOME, other),
                         PostLine::credit(acct::VAT_OUTPUT, earned - sales),
                         PostLine::credit(acct::RECEIVABLES, aed - earned),
                     ],
@@ -847,6 +856,24 @@ pub struct AssetData {
     pub corrects: Option<Uuid>,
     /// Under the capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
     pub capital_scheme: Option<crate::recovery::CapitalScheme>,
+    /// Sold on an invoice; set by the server only (`sell_assets`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sale: Option<AssetSale>,
+}
+
+/// A sale of the asset on an invoice line (docs/LEDGER.md "Selling a fixed asset"): the invoice holds the supply and
+/// its VAT, the register the disposal at the invoice's tax date with the line's net as proceeds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AssetSale {
+    pub invoice_id: Uuid,
+    /// The invoice's tax date.
+    pub date: String,
+    /// The line's net in AED.
+    pub proceeds: Decimal,
+    /// Credited since by credit notes, in AED.
+    pub credited: Decimal,
+    /// A credit note took the whole sale back on this day: the asset is in the register again from then.
+    pub returned: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -870,26 +897,42 @@ pub struct Asset {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrects: Option<Uuid>,
     pub capital_scheme: Option<crate::recovery::CapitalScheme>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sale: Option<AssetSale>,
+}
+
+impl Asset {
+    /// A sale on an invoice the credit notes took back: `(sold, returned)`.
+    fn returned_sale(&self) -> Option<(Date, Date)> {
+        let sale = self.sale.as_ref()?;
+        Some((v::parse_date(&sale.date)?, v::parse_date(sale.returned.as_deref()?)?))
+    }
 }
 
 /// Straight-line monthly depreciation from the month of acquisition, dated at month ends; the last
-/// month takes the rounding. Months ending after a disposal are not depreciated.
+/// month takes the rounding. Months ending after a disposal are not depreciated; after a sale taken back by a
+/// credit note, the months it was away are skipped and the rest of its life follows.
 pub fn depreciation(a: &Asset) -> Vec<(Date, Decimal)> {
     let base = a.cost - a.residual;
     if a.useful_life_months == 0 || base <= Decimal::ZERO {
         return Vec::new();
     }
     let monthly = round2(base / Decimal::from(a.useful_life_months));
-    let (mut out, mut left, mut month) = (Vec::new(), base, a.acquired.replace_day(1).expect("day 1"));
-    for i in 0..a.useful_life_months {
+    let away = a.returned_sale();
+    let (mut out, mut left, mut month, mut i) = (Vec::new(), base, a.acquired.replace_day(1).expect("day 1"), 0);
+    while i < a.useful_life_months {
         let end = month_end(month);
+        month = end + Duration::days(1);
         if a.disposed.is_some_and(|d| end > d) {
             break;
         }
-        let amount = if i + 1 == a.useful_life_months { left } else { monthly.min(left) };
+        if away.is_some_and(|(sold, back)| sold < end && end <= back) {
+            continue;
+        }
+        i += 1;
+        let amount = if i == a.useful_life_months { left } else { monthly.min(left) };
         left -= amount;
         out.push((end, amount));
-        month = end + Duration::days(1);
     }
     out
 }
@@ -909,7 +952,8 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
                 vec![PostLine::debit(acct::CAPITAL_PURCHASES, a.cost), PostLine::credit(from, a.cost)],
             ));
         }
-        if let Some(d) = a.disposed {
+        // Sold on an invoice, its receipts book the proceeds (`document_postings`).
+        if let Some(d) = a.disposed.filter(|_| a.sale.is_none()) {
             out.push(entry(
                 d,
                 "disposal",
@@ -945,23 +989,35 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
             ],
         ));
     }
-    if let Some(d) = a.disposed {
-        let accumulated: Decimal = schedule.iter().map(|x| x.1).sum();
-        let gain = a.proceeds - (a.cost - accumulated);
-        out.push(entry(
+    // Sold on an invoice: the invoice credited the proceeds to other income and the receivable holds the money,
+    // so the disposal takes them back out of other income instead of debiting the bank.
+    let sold = a.sale.as_ref().is_some_and(|x| x.returned.is_none());
+    let disposal = |d: Date, proceeds: Decimal, proceeds_from: &str| {
+        let accumulated: Decimal = schedule.iter().filter(|x| x.0 <= d).map(|x| x.1).sum();
+        let gain = proceeds - (a.cost - accumulated);
+        entry(
             d,
             "disposal",
             a.id,
             &reference,
             &format!("Asset disposed: {}", a.name),
             vec![
-                PostLine::debit(acct::BANK, a.proceeds),
+                PostLine::debit(proceeds_from, proceeds),
                 PostLine::debit(acct::ACCUMULATED_DEPRECIATION, accumulated),
                 PostLine::credit(acct::FIXED_ASSETS, a.cost),
                 PostLine::credit(acct::OTHER_INCOME, gain.max(Decimal::ZERO)),
                 PostLine::debit(acct::OTHER_EXPENSES, (-gain).max(Decimal::ZERO)),
             ],
-        ));
+        )
+    };
+    if let Some(d) = a.disposed {
+        out.push(disposal(d, a.proceeds, if sold { acct::OTHER_INCOME } else { acct::BANK }));
+    }
+    // Taken back by a credit note: the disposal stays on its day, its reversal on the day of the credit note.
+    if let (Some((on, back)), Some(sale)) = (a.returned_sale(), &a.sale) {
+        let disposed = disposal(on, sale.proceeds, acct::OTHER_INCOME);
+        let undo = Posting { date: back, memo: format!("Asset returned: {}", a.name), ..flipped(disposed.clone()) };
+        out.extend([disposed, undo]);
     }
     out
 }
@@ -992,7 +1048,8 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
 /// Capital assets of the register sold, `(date, proceeds)` (the supplies-based recovery percentage leaves them out,
 /// `recovery.rs`).
 fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
-    assets.iter().filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
+    // Sold on an invoice, the supply is its line (`recovery::Docs::supplies` leaves it out there).
+    assets.iter().filter(|a| a.sale.is_none()).filter_map(|a| Some((a.disposed?, a.proceeds))).collect()
 }
 
 /// The register's assets under the capital assets scheme, W and Year 1's use taken from their purchase unless entered.
@@ -1107,7 +1164,7 @@ fn opt_day(s: &Option<String>) -> Option<Date> {
 }
 
 fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
-    Some(Asset {
+    Some(with_sale(Asset {
         id,
         source: "manual",
         name: d.name.clone(),
@@ -1122,7 +1179,17 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
         reversal: d.reversal.clone(),
         corrects: d.corrects,
         capital_scheme: d.capital_scheme.clone(),
-    })
+        sale: d.sale.clone(),
+    }))
+}
+
+/// An asset sold on an invoice is disposed of at its tax date with the line's net as proceeds, until a credit note
+/// takes the sale back.
+fn with_sale(mut a: Asset) -> Asset {
+    if let Some(sale) = a.sale.as_ref().filter(|x| x.returned.is_none()) {
+        (a.disposed, a.proceeds) = (v::parse_date(&sale.date), sale.proceeds);
+    }
+    a
 }
 
 /// Register entries reversed: manual assets, and the assets of reversed capitalised purchases.
@@ -1167,7 +1234,7 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
 }
 
 fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset> {
-    Some(Asset {
+    Some(with_sale(Asset {
         id: e.id,
         source: "expense",
         name: overlay
@@ -1185,7 +1252,8 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
         reversal: e.data.reversal.clone(),
         corrects: None,
         capital_scheme: overlay.and_then(|o| o.capital_scheme.clone()),
-    })
+        sale: overlay.and_then(|o| o.sale.clone()),
+    }))
 }
 
 /// Dates whose entries differ between two versions of an asset on either basis (names and notes aside):
@@ -1684,7 +1752,8 @@ fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis:
         .flat_map(|p| &p.lines)
         .map(|l| match l.account.as_str() {
             acct::BANK => l.debit,
-            acct::OTHER_INCOME => -l.credit,
+            // Sold on an invoice, the disposal takes its proceeds out of other income (`asset_postings`).
+            acct::OTHER_INCOME => l.debit - l.credit,
             _ => Decimal::ZERO,
         })
         .sum();
@@ -2270,12 +2339,45 @@ fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &
     e.finish()
 }
 
+/// A sale for a price is a supply: made on an invoice line (`sell_assets`), with its VAT. The register records a
+/// scrapping (no proceeds), or a transfer with the business, which is no supply (Decree-Law Art. 7(2): the
+/// capital assets scheme's `transferred` on the disposal day); a disposal recorded with proceeds before this rule is
+/// kept as it is.
+fn ensure_scrapped(a: &AssetData, before: Option<&AssetData>) -> AppResult<()> {
+    let proceeds = |d: &AssetData| d.proceeds.unwrap_or_default();
+    let changed = before.is_none_or(|b| b.disposed != a.disposed || proceeds(b) != proceeds(a));
+    let with_business =
+        a.capital_scheme.as_ref().is_some_and(|c| c.transferred.is_some() && c.transferred == a.disposed);
+    if a.disposed.is_some() && proceeds(a) > Decimal::ZERO && changed && !with_business {
+        return Err(AppError::field("proceeds", "invoice_required"));
+    }
+    Ok(())
+}
+
+/// `409 sold_on_invoice`: an asset an invoice sold leaves the register with it; that invoice is credited first.
+fn ensure_not_sold(data: &AssetData) -> AppResult<()> {
+    if data.sale.as_ref().is_some_and(|x| x.returned.is_none()) {
+        return Err(AppError::conflict(
+            "sold_on_invoice",
+            "An invoice sold this asset: issue a credit note for it first",
+        ));
+    }
+    Ok(())
+}
+
+/// `ensure_not_sold` for the register entry `id` (a manual asset or a capitalised purchase).
+pub(crate) async fn ensure_not_sold_id(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let stored = load_assets(st, ctx).await?;
+    stored.iter().filter(|s| s.id == id || s.expense_id == Some(id)).try_for_each(|s| ensure_not_sold(&s.data))
+}
+
 async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -> AppResult<Uuid> {
     if a.paid_from.is_empty() {
         a.paid_from = acct::BANK.into();
     }
-    (a.reversal, a.corrects) = (None, None);
+    (a.reversal, a.corrects, a.sale) = (None, None, None);
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
+    ensure_scrapped(&a, None)?;
     let id = Uuid::now_v7();
     let asset = manual_asset(id, &a);
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, asset.as_ref())).await?;
@@ -2303,6 +2405,112 @@ async fn create_asset(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Inp
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
 }
 
+/// The sale an invoice recorded stays as it is (server-only), and so do the disposal fields under it.
+fn kept_sale(a: &mut AssetData, stored: Option<&AssetData>) {
+    a.sale = stored.and_then(|s| s.sale.clone());
+    if a.sale.is_some() {
+        (a.disposed, a.proceeds) = stored.map(|s| (s.disposed.clone(), s.proceeds)).unwrap_or_default();
+    }
+}
+
+/// Records what an issued document's fixed-asset lines do to the register, in the issuing transaction (docs/LEDGER.md
+/// "Selling a fixed asset"): an invoice sells the asset at its tax date, a credit note of that invoice credits the
+/// sale and, once all of it is credited, takes the asset back; a debit note only adds to the proceeds' income.
+pub(crate) async fn sell_assets(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    s: &Stored,
+    original: Option<Uuid>,
+) -> AppResult<()> {
+    let date = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let t = s.doc.totals();
+    let expenses = expenses::load_range(st, ctx, None, None).await?;
+    for (i, (l, lt)) in s.doc.input.lines.iter().zip(&t.lines).enumerate() {
+        let Some(id) = l.asset_id else { continue };
+        let invalid = || AppError::field(format!("lines.{i}.asset_id"), "invalid");
+        // Read under the row lock: two documents selling the same asset at once do not both pass.
+        let rows = sqlx::query(
+            "SELECT id, expense_id, data FROM fixed_assets WHERE company_id = $1 AND (id = $2 OR expense_id = $2) \
+             FOR UPDATE",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let stored: Vec<StoredAsset> = rows
+            .iter()
+            .map(|r| {
+                let rid: Uuid = r.get("id");
+                let data = open_doc(&ctx.dek, "fixed_assets", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
+                Ok(StoredAsset { id: rid, expense_id: r.get("expense_id"), data })
+            })
+            .collect::<AppResult<_>>()?;
+        let before = assets(&stored, &expenses).into_iter().find(|a| a.id == id).ok_or_else(invalid)?;
+        let row = stored.iter().find(|r| r.id == id || r.expense_id == Some(id));
+        let mut data = row.map(|r| r.data.clone()).unwrap_or_default();
+        let sold_by = data.sale.as_ref().filter(|x| x.returned.is_none()).map(|x| x.invoice_id);
+        match (s.kind.as_str(), s.doc.input.debit_note.is_some()) {
+            ("invoice", false) => {
+                // shortcut: an asset taken back once is not sold on an invoice again; enter it anew to sell it.
+                if before.disposed.is_some() || data.sale.is_some() {
+                    return Err(AppError::conflict(
+                        "asset_disposed",
+                        "This fixed asset is already sold or disposed of",
+                    ));
+                }
+                if date < before.acquired {
+                    return Err(AppError::field("issue_date", "out_of_range"));
+                }
+                data.sale = Some(AssetSale {
+                    invoice_id: s.id,
+                    date: date.to_string(),
+                    proceeds: lt.net_aed,
+                    credited: Decimal::ZERO,
+                    returned: None,
+                });
+                // A taxable (5% or 0%) or exempt sale: what the capital assets scheme's remaining years count as.
+                if let Some(c) = &mut data.capital_scheme {
+                    c.disposal = Some(if l.tax_category == "E" { "exempt" } else { "taxable" }.into());
+                }
+            }
+            // A credit or debit note corrects the invoice that sold it.
+            _ if sold_by.is_none() || sold_by != original => return Err(invalid()),
+            ("credit_note", _) => {
+                let sale = data.sale.as_mut().expect("open sale");
+                sale.credited += lt.net_aed;
+                if sale.credited >= sale.proceeds {
+                    sale.returned = Some(date.to_string());
+                    if let Some(c) = &mut data.capital_scheme {
+                        c.disposal = None;
+                    }
+                }
+            }
+            _ => continue,
+        }
+        let after = if before.source == "expense" {
+            expenses.iter().find(|e| e.id == id).and_then(|e| expense_asset(e, Some(&data)))
+        } else {
+            manual_asset(id, &data)
+        };
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(Some(&before), after.as_ref())).await?;
+        let row_id = row.map_or_else(Uuid::now_v7, |r| r.id);
+        let expense_id = if before.source == "expense" { Some(id) } else { None };
+        crate::revisions::record(tx, ctx, "fixed_assets", id, row.map(|r| &r.data), &data).await?;
+        sqlx::query(
+            "INSERT INTO fixed_assets (id, company_id, expense_id, data) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+        )
+        .bind(row_id)
+        .bind(ctx.id)
+        .bind(expense_id)
+        .bind(seal_doc(&ctx.dek, "fixed_assets", row_id, &data))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Edits a manual asset, or saves the overlay (name, residual value, disposal) of a capitalised expense.
 async fn update_asset(
     State(st): State<AppState>,
@@ -2322,13 +2530,18 @@ async fn update_asset(
             a.paid_from = s.data.paid_from.clone();
         }
         (a.reversal, a.corrects) = (None, s.data.corrects);
+        kept_sale(&mut a, Some(&s.data));
         validate_asset(&a, &chart, None)?;
+        ensure_scrapped(&a, Some(&s.data))?;
         (s.id, None, manual_asset(id, &a))
     } else {
         let e = expenses.iter().find(|e| e.id == id && e.data.capitalize).ok_or_else(AppError::not_found)?;
         (a.reversal, a.corrects) = (None, None);
+        let overlay = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| &s.data);
+        kept_sale(&mut a, overlay);
         let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
         validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
+        ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))
     };
@@ -2404,6 +2617,7 @@ async fn reverse_asset(
             "This asset was capitalised from a purchase: reverse the purchase",
         ));
     }
+    ensure_not_sold(&s.data)?;
     let mut dates = changed_dates(manual_asset(id, &s.data).as_ref(), None);
     let replacement = match body.replacement {
         Some(mut r) => {
@@ -2738,6 +2952,7 @@ mod tests {
             rc_goods_type: None,
             gtin: None,
             project_id: None,
+            asset_id: None,
             purchase_price: None,
             order_line: None,
             deposit_id: None,
@@ -3138,6 +3353,7 @@ mod tests {
             reversal: None,
             corrects: None,
             capital_scheme: None,
+            sale: None,
         };
         let s = depreciation(&a);
         assert_eq!(s.len(), 36);

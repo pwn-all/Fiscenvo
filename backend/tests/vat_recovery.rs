@@ -413,6 +413,16 @@ async fn supplies_based_percentage_from_tax_years_after_october_2027() {
         }
         l
     };
+    // The 1000 sells a van of the fixed asset register: capital assets stay out of the percentage.
+    let van = b
+        .ok(
+            "POST",
+            &format!("{base}/ledger/fixed-assets"),
+            Some(json!({ "name": "Van", "acquired": "2026-01-10", "cost": "50000", "useful_life_months": 60, "paid_from": "1010" })),
+        )
+        .await;
+    let mut van_line = line("1000", "S");
+    van_line["asset_id"] = van["id"].clone();
     let inv = b
         .ok(
             "POST",
@@ -420,19 +430,11 @@ async fn supplies_based_percentage_from_tax_years_after_october_2027() {
             Some(
                 json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2028-05-10", "currency": "AED",
                 "payment_means": "30", "transaction_flags": "00000000",
-                "lines": [line("6000", "S"), line("1000", "S"), line("2000", "E")] }),
+                "lines": [line("6000", "S"), van_line, line("2000", "E")] }),
             ),
         )
         .await;
     b.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
-    // The 1000 is a van sold out of the fixed asset register: capital assets stay out of the percentage.
-    b.ok(
-        "POST",
-        &format!("{base}/ledger/fixed-assets"),
-        Some(json!({ "name": "Van", "acquired": "2026-01-10", "cost": "50000", "useful_life_months": 60, "paid_from": "1010",
-                     "disposed": "2028-05-10", "proceeds": "1000" })),
-    )
-    .await;
     // Directly attributable input tax no longer decides: 6000 / (6000 + 2000) = 75%.
     post(&mut b, &base, purchase("2028-05-12", "2000", "100", "exempt", json!({}))).await;
     post(&mut b, &base, purchase("2028-05-12", "2000", "100", "residual", json!({}))).await;
@@ -609,14 +611,33 @@ async fn capital_assets_scheme_in_box_9_and_the_ledger() {
     assert_eq!(balance(&mut b, &base, "7260", "2026-04-01").await, dec("100000"));
     assert_eq!(balance(&mut b, &base, "1300", "2026-04-01").await, dec("900000"));
 
-    // Sold on 20 May 2026 (year 4) as residential, exempt: years 5 to 10 count as exempt and are settled in that
-    // return (Art. 58(12), (15)), with year 3's adjustment.
-    b.ok(
-        "PUT",
-        &asset,
-        Some(json!({ "disposed": "2026-05-20", "proceeds": "18000000", "capital_scheme": scheme(exempt_from_3, Some("exempt")) })),
-    )
-    .await;
+    // Sold on 20 May 2026 (year 4) as residential, on an exempt invoice line: that sets the treatment, so years 5 to
+    // 10 count as exempt and are settled in that return (Art. 58(12), (15)), with year 3's adjustment.
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Homes", "legal_name": "Oasis Homes LLC", "trn": TRN,
+                         "legal_id_type": "TL", "legal_id": "778899", "legal_id_authority": "DET",
+                         "address": { "street": "Marina", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let sale = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-05-20", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Residential building", "item_type": "G", "hs_code": "940600",
+                                     "quantity": "1", "unit_code": "H87", "unit_price": "18000000", "tax_category": "E",
+                                     "exemption_code": "DL8.46.2", "asset_id": building }] }),
+            ),
+        )
+        .await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    let list = b.ok("GET", &format!("{base}/ledger/fixed-assets"), None).await;
+    assert_eq!(list[0]["capital_scheme"]["disposal"], "exempt", "from the invoice line");
     let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     let rows = f["vat"]["recovery"]["capital_assets"].as_array().unwrap();
     assert_eq!(rows.iter().filter(|r| r["after_disposal"] == true).count(), 6);
@@ -695,7 +716,7 @@ async fn scheme_asset_under_adjusting_entries_only() {
 
     let uses = json!([{ "year": 4, "attribution": "exempt" }]);
     b.ok("PUT", &asset, Some(json!({ "capital_scheme": scheme(uses.clone(), None) }))).await;
-    let sold = |how: &str| json!({ "disposed": "2026-05-20", "proceeds": "18000000", "capital_scheme": scheme(uses.clone(), Some(how)) });
+    let sold = |how: &str| json!({ "disposed": "2026-05-20", "proceeds": "0", "capital_scheme": scheme(uses.clone(), Some(how)) });
     b.ok("PUT", &asset, Some(sold("exempt"))).await;
     let (status, err) = b.call("PUT", &asset, Some(sold("taxable"))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("adjusting_entries_only")));
@@ -797,4 +818,110 @@ async fn capital_asset_transferred_with_the_business() {
     let c = &f["vat"]["recovery"]["capital_assets"][0];
     assert_eq!((c["year"].as_u64(), n(&c["adjustment"])), (Some(5), "-100000".into()));
     assert_eq!(vat_box(&f, "9").2, "-100000");
+}
+
+/// A fixed asset sold for a price is a supply on an invoice (requirements crosswalk D1): its VAT reaches box 1 and the
+/// FAF supply listing, the register takes the disposal and its proceeds from the invoice line, the income is counted
+/// once, and a credit note for the whole sale brings the asset back.
+#[tokio::test]
+async fn selling_a_fixed_asset_on_an_invoice() {
+    let Some((mut b, base)) = setup().await else { return };
+    let assets = format!("{base}/ledger/fixed-assets");
+    // A van: AED 60,000 over 60 months from January 2026, AED 1,000 a month.
+    let van = json!({ "name": "Delivery van", "acquired": "2026-01-10", "cost": "60000", "useful_life_months": 60,
+                      "paid_from": "1010" });
+    let id = b.ok("POST", &assets, Some(van.clone())).await["id"].as_str().unwrap().to_string();
+    // The register no longer records a sale for a price: no VAT would be charged on it.
+    let mut sold = van.clone();
+    (sold["disposed"], sold["proceeds"]) = (json!("2026-06-15"), json!("50000"));
+    let fields = refused(&mut b, "PUT", &format!("{assets}/{id}"), sold).await;
+    assert_eq!(fields["proceeds"], "invoice_required");
+
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": TRN,
+                         "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let sale = |asset: &str, date: &str| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000",
+                "lines": [{ "description": "Sale of fixed asset: Delivery van", "item_type": "G", "hs_code": "870421",
+                            "quantity": "1", "unit_code": "H87", "unit_price": "50000", "tax_category": "S",
+                            "asset_id": asset }] })
+    };
+    let inv = b.ok("POST", &format!("{base}/invoices"), Some(sale(&id, "2026-06-15"))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    // Sold once only.
+    let again = b.ok("POST", &format!("{base}/invoices"), Some(sale(&id, "2026-06-20"))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{again}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("asset_disposed")));
+    b.call("DELETE", &format!("{base}/invoices/{again}"), None).await;
+
+    // Box 1 (Dubai) and the FAF supply listing carry the sale and its VAT.
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&f, "1b"), ("50000".into(), "2500".into(), "0".into()));
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    let content = faf["content"].as_str().unwrap();
+    let supplies: Vec<&str> = content
+        .split("\r\n")
+        .skip_while(|l| *l != "SuppDataStart")
+        .skip(1)
+        .take_while(|l| !l.starts_with("SuppDataEnd"))
+        .collect();
+    assert!(supplies.iter().any(|r| r.contains("50000.00") && r.contains("2500.00")), "{supplies:?}");
+
+    // The register: disposed on the invoice's date with its net as proceeds, five months depreciated.
+    let list = b.ok("GET", &assets, None).await;
+    let a = list.as_array().unwrap().iter().find(|a| a["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(
+        (a["disposed"].as_str(), n(&a["proceeds"]), a["sale"]["invoice_id"].as_str()),
+        (Some("2026-06-15"), "50000".into(), Some(inv.as_str()))
+    );
+    // The books: the income once (no sales, the gain or loss only), the asset out, the VAT owed, both bases.
+    for (account, want) in [
+        ("4000", "0"),
+        ("4100", "0"),
+        ("7900", "5000"),
+        ("1500", "0"),
+        ("1590", "0"),
+        ("1100", "52500"),
+        ("2100", "-2500"),
+    ] {
+        assert_eq!(balance(&mut b, &base, account, "2026-06-30").await, dec(want), "{account}");
+    }
+    let cash = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30&basis=cash"), None).await;
+    assert!(cash["rows"].as_array().unwrap().iter().all(|r| r["code"] != "4100"), "nothing received yet: {cash}");
+
+    // A credit note for the whole sale takes it back: the asset returns on the credit note's day.
+    let cn = b.ok("POST", &format!("{base}/invoices/{inv}/credit-note"), Some(json!({}))).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    let cn = b.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    let back = cn["issue_date"].as_str().unwrap().to_string();
+    let list = b.ok("GET", &assets, None).await;
+    let a = list.as_array().unwrap().iter().find(|a| a["id"] == id.as_str()).unwrap().clone();
+    assert_eq!((a["disposed"].as_str(), a["sale"]["returned"].as_str()), (None, Some(back.as_str())));
+    // The months it was away are not depreciated; the rest of its life follows.
+    let schedule: Vec<&str> = a["schedule"].as_array().unwrap().iter().map(|x| x["date"].as_str().unwrap()).collect();
+    assert_eq!((schedule.len(), schedule[4], schedule[5]), (60, "2026-05-31", "2026-12-31"));
+    for (account, want) in [
+        ("4000", "0"),
+        ("4100", "0"),
+        ("7900", "0"),
+        ("1500", "60000"),
+        ("1590", "-5000"),
+        ("1100", "0"),
+        ("2100", "0"),
+    ] {
+        assert_eq!(balance(&mut b, &base, account, &back).await, dec(want), "{account} after the credit note");
+    }
 }

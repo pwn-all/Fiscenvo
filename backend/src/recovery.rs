@@ -567,8 +567,8 @@ impl Docs<'_> {
     }
 
     // shortcut: out-of-scope sales (some are supplies made outside the UAE that would be taxable here, Decree-Law
-    // Art. 54(1)(b)) are left out, and an asset sale is taken as a taxable supply; add a per-line choice before 2028
-    // if customers need it.
+    // Art. 54(1)(b)) are left out, and a disposal recorded in the register before sales went on invoices is taken as
+    // a taxable supply; add a per-line choice before 2028 if customers need it.
     pub fn supplies(&self, start: Date, end: Date) -> Supplies {
         let mut out = Supplies::default();
         // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
@@ -579,6 +579,14 @@ impl Docs<'_> {
             }
             let (fx, sign) = (s.doc.fx(), if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE });
             let t = s.doc.totals();
+            // A line selling a fixed asset is a supply of a capital asset: left out of both (Art. 55(7)(b)).
+            for (l, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()) {
+                let amount = sign * lt.net_aed;
+                (out.capital_assets, out.total) = (out.capital_assets + amount, out.total - amount);
+                if l.tax_category != "E" {
+                    out.taxable -= amount;
+                }
+            }
             for b in t.breakdown {
                 let amount = sign * round2(b.taxable * fx);
                 // A margin-scheme sale is a taxable supply (Decree-Law Art. 43): its box 1 value, the price less the
@@ -593,8 +601,10 @@ impl Docs<'_> {
                 }
             }
         }
-        out.capital_assets = self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum();
-        let capital = out.capital_assets.min(out.taxable.max(Decimal::ZERO));
+        // Disposals recorded in the register (`ledger::disposals`: not the ones sold on an invoice).
+        let recorded: Decimal = self.disposals.iter().filter(|(d, _)| start <= *d && *d <= end).map(|x| x.1).sum();
+        let capital = recorded.min(out.taxable.max(Decimal::ZERO));
+        out.capital_assets += recorded;
         (out.taxable, out.total) = (out.taxable - capital, out.total - capital);
         out
     }
@@ -737,7 +747,8 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
     let supplies_basis = year_start > supplies_basis_after();
     let (mut it, mut sup, mut recovered) = (InputTax::default(), Supplies::default(), Decimal::ZERO);
     for p in periods(cal, year_start, year_end) {
-        let a = period(s, cal, docs, p.start, p.end);
+        // An interval ending with a transfer partway through a period counts only up to it (Art. 58(13)).
+        let a = period(s, cal, docs, p.start, p.end.min(year_end));
         if a.method == "alternative" {
             continue;
         }
@@ -861,10 +872,11 @@ pub fn capital_adjustments(
             })
             .into()
         });
-        // Who adjusts each interval (Art. 58(13)): the scheme passes on with a transfer of the business, or on joining a
-        // tax group (a member's business is the representative member's, Art. 12(1)(a), (g)); it comes back the day
-        // after leaving the group. `(day, held after it)`.
-        let mut events: Vec<(Date, bool)> = s
+        // Who adjusts each interval (Art. 58(13)). A transfer with the business is for good: nothing after it. Joining a
+        // tax group passes the scheme to it (a member's business is the representative member's, Art. 12(1)(a), (g))
+        // until the member leaves: `(day, held after it)`.
+        let transferred = a.scheme.transferred.as_deref().and_then(v::parse_date);
+        let mut group: Vec<(Date, bool)> = s
             .year_ends
             .iter()
             .filter_map(|y| match y.reason.as_str() {
@@ -872,9 +884,9 @@ pub fn capital_adjustments(
                 "tax_group_left" => Some((v::parse_date(&y.date)?, true)),
                 _ => None,
             })
-            .chain(a.scheme.transferred.as_deref().and_then(v::parse_date).map(|t| (t, false)))
             .collect();
-        events.sort();
+        group.sort();
+        let held = |day: Date| group.iter().rfind(|e| e.0 < day).is_none_or(|e| e.1);
         // A received asset starts at the interval it continues; Year 1 itself is the recovery, never adjusted.
         let first = a.scheme.continues.unwrap_or(1);
         for k in first..=n {
@@ -885,22 +897,34 @@ pub fn capital_adjustments(
             if let Some(u) = a.scheme.uses.iter().find(|u| u.year == k) {
                 used.clone_from(&u.attribution);
             }
-            if k == 1 || events.iter().rfind(|e| e.0 < y.0).is_some_and(|e| !e.1) {
+            if transferred.is_some_and(|t| t < y.0) {
+                break;
+            }
+            // Disposed of while this company held it: the years left were settled in the disposal's return (58(15)),
+            // whatever the company joins later.
+            let deemed = match (a.disposed, a.scheme.disposal.as_deref()) {
+                (Some(d), Some(how)) if d < y.0 && held(d) => Some((how, d)),
+                _ => None,
+            };
+            if k == 1 || (deemed.is_none() && !held(y.0)) {
                 continue;
             }
-            let passed = events.iter().find(|e| !e.1 && y.0 <= e.0 && e.0 <= y.1).map(|e| e.0);
-            let (how, on, after_disposal) = match (passed, a.disposed, a.scheme.disposal.as_deref()) {
-                // The interval ending with the transfer, on its own use, in that day's return (58(13), (15)).
-                (Some(t), _, _) => (used.as_str(), t, false),
-                (None, Some(d), Some(how)) if d < y.0 => (how, d, true),
-                _ => (used.as_str(), reported_on(s, y.1), false),
+            // The interval ends with the transfer or the joining: its own use up to that day, in that day's return.
+            let passed = transferred
+                .filter(|t| y.0 <= *t && *t <= y.1)
+                .or_else(|| group.iter().find(|e| !e.1 && y.0 <= e.0 && e.0 <= y.1).map(|e| e.0));
+            let interval = (y.0, passed.unwrap_or(y.1));
+            let (how, on, after_disposal) = match (deemed, passed) {
+                (Some((how, d)), _) => (how, d, true),
+                (None, Some(t)) => (used.as_str(), t, false),
+                (None, None) => (used.as_str(), reported_on(s, y.1), false),
             };
             if !wanted(on) {
                 continue;
             }
             let q = match how {
                 "taxable" => Decimal::ONE_HUNDRED,
-                "residual" => year_percent(s, cal, docs, y),
+                "residual" => year_percent(s, cal, docs, interval),
                 _ => Decimal::ZERO, // exempt, or not in the course of business
             };
             let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
@@ -911,8 +935,8 @@ pub fn capital_adjustments(
                     name: a.name.clone(),
                     year: k,
                     intervals: n,
-                    year_start: y.0.to_string(),
-                    year_end: y.1.to_string(),
+                    year_start: interval.0.to_string(),
+                    year_end: interval.1.to_string(),
                     input_tax: a.input_tax,
                     initial_percent: x,
                     percent: q,
@@ -1230,6 +1254,7 @@ mod tests {
             rc_goods_type: None,
             gtin: None,
             project_id: None,
+            asset_id: None,
             purchase_price: purchase_price.map(d),
             order_line: None,
             deposit_id: None,
@@ -1631,6 +1656,62 @@ mod tests {
         let got = rows(&member, &asset(id, own, "2026-05-10", "1000000", Some("taxable")));
         assert_eq!(got.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 6, 7, 8, 9, 10]);
         assert_eq!(got[..2], [(day("2027-09-30"), 2, d("-100000.00")), (day("2030-04-01"), 6, d("-100000.00"))]);
+    }
+
+    /// Review fixes for Art. 58(13): a transfer is for good, even when the company later joins and leaves a tax group;
+    /// a transfer partway through a year counts that year's use only up to it; and a disposal made before a later
+    /// tax-group change keeps its years settled in the disposal's return.
+    #[test]
+    fn transfers_and_disposals_outlast_tax_group_changes() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let id = uuid::Uuid::now_v7();
+        let year_end = |date: &str, reason: &str| YearEnd { date: date.into(), reason: reason.into() };
+        let group = Settings {
+            year_ends: vec![year_end("2028-09-30", "tax_group_joined"), year_end("2029-09-30", "tax_group_left")],
+            ..Default::default()
+        };
+        // Transferred on 30 June 2027 (year 2): nothing after it, the group's leaving included.
+        let gone = CapitalScheme {
+            building: true,
+            uses: vec![CapitalUse { year: 2, attribution: "exempt".into() }],
+            transferred: Some("2027-06-30".into()),
+            ..Default::default()
+        };
+        let a = asset(id, gone, "2026-05-10", "1000000", Some("taxable"));
+        let got = capital_adjustments(&group, &q, &docs_of(&[], &[], std::slice::from_ref(&a)), |_| true);
+        assert_eq!(got.iter().map(|r| (r.0, r.1.year)).collect::<Vec<_>>(), [(day("2027-06-30"), 2)]);
+        assert_eq!(got[0].1.year_end, "2027-06-30");
+
+        // Used for both and transferred on 15 August 2027: the year's percentage stops there (75%, not the 50% the
+        // whole year would give with the November purchases).
+        let expenses = [
+            expense("2027-05-10", "300", "taxable"),
+            expense("2027-05-10", "100", "exempt"),
+            expense("2027-11-10", "100", "taxable"),
+            expense("2027-11-10", "500", "exempt"),
+        ];
+        let both = CapitalScheme {
+            initial_percent: Some(d("60")),
+            transferred: Some("2027-08-15".into()),
+            ..Default::default()
+        };
+        let b = asset(id, both, "2026-05-10", "500000", Some("residual"));
+        let got =
+            capital_adjustments(&Settings::default(), &q, &docs_of(&[], &expenses, std::slice::from_ref(&b)), |_| true);
+        let last = &got.last().unwrap().1;
+        assert_eq!((last.year, last.year_end.as_str(), last.percent), (2, "2027-08-15", d("75")));
+
+        // Sold (exempt) in year 3, then the company joins a tax group in year 5: years 4 to 10 stay in the sale's return.
+        let sold = CapitalScheme { building: true, disposal: Some("exempt".into()), ..Default::default() };
+        let c = CapitalAsset {
+            disposed: Some(day("2028-06-15")),
+            ..asset(id, sold, "2026-05-10", "1000000", Some("taxable"))
+        };
+        let later = Settings { year_ends: vec![year_end("2030-09-30", "tax_group_joined")], ..Default::default() };
+        let got = capital_adjustments(&later, &q, &docs_of(&[], &[], std::slice::from_ref(&c)), |_| true);
+        let deemed: Vec<u32> = got.iter().filter(|r| r.1.after_disposal).map(|r| r.1.year).collect();
+        assert_eq!(deemed, [4, 5, 6, 7, 8, 9, 10]);
+        assert!(got.iter().filter(|r| r.1.after_disposal).all(|r| r.0 == day("2028-06-15")));
     }
 
     #[test]

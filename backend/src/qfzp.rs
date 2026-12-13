@@ -425,6 +425,7 @@ mod tests {
             gtin: None,
             item_id,
             project_id: None,
+            asset_id: None,
             purchase_price: None,
             order_line: None,
             deposit_id: None,

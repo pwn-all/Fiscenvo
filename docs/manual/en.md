@@ -542,6 +542,21 @@ Details: [E-INVOICING.md](../E-INVOICING.md).
 
 Details: [E-INVOICING.md](../E-INVOICING.md#profit-margin-scheme).
 
+### 4.4.1 Selling a fixed asset
+
+A sale of equipment, a vehicle or a building you used in the business is a supply with VAT, like any sale.
+
+1. Open the asset in **Accounting → Fixed assets** and choose **Sell on an invoice**. A new invoice opens with one
+   line for the asset.
+2. Choose the customer, enter the price without VAT and the VAT category (5%, 0%, or exempt for a residential
+   building or bare land), and issue it.
+
+The VAT is in box 1 (or 4, or 5) of the return. The register disposes of the asset on the invoice's date, with the
+price as its proceeds, and books the gain or loss; the price is not counted as sales. A credit note for the whole
+invoice brings the asset back on its date, and its depreciation goes on. In the register itself you record only
+an asset scrapped or written off, with no proceeds. Disposals recorded with a price before this change stay as they
+were.
+
 ### 4.5 Credit notes
 
 To correct or cancel an issued invoice:
