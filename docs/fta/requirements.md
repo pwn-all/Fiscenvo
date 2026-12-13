@@ -188,7 +188,7 @@ answer covers it.
 | 3.1.3 | "create the FAF at different stages, e.g. when a transaction is recorded, or when data is archived" | Partly | On demand for any period at any time; not written automatically with a backup or archive | None |
 | 3.1.3 | "generated from data residing in either a single source or multiple sources" | Partly | One database fed by every module, imports, connectors and migration ([MIGRATION.md](../MIGRATION.md)); another system's data must be imported first | None |
 | 3.1.3 | FAF does not remove the duty to keep records | N/A | The taxpayer's duty; source files are kept (manual §12) | – |
-| 3.2.1 | "user manual (printed and/or web-based) and thorough system-based help files" | Partly | Manual on the web and as PDF, in English and Arabic; field hints and error messages in the app. The app has no link to the manual. | 2.9 (help files: None) |
+| 3.2.1 | "user manual (printed and/or web-based) and thorough system-based help files" | Yes | Manual on the web and as PDF, in English and Arabic, opened from the app (account menu → **User manual**, Arabic in the Arabic interface); field hints, inline explanations and error messages throughout the app. |
 | 3.2.2 | Controls to "prevent, detect, reverse and correct errors" | Yes | Validation, period lock, adjusting entries | 2.15–2.23 |
 | 3.2.2 | "there should not be any unrecorded assets, liabilities, entries or events, or undisclosed items" | Partly | Every posting comes from a stored document or journal, and the FAF ledger reconciles with the trial balance. The VAT return reads documents only (D1, D4). | None |
 | 3.2.2 | System access, password controls | Yes | | 2.11–2.14 |

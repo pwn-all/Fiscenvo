@@ -8346,4 +8346,5 @@ export const es: Record<string, string> = {
   "vr.cas.disposal.exempt": "Exento: los años restantes se consideran exentos",
   "vr.cas.disposal.non_business": "No se trata de un suministro empresarial: los años restantes no dan derecho a ninguna recuperación.",
   "vr.cas.candidate": "Este activo puede considerarse un bien de capital según el régimen de bienes de capital del IVA (5 000 000 AED o más sin IVA, 5 años o más). Si es así, marque la casilla anterior.",
+  "nav.manual": "Manual de usuario",
 };

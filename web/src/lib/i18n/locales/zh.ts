@@ -7752,4 +7752,5 @@ export const zh: Record<string, string> = {
   "vr.cas.disposal.exempt": "免税：剩余年份视为免税",
   "vr.cas.disposal.non_business": "非商业性供应：剩余年限无法退还任何费用",
   "vr.cas.candidate": "根据增值税资本资产计划，该资产可能属于资本资产（不含增值税金额为 5,000,000 迪拉姆或以上，使用年限为 5 年或以上）。如果是，请勾选上方的复选框。",
+  "nav.manual": "用户手册",
 };

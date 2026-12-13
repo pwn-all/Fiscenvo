@@ -43,6 +43,7 @@ export const en = {
 	'nav.settings': 'Settings',
 	'nav.new_invoice': 'New invoice',
 	'nav.more': 'More',
+	'nav.manual': 'User manual',
 	'nav.logout': 'Sign out',
 	'nav.switch_company': 'Switch company',
 	'nav.create_company': 'Add a company',

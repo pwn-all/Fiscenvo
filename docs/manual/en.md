@@ -40,7 +40,8 @@ adviser must review every return before it is filed.
 | Accountants and bookkeepers | Sections 4 to 9 |
 | Internal auditors and FTA auditors | Sections 1, 8, 9, 10, 12 and 14 |
 
-Menu paths are written in bold, for example **Tax → FTA Audit File (FAF)**. They match the English
+This manual opens from the app itself: the account menu (your initials, top right) → **User manual**, in
+Arabic when the app is in Arabic. Menu paths are written in bold, for example **Tax → FTA Audit File (FAF)**. They match the English
 interface. The interface is also available in Arabic and other languages; the menu structure is the
 same in every language.
 

@@ -45,6 +45,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'nav.settings': 'الإعدادات',
 	'nav.new_invoice': 'فاتورة جديدة',
 	'nav.more': 'المزيد',
+	'nav.manual': 'دليل المستخدم',
 	'nav.logout': 'تسجيل الخروج',
 	'nav.switch_company': 'تبديل الشركة',
 	'nav.create_company': 'إضافة شركة',

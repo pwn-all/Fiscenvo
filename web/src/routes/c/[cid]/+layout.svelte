@@ -7,7 +7,7 @@
 	import { hasDeviceKey } from '#lib/device.ts';
 	import { app, canWrite, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
 	import { areaOf, areasOf } from '#lib/access.ts';
-	import { t, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import { i18n, t, tc, type Key } from '#lib/i18n/index.svelte.ts';
 	import { en } from '#lib/i18n/dicts.ts';
 	import { lightDismiss } from '#lib/dismiss.ts';
 	import { settingsTabs } from '#lib/settings.ts';
@@ -27,6 +27,8 @@
 	const readOnly = (role: string) => role === 'viewer' || role === 'cashier' || role === 'employee';
 
 	const cid = $derived(page.params.cid!);
+	// The user and auditor manual (RD 3.2.1); Arabic readers get the Arabic one.
+	const manualUrl = $derived(`https://github.com/pwn-all/Fiscenvo/blob/main/docs/manual/${i18n.locale === 'ar' ? 'ar' : 'en'}.md`);
 	let status = $state<'loading' | 'ready' | 'nokey' | 'error'>('loading');
 	let error = $state('');
 	let logo = $state<string | null>(null);
@@ -381,6 +383,7 @@
 		{/if}
 		{@render themeButton()}
 		<div class="menu-item plain"><LangSwitch /></div>
+		<a class="menu-item" href={manualUrl} target="_blank" rel="noopener noreferrer"><Icon name="book" />{t('nav.manual')}</a>
 		<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
 	</div>
 
@@ -471,6 +474,7 @@
 				<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>
 				<div class="menu-item plain"><LangSwitch /></div>
 				{@render themeButton()}
+				<a class="menu-item" href={manualUrl} target="_blank" rel="noopener noreferrer"><Icon name="book" />{t('nav.manual')}</a>
 				<button type="button" class="menu-item" onclick={logout}><Icon name="logout" />{t('nav.logout')}</button>
 				{#if app.me}<p class="small muted me">{app.me.user.name} · {app.me.user.email}</p>{/if}
 			</div>
