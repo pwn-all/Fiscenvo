@@ -1671,6 +1671,7 @@ mod writers {
             bill_date: t(12),
             end_to_end: t(40),
             amount,
+            planned: None,
         }
     }
 

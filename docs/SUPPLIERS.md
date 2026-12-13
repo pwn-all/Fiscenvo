@@ -134,10 +134,13 @@ date today or later (a credit the supplier will settle), a self-billed credit no
    show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
-   against those bills at once, oldest first and whole, as long as something is left to pay: one supplier's
-   transfer is never zero or negative, and a credit note larger than what is left waits for a later batch. The
-   batch lists each credit note as a negative line of that supplier's transfer, and its total is what leaves
-   the bank.
+   against those bills at once, oldest first and whole, up to their total: one supplier's transfer is never
+   negative, and a credit note larger than what is left waits for a later batch. The batch lists each credit
+   note as a negative line of that supplier's transfer, and its total is what leaves the bank. A transfer its
+   credit notes cover exactly pays nothing: it is left out of the bank files, and its bills and credit notes
+   are settled when the batch is marked sent, that day from the batch's account (a cancel restores their
+   planned payment). A batch they cover entirely has no file (`409 nothing_to_pay`) and is paid when marked
+   sent; no bank line can be matched to it (`422 links: batch_not_payable`).
 
 **Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED (at the paying
 account's rate, or at the rates its bills and credit notes were booked at when that is more: an account's rate
@@ -257,7 +260,7 @@ the rules):
 | POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` (bills; the suppliers' open credit notes are added) | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
-| GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban` |
+| GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |
 | POST | `/api/companies/:cid/payment-batches/:id/mark-sent` | – | `Batch`; `409 batch_status \| batch_changed` |
 | POST | `/api/companies/:cid/payment-batches/:id/email` | `{ language? }` | `{ sent, skipped, failed }` |
 | POST | `/api/companies/:cid/payment-batches/:id/cancel` | – | `Batch`; `409 batch_paid \| already_reconciled` |
