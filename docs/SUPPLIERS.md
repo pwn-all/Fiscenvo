@@ -117,10 +117,13 @@ Purchases → **Supplier payments**. A **bill** is an approved purchase that is 
 - entered as *paid later* with a payment date (its due date) today or later, or
 - an open bill brought over from another app ([MIGRATION.md](MIGRATION.md)).
 
-Purchases paid in cash, by card, by an employee or from a marketplace payout are paid already; supplier credit
-notes are not netted (pay the net by hand, or leave the credit for the next bill). A bill appears with its due
-date and the amount owed to the supplier (net plus VAT; reverse-charge VAT is owed to the FTA, not paid to the
-supplier).
+Purchases paid in cash, by card, by an employee or from a marketplace payout are paid already. A bill appears
+with its due date and the amount owed to the supplier (net plus VAT; reverse-charge VAT is owed to the FTA, not
+paid to the supplier).
+
+A supplier **credit note** is **open** while its money is still to come back: entered as *paid later* with a
+date today or later (a credit the supplier will settle), a self-billed credit note of a purchase still to be paid
+([E-INVOICING.md](E-INVOICING.md#self-billed-credit-notes)), or an open one brought over from another app.
 
 ### A batch, step by step
 
@@ -129,24 +132,30 @@ supplier).
 2. **Bills**: the owed bills in the account's currency due by that date. A bill can be picked when its
    supplier's profile has an IBAN (otherwise "Add bank details" opens the supplier); bills already in a batch
    show it and cannot be picked twice (one live batch per bill, enforced by the database).
-3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`).
+3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
+   suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
+   against those bills at once, oldest first and whole, as long as something is left to pay: one supplier's
+   transfer is never zero or negative, and a credit note larger than what is left waits for a later batch. The
+   batch lists each credit note as a negative line of that supplier's transfer, and its total is what leaves
+   the bank.
 
 **Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED (at the paying
-account's rate, or at the rates its bills were booked at when that is more: an account's rate is any
-accountant's to edit) is above it waits
+account's rate, or at the rates its bills and credit notes were booked at when that is more: an account's rate
+is any accountant's to edit) is above it waits
 for a **second approval** by an admin or the owner other than the member who made it (`409 own_batch`); no bank
 file is made before that. Without an amount, batches are approved when made. Only the owner sets or changes
 the amount; admins set the CSV layout.
 
-**Files** (approved, sent or paid batches; before the first send each bill is checked again, and a bill
-deleted, sent back for approval, changed in amount or moved to another supplier, or a supplier's profile with
-other bank details than the batch's, refuses the file and the send, `409 batch_changed`: cancel the batch and
-make a new one):
+**Files** (approved, sent or paid batches; before the first send each bill and credit note is checked again,
+and one deleted, sent back for approval, changed in amount or moved to another supplier, or a supplier's profile
+with other bank details than the batch's, refuses the file and the send, `409 batch_changed`: cancel the batch
+and make a new one). Each transfer pays a supplier's bills less its credit notes:
 
 - **ISO 20022 `pain.001.001.03`** (customer credit transfer initiation), the version UAE banks' file upload
   and host-to-host channels commonly take: one payment information block with **batch booking** (one debit on
-  the statement for the batch), one transfer per supplier account (bills of one supplier are paid together),
-  the supplier's invoice numbers as unstructured remittance information (140 characters), `ChrgBr SHAR`, the
+  the statement for the batch), one transfer per supplier account (bills of one supplier are paid together,
+  less its credit notes), the supplier's invoice and credit note numbers as unstructured remittance information
+  (140 characters), `ChrgBr SHAR`, the
   debtor agent's BIC or `NOTPROVIDED`, the creditor agent only where the supplier's BIC is known. Names and
   references are cut to the schema's lengths and XML-escaped. The generator is tested against the official
   ISO 20022 schema (`PAIN001_XSD=…/pain.001.001.03.xsd cargo test pain001`, with `xmllint`) and, without it,
@@ -160,7 +169,8 @@ make a new one):
 
 **Sent.** Upload the file in your online banking, then **Mark sent**: the bills show *payment in progress*
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
-supplier with an email on its profile what the batch pays it, bill by bill (bilingual by default; needs SMTP).
+supplier with an email on its profile what the batch pays it, bill by bill, each credit note set against them
+marked as such (bilingual by default; needs SMTP); its portal lists them with a minus.
 A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
 is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422
 links: batch_not_payable`), so a batch the bank paid is never cancelled.
@@ -168,10 +178,12 @@ links: batch_not_payable`), so a batch the bank paid is never cancelled.
 **Reconciliation** ([BANK.md](BANK.md#reconciliation)). When the statement shows the batch's debit, the bank
 line suggests the batch (exact total, near its date, its number in the text) and matching it pays **each bill
 from that account on the line's date**: the bill's payment date and bank account are set, so the ledger moves
-it out of 2000 Accounts payable on the day the money left, from the right bank account. A bank that lists each
-transfer separately: match each line to the bills it paid (each for what the batch pays it). When all its
-bills are matched the batch is **paid**; undoing a match restores each bill's planned payment date and the
-batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
+it out of 2000 Accounts payable on the day the money left, from the right bank account. Its credit notes are
+settled the same way on the same date (the credit comes back into that account), so the bills and credit notes
+of the batch leave nothing in 2000 and the bank shows the net transfer. A bank that lists each
+transfer separately: match each line to the bills and credit notes of that transfer (each for what the batch
+pays it, a credit note negative). When all its bills and credit notes are matched the batch is **paid**;
+undoing a match restores each one's planned payment date and the batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
 (`bill_amount_mismatch`), nor once it is no longer what the batch paid (edited to another amount or supplier,
 or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
@@ -242,7 +254,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` (bills; the suppliers' open credit notes are added) | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban` |
@@ -252,9 +264,11 @@ the rules):
 | GET / PUT | `/api/companies/:cid/payment-batches/settings` | `{ approval_threshold_aed?, csv: { delimiter, header, columns: { header, field, value? }[] } }` | settings |
 
 `Batch`: `{ id, number, status: "pending" | "approved" | "sent" | "paid" | "cancelled", account_id,
-account_name, currency, total, total_aed, bills, suppliers, execution_date, note, created_by_name,
-approved_by_name, approved_at, sent_at, remitted_at, created_at, can_approve }`. Bank lines match a batch with
-`{ links: [{ kind: "batch", id }] }`.
+account_name, currency, total, total_aed, bills, credit_notes, suppliers, execution_date, note, created_by_name,
+approved_by_name, approved_at, sent_at, remitted_at, created_at, can_approve }`; `total` is net of the credit
+notes. Its `items` are `{ expense_id, supplier_id, supplier_name, iban, bic, email, bill_number, bill_date, amount,
+end_to_end }`, a credit note with a negative `amount` in its supplier's transfer (`end_to_end`). Bank lines match
+a batch with `{ links: [{ kind: "batch", id }] }`.
 
 `POST /automation/run` reports `supplier_portal: { answers, invoices, refreshed }`.
 
@@ -267,7 +281,8 @@ in the inbox.
 
 ## Limitations
 
-- Supplier credit notes are not netted in a batch, and a bill is paid in full (no part payments).
+- A bill is paid in full (no part payments), and a credit note is set off whole: one larger than what is left to
+  pay waits for a later batch, and one of a supplier without bills in the batch is not used.
 - A PDF invoice from the portal is not linked to its order once in the document inbox; bill the order from the
   order page (an XML invoice offers it).
 - The portal page is a snapshot (see above); a supplier's answer reaches the order on the next member request.

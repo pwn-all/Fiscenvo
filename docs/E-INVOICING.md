@@ -229,8 +229,10 @@ covering credit notes too (the conservative reading: one written agreement, whic
   is settled follows the invoice's purchase, as a sales credit note first settles its invoice:
   - **applied**: while that purchase is still to be paid (*paid later*, with a payment date not passed), the
     credit note takes the same payment date and method, so the payable (2000) falls by the credit at once and
-    the payment on that date takes only the rest from the bank. Pay that rest by hand: a payment batch pays the
-    purchase's own amount (supplier credit notes are not netted there);
+    the payment on that date takes only the rest from the bank. A payment batch with the purchase sets the
+    credit note against it and pays the rest; matching its bank line settles both on the line's date
+    ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)). Paid by hand on another date, or matched to a bank line
+    without the credit note, move the credit note's payment date too (or match both);
   - **refunded**: once the purchase is paid, the supplier owes the credit back; it counts as received on the
     credit note's date until its purchase is given the day the money arrives (*Open the purchase*).
 - PDF and print: headed by the supplier, titled **Tax Credit Note created by buyer** / إشعار دائن ضريبي صادر

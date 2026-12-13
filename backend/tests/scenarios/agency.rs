@@ -220,6 +220,43 @@ async fn margin_scheme_agent_and_self_billing_month() {
                        "net_amount": "60000", "vat_amount": "0", "treatment": "margin_goods" });
     assert_eq!(fatima.fails(StatusCode::CONFLICT, "POST", &p("expenses"), Some(late)).await["error"], "period_locked");
     check_books(&mut fatima, &base, "2026-11-30", "filed", Expect::default()).await;
+
+    // --- December: towing paid in 30 days, a self-billed credit note set against it in a payment batch -------
+    let (day, later) = (today().to_string(), (today() + time::Duration::days(30)).to_string());
+    let bank = json!({ "name": "Mashreq Current", "iban": "AE950210000000693123456" });
+    let bank = id(&fatima.post(&p("bank/accounts"), bank).await);
+    let payee = json!({ "name": "Desert Recovery Services LLC", "trn": TRN_TOWING, "iban": "AE070331234567890123456" });
+    fatima.post(&p("suppliers"), payee).await;
+    let towing_dec = json!({ "kind": "self_billed", "customer_id": towing, "issue_date": day, "payment_means": "42",
+                             "lines": [service("Towing and recovery services, December", "4000")] });
+    let sb = issue(&mut fatima, &base, towing_dec).await;
+    let bill = sb["expense_id"].as_str().unwrap().to_string();
+    let mut e = fatima.get(&p(&format!("expenses/{bill}"))).await;
+    (e["paid_at"], e["payment_method"]) = (json!(later), json!("bank_transfer"));
+    fatima.put(&p(&format!("expenses/{bill}")), e).await;
+    let mut cn = fatima.post(&p(&format!("invoices/{}/credit-note", id(&sb))), json!({})).await;
+    (cn["issue_date"], cn["lines"][0]["unit_price"]) = (json!(day), json!("1000"));
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    fatima.put(&p(&format!("invoices/{}", id(&cn))), cn.clone()).await;
+    let credit = fatima.post(&p(&format!("invoices/{}/issue", id(&cn))), json!({})).await["expense_id"].clone();
+    let batch = fatima.post(&p("payment-batches"), json!({ "account_id": bank, "expense_ids": [bill] })).await;
+    assert_eq!((d(&batch["total"]), &batch["credit_notes"]), (dec("3150"), &json!(1)), "4,200 less the 1,050 credit");
+    fatima.post(&p(&format!("payment-batches/{}/mark-sent", id(&batch))), json!({})).await;
+    let number = batch["number"].as_str().unwrap();
+    let statement = format!("Date,Description,Amount,Balance\n{day},BULK {number},-3150.00,-3150.00\n");
+    fatima.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": statement })).await;
+    let line = id(&fatima.get(&p(&format!("bank/transactions?account_id={bank}"))).await["items"][0]);
+    let to_batch = json!({ "links": [{ "kind": "batch", "id": id(&batch) }] });
+    let before = check_books(&mut fatima, &base, &day, "batch sent", Expect::default()).await;
+    fatima.post(&p(&format!("bank/transactions/{line}/match")), to_batch).await;
+    for e in [json!(bill), credit] {
+        let e = fatima.get(&p(&format!("expenses/{}", e.as_str().unwrap()))).await;
+        assert_eq!(e["paid_at"].as_str(), Some(day.as_str()), "settled together on the bank's date: {e}");
+    }
+    // Earlier purchases were paid from 1010 without a statement: the line moves it by the net transfer alone.
+    let after = check_books(&mut fatima, &base, &day, "credit set off in a batch", Expect::default()).await;
+    assert_eq!(after.get("1010") - before.get("1010"), dec("-3150"), "4,200 paid less 1,050 back");
+    assert_eq!(after.get("2000") - before.get("2000"), dec("3150"), "the bill and its credit note leave 2000");
 }
 
 /// Drafts a credit note from an issued invoice, sets its first line's fields from `line` (a partial credit),

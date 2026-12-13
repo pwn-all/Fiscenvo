@@ -320,6 +320,7 @@
 				<dt>{t('spay.total')}</dt><dd class="num strong">{money(total, account?.currency ?? 'AED')} · {t('spay.bills_n', { n: picked.length })}</dd>
 			</dl>
 			<Field id="pb-note" label={t('mail.message')} bind:value={form.note} optional />
+			<p class="small muted">{t('spay.credits_hint')}</p>
 			{#if needsApproval && threshold}<div class="alert" role="status">{t('spay.needs_approval', { amount: money(threshold, 'AED') })}</div>{/if}
 			{#each Object.entries(errors).filter(([k]) => k.startsWith('expense_ids.')) as [k, v] (k)}
 				<p class="small error-text">{selected[Number(k.split('.')[1])]?.supplier_name}: {tc('v', v)}</p>

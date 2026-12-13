@@ -1361,10 +1361,10 @@ async fn book_self_billed(
         }
         _ => format!("Self-billed invoice {number}, raised by us for the supplier"),
     });
-    // Applied while the bill is still owed (approved or not) and paid no earlier than the credit note's date.
-    // shortcut: the bill's payment date is copied once; a later change to it (or a bank match of the bill) does not
-    // move the credit note's, and payment batches pay the bill in full; link them when supplier credit notes are
-    // netted against bills (supplier_payments.rs).
+    // Applied while the bill is still owed (approved or not) and paid no earlier than the credit note's date: an
+    // open credit note, which a payment batch of the bill sets against it (supplier_payments.rs), settled with it.
+    // shortcut: the bill's payment date is copied once; moved by hand, or the bill matched to a bank line alone,
+    // the credit note's stays (match both, or edit it); have it follow when credit notes are linked to bills.
     let open = bill.filter(|b| {
         let unapproved = crate::expenses::StoredExpense { approval: None, ..(*b).clone() };
         crate::supplier_payments::owed(&unapproved, today()).is_some()

@@ -1697,8 +1697,12 @@ async fn match_locked(
             if settle {
                 // The ledger then pays what the bill owes out of this bank account: the money must be that.
                 // shortcut: no part payments of imported bills; add them when bills carry their own payments.
+                // A supplier credit note of a batch is set against its bills: settled with them, negative.
                 let owed = batch.map_or_else(|| round2(e.data.net_amount + e.data.vat_amount), |i| i.item.amount);
-                if e.data.credit_note || e.data.currency != a.currency || round2(l.amount.unwrap_or(paid)) != owed {
+                if (e.data.credit_note && batch.is_none())
+                    || e.data.currency != a.currency
+                    || round2(l.amount.unwrap_or(paid)) != owed
+                {
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
                 // Its payment moves from the planned date to the line's: both must be open periods.

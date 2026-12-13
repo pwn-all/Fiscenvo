@@ -8,7 +8,8 @@
 //!
 //! A bill is an approved purchase that is still owed: entered as "paid later" with a payment date today or
 //! later, or an open bill brought over from another app. Cash, card and employee-paid purchases are paid
-//! already. Supplier credit notes are not netted (`shortcut` below).
+//! already. Open supplier credit notes of a supplier in a batch are set against its bills (`create_batch`): its
+//! transfer pays the rest, and the bank match settles bills and credit notes on one date.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -164,9 +165,14 @@ pub fn payable(e: &StoredExpense) -> Decimal {
 
 /// When a bill is still owed by the books: `Some(due date)` (none for a bill brought over without one).
 pub fn owed(e: &StoredExpense, today: Date) -> Option<Option<String>> {
+    if e.data.credit_note { None } else { open(e, today) }
+}
+
+/// When a purchase is still open in the books, a bill still owed or a supplier credit note whose money is still
+/// to come back: approved, to be paid by bank on a date not passed (`Some(date)`), or brought over unpaid.
+fn open(e: &StoredExpense, today: Date) -> Option<Option<String>> {
     let d = &e.data;
     if !e.booked()
-        || d.credit_note
         || matches!(d.payment_method.as_deref(), Some("cash" | "employee" | "marketplace" | "card" | "credit_card"))
     {
         return None;
@@ -249,6 +255,33 @@ pub async fn linked_bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Bill
     if suppliers::link_bills(st, ctx, &rows, false).await? { bills(st, ctx).await } else { Ok(rows) }
 }
 
+/// Open supplier credit notes no live batch holds and no bank line settled, oldest first, with the profile each
+/// is set against: its link, else the one profile that fits it (`suppliers::payee`, as an older bill is linked).
+async fn open_credits(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    profiles: &[suppliers::Profile],
+) -> AppResult<Vec<(StoredExpense, Uuid)>> {
+    let today = invoices::today();
+    let (linked, items) = (crate::bank::linked_expenses(st, ctx).await?, live_items(st, ctx).await?);
+    let mut out: Vec<(StoredExpense, Uuid)> = expenses::load_range(st, ctx, None, None)
+        .await?
+        .into_iter()
+        .filter(|e| {
+            e.data.credit_note && open(e, today).is_some() && !linked.contains(&e.id) && !items.contains_key(&e.id)
+        })
+        .filter_map(|e| {
+            let d = &e.data;
+            let p = d
+                .supplier_id
+                .or_else(|| suppliers::payee(profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id))?;
+            Some((e, p))
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.0.data.date, a.0.created_at).cmp(&(&b.0.data.date, b.0.created_at)));
+    Ok(out)
+}
+
 /// The profile a bill is linked to.
 fn profile_of<'a>(profiles: &'a [suppliers::Profile], e: &StoredExpense) -> Option<&'a suppliers::Profile> {
     profiles.iter().find(|p| Some(p.id) == e.data.supplier_id)
@@ -271,7 +304,8 @@ pub struct Item {
     pub email: Option<String>,
     pub bill_number: Option<String>,
     pub bill_date: String,
-    /// What the batch pays for this bill, in the batch currency.
+    /// What the batch pays for this bill, in the batch currency; negative for a supplier credit note set against
+    /// the bills of its transfer.
     pub amount: Decimal,
     /// The transfer that pays it: one per supplier account, `{batch number}-{n}`.
     pub end_to_end: String,
@@ -299,7 +333,9 @@ impl Item {
     /// link) would pay the wrong one.
     pub fn pays(&self, e: &StoredExpense, currency: &str) -> bool {
         let d = &e.data;
-        e.booked() && !d.credit_note && d.currency == currency && payable(e) == self.amount && self.same_supplier(d)
+        // A credit note set against the bills is a negative item.
+        let amount = if d.credit_note { -payable(e) } else { payable(e) };
+        e.booked() && d.currency == currency && amount == self.amount && self.same_supplier(d)
     }
 
     /// The bill is linked to this item's profile; one from before links (none yet) is still the supplier the batch
@@ -324,6 +360,11 @@ impl BatchData {
 
     pub fn total_aed(&self) -> Decimal {
         round2(self.total() * self.rate)
+    }
+
+    /// How many bills it pays (the other items are credit notes).
+    pub fn bills(&self) -> usize {
+        self.items.iter().filter(|i| i.amount > Decimal::ZERO).count()
     }
 }
 
@@ -457,7 +498,8 @@ fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Val
     json!({
         "id": b.id, "number": b.number, "status": b.status, "account_id": b.account_id,
         "account_name": accounts.get(&b.account_id), "currency": b.data.currency, "total": b.data.total(),
-        "total_aed": b.data.total_aed(), "bills": b.data.items.len(), "suppliers": suppliers.len(),
+        "total_aed": b.data.total_aed(), "bills": b.data.bills(), "credit_notes": b.data.items.len() - b.data.bills(),
+        "suppliers": suppliers.len(),
         "execution_date": b.data.execution_date, "note": b.data.note, "created_by_name": b.data.created_by_name,
         "approved_by_name": b.data.approved_by_name, "approved_at": b.data.approved_at, "sent_at": b.data.sent_at,
         "remitted_at": b.data.remitted_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
@@ -851,6 +893,28 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         });
     }
     e.finish()?;
+    // Open credit notes of these suppliers, oldest first, set against their bills while a transfer is left to pay.
+    // shortcut: whole notes only, so a note larger than what is left waits for a later batch; part-apply notes
+    // when bills carry their own payments.
+    let mut left: HashMap<Uuid, Decimal> = HashMap::new();
+    for i in &items {
+        *left.entry(i.supplier_id.expect("a profile")).or_default() += i.amount;
+    }
+    for (c, p) in open_credits(st, ctx, &profiles).await? {
+        let amount = payable(&c);
+        let fits = |rest: &&mut Decimal| c.data.currency == a.currency && amount > Decimal::ZERO && **rest > amount;
+        let Some(rest) = left.get_mut(&p).filter(fits) else { continue };
+        *rest -= amount;
+        booked_aed -= round2(amount * c.data.fx());
+        let bill = items.iter().find(|i| i.supplier_id == Some(p)).expect("a bill of that profile");
+        items.push(Item {
+            expense_id: c.id,
+            bill_number: c.data.document_number.clone(),
+            bill_date: c.data.date.clone(),
+            amount: -amount,
+            ..bill.clone()
+        });
+    }
     let threshold = settings(st, ctx).await?.approval_threshold_aed;
     let mut data = BatchData {
         execution_date: execution,
@@ -965,17 +1029,18 @@ async fn debtor(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Debtor>
     Ok(Debtor { name: a.name, iban, bic: a.bic })
 }
 
-/// Before the first file: every bill is still what the batch pays (`Item::pays`) and the batch's profile still
-/// has the bank details the batch pays to; a bill without a link (from before links, or edited to fit several
-/// profiles) only while the batch's profile is the one that fits it. An edit since would pay the wrong amount
+/// Before the first file: every bill (and credit note) is still what the batch pays (`Item::pays`) and the batch's
+/// profile still has the bank details the batch pays to; a bill without a link (from before links, or edited to
+/// fit several profiles) only while the batch's profile is the one that fits it. An edit since would pay the wrong amount
 /// or payee: cancel the batch and make a new one.
 async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
-    let rows: HashMap<Uuid, BillRow> = bills(st, ctx).await?.into_iter().map(|r| (r.e.id, r)).collect();
+    let rows: HashMap<Uuid, StoredExpense> =
+        expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
     let profiles = suppliers::load_all(st, ctx).await?;
     let stale = b.data.items.iter().any(|i| {
         rows.get(&i.expense_id).is_none_or(|r| {
-            let d = &r.e.data;
-            !i.pays(&r.e, &b.data.currency)
+            let d = &r.data;
+            !i.pays(r, &b.data.currency)
                 || (d.supplier_id.is_none()
                     && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)
                         != i.supplier_id)
@@ -1096,22 +1161,27 @@ async fn touch_portals(st: &AppState, ctx: &CompanyCtx, b: &Batch) {
     }
 }
 
-/// Remittance advice: what a batch pays one supplier, bill by bill (`lang`: "en", "ar" or both).
+/// Remittance advice: what a batch pays one supplier, bill by bill, less its credit notes (`lang`: "en", "ar" or
+/// both).
 pub fn remittance_text(company: &str, b: &Batch, items: &[&Item], lang: &str) -> (String, String) {
     let total: Decimal = items.iter().map(|i| i.amount).sum();
-    let lines: Vec<String> = items
-        .iter()
-        .map(|i| {
-            format!(
-                "  {} ({}) {} {}",
-                i.bill_number.as_deref().unwrap_or("-"),
-                i.bill_date,
-                b.data.currency,
-                crate::purchasing::grouped(i.amount)
-            )
-        })
-        .collect();
-    let lines = lines.join("\n");
+    let lines = |credit: &str| {
+        let lines: Vec<String> = items
+            .iter()
+            .map(|i| {
+                format!(
+                    "  {} ({}) {} {}{}",
+                    i.bill_number.as_deref().unwrap_or("-"),
+                    i.bill_date,
+                    b.data.currency,
+                    crate::purchasing::grouped(i.amount),
+                    if i.amount < Decimal::ZERO { credit } else { "" }
+                )
+            })
+            .collect();
+        lines.join("\n")
+    };
+    let (lines, lines_ar) = (lines(", credit note"), lines("، إشعار دائن"));
     let reference = items.first().map(|i| i.end_to_end.as_str()).unwrap_or_default();
     let when = &b.data.execution_date;
     let total = format!("{} {}", b.data.currency, crate::purchasing::grouped(total));
@@ -1121,7 +1191,7 @@ pub fn remittance_text(company: &str, b: &Batch, items: &[&Item], lang: &str) ->
     );
     let ar = format!(
         "أرسلت {company} دفعة بقيمة {total} إلى حسابكم، بتاريخ تنفيذ مطلوب {when} (المرجع {reference}).\n\n\
-         وتسدد هذه الفواتير:\n{lines}\n\nقد يستغرق وصول المبلغ بضعة أيام عمل."
+         وتسدد هذه الفواتير:\n{lines_ar}\n\nقد يستغرق وصول المبلغ بضعة أيام عمل."
     );
     let (se, sa) = (format!("Remittance advice {}", b.number), format!("إشعار دفع {}", b.number));
     match lang {
@@ -1267,7 +1337,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_payment_batch",
-        description: "Put owed supplier bills (expense ids from list_bills_to_pay) in a payment batch for one bank account (account_id from list_bank_accounts). Nothing is paid: a member downloads the bank file, uploads it to the bank and marks it sent; batches above the owner's amount wait for a second member's approval.",
+        description: "Put owed supplier bills (expense ids from list_bills_to_pay) in a payment batch for one bank account (account_id from list_bank_accounts). Nothing is paid: a member downloads the bank file, uploads it to the bank and marks it sent; batches above the owner's amount wait for a second member's approval. Open credit notes of the same suppliers are set against their bills (oldest first, whole notes, while something is left to pay).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -1319,12 +1389,13 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 };
                 let b = create_batch(st, ctx, req).await?;
                 let summary_text = format!(
-                    "Payment batch {} ({}): {} {} for {} bills",
+                    "Payment batch {} ({}): {} {} for {} bills, less {} credit notes",
                     b.number,
                     b.status,
                     b.data.currency,
                     crate::purchasing::grouped(b.data.total()),
-                    b.data.items.len()
+                    b.data.bills(),
+                    b.data.items.len() - b.data.bills()
                 );
                 let card = ChatAction {
                     tool: name.into(),

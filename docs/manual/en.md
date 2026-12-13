@@ -536,7 +536,8 @@ Details: [E-INVOICING.md](../E-INVOICING.md).
   Change the lines to the amounts you are crediting, choose the reason as for any credit note (4.5) and
   issue it. It is titled *Tax Credit Note created by buyer*, numbered `SBCN-…`, and booked at once as a
   supplier credit note that lowers your costs and your input VAT (box 9) in the period of its date. If
-  the invoice's purchase is still to be paid, the credit is set against it: pay the supplier only the rest.
+  the invoice's purchase is still to be paid, the credit is set against it: pay the supplier only the rest
+  (a payment batch with that purchase does this for you).
   If you already paid it, the supplier owes you the credit: when the money arrives, open the credit note's
   purchase (**Open the purchase**) and enter the date.
 
@@ -812,14 +813,16 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 1. Open **Purchases → Supplier payments** and choose **New payment batch**.
 2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
 3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
-   batch.
+   batch. Open credit notes of those suppliers (entered with **Paid later**, or self-billed credit notes of
+   purchases still to be paid) are set against their bills, oldest first, as long as something is left to pay:
+   the batch lists them as negative lines and pays the rest.
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
    online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
    tells each supplier what you paid.
 6. When the statement shows the payment, open **Bank**, and accept the **Payment batch** suggestion on that
-   line: each bill becomes paid on that date from that account.
+   line: each bill becomes paid, and each credit note settled, on that date from that account.
 
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
 was made, the file is refused: cancel the batch and make a new one. Details:

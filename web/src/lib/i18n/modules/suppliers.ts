@@ -139,6 +139,8 @@ export const en = {
 	'spay.reference': 'Reference',
 	'spay.supplier': 'Supplier',
 	'spay.bill': 'Bill',
+	'spay.credit_note': 'Credit note',
+	'spay.credits_hint': 'Open credit notes of these suppliers are set against their bills, oldest first, as long as something is left to pay: the batch shows them and pays the rest.',
 	'spay.remitted': 'Remittance advice emailed {date}',
 
 	'sp.for': 'Supplier page of {supplier}',
@@ -355,6 +357,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'spay.reference': 'المرجع',
 	'spay.supplier': 'المورد',
 	'spay.bill': 'الفاتورة',
+	'spay.credit_note': 'إشعار دائن',
+	'spay.credits_hint': 'تُخصم الإشعارات الدائنة المفتوحة لهؤلاء الموردين من فواتيرهم، الأقدم أولاً، ما دام هناك مبلغ متبقٍ للدفع: تظهر في الدفعة وتُدفع البقية.',
 	'spay.remitted': 'إشعار التحويل المالي المرسل عبر البريد الإلكتروني {date}',
 
 	'sp.for': 'صفحة المورد لـ {supplier}',
