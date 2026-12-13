@@ -1030,6 +1030,11 @@ when its use changes.
    use** from that year.
 4. If you sell or dispose of it before the end, say how the sale is taxed: the remaining years count as that use,
    and their correction goes in the return of the sale.
+5. If it goes with a transfer of your business (no VAT on it), record the sale and fill in **Went with the business
+   on** instead of the treatment: you correct the year of the transfer in that return, and the buyer the years after.
+   The buyer adds the asset by hand with **Received with a business: continues at year** and the seller's VAT on the
+   asset and first-year percentage. Joining or leaving a VAT tax group needs no change on the assets: record the
+   year end in the step **Tax years**, and the years while you are in the group are left to the group's return.
 
 Each year's correction (a tenth or a fifth of the VAT, times the change in the recovery percentage) is added to box
 9's adjustment in the first return of the next tax year and listed in the **Partial exemption** card; the ledger

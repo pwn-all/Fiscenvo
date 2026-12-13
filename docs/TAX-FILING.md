@@ -272,7 +272,8 @@ R − Z = W/10 × Q − W/10 × X (buildings; W/5 for other assets): positive is
 the FTA "VAT User Guide | Returns" lists "adjustments under the Capital Assets Scheme" for that column), with a row per
 asset in the return's *Partial exemption* card, also when it is nil (the register of 58(4)).
 
-**Disposal (58(2), (12), (15)).** When the asset is sold or written off before the end, say how the disposal is taxed:
+**Disposal (58(2), (12), (15)).** When the asset is sold or written off before the end (other than with the business,
+below), say how the disposal is taxed:
 the years after the year of disposal count as used for taxable supplies (a taxable sale), exempt supplies (an exempt
 sale) or not in the course of business, and their adjustments go in the return of the period of the disposal. The
 year of disposal itself is adjusted on its own use at its end. On deregistration with a deemed supply of the asset,
@@ -286,9 +287,29 @@ April to March), all recovered (X = 100%), let as housing (exempt) from Year 3: 
 **Ledger.** The same day as the return: more input tax debits 1300 and credits 7260, less input tax the reverse
 (source `vat_recovery`).
 
-**Not modelled:** the transfer of the asset with a business or into a tax group (58(13): the new owner continues the
-scheme; record the year end and the disposal as you agree with your adviser), and a Year 1 in another app (enter W and
-X by hand; adjustments of years before you used Fiscenvo are booked in its ledger too, so add the asset with care).
+**Transfer with the business, tax groups (Art. 58(13), (15)).** A transfer of the whole or an independent part of a
+business to a taxable person who continues it is not a supply (Decree-Law Art. 7(2); public clarification VATP015).
+Art. 58(13): when a capital asset goes with such a transfer, or with its owner into or out of a tax group, "the Tax year
+then applying shall end on the day" of the transfer, joining or leaving, and "on the next day, the next Tax year shall
+commence with the owner of the Capital Assets". Art. 58(12)(c) leaves such a transfer out of the disposals whose
+remaining years count as not for business, so nothing is deemed: the scheme carries on with the new owner.
+
+| Who | In Fiscenvo |
+| --- | ----------- |
+| The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use in the return of the period holding it (58(15)); nothing after it. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
+| The buyer | Add the asset by hand with **Received with a business: continues at year** (`continues`, 2 to 10 or 5), the first use the day after the transfer, and the seller's W and X from its register (58(4)-(5)): a transfer is not a supply, so the buyer's own purchase gives neither. The years from there are adjusted as usual. |
+| A member joining a VAT tax group | Record the `tax_group_joined` year end (the day before joining, Art. 55(4)(b)). The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. |
+| A member leaving it | Record the `tax_group_left` year end (the last day as a member, Art. 55(4)(c)); the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
+
+Example (tests `capital_assets_go_with_a_business_or_into_a_tax_group`, `capital_asset_transferred_with_the_business`):
+the building above (W 1,000,000, X 100%, exempt from Year 3) goes with the business in Year 4. The seller adjusts Years
+3 and 4 (−100,000 each, Year 4 in the return of the transfer); the buyer, continuing at Year 5 with W 1,000,000 and
+X 100%, Years 5 to 10 (−600,000): −800,000 together, as if the seller had kept it.
+
+**Not modelled:** the representative member's side of a VAT tax group (Fiscenvo prepares one VAT return per company: the
+members' years in the group go in the group's return, entered by hand in box 9's adjustment); the years a member spends
+in a group are counted with its own VAT calendar; and a Year 1 in another app (enter W and X by hand; adjustments of
+years before you used Fiscenvo are booked in its ledger too, so add the asset with care).
 
 ## Imported goods
 

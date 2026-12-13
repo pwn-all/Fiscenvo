@@ -345,18 +345,21 @@ of the financial year of `to`/`as_of` (which default to today).
 | PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, a first disposal (with its capital assets scheme treatment) and the scheme's changes of use |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked` |
 
-`capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
-first_use?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal? }`. `input_tax` (W) and
-`initial_percent` (X, a whole number) default to the capitalised purchase's (X: 100 or 0 for a purchase used only for
-taxable or only for exempt supplies) and are required for a manual asset; X is also required for a purchase used for
-both;
-`uses.N.year` is 2 to 10 (buildings) or 5, each year once; `disposal` (`taxable`, `exempt`, `non_business`) is required
-once the asset is disposed of. `422` codes under `capital_scheme.*`: `required`, `invalid`, `invalid_date`,
-`out_of_range`, `invalid_decimal`.
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
 | GET | `/reports/general-ledger?account&from&to&basis` | viewer | opening, lines with running balance, closing |
+
+`capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
+first_use?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal?, transferred?, continues? }`.
+`input_tax` (W) and `initial_percent` (X, a whole number) default to the capitalised purchase's (X: 100 or 0 for a
+purchase used only for taxable or only for exempt supplies) and are required for a manual asset; X is also required
+for a purchase used for both. `uses.N.year` is 2 to 10 (buildings) or 5, each year once; `disposal` (`taxable`,
+`exempt`, `non_business`) is required once the asset is disposed of, unless it went with the business. `transferred`:
+the day it went with a transfer of the business (between acquisition and any disposal); `continues`: an asset received
+so, the year of the scheme (2 to 10 or 5) its first tax year is, with W and X then always required. `422` codes under
+`capital_scheme.*`: `required`, `invalid`, `invalid_date`, `out_of_range`, `invalid_decimal`. With corrections by
+adjusting entries only on, a first `transferred` is accepted like a first disposal.
 
 `ProfitAndLoss`: `lines` (`code`, `name`, `group`: revenue / other_income / cost_of_sales /
 operating_expenses / tax, `amount`), totals (`revenue`, `cost_of_sales`, `gross_profit`,

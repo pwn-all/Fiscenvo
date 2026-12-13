@@ -122,6 +122,10 @@ export const en = {
 	'vr.cas.disposal.taxable': 'Taxable (5% or 0%): remaining years count as fully taxable',
 	'vr.cas.disposal.exempt': 'Exempt: remaining years count as exempt',
 	'vr.cas.disposal.non_business': 'Not a business supply: remaining years recover nothing',
+	'vr.cas.transferred': 'Went with the business on',
+	'vr.cas.transferred_hint': 'A transfer of the business or part of it is not a supply: this year of the scheme is adjusted in that day’s return, and the buyer adjusts the rest (Executive Regulation Art. 58(13)). Record the sale above too.',
+	'vr.cas.continues': 'Received with a business: continues at year',
+	'vr.cas.continues_hint': 'The year of the scheme your first tax year with it is. Enter the seller’s VAT on the asset (W) and year 1 percentage (X).',
 	'vr.cas.candidate': 'This asset may be a capital asset under the VAT capital assets scheme (AED 5,000,000 or more without VAT, 5 years or more). If it is, tick the box above.',
 	'chk.expense_recovery_percent_unknown': 'VAT on shared costs, but no input VAT attributed to one kind of supply: the percentage cannot be worked out (0% until the yearly correction)',
 	'chk.expense_import_suspended': 'Imports under customs suspension or in a designated zone: record their release when the goods enter the UAE'
@@ -244,6 +248,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'vr.cas.disposal.taxable': 'خاضعة للضريبة (5% أو 0%): تُعتبر السنوات المتبقية خاضعة للضريبة بالكامل',
 	'vr.cas.disposal.exempt': 'معفاة: تُحتسب السنوات المتبقية على أنها معفاة',
 	'vr.cas.disposal.non_business': 'ليس توريدًا لأغراض الأعمال: لا يُسترد شيء عن السنوات المتبقية',
+	'vr.cas.transferred': 'انتقل مع الأعمال في',
+	'vr.cas.transferred_hint': 'نقل الأعمال أو جزء منها ليس توريدًا: تُعدَّل هذه السنة من النظام في إقرار ذلك اليوم، ويعدّل المشتري السنوات المتبقية (المادة 58(13) من اللائحة التنفيذية). سجّل البيع أعلاه أيضًا.',
+	'vr.cas.continues': 'استُلم مع أعمال: يستمر من السنة',
+	'vr.cas.continues_hint': 'سنة النظام التي تمثلها أول سنة ضريبية لك مع الأصل. أدخل ضريبة البائع على الأصل (W) ونسبة السنة الأولى (X).',
 	'vr.cas.candidate': 'قد يُعتبر هذا الأصل من الأصول الرأسمالية بموجب نظام الأصول الرأسمالية الخاص بضريبة القيمة المضافة (5,000,000 درهم أو أكثر بدون ضريبة القيمة المضافة، ومدة 5 سنوات أو أكثر). إذا كان الأمر كذلك، فضع علامة في المربع أعلاه.',
 	'chk.expense_recovery_percent_unknown': 'ضريبة القيمة المضافة على التكاليف المشتركة، ولكن لا توجد ضريبة قيمة مضافة مدفوعة تُنسب إلى نوع واحد من التوريدات: لا يمكن حساب النسبة المئوية (0% حتى التصحيح السنوي)',
 	'chk.expense_import_suspended': 'الواردات الخاضعة للتعليق الجمركي أو الموجودة في منطقة مخصصة: تسجيل الإفراج عنها عند دخول البضائع إلى الإمارات العربية المتحدة'

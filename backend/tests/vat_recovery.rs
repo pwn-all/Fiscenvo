@@ -741,3 +741,60 @@ async fn identical_scheme_adjustments_count_each() {
     let (status, err) = b.call("PUT", &format!("{assets}/{second}"), Some(plain)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
+
+/// A capital asset sold with the business (Decree-Law Art. 7(2); Executive Regulation Art. 58(13)): the seller adjusts
+/// the year of the transfer in that return and nothing after it; the buyer continues with the seller's W and X.
+#[tokio::test]
+async fn capital_asset_transferred_with_the_business() {
+    let Some((mut b, base)) = setup().await else { return };
+    // Bought in May 2023 (year 1: April 2023 to March 2024), let as housing (exempt) from year 3.
+    let capital = json!({ "category": "other", "capitalize": true, "useful_life_months": 300 });
+    let building = post(&mut b, &base, purchase("2023-05-10", "20000000", "1000000", "taxable", capital)).await;
+    let asset = format!("{base}/ledger/fixed-assets/{building}");
+    let scheme = |transferred: Option<&str>| json!({ "building": true, "uses": [{ "year": 3, "attribution": "exempt" }], "transferred": transferred });
+    let fields = refused(
+        &mut b,
+        "PUT",
+        &asset,
+        json!({ "disposed": "2026-05-20", "proceeds": "18000000", "capital_scheme": scheme(Some("2026-05-21")) }),
+    )
+    .await;
+    assert_eq!(fields["capital_scheme.transferred"], "out_of_range", "after the sale");
+    // Transferred on 20 May 2026 (year 4), no VAT on it: no disposal treatment, nothing deemed. Not a correction:
+    // accepted with corrections by adjusting entries only on.
+    b.ok("PUT", &asset, Some(json!({ "capital_scheme": scheme(None) }))).await;
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    b.ok(
+        "PUT",
+        &asset,
+        Some(json!({ "disposed": "2026-05-20", "proceeds": "18000000", "capital_scheme": scheme(Some("2026-05-20")) })),
+    )
+    .await;
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let rows: Vec<(u64, String)> = f["vat"]["recovery"]["capital_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["year"].as_u64().unwrap(), n(&r["adjustment"])))
+        .collect();
+    assert_eq!(rows, [(3, "-100000".to_string()), (4, "-100000".to_string())], "years 5 to 10 are the buyer's");
+    assert_eq!(vat_box(&f, "9").2, "-200000");
+    assert_eq!(balance(&mut b, &base, "7260", "2026-05-20").await, dec("200000"));
+
+    // The buyer (another company) enters it with the seller's W and X, from year 5 (the day after the transfer).
+    let Some((mut buyer, buyer_base)) = setup().await else { return };
+    let assets = format!("{buyer_base}/ledger/fixed-assets");
+    let entered = |scheme: Value| {
+        json!({ "name": "Tower", "acquired": "2026-05-21", "cost": "18000000", "useful_life_months": 300,
+                "paid_from": "1010", "capital_scheme": scheme })
+    };
+    let fields = refused(&mut buyer, "POST", &assets, entered(json!({ "building": true, "continues": 5 }))).await;
+    assert_eq!(fields["capital_scheme.initial_percent"], "required");
+    let continued = json!({ "building": true, "continues": 5, "input_tax": "1000000", "initial_percent": "100",
+                            "uses": [{ "year": 5, "attribution": "exempt" }] });
+    buyer.ok("POST", &assets, Some(entered(continued))).await;
+    let f = buyer.ok("GET", &format!("{buyer_base}/filings/vat/2027-04-01"), None).await;
+    let c = &f["vat"]["recovery"]["capital_assets"][0];
+    assert_eq!((c["year"].as_u64(), n(&c["adjustment"])), (Some(5), "-100000".into()));
+    assert_eq!(vat_box(&f, "9").2, "-100000");
+}
