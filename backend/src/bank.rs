@@ -2133,7 +2133,7 @@ async fn create_expense(
 ) -> AppResult<Json<Value>> {
     let mut t = load_tx(&st, &ctx, id).await?;
     let e = expense_for_line(&st, &ctx, &mut t, data, None).await?;
-    Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json(&e) })))
+    Ok(Json(json!({ "transaction": tx_json(&t), "expense": expenses::to_json_for(&st, &ctx, &e).await? })))
 }
 
 /// Net and VAT from the amount paid: VAT-inclusive for a UAE supplier; reverse charge and imports pay

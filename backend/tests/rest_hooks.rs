@@ -297,3 +297,56 @@ async fn rest_hooks_belong_to_full_scope_tokens() {
         );
     }
 }
+
+/// A REST hook belongs to its token's grant in the hook's company: once the token loses that company (AI switched
+/// off there, the member revoked or asked for a new password), the hook goes with the grant, though the token still
+/// works in its other companies.
+#[tokio::test]
+async fn rest_hooks_stop_with_the_company_grant() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let state = AppState::new(db.clone(), test_config(url.clone()));
+    let app = app(state.clone());
+    let (hook, _) = receiver().await;
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("rhg-{run}@falcon.ae"), "correct horse battery staple").await;
+    let mut company = async || {
+        let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ceo.ok("PUT", &format!("/api/companies/{cid}/ai/enabled"), Some(json!({ "enabled": true, "consent": true })))
+            .await;
+        cid
+    };
+    let (a, b) = (company().await, company().await);
+    let base = format!("/api/companies/{a}");
+    let body = json!({ "name": "Zapier", "scope": "full", "expires_days": 30, "company_ids": [a, b] });
+    let zap = ceo.ok("POST", &format!("{base}/tokens"), Some(body)).await["token"].as_str().unwrap().to_string();
+    let sub = json!({ "target_url": hook, "event": "customer.created" });
+    let (status, created) = bearer(&app, &zap, "POST", &format!("{base}/hooks"), Some(sub)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": false }))).await;
+    assert_eq!(bearer(&app, &zap, "GET", &format!("/api/companies/{b}/customers"), None).await.0, StatusCode::OK);
+    let customer = json!({ "kind": "individual", "name": "Walk-in", "address": { "street": "x", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM webhook_deliveries d JOIN webhook_events e ON e.id = d.event_id WHERE e.company_id = $1::uuid",
+    )
+    .bind(&a)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "no delivery to a hook whose token lost this company");
+    let hooks: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_endpoints WHERE company_id = $1::uuid")
+        .bind(&a)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(hooks, 0, "deleted with the grant");
+}

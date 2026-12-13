@@ -617,6 +617,20 @@ fn customer_row(row: Value) -> AppResult<CustomerData> {
     Ok(d)
 }
 
+/// `reversal` and `corrects` are the server's (`expenses::reverse`), and imported purchases get new ids: a reversed
+/// purchase (out of the books) and a correction still waiting for approval (`waiting`; it would no longer reverse its
+/// original) are left out (`false`), and the rest lose the link.
+fn unlinked(d: &mut ExpenseData, waiting: bool) -> bool {
+    let keep = d.reversal.take().is_none() && !(waiting && d.corrects.is_some());
+    (d.corrects, d.corrects_version) = (None, None);
+    keep
+}
+
+/// The row waits for approval or was rejected, as exported.
+fn waiting(row: &Value) -> bool {
+    row["approval"].as_str().is_some_and(|a| ["pending", "rejected"].contains(&a))
+}
+
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     d.normalize();
@@ -764,6 +778,7 @@ async fn import_expenses(
     // which saves waiting for that lock may hold.
     let mut rows = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
+        let waits = waiting(&row);
         let parsed = match expense_row(row, &filed) {
             Ok((mut d, date)) => {
                 import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await.map(|_| (d, date))
@@ -777,13 +792,10 @@ async fn import_expenses(
             }
             Ok(p) => p,
         };
-        // `reversal` and `corrects` are set by the server only (`expenses::reverse`); a reversed row (as exported) is
-        // out of the books, so it is not imported.
-        if d.reversal.take().is_some() {
+        if !unlinked(&mut d, waits) {
             report.skipped += 1;
             continue;
         }
-        d.corrects = None;
         rows.push((i, d, date));
     }
     // The import checks and inserts under the lock manual entry takes, in one transaction: a purchase typed in at
@@ -1004,7 +1016,8 @@ async fn import_backup(
     // duplicate) included. A row is skipped only for a purchase already here with the same key (pending and
     // rejected ones too), each matched once, so restoring a file twice adds nothing.
     let mut here: HashMap<(String, String, String), usize> = HashMap::new();
-    for e in expenses::load_range_all(&st, &ctx, None, None).await? {
+    // A reversed purchase here is out of the books: a row of the file is not it.
+    for e in expenses::load_range_all(&st, &ctx, None, None).await?.into_iter().filter(|e| e.data.reversal.is_none()) {
         *here.entry(expense_key(&e.data)).or_default() += 1;
     }
     let mut new_expenses = Vec::new();
@@ -1015,15 +1028,23 @@ async fn import_backup(
         }
         // Pending and rejected expenses stay out of the books, as in the backup.
         let approval = row["approval"].as_str().filter(|a| ["pending", "rejected"].contains(a)).map(str::to_string);
-        match expense_row(row, &filed) {
-            Err(e) => report.error("expenses", i, e),
-            Ok((d, date)) => match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
-                Some(n) => {
-                    *n -= 1;
-                    report.skipped += 1;
-                }
-                None => new_expenses.push((d, date, approval)),
-            },
+        let (mut d, date) = match expense_row(row, &filed) {
+            Err(e) => {
+                report.error("expenses", i, e);
+                continue;
+            }
+            Ok(p) => p,
+        };
+        if !unlinked(&mut d, approval.is_some()) {
+            report.skipped += 1;
+            continue;
+        }
+        match here.get_mut(&expense_key(&d)).filter(|n| **n > 0) {
+            Some(n) => {
+                *n -= 1;
+                report.skipped += 1;
+            }
+            None => new_expenses.push((d, date, approval)),
         }
     }
 

@@ -144,6 +144,10 @@ pub struct ExpenseData {
     /// The reversed purchase this one corrects. Set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrects: Option<Uuid>,
+    /// `updated_at` of the version of `corrects` this correction was made from: approving it later reverses only
+    /// that version (`purchasing::decide`). Set by the server only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects_version: Option<String>,
 }
 
 impl Default for ExpenseData {
@@ -186,6 +190,7 @@ impl Default for ExpenseData {
             supplier_id: None,
             reversal: None,
             corrects: None,
+            corrects_version: None,
         }
     }
 }
@@ -283,7 +288,7 @@ impl ExpenseData {
         (d.notes, d.project_id, d.deductibility, d.private_percent, d.connected_person) =
             (None, None, None, Decimal::ZERO, false);
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
-        (d.reversal, d.corrects) = (None, None);
+        (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
         // "1000" and "1000.00" are the same amount.
         for x in [&mut d.net_amount, &mut d.vat_amount, &mut d.recoverable_percent] {
             *x = x.normalize();
@@ -701,7 +706,7 @@ pub async fn insert_tx(
     allow_duplicate: bool,
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ensure_open(st, ctx, &data, None).await?;
-    data.corrects = None; // only `reverse` enters a corrected copy
+    (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     if !allow_duplicate {
@@ -766,6 +771,11 @@ pub fn to_json(e: &StoredExpense) -> Value {
     out(e, false, false)
 }
 
+/// `to_json` with the company's "corrections by adjusting entries only" setting, for a purchase that may be posted.
+pub async fn to_json_for(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Value> {
+    Ok(out(e, false, filings::adjusting_only(&st.db, ctx.id).await?))
+}
+
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
@@ -795,7 +805,7 @@ pub async fn update(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
-    (data.reversal, data.corrects) = (None, e.data.corrects);
+    (data.reversal, data.corrects, data.corrects_version) = (None, e.data.corrects, e.data.corrects_version.clone());
     // Without the client's version, at least nothing written since this request read the expense is lost.
     // Checked by the UPDATE itself, so a locked period is reported as such first.
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
@@ -1046,6 +1056,13 @@ async fn reverse(
         None => None,
     };
     let mut tx = ctx.begin(&st.db).await?;
+    // Under the purchase's row lock, which a correction's submission and approval also take (`reverse_tx`).
+    sqlx::query("SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    ensure_no_pending_correction(&mut tx, &ctx, id).await?;
     let copy = match replacement {
         Some((data, date, approval, allow_duplicate)) => {
             if !allow_duplicate {
@@ -1074,6 +1091,26 @@ async fn reverse(
     let body = json!({ "reversed": out(reversed.as_ref().unwrap_or(&e), false, frozen),
                        "replacement": copy.as_ref().map(|c| out(c, false, frozen)) });
     Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// `409 correction_pending` while a corrected copy of purchase `id` waits for approval: another reversal would leave
+/// it nothing to reverse, the purchase out of the books and the copy waiting for good. Call with `id` locked.
+async fn ensure_no_pending_correction(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let waiting: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'pending'",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (eid, sealed) in waiting {
+        if open_doc::<ExpenseData>(&ctx.dek, "expenses", eid, &sealed)?.corrects == Some(id) {
+            return Err(AppError::conflict(
+                "correction_pending",
+                "A correction of this purchase waits for approval: approve or reject it first",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `409` unless posted purchase `e` can be reversed now; checked again when an approver approves its corrected copy.
@@ -1154,7 +1191,7 @@ async fn corrected(
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
-    (data.reversal, data.corrects) = (None, Some(e.id));
+    (data.reversal, data.corrects, data.corrects_version) = (None, Some(e.id), Some(rfc3339(e.updated_at)));
     ensure_open(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     Ok((data, date, approval, body.allow_duplicate))

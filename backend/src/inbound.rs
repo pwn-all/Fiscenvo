@@ -758,7 +758,7 @@ async fn post_convert(
         None => None,
     };
     let (item, expense) = convert(&st, &ctx, id, opts, po).await?;
-    Ok(Json(json!({ "inbound": item.detail(None), "expense": expenses::to_json(&expense) })))
+    Ok(Json(json!({ "inbound": item.detail(None), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
 async fn dismiss(

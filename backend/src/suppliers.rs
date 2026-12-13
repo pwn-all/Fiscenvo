@@ -503,7 +503,7 @@ async fn relink(
     .await;
     lease.release().await;
     done?;
-    Ok(Json(crate::expenses::to_json(&crate::expenses::load_one(&st, &ctx, id).await?)))
+    Ok(Json(crate::expenses::to_json_for(&st, &ctx, &crate::expenses::load_one(&st, &ctx, id).await?).await?))
 }
 
 #[cfg(test)]

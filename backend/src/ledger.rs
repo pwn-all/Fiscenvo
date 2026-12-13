@@ -1133,11 +1133,17 @@ fn reversed_assets(stored: &[StoredAsset], reversed: &[StoredExpense]) -> Vec<As
     manual.filter_map(|s| manual_asset(s.id, &s.data)).chain(capital).collect()
 }
 
-/// The dates of a capitalised purchase's register entries (acquisition, depreciation, disposal): its reversal posts
-/// on each of them.
+/// The dates of a capitalised purchase's register entries (acquisition, depreciation, disposal) that its reversal
+/// today posts on (`posted_until`).
 pub(crate) async fn register_dates(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Vec<Date>> {
     let register = assets(&load_assets(st, ctx).await?, std::slice::from_ref(e));
-    Ok(changed_dates(register.iter().find(|a| a.id == e.id), None))
+    Ok(posted_until(changed_dates(register.iter().find(|a| a.id == e.id), None), invoices::today()))
+}
+
+/// The dates of a register entry that a reversal on `day` reverses: those up to that day. Later month-ends were not
+/// posted yet and a reversed asset is not depreciated for them (`derive`), so no closed period changes there.
+fn posted_until(dates: Vec<Date>, day: Date) -> Vec<Date> {
+    dates.into_iter().filter(|d| *d <= day).collect()
 }
 
 /// Under "corrections by adjusting entries only" a posted asset keeps its acquisition, depreciation and a recorded
@@ -2361,6 +2367,18 @@ async fn update_asset(
         if now.reversal.is_some() {
             return Err(already_reversed("asset"));
         }
+    } else if let Some(eid) = expense_id {
+        // The overlay of a capitalised purchase: a reversal of the purchase since the read above leaves it as it is.
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                .bind(eid)
+                .bind(ctx.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(AppError::not_found)?;
+        if open_doc::<expenses::ExpenseData>(&ctx.dek, "expenses", eid, &sealed)?.reversal.is_some() {
+            return Err(already_reversed("purchase"));
+        }
     }
     // Under the asset id the register shows (the expense id for a capitalised expense).
     crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, before, &a).await?;
@@ -2404,7 +2422,7 @@ async fn reverse_asset(
             "This asset was capitalised from a purchase: reverse the purchase",
         ));
     }
-    let mut dates = changed_dates(manual_asset(id, &s.data).as_ref(), None);
+    let mut dates = posted_until(changed_dates(manual_asset(id, &s.data).as_ref(), None), invoices::today());
     let replacement = match body.replacement {
         Some(mut r) => {
             if r.paid_from.is_empty() {

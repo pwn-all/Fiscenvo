@@ -262,15 +262,17 @@ reverses**, memo `Reversal: …`. Dated so, purchase, reversal and correction st
 invoice, where input tax is recovered (Decree-Law 8/2017 Art. 55(1)), instead of moving part of it into the
 period of the correction (the reason given above for not posting edits as dated adjustments). The corrected copy is a
 new purchase (checked, numbered against duplicates and sent for approval as any: while it waits, the purchase
-stays in the books, and the approval reverses it; so approvals still apply and nothing is ever out of the books
-twice), keeps the file, and the two
+stays in the books and is not reversed again (`409 correction_pending`), and the approval reverses it, unless the
+purchase changed since the copy was made (`409 correction_outdated`); so approvals still apply and nothing is ever
+out of the books twice), keeps the file, and the two
 link both ways: `reversal: { at, by, replaced_by }` on the original (also in its History) and `corrects` on the
 copy; the audit log has `expense.reversed`. Without `replacement` it is the reversal alone (what a deletion
 was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed
 capital purchase leaves the register; its acquisition, depreciation and disposal stay in the ledger with their
 reversal, up to the day of the reversal (it is not depreciated after it). Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
 entered again ([Journals](#journals)). Every entry of the reversal must be in an open period
-(`409 period_locked`), and so must the capital assets scheme adjustments the reversal takes away; a closed period
+(`409 period_locked`): the entries up to the day of the reversal, which it reverses (later month-ends were not
+posted yet and a reversed asset is not depreciated for them), and so must the capital assets scheme adjustments the reversal takes away; a closed period
 is corrected by an entry dated in an open one.
 
 Not reversed so, and why: a purchase matched to a bank line (`409 reconciled`: reset the line, reverse and
