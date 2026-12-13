@@ -1026,6 +1026,8 @@ pub(crate) struct Payer {
     pub bic: Option<String>,
     pub currency: String,
     pub rate: Decimal,
+    /// Its ledger code.
+    pub code: String,
 }
 
 pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
@@ -1033,7 +1035,7 @@ pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
     if a.card() || a.archived {
         return Err(AppError::field("account_id", "invalid"));
     }
-    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency })
+    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency, code: a.ledger_code })
 }
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
@@ -1649,6 +1651,10 @@ async fn match_locked(
         }
     }
     let links = expanded;
+    // A batch its credit notes cover entirely has nothing a bank line pays (settled when it is sent).
+    if links.is_empty() {
+        return Err(AppError::field("links", "batch_not_payable"));
+    }
     // Each document once: a bill listed twice would be counted twice but paid once.
     if links.iter().map(|l| l.id).collect::<HashSet<_>>().len() != links.len() {
         return Err(AppError::field("links", "duplicate"));
@@ -1704,6 +1710,8 @@ async fn match_locked(
             .flat_map(|x| x.data.links.into_iter().map(|l| l.id))
             .collect();
         let (paid, mut settling, mut ordinary) = (-t.data.amount, Decimal::ZERO, Decimal::ZERO);
+        // Whether any bill is settled: bills and their credit notes may net to zero.
+        let mut settles = false;
         if links.iter().any(|l| l.kind == "claim") {
             // Reimbursing approved expense claims: the line pays exactly what they owe, in AED.
             let mut owed = Decimal::ZERO;
@@ -1766,6 +1774,7 @@ async fn match_locked(
                     crate::filings::ensure_unlocked(&st.db, ctx.id, planned).await?;
                 }
                 settling += owed;
+                settles = true;
             } else if e.data.currency == a.currency && books_on_bank(&e) {
                 let gross = round2(to_supplier(&e.data));
                 ordinary += if e.data.credit_note { -gross } else { gross };
@@ -1802,7 +1811,7 @@ async fn match_locked(
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
         // and the other expenses (less supplier credits) it is matched with that book on the bank, or
         // part of the withdrawal would vanish from the books.
-        if !settling.is_zero() && settling + ordinary != paid {
+        if settles && settling + ordinary != paid {
             return Err(AppError::field("links", "allocations_must_equal_amount"));
         }
     }

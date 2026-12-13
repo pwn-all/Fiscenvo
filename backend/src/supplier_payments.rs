@@ -309,6 +309,9 @@ pub struct Item {
     pub amount: Decimal,
     /// The transfer that pays it: one per supplier account, `{batch number}-{n}`.
     pub end_to_end: String,
+    /// Its payment before a transfer its credit notes cover was settled when the batch was sent (`set_off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned: Option<expenses::Paid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -389,6 +392,31 @@ impl Transfer<'_> {
             .collect();
         numbers.join(", ").chars().take(140).collect()
     }
+}
+
+/// The transfers its credit notes cover (nothing to pay): left out of the bank files, settled when sent.
+fn covered(items: &[Item]) -> HashSet<String> {
+    transfers(items).iter().filter(|t| t.amount.is_zero()).map(|t| t.first().end_to_end.clone()).collect()
+}
+
+/// Settles the bills and credit notes of covered transfers on the day the batch is sent (or paid without being
+/// marked sent), from its account: no bank line ever pays them. Their planned payment is kept for a cancel.
+async fn set_off(st: &AppState, ctx: &CompanyCtx, b: &mut Batch) -> AppResult<()> {
+    let covered = covered(&b.data.items);
+    if covered.is_empty() {
+        return Ok(());
+    }
+    let code = crate::bank::payer(st, ctx, b.account_id).await?.code;
+    let paid = expenses::Paid {
+        at: Some(invoices::today().to_string()),
+        method: Some("bank_transfer".into()),
+        account: Some(code),
+    };
+    for i in b.data.items.iter_mut().filter(|i| covered.contains(&i.end_to_end) && i.planned.is_none()) {
+        i.planned = Some(expenses::Paid::of(&expenses::load_one(st, ctx, i.expense_id).await?.data));
+        expenses::set_paid(st, ctx, i.expense_id, paid.clone(), false).await?;
+    }
+    Ok(())
 }
 
 /// Bills of one supplier account travel as one transfer, in the order they were added.
@@ -594,7 +622,8 @@ pub async fn batch_bills(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: Uui
     if b.account_id != account {
         return Err(AppError::field("links", "wrong_account"));
     }
-    Ok(b.data.items.iter().map(|i| (i.expense_id, i.amount)).collect())
+    let covered = covered(&b.data.items);
+    Ok(b.data.items.iter().filter(|i| !covered.contains(&i.end_to_end)).map(|i| (i.expense_id, i.amount)).collect())
 }
 
 /// After a bank line matched or released bills of these batches: a batch whose bills are all matched is
@@ -606,9 +635,14 @@ pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>
     let linked = crate::bank::linked_expenses(st, ctx).await?;
     for id in ids {
         let mut b = load_batch(st, ctx, *id).await?;
-        let all = b.data.items.iter().all(|i| linked.contains(&i.expense_id));
+        let covered = covered(&b.data.items);
+        let all =
+            b.data.items.iter().filter(|i| !covered.contains(&i.end_to_end)).all(|i| linked.contains(&i.expense_id));
         let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
         if from.contains(&b.status.as_str()) {
+            if all {
+                set_off(st, ctx, &mut b).await?; // paid before it was marked sent
+            }
             if b.data.sent_at.is_none() {
                 b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc())); // the bank paid it: it was sent
             }
@@ -665,6 +699,7 @@ pub fn pain001(number: &str, created: OffsetDateTime, company: &str, d: &Debtor,
         ts.second()
     );
     let ts = transfers(&b.items);
+    let ts: Vec<&Transfer> = ts.iter().filter(|t| !t.amount.is_zero()).collect();
     let (count, sum) = (ts.len(), b.total());
     // Validated when saved; escaped anyway, so no stored value can restructure the bank file.
     let (esc, ccy) = (crate::pint_ae::esc, crate::pint_ae::esc(&b.currency));
@@ -709,7 +744,7 @@ pub fn csv_file(layout: &CsvLayout, number: &str, company: &str, d: &Debtor, b: 
         out += &layout.columns.iter().map(|c| cell(&c.header)).collect::<Vec<_>>().join(sep);
         out += "\r\n";
     }
-    for t in transfers(&b.items) {
+    for t in transfers(&b.items).iter().filter(|t| !t.amount.is_zero()) {
         let i = t.first();
         let numbers: Vec<&str> = t.items.iter().filter_map(|i| i.bill_number.as_deref()).collect();
         let row: Vec<String> = layout
@@ -890,19 +925,20 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             bill_date: b.e.data.date.clone(),
             amount: b.amount,
             end_to_end: format!("{number_hint}-{t}"),
+            planned: None,
         });
     }
     e.finish()?;
-    // Open credit notes of these suppliers, oldest first, set against their bills while a transfer is left to pay.
-    // shortcut: whole notes only, so a note larger than what is left waits for a later batch; part-apply notes
-    // when bills carry their own payments.
+    // Open credit notes of these suppliers, oldest first, set against their bills up to their total (a transfer
+    // they cover pays nothing: `set_off`). shortcut: whole notes only, so a note larger than what is left waits
+    // for a later batch; part-apply notes when bills carry their own payments.
     let mut left: HashMap<Uuid, Decimal> = HashMap::new();
     for i in &items {
         *left.entry(i.supplier_id.expect("a profile")).or_default() += i.amount;
     }
     for (c, p) in open_credits(st, ctx, &profiles).await? {
         let amount = payable(&c);
-        let fits = |rest: &&mut Decimal| c.data.currency == a.currency && amount > Decimal::ZERO && **rest > amount;
+        let fits = |rest: &&mut Decimal| c.data.currency == a.currency && amount > Decimal::ZERO && **rest >= amount;
         let Some(rest) = left.get_mut(&p).filter(fits) else { continue };
         *rest -= amount;
         booked_aed -= round2(amount * c.data.fx());
@@ -1078,6 +1114,9 @@ async fn file(
     if b.status == "approved" {
         unchanged(&st, &ctx, &b).await?;
     }
+    if b.data.total().is_zero() {
+        return Err(AppError::conflict("nothing_to_pay", "Its credit notes cover every bill: mark it sent, no file"));
+    }
     let d = debtor(&st, &ctx, &b).await?;
     let company = ctx.profile(&st.db).await?;
     let company = company.legal_name.clone();
@@ -1096,7 +1135,8 @@ async fn file(
     Ok(res)
 }
 
-/// The file went to the bank: its bills show "payment in progress" until the bank line is matched.
+/// The file went to the bank: its bills show "payment in progress" until the bank line is matched; those of
+/// transfers their credit notes cover are settled now (`set_off`).
 async fn mark_sent(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1108,8 +1148,16 @@ async fn mark_sent(
         unchanged(&st, &ctx, &b).await?;
     }
     b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    if b.status == "approved" {
+        set_off(&st, &ctx, &mut b).await?;
+    }
     transition(&st, &ctx, &mut b, &["approved"], "sent").await?;
     ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id })).await;
+    if !covered(&b.data.items).is_empty() {
+        // Covered transfers alone leave nothing for a bank line: the batch is paid now.
+        settle_batches(&st, &ctx, &HashSet::from([id])).await?;
+        b = load_batch(&st, &ctx, id).await?;
+    }
     crate::rules::emit(&st, ctx.id, "payment_batch", id, "sent", &[], &[]).await;
     touch_portals(&st, &ctx, &b).await;
     let names = account_names(&st, &ctx).await?;
@@ -1140,7 +1188,14 @@ async fn cancel(
                 "A bank line paid bills of this batch; undo that match first",
             ));
         }
-        transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await
+        transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
+        // Covered transfers settled when it was sent go back to their planned payment.
+        for i in &b.data.items {
+            if let Some(p) = &i.planned {
+                expenses::set_paid(&st, &ctx, i.expense_id, p.clone(), true).await?;
+            }
+        }
+        Ok(())
     }
     .await;
     for lease in held {
@@ -1230,7 +1285,8 @@ async fn email(
     let seller = ctx.profile(&st.db).await?;
     let company = seller.display_name().to_string();
     let (mut sent, mut skipped, mut failed) = (0, 0, 0);
-    for t in transfers(&b.data.items) {
+    // A transfer its credit notes cover sends no money.
+    for t in transfers(&b.data.items).into_iter().filter(|t| !t.amount.is_zero()) {
         let Some(to) = t.first().email.clone() else {
             skipped += 1;
             continue;

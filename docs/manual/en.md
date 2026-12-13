@@ -820,8 +820,9 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
 3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
    batch. Open credit notes of those suppliers (entered with **Paid later**, or self-billed credit notes of
-   purchases still to be paid) are set against their bills, oldest first, as long as something is left to pay:
-   the batch lists them as negative lines and pays the rest.
+   purchases still to be paid) are set against their bills, oldest first, up to what they owe: the batch lists
+   them as negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer:
+   they are settled against each other when you mark the batch sent.
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
