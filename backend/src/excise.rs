@@ -928,7 +928,10 @@ pub fn deductible_negative(fig: &Value) -> bool {
 }
 
 /// The return as a table (CSV, XLSX or PDF): the EX200 boxes, then every declaration line.
-pub async fn export_table(format: &str, name: &str, period: &Period, figures: &Value) -> AppResult<Response> {
+pub const RETURN_TITLE: &str = "Excise Tax Return (EX200)";
+
+/// The EX200 return and its declarations as a table: `(notes, header, rows)`, exported sealed (`return_file::table`).
+pub fn return_table(period: &Period, figures: &Value) -> (Vec<String>, Vec<String>, Vec<Vec<String>>) {
     let t = |v: &Value| match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
@@ -1001,7 +1004,7 @@ pub async fn export_table(format: &str, name: &str, period: &Period, figures: &V
     .map(String::from)
     .to_vec();
     let notes = vec![format!("Tax period {} – {}", period.start, period.end), format!("Due {}", period.due)];
-    crate::io::table(format, name, "Excise Tax Return (EX200)", notes, header, rows).await
+    (notes, header, rows)
 }
 
 /// EX200 row labels as EmaraTax shows them.

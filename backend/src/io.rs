@@ -758,23 +758,11 @@ async fn import_expenses(
     too_many(req.rows.len())?;
     let filed = filings::filed_vat_periods(&st.db, ctx.id).await?;
     let rules = purchasing::settings(&st, &ctx).await?;
-    // Pending and rejected expenses count too: importing a file twice before approval adds nothing.
-    // shortcut: checked against the purchases read here, not under manual entry's `expense_documents` lock, so the
-    // same document saved by hand during an import can slip through; re-check in the insert transaction if it matters.
-    // A reversed purchase is out of the books: its document can be entered again.
-    let existing: Vec<_> = expenses::load_range_all(&st, &ctx, None, None)
-        .await?
-        .into_iter()
-        .filter(|e| e.data.reversal.is_none())
-        .collect();
-    let mut documents = Documents::default();
-    for e in &existing {
-        documents.add(&e.data, json!({ "date": e.data.date }));
-    }
-    let mut seen: HashSet<(String, String, String)> = existing.iter().map(|e| expense_key(&e.data)).collect();
     let defs = crate::custom_fields::load(&st, &ctx).await?;
     let mut report = Report::default();
-    let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
+    // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
+    // which saves waiting for that lock may hold.
+    let mut rows = Vec::new();
     for (i, row) in req.rows.into_iter().enumerate() {
         let parsed = match expense_row(row, &filed) {
             Ok((mut d, date)) => {
@@ -796,6 +784,26 @@ async fn import_expenses(
             continue;
         }
         d.corrects = None;
+        rows.push((i, d, date));
+    }
+    // The import checks and inserts under the lock manual entry takes, in one transaction: a purchase typed in at
+    // the same moment either is seen here or sees these rows. The lock ends with the transaction, on every path.
+    // A preview only reads.
+    let mut tx = if req.dry_run { None } else { Some(ctx.begin(&st.db).await?) };
+    let existing = match tx.as_deref_mut() {
+        Some(tx) => expenses::documents_locked(tx, &ctx).await?,
+        None => expenses::load_range_all(&st, &ctx, None, None).await?,
+    };
+    // Pending and rejected expenses count too: importing a file twice before approval adds nothing. A reversed
+    // purchase is out of the books: its document can be entered again.
+    let existing: Vec<_> = existing.into_iter().filter(|e| e.data.reversal.is_none()).collect();
+    let mut documents = Documents::default();
+    for e in &existing {
+        documents.add(&e.data, json!({ "date": e.data.date }));
+    }
+    let mut seen: HashSet<(String, String, String)> = existing.iter().map(|e| expense_key(&e.data)).collect();
+    let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
+    for (i, d, date) in rows {
         if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
             // As in manual entry: the same supplier document on any date waits for the user's confirmation.
             let earlier = documents.find(&d).cloned();
@@ -814,8 +822,7 @@ async fn import_expenses(
         let pending = purchasing::needs_approval(&rules, ctx.role, d.totals().total_aed);
         valid.push((d, date, pending.then(|| "pending".to_string())));
     }
-    if !req.dry_run && !valid.is_empty() {
-        let mut tx = ctx.begin(&st.db).await?;
+    if let Some(mut tx) = tx.filter(|_| !valid.is_empty()) {
         insert_expenses(&ctx, &valid, Some(ctx.auth.user_id), &mut tx).await?;
         tx.commit().await?;
         ctx.audit(&st.db, "data.imported", json!({ "expenses": valid.len() })).await;
@@ -1099,42 +1106,43 @@ pub async fn table(
     rows: Vec<Vec<String>>,
 ) -> AppResult<Response> {
     let (mime, body) = match format {
-        "csv" => {
-            let head: Vec<&str> = header.iter().map(String::as_str).collect();
-            let text = csv(&head, rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()));
-            ("text/csv; charset=utf-8", text.into_bytes())
-        }
-        "xlsx" => {
-            // A column is numeric when every filled cell is a decimal.
-            let numeric = (0..header.len())
-                .map(|c| {
-                    rows.iter()
-                        .filter_map(|r| r.get(c))
-                        .filter(|v| !v.is_empty())
-                        .all(|v| v.parse::<rust_decimal::Decimal>().is_ok())
-                })
-                .collect();
-            let sheet = Sheet { title: title.into(), note: notes.join(" · "), header, numeric, rows, strong: vec![] };
-            (XLSX_TYPE, xlsx(&[sheet]))
-        }
-        "pdf" => {
-            let title = title.to_string();
-            let pdf = tokio::task::spawn_blocking(move || crate::pdf::table(&title, &notes, &header, &rows))
-                .await
-                .map_err(|e| AppError::internal(e.to_string()))?
-                .map_err(AppError::internal)?;
-            ("application/pdf", pdf)
-        }
+        "csv" => ("text/csv; charset=utf-8", table_csv(&header, &rows).into_bytes()),
+        "xlsx" => (XLSX_TYPE, xlsx(&[table_sheet(title, notes, header, rows)])),
+        "pdf" => ("application/pdf", table_pdf(title, notes, header, rows).await?),
         _ => return Err(AppError::field("format", "invalid")),
     };
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime.to_string()),
-            (header::CONTENT_DISPOSITION, attachment(&format!("{name}.{format}"))),
-        ],
-        body,
-    )
-        .into_response())
+    Ok(download(mime, format!("{name}.{format}"), body))
+}
+
+pub(crate) fn table_csv(header: &[String], rows: &[Vec<String>]) -> String {
+    csv(header, rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()))
+}
+
+/// The worksheet of a table: a column is numeric when every filled cell is a decimal.
+pub(crate) fn table_sheet(title: &str, notes: Vec<String>, header: Vec<String>, rows: Vec<Vec<String>>) -> Sheet {
+    let numeric = (0..header.len())
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .filter(|v| !v.is_empty())
+                .all(|v| v.parse::<rust_decimal::Decimal>().is_ok())
+        })
+        .collect();
+    Sheet { title: title.into(), note: notes.join(" · "), header, numeric, rows, strong: vec![] }
+}
+
+/// The table as a PDF, rendered off the async threads.
+pub(crate) async fn table_pdf(
+    title: &str,
+    notes: Vec<String>,
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+) -> AppResult<Vec<u8>> {
+    let title = title.to_string();
+    tokio::task::spawn_blocking(move || crate::pdf::table(&title, &notes, &header, &rows))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .map_err(AppError::internal)
 }
 
 #[cfg(test)]

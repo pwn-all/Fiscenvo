@@ -286,7 +286,7 @@ income, 2% (6k) is taxed at 9% = AED 540 from the first dirham.
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded" }[] }` → `Profile` |
 | GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
 | PUT | `/api/companies/:cid/filings/ct/:start/classification` | accountant, open return | `{ qfzp?: { <doc id>: class \| null }, tp?: { <doc id>: type \| null }, tp_manual?: Manual[] }`; `null` takes the document's choice back |
-| GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file |
+| GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods, members[], result, conditions[], mismatches[], no_trn[] }` or the file |
 

@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
 use axum::{Json, Router, routing::get, routing::post};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -1766,8 +1766,9 @@ async fn export_tp(
         "Thresholds: FTA guide CTGTXR1 (Nov 2024) §9.3 and §16. TP method, arm's length and market values are for your adviser.".into(),
     ];
     let format = q.format.as_deref().unwrap_or("csv");
-    let res =
-        crate::io::table(format, &format!("TP-disclosure-{}-{}", p.start, p.end), &title, notes, header, rows).await?;
+    let key = crate::return_file::key(&st.db).await?;
+    let name = format!("TP-disclosure-{}-{}", p.start, p.end);
+    let res = crate::return_file::table(&key, format, &name, &title, notes, header, rows).await?;
     ctx.audit(
         &st.db,
         "filing.exported",
@@ -1854,6 +1855,9 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
         "approved": rendered["approved"],
         "figures": figures,
     });
+    if let Some(n) = &st.cfg.fta_vendor_name {
+        doc["vendor_name"] = json!(n);
+    }
     if let Some(r) = &st.cfg.fta_registration {
         doc["vendor_fta_registration"] = json!(r);
     }
@@ -1893,23 +1897,16 @@ async fn export(
     let doc = export_json(&st, &ctx, &f).await?;
     let name = format!("{}-{}-{}", form_name(&kind), p.start, p.end);
     ctx.audit(&st.db, "filing.exported", json!({ "kind": kind, "period_start": start })).await;
+    let file = |mime: &str, ext: &str, body: Vec<u8>| crate::io::download(mime, format!("{name}.{ext}"), body);
+    // Every return file carries the server's seal (return_file.rs, RD section 5).
+    let key = crate::return_file::key(&st.db).await?;
+    use crate::return_file as rf;
     if kind == "excise" && q.format.as_deref().is_some_and(|x| x != "json") {
-        return excise::export_table(q.format.as_deref().unwrap_or_default(), &name, &p, &doc["figures"]).await;
+        let (notes, header, rows) = excise::return_table(&p, &doc["figures"]);
+        let format = q.format.as_deref().unwrap_or_default();
+        return rf::table(&key, format, &name, excise::RETURN_TITLE, notes, header, rows).await;
     }
-    let file = |mime: &str, ext: &str, body: Vec<u8>| {
-        (
-            [
-                (header::CONTENT_TYPE, mime.to_string()),
-                (header::CONTENT_DISPOSITION, crate::io::attachment(&format!("{name}.{ext}"))),
-            ],
-            body,
-        )
-            .into_response()
-    };
     if kind == "vat" {
-        // Every VAT return file carries the server's seal (return_file.rs, RD section 5).
-        let key = crate::return_file::key(&st.db).await?;
-        use crate::return_file as rf;
         return Ok(match q.format.as_deref() {
             Some("xlsx") => file(crate::io::XLSX_TYPE, "xlsx", rf::xlsx_file(&key, &doc)),
             Some("xml") => file(rf::XML_TYPE, "xml", rf::xml(&key, &doc).into_bytes()),
@@ -1928,9 +1925,9 @@ async fn export(
                 out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(v));
             }
         }
-        return Ok(file("text/csv; charset=utf-8", "csv", out.into_bytes()));
+        return Ok(file("text/csv; charset=utf-8", "csv", rf::seal_csv(&key, out).into_bytes()));
     }
-    Ok(file("application/json", "json", serde_json::to_string_pretty(&doc).expect("serialises").into_bytes()))
+    Ok(file("application/json", "json", rf::json(&key, doc).into_bytes()))
 }
 
 /// Sends the approved figures to an FTA-approved tax integrator through the vendor-neutral bridge.

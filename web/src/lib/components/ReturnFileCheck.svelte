@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Tells whether a VAT return file is still exactly as it was exported (its seal, docs/TAX-FILING.md "Return files").
+	// Tells whether a return file (VAT, Excise, Corporate Tax) is still exactly as it was exported (its seal, docs/TAX-FILING.md "Return files").
 	import { post } from '#lib/api.ts';
 	import { dataUrl } from '#lib/crm.ts';
 	import { toastError } from '#lib/state.svelte.ts';
@@ -38,7 +38,7 @@
 	<div class="row">
 		<label class="btn" aria-disabled={busy}>
 			<Icon name="upload" size={18} />{t('rf.pick')}
-			<input class="sr-only" type="file" accept=".json,.csv,.xlsx,.xml" onchange={pick} disabled={busy} />
+			<input class="sr-only" type="file" accept=".json,.csv,.xlsx,.xml,.pdf" onchange={pick} disabled={busy} />
 		</label>
 		{#if result}<span class="small">{result.name}</span>{/if}
 	</div>

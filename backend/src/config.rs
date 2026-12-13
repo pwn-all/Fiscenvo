@@ -75,6 +75,8 @@ pub struct Config {
     /// `FTA_VENDOR_REGISTRATION`: the number the FTA gives the software vendor at certification, written into every
     /// VAT return file when set (docs/TAX-FILING.md "Return files").
     pub fta_registration: Option<String>,
+    /// `FTA_VENDOR_NAME`: the software vendor's company name, written next to the registration number when set.
+    pub fta_vendor_name: Option<String>,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -156,6 +158,10 @@ impl Config {
             local: None,
             fx: crate::fx::FxConfig::from_env(),
             fta_registration: std::env::var("FTA_VENDOR_REGISTRATION")
+                .ok()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty()),
+            fta_vendor_name: std::env::var("FTA_VENDOR_NAME")
                 .ok()
                 .map(|r| r.trim().to_string())
                 .filter(|r| !r.is_empty()),
@@ -319,6 +325,7 @@ pub(crate) mod tests {
             local: None,
             fx: Default::default(),
             fta_registration: None,
+            fta_vendor_name: None,
         }
     }
 
