@@ -264,7 +264,8 @@ simultaneous data editing)?"**
 - **Answer: Yes.** Every FAF is read back against RD Appendix 5 (markers, number of fields, data types and
   lengths, footer totals and counts) and reconciled with the VAT return and the trial balance. Problems
   are listed in red by file line and FTA field, the page tells the user not to send the file, and the
-  audit entry of the download records `ok: false`.
+  audit entry of the download records `ok: false`. The VAT return also warns when corrections of an earlier return
+  change its payable tax by more than AED 10,000 (a voluntary disclosure is needed instead).
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
   Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`),
   test `backend/tests/fta_faf.rs`.
@@ -408,6 +409,10 @@ decimals, per line for display and per tax category on each document for the VAT
 reported (`backend/src/calc.rs`, unit tested). The FAF spreads each document's category rounding over
 its lines so that the lines add up to the return exactly ([FAF.md → Supply listing](../FAF.md#3-supply-listing)).
 
+**Excise rounding.** Excise per unit is rounded to four decimals half away from zero, then the total to the fils
+(simple arithmetic rules), except movements of excise returns approved before migration 0097, which keep
+their earlier rounding so filed months do not change ([EXCISE.md](../EXCISE.md)).
+
 ## Gaps
 
 Shortfalls against the checklist, the test cases and the RD, as of 12 December 2026. Each needs a
@@ -422,6 +427,7 @@ the numbers used elsewhere stay valid.
    (the FTA has not published the scheme or credential format); the registration number is assigned only at
    certification. The RD's return layout (Appendix 8) is the 2017 ITAS form; Fiscenvo follows the current
    EmaraTax VAT 201 numbering, where boxes 2 and 7 mean other things than on the 2017 form.
+   The VAT and Excise FAF are sealed too, by a `.seal` file kept beside them.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
    FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says

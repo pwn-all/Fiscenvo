@@ -55,11 +55,11 @@ file is named, and the FAF codes are in `faf.rs` `supply_code` and `purchase_cod
 | Supplies subject to the reverse charge (outputs): "Net outputs, output tax including credit notes thereof, imported goods and services from foreign suppliers" (`RC`) | 3, and 6 for goods through customs (as Appendix 8 box 2 says) | `reverse_charge` purchases (imported services, domestic reverse-charge purchases): full net and VAT in 3. `import_goods` + `reverse_charge`: 6. Supplier credit notes are negative. (`RC`) | `:410`, `:415` | `fta_faf.rs` (3, 6); `vat_recovery.rs` `imported_goods_by_customs_treatment` | Yes |
 | Zero rated supplies: "Net outputs and credit notes thereof, Zero rated sales in UAE" (`ZR`) | 4 | `Z` lines, exports included (`ZR`) | `:392` | `fta_faf.rs` (4) | Yes |
 | Supplies to registered customers in other GCC implementing states (`IG`) | None | `Z` export in box 4 (`ZR`); `IG` is not used | `:392` | `fta_faf.rs` (Saudi export in 4) | N/A |
-| Exempt supplies: "Net outputs and credit notes thereof" (`EX`) | 5 | `E` lines (`EX`) | `:393` | `fta_faf.rs` (5) | Yes, for invoices only (D4) |
-| Amendments or corrections to output figures, tax not above AED 10,000 (`OA`) | Box amounts, or the adjustment column of 1a–1g | No `OA` code. Increases: a credit or debit note or an invoice dated in the open period lands in its box. Reductions (bad debt relief and similar): the 1a–1g adjustment column, which refuses positive values. No warning above AED 10,000. | `:216`, `:1453` | `phase2.rs` (adjustments, lines 177–192) | Partly |
+| Exempt supplies: "Net outputs and credit notes thereof" (`EX`) | 5 | `E` lines and bank-line income treated as exempt (`EX`) | `filings.rs` | `fta_faf.rs` (5), `fta_gaps.rs` `income_from_bank_lines_reaches_the_return` | Yes |
+| Amendments or corrections to output figures, tax not above AED 10,000 (`OA`) | Amount and VAT columns of 1a–1g, 3, 4, 5, 6 | Corrections of earlier returns reported on the return (`corrections`), FAF `OA`; warning `correction_needs_voluntary_disclosure` above AED 10,000 of payable tax per period (Tax Procedures Executive Regulation Art. 10). The 1a–1g adjustment column stays negative-only (FTA VAT User Guide, Returns, 2021) | `filings.rs` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal` | Yes |
 | Standard rated purchase: "Net inputs, input tax including credit notes thereof, including domestic purchase and other purchases for which VAT has been paid" (`SR`) | 9 | `standard` with recoverable VAT, and `import_goods` + `paid_at_customs`: recoverable share in 9. Blocked or exempt-use VAT is left out. Residual VAT is recovered at the period's percentage. `margin_goods`: amount only (VATGPM1 6.3). (`SR`) | `:407`, `:421`, `:430`; `recovery.rs` `boxes` | `fta_faf.rs` (9); `vat_recovery.rs` | Yes (VAT paid in GCC states: N/A) |
 | Supplies subject to the reverse charge (inputs): "Net inputs, input tax including credit notes thereof ... including imports of goods and services" (`RC`) | 10 | Recoverable share of 3 and 6, with residual at the period's percentage (`RC`) | `:410`–`:419`, `:430` | `fta_faf.rs` (10); `vat_recovery.rs` | Yes |
-| Amendments or corrections to input figures, not above AED 10,000 (`IA`) | Adjustment column of 9 and 10 | No `IA` code. User adjustment of 9 and 10 (any sign), or supplier credit and debit notes dated in the open period. Box 9's column also gets the partial-exemption wash-up and the capital assets scheme. | `:463`, `:464` | `phase2.rs`; `vat_recovery.rs` `annual_adjustment_in_the_first_return_of_the_next_tax_year` | Partly |
+| Amendments or corrections to input figures, not above AED 10,000 (`IA`) | Amount and VAT columns of 9 and 10 | Corrections of earlier returns (`corrections`), FAF `IA`, with the same AED 10,000 warning | `filings.rs` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal` | Yes |
 
 Not reported, on purpose: `O` lines (`OS`); `zero`, `exempt` and `out_of_scope` purchases, and imports under a
 customs suspension (`OS`, until released: TAX-FILING.md "Imported goods"); documents billed as a disclosed agent
@@ -73,11 +73,11 @@ or brought over at a cut-over (`in_returns`, `:280`); purchases waiting for appr
 | D1 | Medium | **Sale of a fixed asset recorded in the register lands in no box.** The disposal books its proceeds to the bank and to gain or loss, with no VAT. A taxable sale of a business asset therefore has no output tax unless an invoice is also issued, and an invoice issued as well counts the income and the bank twice. Nothing in the form or the manual says which to do. | `ledger.rs:912`–`921`, `:948`–`962`; `web/src/lib/components/ledger/FixedAssets.svelte:201`. The VAT return reads only invoices (`filings.rs:378`). |
 | D2 | Fixed | *Fixed 13 December 2026.* Each invoice records the emirate of the establishment making the supply (Executive Regulation Art. 72(2)). It is set on issue from its stock location's emirate, else the company's, can be chosen in the editor when establishments span several emirates, and is copied to credit and debit notes. Boxes 1a–1g and the VAT summary split by it; invoices issued earlier count in the company's emirate. The FAF has no column for it. `invoices.rs` (issue), `filings.rs` `emirate_box`; test `fta_gaps.rs` `standard_rated_supplies_go_in_the_emirate_of_the_establishment`. |
 | D3 | Open | **Domestic reverse-charge supplies made (`AE`) are in no box.** The return shows them only as the check `domestic_reverse_charge_sales`, while the FAF lists them as `RC`. The RD predates domestic reverse charge, and FTA guidance on the supplier's box is not settled (TAX-FILING.md). | `filings.rs:394`, `:544`; `faf.rs:66` |
-| D4 | Low | **Boxes 1–5 read invoices only.** Income booked straight from a bank line (`other_income`, e.g. deposit interest, an exempt financial service) or by a journal never reaches box 5, and VAT posted by a journal to 2100/1300 never reaches the return. Nothing compares the 2100/1300 balances with the return. | `bank.rs:2208`; `filings.rs:301` (`inputs`) |
-| D5 | Low | **Excise per-unit rounding is banker's rounding** (`round_dp` = midpoint to even), while VAT rounds half away from zero (`calc.rs:16`). The RD asks for "simple arithmetic rules" (Appendix 2). Example: 0.355 l × AED 0.79 = 0.28045 gives 0.2804, not 0.2805. Changing it would alter derived figures of filed months, and the FTA's own method is not published, so this was not changed. | `excise.rs:258`, `:260` |
+| D4 | Fixed | *Fixed 13 December 2026.* Bank-line income carries a VAT treatment (box 5 exempt by default, 4 zero-rated, or none) and is in the FAF and the supplies-based recovery ratio; manual journals on the VAT accounts 1300/2100 are refused. Left: income booked by a manual journal to an income account reaches no box. |
+| D5 | Fixed | *Fixed 13 December 2026.* Excise per unit rounds half away from zero, like VAT; movements up to each company's last approved excise return keep the earlier rounding so filed months do not move (migration 0097). |
 | D6 | Fixed | *Fixed 13 December 2026.* Decree-Law Art. 63 and FTA VATG001 §12.4: a credit note reduces output tax in the period of the adjustment (its issue), and input tax in the period received. Credit notes no longer keep a date of supply; filed periods keep their snapshots, and older credit notes keep the period they were reported in. A received e-credit note dated in a filed period is recorded on its receipt date. Test `fta_gaps.rs` `credit_notes_count_in_the_period_they_are_issued`. |
 
-D2 and D6 are fixed; D1, D4 and D5 are being fixed in the same release (see their rows when merged).
+D2, D4, D5 and D6 are fixed; D1 is being fixed in the same release.
 
 ## 2. Excise Tax return (Appendix 8, second part)
 
@@ -144,14 +144,14 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 | Stock file: product code, excise rate applied | Yes | `ProductCode`, `ExciseRate` |
 | Stock movement: transaction type, details, date, tax payment date, duty status, adjustments, physical location | Yes | Stock file (FAF.md "Excise Tax FAF") |
 | Stock movement: transfer licence reference | Partly | `TransferID` is Fiscenvo's transfer number; no FTA licence reference is recorded |
-| Excise rounding statement | Partly | EXCISE.md "Rates" (four decimals per unit, then to the fils). The method is banker's rounding (D5), and checklist.md has no excise statement. |
+| Excise rounding statement | Yes | Half away from zero, four decimals per unit, then to the fils ([EXCISE.md](../EXCISE.md) "Rates"); movements of excise returns approved before migration 0097 keep their earlier rounding |
 
 Tests: `backend/tests/excise.rs`, `backend/tests/faf.rs`.
 
 ## 5. Tax codes (Appendices 3 and 4)
 
 See checklist 2.5 and 2.6. Fiscenvo uses `SR`, `ZR`, `EX` and `RC` and the excise codes `T` and `D`, and adds
-`OS`, `S` and `P`. It does not use `IG` (N/A), `OA` or `IA` (corrections go through documents and adjustment
+`OS`, `S` and `P`. It uses `OA` and `IA` for corrections of earlier returns, and not `IG` (N/A) (other corrections go through documents and adjustment
 columns, section 1.2).
 
 ## 6. Sections 3 to 5, sentence by sentence
@@ -183,7 +183,7 @@ answer covers it.
 | 3.1.3 | "flexibility to select the time-period that the FAF is required to span over" | Yes | Any `from`–`to`, up to five years per file ([FAF.md → API](../FAF.md#api)) | None |
 | 3.1.3 | "pure collection of data in the comma separated values (csv) file format"; "should not be an image file" | Yes | [FAF.md → Format](../FAF.md#format) | 2.3 |
 | 3.1.3 | "broken down by ... invoices, credit notes etc." | Yes | Listings per document line; GL source types | 2.3 |
-| 3.1.3 | "The taxpayer should not be able to modify any value in the FAF." | Partly | Values come only from the books, and nothing in the app edits them. The downloaded CSV is not sealed, unlike the VAT return files, and Appendix 5 has no field for a seal. | None |
+| 3.1.3 | "The taxpayer should not be able to modify any value in the FAF." | Yes | Values come only from the books; the VAT and Excise FAF are sealed by a detached `.seal` file, and **Tax → Check a return file** detects any change ([FAF.md](../FAF.md) "Seal") |
 | 3.1.3 | "create the FAF at different stages, e.g. when a transaction is recorded, or when data is archived" | Partly | On demand for any period at any time; not written automatically with a backup or archive | None |
 | 3.1.3 | "generated from data residing in either a single source or multiple sources" | Partly | One database fed by every module, imports, connectors and migration ([MIGRATION.md](../MIGRATION.md)); another system's data must be imported first | None |
 | 3.1.3 | FAF does not remove the duty to keep records | N/A | The taxpayer's duty; source files are kept (manual §12) | – |
