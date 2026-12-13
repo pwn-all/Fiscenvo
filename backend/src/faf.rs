@@ -528,7 +528,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         "supplies": { "lines": s_count, "net": round2(s_net), "vat": round2(s_vat),
                       "reported_net": round2(reported_net), "reported_vat": round2(reported_vat),
                       "return_net": round2(return_net), "return_vat": round2(return_vat), "ok": supplies_ok },
-        "purchases": { "lines": expenses.len(), "net": round2(p_net), "vat": round2(p_vat),
+        "purchases": { "lines": p_count, "net": round2(p_net), "vat": round2(p_vat),
                        "recoverable_vat": round2(p_recoverable), "return_recoverable_vat": round2(return_recoverable),
                        "ok": purchases_ok },
         "ledger": ledger,
