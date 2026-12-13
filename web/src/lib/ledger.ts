@@ -112,6 +112,10 @@ export type CapitalScheme = {
 	initial_percent?: string | null;
 	uses: { year: number; attribution: 'taxable' | 'exempt' | 'residual' }[];
 	disposal?: 'taxable' | 'exempt' | 'non_business' | null;
+	/** The day it went with a transfer of the business (Art. 58(13)). */
+	transferred?: string | null;
+	/** Received with a business: the year of the scheme its first tax year is. */
+	continues?: number | null;
 };
 
 /** Account name in the current language: default accounts are translated, custom ones kept. */

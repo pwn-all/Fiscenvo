@@ -38,7 +38,7 @@
 	});
 
 	// Add / edit ------------------------------------------------------------------------------
-	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string };
+	type Form = { name: string; acquired: string; cost: string; residual: string; useful_life_months: string; paid_from: string; disposed: boolean; disposed_on: string; proceeds: string; notes: string; cas: boolean; building: boolean; first_use: string; input_tax: string; initial_percent: string; uses: CapitalScheme['uses']; disposal: string; transferred: string; continues: string };
 	let open = $state(false);
 	let editing = $state<FixedAsset | null>(null);
 	let f = $state<Form>(blank());
@@ -48,7 +48,7 @@
 		return { name: '', acquired: today(), cost: '', residual: '0', useful_life_months: '36', paid_from: '1010', disposed: false, disposed_on: today(), proceeds: '0', notes: '', ...scheme(null) };
 	}
 	function scheme(c: CapitalScheme | null | undefined) {
-		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '' };
+		return { cas: !!c, building: !!c?.building, first_use: c?.first_use ?? '', input_tax: c?.input_tax ?? '', initial_percent: c?.initial_percent ?? '', uses: (c?.uses ?? []).map((u) => ({ ...u })), disposal: c?.disposal ?? '', transferred: c?.transferred ?? '', continues: c?.continues ? String(c.continues) : '' };
 	}
 	let correcting = $state(false);
 	const frozen = $derived(adjusting && !!editing && !correcting);
@@ -100,7 +100,9 @@
 						input_tax: f.input_tax || null,
 						initial_percent: f.initial_percent || null,
 						uses: f.uses.filter((u) => u.year <= intervals),
-						disposal: f.disposed ? f.disposal || null : null
+						disposal: f.disposed ? f.disposal || null : null,
+						transferred: f.transferred || null,
+						continues: f.continues ? Number(f.continues) : null
 					}
 				: null
 		};
@@ -218,7 +220,11 @@
 					</div>
 				{/each}
 				<div><button type="button" class="btn" onclick={() => f.uses.push({ year: 2, attribution: 'exempt' })}><Icon name="plus" size={18} />{t('vr.cas.add_use')}</button></div>
-				{#if f.disposed}
+				<div class="grid c2">
+					<Field id="fa-transferred" label={t('vr.cas.transferred')} type="date" bind:value={f.transferred} optional hint={t('vr.cas.transferred_hint')} error={errors['capital_scheme.transferred']} />
+					<Field id="fa-continues" label={t('vr.cas.continues')} bind:value={f.continues} options={[{ value: '', label: '—' }, ...Array.from({ length: intervals - 1 }, (_, k) => ({ value: String(k + 2), label: String(k + 2) }))]} hint={t('vr.cas.continues_hint')} error={errors['capital_scheme.continues']} />
+				</div>
+				{#if f.disposed && !f.transferred}
 					<Field id="fa-disposal" label={t('vr.cas.disposal')} bind:value={f.disposal} options={[{ value: '', label: '—' }, ...(['taxable', 'exempt', 'non_business'] as const).map((v) => ({ value: v, label: t(`vr.cas.disposal.${v}`) }))]} error={errors['capital_scheme.disposal']} />
 				{/if}
 			{:else if casCandidate}

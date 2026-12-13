@@ -1147,6 +1147,8 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
     // Under the capital assets scheme a change of use and the first disposal's treatment record what happens next
     // (Executive Regulation Art. 58(6), (12)), not a correction; the period locks still guard them.
     let treated = recorded && before.capital_scheme.as_ref().is_some_and(|c| c.disposal.is_some());
+    // So does a first transfer with a business (Art. 58(13)).
+    let passed = before.capital_scheme.as_ref().is_some_and(|c| c.transferred.is_some());
     let keep = |a: &Asset| Asset {
         notes: None,
         cost: a.cost.normalize(),
@@ -1156,6 +1158,7 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
         capital_scheme: a.capital_scheme.clone().map(|c| crate::recovery::CapitalScheme {
             uses: Vec::new(),
             disposal: c.disposal.filter(|_| treated),
+            transferred: c.transferred.filter(|_| passed),
             ..c
         }),
         ..a.clone()

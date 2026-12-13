@@ -434,8 +434,16 @@ pub struct CapitalScheme {
     /// What the asset is used for from a year of the scheme on (2 to 10); other years keep the year before's use.
     pub uses: Vec<CapitalUse>,
     /// Required once it is disposed of: "taxable", "exempt" or "non_business", what the years left count as
-    /// (Art. 58(12)).
+    /// (Art. 58(12)); not when it went with a transfer of the business (`transferred`).
     pub disposal: Option<String>,
+    /// The day the asset went with a transfer of the business or part of it (Decree-Law Art. 7(2)): the tax year ends
+    /// that day and the next starts with the new owner (Art. 58(13)). The interval ending with it is still this
+    /// company's, in that day's return (58(15)); the new owner adjusts the rest, so nothing is deemed. Joining a tax
+    /// group passes every asset so, from the `tax_group_joined` year end, until a `tax_group_left` one.
+    pub transferred: Option<String>,
+    /// Received with a business: the interval (2 to 10) that the tax year holding `first_use` is for this owner; W
+    /// and X are the previous owner's (Art. 58(4)-(5), (13)), never this purchase's.
+    pub continues: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -456,6 +464,20 @@ impl CapitalScheme {
     /// Field errors under `capital_scheme.*`; W and X are required without a purchase to take them from (`purchase`:
     /// its use), X also for a purchase used for both.
     pub fn validate(&self, e: &mut Errors, acquired: Option<Date>, purchase: Option<&str>, disposed: Option<&str>) {
+        let disposed_on = disposed.and_then(v::parse_date);
+        match (self.transferred.as_deref().map(v::parse_date), acquired) {
+            (Some(None), _) => e.add("capital_scheme.transferred", "invalid_date"),
+            // Transferred after a sale: nothing was left to transfer.
+            (Some(Some(t)), Some(a)) if t < a || disposed_on.is_some_and(|d| t > d) => {
+                e.add("capital_scheme.transferred", "out_of_range")
+            }
+            _ => {}
+        }
+        if self.continues.is_some_and(|k| !(2..=self.intervals()).contains(&k)) {
+            e.add("capital_scheme.continues", "out_of_range");
+        }
+        // A transfer of a business is not a supply: a received asset takes W and X from the previous owner.
+        let purchase = purchase.filter(|_| self.continues.is_none());
         if let Some(f) = &self.first_use {
             match (v::parse_date(f), acquired) {
                 (None, _) => e.add("capital_scheme.first_use", "invalid_date"),
@@ -490,7 +512,7 @@ impl CapitalScheme {
             }
         }
         match self.disposal.as_deref() {
-            None if disposed.is_some() => e.add("capital_scheme.disposal", "required"),
+            None if disposed.is_some() && self.transferred.is_none() => e.add("capital_scheme.disposal", "required"),
             Some(d) if !DISPOSALS.contains(&d) => e.add("capital_scheme.disposal", "invalid"),
             _ => {}
         }
@@ -839,14 +861,38 @@ pub fn capital_adjustments(
             })
             .into()
         });
-        for k in 2..=n {
-            let Some(next) = y.1.next_day() else { break };
-            y = tax_year(s, cal, next);
+        // Who adjusts each interval (Art. 58(13)): the scheme passes on with a transfer of the business, or on joining a
+        // tax group (a member's business is the representative member's, Art. 12(1)(a), (g)); it comes back the day
+        // after leaving the group. `(day, held after it)`.
+        let mut events: Vec<(Date, bool)> = s
+            .year_ends
+            .iter()
+            .filter_map(|y| match y.reason.as_str() {
+                "tax_group_joined" => Some((v::parse_date(&y.date)?, false)),
+                "tax_group_left" => Some((v::parse_date(&y.date)?, true)),
+                _ => None,
+            })
+            .chain(a.scheme.transferred.as_deref().and_then(v::parse_date).map(|t| (t, false)))
+            .collect();
+        events.sort();
+        // A received asset starts at the interval it continues; Year 1 itself is the recovery, never adjusted.
+        let first = a.scheme.continues.unwrap_or(1);
+        for k in first..=n {
+            if k > first {
+                let Some(next) = y.1.next_day() else { break };
+                y = tax_year(s, cal, next);
+            }
             if let Some(u) = a.scheme.uses.iter().find(|u| u.year == k) {
                 used.clone_from(&u.attribution);
             }
-            let (how, on, after_disposal) = match (a.disposed, a.scheme.disposal.as_deref()) {
-                (Some(d), Some(how)) if d < y.0 => (how, d, true),
+            if k == 1 || events.iter().rfind(|e| e.0 < y.0).is_some_and(|e| !e.1) {
+                continue;
+            }
+            let passed = events.iter().find(|e| !e.1 && y.0 <= e.0 && e.0 <= y.1).map(|e| e.0);
+            let (how, on, after_disposal) = match (passed, a.disposed, a.scheme.disposal.as_deref()) {
+                // The interval ending with the transfer, on its own use, in that day's return (58(13), (15)).
+                (Some(t), _, _) => (used.as_str(), t, false),
+                (None, Some(d), Some(how)) if d < y.0 => (how, d, true),
                 _ => (used.as_str(), reported_on(s, y.1), false),
             };
             if !wanted(on) {
@@ -1520,6 +1566,96 @@ mod tests {
             attribution: attribution.map(Into::into),
             disposed: None,
         }
+    }
+
+    /// Art. 58(13): a building (W 1,000,000, X 100%) let as housing (exempt) from year 3 goes with the business on 30
+    /// September 2029 (year 4, cut there). The seller adjusts years 3 and 4 (-100,000 each, year 4 in the transfer's
+    /// return), the buyer years 5 to 10 with the seller's W and X (-600,000): -800,000 together, as if the seller had
+    /// kept it, and nothing is deemed. A member joining a tax group passes it the same way and takes it back after.
+    #[test]
+    fn capital_assets_go_with_a_business_or_into_a_tax_group() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let id = uuid::Uuid::now_v7();
+        let exempt_from = |year: u32| vec![CapitalUse { year, attribution: "exempt".into() }];
+        let rows = |s: &Settings, a: &CapitalAsset| -> Vec<(Date, u32, Decimal)> {
+            capital_adjustments(s, &q, &docs_of(&[], &[], std::slice::from_ref(a)), |_| true)
+                .into_iter()
+                .map(|(on, c)| (on, c.year, c.adjustment))
+                .collect()
+        };
+        let year_end = |date: &str, reason: &str| YearEnd { date: date.into(), reason: reason.into() };
+        let seller = Settings { year_ends: vec![year_end("2029-09-30", "business_transfer")], ..Default::default() };
+        let sold = CapitalScheme {
+            building: true,
+            uses: exempt_from(3),
+            transferred: Some("2029-09-30".into()),
+            ..Default::default()
+        };
+        let a = asset(id, sold, "2026-05-10", "1000000", Some("taxable"));
+        assert_eq!(
+            rows(&seller, &a),
+            [
+                (day("2028-04-01"), 2, d("0.00")),
+                (day("2029-04-01"), 3, d("-100000.00")),
+                (day("2029-09-30"), 4, d("-100000.00")),
+            ]
+        );
+        // The buyer continues from year 5, which starts the day after the transfer.
+        let received = CapitalScheme {
+            building: true,
+            input_tax: Some(d("1000000")),
+            initial_percent: Some(d("100")),
+            uses: exempt_from(5),
+            continues: Some(5),
+            ..Default::default()
+        };
+        let b = asset(id, received, "2029-10-01", "1000000", None);
+        let buyer = rows(&Settings::default(), &b);
+        assert_eq!(buyer.iter().map(|r| r.1).collect::<Vec<_>>(), [5, 6, 7, 8, 9, 10]);
+        assert_eq!(buyer[0].0, day("2030-04-01"), "the buyer's first return of its next tax year");
+        let total: Decimal = rows(&seller, &a).iter().chain(&buyer).map(|r| r.2).sum();
+        let kept = CapitalScheme { building: true, uses: exempt_from(3), ..Default::default() };
+        let alone: Decimal = rows(&Settings::default(), &asset(id, kept, "2026-05-10", "1000000", Some("taxable")))
+            .iter()
+            .map(|r| r.2)
+            .sum();
+        assert_eq!((total, alone), (d("-800000.00"), d("-800000.00")));
+
+        // Joining a tax group on 1 October 2027: the member adjusts year 2 (to 30 September 2027) in its last return;
+        // the group the years until it leaves on 30 September 2029; the member again from year 6.
+        let member = Settings {
+            year_ends: vec![year_end("2027-09-30", "tax_group_joined"), year_end("2029-09-30", "tax_group_left")],
+            ..Default::default()
+        };
+        let own = CapitalScheme { building: true, uses: exempt_from(2), ..Default::default() };
+        let got = rows(&member, &asset(id, own, "2026-05-10", "1000000", Some("taxable")));
+        assert_eq!(got.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 6, 7, 8, 9, 10]);
+        assert_eq!(got[..2], [(day("2027-09-30"), 2, d("-100000.00")), (day("2030-04-01"), 6, d("-100000.00"))]);
+    }
+
+    #[test]
+    fn transfers_are_checked() {
+        let check = |c: CapitalScheme, purchase: Option<&str>, disposed: Option<&str>| {
+            let mut e = Errors::default();
+            c.validate(&mut e, Some(day("2026-01-10")), purchase, disposed);
+            e.0.into_iter().map(|(f, code)| format!("{f}: {code}")).collect::<Vec<_>>()
+        };
+        let togc = CapitalScheme { transferred: Some("2026-05-20".into()), ..Default::default() };
+        assert!(check(togc.clone(), Some("taxable"), Some("2026-05-20")).is_empty(), "no disposal treatment");
+        assert_eq!(check(togc, Some("taxable"), Some("2026-05-19")), ["capital_scheme.transferred: out_of_range"]);
+        // A received asset takes W and X from the previous owner, never from its own purchase.
+        let received = CapitalScheme { continues: Some(5), ..Default::default() };
+        assert_eq!(
+            check(received, Some("taxable"), None),
+            ["capital_scheme.input_tax: required", "capital_scheme.initial_percent: required"]
+        );
+        let late = CapitalScheme {
+            continues: Some(6),
+            input_tax: Some(d("1")),
+            initial_percent: Some(d("100")),
+            ..Default::default()
+        };
+        assert_eq!(check(late, None, None), ["capital_scheme.continues: out_of_range"], "5 years for other assets");
     }
 
     /// Art. 58(8)-(11): R - Z = W / 10 (building) × (Q - X). A commercial building (X = 100%) let as housing (exempt)
