@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { post, put } from '#lib/api.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
-	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isTrn, length, normalizePhone, optEmail, optPhone, optTin, optTrn } from '#lib/validators.ts';
 	import { EINVOICING_STATUSES, LEGAL_ID_TYPES, type Customer, type CustomerInput, type Delivery } from '#lib/types.ts';
@@ -13,6 +13,7 @@
 	import CustomFields from './CustomFields.svelte';
 	import PaymentTermsField from './PaymentTermsField.svelte';
 	import RcDeclarations from './RcDeclarations.svelte';
+	import { decimalInput } from '#lib/calc.ts';
 
 	let {
 		cid,
@@ -24,9 +25,12 @@
 
 	const initial = (): CustomerInput => {
 		if (!customer) return { kind: 'business', name: '', address: emptyAddress(), custom_fields: {} };
-		const { id: _id, created_at: _c, updated_at: _u, ...rest } = customer;
+		const { id: _id, created_at: _c, updated_at: _u, credit: _cr, overpaid: _o, ...rest } = customer;
 		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address }, custom_fields: { ...rest.custom_fields } });
 	};
+	// Credit and reminders: the limit as typed, the pause as two fields.
+	let limit = $state(untrack(() => customer?.credit_limit ?? ''));
+	let pause = $state(untrack(() => ({ on: !!customer?.dunning_pause, until: customer?.dunning_pause?.until ?? '', reason: customer?.dunning_pause?.reason ?? '' })));
 	let c = $state<CustomerInput>(initial());
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -122,7 +126,10 @@
 			designated_zone: opt(c.designated_zone),
 			trn_verified_on: opt(c.trn_verified_on),
 			trn_verification_file_id: c.trn_verification_file_id,
-			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) }))
+			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) })),
+			credit_limit: String(limit).trim() ? decimalInput(String(limit)) : null,
+			credit_hold: !!c.credit_hold,
+			dunning_pause: pause.on ? { until: opt(pause.until) ?? null, reason: opt(pause.reason) ?? null } : null
 		};
 		busy = true;
 		error = '';
@@ -252,6 +259,21 @@
 	</fieldset>
 
 	<PaymentTermsField id="cu-terms" section bind:value={c.payment_terms} hint={t('terms.customer_hint')} error={errors['payment_terms.days']} />
+
+	<fieldset class="stack">
+		<legend class="section-title">{t('rcv.credit_section')}</legend>
+		<div class="grid c2">
+			<Field id="cu-limit" label={t('rcv.limit_aed')} bind:value={limit} optional inputmode="decimal" dir="ltr" hint={isAdmin() ? t('rcv.limit_hint') : t('rcv.limit_admin')} error={errors.credit_limit} disabled={!isAdmin()} />
+		</div>
+		<label class="check"><input type="checkbox" bind:checked={c.credit_hold} disabled={!isAdmin()} /><span>{t('rcv.hold_label')}</span></label>
+		<label class="check"><input type="checkbox" bind:checked={pause.on} /><span>{t('rcv.pause_label')}</span></label>
+		{#if pause.on}
+			<div class="grid c2">
+				<Field id="cu-pause-until" label={t('rcv.pause_until')} type="date" bind:value={pause.until} optional hint={t('rcv.pause_until_hint')} error={errors['dunning_pause.until']} />
+				<Field id="cu-pause-reason" label={t('rcv.pause_reason')} bind:value={pause.reason} optional maxlength={500} error={errors['dunning_pause.reason']} />
+			</div>
+		{/if}
+	</fieldset>
 
 	<CustomFields {cid} record="customer" bind:values={c.custom_fields} {errors} fresh={!customer} idp="cu-cf" />
 

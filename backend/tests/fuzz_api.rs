@@ -1,6 +1,6 @@
 //! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
-//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices and bulk
-//! e-invoice submission.
+//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices, bulk
+//! e-invoice submission and open items at a cut-over.
 //! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
 //! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
 //! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
@@ -208,6 +208,13 @@ async fn fuzz_api_imports() {
     let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
+    // Open items at a cut-over with its opening journal (docs/MIGRATION.md), previewed.
+    let opening = json!({ "date": "2026-06-30", "memo": "Opening", "lines": [{ "account": "1100", "debit": "1367.25" }, { "account": "3000", "credit": "1367.25" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(opening)).await;
+    let open_rows = json!([
+        { "number": "OB-1", "date": "2026-05-01", "due_date": "2026-06-01", "contact": "Oasis", "trn": "100765432100003", "total": "1200", "open": "1000" },
+        { "number": "OB-2", "date": "2026-06-30", "contact": "Nile", "currency": "USD", "rate": "3.6725", "open": "100", "credit": false }
+    ]);
     let targets: Vec<(&str, String, Value)> = vec![
         ("scan pages", format!("{base}/documents"), json!({ "filename": "scan.jpg", "pages": [png, png] })),
         (
@@ -238,6 +245,11 @@ async fn fuzz_api_imports() {
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
         ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
+        (
+            "opening items",
+            format!("{base}/opening-items/preview"),
+            json!({ "cutover": "2026-06-30", "kind": "invoices", "rows": open_rows }),
+        ),
     ];
     let puts: Vec<(&str, String, Value)> = vec![
         (

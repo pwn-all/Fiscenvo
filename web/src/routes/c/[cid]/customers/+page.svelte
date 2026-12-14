@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get } from '#lib/api.ts';
-	import { canWrite, errorText, toast } from '#lib/state.svelte.ts';
+	import { get, post } from '#lib/api.ts';
+	import { canWrite, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { today } from '#lib/format.ts';
+	import Field from '#lib/components/Field.svelte';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { Customer } from '#lib/types.ts';
 	import CustomerForm from '#lib/components/CustomerForm.svelte';
@@ -43,6 +45,28 @@
 			.sort((a, b) => a.name.localeCompare(b.name))
 	);
 
+	// "Send statements" to many customers at once (docs/STATEMENTS.md).
+	type RunResult = { sent: number; failed: number; skipped: number; more: boolean; results: { customer_id: string; name: string; status: string; error?: string | null }[] };
+	let runOpen = $state(false);
+	let runForm = $state({ filter: 'balance', type: 'activity', from: `${today().slice(0, 8)}01`, until: today(), message: '' });
+	let runBusy = $state(false);
+	let runErrors = $state<Record<string, string>>({});
+	let runResult = $state<RunResult | null>(null);
+	async function sendStatements(e: SubmitEvent) {
+		e.preventDefault();
+		runBusy = true;
+		runErrors = {};
+		try {
+			runResult = await post<RunResult>(`/api/companies/${cid}/statements/email`, { ...runForm, message: runForm.message.trim() || undefined });
+			toast(t('rcv.run_done', { n: runResult.sent }));
+		} catch (err) {
+			runErrors = fieldErrors(err);
+			if (!Object.keys(runErrors).length) runErrors = { _: errorText(err) };
+		} finally {
+			runBusy = false;
+		}
+	}
+
 	function saved(c: Customer) {
 		const list = items ?? [];
 		const i = list.findIndex((x) => x.id === c.id);
@@ -57,7 +81,12 @@
 <div class="page">
 	<div class="page-head">
 		<h1>{t('cust.title')}</h1>
-		{#if canWrite()}<button class="btn primary" onclick={() => (open = true)}><Icon name="plus" size={18} />{t('cust.new')}</button>{/if}
+		{#if canWrite()}
+			<div class="row">
+				{#if items?.length}<button class="btn" onclick={() => ((runResult = null), (runErrors = {}), (runOpen = true))}><Icon name="send" size={18} />{t('rcv.send_statements')}</button>{/if}
+				<button class="btn primary" onclick={() => (open = true)}><Icon name="plus" size={18} />{t('cust.new')}</button>
+			</div>
+		{/if}
 	</div>
 
 	{#if items?.length}
@@ -108,6 +137,56 @@
 
 <Modal bind:open title={t('cust.new')} wide>
 	{#if open}<CustomerForm {cid} onsaved={saved} oncancel={() => (open = false)} />{/if}
+</Modal>
+
+<Modal bind:open={runOpen} title={t('rcv.send_statements')}>
+	{#if runResult}
+		<div class="stack">
+			<p>{t('rcv.run_result', { sent: runResult.sent, failed: runResult.failed, skipped: runResult.skipped })}</p>
+			{#if runResult.results.some((r) => r.status !== 'sent')}
+				<ul class="list">
+					{#each runResult.results.filter((r) => r.status !== 'sent') as r (r.customer_id)}
+						<li class="list-item"><a class="grow" href="/c/{cid}/customers/{r.customer_id}">{r.name}</a><span class="badge danger">{tc('rcv.run_status', r.status)}</span></li>
+					{/each}
+				</ul>
+			{/if}
+			{#if runResult.more}<p class="small muted">{t('rcv.run_more')}</p>{/if}
+			<div class="row end"><button type="button" class="btn primary" onclick={() => (runOpen = false)}>{t('common.close')}</button></div>
+		</div>
+	{:else}
+		<form class="stack" onsubmit={sendStatements} novalidate>
+			{#if runErrors._}<div class="alert danger" role="alert">{runErrors._}</div>{/if}
+			<p class="small muted">{t('rcv.run_intro')}</p>
+			<Field
+				id="run-filter"
+				label={t('rcv.send_to')}
+				bind:value={runForm.filter}
+				options={[
+					{ value: 'balance', label: t('rcv.filter.balance') },
+					{ value: 'overdue', label: t('rcv.filter.overdue') },
+					{ value: 'all', label: t('rcv.filter.all') }
+				]}
+			/>
+			<Field
+				id="run-type"
+				label={t('rcv.statement_type')}
+				bind:value={runForm.type}
+				options={[
+					{ value: 'activity', label: t('rcv.type.activity') },
+					{ value: 'open', label: t('rcv.type.open') }
+				]}
+			/>
+			<div class="grid c2">
+				{#if runForm.type === 'activity'}<Field id="run-from" label={t('lg.from')} type="date" bind:value={runForm.from} error={runErrors.from} />{/if}
+				<Field id="run-until" label={runForm.type === 'open' ? t('lg.as_of') : t('lg.to')} type="date" bind:value={runForm.until} error={runErrors.until} />
+			</div>
+			<Field id="run-msg" label={t('mail.message')} type="textarea" rows={3} bind:value={runForm.message} optional error={runErrors.message} />
+			<div class="row end">
+				<button type="button" class="btn" onclick={() => (runOpen = false)}>{t('common.cancel')}</button>
+				<button type="submit" class="btn primary" disabled={runBusy}><Icon name="send" size={18} />{runBusy ? t('common.loading') : t('rcv.send_statements')}</button>
+			</div>
+		</form>
+	{/if}
 </Modal>
 
 <style>

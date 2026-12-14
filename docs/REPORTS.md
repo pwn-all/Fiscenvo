@@ -123,7 +123,8 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 | `profit_and_loss` | accounts by P&L group with subtotals, gross profit, profit before tax, net profit |
 | `balance_sheet` | at the period end; earnings of the current and of earlier financial years shown apart |
 | `cash_flow` | a direct-method cash summary: opening cash and bank (accounts `10xx`), money in and out by activity (customers, refunds, suppliers and expenses including bills paid later and expense claims reimbursed, salaries, fixed assets, other bank lines, journals), closing balance; moves between cash accounts cancel out |
-| `aged_receivables` | open invoice balances at the period end by customer: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due"), so the total matches receivables; payments dated after the period end are ignored |
+| `aged_receivables` | open invoice balances at the period end by customer and currency: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due") and what was written off as a bad debt, with the AED total, the receivables account 1100 and the difference; payments dated after the period end are ignored ([STATEMENTS.md](STATEMENTS.md#ageing-aged-receivables-and-payables)) |
+| `aged_payables` | the same for bills and supplier credit notes by supplier, reconciled with payables (2000) and what stock receipts and landed costs booked before their bill |
 | `vat_summary` | the VAT 201 boxes as the return would prefill them for the period (Federal Decree-Law No. 8 of 2017 on VAT and its Executive Regulation; box layout as in EmaraTax), before return adjustments; a summary, not a filed return |
 
 **Period** of a pack sent on day *D*: `last_month` and `last_quarter` are the last full calendar month or

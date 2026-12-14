@@ -19,7 +19,7 @@ use crate::budgets::add_months;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::invoices::{self, Stored};
+use crate::invoices;
 use crate::io::{self, Sheet};
 use crate::ledger::{self, BalanceSheet, Books, Posting, ProfitAndLoss};
 use crate::mail::{FOOTER, Outgoing};
@@ -34,6 +34,7 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("balance_sheet", "Balance sheet"),
     ("cash_flow", "Cash flow"),
     ("aged_receivables", "Aged receivables"),
+    ("aged_payables", "Aged payables"),
     ("vat_summary", "VAT summary"),
 ];
 const PERIODS: &[&str] = &["last_month", "last_quarter", "year_to_date", "last_year"];
@@ -229,56 +230,6 @@ fn cash_sheet(postings: &[Posting], from: Date, to: Date, note: String) -> Sheet
     s
 }
 
-/// Open invoice balances at `as_of` by customer and days past due (payments dated after it ignored), less
-/// the credit notes not yet applied or refunded, so the total matches receivables on the balance sheet.
-fn aged_sheet(docs: &[Stored], as_of: Date, note: String) -> Sheet {
-    let mut by: BTreeMap<String, [Decimal; 6]> = BTreeMap::new();
-    let none = std::collections::HashMap::new(); // issued invoices carry their customer
-    // A deemed supply is owed by nobody (`InvoiceDoc::deemed`).
-    for s in docs.iter().filter(|s| s.issued() && !s.doc.deemed && matches!(s.kind.as_str(), "invoice" | "credit_note"))
-    {
-        if v::parse_date(&s.doc.input.issue_date).is_none_or(|d| d > as_of) {
-            continue;
-        }
-        let paid: Decimal = s
-            .doc
-            .payments
-            .iter()
-            .filter(|p| v::parse_date(&p.date).is_some_and(|d| d <= as_of))
-            .map(|p| p.amount)
-            .sum();
-        let open = round2((s.doc.totals().tax_inclusive - paid) * s.doc.fx());
-        if open <= Decimal::ZERO {
-            continue;
-        }
-        // An open credit note is a credit of the customer, not past due.
-        let open = if s.kind == "credit_note" { -open } else { open };
-        let due = s.doc.input.due_date.as_deref().and_then(v::parse_date).filter(|_| s.kind == "invoice");
-        let late = due.map_or(0, |d| (as_of - d).whole_days());
-        let bucket = match late {
-            ..=0 => 0,
-            1..=30 => 1,
-            31..=60 => 2,
-            61..=90 => 3,
-            _ => 4,
-        };
-        let row = by.entry(s.customer_name(&none).to_string()).or_insert([round2(Decimal::ZERO); 6]);
-        row[bucket] += open;
-        row[5] += open;
-    }
-    let header = ["Customer", "Not yet due", "1–30 days", "31–60 days", "61–90 days", "Over 90 days", "Total (AED)"];
-    let mut s = sheet("Aged receivables", note, &header);
-    let mut totals = [round2(Decimal::ZERO); 6];
-    for (customer, row) in by {
-        for (t, x) in totals.iter_mut().zip(row) {
-            *t += x;
-        }
-        push(&mut s, std::iter::once(customer).chain(row.iter().map(Decimal::to_string)).collect(), false);
-    }
-    push(&mut s, std::iter::once("Total".to_string()).chain(totals.iter().map(Decimal::to_string)).collect(), true);
-    s
-}
-
 /// The VAT 201 boxes for the period, as the return would prefill them (before adjustments).
 fn vat_sheet(figures: &Value, note: String) -> Sheet {
     let mut s = sheet("VAT summary", note, &["Box", "Description", "Amount (AED)", "VAT (AED)"]);
@@ -327,7 +278,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
                 bs_sheet(&books.balance_sheet(&postings, to, year_start, basis), at.clone())
             }
             "cash_flow" => cash_sheet(&postings, from, to, note.clone()),
-            "aged_receivables" => aged_sheet(books.invoices(), to, format!("At {to}")),
+            // Open documents at the end of the period by due date, reconciled with 1100 or 2000 (`statements::aging`).
+            "aged_receivables" | "aged_payables" => {
+                let payables = *key == "aged_payables";
+                let r = crate::statements::aging(st, ctx, payables, to, false, &crate::statements::BUCKETS).await?;
+                crate::statements::aging_sheets(&r, payables).swap_remove(0)
+            }
             _ => {
                 let vat = filings::vat_snapshot(st, ctx, from, to).await?;
                 vat_sheet(&vat.figures, format!("{from} – {to} · as the VAT return prefills it, before adjustments"))
@@ -913,60 +869,5 @@ mod tests {
         );
         assert_eq!(col("Closing cash and bank", 3), "985.00");
         assert_eq!(s.strong.len(), 3);
-    }
-
-    #[test]
-    fn aged_receivables_net_open_credit_notes() {
-        use crate::customers::{Customer, CustomerData};
-        use crate::invoices::{InvoiceDoc, InvoiceInput, Line, Payment};
-        let customer = Customer {
-            id: uuid::Uuid::now_v7(),
-            data: CustomerData { name: "Oasis".into(), ..Default::default() },
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let doc = |kind: &str, price: &str, due: Option<&str>, paid: &str| Stored {
-            id: uuid::Uuid::now_v7(),
-            kind: kind.into(),
-            status: "issued".into(),
-            number: None,
-            doc: InvoiceDoc {
-                input: InvoiceInput {
-                    kind: kind.into(),
-                    issue_date: "2026-10-01".into(),
-                    due_date: due.map(str::to_string),
-                    lines: vec![Line {
-                        description: "x".into(),
-                        item_type: "S".into(),
-                        quantity: Decimal::ONE,
-                        unit_code: "C62".into(),
-                        unit_price: price.parse().unwrap(),
-                        tax_category: "S".into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                customer: Some(customer.clone()),
-                payments: vec![Payment {
-                    date: "2026-10-15".into(),
-                    amount: paid.parse().unwrap(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            imported: None,
-            created_at: time::OffsetDateTime::UNIX_EPOCH,
-            updated_at: time::OffsetDateTime::UNIX_EPOCH,
-        };
-        // 1,050 owed 31-60 days late, less a 210 credit note of which 105 was applied or refunded.
-        let docs =
-            [doc("invoice", "1000", Some("2026-10-01"), "0"), doc("credit_note", "200", Some("2026-09-01"), "105")];
-        let s = aged_sheet(&docs, date!(2026 - 11 - 15), String::new());
-        let oasis = s.rows.iter().find(|r| r[0] == "Oasis").unwrap();
-        assert_eq!(
-            (oasis[1].as_str(), oasis[3].as_str(), oasis[6].as_str()),
-            ("-105.00", "1050.00", "945.00"),
-            "{oasis:?}"
-        );
     }
 }

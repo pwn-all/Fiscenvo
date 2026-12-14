@@ -307,6 +307,30 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Patch<T> {
     }
 }
 
+/// Like [`Input`] for an endpoint whose body is optional: no body is `T::default()` (issuing an invoice, which may
+/// carry a credit-limit override).
+#[derive(Default)]
+pub struct InputOr<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for InputOr<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|_| AppError::bad_request("Request body too large or unreadable"))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(InputOr(T::default()));
+        }
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|e| AppError::bad_request(format!("Invalid JSON: {e}")))?;
+        if has_nul(&value) {
+            return Err(AppError::bad_request("Text cannot contain NUL characters"));
+        }
+        typed(value).map(InputOr)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

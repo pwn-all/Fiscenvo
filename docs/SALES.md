@@ -1,4 +1,4 @@
-# Sales: quotes, recurring invoices, customer email, share links, reminders
+# Sales: quotes, recurring invoices, customer email, share links, reminders, WhatsApp
 
 All amounts and documents follow the invoice rules (`InvoiceInput`, see [API.md](API.md)). Everything
 below is encrypted with the company key like the rest of the books; plaintext columns hold only what
@@ -119,19 +119,54 @@ the company (and which an API token or an external scheduler can call). Sales au
    the schedule is paused with the reason; if issuing fails, the draft stays linked and the schedule
    is paused. Issuing and emailing follow the commit: if they are interrupted, the draft is there to
    issue and send by hand.
-2. **Payment reminders** for overdue issued invoices with a customer email.
+2. **Payment reminders** for issued invoices due or overdue whose customer has an email.
+3. **Monthly statements** to customers, once a month each ([STATEMENTS.md](STATEMENTS.md#sending-statements)).
+
+A recurring invoice that credit control holds back (the customer past its limit or on hold,
+[STATEMENTS.md](STATEMENTS.md#credit-control)) stays a draft, its schedule pauses with the reason and the owners and
+admins get an email.
 
 ## Payment reminders
 
-`GET/PUT /api/companies/:cid/sales/settings` (PUT: owner or admin)
+`GET/PUT /api/companies/:cid/sales/settings` (PUT: owner or admin; Settings → Payments, or Sales → Recurring invoices → Payment reminders)
 
 ```ts
-{ reminders: { enabled: boolean; offsets: number[] /* days after due, 1–365, at most 6 */; message?: string } }
+{ reminders: {
+    enabled: boolean;
+    message?: string;              // put first in every reminder
+    levels: {                      // at most 6, by days
+      days: number;                // -30..365 from the due date: negative before it (a payment falls due), 0 on the day
+      subject?: string;            // instead of the standard (bilingual) subject
+      message_en?: string; message_ar?: string; // put first in the English and the Arabic part
+      attach_statement?: boolean;  // attach the customer's open items (a statement at the day of the reminder)
+      hold?: boolean;              // escalation: the customer goes on credit hold when this level goes out
+    }[];
+    offsets?: number[];            // settings saved before levels: each a level with the standard text (still accepted)
+  } }
 ```
 
-Only the latest stage an invoice has reached is sent (an invoice found 40 days late gets the 30-day
-reminder, not three emails), and each stage at most once: the stage is claimed in the email log
-(unique per invoice) before sending. A failed send stays in the log and is not retried.
+- **Levels per invoice.** An open invoice reaches the latest level its days from the due date allow; only that level is
+  sent (an invoice found 40 days late gets the 30-day level, not three emails) and each level at most once per invoice:
+  it is claimed in the email log (`overdue_14`, `before_3`; unique per invoice) before sending, so older stages keep
+  their meaning. A failed send stays in the log and is not retried.
+- **One letter per customer.** A customer whose invoices just reached a level gets one email at the highest level among
+  them, listing every invoice of it that reached a level (number, what is due, the due date, its link), the total due
+  per currency and the invoices' PDFs (up to 10), with the statement of open items when the level says so. The letter
+  is claimed on the customer for the day (`dunning:{day}`), so two automation runs at once send it once; it is logged
+  on each invoice (`reminder`) and on the customer's timeline (`dunning`).
+- **Pauses.** A customer (`dunning_pause: { until?, reason? }` on the customer: a dispute, a promise to pay) or one
+  invoice (`PUT /invoices/:id/reminders` with `{ pause: { until?, reason? } }`, `{}` resumes; "Pause the reminders" on the
+  invoice) gets nothing until the day given (included) or until resumed.
+- **Escalation.** A level with `hold` puts the customer on credit hold once its letter is sent (audit
+  `customer.credit_hold`): new invoices and orders then need an owner's or admin's reason. Automation rules on the
+  invoice `overdue` event can still create a task for someone ([CUSTOMIZATION.md](CUSTOMIZATION.md)).
+
+## WhatsApp
+
+"WhatsApp" on the send-and-share card (invoices, quotes, sales orders, delivery notes) and on the customer portal card
+opens WhatsApp in the member's browser or phone with the customer's number and a short bilingual text with the customer
+link (`POST /invoices/:id/whatsapp` and the like return the link and the number; nothing is sent by the server). Details:
+[STATEMENTS.md](STATEMENTS.md#whatsapp).
 
 ## Assistant and MCP tools
 

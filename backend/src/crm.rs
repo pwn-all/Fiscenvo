@@ -1176,6 +1176,32 @@ pub async fn timeline_json(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> A
     }
     out.extend(sales::quote_events(st, ctx, customer).await?);
     out.extend(contracts::timeline_events(st, ctx, customer).await?);
+    // What went to the customer beyond the documents: statements, reminder letters, WhatsApp sends.
+    let sends = sqlx::query(
+        "SELECT id, doc_kind, doc_id, data, created_at FROM sales_emails WHERE company_id = $1 AND customer_id = $2 \
+         ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(ctx.id)
+    .bind(customer)
+    .fetch_all(&st.db)
+    .await?;
+    for r in sends {
+        let id: Uuid = r.get("id");
+        let log: sales::EmailLog = open_doc(&ctx.dek, "sales_emails", id, &r.get::<Vec<u8>, _>("data"))?;
+        if !["statement", "dunning", "whatsapp"].contains(&log.origin.as_str()) {
+            continue;
+        }
+        let (kind, doc): (String, Uuid) = (r.get("doc_kind"), r.get("doc_id"));
+        let page = match kind.as_str() {
+            "invoice" => Some("invoices"),
+            "quote" => Some("quotes"),
+            "sales_order" => Some("orders"),
+            "delivery_note" => Some("deliveries"),
+            _ => None,
+        };
+        out.push(json!({ "type": format!("sent_{}", log.origin), "at": rfc3339(r.get("created_at")), "title": log.subject,
+                         "id": doc, "doc_kind": kind, "ok": log.ok, "link": page.map(|p| format!("/c/{}/{p}/{doc}", ctx.id)) }));
+    }
     // Dates and timestamps sort together: "2026-12-01" < "2026-12-01T10:00:00Z".
     out.sort_by(|a, b| b["at"].as_str().unwrap_or_default().cmp(a["at"].as_str().unwrap_or_default()));
     Ok(out)

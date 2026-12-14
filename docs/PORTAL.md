@@ -161,5 +161,7 @@ The decrypted snapshot:
   per document of the customer; a customer with thousands of documents makes the first link slow to
   create.
 - The customer cannot change an answer to a quote in the portal; the team can change the quote's status.
-- The statement covers documents issued in the app (and documents brought over at a migration, in full);
-  opening balances entered only as a journal are not part of it.
+- The statement covers documents issued in the app (and documents brought over at a migration or from a spreadsheet of
+  open items, [MIGRATION.md](MIGRATION.md#open-items-from-a-spreadsheet), in full); opening balances entered only as a
+  journal are not part of it. Staff statements, ageing and their PDFs use the same lines
+  ([STATEMENTS.md](STATEMENTS.md)); an overpayment given back to the original payment is a refund line on both.

@@ -85,6 +85,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/sales-orders/{id}/share", post(order_share))
         .route("/api/companies/{cid}/sales-orders/{id}/email", post(order_email))
         .route("/api/companies/{cid}/sales-orders/{id}/sales", get(order_card))
+        .route("/api/companies/{cid}/sales-orders/{id}/whatsapp", post(order_whatsapp))
         .route(n, get(list_notes).post(create_note))
         .route("/api/companies/{cid}/delivery-notes/{id}", get(read_note).put(update_note))
         .route("/api/companies/{cid}/delivery-notes/{id}/deliver", post(deliver_note))
@@ -95,6 +96,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/delivery-notes/{id}/share", post(note_share))
         .route("/api/companies/{cid}/delivery-notes/{id}/email", post(note_email))
         .route("/api/companies/{cid}/delivery-notes/{id}/sales", get(note_card))
+        .route("/api/companies/{cid}/delivery-notes/{id}/whatsapp", post(note_whatsapp))
 }
 
 fn now() -> String {
@@ -144,6 +146,9 @@ struct OrderDoc {
     closed_at: Option<String>,
     cancelled_at: Option<String>,
     sent_at: Option<String>,
+    /// Confirmed past the customer's credit limit or hold (docs/STATEMENTS.md "Credit control").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit_check: Option<crate::statements::CreditCheck>,
 }
 
 struct Order {
@@ -1441,12 +1446,60 @@ async fn update_order(
 #[derive(Deserialize)]
 struct StatusIn {
     status: String,
+    /// Confirming past the customer's credit limit or hold: an owner's or admin's reason.
+    #[serde(default)]
+    credit_override_reason: Option<String>,
+}
+
+/// What a customer's confirmed sales orders still hold that no invoice bills yet, in AED (credit control,
+/// `statements::credit_check`); `less`: an invoice about to bill one of them, with its amount.
+pub async fn open_aed(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    customer: Uuid,
+    less: Option<(Uuid, Decimal)>,
+) -> AppResult<Decimal> {
+    let orders = load_orders(st, ctx).await?;
+    let mine: Vec<&Order> =
+        orders.iter().filter(|o| o.status == "confirmed" && o.doc.input.customer_id == Some(customer)).collect();
+    if mine.is_empty() {
+        return Ok(Decimal::ZERO);
+    }
+    let docs = invoices::load_all(st, ctx).await?;
+    let mut out = Decimal::ZERO;
+    for o in mine {
+        let billed: Decimal = docs
+            .iter()
+            .filter(|s| s.issued() && s.doc.input.sales_order_id == Some(o.id))
+            .map(|s| {
+                if s.kind == "credit_note" {
+                    -s.doc.totals().tax_inclusive_aed
+                } else {
+                    s.doc.totals().tax_inclusive_aed
+                }
+            })
+            .sum();
+        let billing = less.filter(|l| l.0 == o.id).map_or(Decimal::ZERO, |l| l.1);
+        out += (o.totals().tax_inclusive_aed - billed - billing).max(Decimal::ZERO);
+    }
+    Ok(out)
 }
 
 /// draft → confirmed (the buyer is frozen; stock is reserved), confirmed → closed (what is not delivered is
 /// no longer expected; reservations end) and back, draft or confirmed → cancelled or back to draft while
 /// nothing is delivered or invoiced (draft notes of a cancelled order are cancelled with it).
 pub async fn change_status(st: &AppState, ctx: &CompanyCtx, id: Uuid, to: &str) -> AppResult<Value> {
+    change_status_with(st, ctx, id, to, None).await
+}
+
+/// [`change_status`], confirming past the customer's credit limit or hold with an owner's or admin's reason.
+pub async fn change_status_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    to: &str,
+    credit_override_reason: Option<&str>,
+) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
@@ -1457,6 +1510,13 @@ pub async fn change_status(st: &AppState, ctx: &CompanyCtx, id: Uuid, to: &str) 
         ("draft", "confirmed") => {
             o.doc.confirmed_at = Some(now());
             o.doc.customer = customers::load(&st.db, ctx, o.doc.input.customer_id.unwrap_or_default()).await.ok();
+            // Within the customer's credit limit (docs/STATEMENTS.md "Credit control"): its row stays locked until
+            // this commits, so two orders at once never both use the same room under the limit.
+            if let Some(c) = o.doc.customer.as_ref().map(|c| c.id) {
+                let amount = o.totals().tax_inclusive_aed;
+                o.doc.credit_check =
+                    crate::statements::credit_check(st, ctx, &mut tx, c, amount, None, credit_override_reason).await?;
+            }
         }
         ("confirmed", "closed") => o.doc.closed_at = Some(now()),
         ("closed", "confirmed") => o.doc.closed_at = None,
@@ -1483,6 +1543,9 @@ pub async fn change_status(st: &AppState, ctx: &CompanyCtx, id: Uuid, to: &str) 
     tx.commit().await?;
     ctx.audit(&st.db, "sales_order.status", json!({ "sales_order_id": id, "status": to })).await;
     if to == "confirmed" && from == "draft" {
+        crate::statements::audit_check(st, ctx, o.doc.credit_check.as_ref(), o.doc.input.customer_id, id).await;
+    }
+    if to == "confirmed" && from == "draft" {
         let data = json!({ "object": "sales_order", "id": id, "number": o.number, "status": "confirmed" });
         crate::webhooks::emit(st, ctx.id, "sales_order.confirmed", data).await;
         crate::rules::emit(st, ctx.id, "sales_order", id, "confirmed", &[], &[]).await;
@@ -1497,7 +1560,7 @@ async fn set_status(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<StatusIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(change_status(&st, &ctx, id, &req.status).await?))
+    Ok(Json(change_status_with(&st, &ctx, id, &req.status, req.credit_override_reason.as_deref()).await?))
 }
 
 /// Records that the order was emailed to the customer.
@@ -2603,6 +2666,22 @@ async fn note_email(
     Input(req): Input<SendReq>,
 ) -> AppResult<Json<Value>> {
     Ok(Json(crate::sales::send_document(&st, &ctx, DocKind::Delivery, id, &req).await?))
+}
+
+async fn order_whatsapp(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    crate::sales::whatsapp(&st, &ctx, DocKind::Order, id).await
+}
+
+async fn note_whatsapp(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    crate::sales::whatsapp(&st, &ctx, DocKind::Delivery, id).await
 }
 
 async fn order_card(

@@ -278,6 +278,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - A **customer portal**: one private, encrypted link per customer with every issued invoice and credit
   note, quotes to accept or decline, a statement of account, PDF downloads and online payment; English
   and Arabic, revocable, with an expiry ([details](docs/PORTAL.md)).
+- **Getting paid**: statements of account for customers and suppliers (the activity of a period or the open
+  items, per currency, a bilingual PDF, Excel or CSV), emailed one by one, in bulk or every month; aged
+  receivables and payables on any day with the documents behind each figure, reconciled with the ledger;
+  customer credit limits and credit hold (warn or refuse, an owner's override with a reason); payment reminders
+  in levels before and after the due date, one letter per customer, with pauses and escalation; sending on
+  WhatsApp; open invoices and bills at a cut-over imported from a spreadsheet ([details](docs/STATEMENTS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).

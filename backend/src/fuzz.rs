@@ -1725,6 +1725,48 @@ mod purchases {
 }
 
 // ---------------------------------------------------------------------------
+// Open items at a cut-over (opening.rs)
+// ---------------------------------------------------------------------------
+
+mod opening_items {
+    use super::*;
+
+    /// Rows of a spreadsheet of open invoices and bills (`opening::clean`): nothing panics, and every row let through
+    /// is a document the books can hold: dated by the cut-over, a positive amount in cents not above its total, a
+    /// known currency with a positive rate.
+    #[test]
+    fn fuzz_opening_rows() {
+        let s = seeds(&[
+            r#"[{"number":"INV-1","date":"2026-12-01","due_date":"2027-01-01","contact":"Oasis","trn":"100765432100003","open":"1000","total":"1050.00"}]"#,
+            r#"[{"number":"CN-1","date":"2026-11-30","contact":"Nile","currency":"usd","rate":"3.6725","open":"10.5","credit":true},{"number":"CN-1","date":"2026-11-30","contact":"Nile","open":"1"}]"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"open\":",
+            b"\"rate\":",
+            b"\"total\":",
+            b"\"0.001\"",
+            b"\"-1\"",
+            b"\"2026-12-32\"",
+            b"\"XXX\"",
+            b"null",
+            b"[",
+        ];
+        let cutover = time::Date::from_calendar_date(2026, time::Month::December, 31).expect("a date");
+        fuzz("opening rows", s, D, nasty_texts(), 3000, move |b| {
+            let Ok(rows) = serde_json::from_slice::<Vec<crate::opening::Row>>(b) else { return };
+            for kind in ["invoices", "bills"] {
+                let mut e = crate::validate::Errors::default();
+                for r in crate::opening::clean(cutover, kind, &rows, &mut e) {
+                    assert!(r.date <= cutover && r.open > Decimal::ZERO && r.open <= r.total && r.rate > Decimal::ZERO);
+                    assert!(r.open.normalize().scale() <= 2 && crate::validate::is_currency(&r.currency), "{r:?}");
+                    let _ = r.aed();
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Webhooks and tokens (passkeys: passkeys.rs)
 // ---------------------------------------------------------------------------
 

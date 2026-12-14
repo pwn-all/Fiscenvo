@@ -58,8 +58,10 @@ export type TimelineEvent = {
 	stage?: string;
 	amount?: string | null;
 	currency?: string | null;
-	link?: string;
+	link?: string | null;
 	payment_id?: string;
+	/** A statement, reminder letter or WhatsApp send: whether it went out. */
+	ok?: boolean;
 };
 
 export type ContractTerms = {

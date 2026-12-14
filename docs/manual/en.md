@@ -844,6 +844,41 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
   scripting language. Emails and bell notices reach only members who may see the record (a delivery note
   also needs inventory, an employee People, a file its folder).
 
+### 4.12 Getting paid: statements, ageing, credit limits and reminders
+
+Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-reminders).
+
+- **Statement of account.** A customer's page has a **Statement of account** tab: the activity of a period (the
+  balance brought forward, every invoice, credit note, payment, refund and write-off with a running balance, the
+  closing balance) or the documents still open on a day, per currency, with their ageing. Download it as PDF (English
+  and Arabic), Excel or CSV, or **Email statement** with the PDF attached. A supplier's page shows its statement too
+  (bills, credit notes, advances and payments), to compare with the statement the supplier sends.
+- **Sending many.** **Customers → Send statements** emails each chosen customer (with a balance, with overdue invoices,
+  or every one with activity) its own statement; those without an email address are listed. Under **Settings →
+  Payments → Monthly statements** (also on **Sales → Recurring invoices**) the last month's statement goes to the
+  customers you choose on a day of each month, once each.
+- **Ageing.** **Accounting → Reports → Aged receivables / Aged payables** shows what is open on any day by due date or
+  document date, in the buckets you type (30,60,90), per customer or supplier and currency with AED totals. Click a
+  figure to list its documents. The line under the table compares the total with the receivables (1100) or payables
+  (2000) account, with goods received but not billed and an exchange revaluation of that day shown apart; a difference
+  left points to opening balances or journals on the account itself.
+- **Credit limits.** An owner or admin edits a customer to set a **credit limit** (AED) or put it **on credit hold**.
+  Under **Settings → Payments → Credit control** choose **Warn** (the invoice is issued and keeps the warning) or
+  **Refuse** (it is refused); confirmed sales orders not invoiced yet can count too. An owner or admin may still issue or
+  confirm with a reason, which stays on the document. A sale paid at the till is never held back. A recurring invoice
+  held back this way stays a draft and the owners are told.
+- **Payment reminders.** Set up to six levels, before or after the due date (for example 3 days before, 7 and 30 days
+  after), each with its own English and Arabic message; a level may attach the statement or put the customer on credit
+  hold. A customer gets one email listing every invoice due. Pause reminders for a customer (edit it) or for one
+  invoice (**Pause the reminders** on the invoice), for example during a dispute. Statements, reminders and WhatsApp
+  sends appear on the customer's timeline.
+- **WhatsApp.** **WhatsApp** next to **Send by email** (and on the portal card) opens WhatsApp with the customer's mobile
+  number and a short English and Arabic message with the document's link and the amount due.
+- **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
+  cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
+  on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
+  returns and e-invoicing and later payments clear them.
+
 ---
 
 ## 5. Purchases

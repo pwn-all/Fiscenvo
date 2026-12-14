@@ -154,7 +154,7 @@ export const RECORD_OF: Record<ObjectKey, RecordType | null> = {
 };
 /** Events per object, as the server offers them (rules.rs `EVENTS`). */
 export const EVENTS: Record<ObjectKey, string[]> = {
-	customer: ['created', 'updated', 'field_changed', 'daily', 'weekly'],
+	customer: ['created', 'updated', 'field_changed', 'credit_exceeded', 'daily', 'weekly'],
 	item: ['created', 'updated', 'field_changed', 'below_reorder', 'batch_expiring', 'daily', 'weekly'],
 	invoice: ['created', 'updated', 'field_changed', 'issued', 'paid', 'overdue', 'daily', 'weekly'],
 	quote: ['created', 'updated', 'field_changed', 'accepted', 'converted', 'daily', 'weekly'],

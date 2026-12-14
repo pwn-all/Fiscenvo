@@ -8,6 +8,7 @@
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import { splitEmails } from '#lib/sales.ts';
+	import { blankTab, openWhatsapp, whatsappText } from '#lib/receivables.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
 	import Modal from './Modal.svelte';
@@ -110,6 +111,22 @@
 		}
 	}
 
+	/** The portal link on WhatsApp (customers only): created or refreshed, with a short text (docs/SALES.md "WhatsApp"). */
+	async function whatsapp() {
+		const tab = blankTab();
+		busy = 'wa';
+		try {
+			const r = await post<{ url: string; phone: string | null; company: string; portal: PortalLink }>(`${base}/whatsapp`);
+			portal = r.portal;
+			if ((await openWhatsapp(tab, r.phone, whatsappText({ kind: 'portal', company: r.company, url: r.url }))) === 'copied') toast(t('rcv.wa_copied'));
+		} catch (e) {
+			tab?.close();
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
 	const expiryOptions = $derived([
 		{ value: '30', label: t('portal.days', { n: 30 }) },
 		{ value: '90', label: t('portal.days', { n: 90 }) },
@@ -129,6 +146,7 @@
 		<input class="mono" readonly value={portal.url} dir="ltr" aria-label={text.card} onfocus={(e) => e.currentTarget.select()} />
 		<div class="row wrap">
 			<button class="btn sm primary" onclick={() => ((open = true), (error = ''), (errors = {}))} disabled={!emailEnabled || !!busy}><Icon name="send" size={16} />{t('portal.email')}</button>
+			{#if !supplierId}<button class="btn sm" onclick={whatsapp} disabled={!!busy}><Icon name="chat" size={16} />{t('rcv.whatsapp')}</button>{/if}
 			<button class="btn sm" onclick={copy}><Icon name="copy" size={16} />{t('share.copy')}</button>
 			<a class="btn sm" href={portal.url} target="_blank" rel="noopener noreferrer">{t('share.open')}</a>
 			<button class="btn sm" onclick={() => save()} disabled={!!busy}><Icon name="refresh" size={16} />{t('share.refresh')}</button>

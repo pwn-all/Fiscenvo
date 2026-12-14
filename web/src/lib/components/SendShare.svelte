@@ -2,12 +2,13 @@
 	// "Send and share" card for an issued invoice, a quote, a sales order or a delivery note: the encrypted customer link, emailing the
 	// document and the delivery history (manual, recurring and reminder emails).
 	import { untrack } from 'svelte';
-	import { del, get, post } from '#lib/api.ts';
+	import { api, del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
 	import { splitEmails, type SalesCard } from '#lib/sales.ts';
+	import { blankTab, openWhatsapp, whatsappText, type DunningPause } from '#lib/receivables.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
@@ -18,9 +19,18 @@
 		id,
 		number,
 		customerEmail = null,
+		pause = undefined,
 		onsent
-	}: { cid: string; kind: 'invoice' | 'quote' | 'sales-order' | 'delivery-note'; id: string; number: string; customerEmail?: string | null; onsent?: () => void } =
-		$props();
+	}: {
+		cid: string;
+		kind: 'invoice' | 'quote' | 'sales-order' | 'delivery-note';
+		id: string;
+		number: string;
+		customerEmail?: string | null;
+		/** An invoice's reminder pause (`undefined`: not an open invoice, no reminders to pause). */
+		pause?: DunningPause | null;
+		onsent?: () => void;
+	} = $props();
 
 	const base = $derived(`/api/companies/${cid}/${kind}s/${id}`);
 	let card = $state<SalesCard | null>(null);
@@ -114,6 +124,42 @@
 	}
 
 	const originLabel = (o: string) => tc('mailo', o);
+
+	/** "Send on WhatsApp": the customer link (made or refreshed) and a short text in WhatsApp (docs/SALES.md "WhatsApp"). */
+	async function whatsapp() {
+		const tab = blankTab();
+		busy = 'wa';
+		try {
+			type Wa = { url: string; phone: string | null; number: string; company: string; currency: string; amount: string | null; date: string | null; pay_url: string | null };
+			const r = await post<Wa>(`${base}/whatsapp`);
+			const text = whatsappText({ kind, company: r.company, number: r.number, currency: r.currency, amount: r.amount, date: r.date ? date(r.date) : null, url: r.url, pay_url: r.pay_url });
+			if ((await openWhatsapp(tab, r.phone, text)) === 'copied') toast(t('rcv.wa_copied'));
+			await load();
+		} catch (e) {
+			tab?.close();
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
+	// Reminders of an open invoice: paused (a dispute, a promise to pay) until a day, or going out.
+	let paused = $state<DunningPause | null>(untrack(() => pause ?? null));
+	let pauseForm = $state({ until: '', reason: '' });
+	let pauseOpen = $state(false);
+	async function setPause(p: DunningPause | null) {
+		busy = 'pause';
+		try {
+			const inv = await api<{ dunning_pause?: DunningPause | null }>('PUT', `${base}/reminders`, { pause: p });
+			paused = inv.dunning_pause ?? null;
+			pauseOpen = false;
+			toast(t(paused ? 'rcv.paused_toast' : 'rcv.resumed_toast'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
 </script>
 
 <section class="card stack tight">
@@ -130,8 +176,32 @@
 		{/if}
 
 		{#if canWrite()}
-			<button class="btn primary" onclick={openSend} disabled={!card.email_enabled || !!busy}><Icon name="send" size={18} />{t('mail.send')}</button>
+			<div class="row wrap">
+				<button class="btn primary" onclick={openSend} disabled={!card.email_enabled || !!busy}><Icon name="send" size={18} />{t('mail.send')}</button>
+				<button class="btn" onclick={whatsapp} disabled={!!busy}><Icon name="chat" size={18} />{t('rcv.whatsapp')}</button>
+			</div>
 			{#if !card.email_enabled}<p class="small muted">{t('mail.disabled')}</p>{/if}
+		{/if}
+		{#if pause !== undefined}
+			<h3 class="sub">{t('rcv.reminders')}</h3>
+			{#if paused}
+				<p class="small"><span class="badge warn">{paused.until ? t('rcv.paused_until', { date: date(paused.until) }) : t('rcv.paused')}</span>{#if paused.reason} <span class="muted">{paused.reason}</span>{/if}</p>
+				{#if canWrite()}<div><button class="btn sm" onclick={() => setPause(null)} disabled={!!busy}>{t('rcv.resume')}</button></div>{/if}
+			{:else if canWrite()}
+				{#if pauseOpen}
+					<div class="stack tight">
+						<Field id="pause-until" label={t('rcv.pause_until')} type="date" bind:value={pauseForm.until} optional hint={t('rcv.pause_until_hint')} />
+						<Field id="pause-reason" label={t('rcv.pause_reason')} bind:value={pauseForm.reason} optional maxlength={500} />
+						<div class="row">
+							<button class="btn sm" onclick={() => (pauseOpen = false)}>{t('common.cancel')}</button>
+							<button class="btn sm primary" disabled={!!busy} onclick={() => setPause({ until: pauseForm.until || null, reason: pauseForm.reason.trim() || null })}>{t('rcv.pause')}</button>
+						</div>
+					</div>
+				{:else}
+					<p class="small muted">{t('rcv.reminders_on')}</p>
+					<div><button class="btn sm" onclick={() => (pauseOpen = true)}>{t('rcv.pause')}</button></div>
+				{/if}
+			{/if}
 		{/if}
 
 		<h3 class="sub">{t('share.title')}</h3>

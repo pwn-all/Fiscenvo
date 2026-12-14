@@ -281,6 +281,10 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
         "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
+        // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
+        "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \
+         AND NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = s.doc_id) RETURNING id",
         "DELETE FROM invoices WHERE deleted_at < now() - interval '30 days' AND status = 'draft' RETURNING id",
         // Only expenses that never reached the books; ever-booked ones are kept.
         // shortcut: voided booked records are kept for good; purge them after the retention period only

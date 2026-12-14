@@ -26,6 +26,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import SendShare from '#lib/components/SendShare.svelte';
+	import { overCredit } from '#lib/overcredit.ts';
 	import History from '#lib/components/History.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import BadDebtCard from '#lib/components/BadDebtCard.svelte';
@@ -91,8 +92,13 @@
 		busy = 'issue';
 		problems = [];
 		try {
-			inv = await post<Invoice>(`${base}/issue`);
+			// Past the customer's credit limit or hold an owner or admin may go ahead with a reason (docs/STATEMENTS.md).
+			const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('view.issue') };
+			const issued = await overCredit((reason) => post<Invoice>(`${base}/issue`, reason ? { credit_override_reason: reason } : undefined), isAdmin(), prompt);
+			if (!issued) return;
+			inv = issued;
 			toast(t('view.issued_toast', { number: inv.number ?? '' }));
+			if (inv.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
 			if (!problems.length) toastError(e);
@@ -572,6 +578,13 @@
 		{/if}
 
 		<div class="layout">
+			{#if inv.credit_check}
+				<p class="alert {inv.credit_check.outcome === 'warned' ? 'warn' : 'info'} small credit-note" role="status">
+					{inv.credit_check.outcome === 'warned'
+						? t('rcv.issued_warned', { exposure: money(inv.credit_check.exposure), limit: money(inv.credit_check.limit ?? '0') })
+						: t('rcv.issued_overridden', { by: inv.credit_check.by, reason: inv.credit_check.reason ?? '' })}
+				</p>
+			{/if}
 			<InvoiceDocument invoice={inv} seller={app.company.profile} {logo} />
 
 			<aside class="stack no-print">
@@ -689,7 +702,14 @@
 							{#if inv.expense_id}<a class="btn sm" href="/c/{cid}/expenses?open={inv.expense_id}">{t('sb.open_expense')}</a>{/if}
 						</section>
 					{:else}
-						<SendShare {cid} kind="invoice" id={inv.id} number={inv.number ?? ''} customerEmail={inv.customer?.email ?? null} />
+						<SendShare
+							{cid}
+							kind="invoice"
+							id={inv.id}
+							number={inv.number ?? ''}
+							customerEmail={inv.customer?.email ?? null}
+							pause={inv.kind === 'invoice' && Number(inv.totals.due) > 0 ? (inv.dunning_pause ?? null) : undefined}
+						/>
 					{/if}
 
 					{#if inv.kind === 'invoice'}

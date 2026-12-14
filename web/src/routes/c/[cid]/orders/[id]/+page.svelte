@@ -4,7 +4,8 @@
 	import { goto } from '$app/navigation';
 	import { downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { overCredit } from '#lib/overcredit.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { computeTotals } from '#lib/calc.ts';
@@ -75,7 +76,9 @@
 			});
 			if (!ok) return;
 		}
-		const o = await run(status, () => post<Order>(`${base}/status`, { status }));
+		// Confirming past the customer's credit limit or hold: an owner or admin may go ahead with a reason (docs/STATEMENTS.md).
+		const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') };
+		const o = await run(status, () => overCredit((reason) => post<Order>(`${base}/status`, { status, credit_override_reason: reason }), isAdmin(), prompt));
 		if (o) {
 			order = o;
 			toast(t('so.updated'));

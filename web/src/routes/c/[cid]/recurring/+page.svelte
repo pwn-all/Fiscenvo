@@ -1,27 +1,22 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get, post, put } from '#lib/api.ts';
-	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { get, post } from '#lib/api.ts';
+	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
-	import type { RecurringSummary, SalesSettings } from '#lib/sales.ts';
-	import Field from '#lib/components/Field.svelte';
+	import type { RecurringSummary } from '#lib/sales.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import ReceivablesSettings from '#lib/components/ReceivablesSettings.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<RecurringSummary[] | null>(null);
-	let settings = $state<SalesSettings | null>(null);
-	let rem = $state({ enabled: false, offsets: '', message: '' });
-	let remErrors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state<string | null>(null);
 
 	async function load(id: string) {
 		try {
 			items = await get<RecurringSummary[]>(`/api/companies/${id}/recurring`);
-			settings = await get<SalesSettings>(`/api/companies/${id}/sales/settings`);
-			rem = { enabled: settings.reminders.enabled, offsets: settings.reminders.offsets.join(', '), message: settings.reminders.message ?? '' };
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -43,32 +38,6 @@
 			await load(cid);
 		} catch (e) {
 			toastError(e);
-		} finally {
-			busy = null;
-		}
-	}
-
-	async function saveReminders(e: SubmitEvent) {
-		e.preventDefault();
-		busy = 'rem';
-		remErrors = {};
-		try {
-			const offsets = rem.offsets
-				.split(/[,;\s]+/)
-				.filter(Boolean)
-				.map(Number);
-			if (offsets.some((n) => !Number.isInteger(n))) {
-				remErrors = { offsets: 'invalid' };
-				return;
-			}
-			settings = await put<SalesSettings>(`/api/companies/${cid}/sales/settings`, {
-				reminders: { enabled: rem.enabled, offsets, message: rem.message.trim() || undefined }
-			});
-			rem.offsets = settings.reminders.offsets.join(', ');
-			toast(t('rem.saved'));
-		} catch (err) {
-			remErrors = Object.fromEntries(Object.entries(fieldErrors(err)).map(([k, v]) => [k.split('.').pop()!, v]));
-			toastError(err);
 		} finally {
 			busy = null;
 		}
@@ -136,28 +105,6 @@
 			{/if}
 		</section>
 
-		{#if settings}
-			<section class="card stack">
-				<div class="stack tight">
-					<h2>{t('rem.title')}</h2>
-					<p class="small muted">{t('rem.intro')}</p>
-				</div>
-				{#if !settings.email_enabled}<div class="alert">{t('mail.disabled')}</div>{/if}
-				<form class="stack" onsubmit={saveReminders} novalidate>
-					<fieldset class="stack" disabled={!isAdmin()}>
-						<label class="check"><input type="checkbox" bind:checked={rem.enabled} /><span>{t('rem.enabled')}</span></label>
-						<div class="grid c2">
-							<Field id="rem-offsets" label={t('rem.offsets')} bind:value={rem.offsets} dir="ltr" hint={t('rem.offsets_hint')} error={remErrors.offsets} />
-							<Field id="rem-msg" label={t('rem.message')} type="textarea" rows={2} bind:value={rem.message} optional error={remErrors.message} />
-						</div>
-					</fieldset>
-					{#if isAdmin()}
-						<div class="row end"><button class="btn primary" type="submit" disabled={busy === 'rem'}>{t('common.save')}</button></div>
-					{:else}
-						<p class="small muted">{t('rem.admin_only')}</p>
-					{/if}
-				</form>
-			</section>
-		{/if}
+		<ReceivablesSettings {cid} />
 	</div>
 </div>

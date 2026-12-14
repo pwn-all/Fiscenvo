@@ -19,6 +19,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
+	import AccountStatement from '#lib/components/AccountStatement.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
@@ -296,6 +297,13 @@
 					{/each}
 				</ul>
 			{/if}
+		</section>
+		<section class="card stack">
+			<div class="stack tight">
+				<h2>{t('rcv.statement')}</h2>
+				<p class="small muted">{t('rcv.supplier_statement_intro')}</p>
+			</div>
+			<AccountStatement {cid} supplierId={id} />
 		</section>
 		<History {cid} kind="suppliers" {id} />
 	{/if}

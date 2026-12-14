@@ -463,3 +463,765 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     assert_eq!(ceo.ok("GET", &format!("{base}/sales/settings"), None).await["reminders"]["enabled"], true);
     assert_eq!(ceo.ok("GET", &format!("{base}/recurring/{rid}"), None).await["paused"], true);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Receivables follow-up: statements, ageing, credit control, dunning, opening items, WhatsApp
+// ---------------------------------------------------------------------------------------------------------------
+
+fn dec(v: &Value) -> rust_decimal::Decimal {
+    v.as_str().map(|s| s.parse().unwrap()).unwrap_or_else(|| v.to_string().parse().unwrap_or_default())
+}
+
+fn day(offset: i64) -> String {
+    (today() + Duration::days(offset)).to_string()
+}
+
+/// A VAT-registered company with mail, its owner signed in.
+async fn company(
+    label: &str,
+) -> Option<(axum::Router, sqlx::PgPool, Arc<Mutex<Vec<String>>>, Browser, String, String)> {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("{label}-{run}@falcon.ae");
+    ceo.register("Aisha", &email, "correct horse battery staple").await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": format!("Falcon {label} LLC"), "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    Some((app, db, inbox, ceo, format!("/api/companies/{cid}"), run))
+}
+
+async fn customer(ceo: &mut Browser, base: &str, name: &str, email: Option<&str>, trn: &str) -> String {
+    let c = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": trn, "email": email,
+                         "phone": "+971501234567", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    c["id"].as_str().unwrap().to_string()
+}
+
+/// Issues an invoice of `price` + 5% VAT (USD at 3.6725 with `usd`); returns its id and number.
+async fn invoice(
+    ceo: &mut Browser,
+    base: &str,
+    cust: &str,
+    issue: &str,
+    due: &str,
+    price: &str,
+    usd: bool,
+) -> (String, String) {
+    let (currency, rate) = if usd { ("USD", json!("3.6725")) } else { ("AED", Value::Null) };
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": cust, "issue_date": issue, "due_date": due, "currency": currency,
+                         "exchange_rate": rate, "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })),
+        )
+        .await;
+    let id = draft["id"].as_str().unwrap().to_string();
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    (id, issued["number"].as_str().unwrap().to_string())
+}
+
+async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust_decimal::Decimal {
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis=accrual"), None).await;
+    let rows = tb["rows"].as_array().unwrap();
+    rows.iter()
+        .find(|r| r["code"] == code)
+        .map_or(rust_decimal::Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
+}
+
+/// B071, B072, B076: statements (activity and open items, PDF, XLSX, CSV, email, bulk and monthly runs), ageing tied to
+/// 1100 and 2000 with its drill-down, supplier statements, and WhatsApp sends.
+#[tokio::test]
+async fn statements_ageing_and_whatsapp() {
+    let Some((app, db, inbox, mut ceo, base, run)) = company("stmt").await else { return };
+    let oasis = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
+    let dune = customer(&mut ceo, &base, "Dune", Some(&format!("ap-{run}@dune.ae")), "100765432200003").await;
+    let coral = customer(&mut ceo, &base, "Coral", Some(&format!("ap-{run}@coral.ae")), "100765432300003").await;
+    let (a, a_no) = invoice(&mut ceo, &base, &oasis, &day(-60), &day(-45), "1000", false).await;
+    let pay = |date: String, amount: &str| json!({ "date": date, "amount": amount, "method": "30" });
+    ceo.ok("POST", &format!("{base}/invoices/{a}/payments"), Some(pay(day(-40), "300"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{a}/payments"), Some(pay(day(-10), "100"))).await;
+    let (b, _) = invoice(&mut ceo, &base, &oasis, &day(-30), &day(-20), "200", false).await;
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{b}/credit-note"), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    let mut cn_doc = ceo.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    cn_doc["issue_date"] = json!(day(-30));
+    ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn_doc)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    let (_usd, usd_no) = invoice(&mut ceo, &base, &dune, &day(-10), &day(20), "100", true).await;
+    let (d, _) = invoice(&mut ceo, &base, &coral, &day(-100), &day(-95), "100", false).await;
+    ceo.ok("POST", &format!("{base}/invoices/{d}/payments"), Some(pay(day(-90), "105"))).await;
+
+    // (B071-1, 3) Activity and open items; payments after the last day stay out.
+    let st =
+        ceo.ok("GET", &format!("{base}/customers/{oasis}/statement?from={}&to={}", day(-50), day(-15)), None).await;
+    let acc = &st["accounts"][0];
+    assert_eq!(
+        (acc["currency"].as_str(), dec(&acc["opening"]), dec(&acc["closing"])),
+        (Some("AED"), dec(&json!("1050")), dec(&json!("750")))
+    );
+    let kinds: Vec<(&str, String)> = acc["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["kind"].as_str().unwrap(), l["amount"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("payment", "-300.00".into()), ("invoice", "210.00".into()), ("credit_note", "-210.00".into())],
+        "{st}"
+    );
+    let items = acc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "only the unpaid invoice, with what is left: {items:?}");
+    assert_eq!(
+        (items[0]["number"].as_str(), dec(&items[0]["open"]), items[0]["bucket"].as_u64()),
+        (Some(a_no.as_str()), dec(&json!("750")), Some(1))
+    );
+    // (B072-2) The sum of every customer's closing balance is 1100 on that day, and so is the ageing.
+    let mut total = rust_decimal::Decimal::ZERO;
+    for c in [&oasis, &dune, &coral] {
+        let s = ceo.ok("GET", &format!("{base}/customers/{c}/statement?to={}", day(0)), None).await;
+        total += s["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["currency"] == "AED")
+            .map(|a| dec(&a["closing"]))
+            .sum::<rust_decimal::Decimal>();
+    }
+    let usd_aed = dec(&json!("385.61")); // 105 USD at 3.6725, its own rate
+    assert_eq!(total + usd_aed, control(&mut ceo, &base, "1100", &day(0)).await);
+    let past = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of={}", day(-15)), None).await;
+    assert_eq!(
+        (dec(&past["total"]), dec(&past["reconciliation"]["difference"])),
+        (dec(&json!("750")), rust_decimal::Decimal::ZERO),
+        "{past}"
+    );
+    let now = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of={}", day(0)), None).await;
+    assert_eq!(dec(&now["reconciliation"]["ledger"]), dec(&now["total"]), "ties to 1100: {}", now["reconciliation"]);
+    let oasis_row = now["rows"].as_array().unwrap().iter().find(|r| r["party"] == "Oasis").unwrap();
+    assert_eq!(
+        dec(&oasis_row["amounts"][2]),
+        dec(&json!("650")),
+        "due 45 days ago: 31-60 days, later payments counted"
+    );
+    // A cell's drill-down: exactly its documents.
+    let cell: Vec<&Value> =
+        now["items"].as_array().unwrap().iter().filter(|i| i["party"] == "Oasis" && i["bucket"] == 2).collect();
+    assert_eq!(
+        (cell.len(), cell.iter().map(|i| dec(&i["aed"])).sum::<rust_decimal::Decimal>()),
+        (1, dec(&json!("650")))
+    );
+    let dune_row = now["rows"].as_array().unwrap().iter().find(|r| r["party"] == "Dune").unwrap();
+    assert_eq!(
+        (dune_row["currency"].as_str(), dec(&dune_row["total"]), dec(&dune_row["total_aed"])),
+        (Some("USD"), dec(&json!("105")), usd_aed)
+    );
+    let by_date = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?by=date&buckets=15,45"), None).await;
+    assert_eq!(by_date["labels"].as_array().unwrap().len(), 4);
+    let (status, err) = ceo.call("GET", &format!("{base}/ledger/reports/aged-receivables?buckets=60,30"), None).await;
+    assert_eq!((status, err["fields"]["buckets"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    for (format, magic) in [("pdf", "%PDF-"), ("xlsx", "PK"), ("csv", "\u{feff}")] {
+        let res = tower::ServiceExt::oneshot(
+            app.clone(),
+            ceo.request("GET", &format!("{base}/customers/{oasis}/statement?type=open&format={format}"), "", true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{format}");
+        let body = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).starts_with(magic), "{format}");
+        let res = tower::ServiceExt::oneshot(
+            app.clone(),
+            ceo.request("GET", &format!("{base}/ledger/reports/aged-payables?format={format}"), "", true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "ageing {format}");
+    }
+
+    // Emailed with its PDF, to one customer, then to the overdue ones in a run.
+    let sent = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers/{oasis}/statement/email"),
+            Some(json!({ "type": "open", "until": day(0), "language": "en" })),
+        )
+        .await;
+    assert_eq!((sent["ok"].as_bool(), sent["origin"].as_str()), (Some(true), Some("statement")));
+    let (text, files) = wait_mail(&inbox, "the documents open on your account").await;
+    assert!(
+        text.contains("AED 650.00") && files.len() == 1 && files[0].starts_with("Statement-Oasis"),
+        "{text} {files:?}"
+    );
+    let ran = ceo
+        .ok("POST", &format!("{base}/statements/email"), Some(json!({ "filter": "overdue", "until": day(0) })))
+        .await;
+    assert_eq!(
+        (ran["sent"].as_i64(), ran["results"][0]["customer_id"].as_str()),
+        (Some(1), Some(oasis.as_str())),
+        "{ran}"
+    );
+    let (status, _) =
+        ceo.call("POST", &format!("{base}/statements/email"), Some(json!({ "filter": "everyone" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // (B071-4) Monthly: each customer with a balance at the end of last month gets last month's statement once, however
+    // many automation runs overlap.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/sales/settings"),
+        Some(json!({ "statements": { "enabled": true, "day": 1, "filter": "balance" } })),
+    )
+    .await;
+    let end = today().replace_day(1).unwrap() - Duration::days(1);
+    let mut due = 0;
+    for c in [&oasis, &dune, &coral] {
+        let s = ceo.ok("GET", &format!("{base}/customers/{c}/statement?to={end}"), None).await;
+        due += i64::from(
+            s["accounts"].as_array().unwrap().iter().any(|a| dec(&a["closing"]) != rust_decimal::Decimal::ZERO),
+        );
+    }
+    let mut second = Browser::new(&app);
+    second.login_mfa(&format!("stmt-{run}@falcon.ae"), "correct horse battery staple").await;
+    let path = format!("{base}/automation/run");
+    let (x, y) = tokio::join!(ceo.ok("POST", &path, None), second.ok("POST", &path, None));
+    let n = |v: &Value| v["sales"]["statements"]["sent"].as_i64().unwrap_or(0);
+    assert_eq!(n(&x) + n(&y), due, "{x} {y}");
+    assert!(due >= 1);
+    assert_eq!(n(&ceo.ok("POST", &path, None).await), 0, "once per month");
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sales_emails WHERE stage = $1 AND company_id = $2::uuid")
+            .bind(format!("statement:{}", &end.to_string()[..7]))
+            .bind(base.trim_start_matches("/api/companies/"))
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(claims, due);
+
+    // (B071-5) A supplier's statement: its bills less what was paid, as its open linked bills; AP ageing ties to 2000.
+    let sup = ceo
+        .ok(
+            "POST",
+            &format!("{base}/suppliers"),
+            Some(json!({ "name": "Gulf Paper", "trn": "100222333444003", "country": "AE" })),
+        )
+        .await;
+    let sup = sup["id"].as_str().unwrap().to_string();
+    let bill = |number: &str, date: i64, due: i64, net: &str| {
+        json!({ "date": day(date), "supplier_name": "Gulf Paper", "supplier_trn": "100222333444003", "document_number": number,
+                "description": "Paper", "category": "office", "currency": "AED", "net_amount": net, "vat_amount": "0",
+                "treatment": "out_of_scope", "payment_method": "bank_transfer", "due_date": day(due) })
+    };
+    let b1 = ceo.ok("POST", &format!("{base}/expenses"), Some(bill("GP-1", -30, -5, "1050"))).await;
+    ceo.ok("POST", &format!("{base}/expenses"), Some(bill("GP-2", -20, 10, "525"))).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses/{}/payments", b1["id"].as_str().unwrap()),
+        Some(json!({ "date": day(-2), "amount": "500" })),
+    )
+    .await;
+    let ss = ceo.ok("GET", &format!("{base}/suppliers/{sup}/statement?from={}", day(-40)), None).await;
+    assert_eq!(dec(&ss["accounts"][0]["closing"]), dec(&json!("1075")), "{ss}");
+    let ap = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables"), None).await;
+    let rec = &ap["reconciliation"];
+    assert_eq!(
+        (dec(&ap["total"]), dec(&rec["difference"])),
+        (dec(&json!("1075")), rust_decimal::Decimal::ZERO),
+        "{rec}"
+    );
+    assert_eq!(-control(&mut ceo, &base, "2000", &day(0)).await, dec(&ap["total"]) + dec(&rec["received_not_billed"]));
+
+    // B076: WhatsApp: the link and the phone; logged with the emails and on the timeline; drafts and other companies' no.
+    let wa = ceo.ok("POST", &format!("{base}/invoices/{a}/whatsapp"), None).await;
+    assert_eq!((wa["phone"].as_str(), dec(&wa["amount"])), (Some("+971501234567"), dec(&json!("650"))), "{wa}");
+    let card = ceo.ok("GET", &format!("{base}/invoices/{a}/sales"), None).await;
+    assert_eq!(card["emails"][0]["origin"], "whatsapp");
+    let timeline = ceo.ok("GET", &format!("{base}/customers/{oasis}/timeline"), None).await;
+    let types: Vec<&str> = timeline.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(types.contains(&"sent_whatsapp") && types.contains(&"sent_statement"), "{types:?}");
+    let unissued = draft(&mut ceo, &base, &oasis, "10").await;
+    let (status, _) = ceo.call("POST", &format!("{base}/invoices/{unissued}/whatsapp"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "drafts are never sent");
+    let Some((_, _, _, mut other, other_base, _)) = company("stmt2").await else { return };
+    let (status, _) = other.call("POST", &format!("{other_base}/invoices/{a}/whatsapp"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another company's invoice");
+    let (status, _) = other.call("GET", &format!("{base}/customers/{oasis}/statement"), None).await;
+    assert!(status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN);
+    let share = wa["url"].as_str().unwrap().to_string();
+    let share_id = share.split("/s/").nth(1).unwrap().split('#').next().unwrap();
+    ceo.ok("DELETE", &format!("{base}/shares/{share_id}"), None).await;
+    assert_eq!(open_link(&app, &share).await.0, StatusCode::GONE, "a revoked link answers 410");
+    let portal = ceo.ok("POST", &format!("{base}/customers/{dune}/portal/whatsapp"), None).await;
+    assert!(portal["url"].as_str().unwrap().contains("/p/"));
+
+    // A customer renamed since its invoices is one row, under its name of today.
+    set_customer(&mut ceo, &base, &oasis, json!({ "name": "Oasis Retail" })).await;
+    // A revaluation run restates the USD invoice at 3.70 on its day (105 × 3.70 − 385.61): shown apart, so the ageing
+    // at the documents' own rates still ties to 1100.
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/fx-revaluations"),
+        Some(json!({ "date": day(0), "rates": { "USD": "3.70" } })),
+    )
+    .await;
+    let now = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables?as_of={}", day(0)), None).await;
+    let rec = &now["reconciliation"];
+    assert_eq!(
+        (dec(&rec["revaluation"]), dec(&rec["difference"])),
+        (dec(&json!("2.89")), rust_decimal::Decimal::ZERO),
+        "{rec}"
+    );
+    let parties: Vec<&str> = now["rows"].as_array().unwrap().iter().filter_map(|r| r["party"].as_str()).collect();
+    assert!(parties.contains(&"Oasis Retail") && !parties.contains(&"Oasis"), "{parties:?}");
+
+    // A customer purged from the trash takes what was sent to it along: a backup's rows refer only to its own records.
+    ceo.ok("POST", &format!("{base}/customers/{coral}/statement/email"), Some(json!({ "language": "en" }))).await;
+    let sent_to = |db: sqlx::PgPool, id: String| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sales_emails WHERE doc_id = $1::uuid")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(sent_to(db.clone(), coral.clone()).await, 1);
+    assert_eq!(ceo.call("DELETE", &format!("{base}/customers/{coral}"), None).await.0, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE customers SET deleted_at = now() - interval '31 days' WHERE id = $1::uuid")
+        .bind(&coral)
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    assert_eq!(sent_to(db.clone(), coral.clone()).await, 0);
+    let _ = (usd_no,);
+}
+
+/// A member of the company with `role`, signed in.
+async fn member(
+    app: &axum::Router,
+    inbox: &Arc<Mutex<Vec<String>>>,
+    ceo: &mut Browser,
+    base: &str,
+    role: &str,
+    run: &str,
+) -> Browser {
+    let email = format!("{role}-{run}@falcon.ae");
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(role, &email, "correct horse battery staple").await;
+    verify_email(&mut b, inbox, &email).await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    b
+}
+
+async fn set_customer(ceo: &mut Browser, base: &str, id: &str, patch: Value) {
+    let mut c = ceo.ok("GET", &format!("{base}/customers/{id}"), None).await;
+    for (k, v) in patch.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    ceo.ok("PUT", &format!("{base}/customers/{id}"), Some(c)).await;
+}
+
+async fn draft(ceo: &mut Browser, base: &str, cust: &str, price: &str) -> String {
+    let d = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                         "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })),
+        )
+        .await;
+    d["id"].as_str().unwrap().to_string()
+}
+
+/// B073 and B074: credit limits and holds on invoices and sales orders (warn, block, override, two at once), the
+/// recurring invoice they hold back; dunning levels before and after the due date, one letter per customer with the
+/// statement, pauses, escalation to a hold, overlapping runs.
+#[tokio::test]
+async fn credit_control_and_dunning() {
+    let Some((app, _db, inbox, mut ceo, base, run)) = company("credit").await else { return };
+    let mut acc = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "block" } }))).await;
+    let falcon =
+        customer(&mut ceo, &base, "Falcon Retail", Some(&format!("ap-{run}@retail.ae")), "100765432100003").await;
+    set_customer(&mut ceo, &base, &falcon, json!({ "credit_limit": "1050" })).await;
+    let (first, _) = invoice(&mut ceo, &base, &falcon, &day(0), &day(30), "1000", false).await;
+    let issue = |id: &str| format!("{base}/invoices/{id}/issue");
+    // AED 1,050.00 against 1,050 is within; 1,050.01 is not.
+    let cent = draft(&mut ceo, &base, &falcon, "0.01").await;
+    let (status, err) = ceo.call("POST", &issue(&cent), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")), "{err}");
+    assert!(err["message"].as_str().unwrap().contains("AED 1,050.01"));
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "warn" } }))).await;
+    let warned = ceo.ok("POST", &issue(&cent), None).await;
+    assert_eq!(
+        (warned["credit_check"]["outcome"].as_str(), dec(&warned["credit_check"]["exposure"])),
+        (Some("warned"), dec(&json!("1050.01")))
+    );
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "block" } }))).await;
+    let more = draft(&mut ceo, &base, &falcon, "100").await;
+    let (status, _) =
+        acc.call("POST", &issue(&more), Some(json!({ "credit_override_reason": "Paid by cheque" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only an owner or admin goes past the limit");
+    let (status, err) = ceo.call("POST", &issue(&more), Some(json!({ "credit_override_reason": "x" }))).await;
+    assert_eq!(
+        (status, err["fields"]["credit_override_reason"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_short"))
+    );
+    let over = ceo.ok("POST", &issue(&more), Some(json!({ "credit_override_reason": "Cheque in hand" }))).await;
+    assert_eq!(
+        (over["credit_check"]["outcome"].as_str(), over["credit_check"]["reason"].as_str()),
+        (Some("overridden"), Some("Cheque in hand"))
+    );
+    let audit = ceo.ok("GET", &format!("{base}/audit?action=customer.credit_override"), None).await;
+    assert_eq!(audit[0]["details"]["doc_id"], over["id"], "{audit}");
+    assert!(!audit.to_string().contains("Cheque in hand"), "the reason stays in the sealed document");
+    // Payments lower the exposure.
+    let owed = |c: &Value| dec(&c["credit"]["owed"]);
+    let before = owed(&ceo.ok("GET", &format!("{base}/customers/{falcon}"), None).await);
+    assert_eq!(before, dec(&json!("1155.01")));
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{first}/payments"),
+        Some(json!({ "date": day(0), "amount": "1050", "method": "30" })),
+    )
+    .await;
+    assert_eq!(owed(&ceo.ok("GET", &format!("{base}/customers/{falcon}"), None).await), dec(&json!("105.01")));
+    // A hold refuses any new invoice.
+    set_customer(&mut ceo, &base, &falcon, json!({ "credit_hold": true })).await;
+    let small = draft(&mut ceo, &base, &falcon, "1").await;
+    let (status, err) = ceo.call("POST", &issue(&small), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_hold")));
+    // The limit and the hold are an owner's or admin's: an accountant's edit of the customer keeps them.
+    let mut c = acc.ok("GET", &format!("{base}/customers/{falcon}"), None).await;
+    (c["credit_hold"], c["credit_limit"], c["phone"]) = (json!(false), json!("99999"), json!("+971501110000"));
+    let kept = acc.ok("PUT", &format!("{base}/customers/{falcon}"), Some(c)).await;
+    assert_eq!(
+        (kept["credit_hold"].as_bool(), dec(&kept["credit_limit"]), kept["phone"].as_str()),
+        (Some(true), dec(&json!("1050")), Some("+971501110000")),
+        "{kept}"
+    );
+    // A recurring invoice held back by it: the owner hears of it.
+    let template = json!({ "kind": "invoice", "customer_id": falcon, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                           "transaction_flags": "00000000",
+                           "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "10", "tax_category": "S" }] });
+    ceo.ok("POST", &format!("{base}/recurring"), Some(json!({ "template": template, "frequency": "monthly", "start_date": day(0), "auto_issue": true, "name": "Retail retainer" }))).await;
+    let ran = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(ran["sales"]["recurring"]["failed"], 1, "{ran}");
+    let (text, _) = wait_mail(&inbox, "Retail retainer").await;
+    assert!(text.contains("credit limit"), "{text}");
+
+    // Sales orders count when the company says so; two at once never both use the room left.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/sales/settings"),
+        Some(json!({ "credit": { "mode": "block", "include_orders": true } })),
+    )
+    .await;
+    let big = customer(&mut ceo, &base, "Big Buyer", None, "100765432200003").await;
+    set_customer(&mut ceo, &base, &big, json!({ "credit_limit": "100000" })).await;
+    invoice(&mut ceo, &base, &big, &day(0), &day(30), "85714.29", false).await; // AED 90,000.00
+    let order = |price: &str| {
+        json!({ "kind": "invoice", "customer_id": big, "issue_date": day(0), "due_date": day(7), "currency": "AED",
+                                       "payment_means": "30", "transaction_flags": "00000000",
+                                       "lines": [{ "description": "Goods", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
+    };
+    let o15 = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order("14285.71"))).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirm = |id: &str, reason: Option<&str>| {
+        (format!("{base}/sales-orders/{id}/status"), json!({ "status": "confirmed", "credit_override_reason": reason }))
+    };
+    let (path, body) = confirm(&o15, None);
+    let (status, err) = ceo.call("POST", &path, Some(body)).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("credit_limit_exceeded")),
+        "AED 105,000 > 100,000"
+    );
+    let (path, body) = confirm(&o15, Some("Bank guarantee received"));
+    // Going past the limit is a person's decision: an API token without the full scope cannot, whatever the path.
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = ceo
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Shop", "scope": "write", "expires_days": 30 })))
+        .await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("authorization", format!("Bearer {}", token["token"].as_str().unwrap()))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+    let err: Value =
+        serde_json::from_slice(&http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes())
+            .unwrap_or_default();
+    assert_eq!(err["error"], "insufficient_scope", "{err}");
+    assert_eq!(ceo.ok("POST", &path, Some(body)).await["status"], "confirmed");
+    let twin = customer(&mut ceo, &base, "Twin Buyer", None, "100765432300003").await;
+    set_customer(&mut ceo, &base, &twin, json!({ "credit_limit": "100000" })).await;
+    invoice(&mut ceo, &base, &twin, &day(0), &day(30), "85714.29", false).await;
+    let mut o6 = Vec::new();
+    for _ in 0..2 {
+        let mut o = order("5714.29"); // AED 6,000.00
+        o["customer_id"] = json!(twin);
+        o6.push(ceo.ok("POST", &format!("{base}/sales-orders"), Some(o)).await["id"].as_str().unwrap().to_string());
+    }
+    let mut tab = Browser::new(&app);
+    tab.login_mfa(&format!("credit-{run}@falcon.ae"), "correct horse battery staple").await;
+    let ((p1, b1), (p2, b2)) = (confirm(&o6[0], None), confirm(&o6[1], None));
+    let (r1, r2) = tokio::join!(ceo.call("POST", &p1, Some(b1)), tab.call("POST", &p2, Some(b2)));
+    let mut got = [r1.0, r2.0];
+    got.sort();
+    assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{} {}", r1.1, r2.1);
+
+    // B074: dunning levels.
+    let levels = json!([
+        { "days": -3 },
+        { "days": 7 },
+        { "days": 30, "attach_statement": true, "hold": true, "message_en": "Please settle now", "message_ar": "يرجى السداد الآن" }
+    ]);
+    let s = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/sales/settings"),
+            Some(json!({ "reminders": { "enabled": true, "levels": levels }, "credit": { "mode": "block" } })),
+        )
+        .await;
+    assert_eq!(s["reminders"]["offsets"], json!([7, 30]));
+    let (status, err) = ceo
+        .call("PUT", &format!("{base}/sales/settings"), Some(json!({ "reminders": { "levels": [{ "days": -31 }] } })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["reminders.levels.0.days"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let mail = |n: &str| format!("ap-{run}@{n}.ae");
+    let mirage = customer(&mut ceo, &base, "Mirage", Some(&mail("mirage")), "100765432400003").await;
+    let lagoon = customer(&mut ceo, &base, "Lagoon", Some(&mail("lagoon")), "100765432500003").await;
+    let reef = customer(&mut ceo, &base, "Reef", Some(&mail("reef")), "100765432600003").await;
+    let pearl = customer(&mut ceo, &base, "Pearl", Some(&mail("pearl")), "100765432700003").await;
+    let (_, m10) = invoice(&mut ceo, &base, &mirage, &day(-40), &day(-10), "100", false).await;
+    let (_, m35) = invoice(&mut ceo, &base, &mirage, &day(-65), &day(-35), "200", false).await;
+    let (_, l3) = invoice(&mut ceo, &base, &lagoon, &day(-27), &day(3), "300", false).await;
+    let (_, r8) = invoice(&mut ceo, &base, &reef, &day(-38), &day(-8), "400", false).await;
+    let (p9, p9_no) = invoice(&mut ceo, &base, &pearl, &day(-39), &day(-9), "500", false).await;
+    set_customer(
+        &mut ceo,
+        &base,
+        &reef,
+        json!({ "dunning_pause": { "until": day(30), "reason": "Promised to pay on the 1st" } }),
+    )
+    .await;
+    let paused = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/invoices/{p9}/reminders"),
+            Some(json!({ "pause": { "reason": "Disputed delivery" } })),
+        )
+        .await;
+    assert_eq!(paused["dunning_pause"]["reason"], "Disputed delivery");
+    let mut tab2 = Browser::new(&app);
+    tab2.login_mfa(&format!("credit-{run}@falcon.ae"), "correct horse battery staple").await;
+    let path = format!("{base}/automation/run");
+    let (x, y) = tokio::join!(ceo.ok("POST", &path, None), tab2.ok("POST", &path, None));
+    let sent = |v: &Value| v["sales"]["reminders"]["sent"].as_i64().unwrap_or(0);
+    assert_eq!(sent(&x) + sent(&y), 2, "Mirage and Lagoon, once each: {x} {y}");
+    let (text, files) = wait_mail(&inbox, "Please settle now").await;
+    assert!(
+        text.contains(&m10) && text.contains(&m35) && text.contains("about 2 invoices"),
+        "one letter, both invoices: {text}"
+    );
+    assert!(
+        files.contains(&format!("{m10}.pdf"))
+            && files.contains(&format!("{m35}.pdf"))
+            && files.iter().any(|f| f.starts_with("Statement-")),
+        "{files:?}"
+    );
+    assert_eq!(count_mail(&inbox, "Please settle now"), 1);
+    let (text, _) = wait_mail(&inbox, &format!("invoice {l3} for AED 315.00 is due on")).await;
+    assert!(text.contains("(in 3 days)"));
+    for n in [&r8, &p9_no] {
+        assert_eq!(count_mail(&inbox, n), 0, "{n}: paused");
+    }
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/customers/{mirage}"), None).await["credit_hold"],
+        true,
+        "the 30-day level escalates"
+    );
+    assert_eq!(sent(&ceo.ok("POST", &path, None).await), 0, "a level once per invoice");
+    let timeline = ceo.ok("GET", &format!("{base}/customers/{mirage}/timeline"), None).await;
+    assert!(timeline.as_array().unwrap().iter().any(|e| e["type"] == "sent_dunning" && e["ok"] == true), "{timeline}");
+    // Lifting the invoice's pause lets it through the next time.
+    ceo.ok("PUT", &format!("{base}/invoices/{p9}/reminders"), Some(json!({ "pause": null }))).await;
+    assert_eq!(sent(&ceo.ok("POST", &path, None).await), 1);
+    let _ = lagoon;
+}
+
+/// B075: open invoices and bills at a cut-over from a spreadsheet: posted nothing, out of VAT, in statements and ageing,
+/// paid afterwards through 1100; the opening journal checked; reruns add nothing; numbering continues; safeguards.
+#[tokio::test]
+async fn opening_items_at_cutover() {
+    let Some((app, _db, inbox, mut ceo, base, run)) = company("open").await else { return };
+    let cut = day(-40);
+    let rows = json!([
+        { "number": "INV-00042", "date": day(-70), "due_date": day(-50), "contact": "Sahara Trading", "trn": "100765432100003", "open": "1000" },
+        { "number": "OLD-2", "date": day(-60), "due_date": day(-30), "contact": "Sahara Trading", "trn": "100765432100003", "total": "800", "open": "500" },
+        { "number": "OLD-3", "date": day(-45), "due_date": day(-15), "contact": "Nile Imports", "currency": "USD", "rate": "3.6725", "open": "100" }
+    ]);
+    let body = |kind: &str, rows: &Value, cutover: &str| json!({ "cutover": cutover, "kind": kind, "rows": rows });
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("invoices", &rows, &cut))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_opening_journal")));
+    let line =
+        |account: &str, debit: &str, credit: &str| json!({ "account": account, "debit": debit, "credit": credit });
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/journals"),
+        Some(json!({ "date": cut, "memo": "Opening balances", "lines": [line("1100", "1867.25", "0"), line("2000", "0", "700"), line("3000", "0", "1167.25")] })),
+    )
+    .await;
+    let preview = ceo.ok("POST", &format!("{base}/opening-items/preview"), Some(body("invoices", &rows, &cut))).await;
+    assert_eq!(
+        (preview["new"].as_i64(), preview["customers_new"].as_i64(), preview["checks"]["matches"].as_bool()),
+        (Some(3), Some(2), Some(true)),
+        "{preview}"
+    );
+    let two = json!([rows[0], rows[1]]);
+    let short = ceo.ok("POST", &format!("{base}/opening-items/preview"), Some(body("invoices", &two, &cut))).await;
+    assert_eq!(
+        (dec(&short["checks"]["difference"]), short["checks"]["matches"].as_bool()),
+        (dec(&json!("367.25")), Some(false)),
+        "a difference shows"
+    );
+    let mut bad = rows.clone();
+    bad[0]["date"] = json!(day(-39));
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("invoices", &bad, &cut))).await;
+    assert_eq!(
+        (status, err["fields"]["rows.0.date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("after_cutover"))
+    );
+    // Owners and admins in a session only.
+    let mut acc = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
+    let (status, _) =
+        acc.call("POST", &format!("{base}/opening-items/import"), Some(body("invoices", &rows, &cut))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = ceo
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Sync", "scope": "full", "expires_days": 30 })))
+        .await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("{base}/opening-items/import"))
+        .header("authorization", format!("Bearer {}", token["token"].as_str().unwrap()))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body("invoices", &rows, &cut).to_string()))
+        .unwrap();
+    assert_eq!(
+        tower::ServiceExt::oneshot(app.clone(), req).await.unwrap().status(),
+        StatusCode::FORBIDDEN,
+        "never an API token"
+    );
+
+    let done = ceo.ok("POST", &format!("{base}/opening-items/import"), Some(body("invoices", &rows, &cut))).await;
+    assert_eq!(done["new"], 3);
+    let again = ceo.ok("POST", &format!("{base}/opening-items/import"), Some(body("invoices", &rows, &cut))).await;
+    assert_eq!(
+        (again["new"].as_i64(), again["already"].as_i64(), again["checks"]["matches"].as_bool()),
+        (Some(0), Some(3), Some(true)),
+        "{again}"
+    );
+    let bills =
+        json!([{ "number": "GP-77", "date": day(-50), "due_date": day(-20), "contact": "Gulf Paper", "open": "700" }]);
+    let b = ceo.ok("POST", &format!("{base}/opening-items/import"), Some(body("bills", &bills, &cut))).await;
+    assert_eq!((b["new"].as_i64(), b["checks"]["matches"].as_bool()), (Some(1), Some(true)), "{b}");
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &bills, &day(-41)))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cutover_fixed")));
+    // Two suppliers may use one number: the bill already here counts once, the other one is new.
+    let more = json!([bills[0], { "number": "GP-77", "date": day(-50), "contact": "Desert Supplies", "open": "300" }]);
+    let p = ceo.ok("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &more, &cut))).await;
+    assert_eq!(
+        (p["new"].as_i64(), p["already"].as_i64(), dec(&p["checks"]["documents"])),
+        (Some(1), Some(1), dec(&json!("1000"))),
+        "{p}"
+    );
+
+    // Nothing posts, nothing in VAT; statements and ageing show them; a later payment clears 1100.
+    assert_eq!(control(&mut ceo, &base, "1100", &day(0)).await, dec(&json!("1867.25")));
+    assert_eq!(control(&mut ceo, &base, "4000", &day(0)).await, rust_decimal::Decimal::ZERO);
+    let vat = ceo.ok("GET", &format!("{base}/reports/vat?from={}&to={}", day(-100), day(0)), None).await;
+    assert_eq!(vat["totals"]["taxable_aed"], "0.00");
+    let customers = ceo.ok("GET", &format!("{base}/customers"), None).await;
+    let sahara = customers.as_array().unwrap().iter().find(|c| c["name"] == "Sahara Trading").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = ceo.ok("GET", &format!("{base}/customers/{sahara}/statement?from={}", day(-100)), None).await;
+    let a = &st["accounts"][0];
+    assert_eq!(dec(&a["closing"]), dec(&json!("1500")), "{st}");
+    assert_eq!(
+        a["items"].as_array().unwrap().iter().map(|i| dec(&i["open"])).collect::<Vec<_>>(),
+        [dec(&json!("1000")), dec(&json!("500"))]
+    );
+    let ar = ceo.ok("GET", &format!("{base}/ledger/reports/aged-receivables"), None).await;
+    assert_eq!(
+        (dec(&ar["total"]), dec(&ar["reconciliation"]["difference"])),
+        (dec(&json!("1867.25")), rust_decimal::Decimal::ZERO),
+        "{}",
+        ar["reconciliation"]
+    );
+    let ap = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables"), None).await;
+    assert_eq!(
+        (dec(&ap["total"]), dec(&ap["reconciliation"]["difference"])),
+        (dec(&json!("700")), rust_decimal::Decimal::ZERO)
+    );
+    let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    let first = list.as_array().unwrap().iter().find(|i| i["number"] == "INV-00042").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{first}/payments"),
+        Some(json!({ "date": day(-30), "amount": "1000", "method": "30" })),
+    )
+    .await;
+    assert_eq!(control(&mut ceo, &base, "1100", &day(0)).await, dec(&json!("867.25")), "Dr bank, Cr 1100");
+    assert_eq!(control(&mut ceo, &base, "1010", &day(0)).await, dec(&json!("1000")));
+    // Our numbering continues after the imported numbers.
+    let (_, number) = invoice(&mut ceo, &base, &sahara, &day(0), &day(30), "10", false).await;
+    assert_eq!(number, "INV-00043");
+    // Once the company has documents of its own on or before the cut-over, no more open items.
+    invoice(&mut ceo, &base, &sahara, &day(-41), &day(-11), "10", false).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &bills, &cut))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("documents_before_cutover")));
+}

@@ -26,8 +26,8 @@ scope). The wizard suggests a category from the code's name and rate; the user r
 ### How imported documents behave
 
 Imported invoices, credit notes and purchases carry `imported_cutover` (the cut-over date). This is a
-database column set only by the move, never through the API, so it cannot be used to keep a document
-out of VAT.
+database column set only by the move and by open items from a spreadsheet (below, with the same safeguards), never on
+a document entered here, so it cannot be used to keep a document out of VAT.
 
 - **Ledger.** Their value is already inside the opening receivables and payables, so issuing them
   posts nothing. Only payments dated **after** the cut-over post (Dr bank / Cr receivables, a refund
@@ -58,6 +58,44 @@ database transaction, together with the move's "done" state; one import runs per
 Running the move again (a second pass after more documents were settled, or an interrupted first one)
 brings nothing twice: every imported record is remembered by its source id (`migration_records`),
 including the opening journal per cut-over date.
+
+## Open items from a spreadsheet
+
+For an app without a connector here (or a manual ledger), Settings → Import / Export → **Open invoices and bills at the
+cut-over** brings in the customers' invoices and credit notes, or the suppliers' bills and credit notes, still open at
+the cut-over, from the old app's aged receivables or payables export (CSV or XLSX, mapped in the browser: number, date,
+due date, customer or supplier, TRN, currency, exchange rate, total, what is still open, a type column for credit
+notes). Step by step: what and when, the file, the columns, then a check before the import.
+
+They behave exactly as the documents a move brings over (above): issued with their numbers and `imported_cutover`,
+posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
+the portal show them, and payments after the cut-over clear them (Dr bank, Cr 1100; Dr 2000, Cr bank). An invoice is one
+out-of-scope line of its total with what was settled before as one payment on the cut-over; a bill is its open amount
+(as a move brings it), linked to the supplier profile that fits it. New customers are created (matched by TRN, then
+name). Our numbering continues after the imported numbers.
+
+Safeguards, because such a document never reaches a VAT return:
+
+- Owners and admins only, in a signed-in session (never an API token or a messenger link: `403`).
+- **One cut-over per company.** The first import (or move) fixes it; another date answers `409 cutover_fixed`.
+- **An opening journal on that day** (the old app's trial balance) must be posted first (`409 no_opening_journal`).
+  The check compares it with the documents (1100 for invoices, 2000 for bills; those already brought in count too) and
+  shows the difference (AED 1 tolerance); importing with a difference is the user's decision.
+- Every document dated on or before the cut-over (`422 rows.N.date: after_cutover`).
+- Refused once the company has a document of its own (sales, self-billed or purchase) dated on or before the cut-over,
+  a filed VAT return starting on or before it, or closed books over it (`409 documents_before_cutover`,
+  `409 period_locked`). The import re-checks this holding the company row, so nothing slips in between.
+- Rows are checked one by one (`422 rows.N.field`: numbers up to 60 characters, positive amounts in fils up to
+  1,000,000,000,000, what is open never above the total, a known currency with a rate for any but AED, a valid TRN).
+- **Reruns add nothing**: an invoice whose number this customer already brought in at this cut-over, or a bill of the
+  same supplier and number, is counted as `already`; an invoice number used by another document is refused
+  (`422 rows.N.number: taken`).
+- Audited (`opening_items.imported`: kind, cut-over and counts).
+
+`POST /api/companies/:cid/opening-items/preview` and `/opening-items/import` take
+`{ cutover, kind: "invoices" | "bills", rows: [{ number, date, due_date?, contact, trn?, currency?, rate?, total?, open,
+credit? }] }` (at most 2,000 rows) and answer `{ cutover, kind, new, customers_new, already, amount, checks: { account,
+journal, documents, difference, matches } }`.
 
 ## Choosing the cut-over date
 

@@ -10,7 +10,7 @@
 //! Automation (recurring runs, payment reminders) needs the company key, so it runs in `automate()`
 //! when a member opens the app or an API token calls it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
@@ -99,13 +99,16 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/companies/{cid}/recurring/{id}/pause", post(pause_recurring))
         .route("/api/companies/{cid}/sales/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/invoices/{id}/whatsapp", post(whatsapp_invoice))
+        .route("/api/companies/{cid}/quotes/{id}/whatsapp", post(whatsapp_quote))
+        .route("/api/companies/{cid}/invoices/{id}/reminders", axum::routing::put(pause_reminders))
 }
 
 pub fn public_routes() -> Router<AppState> {
     Router::new().route("/api/share/{id}", get(public_share))
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
@@ -1195,39 +1198,33 @@ impl SendReq {
     }
 }
 
+/// One send to a customer (`sales_emails.data`): an email, or a WhatsApp link opened by a member (`to` its phone).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-struct EmailLog {
-    to: Vec<String>,
-    cc: Vec<String>,
-    subject: String,
-    /// "manual", "recurring" or "reminder".
-    origin: String,
-    ok: bool,
-    error: Option<String>,
-    by: Option<String>,
-    share_id: Option<Uuid>,
-    attachments: Vec<String>,
-    at: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Purpose {
-    Document,
-    Reminder,
+pub(crate) struct EmailLog {
+    pub(crate) to: Vec<String>,
+    pub(crate) cc: Vec<String>,
+    pub(crate) subject: String,
+    /// "manual", "recurring", "reminder" (per invoice), "dunning" (the letter to the customer), "statement" or
+    /// "whatsapp".
+    pub(crate) origin: String,
+    pub(crate) ok: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) by: Option<String>,
+    pub(crate) share_id: Option<Uuid>,
+    pub(crate) attachments: Vec<String>,
+    pub(crate) at: String,
 }
 
 /// What a customer email says, in English and Arabic.
 struct Facts<'a> {
     kind: DocKind,
-    purpose: Purpose,
     company: &'a str,
     number: &'a str,
     currency: &'a str,
     total: Decimal,
     balance: Option<Decimal>,
     date: Option<String>,
-    days_late: i64,
     url: &'a str,
     pay_url: Option<&'a str>,
     xml: bool,
@@ -1260,25 +1257,23 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
     let date = f.date.as_deref().map(human_date);
     let balance = f.balance.map(|b| format!("{cur} {}", grouped(b)));
 
-    let subject_en = match (f.kind, f.purpose) {
-        (DocKind::Quote, _) => format!("Quotation {n} from {c}"),
-        (DocKind::Order, _) => format!("Sales order {n} from {c}"),
-        (DocKind::Delivery, _) => format!("Delivery note {n} from {c}"),
-        (DocKind::Invoice, Purpose::Document) => format!("Invoice {n} from {c}"),
-        (DocKind::Invoice, Purpose::Reminder) => format!("Reminder: invoice {n} from {c} is overdue"),
+    let subject_en = match f.kind {
+        DocKind::Quote => format!("Quotation {n} from {c}"),
+        DocKind::Order => format!("Sales order {n} from {c}"),
+        DocKind::Delivery => format!("Delivery note {n} from {c}"),
+        DocKind::Invoice => format!("Invoice {n} from {c}"),
     };
-    let subject_ar = match (f.kind, f.purpose) {
-        (DocKind::Quote, _) => format!("عرض سعر {n} من {c}"),
-        (DocKind::Order, _) => format!("أمر البيع {n} من {c}"),
-        (DocKind::Delivery, _) => format!("إشعار التسليم {n} من {c}"),
-        (DocKind::Invoice, Purpose::Document) => format!("فاتورة {n} من {c}"),
-        (DocKind::Invoice, Purpose::Reminder) => format!("تذكير: الفاتورة {n} من {c} متأخرة"),
+    let subject_ar = match f.kind {
+        DocKind::Quote => format!("عرض سعر {n} من {c}"),
+        DocKind::Order => format!("أمر البيع {n} من {c}"),
+        DocKind::Delivery => format!("إشعار التسليم {n} من {c}"),
+        DocKind::Invoice => format!("فاتورة {n} من {c}"),
     };
 
     let mut en = Vec::new();
     let mut ar = Vec::new();
-    match (f.kind, f.purpose) {
-        (DocKind::Quote, _) => {
+    match f.kind {
+        DocKind::Quote => {
             en.push(format!("{c} has sent you quotation {n} for {total}."));
             ar.push(format!("أرسلت إليكم {c} عرض السعر {n} بمبلغ {total}."));
             if let Some(d) = &date {
@@ -1286,7 +1281,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
                 ar.push(format!("العرض صالح حتى {d}."));
             }
         }
-        (DocKind::Order, _) => {
+        DocKind::Order => {
             en.push(format!("{c} confirms your order {n} for {total}."));
             ar.push(format!("تؤكد {c} طلبكم {n} بمبلغ {total}."));
             if let Some(d) = &date {
@@ -1294,14 +1289,14 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
                 ar.push(format!("التسليم مخطط بحلول {d}."));
             }
         }
-        (DocKind::Delivery, _) => {
+        DocKind::Delivery => {
             let d = date.clone().unwrap_or_default();
             en.push(format!("{c} has sent you delivery note {n} for the goods delivered on {d}."));
             ar.push(format!("أرسلت إليكم {c} إشعار التسليم {n} للبضائع المسلّمة في {d}."));
             en.push("It is not a tax invoice; the tax invoice follows.".into());
             ar.push("هذا الإشعار ليس فاتورة ضريبية؛ ستصلكم الفاتورة الضريبية لاحقًا.".into());
         }
-        (DocKind::Invoice, Purpose::Document) => {
+        DocKind::Invoice => {
             en.push(format!("{c} has sent you invoice {n} for {total}."));
             ar.push(format!("أرسلت إليكم {c} الفاتورة {n} بمبلغ {total}."));
             if let Some(d) = &date {
@@ -1314,20 +1309,6 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
                     ar.push(format!("الرصيد المستحق: {b}."));
                 }
             }
-        }
-        (DocKind::Invoice, Purpose::Reminder) => {
-            let d = date.clone().unwrap_or_default();
-            let b = balance.clone().unwrap_or_else(|| total.clone());
-            en.push(format!(
-                "This is a friendly reminder that invoice {n} for {total} was due on {d} ({} days ago). The balance due is {b}.",
-                f.days_late
-            ));
-            en.push("If you have already paid, please ignore this message.".into());
-            ar.push(format!(
-                "نذكّركم بأن الفاتورة {n} بمبلغ {total} كانت مستحقة في {d} (قبل {} يومًا). الرصيد المستحق {b}.",
-                f.days_late
-            ));
-            ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة.".into());
         }
     }
     en.push(format!("\nView, print or download: {}", f.url));
@@ -1363,9 +1344,8 @@ async fn deliver(
     kind: DocKind,
     id: Uuid,
     req: &SendReq,
-    purpose: Purpose,
     origin: &str,
-) -> AppResult<EmailLog> {
+) -> AppResult<(EmailLog, Option<Uuid>)> {
     req.validate()?;
     let mailer = crate::smtp::mailer(st, ctx).await?.ok_or_else(email_off)?;
     let doc = load_doc(st, ctx, kind, id).await?;
@@ -1374,20 +1354,15 @@ async fn deliver(
         return Err(AppError::field("to", "required"));
     }
     let link = ensure_share(st, ctx, &doc).await?;
-    let attach = purpose == Purpose::Document && req.attach_xml.unwrap_or(true);
-    let xml = doc.xml.as_ref().filter(|_| attach);
-    let days_late =
-        doc.date.as_deref().and_then(v::parse_date).map(|d| (invoices::today() - d).whole_days()).unwrap_or_default();
+    let xml = doc.xml.as_ref().filter(|_| req.attach_xml.unwrap_or(true));
     let facts = Facts {
         kind,
-        purpose,
         company: doc.seller.display_name(),
         number: &doc.number,
         currency: &doc.currency,
         total: doc.total,
         balance: doc.balance,
         date: doc.date.clone(),
-        days_late,
         url: &link.url,
         pay_url: doc.pay_url.as_deref(),
         xml: xml.is_some(),
@@ -1432,7 +1407,7 @@ async fn deliver(
         json!({ "doc_kind": kind.as_str(), "doc_id": id, "origin": origin, "ok": sent.is_ok(), "recipients": to.len() + req.cc.len() }),
     )
     .await;
-    Ok(EmailLog {
+    let log = EmailLog {
         to,
         cc: req.cc.clone(),
         subject,
@@ -1443,29 +1418,40 @@ async fn deliver(
         share_id: Some(link.id),
         attachments: attachments.into_iter().map(|a| a.0).collect(),
         at: now(),
-    })
+    };
+    Ok((log, buyer(&doc)))
 }
 
-async fn insert_log(
+/// The customer a document is for (its timeline), none for a deleted one.
+fn buyer(doc: &DocView) -> Option<Uuid> {
+    doc.print.buyer.as_ref().map(|c| c.id).filter(|id| !id.is_nil())
+}
+
+/// Logs a send about a document (`doc_kind` "invoice", "quote", …) or a customer ("customer": statements, dunning
+/// letters), with the customer it went to (its timeline). With `stage` it is a claim: `None` when that stage of that
+/// document was logged before (`sales_emails_stage_idx`), so two runs at once send it once.
+pub(crate) async fn insert_log(
     st: &AppState,
     ctx: &CompanyCtx,
-    kind: DocKind,
+    doc_kind: &str,
     doc_id: Uuid,
+    customer: Option<Uuid>,
     stage: Option<&str>,
     log: &EmailLog,
 ) -> AppResult<Option<Uuid>> {
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let done = sqlx::query(
-        "INSERT INTO sales_emails (id, company_id, doc_kind, doc_id, stage, data) VALUES ($1, $2, $3, $4, $5, $6) \
+        "INSERT INTO sales_emails (id, company_id, doc_kind, doc_id, stage, data, customer_id) VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(kind.as_str())
+    .bind(doc_kind)
     .bind(doc_id)
     .bind(stage)
     .bind(seal_doc(&ctx.dek, "sales_emails", id, log))
+    .bind(customer)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1473,7 +1459,7 @@ async fn insert_log(
     Ok((done == 1).then_some(id))
 }
 
-async fn update_log(st: &AppState, ctx: &CompanyCtx, id: Uuid, log: &EmailLog) -> AppResult<()> {
+pub(crate) async fn update_log(st: &AppState, ctx: &CompanyCtx, id: Uuid, log: &EmailLog) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE sales_emails SET data = $2 WHERE id = $1")
         .bind(id)
@@ -1494,8 +1480,8 @@ pub async fn send_document(
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
-    let log = deliver(st, ctx, kind, id, req, Purpose::Document, "manual").await?;
-    insert_log(st, ctx, kind, id, None, &log).await?;
+    let (log, customer) = deliver(st, ctx, kind, id, req, "manual").await?;
+    insert_log(st, ctx, kind.as_str(), id, customer, None, &log).await?;
     if let Some(e) = &log.error {
         return Err(AppError::new(
             StatusCode::FAILED_DEPENDENCY,
@@ -2103,6 +2089,9 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
                 sqlx::query_scalar("SELECT next_run FROM recurring WHERE id = $1").bind(rid).fetch_one(&st.db).await?;
             data.last_error = Some(format!("{date}: issuing failed: {}", describe(&e)));
             save_recurring_state(st, ctx, rid, next, true, &data).await?;
+            if let AppError::Api { code: "credit_limit_exceeded" | "credit_hold", .. } = &e {
+                credit_blocked(st, ctx, &data.name, rid, date).await;
+            }
             return Ok(RunOutcome::Failed);
         }
     }
@@ -2112,6 +2101,32 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
         ..Default::default()
     });
     Ok(RunOutcome::Created { invoice: inv, issued: data.auto_issue, send })
+}
+
+/// Tells the owners and admins that a recurring invoice was held back by its customer's credit limit or hold (its
+/// draft kept, the schedule paused), instead of leaving it to be noticed in the list.
+async fn credit_blocked(st: &AppState, ctx: &CompanyCtx, name: &str, rid: Uuid, date: Date) {
+    let to: Vec<String> = match sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await
+    {
+        Ok(to) if !to.is_empty() => to,
+        _ => return,
+    };
+    let link = format!("{}/c/{}/recurring/{rid}", st.cfg.public_url.trim_end_matches('/'), ctx.id);
+    let subject = format!("Recurring invoice held: credit limit / فاتورة متكررة موقوفة: حد الائتمان ({name})");
+    let body = format!(
+        "The recurring invoice \"{name}\" of {date} was not issued: it would take the customer past its credit limit, \
+         or the customer is on credit hold. The draft is kept and the schedule is paused. Review it here:\n{link}\n\n\
+         لم تصدر الفاتورة المتكررة \"{name}\" بتاريخ {date}: فهي تتجاوز حد الائتمان للعميل، أو أن العميل موقوف ائتمانيًا. \
+         حُفظت المسودة وأُوقف الجدول مؤقتًا. راجعها هنا:\n{link}{}",
+        crate::mail::FOOTER
+    );
+    crate::mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
 }
 
 async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
@@ -2141,16 +2156,13 @@ async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                     created += 1;
                     issued += u32::from(was_issued);
                     if let Some(req) = send {
-                        let outcome =
-                            match deliver(st, ctx, DocKind::Invoice, invoice, &req, Purpose::Document, "recurring")
-                                .await
-                            {
-                                Ok(log) => {
-                                    insert_log(st, ctx, DocKind::Invoice, invoice, None, &log).await?;
-                                    log.error
-                                }
-                                Err(e) => Some(describe(&e)),
-                            };
+                        let outcome = match deliver(st, ctx, DocKind::Invoice, invoice, &req, "recurring").await {
+                            Ok((log, customer)) => {
+                                insert_log(st, ctx, "invoice", invoice, customer, None, &log).await?;
+                                log.error
+                            }
+                            Err(e) => Some(describe(&e)),
+                        };
                         match outcome {
                             None => sent += 1,
                             Some(err) => {
@@ -2171,21 +2183,64 @@ async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Payment reminders
+// Payment reminders (dunning)
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Reminders {
     pub enabled: bool,
-    /// Days after the due date; each one is sent at most once per invoice.
+    /// Days after the due date of settings saved before levels: each is a level with the standard text. Saved settings
+    /// list the levels after the due date here too.
     pub offsets: Vec<u32>,
+    /// Put first in every reminder.
     pub message: Option<String>,
+    /// The levels (docs/SALES.md "Payment reminders"), by days from the due date.
+    pub levels: Vec<Level>,
 }
 
 impl Default for Reminders {
     fn default() -> Self {
-        Self { enabled: false, offsets: vec![3, 14, 30], message: None }
+        Self { enabled: false, offsets: vec![3, 14, 30], message: None, levels: Vec::new() }
+    }
+}
+
+/// One dunning level: reached `days` after an invoice's due date (negative: before it, a reminder that a payment
+/// falls due; 0 on the day).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Level {
+    pub days: i32,
+    /// Instead of the standard subject.
+    pub subject: Option<String>,
+    /// Put first in the English and the Arabic part (after `Reminders::message`).
+    pub message_en: Option<String>,
+    pub message_ar: Option<String>,
+    /// Attach the customer's open items (a statement as at the day of the reminder).
+    pub attach_statement: bool,
+    /// Escalation: the customer goes on credit hold when this level goes out (docs/STATEMENTS.md "Credit control").
+    pub hold: bool,
+}
+
+/// A level's claim in the log of an invoice: `overdue_14` (as reminders were always logged), `before_3`, `before_0`.
+fn stage(days: i32) -> String {
+    if days > 0 { format!("overdue_{days}") } else { format!("before_{}", -days) }
+}
+
+impl Reminders {
+    /// The levels in force, by days (settings saved before levels: their offsets).
+    pub fn levels(&self) -> Vec<Level> {
+        let mut out: Vec<Level> = if self.levels.is_empty() {
+            self.offsets
+                .iter()
+                .map(|d| Level { days: i32::try_from(*d).unwrap_or(i32::MAX), ..Default::default() })
+                .collect()
+        } else {
+            self.levels.clone()
+        };
+        out.sort_by_key(|l| l.days);
+        out.dedup_by_key(|l| l.days);
+        out
     }
 }
 
@@ -2193,9 +2248,14 @@ impl Default for Reminders {
 #[serde(default)]
 pub struct SalesSettings {
     pub reminders: Reminders,
+    /// Monthly statements to customers (docs/STATEMENTS.md).
+    pub statements: crate::statements::StatementRun,
+    /// Credit limits checked on issue and confirmation (docs/STATEMENTS.md "Credit control").
+    pub credit: crate::statements::CreditControl,
 }
 
-async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<SalesSettings> {
+/// The company's sales settings (defaults when never saved).
+pub(crate) async fn settings_of(st: &AppState, ctx: &CompanyCtx) -> AppResult<SalesSettings> {
     let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM sales_settings WHERE company_id = $1")
         .bind(ctx.id)
         .fetch_optional(&st.db)
@@ -2206,9 +2266,16 @@ async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<SalesSettin
     })
 }
 
+async fn settings_json(st: &AppState, ctx: &CompanyCtx, s: &SalesSettings) -> AppResult<Value> {
+    let mut reminders = json!(s.reminders);
+    reminders["levels"] = json!(s.reminders.levels());
+    Ok(json!({ "reminders": reminders, "statements": s.statements, "credit": s.credit,
+               "email_enabled": crate::smtp::enabled(st, ctx.id).await? }))
+}
+
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    let s = load_settings(&st, &ctx).await?;
-    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": crate::smtp::enabled(&st, ctx.id).await? })))
+    let s = settings_of(&st, &ctx).await?;
+    Ok(Json(settings_json(&st, &ctx, &s).await?))
 }
 
 async fn put_settings(
@@ -2218,19 +2285,29 @@ async fn put_settings(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut e = Errors::default();
-    s.reminders.offsets.sort_unstable();
-    s.reminders.offsets.dedup();
-    if s.reminders.offsets.len() > 6 {
-        e.add("reminders.offsets", "too_long");
+    let levels = s.reminders.levels();
+    if levels.len() > 6 {
+        e.add("reminders.levels", "too_long");
     }
-    if s.reminders.offsets.iter().any(|d| !(1..=365).contains(d)) {
-        e.add("reminders.offsets", "out_of_range");
+    for (i, l) in levels.iter().enumerate() {
+        if !(-30..=365).contains(&l.days) {
+            e.add(format!("reminders.levels.{i}.days"), "out_of_range");
+        }
+        e.opt_text(&format!("reminders.levels.{i}.subject"), &l.subject, 200);
+        e.opt_text(&format!("reminders.levels.{i}.message_en"), &l.message_en, 2000);
+        e.opt_text(&format!("reminders.levels.{i}.message_ar"), &l.message_ar, 2000);
     }
-    if s.reminders.enabled && s.reminders.offsets.is_empty() {
-        e.add("reminders.offsets", "required");
+    if s.reminders.enabled && levels.is_empty() {
+        e.add("reminders.levels", "required");
     }
     e.opt_text("reminders.message", &s.reminders.message, 2000);
+    s.statements.validate(&mut e);
+    if !["off", "warn", "block"].contains(&s.credit.mode.as_str()) {
+        e.add("credit.mode", "invalid");
+    }
     e.finish()?;
+    s.reminders.offsets = levels.iter().filter_map(|l| u32::try_from(l.days).ok().filter(|d| *d > 0)).collect();
+    s.reminders.levels = levels;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO sales_settings (company_id, data) VALUES ($1, $2) \
@@ -2241,65 +2318,401 @@ async fn put_settings(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "sales.settings_updated", json!({ "reminders": s.reminders.enabled })).await;
-    Ok(Json(json!({ "reminders": s.reminders, "email_enabled": crate::smtp::enabled(&st, ctx.id).await? })))
+    ctx.audit(
+        &st.db,
+        "sales.settings_updated",
+        json!({ "reminders": s.reminders.enabled, "statements": s.statements.enabled, "credit": s.credit.mode }),
+    )
+    .await;
+    Ok(Json(settings_json(&st, &ctx, &s).await?))
 }
 
-/// The latest reminder stage an invoice has reached, if any (`offsets` sorted ascending).
-fn reminder_stage(offsets: &[u32], days_late: i64) -> Option<u32> {
-    offsets.iter().rev().copied().find(|o| days_late >= i64::from(*o))
+/// An invoice a reminder letter lists.
+struct Reminded {
+    number: String,
+    currency: String,
+    total: Decimal,
+    balance: Decimal,
+    due: String,
+    /// Days after the due date (negative: before it).
+    days: i64,
+    url: String,
+    pay_url: Option<String>,
 }
 
-/// Emails overdue customers. Only the latest reached stage is sent (no burst of three emails for
-/// an invoice found 40 days late), and each stage at most once: the stage is claimed in the log first.
-async fn run_reminders(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-    let settings = load_settings(st, ctx).await?.reminders;
-    if !settings.enabled || !crate::smtp::enabled(st, ctx.id).await? {
+fn when(r: &Reminded) -> (String, String) {
+    match r.days {
+        d if d > 0 => (format!("{d} days ago"), format!("قبل {d} يومًا")),
+        0 => ("today".into(), "اليوم".into()),
+        d => (format!("in {} days", -d), format!("بعد {} يومًا", -d)),
+    }
+}
+
+/// What one reminder letter says, in English and Arabic: one invoice as reminders always said it, several as a list with
+/// what is due per currency. `lead`: the general and the level's message, per language.
+fn letter(
+    company: &str,
+    list: &[Reminded],
+    lead: (String, String),
+    subject: Option<&str>,
+    statement: bool,
+    lang: &str,
+) -> (String, String) {
+    let c = company;
+    let (mut en, mut ar) = (Vec::new(), Vec::new());
+    let (subject_en, subject_ar);
+    if let [r] = list {
+        let (n, total, b, d) = (
+            &r.number,
+            format!("{} {}", r.currency, grouped(r.total)),
+            format!("{} {}", r.currency, grouped(r.balance)),
+            human_date(&r.due),
+        );
+        let (w_en, w_ar) = when(r);
+        if r.days > 0 {
+            subject_en = format!("Reminder: invoice {n} from {c} is overdue");
+            subject_ar = format!("تذكير: الفاتورة {n} من {c} متأخرة");
+            en.push(format!("This is a friendly reminder that invoice {n} for {total} was due on {d} ({w_en}). The balance due is {b}."));
+            ar.push(format!("نذكّركم بأن الفاتورة {n} بمبلغ {total} كانت مستحقة في {d} ({w_ar}). الرصيد المستحق {b}."));
+        } else {
+            subject_en = format!("Reminder: invoice {n} from {c} is due on {d}");
+            subject_ar = format!("تذكير: الفاتورة {n} من {c} مستحقة في {d}");
+            en.push(format!("This is a friendly reminder that invoice {n} for {total} is due on {d} ({w_en}). The balance due is {b}."));
+            ar.push(format!("نذكّركم بأن الفاتورة {n} بمبلغ {total} مستحقة في {d} ({w_ar}). الرصيد المستحق {b}."));
+        }
+        en.push("If you have already paid, please ignore this message.".into());
+        ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة.".into());
+        en.push(format!("\nView, print or download: {}", r.url));
+        ar.push(format!("\nللعرض أو الطباعة أو التنزيل: {}", r.url));
+        if let Some(p) = &r.pay_url {
+            en.push(format!("Pay online: {p}"));
+            ar.push(format!("الدفع عبر الإنترنت: {p}"));
+        }
+        en.push("A PDF copy is attached.".into());
+        ar.push("نسخة PDF مرفقة.".into());
+    } else {
+        let k = list.len();
+        subject_en = format!("Payment reminder: {k} invoices from {c}");
+        subject_ar = format!("تذكير بالدفع: {k} فواتير من {c}");
+        en.push(format!("This is a friendly reminder about {k} invoices on your account with {c}:"));
+        ar.push(format!("نذكّركم بالفواتير التالية ({k}) في حسابكم لدى {c}:"));
+        let mut due: BTreeMap<&str, Decimal> = BTreeMap::new();
+        for r in list {
+            let (w_en, w_ar) = when(r);
+            let (d, b) = (human_date(&r.due), format!("{} {}", r.currency, grouped(r.balance)));
+            en.push(format!("• {}: {b} due on {d} ({w_en}) {}", r.number, r.url));
+            ar.push(format!("• {}: {b} مستحقة في {d} ({w_ar}) {}", r.number, r.url));
+            *due.entry(&r.currency).or_default() += r.balance;
+        }
+        let total: Vec<String> = due.iter().map(|(cur, x)| format!("{cur} {}", grouped(*x))).collect();
+        en.push(format!("\nTotal due: {}.", total.join("; ")));
+        ar.push(format!("\nإجمالي المستحق: {}.", total.join("؛ ")));
+        en.push("If you have already paid, please ignore this message. PDF copies are attached.".into());
+        ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة. نسخ PDF مرفقة.".into());
+    }
+    if statement {
+        en.push("Your statement of open items is attached.".into());
+        ar.push("كشف البنود المفتوحة في حسابكم مرفق.".into());
+    }
+    let with = |lead: &str, body: Vec<String>| {
+        let lead = if lead.is_empty() { String::new() } else { format!("{lead}\n\n") };
+        format!("{lead}{}\n\n{c}", body.join("\n"))
+    };
+    let (en, ar) = (with(&lead.0, en), with(&lead.1, ar));
+    let (subject_en, subject_ar) = match subject {
+        Some(s) => (s.to_string(), s.to_string()),
+        None => (subject_en, subject_ar),
+    };
+    match lang {
+        "en" => (subject_en, en),
+        "ar" => (subject_ar, ar),
+        _ if subject.is_some() => (subject_en, format!("{en}\n\n———\n\n{ar}")),
+        _ => (format!("{subject_en} / {subject_ar}"), format!("{en}\n\n———\n\n{ar}")),
+    }
+}
+
+/// The reminders a customer gets now, as one letter: `list` every open invoice that reached a level (invoice, the level
+/// it reached), `new` those whose level was not sent yet. Claims the letter (`dunning:{day}` on the customer: two runs
+/// at once send it once) and each new level, sends, logs the outcome on all of them. `None`: another run sent it.
+#[allow(clippy::too_many_arguments)]
+async fn remind(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mailer: &crate::mail::Mailer,
+    c: &Customer,
+    email: &str,
+    list: &[(&Stored, &Level)],
+    new: &[(&Stored, &Level)],
+    general: Option<&str>,
+) -> AppResult<Option<bool>> {
+    let today = invoices::today();
+    let level = new.iter().map(|x| x.1).max_by_key(|l| l.days).expect("something new");
+    let pending = EmailLog { to: vec![email.to_string()], origin: "dunning".into(), at: now(), ..Default::default() };
+    let Some(letter_id) =
+        insert_log(st, ctx, "customer", c.id, Some(c.id), Some(&format!("dunning:{today}")), &pending).await?
+    else {
+        return Ok(None);
+    };
+    let invoice_log = EmailLog { origin: "reminder".into(), ..pending.clone() };
+    let mut claims = Vec::new();
+    for (s, l) in new {
+        if let Some(id) = insert_log(st, ctx, "invoice", s.id, Some(c.id), Some(&stage(l.days)), &invoice_log).await? {
+            claims.push(id);
+        }
+    }
+    if claims.is_empty() {
+        // A run of the day before took these levels meanwhile (two runs across midnight): nothing new to send.
+        sqlx::query("DELETE FROM sales_emails WHERE id = $1 AND company_id = $2")
+            .bind(letter_id)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?;
+        return Ok(None);
+    }
+    // Shares, PDFs and the text; at most 20 invoices in one letter (the oldest due first).
+    let mut shown: Vec<&(&Stored, &Level)> = list.iter().collect();
+    shown.sort_by(|a, b| (&a.0.doc.input.due_date, &a.0.number).cmp(&(&b.0.doc.input.due_date, &b.0.number)));
+    let (mut reminded, mut attachments) = (Vec::new(), Vec::new());
+    let mut company = String::new();
+    let mut reply = None;
+    let built: AppResult<()> = async {
+        for (s, _) in shown.iter().take(20) {
+            let doc = load_doc(st, ctx, DocKind::Invoice, s.id).await?;
+            let link = ensure_share(st, ctx, &doc).await?;
+            let due = s.doc.input.due_date.clone().unwrap_or_default();
+            let days = v::parse_date(&due).map_or(0, |d| (today - d).whole_days());
+            (company, reply) = (doc.seller.display_name().to_string(), doc.seller.email.clone());
+            if attachments.len() < 10 {
+                attachments.push((
+                    doc.print.filename(),
+                    "application/pdf".to_string(),
+                    render_pdf(doc.print.clone()).await?,
+                ));
+            }
+            reminded.push(Reminded {
+                number: doc.number.clone(),
+                currency: doc.currency.clone(),
+                total: doc.total,
+                balance: doc.balance.unwrap_or(doc.total),
+                due,
+                days,
+                url: link.url,
+                pay_url: doc.pay_url.clone(),
+            });
+        }
+        if level.attach_statement {
+            let s = crate::statements::customer_statement(&invoices::load_all(st, ctx).await?, c, today, today);
+            let pdf = crate::statements::pdf(&company, &s, "open").await?;
+            attachments.push((format!("Statement-{today}.pdf"), "application/pdf".to_string(), pdf));
+        }
+        Ok(())
+    }
+    .await;
+    let lead = |m: &Option<String>| [general, m.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    let sent = match built {
+        Err(e) => Err(describe(&e)),
+        Ok(()) => {
+            let (subject, body) = letter(
+                &company,
+                &reminded,
+                (lead(&level.message_en), lead(&level.message_ar)),
+                level.subject.as_deref(),
+                level.attach_statement,
+                "both",
+            );
+            let out = Outgoing {
+                to: vec![email.to_string()],
+                cc: Vec::new(),
+                reply_to: reply.or_else(|| Some(ctx.auth.email.clone())),
+                from_name: Some(company.clone()),
+                subject,
+                body,
+                attachments: attachments.clone(),
+            };
+            mailer.send_full(&out).await.map(|_| out.subject)
+        }
+    };
+    if let Err(e) = &sent {
+        tracing::warn!("payment reminder to customer {} failed: {e}", c.id);
+    }
+    let log = EmailLog {
+        subject: sent.as_ref().cloned().unwrap_or_default(),
+        ok: sent.is_ok(),
+        error: sent.as_ref().err().cloned(),
+        attachments: attachments.into_iter().map(|a| a.0).collect(),
+        ..pending
+    };
+    update_log(st, ctx, letter_id, &log).await?;
+    for id in claims {
+        update_log(st, ctx, id, &EmailLog { origin: "reminder".into(), ..log.clone() }).await?;
+    }
+    ctx.audit(
+        &st.db,
+        "sales.reminder",
+        json!({ "customer_id": c.id, "level": level.days, "invoices": list.len(), "ok": log.ok }),
+    )
+    .await;
+    if log.ok && level.hold && !c.data.credit_hold {
+        customers::set_credit_hold(st, ctx, c.id, true).await?;
+    }
+    Ok(Some(log.ok))
+}
+
+/// Emails customers about invoices due and overdue (docs/SALES.md "Payment reminders"): each open invoice reaches the
+/// latest level its days from the due date allow (no burst of three letters for an invoice found 40 days late); a
+/// level is sent once per invoice; a customer gets one letter at the highest level any of its invoices just reached,
+/// listing every invoice that reached a level. Paused customers and invoices get nothing.
+async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) -> AppResult<Value> {
+    let levels = settings.levels();
+    if !settings.enabled || levels.is_empty() || !crate::smtp::enabled(st, ctx.id).await? {
         return Ok(json!({ "sent": 0, "failed": 0 }));
     }
+    let Some(mailer) = crate::smtp::mailer(st, ctx).await? else { return Ok(json!({ "sent": 0, "failed": 0 })) };
     let today = invoices::today();
+    let all = invoices::load_all(st, ctx).await?;
+    let mut by: BTreeMap<Uuid, Vec<(&Stored, &Level)>> = BTreeMap::new();
+    for s in all.iter().filter(|s| s.kind == "invoice" && s.issued()) {
+        let (Some(due), Some(customer)) =
+            (s.doc.input.due_date.as_deref().and_then(v::parse_date), s.doc.input.customer_id)
+        else {
+            continue;
+        };
+        if s.doc.totals().due <= Decimal::ZERO || s.doc.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
+            continue;
+        }
+        let days = (today - due).whole_days();
+        if let Some(level) = levels.iter().rev().find(|l| days >= i64::from(l.days)) {
+            by.entry(customer).or_default().push((s, level));
+        }
+    }
+    if by.is_empty() {
+        return Ok(json!({ "sent": 0, "failed": 0 }));
+    }
+    let done: std::collections::HashSet<(Uuid, String)> = sqlx::query_as(
+        "SELECT doc_id, stage FROM sales_emails WHERE company_id = $1 AND doc_kind = 'invoice' AND stage IS NOT NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .collect();
+    let customers = invoices::customer_map(st, ctx).await?;
     let (mut sent, mut failed) = (0, 0);
-    for s in invoices::load_all(st, ctx).await? {
-        if s.kind != "invoice" || !s.issued() {
+    for (id, list) in by {
+        let Some(c) = customers.get(&id) else { continue }; // deleted: nobody to write to
+        if c.data.dunning_pause.as_ref().is_some_and(|p| p.active(today)) {
             continue;
         }
-        let t = s.doc.totals();
-        let (Some(due), Some(email)) = (
-            s.doc.input.due_date.as_deref().and_then(v::parse_date),
-            s.doc.customer.as_ref().and_then(|c| c.data.email.clone()),
-        ) else {
-            continue;
-        };
-        let Some(stage) = reminder_stage(&settings.offsets, (today - due).whole_days()) else { continue };
-        if t.due <= Decimal::ZERO {
+        let frozen = list.iter().find_map(|(s, _)| s.doc.customer.as_ref().and_then(|c| c.data.email.clone()));
+        let Some(email) = c.data.email.clone().or(frozen) else { continue };
+        let new: Vec<(&Stored, &Level)> =
+            list.iter().copied().filter(|(s, l)| !done.contains(&(s.id, stage(l.days)))).collect();
+        if new.is_empty() {
             continue;
         }
-        let pending = EmailLog { to: vec![email.clone()], origin: "reminder".into(), at: now(), ..Default::default() };
-        let stage = format!("overdue_{stage}");
-        let Some(log_id) = insert_log(st, ctx, DocKind::Invoice, s.id, Some(&stage), &pending).await? else { continue };
-        let req = SendReq { to: vec![email], message: settings.message.clone(), ..Default::default() };
-        let log = match deliver(st, ctx, DocKind::Invoice, s.id, &req, Purpose::Reminder, "reminder").await {
-            Ok(log) => log,
-            Err(e) => EmailLog { error: Some(describe(&e)), ..pending },
-        };
-        if log.ok {
-            sent += 1
-        } else {
-            failed += 1
+        match remind(st, ctx, &mailer, c, &email, &list, &new, settings.message.as_deref()).await? {
+            Some(true) => sent += 1,
+            Some(false) => failed += 1,
+            None => {}
         }
-        update_log(st, ctx, log_id, &log).await?;
     }
     Ok(json!({ "sent": sent, "failed": failed }))
 }
 
-/// Due work for this company: recurring invoices first (so new invoices can be emailed), then
-/// payment reminders.
+/// Due work for this company: recurring invoices first (so new invoices can be emailed), then payment reminders and
+/// monthly statements.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Accountant {
         return Ok(json!({}));
     }
-    // Safe on several instances at once: each recurring run and reminder is claimed by a row insert.
-    Ok(json!({ "recurring": run_recurring(st, ctx).await?, "reminders": run_reminders(st, ctx).await? }))
+    let settings = settings_of(st, ctx).await?;
+    // Safe on several instances at once: each recurring run, reminder and statement is claimed by a row insert.
+    let recurring = run_recurring(st, ctx).await?;
+    let reminders = run_reminders(st, ctx, &settings.reminders).await?;
+    let statements = crate::statements::automate(st, ctx, &settings.statements).await.unwrap_or_else(|e| {
+        tracing::warn!("monthly statements not sent: {e:?}");
+        json!({ "error": "statements" })
+    });
+    Ok(json!({ "recurring": recurring, "reminders": reminders, "statements": statements }))
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp and reminder pauses
+// ---------------------------------------------------------------------------
+
+/// "Send on WhatsApp" (docs/SALES.md "WhatsApp"): the document's customer link (made or refreshed) and the customer's
+/// phone, for the `wa.me` link the member's browser opens with a short bilingual text (`web/src/lib/sales.ts`). Nothing
+/// is sent from the server; the send is logged with the document's emails and on the customer's timeline.
+pub(crate) async fn whatsapp(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
+    let doc = load_doc(st, ctx, kind, id).await?;
+    let link = ensure_share(st, ctx, &doc).await?;
+    let phone = doc.print.buyer.as_ref().and_then(|c| c.data.phone.clone());
+    let log = EmailLog {
+        to: phone.clone().into_iter().collect(),
+        origin: "whatsapp".into(),
+        ok: true,
+        by: Some(ctx.auth.name.clone()),
+        share_id: Some(link.id),
+        at: now(),
+        ..Default::default()
+    };
+    insert_log(st, ctx, kind.as_str(), id, buyer(&doc), None, &log).await?;
+    ctx.audit(&st.db, "sales.whatsapp", json!({ "doc_kind": kind.as_str(), "doc_id": id })).await;
+    // One amount: what is still due on an invoice, else the total; a delivery note has none.
+    let amount = (kind != DocKind::Delivery).then(|| doc.balance.unwrap_or(doc.total));
+    Ok(Json(json!({
+        "url": link.url, "phone": phone, "number": doc.number, "company": doc.seller.display_name(),
+        "currency": doc.currency, "amount": amount, "date": doc.date, "pay_url": doc.pay_url,
+    })))
+}
+
+async fn whatsapp_invoice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    whatsapp(&st, &ctx, DocKind::Invoice, id).await
+}
+
+async fn whatsapp_quote(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    whatsapp(&st, &ctx, DocKind::Quote, id).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RemindersIn {
+    /// None (or `null`): reminders go out again.
+    pause: Option<customers::DunningPause>,
+}
+
+/// Pauses or resumes payment reminders for one issued invoice (a dispute, a promise to pay).
+async fn pause_reminders(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<RemindersIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    if let Some(p) = &req.pause {
+        p.validate(&mut e, "pause.");
+    }
+    e.finish()?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    if !s.issued() || s.kind != "invoice" {
+        return Err(AppError::conflict("not_issued", "Only issued invoices get payment reminders"));
+    }
+    s.doc.dunning_pause = req.pause;
+    invoices::save(&st, &ctx, &mut s).await?;
+    ctx.audit(&st.db, "invoice.reminders_paused", json!({ "invoice_id": id, "paused": s.doc.dunning_pause.is_some() }))
+        .await;
+    Ok(Json(s.to_json(None)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2689,10 +3102,47 @@ mod tests {
     }
 
     #[test]
-    fn reminder_stage_is_the_latest_reached() {
-        assert_eq!(reminder_stage(&[3, 14, 30], 2), None);
-        assert_eq!(reminder_stage(&[3, 14, 30], 3), Some(3));
-        assert_eq!(reminder_stage(&[3, 14, 30], 40), Some(30));
+    fn levels_from_offsets_and_their_claims() {
+        let old = Reminders { offsets: vec![14, 3], ..Default::default() };
+        assert_eq!(old.levels().iter().map(|l| l.days).collect::<Vec<_>>(), [3, 14], "saved before levels");
+        let l = |days| Level { days, ..Default::default() };
+        let r = Reminders { levels: vec![l(30), l(-3), l(7), l(7)], ..Default::default() };
+        assert_eq!(r.levels().iter().map(|l| l.days).collect::<Vec<_>>(), [-3, 7, 30]);
+        assert_eq!((stage(14), stage(0), stage(-3)), ("overdue_14".into(), "before_0".into(), "before_3".into()));
+    }
+
+    #[test]
+    fn one_letter_lists_every_invoice_due() {
+        let r = |n: &str, days: i64| Reminded {
+            number: n.into(),
+            currency: "AED".into(),
+            total: Decimal::new(105000, 2),
+            balance: Decimal::new(50000, 2),
+            due: "2026-11-01".into(),
+            days,
+            url: format!("https://x/s/{n}"),
+            pay_url: Some("https://pay".into()),
+        };
+        let (subject, body) =
+            letter("Falcon", &[r("INV-7", 14)], ("Thank you".into(), "شكرًا".into()), None, false, "both");
+        assert!(subject.starts_with("Reminder: invoice INV-7") && subject.contains("تذكير"));
+        assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
+        assert!(
+            body.contains("(14 days ago)") && body.contains("قبل 14 يومًا") && body.contains("Pay online: https://pay")
+        );
+        let (subject, body) = letter("Falcon", &[r("INV-8", -3)], (String::new(), String::new()), None, false, "en");
+        assert!(subject.contains("is due on 1 Nov 2026") && body.contains("(in 3 days)") && !body.contains("قبل"));
+        let (subject, body) = letter(
+            "Falcon",
+            &[r("INV-1", 35), r("INV-2", 10)],
+            (String::new(), String::new()),
+            Some("Final notice"),
+            true,
+            "both",
+        );
+        assert_eq!(subject, "Final notice");
+        assert!(body.contains("about 2 invoices") && body.contains("INV-1") && body.contains("https://x/s/INV-2"));
+        assert!(body.contains("Total due: AED 1,000.00") && body.contains("statement of open items is attached"));
     }
 
     #[test]
@@ -2717,28 +3167,24 @@ mod tests {
         assert_eq!(grouped(Decimal::new(-5, 1)), "-0.50");
         let f = Facts {
             kind: DocKind::Invoice,
-            purpose: Purpose::Reminder,
             company: "Falcon",
             number: "INV-00007",
             currency: "AED",
             total: Decimal::new(105000, 2),
             balance: Some(Decimal::new(50000, 2)),
             date: Some("2026-11-01".into()),
-            days_late: 14,
             url: "https://x/s/1#k",
             pay_url: Some("https://pay"),
             xml: false,
             pdf: true,
         };
         let (subject, body) = compose(&f, "both", Some("Thank you"));
-        assert!(subject.starts_with("Reminder: invoice INV-00007") && subject.contains("تذكير"));
-        assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
+        assert!(subject.starts_with("Invoice INV-00007") && subject.contains("فاتورة"));
         assert!(
-            body.contains("https://x/s/1#k")
-                && body.contains("Pay online: https://pay")
-                && body.contains("قبل 14 يومًا")
+            body.starts_with("Thank you") && body.contains("Balance due: AED 500.00") && body.contains("1 Nov 2026")
         );
-        let (subject, body) = compose(&Facts { kind: DocKind::Quote, purpose: Purpose::Document, ..f }, "en", None);
+        assert!(body.contains("https://x/s/1#k") && body.contains("Pay online: https://pay"));
+        let (subject, body) = compose(&Facts { kind: DocKind::Quote, ..f }, "en", None);
         assert_eq!(subject, "Quotation INV-00007 from Falcon");
         assert!(!body.contains("قبل") && body.contains("A PDF copy is attached."));
     }
