@@ -43,8 +43,15 @@
 	});
 
 	// The record's own page, where there is one.
-	const href = (i: Item) =>
-		i.kind === 'invoice' ? `/c/${cid}/invoices/${i.record_id}` : i.kind === 'expense' ? `/c/${cid}/expenses?open=${i.record_id}` : null;
+	const href = (i: Item): string | null =>
+		(
+			{
+				invoice: `/c/${cid}/invoices/${i.record_id}`,
+				expense: `/c/${cid}/expenses?open=${i.record_id}`,
+				bank_transaction: `/c/${cid}/bank?line=${i.record_id}`,
+				journal: `/c/${cid}/accounting?tab=journal`
+			} as Record<string, string>
+		)[i.kind] ?? null;
 
 	async function mark(reviewed: boolean) {
 		if (!picked) return;
@@ -87,7 +94,7 @@
 				<ul class="list">
 					{#each items as item (item.kind + item.record_id)}
 						<li>
-							<button type="button" class="row between wrap" onclick={() => (picked = item)}>
+							<button type="button" class="row between wrap item" aria-current={picked?.record_id === item.record_id} onclick={() => (picked = item)}>
 								<span>{tc('rev.kind', item.kind)}{#if item.reason}{' · '}{item.reason}{/if}</span>
 								<span class="badge">{tc('rev.by', item.flagged_by)}</span>
 							</button>
@@ -119,3 +126,19 @@
 		{/if}
 	</div>
 </div>
+
+<style>
+	.item {
+		width: 100%;
+		padding-block: 12px;
+		background: none;
+		border: 0;
+		font: inherit;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
+	}
+	.item[aria-current='true'] {
+		font-weight: 600;
+	}
+</style>

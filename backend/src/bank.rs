@@ -618,6 +618,7 @@ async fn save_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> App
 /// Writes the line if it is still in the status and version it was read in (a line undone and matched
 /// again meanwhile has the same status but a newer version).
 async fn save_line(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, t: &mut Tx, from: &str) -> AppResult<()> {
+    reconciliation::ensure_open_in(db, ctx, t.account_id, t.date).await?;
     crate::revisions::track(db, ctx, "bank_transactions", t.id, &t.data).await?;
     let written: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "UPDATE bank_transactions SET data = $3, status = $4, updated_at = clock_timestamp() \
@@ -705,6 +706,8 @@ fn next_code(kind: &str, accounts: &[(Uuid, AccountData)], custom: &[ledger::Cus
     let range = match kind {
         "card" => 2020..2050,
         "cash" => 1001..1010,
+        // 1010 is where payments without an account go (`acct::BANK`): a provider's balance never shares it.
+        "clearing" => 1011..1100,
         _ => 1010..1100,
     };
     range
@@ -837,7 +840,22 @@ pub(crate) async fn clearing_account(
     }))
 }
 
-/// Books the provider fees on a clearing account's statement (lines whose text starts with `prefix`, money out, not
+/// A chargeback takes money from clearing, a win gives it back. Neither is
+/// a sales credit note. A generic Stripe adjustment stays for human review.
+pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<usize> {
+    let mut n = 0;
+    for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
+        if t.data.description == "Stripe dispute"
+            && t.data.counterparty.as_deref() == Some("Stripe")
+            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None).await.is_ok()
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Books the provider fees on a clearing account's statement (including refunds, not
 /// reconciled yet) as purchases from `supplier` paid from the account (B062): bank charges, taxed as the account says
 /// (`fee_vat`): reverse charge for a provider abroad that holds the company's TRN (boxes 3 and 10), else 5% recovered
 /// only with the provider's tax invoice. `supplier` is its name and country. Returns how many it booked.
@@ -845,17 +863,25 @@ pub(crate) async fn book_fees(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
-    prefix: &str,
+    batch: Option<Uuid>,
     (supplier, country): (&str, &str),
 ) -> AppResult<usize> {
     let a = load_account(st, ctx, id).await?;
     let treatment = a.fee_vat.clone().unwrap_or_else(|| "standard".into());
     let mut n = 0;
     for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
-        if t.data.amount >= Decimal::ZERO || !t.data.description.starts_with(prefix) {
+        let fee = match batch {
+            Some(import) => t.import_id == Some(import) && t.data.description == "Provider fee",
+            None => t.data.counterparty.as_deref() == Some("Stripe") && t.data.description.starts_with("Stripe fee "),
+        };
+        if t.data.amount.is_zero() || !fee {
             continue;
         }
         let mut draft = expense_draft(&t, &a, supplier, "bank_charges", &treatment);
+        if t.data.amount > Decimal::ZERO {
+            draft.credit_note = true;
+            (draft.net_amount, draft.vat_amount) = split_vat(t.data.amount, &treatment);
+        }
         if treatment == "standard" && !a.fee_tax_invoice {
             draft.recoverable_percent = Decimal::ZERO; // Decree-Law Art. 55(1)(a): no tax invoice, no recovery
         }
@@ -1053,17 +1079,57 @@ pub(crate) async fn ledger_balances(
     Ok(out)
 }
 
+/// Compare only the same account, currency and Dubai day. An absent observation
+/// is a review item at close, never a zero balance or today's value carried back.
+pub(crate) async fn stripe_comparison(st: &AppState, ctx: &CompanyCtx, day: Option<Date>) -> AppResult<Option<Value>> {
+    let Some((id, currency, since)) = clearing_account(st, ctx, "stripe").await? else { return Ok(None) };
+    if day.is_some_and(|d| d < since) {
+        return Ok(None);
+    }
+    let settings = crate::payments::load_settings(st, ctx).await?;
+    let found = settings.balances.iter().rev().find_map(|(d, (a, c, value))| {
+        let date = v::parse_date(d)?;
+        (*a == id && c == &currency && date >= since && day.is_none_or(|end| end == date)).then_some((date, *value))
+    });
+    let Some((date, provider)) = found else {
+        return Ok(Some(json!({"account_id":id,"currency":currency,"date":day.map(|d|d.to_string()),"ok":false})));
+    };
+    let a = load_account(st, ctx, id).await?;
+    let book = if currency == AED {
+        ledger_balances(st, ctx, std::slice::from_ref(&a.ledger_code), date).await?[&a.ledger_code]
+    } else {
+        fx_accounts(st, ctx)
+            .await?
+            .iter()
+            .find(|f| f.code == a.ledger_code)
+            .ok_or_else(AppError::not_found)?
+            .balance(date)
+    };
+    Ok(Some(
+        json!({"account_id":id,"date":date.to_string(),"currency":currency,"provider":provider,"book":book,"difference":provider-book,"ok":provider==book}),
+    ))
+}
+
 async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let accounts = load_accounts(st, ctx).await?;
     let custom = ledger::settings(st, ctx).await?.accounts;
     let txs = load_txs(st, ctx, None, None).await?;
     let floats: Vec<String> = accounts.iter().filter(|(_, a)| a.cash()).map(|(_, a)| a.ledger_code.clone()).collect();
     let books = ledger_balances(st, ctx, &floats, crate::filings::today()).await?;
+    let comparison = if accounts.iter().any(|(_, a)| a.provider.as_deref() == Some("stripe")) {
+        stripe_comparison(st, ctx, None).await?
+    } else {
+        None
+    };
     let list: Vec<Value> = accounts
         .iter()
         .map(|(id, a)| {
             let lines = txs.iter().filter(|t| t.account_id == *id).collect::<Vec<_>>();
-            account_json(*id, a, &lines, books.get(&a.ledger_code).copied())
+            let mut row = account_json(*id, a, &lines, books.get(&a.ledger_code).copied());
+            if let Some(c) = comparison.as_ref().filter(|c| c["account_id"] == json!(id)) {
+                row["comparison"] = c.clone();
+            }
+            row
         })
         .collect();
     Ok(json!({
@@ -1072,8 +1138,71 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     }))
 }
 
-async fn list_accounts(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    Ok(Json(accounts_overview(&st, &ctx).await?))
+/// A payment plugin's reported settlements as statement rows of its clearing account: each charge, its fee, and one
+/// payout per batch (its reference, else its day). A settlement dated today or later leaves out its fee and payout:
+/// its batch may still grow, and a payout imported short would stay beside the full one (an import's duplicate key
+/// includes the amount).
+fn payout_rows<'a>(
+    payments: impl Iterator<Item = &'a invoices::Payment>,
+    today: Date,
+) -> Vec<(String, String, String, Decimal)> {
+    let (mut rows, mut payouts) = (Vec::new(), std::collections::BTreeMap::<(String, String), Decimal>::new());
+    for p in payments {
+        let Some(settlement) = &p.payout else { continue };
+        let reference = p.reference.clone().unwrap_or_default();
+        rows.push((p.date.clone(), "Provider charge".into(), reference.clone(), p.amount));
+        if v::parse_date(&settlement.date).is_none_or(|d| d >= today) {
+            continue;
+        }
+        if p.amount > settlement.net {
+            rows.push((settlement.date.clone(), "Provider fee".into(), reference, settlement.net - p.amount));
+        }
+        let batch = settlement.reference.clone().unwrap_or_else(|| settlement.date.clone());
+        *payouts.entry((settlement.date.clone(), batch)).or_default() -= settlement.net;
+    }
+    rows.extend(payouts.into_iter().map(|((date, batch), amount)| (date, "Provider payout".into(), batch, amount)));
+    rows
+}
+
+#[derive(Deserialize)]
+struct AccountsQuery {
+    payouts: Option<Uuid>,
+}
+
+async fn list_accounts(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AccountsQuery>,
+) -> AppResult<Response> {
+    if let Some(id) = q.payouts {
+        ctx.require(Role::Accountant)?;
+        ctx.need(Area::Sales, false)?;
+        let a = load_account(&st, &ctx, id).await?;
+        let Some(provider) = a.provider.as_deref().filter(|_| a.clearing()) else {
+            return Err(AppError::field("payouts", "invalid"));
+        };
+        let mut rows: Vec<(String, String, String, Decimal)> = if provider == "stripe" {
+            let lines = load_txs(&st, &ctx, Some(id), None).await?.into_iter();
+            lines
+                .map(|t| (t.date.to_string(), t.data.description, t.data.reference.unwrap_or_default(), t.data.amount))
+                .collect()
+        } else {
+            let docs = invoices::load_all(&st, &ctx).await?;
+            let paid = docs
+                .iter()
+                .filter(|s| s.issued() && s.doc.input.currency == a.currency)
+                .flat_map(|s| &s.doc.payments)
+                .filter(|p| p.provider.as_deref() == Some(provider) && p.account.as_deref() == Some(&a.ledger_code));
+            payout_rows(paid, invoices::today())
+        };
+        rows.sort();
+        let csv = crate::io::csv(
+            &["Date", "Description", "Reference", "Amount"],
+            rows.into_iter().map(|(d, label, r, x)| vec![json!(d), json!(label), json!(r), json!(x)]),
+        );
+        return Ok(crate::io::download("text/csv; charset=utf-8", format!("payouts-{}.csv", a.ledger_code), csv));
+    }
+    Ok(Json(accounts_overview(&st, &ctx).await?).into_response())
 }
 
 async fn create_account(
@@ -1400,6 +1529,15 @@ async fn import(
     ctx.audit(&st.db, "bank.imported", json!({ "account_id": id, "import_id": import_id, "lines": fresh.len() })).await;
     let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
     crate::webhooks::emit(&st, ctx.id, "bank.lines_imported", data).await;
+    // The payout CSV convention is explicit. Never infer fees from a net bank credit.
+    // A foreign provider's residence cannot be inferred from a CSV.
+    if a.clearing()
+        && a.provider.as_deref() != Some("stripe")
+        && a.fee_vat.as_deref() == Some("standard")
+        && ctx.need(Area::Purchases, true).is_ok()
+    {
+        book_fees(&st, &ctx, id, Some(import_id), (&a.name, "AE")).await?;
+    }
     let automation = automate(&st, &ctx).await?;
     Ok((
         StatusCode::CREATED,
@@ -1422,6 +1560,9 @@ async fn insert_lines(
 ) -> AppResult<Uuid> {
     let import_id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    if let Some(first) = fresh.iter().map(|(line, _)| line.date).min() {
+        reconciliation::ensure_open_in(&mut tx, ctx, id, first).await?;
+    }
     sqlx::query("INSERT INTO bank_imports (id, company_id, account_id, data) VALUES ($1, $2, $3, $4)")
         .bind(import_id)
         .bind(ctx.id)
@@ -2993,6 +3134,21 @@ async fn match_locked(
         }
     }
     let before = t.data.clone();
+    if let Some(d) = &diff
+        && d.amount > Decimal::ZERO
+        && !incoming
+        && ledger::role_code(&custom, acct::MARGIN_DEPOSITS).as_deref() == Some(&d.account)
+    {
+        let [bill] = out.as_slice() else {
+            return Err(AppError::field("links", "facility_only"));
+        };
+        if !bill.settled || a.currency != AED {
+            return Err(AppError::field("links", "facility_part"));
+        }
+        let (facility, lease) = crate::facilities::settlement(st, ctx, bill.id, t.date, d.amount).await?;
+        claimed.push(lease);
+        t.data.facility = Some(facility);
+    }
     t.data.links = out;
     // The difference keeps the rate of its day, as a categorised line does.
     t.data.rate = diff.as_ref().filter(|_| a.currency != AED).map(|_| a.rate());
@@ -3074,6 +3230,7 @@ async fn record_links(
             // In the account's own foreign currency the bill is paid at the account's rate (B063).
             rate: (a.currency != AED).then(|| a.rate()),
             cheque: None,
+            reverse_settlement: false,
             cleared: None,
             voucher: None,
         };
@@ -3724,7 +3881,7 @@ async fn expense_for_line(
     need_areas(ctx, ["expense"])?;
     require_open(t)?;
     reconcilable(st, ctx, t).await?;
-    if t.data.amount >= Decimal::ZERO {
+    if t.data.amount >= Decimal::ZERO && !(by == Some("rule") && data.credit_note && t.data.amount > Decimal::ZERO) {
         return Err(AppError::conflict("not_money_out", "Only money paid out becomes an expense"));
     }
     data.normalize();
@@ -3845,6 +4002,8 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
         manual: true,
         ..Default::default()
     };
+    let mut tx = ctx.begin(&st.db).await?;
+    reconciliation::ensure_open_in(&mut tx, ctx, id, date).await?;
     // Its own id is its duplicate key: two entries alike are two entries.
     let updated_at: time::OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data) \
@@ -3855,8 +4014,9 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
     .bind(id)
     .bind(date)
     .bind(seal_doc(&ctx.dek, "bank_transactions", tid, &data))
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, updated_at };
     let done = match (req.account, req.lines, req.expense, transfer, req.facility) {
         (Some(code), lines, ..) if lines.is_empty() => {
@@ -3879,6 +4039,7 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
             .await?;
         return Err(err);
     }
+    crate::review::consider(st, ctx, "bank_transaction", tid, None).await?;
     ctx.audit(&st.db, "bank.entry_created", json!({ "account_id": id, "transaction_id": tid })).await;
     Ok(t)
 }
@@ -4020,6 +4181,9 @@ pub(crate) async fn facility_lines(
         .filter(|t| t.data.status() != "unmatched")
         .filter_map(|t| {
             let f = t.data.facility.clone()?;
+            if f.part == "settlement" {
+                return Some((f, t.date, t.data.difference.as_ref()?.amount, Vec::new()));
+            }
             let rate = accounts.get(&t.account_id).map_or(Decimal::ONE, |a| t.rate(a));
             let parts = t.data.parts().into_iter().map(|(account, amount, _)| Split {
                 account: account.into(),
@@ -4942,6 +5106,46 @@ mod tests {
         TxData { amount: d(amount), description: text.into(), ..Default::default() }
     }
 
+    #[test]
+    fn payouts_wait_for_their_settlement_day() {
+        let paid = |reference: &str, amount: &str, day: &str, net: &str, batch: Option<&str>| invoices::Payment {
+            date: "2026-12-01".into(),
+            amount: d(amount),
+            reference: Some(reference.into()),
+            payout: Some(Box::new(crate::payments::Payout {
+                date: day.into(),
+                net: d(net),
+                reference: batch.map(str::to_string),
+            })),
+            ..Default::default()
+        };
+        let ps = [
+            paid("P1", "100", "2026-12-09", "97.50", Some("B1")),
+            paid("P2", "50", "2026-12-09", "50", Some("B1")),
+            paid("P3", "20", "2026-12-09", "19", None),
+            // Settles today: its batch may still grow.
+            paid("P4", "10", "2026-12-10", "9", Some("B2")),
+            invoices::Payment { reference: Some("P5".into()), amount: d("5"), ..Default::default() },
+        ];
+        let rows = payout_rows(ps.iter(), day("2026-12-10"));
+        let row = |date: &str, what: &str, reference: &str, amount: &str| {
+            (date.to_string(), what.to_string(), reference.to_string(), d(amount))
+        };
+        assert_eq!(
+            rows,
+            [
+                row("2026-12-01", "Provider charge", "P1", "100"),
+                row("2026-12-09", "Provider fee", "P1", "-2.50"),
+                row("2026-12-01", "Provider charge", "P2", "50"),
+                row("2026-12-01", "Provider charge", "P3", "20"),
+                row("2026-12-09", "Provider fee", "P3", "-1"),
+                row("2026-12-01", "Provider charge", "P4", "10"),
+                row("2026-12-09", "Provider payout", "2026-12-09", "-19"),
+                row("2026-12-09", "Provider payout", "B1", "-147.50"),
+            ]
+        );
+    }
+
     fn book() -> Book {
         Book {
             invoices: vec![
@@ -5088,6 +5292,7 @@ mod tests {
         };
         assert_eq!(next_code("card", &[card("2020")], &[]), Some("2021".into()));
         assert_eq!(next_code("", &[card("2020")], &[]), Some("1010".into()));
+        assert_eq!(next_code("clearing", &[card("2020")], &[]), Some("1011".into()));
         // Cash floats (B080): 1001-1009, skipping a company's own account on one of them.
         let own =
             ledger::CustomAccount { code: "1001".into(), name: "Petty cash".into(), kind: ledger::AccountType::Asset };

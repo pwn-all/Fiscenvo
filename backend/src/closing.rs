@@ -191,7 +191,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         }
     }
     let base = format!("/c/{c}");
-    Ok(vec![
+    let mut list = vec![
         item("bank_unreconciled", unmatched as usize, true, format!("{base}/bank")),
         item("draft_invoices", drafts, true, format!("{base}/invoices?status=draft")),
         item("purchases_pending_approval", pending, true, format!("{base}/approvals")),
@@ -201,7 +201,13 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         item("negative_stock", negative, false, format!("{base}/items")),
         item("fx_not_revalued", usize::from(foreign && !revalued), false, format!("{base}/accounting?tab=settings")),
         item("returns_not_filed", unfiled as usize + vat_missing, false, format!("{base}/tax")),
-    ])
+    ];
+    if let Some(c) = crate::bank::stripe_comparison(st, ctx, Some(to)).await? {
+        let mut check = item("stripe_balance", usize::from(c["ok"] != true), false, format!("{base}/bank"));
+        check["comparison"] = c;
+        list.push(check);
+    }
+    Ok(list)
 }
 
 /// The period a checklist closed to `end` covers (`closed_from`).

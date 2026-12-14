@@ -1289,6 +1289,8 @@ async fn cross_tenant_idor() {
     let (mut a, cid_a) = w.owner("Aisha", "Alpha Trading LLC").await;
     let seeded = seed(&w, &mut a, &cid_a, &marker).await;
     let (mut b, cid_b) = w.owner("Bilal", "Beta Trading LLC").await;
+    let payouts = format!("/api/companies/{cid_b}/bank/accounts?payouts={}", seeded.ids.0["bank/accounts/"]);
+    assert_eq!(fetch(&b, "GET", &payouts, None).await.status.as_u16(), 404);
     b.ok("PUT", &format!("/api/companies/{cid_b}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
     let routes: Vec<Route> = inventory().into_iter().filter(|r| class(&r.path) != Class::Public).collect();
     // Update bodies: A's own record as A reads it, sent by B against B's company.
@@ -1509,6 +1511,10 @@ async fn role_ladder() {
         (Role::Admin, "admin"),
     ] {
         let (b, _) = w.member(&mut owner, &cid, &format!("L{name}"), name).await;
+        if name == "viewer" {
+            let payouts = format!("/api/companies/{cid}/bank/accounts?payouts={}", seeded.ids.0["bank/accounts/"]);
+            assert_eq!(fetch(&b, "GET", &payouts, None).await.status.as_u16(), 403);
+        }
         for r in &routes {
             let path = seeded.ids.fill(&r.path, &cid).unwrap();
             let concrete = path.splitn(5, '/').nth(4).unwrap_or("");
@@ -1602,6 +1608,10 @@ async fn area_restrictions() {
                 Some(json!({ "access": { &key: "none" } })),
             )
             .await;
+        if key == "sales" {
+            let payouts = format!("/api/companies/{cid}/bank/accounts?payouts={}", seeded.ids.0["bank/accounts/"]);
+            assert_eq!(fetch(&b, "GET", &payouts, None).await.status.as_u16(), 403);
+        }
         for r in &routes {
             // The area map reads the path as sent (history and custom field values name their record kind).
             let path = seeded.ids.fill(&r.path, &cid).unwrap();
@@ -2110,7 +2120,7 @@ async fn query_parameters() {
         "from=0000-01-01&to=9999-12-31&as_of=2026-02-30&date=-001-01-01&month=9999-99&year=-1&start=2026-13-01&period=x&quarter=9",
         "q=%27%20OR%201%3D1--&search=%22%3B%20DROP%20TABLE%20x%3B--&sort=;drop&order=1;--&status=%00&kind=..%2F..%2Fetc&format=..%2F..%2Fetc%2Fpasswd",
         "q=%00&account=%E2%80%AE&customer=%F0%9F%98%80&number=%c0%ae%c0%ae&notices=maybe&lang=zz&currency=XXXX",
-        &format!("q={}", "a".repeat(20_000)),
+        &format!("q={}&payouts=%27%20OR%201%3D1--", "a".repeat(20_000)),
     ];
     let mut fails = Failures::default();
     let mut n = 0;

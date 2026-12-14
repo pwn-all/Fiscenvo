@@ -506,9 +506,55 @@ fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
     out
 }
 
+/// A positive difference on the margin role means the bank covered part of a bill
+/// from its LC deposit. Identify it by the presented bill, never by amount or name.
+pub(crate) async fn settlement(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    bill: Uuid,
+    date: Date,
+    amount: Decimal,
+) -> AppResult<(Ref, crate::Lease)> {
+    let invalid = || AppError::field("links", "facility_part");
+    let presented = |f: &Stored| {
+        f.kind == "lc"
+            && f.data
+                .events
+                .iter()
+                .any(|e| e.kind == "documents" && e.expense_id == Some(bill) && day(&e.date).is_some_and(|d| d <= date))
+    };
+    let credits: Vec<_> = load_all(st, ctx).await?.into_iter().filter(presented).collect();
+    let [credit] = credits.as_slice() else { return Err(invalid()) };
+    let id = credit.id;
+    let lease = hold(st, id).await?;
+    let result = async {
+        if !presented(&load(st, ctx, id).await?) {
+            return Err(invalid());
+        }
+        let m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+        let held: Decimal = m
+            .lines
+            .iter()
+            .filter(|(d, p, _)| *d <= date && matches!(p.as_str(), "margin" | "release" | "settlement"))
+            .map(|x| -x.2)
+            .sum();
+        if amount > held || amount > margin_held(credit, &m) {
+            return Err(AppError::field("links", "exceeds_margin"));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        lease.release().await;
+        return Err(e);
+    }
+    Ok((Ref { id, part: "settlement".into() }, lease))
+}
+
 /// The margin the bank still holds: placed, less released, less what invocations took (nothing of it comes back).
 fn margin_held(f: &Stored, m: &Moved) -> Decimal {
-    m.margin - margin_used(f, m).iter().map(|x| x.1).sum::<Decimal>()
+    let held = m.margin - margin_used(f, m).iter().map(|x| x.1).sum::<Decimal>();
+    m.lines.iter().filter(|x| x.1 == "settlement").fold(held, |balance, x| balance - x.2)
 }
 
 // ---------------------------------------------------------------------------

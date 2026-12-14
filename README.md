@@ -318,7 +318,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   receivables and payables on any day with the documents behind each figure, reconciled with the ledger;
   customer credit limits and credit hold (warn or refuse, an owner's override with a reason); payment reminders
   in levels before and after the due date, one letter per customer, with pauses and escalation; sending on
-  WhatsApp; open invoices and bills at a cut-over imported from a spreadsheet ([details](docs/STATEMENTS.md)).
+  WhatsApp, and scheduled reminders and statements as approved templates from the company's own WhatsApp Business
+  number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
+  ([details](docs/STATEMENTS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).
@@ -355,6 +357,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
     Stripe) and payouts matched as transfers;
+  - provider **disputes** and their fees booked through the clearing account, Stripe's balance compared with the
+    books on the same day (also in the month-end check), a **payout CSV** for payment plugins that report their
+    settlements, and the letter-of-credit margin a bank uses at settlement, deducted from the margin held for that
+    letter of credit;
   - **recorded payments** matched to their statement lines, cheques received into undeposited funds deposited together;
   - **cheque register**: post-dated cheques received and issued (PDC receivable 1120, PDC payable 2060), schedules of
     cheques for rent and instalments, deposits, clearing by the bank line that carries the cheque number (never before

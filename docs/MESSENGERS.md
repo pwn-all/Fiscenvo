@@ -185,3 +185,17 @@ before repeating it.
 
 Each link is limited to 30 assistant turns per 10 minutes; a voice note counts before it is downloaded
 or transcribed, and voice notes from chats that are not linked are not downloaded at all.
+
+## Customer templates
+
+In Services during setup or in Settings, an owner or admin connects the company's own WhatsApp number as
+above. Test the connection and subscribe the app to message webhooks. Enter each approved reminder or
+statement template name for English (`en`) or Arabic (`ar`); create the templates in Meta with exactly these language
+codes (one in `en_US` or `en_GB` is not found under `en`). Leave unused names blank. Each
+[Meta template](https://www.postman.com/meta/whatsapp-business-platform/request/o65u5m5/send-message-template-text)
+needs a single body text parameter `{{1}}` for the link. Include instructions to open it within seven days.
+The link grants anyone with it access to the shared PDF files. Meta receives the number and link.
+
+Record the customer's explicit opt-in, date and language on the customer. Clear it on withdrawal.
+Changing the number requires fresh consent. Scheduled sends use only a matching number and language.
+The timeline reflects API acceptance or a hold, then signed delivery updates. Manual WhatsApp links remain available.

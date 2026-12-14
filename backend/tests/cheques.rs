@@ -452,3 +452,27 @@ async fn cheque_books_print_and_batches_pay_by_cheque() {
     let audit = u.get(&p("audit?action=cheque_book.leaf_voided")).await;
     assert!(audit.to_string().contains("000550"), "{audit}");
 }
+
+#[tokio::test]
+async fn returning_a_settling_cheque_keeps_the_closed_fils() {
+    let Some((mut co, _, customer, _)) = start("Returned Cheques LLC").await else { return };
+    let p = |s: &str| format!("{}/{s}", co.base);
+    let u = &mut co.owner;
+    let inv=id(&u.post(&p("invoices"),json!({"kind":"invoice","customer_id":customer,"issue_date":"2026-06-02","currency":"USD","exchange_rate":"3.6725","payment_means":"20","transaction_flags":"00000000","lines":[{"description":"Fittings","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"2","tax_category":"S"}]})).await);
+    u.post(&p(&format!("invoices/{inv}/issue")), json!({})).await;
+    // 2.10 x 3.6725 = 7.71. The two halves each round to 3.86.
+    let payments=u.post(&p("cheques/schedule"),json!({"direction":"in","currency":"USD","number":"123400","bank":"ADCB","contact_id":customer,"amount":"1.05","count":2,"every_months":1,"date":"2026-06-05","cheque_date":"2026-07-01","links":[{"id":inv}]})).await;
+    let end = "2026-07-31";
+    let before = tb(u, &co.base, end).await;
+    assert_eq!(before.get("1120"), dec("7.71"));
+    u.put(&p("ledger/settings"), json!({"books_closed_until":end})).await;
+    u.post(&p(&format!("cheques/{}/bounce", id(&payments[1]))), json!({"date":"2026-08-01","reason":"Returned"})).await;
+    let closed = tb(u, &co.base, end).await;
+    for code in ["1120", "1100", "4000", "2100"] {
+        assert_eq!(closed.get(code), before.get(code));
+    }
+    let after = tb(u, &co.base, "2026-08-01").await;
+    assert_eq!(after.get("1120"), dec("3.86"));
+    assert_eq!(after.get("1100") - before.get("1100"), dec("3.86"));
+    assert_eq!(after.get("7300"), dec("-0.01"));
+}

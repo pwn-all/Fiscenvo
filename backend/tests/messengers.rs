@@ -633,6 +633,60 @@ async fn messenger_assistant() {
     assert_eq!(whatsapp_at(&app, &wa_hook, &to_own, "own-wa-secret").await, StatusCode::OK);
     let sent = after(&seen, "own-wa:messages", before).await;
     assert!(sent[0]["text"]["body"].as_str().unwrap().contains("not linked"), "{sent:?}");
+    // A company's customer mail uses its own number, never the operator's.
+    let bad = json!({"phone_number_id":"5550002","templates":{"reminder_en":"Bad Name"}});
+    assert_eq!(ceo.call("PUT", &format!("{bots}/whatsapp"), Some(bad)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let config = json!({"phone_number_id":"5550002","templates":{"reminder_ar":"late_ar","statement_ar":"monthly_ar"}});
+    assert_eq!(clerk.call("PUT", &format!("{bots}/whatsapp"), Some(config.clone())).await.0, StatusCode::FORBIDDEN);
+    ceo.ok("PUT", &format!("{bots}/whatsapp"), Some(config)).await;
+    let mut contact = json!({"kind":"individual","name":"Customer","phone":"+971500000055","address":{"street":"Street","city":"Dubai","country":"AE","emirate":"DXB"}});
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(contact.clone())).await;
+    let customer_url = format!("{base}/customers/{}", customer["id"].as_str().unwrap());
+    let sale = json!({"kind":"invoice","issue_date":"2026-10-01","due_date":"2026-10-10","customer_id":customer["id"],"currency":"AED","payment_means":"30","transaction_flags":"00000000","lines":[{"description":"Order","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"100","tax_category":"S"}]});
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let settings =
+        json!({"reminders":{"enabled":true,"offsets":[7]},"statements":{"enabled":true,"day":1,"filter":"balance"}});
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(settings)).await;
+    let automation = format!("{base}/automation/run");
+    let count = calls(&seen, "own-wa:messages").len();
+    ceo.ok("POST", &automation, None).await;
+    assert_eq!(calls(&seen, "own-wa:messages").len(), count);
+    contact["whatsapp_consent"] = json!({"phone":"+971500000066","date":"2026-10-01","language":"ar"});
+    assert_eq!(ceo.call("PUT", &customer_url, Some(contact.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    contact["whatsapp_consent"]["phone"] = contact["phone"].clone();
+    contact["whatsapp_consent"]["date"] = json!("2199-12-31");
+    assert_eq!(ceo.call("PUT", &customer_url, Some(contact.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    contact["whatsapp_consent"]["date"] = json!("2026-10-01");
+    ceo.ok("PUT", &customer_url, Some(contact)).await;
+    let ran = ceo.ok("POST", &automation, None).await;
+    assert_eq!(ran["sales"]["reminders"]["sent"], 1);
+    assert_eq!(ran["sales"]["statements"]["sent"], 1);
+    ceo.ok("POST", &automation, None).await;
+    let messages = calls(&seen, "own-wa:messages");
+    assert_eq!(messages.len(), count + 2);
+    for (m, name) in messages[count..].iter().zip(["late_ar", "monthly_ar"]) {
+        assert_eq!(m["type"], "template");
+        assert_eq!(m["to"], "971500000055");
+        assert_eq!(m["template"]["name"], name);
+        assert_eq!(m["template"]["language"]["code"], "ar");
+        assert!(
+            m["template"]["components"][0]["parameters"][0]["text"]
+                .as_str()
+                .is_some_and(|url| url.contains("/f/") && url.contains('#'))
+        );
+    }
+    let status = |phone: &str, value: &str| json!({"entry":[{"changes":[{"value":{"metadata":{"phone_number_id":phone},"statuses":[{"id":"wamid.out","status":value}]}}]}]});
+    for (phone, value, expected) in [
+        ("5550003", "read", "accepted"),
+        ("5550002", "delivered", "delivered"),
+        ("5550002", "sent", "delivered"),
+        ("5550002", "read", "read"),
+    ] {
+        assert_eq!(whatsapp_at(&app, &wa_hook, &status(phone, value), "own-wa-secret").await, StatusCode::OK);
+        let timeline = ceo.ok("GET", &format!("{customer_url}/timeline"), None).await;
+        assert!(timeline.as_array().unwrap().iter().any(|e| e["type"] == "sent_whatsapp" && e["delivery"] == expected));
+    }
     // Removing the bot disconnects its chats; its webhook is gone.
     assert_eq!(clerk.call("DELETE", &format!("{bots}/telegram"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(links(&db, &cid).await, 3);
@@ -646,7 +700,7 @@ async fn messenger_assistant() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(audited.len(), 4);
+    assert_eq!(audited.len(), 5);
     assert!(audited.iter().all(|d| !d.contains("own-token") && !d.contains("OWN-WA")), "{audited:?}");
 
     // --- Switching the messenger assistant off, or AI off, disconnects every chat and rotates ----------

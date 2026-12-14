@@ -790,8 +790,21 @@ async fn actions_widgets_and_a_payment_provider() {
         "the payer as frozen on the invoice"
     );
     assert!(buyer["since"].is_string() && w.fake.links.lock().unwrap()[0]["return_url"].is_null());
+    let bank = format!("{base}/bank/accounts");
+    let clearing=w.owner.ok("POST",&bank,Some(json!({"name":"Probe","kind":"clearing","provider":format!("plugin:{id}"),"opening_date":"2026-12-01","fee_vat":"standard","fee_tax_invoice":true}))).await;
+    *w.fake.report.lock().unwrap() =
+        json!({"payout":{"date":"2026-12-06","net":"939.50","currency":"AED","reference":"B123"}});
     w.fake.paid.store(true, Ordering::SeqCst);
     let done = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    *w.fake.report.lock().unwrap() = Value::Null;
+    let account = clearing["id"].as_str().unwrap();
+    let csv = w.owner.ok("GET", &format!("{bank}?payouts={account}"), None).await;
+    let text = csv.as_str().unwrap();
+    for x in ["Provider fee", "-10.50", "Provider payout", "-939.50", "PAY-L-1", "B123"] {
+        assert!(text.contains(x), "{text}");
+    }
+    let preview = w.owner.ok("POST", &format!("{bank}/{account}/preview"), Some(json!({"content":csv}))).await;
+    assert_eq!(preview["lines"].as_array().unwrap().len(), 3);
     assert_eq!((paid(&done), done["payment_status"].as_str()), (2, Some("paid")));
     assert_eq!(done["payments"][1]["reference"], "PAY-L-1");
     // Checking again (a new link forces a check first) finds the same payment and records nothing.

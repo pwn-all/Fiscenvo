@@ -444,3 +444,38 @@ async fn guarantees_issued_and_received() {
     let (status, _) = viewer.call("POST", &events, Some(json!({ "kind": "expired", "date": "2026-12-13" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn settlement_consumes_only_the_presented_credits_margin() {
+    let Some((_, _, mut u, base, acc)) = setup("margin").await else { return };
+    let lc=u.ok("POST",&format!("{base}/bank/facilities"),Some(json!({"kind":"lc","name":"LC 200","bank":"ADCB","account_id":acc,"amount":"1000","margin_percent":"10","start":"2026-09-01","expiry":"2026-11-30"}))).await;
+    let url = format!("{base}/bank/facilities/{}", lc["id"].as_str().unwrap());
+    let bill=u.ok("POST",&format!("{base}/expenses"),Some(json!({"date":"2026-09-02","supplier_name":"Parts","description":"Tools","category":"cost_of_sales","currency":"AED","net_amount":"1000","vat_amount":"0","treatment":"out_of_scope","due_date":"2026-10-01"}))).await;
+    u.ok(
+        "POST",
+        &format!("{url}/events"),
+        Some(json!({"kind":"documents","expense_id":bill["id"],"amount":"1000","date":"2026-09-02"})),
+    )
+    .await;
+    let lines=statement(&mut u,&base,&acc,"01/09/2026;MARGIN LC 200;M;100.00;\n03/09/2026;Settlement;S;900.00;\n03/09/2026;Short;X;899.99;\n04/09/2026;Release;R;;0.01\n").await;
+    take(&mut u, &base, &lines["M"], &lc, "margin").await;
+    let path = |k: &str| format!("{base}/bank/transactions/{}", lines[k]);
+    let req = |amount: &str| json!({"links":[{"kind":"expense","id":bill["id"],"amount":"1000"}],"difference":{"account":"1190","amount":amount}});
+    let (_, err) = u.call("POST", &format!("{}/match", path("X")), Some(req("100.01"))).await;
+    assert_eq!(err["fields"]["links"], "exceeds_margin", "{err}");
+    u.ok("POST", &format!("{}/match", path("S")), Some(req("100"))).await;
+    assert_eq!(u.ok("GET", &url, None).await["margin_held"], "0.00");
+    for code in ["1190", "2000"] {
+        assert_eq!(balance(&mut u, &base, "2026-09-30", code).await, dec("0"));
+    }
+    let (_, err) = u
+        .call(
+            "POST",
+            &format!("{}/match", path("R")),
+            Some(json!({"links":[{"kind":"facility","id":lc["id"],"part":"release"}]})),
+        )
+        .await;
+    assert_eq!(err["fields"]["links"], "exceeds_margin");
+    u.ok("POST", &format!("{}/reset", path("S")), None).await;
+    assert_eq!(u.ok("GET", &url, None).await["margin_held"], "100.00");
+}

@@ -357,6 +357,7 @@ async fn on_document(
                     reference: Some(reference.to_string()),
                     account: Some(code.to_string()),
                     cheque: Some(c.id),
+                    reverse_settlement: amount < Decimal::ZERO,
                     ..Default::default()
                 });
                 // A payment after a bad debt's write-off recovers it: a cheque dated before it cannot.
@@ -417,6 +418,7 @@ async fn on_document(
                     // Recorded by the register: changed only there (`expenses::delete_payment`).
                     by: Some(id),
                     cheque: Some(id),
+                    reverse_settlement: amount < Decimal::ZERO,
                     ..Default::default()
                 });
             }
@@ -1422,6 +1424,19 @@ pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     }))
 }
 
+fn reminder_text(received: i64, issued: i64) -> (String, String) {
+    (
+        "Cheques due this week / شيكات مستحقة هذا الأسبوع".into(),
+        format!(
+            "Within {REMIND_DAYS} days {received} cheque(s) received reach their date (to deposit) and {issued} cheque(s) \
+             issued fall due (keep the account funded). Open Fiscenvo → Bank → Cheques to see which.\n\n\
+             خلال {REMIND_DAYS} أيام يحين تاريخ {received} من الشيكات المستلمة (للإيداع) ويستحق {issued} من الشيكات \
+             الصادرة (حافظ على رصيد الحساب). افتح Fiscenvo ← البنك ← الشيكات لمعرفتها.{}",
+            crate::mail::FOOTER
+        ),
+    )
+}
+
 /// Emails owners and admins once a week while cheques reach their date within `REMIND_DAYS` (hourly housekeeping,
 /// no company key: a count only, from the plaintext status and date).
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
@@ -1447,17 +1462,9 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .bind(company)
         .fetch_all(&st.db)
         .await?;
-        let body = format!(
-            "Within {REMIND_DAYS} days {received} cheque(s) received reach their date (to deposit) and {issued} cheque(s) \
-             issued fall due (keep the account funded). Open Fiscenvo → Bank → Cheques to see which.\n\n\
-             خلال {REMIND_DAYS} أيام يحين تاريخ {received} من الشيكات المستلمة (للإيداع) ويستحق {issued} من الشيكات \
-             الصادرة (حافظ على رصيد الحساب). افتح Fiscenvo ← البنك ← الشيكات لمعرفتها.{}",
-            crate::mail::FOOTER
-        );
+        let (subject, body) = reminder_text(received, issued);
         // Without a mail server (or anyone to tell) nothing is spent: it goes out once mail is set up.
-        if to.is_empty()
-            || !crate::mail::send_later(st, to, "Cheques due this week / شيكات مستحقة هذا الأسبوع".into(), body)
-        {
+        if to.is_empty() || !crate::mail::send_later(st, to, subject, body) {
             continue;
         }
         sent += 1;
@@ -1995,6 +2002,17 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reminder_counts_are_bilingual() {
+        let (subject, body) = super::reminder_text(3, 5);
+        assert!(subject.contains("Cheques due") && subject.contains("شيكات مستحقة"));
+        for text in
+            ["7 days 3 cheque(s) received", "5 cheque(s) issued", "7 أيام", "3 من الشيكات المستلمة", "5 من الشيكات"]
+        {
+            assert!(body.contains(text), "{text}");
+        }
+    }
+
     use super::*;
 
     fn d(s: &str) -> Decimal {

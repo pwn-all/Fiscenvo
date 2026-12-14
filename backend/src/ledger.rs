@@ -758,20 +758,72 @@ impl Money<'_> {
     }
 }
 
+/// The document value settled and the money moved, in AED. A new cheque return freezes the
+/// preceding settlement as it was, even if a different payment took the last fils. Reverse the
+/// actual PDC value, reopen the debt at the document rate and book the difference on the return
+/// (IAS 21.28). Older returns keep the previous treatment so closed periods stay put.
+fn settlement_values(
+    payments: impl Iterator<Item = (Decimal, bool, Option<Uuid>, bool, Option<Decimal>)>,
+    fx: Decimal,
+    gross: Decimal,
+    gross_aed: Decimal,
+    settled: bool,
+) -> Vec<(Decimal, Decimal)> {
+    let mut out: Vec<(Decimal, Decimal)> = Vec::new();
+    let (mut paid, mut booked) = (Decimal::ZERO, Decimal::ZERO);
+    let mut cheques = std::collections::HashMap::<Uuid, Decimal>::new();
+    let mut last = None;
+    let settle = |last: Option<(usize, bool, Option<Uuid>)>,
+                  delta: Decimal,
+                  out: &mut Vec<(Decimal, Decimal)>,
+                  cheques: &mut std::collections::HashMap<Uuid, Decimal>| {
+        if let Some((i, own_rate, cheque)) = last {
+            out[i].0 += delta;
+            if !own_rate {
+                out[i].1 += delta;
+                if let Some(id) = cheque {
+                    *cheques.entry(id).or_default() += delta;
+                }
+            }
+        }
+    };
+    for (amount, moves, cheque, returned, rate) in payments {
+        if returned && paid == gross {
+            settle(last, gross_aed - booked, &mut out, &mut cheques);
+            booked = gross_aed;
+        }
+        let aed = round2(amount * fx);
+        let mut money = rate.map_or(aed, |r| round2(amount * r));
+        if let Some(id) = cheque {
+            if returned {
+                money = -cheques.remove(&id).unwrap_or(-money);
+            } else {
+                *cheques.entry(id).or_default() += money;
+            }
+        }
+        if moves {
+            last = Some((out.len(), rate.is_some(), cheque));
+        }
+        out.push((aed, money));
+        paid += amount;
+        booked += aed;
+    }
+    if settled && paid == gross {
+        settle(last, gross_aed - booked, &mut out, &mut cheques);
+    }
+    out
+}
+
 /// Money received on an invoice, or paid back on a credit note, in AED at the document rate; the
 /// payment that settles it takes the rounding.
 fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<Money<'_>> {
-    let fx = s.doc.fx();
-    let mut aed: Vec<Decimal> = s.doc.payments.iter().map(|p| round2(p.amount * fx)).collect();
-    // Exchange rounding of a document paid exactly (payments add up to its total in its own currency) is
-    // absorbed by the last receipt that moved money; an overpayment is never trimmed: it stays in the
-    // bank, the extra as a credit on the customer.
-    let paid: Decimal = s.doc.payments.iter().map(|p| p.amount).sum();
-    let exact = settled && paid == s.doc.totals().tax_inclusive;
-    if let Some(last) = s.doc.payments.iter().rposition(|p| p.applied_with.is_none()).filter(|_| exact) {
-        let others: Decimal = aed.iter().enumerate().filter(|(i, _)| *i != last).map(|(_, a)| *a).sum();
-        aed[last] = gross_aed - others;
-    }
+    let aed = settlement_values(
+        s.doc.payments.iter().map(|p| (p.amount, p.applied_with.is_none(), p.cheque, p.reverse_settlement, p.rate)),
+        s.doc.fx(),
+        s.doc.totals().tax_inclusive,
+        gross_aed,
+        settled,
+    );
     s.doc
         .payments
         .iter()
@@ -779,11 +831,11 @@ fn payments_aed(s: &Stored, gross_aed: Decimal, settled: bool) -> Vec<Money<'_>>
         // Credit applied between an invoice and a credit note moves no money: the credit note's own
         // entry already reduced the receivable (accrual) and neither side reached cash (cash basis).
         .filter(|(p, _)| p.applied_with.is_none())
-        .filter_map(|(p, aed)| {
+        .filter_map(|(p, (aed, money))| {
             Some(Money {
                 date: v::parse_date(&p.date)?,
                 aed,
-                money: p.rate.map_or(aed, |r| round2(p.amount * r)),
+                money,
                 account: payment_account(p),
                 amount: p.amount,
                 deposit: p.deposit.as_ref(),
@@ -1236,22 +1288,22 @@ struct BillMoney {
 /// moves none.
 fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
     let (fx, ps) = (e.data.fx(), e.data.paid());
-    let mut aed: Vec<Decimal> = ps.iter().map(|p| round2(p.amount * fx)).collect();
-    if e.open_balance().is_zero()
-        && let Some(last) = ps.iter().rposition(|p| p.ledger_account().is_some())
-    {
-        let others: Decimal = aed.iter().enumerate().filter(|(i, _)| *i != last).map(|(_, a)| *a).sum();
-        aed[last] = total_aed - others;
-    }
+    let aed = settlement_values(
+        ps.iter().map(|p| (p.amount, p.ledger_account().is_some(), p.cheque, p.reverse_settlement, p.rate)),
+        fx,
+        e.payable_amount(),
+        total_aed,
+        e.open_balance().is_zero(),
+    );
     let mut out: Vec<BillMoney> = ps
         .iter()
         .zip(aed)
-        .filter_map(|(p, a)| {
+        .filter_map(|(p, (a, money))| {
             Some(BillMoney {
                 day: v::parse_date(&p.date)?,
                 aed: a,
                 account: p.ledger_account()?.to_string(),
-                money: p.rate.map_or(a, |r| round2(p.amount * r)),
+                money,
                 amount: p.amount,
                 cheque: p.cheque.is_some(),
                 cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone()))),
@@ -2164,6 +2216,7 @@ pub(crate) async fn insert_journal_in(
         .bind(seal_doc(&ctx.dek, "journals", id, data))
         .execute(&mut *tx)
         .await?;
+    crate::review::consider_in(tx, ctx, "journal", id, None).await?;
     ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
     if let Some(r) = reversal {
         let rid = Uuid::now_v7();
@@ -2174,6 +2227,7 @@ pub(crate) async fn insert_journal_in(
             .bind(seal_doc(&ctx.dek, "journals", rid, &r))
             .execute(&mut *tx)
             .await?;
+        crate::review::consider_in(tx, ctx, "journal", rid, Some("rule")).await?;
         ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": rid, "date": r.date })).await?;
     }
     if pending {
@@ -4180,6 +4234,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 data.refuse_vat_accounts()?;
                 let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
                 let (id, pending) = insert_journal(st, ctx, &data, None).await?;
+                crate::review::consider(st, ctx, "journal", id, Some("agent")).await?;
                 let summary = if pending {
                     format!("Journal entry {}: {} (AED {total}) sent for approval", data.date, data.memo)
                 } else {
@@ -4239,6 +4294,29 @@ mod tests {
     }
     fn day(s: &str) -> Date {
         v::parse_date(s).unwrap()
+    }
+
+    #[test]
+    fn returned_cheque_rounding_replacement_and_history() {
+        let id = Uuid::new_v4();
+        let values = |marked, replace| {
+            let mut rows = vec![
+                (d("1.05"), true, None, false, None),
+                (d("1.05"), true, Some(id), false, None),
+                (d("-1.05"), true, Some(id), marked, None),
+            ];
+            if replace {
+                rows.push((d("1.05"), true, None, false, None));
+            }
+            settlement_values(rows.into_iter(), d("3.6725"), d("2.10"), d("7.71"), replace)
+        };
+        assert_eq!(values(false, false)[1], (d("3.86"), d("3.86")));
+        let after = values(true, false);
+        assert_eq!(after[1], (d("3.85"), d("3.85")));
+        assert_eq!(after[2], (d("-3.86"), d("-3.85")));
+        let replaced = values(true, true);
+        assert_eq!(replaced[..3], after);
+        assert_eq!(replaced[3], (d("3.86"), d("3.86")));
     }
 
     fn invoice(

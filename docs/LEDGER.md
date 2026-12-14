@@ -7,6 +7,15 @@ entries, the fixed asset register and the chart of accounts. The books therefore
 the documents, and editing a document corrects the books. Amounts are AED at the document's
 exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accounting`).
 
+## Returned foreign cheques
+
+For sales and purchases a new return after exact settlement preserves the final AED rounding on the original
+payment. The return reverses the actual cheque amount, reopens the debt at the document rate and posts the
+difference on the return date (IAS 21.28). For example, two USD 1.05 payments at 3.6725 settle AED 7.71 as
+3.86 and 3.85. Returning the second reopens AED 3.86 and accounts for one fils that day. Earlier returns
+keep their original calculation. This leaves VAT conversion unchanged (VAT Decree-Law Art. 69 and Executive
+Regulation Art. 61).
+
 ## Chart of accounts
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,

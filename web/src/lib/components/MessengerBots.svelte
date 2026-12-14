@@ -14,7 +14,7 @@
 	import SetupCard from './SetupCard.svelte';
 
 	type Platform = 'telegram' | 'whatsapp';
-	type Bot = { id: string; usable: boolean; username?: string; phone_number_id?: string; number?: string; verify_token?: string; webhook_url?: string };
+	type Bot = { templates?: Record<string, string>; id: string; usable: boolean; username?: string; phone_number_id?: string; number?: string; verify_token?: string; webhook_url?: string };
 	type Bots = { server_key: boolean; instance: Record<Platform, boolean>; telegram: Bot | null; whatsapp: Bot | null };
 
 	let { cid, ondone }: { cid: string; ondone?: () => void } = $props();
@@ -22,6 +22,8 @@
 	let bots = $state<Bots | null>(null);
 	let platform = $state<Platform>('telegram');
 	let form = $state({ token: '', phone_number_id: '', access_token: '', app_secret: '' });
+	const fields = ['reminder_en', 'reminder_ar', 'statement_en', 'statement_ar'] as const;
+	let templates = $state<Record<string, string>>({});
 	let errs = $state<Record<string, string>>({});
 	let busy = $state<'' | 'save' | 'test' | 'remove'>('');
 	let open = $state(false);
@@ -31,6 +33,7 @@
 
 	function reset() {
 		form = { token: '', phone_number_id: bots?.whatsapp?.phone_number_id ?? '', access_token: '', app_secret: '' };
+		templates = { ...bots?.whatsapp?.templates };
 		errs = {};
 	}
 
@@ -70,7 +73,7 @@
 		if (Object.keys(e).length) return;
 		busy = 'save';
 		try {
-			const payload = platform === 'telegram' ? { token: form.token.trim() } : { phone_number_id: form.phone_number_id.trim(), access_token: form.access_token.trim(), app_secret: form.app_secret.trim() };
+			const payload = platform === 'telegram' ? { token: form.token.trim() } : { phone_number_id: form.phone_number_id.trim(), access_token: form.access_token.trim(), app_secret: form.app_secret.trim(), templates };
 			bots = await put<Bots>(`${url}/${platform}`, payload);
 			reset();
 			toast(t('svc.saved'));
@@ -194,6 +197,13 @@
 						hint={bot?.usable && bot.phone_number_id === form.phone_number_id.trim() ? t('svc.secret_kept') : t('svc.bots.wa_secret_hint')}
 						error={errs.app_secret}
 					/>
+				</div>
+				<h4>{t('rcv.wa_templates')}</h4>
+				<p class="small muted">{t('rcv.wa_hint')}</p>
+				<div class="grid c2">
+					{#each fields as field (field)}
+						<Field id={'wa-' + field} label={t(`rcv.${field}`)} bind:value={templates[field]} optional dir="ltr" maxlength={512} error={errs.templates} />
+					{/each}
 				</div>
 			{/if}
 		</fieldset>

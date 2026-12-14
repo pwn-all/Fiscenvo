@@ -35,6 +35,7 @@ async fn fake_stripe(paid: Arc<Mutex<Vec<Value>>>, balance: Arc<Mutex<Vec<Value>
                             .collect();
                         json!({ "data": data, "has_more": false })
                     }
+                    ("GET","/v1/balance")=>json!({"available":[{"currency":"usd","amount":100},{"currency":"aed","amount":356299}],"pending":[{"currency":"aed","amount":1}]}),
                     ("GET", "/v1/balance_transactions") => {
                         let gte: i64 = arg("created[gte]").parse().unwrap_or(0);
                         let lt: i64 = arg("created[lt]").parse().unwrap_or(i64::MAX);
@@ -182,6 +183,18 @@ async fn web_shop_paid_through_stripe() {
     }
     let synced = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
     assert_eq!((synced["imported"].as_i64(), synced["fees"].as_i64()), (Some(7), Some(3)), "{synced}");
+    assert_eq!(synced["balance"], "3563.00");
+    let overview = kamal.get(&format!("{bank}/accounts")).await;
+    let comparison =
+        &overview["accounts"].as_array().unwrap().iter().find(|a| a["id"] == stripe_id).unwrap()["comparison"];
+    assert_eq!(comparison["ok"], true, "{comparison}");
+    let close = kamal.get(&co.p(&format!("close/{}", today))).await;
+    assert!(close["checks"].as_array().unwrap().iter().any(|c| c["key"] == "stripe_balance" && c["ok"] == true));
+    let prior = kamal.get(&co.p(&format!("close/{end}"))).await;
+    assert!(prior["checks"].as_array().unwrap().iter().any(|c| c["key"] == "stripe_balance"
+        && c["ok"] == false
+        && c["blocking"] == false
+        && c["comparison"]["provider"].is_null()));
     let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
     let status = |s: &str| lines["items"].as_array().unwrap().iter().filter(|l| l["status"] == s).count();
     assert_eq!(
@@ -217,6 +230,10 @@ async fn web_shop_paid_through_stripe() {
     let payout = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}&status=categorised")).await;
     assert_eq!(payout["items"][0]["account"], "1010", "both legs of the payout: {payout}");
 
+    let close = kamal.get(&co.p(&format!("close/{today}"))).await;
+    let check = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "stripe_balance").unwrap();
+    assert_eq!(check["ok"], false);
+    assert_eq!(check["comparison"]["difference"], "3563.00");
     // --- Phase 4: two cheques received into undeposited funds, deposited together (B064) ----------------------------
     let mut cheques = Vec::new();
     for (n, day) in [(1, "2026-11-20"), (2, "2026-11-21")] {
@@ -291,4 +308,54 @@ async fn web_shop_paid_through_stripe() {
     let after = check_books(&mut kamal, &base, &today, "Stripe fees with VAT", Expect::default()).await;
     assert_eq!(after.get("1300") - t.get("1300"), dec("1.65"), "5% of 33.00, with the tax invoice only");
     assert_eq!(after.get("7100") - t.get("7100"), dec("67.65"), "33.00, and 34.65 whose VAT is not recovered");
+
+    // A dispute changes neither the original invoice nor its VAT.
+    co.owner.put(&format!("{bank}/accounts/{stripe_id}"), settings(true)).await;
+    for (n, sign) in [(8, 1), (9, -1)] {
+        balance.lock().unwrap().push(json!({"id":format!("txn_{n}"),"type":"adjustment","source":{"id":"dp_1","object":"dispute"},"currency":"aed","created":now-50+n,"amount":-105001*sign,"fee":1050*sign}));
+        let sync = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
+        assert_eq!((sync["disputes"].as_i64(), sync["fees"].as_i64()), (Some(1), Some(1)), "{sync}");
+        let disputed = check_books(&mut kamal, &base, &today, "disputed charge", Expect::default()).await;
+        let multiplier = Decimal::from(if n == 8 { 1 } else { 0 });
+        for (code, amount) in
+            [("1011", "-1060.51"), ("7900", "1050.01"), ("7100", "10"), ("1300", "0.50"), ("2100", "0")]
+        {
+            assert_eq!(disputed.get(code) - after.get(code), dec(amount) * multiplier, "{code}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pos_card_payout_clears_after_provider_fee() {
+    let Some(mut co) = Co::start("Aisha", profile("Souk Card LLC", "سوق أونلاين ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |s: &str| format!("{base}/{s}");
+    let u = &mut co.owner;
+    let day = today().to_string();
+    let bank = id(&u.post(&p("bank/accounts"), json!({"name":"Current"})).await);
+    let card=id(&u.post(&p("bank/accounts"),json!({"name":"Acquirer","kind":"clearing","provider":"pos","opening_date":day,"fee_vat":"standard","fee_tax_invoice":true})).await);
+    let item=id(&u.post(&p("items"),json!({"name":"Consulting","item_type":"S","unit_code":"C62","price":"100","currency":"AED","tax_category":"S"})).await);
+    u.post(&p("pos/sessions"), json!({"float":"0","register":"Shop"})).await;
+    u.post(&p("pos/sales"),json!({"lines":[{"item_id":item,"quantity":"1"}],"payments":[{"method":"card","amount":"105","reference":"CARD1234"}]})).await;
+    assert_eq!(tb(u, &base, &day).await.get("1011"), dec("105"));
+    let import = |id: &str| p(&format!("bank/accounts/{id}/import"));
+    u.post(&import(&card),json!({"content":format!("Date,Description,Reference,Amount\n{day},Provider charge,CARD1234,105.00\n{day},Provider fee,FEE1234,-1.05\n{day},Provider payout,PO1234,-103.95\n")})).await;
+    u.post(
+        &import(&bank),
+        json!({"content":format!("Date,Description,Reference,Amount\n{day},Card payout,PO1234,103.95\n")}),
+    )
+    .await;
+    let lines = u.get(&p(&format!("bank/transactions?account_id={bank}"))).await;
+    let tx = p(&format!("bank/transactions/{}", id(&lines["items"][0])));
+    let picks = u.get(&format!("{tx}/suggestions")).await;
+    let pick = picks.as_array().unwrap().iter().find(|x| x["kind"] == "transfer").unwrap();
+    u.post(&format!("{tx}/match"), json!({"links":[{"kind":"transfer","id":pick["id"]}]})).await;
+    let t = check_books(u, &base, &day, "POS payout", Expect::default()).await;
+    assert_eq!(
+        (t.get("1011"), t.get("1010"), t.get("7100"), t.get("1300")),
+        (dec("0"), dec("103.95"), dec("1"), dec("0.05"))
+    );
 }

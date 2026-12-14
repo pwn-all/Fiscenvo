@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { ApiError, del, get, post, put } from '#lib/api.ts';
+	import ProviderBalance from '#lib/components/ProviderBalance.svelte';
+	import { ApiError, del, get, post, put, getBlob, downloadBlob } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -84,6 +85,14 @@
 			get<AiSettings>(`/api/companies/${id}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
 	});
+
+	async function payouts(a: BankAccount) {
+		try {
+			downloadBlob(await getBlob(`${api}/accounts?payouts=${a.id}`), `payouts-${a.ledger_code}.csv`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
 
 	async function loadOverview() {
 		try {
@@ -363,6 +372,7 @@
 							{#if a.statement_balance && a.statement_balance !== a.balance}{t('bank.statement_balance', { amount: money(a.statement_balance, a.currency) })} · {/if}
 							{#if a.last_date}{t('bank.last_line', { date: date(a.last_date) })}{/if}
 						</span>
+						{#if a.comparison}<ProviderBalance balance={a.comparison} />{/if}
 					</button>
 					{#if canWrite()}<button type="button" class="btn ghost icon sm edit" aria-label={t('bank.edit_account')} onclick={() => editAccount(a)}><Icon name="edit" size={16} /></button>{/if}
 				</div>
@@ -373,6 +383,9 @@
 			<div class="row chosen">
 				<span class="strong">{chosen.name}</span>
 				<button class="btn sm" onclick={() => (entryOpen = true)}><Icon name="plus" size={16} />{t('tr.new_entry')}</button>
+				{#if chosen.kind === 'clearing' && chosen.provider !== 'pos' && canWrite() && level('sales') !== 'none'}
+					<button class="btn sm" onclick={() => chosen && payouts(chosen)}>{t('mny.payouts')}</button>
+				{/if}
 				{#if chosen.kind === 'cash'}
 					<button class="btn sm" onclick={() => (countOpen = true)}><Icon name="check" size={16} />{t('tr.count')}</button>
 				{:else if chosen.currency === 'AED' && level('accounting') !== 'none'}
@@ -382,6 +395,9 @@
 			</div>
 		{/if}
 
+		{#if chosen?.provider?.startsWith('plugin:') && canWrite() && level('sales') !== 'none'}
+			<p class="small muted">{t('mny.payout_hint')}</p>
+		{/if}
 		<div class="toolbar">
 			<div class="tabs" role="tablist">
 				{#each STATUSES as s (s)}

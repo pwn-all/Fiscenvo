@@ -311,11 +311,15 @@ related parties and connected persons; nothing is saved onto the transfer pricin
 
 ### Review
 
-A purchase created with an API token, or by a member below accountant, is flagged when it is created
-(`backend/src/review.rs`; other record kinds and the assistant, imports and rules are not flagged yet). The queue shows
-only the record kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is
-sealed; a mention gives that member a task. Marking an item reviewed records who and when. Purging the record removes
-the flag. The audit stores the kind and the record id, never the note.
+A record enters review when it is created with an API token or by a member below accountant (purchases, invoices and
+credit notes, journals, bank lines entered by hand), by the assistant (invoices, journals), by an import (invoices of
+a migration, a backup, opening items, a marketplace settlement or a buyer's self-billed e-invoice; journals of a
+migration) or by a rule (recurring invoices and journals, automatic reversals) (`backend/src/review.rs`). Statement
+lines are not flagged on import (they post nothing until reconciled, and a provider's feed brings one per
+transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
+kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
+mention gives that member a task. Marking an item reviewed records who and when. Purging the record removes the flag.
+The audit stores the kind and the record id, never the note.
 
 ### Practice work
 
@@ -329,7 +333,8 @@ reads each company with that membership's key; status changes use the existing t
 (accounts, custom fields, rules, folders, report packs) is for an admin of both companies, re-seals with the target
 key, and audits both. Account codes and custom fields the target already has are skipped. Copied automation rules
 arrive switched off (their emails, webhooks and assignees were the template's) and keep filters that name the
-template's records. Copying twice copies the rules, folders and packs twice.
+template's records. New copies identify rules, folders, custom reports and packs by source record and destination company.
+Repeating a copy preserves edits. Older copies lack this identity and may need manual cleanup.
 
 ### AML
 
@@ -350,7 +355,9 @@ before it joined a case leaves the window; a deal edited before it joined a case
 
 Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
 years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
-schema; nothing is sent to goAML. One reminder email a week before the due date carries a count, not the case.
+schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
+describes web reporting and compliant XML. No public UAE validation XSD was located. Use the pack to
+complete the report in the portal. Nothing is sent to goAML. One reminder email a week before the due date carries a count, not the case.
 Members restricted from the AML area get `403`.
 
 ### Sanctions screening

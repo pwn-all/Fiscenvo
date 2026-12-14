@@ -2242,16 +2242,29 @@ mod stripe_balance {
             b"{}",
             b"[]",
         ];
-        fuzz("stripe balance", seeds(&[page]), D, nasty_texts(), 3000, |b| {
-            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
-            let entries = v["data"].as_array().map_or(0, Vec::len);
-            let lines = crate::payments::balance_lines(&v);
-            assert!(lines.len() <= 2 * entries);
-            for l in &lines {
-                assert!(l.line.reference.as_ref().is_none_or(|r| r.chars().count() <= 200));
-                assert!(l.line.description.chars().count() <= 60 && l.currency.chars().count() <= 3);
-            }
-        });
+        fuzz(
+            "stripe balance",
+            seeds(&[
+                page,
+                r#"{"available":[{"currency":"aed","amount":101}],"pending":[],"date":"2026-12-01","currency":"AED","net":"0.01"}"#,
+                r#"{"data":[{"type":"adjustment","source":"dp_1","amount":-100,"fee":-1,"id":"dispute","created":1794823200}]}"#,
+            ]),
+            D,
+            nasty_texts(),
+            3000,
+            |b| {
+                let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+                let entries = v["data"].as_array().map_or(0, Vec::len);
+                let _ = crate::payments::stripe_total(&v, "AED");
+                let _ = crate::payments::payout(&v, "AED", Decimal::ONE, "2026-12-01");
+                let lines = crate::payments::balance_lines(&v);
+                assert!(lines.len() <= 2 * entries);
+                for l in &lines {
+                    assert!(l.line.reference.as_ref().is_none_or(|r| r.chars().count() <= 200));
+                    assert!(l.line.description.chars().count() <= 60 && l.currency.chars().count() <= 3);
+                }
+            },
+        );
         let lines = crate::payments::balance_lines(&serde_json::from_str(page).unwrap());
         assert_eq!(lines.len(), 4, "a charge, its fee, a payout and a refund");
         assert_eq!((lines[0].line.amount, lines[1].line.amount), (Decimal::new(105000, 2), Decimal::new(-3300, 2)));

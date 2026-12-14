@@ -997,21 +997,28 @@ fn compose(company: &str, s: &Statement, kind: &str, lang: &str, message: Option
 async fn email_one(
     st: &AppState,
     ctx: &CompanyCtx,
-    mailer: &crate::mail::Mailer,
+    mailer: Option<&crate::mail::Mailer>,
+    template: Option<crate::messengers::Template>,
     s: &Statement,
     c: &Customer,
     kind: &str,
     req: &SendReq,
     claim: Option<&str>,
 ) -> AppResult<Option<sales::EmailLog>> {
-    let to = if req.to.is_empty() { c.data.email.clone().into_iter().collect() } else { req.to.clone() };
+    let to = if let Some(t) = &template {
+        vec![t.phone.clone()]
+    } else if req.to.is_empty() {
+        c.data.email.clone().into_iter().collect()
+    } else {
+        req.to.clone()
+    };
     if to.is_empty() {
         return Err(AppError::field("to", "required"));
     }
     let pending = sales::EmailLog {
         to: to.clone(),
         cc: req.cc.clone(),
-        origin: "statement".into(),
+        origin: if template.is_some() { "whatsapp" } else { "statement" }.into(),
         at: sales::now(),
         ..Default::default()
     };
@@ -1023,6 +1030,10 @@ async fn email_one(
     let (subject, body) = compose(&company, s, kind, req.language.as_deref().unwrap_or("both"), req.message.as_deref());
     let file = format!("{}.pdf", file_base(s));
     let sent = match pdf(&company, s, kind).await {
+        Ok(pdf) if let Some(t) = template => t
+            .send(st, ctx, c.id, log_id, &company, vec![(file.clone(), pdf)])
+            .await
+            .map_err(|_| "WhatsApp delivery failed".to_owned()),
         Ok(pdf) => {
             let out = Outgoing {
                 to: to.clone(),
@@ -1033,7 +1044,7 @@ async fn email_one(
                 body,
                 attachments: vec![(file.clone(), "application/pdf".into(), pdf)],
             };
-            mailer.send_full(&out).await
+            mailer.ok_or_else(sales::email_off)?.send_full(&out).await
         }
         Err(e) => Err(format!("{e:?}")),
     };
@@ -1083,7 +1094,9 @@ async fn email_route(
     let mailer = crate::smtp::mailer(&st, &ctx).await?.ok_or_else(sales::email_off)?;
     let c = customers::load(&st.db, &ctx, id).await?;
     let s = customer_statement(&invoices::load_all(&st, &ctx).await?, &c, from, to);
-    let log = email_one(&st, &ctx, &mailer, &s, &c, &kind, &req.send, None).await?.ok_or_else(AppError::not_found)?;
+    let log = email_one(&st, &ctx, Some(&mailer), None, &s, &c, &kind, &req.send, None)
+        .await?
+        .ok_or_else(AppError::not_found)?;
     if let Some(e) = &log.error {
         return Err(AppError::new(
             axum::http::StatusCode::FAILED_DEPENDENCY,
@@ -1125,7 +1138,10 @@ pub async fn run(
     req: &SendReq,
     claim: Option<&str>,
 ) -> AppResult<Value> {
-    let mailer = crate::smtp::mailer(st, ctx).await?.ok_or_else(sales::email_off)?;
+    let mailer = crate::smtp::mailer(st, ctx).await?;
+    if claim.is_none() && mailer.is_none() {
+        return Err(sales::email_off());
+    }
     let docs = invoices::load_all(st, ctx).await?;
     let mut all = customers::load_all(&st.db, ctx).await?;
     all.sort_by_key(|c| c.data.name.to_lowercase());
@@ -1142,9 +1158,11 @@ pub async fn run(
             continue;
         }
         let one = SendReq { to: Vec::new(), cc: Vec::new(), subject: None, ..req.clone() };
-        let (status, error) = match c.data.email.as_ref() {
-            None => ("no_email", None),
-            Some(_) => match email_one(st, ctx, &mailer, &s, c, kind, &one, claim).await {
+        let template = if claim.is_some() { crate::messengers::template(st, ctx, c, "statement").await? } else { None };
+        let (status, error) = match (template, mailer.as_deref()) {
+            (None, None) => continue,
+            (None, _) if c.data.email.is_none() => ("no_email", None),
+            (template, mailer) => match email_one(st, ctx, mailer, template, &s, c, kind, &one, claim).await {
                 Ok(None) => ("already", None),
                 Ok(Some(log)) if log.ok => ("sent", None),
                 Ok(Some(log)) => ("failed", log.error),
@@ -1203,7 +1221,7 @@ async fn run_route(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
 /// to each customer once (`statement:YYYY-MM` claims).
 pub async fn automate(st: &AppState, ctx: &CompanyCtx, s: &StatementRun) -> AppResult<Value> {
     let today = invoices::today();
-    if !s.enabled || today.day() < s.day || !crate::smtp::enabled(st, ctx.id).await? {
+    if !s.enabled || today.day() < s.day {
         return Ok(json!({ "sent": 0, "failed": 0 }));
     }
     let to = today.replace_day(1).expect("day 1 exists") - Duration::days(1);

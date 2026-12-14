@@ -154,7 +154,7 @@ the company (and which an API token or an external scheduler can call). Sales au
    the schedule is paused with the reason; if issuing fails, the draft stays linked and the schedule
    is paused. Issuing and emailing follow the commit: if they are interrupted, the draft is there to
    issue and send by hand.
-2. **Payment reminders** for issued invoices due or overdue whose customer has an email.
+2. **Payment reminders** for issued invoices due or overdue with email or a consented WhatsApp template.
 3. **Monthly statements** to customers, once a month each ([STATEMENTS.md](STATEMENTS.md#sending-statements)).
 
 A recurring invoice that credit control holds back (the customer past its limit or on hold,
@@ -197,6 +197,11 @@ admins get an email.
   invoice `overdue` event can still create a task for someone ([CUSTOMIZATION.md](CUSTOMIZATION.md)).
 
 ## WhatsApp
+
+A [configured template](MESSENGERS.md#customer-templates) replaces the scheduled email for a customer
+who opted in for that number and language. Reminders use the same levels, pauses, escalation and claims.
+The single body parameter links to up to 20 invoice PDFs and the optional statement. Prepare the wording
+in Meta. Email subject and message overrides apply only to email.
 
 "WhatsApp" on the send-and-share card (invoices, quotes, sales orders, delivery notes) and on the customer portal card
 opens WhatsApp in the member's browser or phone with the customer's number and a short bilingual text with the customer

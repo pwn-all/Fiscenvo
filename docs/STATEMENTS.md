@@ -116,8 +116,9 @@ copied. Nothing is sent by the server: the send is logged with the document's em
 customer's timeline. The link carries its key in the fragment, so whoever reads the chat can open the document, as with
 an email; revoking the link (`DELETE /shares/:id`) closes it (`410`).
 
-Automatic reminders through the company's own WhatsApp Business number (approved templates, opt-in and a sending window)
-are not built: reminders go by email.
+For automated reminders and monthly statements see [WhatsApp templates](MESSENGERS.md#customer-templates).
+A consented customer with a configured template receives the link by WhatsApp. Otherwise automation uses
+the existing email path. A failed send is recorded without silently sending a second message by email.
 
 ## API
 

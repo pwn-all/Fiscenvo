@@ -182,6 +182,7 @@ export type Company = {
 };
 
 export type Customer = {
+	whatsapp_consent?: { phone: string; date: string; language: 'en' | 'ar' };
 	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
 	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
 	id: string;
@@ -1044,7 +1045,7 @@ export type Disclosure = {
 };
 
 /** The period-close checklist (B101). */
-export type CloseCheck = { key: string; count: number; ok: boolean; blocking: boolean; href: string };
+export type CloseCheck = { comparison?: import('./bank.ts').ProviderBalance; key: string; count: number; ok: boolean; blocking: boolean; href: string };
 export type CloseTask = { id?: string; title: string; assignee: string | null; status: 'open' | 'done'; note?: string | null; done_by?: string | null; done_at?: string | null };
 export type CloseChecklist = {
 	period_start: string;

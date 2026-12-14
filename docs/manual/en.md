@@ -477,6 +477,11 @@ applicants are deleted automatically after the retention period you set (180 day
 
 ## 4. Sales
 
+For scheduled WhatsApp reminders and statements, connect your business number under Settings → Services.
+Enter approved [template names](../MESSENGERS.md#customer-templates). With the customer's permission,
+record consent, date and language beside their phone. Check delivery on their timeline and clear consent
+if they withdraw it. The PDF link expires after seven days.
+
 ### 4.1 Customers
 
 1. Open **Sales → Customers** and choose **New customer**.
@@ -1290,6 +1295,11 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.9.1 Bank reconciliation, cash floats and bank facilities
 
+- Sync Stripe at least an hour after the last sale on month end. Compare its balance in Bank and investigate
+  differences before closing. For supported plugins download the payout CSV the day after a settlement, import it
+  into clearing and match the payout to the bank.
+- A signed statement blocks later imports through its date. Ask the owner to reopen it first.
+- When the bank uses LC margin, match the full bill and credit the shortfall to Margin deposits.
 - **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
   recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
   a fee), post the difference to an account such as 7100 Bank charges: no VAT moves. **Split across accounts** posts
