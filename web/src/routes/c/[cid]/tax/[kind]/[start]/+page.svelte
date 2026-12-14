@@ -9,8 +9,10 @@
 	import { sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { rdBody, rdErrors, rdInputs } from '#lib/ct.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
+	import RdCredit from '#lib/components/RdCredit.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
 	import VatRecoveryCard from '#lib/components/VatRecoveryCard.svelte';
 	import VatCorrections from '#lib/components/VatCorrections.svelte';
@@ -121,7 +123,8 @@
 				participation_income: i.participation_income ?? [],
 				ip_assets: i.ip_assets ?? [],
 				qfzp_opex: i.qfzp_opex ?? '',
-				qfzp_capex: i.qfzp_capex ?? ''
+				qfzp_capex: i.qfzp_capex ?? '',
+				rd: rdInputs(i.rd, next.ct.rd)
 			};
 		}
 		refund = next.vat?.refund_requested ?? false;
@@ -189,7 +192,7 @@
 	}
 
 	async function save() {
-		adjErrors = validateAdj();
+		adjErrors = { ...validateAdj(), ...(kind === 'ct' ? rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)) : {}) };
 		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
 		const sent = Object.entries(adj).filter(([k]) =>
 			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
@@ -212,7 +215,8 @@
 				qfzp_opex: amount(ctIn.qfzp_opex),
 				qfzp_capex: amount(ctIn.qfzp_capex),
 				audit_opinion: ctIn.audited ? ctIn.audit_opinion || null : null,
-				auditor: ctIn.audited ? ctIn.auditor?.trim() || null : null
+				auditor: ctIn.audited ? ctIn.auditor?.trim() || null : null,
+				rd: rdBody(ctIn.rd, decimalInput)
 			};
 			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: x.increase.trim() || '0', description: x.description.trim() }));
 		}
@@ -528,6 +532,9 @@
 
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
+				{#if f.ct.rd && ctIn.rd}
+					<RdCredit {cid} rd={f.ct.rd} qfzp={!!f.ct.qfzp} {editable} errors={adjErrors} bind:claim={ctIn.rd} />
+				{/if}
 				{#if f.ct.qfzp}
 					<QfzpSection {cid} {start} q={f.ct.qfzp} schedule={f.ct.qfzp_schedule} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:inputs={ctIn} onanswer={save} />
 				{/if}

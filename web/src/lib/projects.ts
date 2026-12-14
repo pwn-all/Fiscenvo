@@ -27,7 +27,10 @@ export type ProjectData = {
 	members: MemberRate[];
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
+	/** Pre-approved by the Emirates Research and Development Council: its spend can earn the R&D Tax Credit. */
+	rd?: RdApproval | null;
 };
+export type RdApproval = { council_ref: string; approved_on: string };
 export type Figures = {
 	hours: string;
 	billable_hours: string;

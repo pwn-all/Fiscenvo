@@ -1087,7 +1087,8 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let project = post!(
         "projects",
         json!({ "name": format!("{m} website"), "customer_id": cust, "billing": "project_rate", "hourly_rate": "400",
-                "members": [{ "user_id": member, "cost_rate": "150" }] })
+                "members": [{ "user_id": member, "cost_rate": "150" }],
+                "rd": { "council_ref": format!("{m} ERDC"), "approved_on": "2026-02-01" } })
     );
     let project = id_of(&project);
     ids.insert("projects/".into(), project.clone());

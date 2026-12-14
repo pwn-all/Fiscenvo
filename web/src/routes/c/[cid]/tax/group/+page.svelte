@@ -353,6 +353,7 @@
 								<dt>{t('tg.band')}</dt><dd class="num">{money(report.result.zero_rate_band)}</dd>
 								<dt>{t('tg.tax')}</dt><dd class="num">{money(report.result.tax)}</dd>
 								{#if Number(report.result.foreign_tax_credit)}<dt>{t('tg.ftc')}</dt><dd class="num">− {money(report.result.foreign_tax_credit)}</dd>{/if}
+								{#if Number(report.result.rd_tax_credit ?? 0)}<dt>{t('rd.less')}</dt><dd class="num">− {money(report.result.rd_tax_credit!)}</dd>{/if}
 								<dt class="strong">{t('tg.payable')}</dt><dd class="num big">{money(report.result.payable)}</dd>
 							</dl>
 							<p class="small muted">{t('tg.how')} {t('fw.disclaimer_ct')}</p>

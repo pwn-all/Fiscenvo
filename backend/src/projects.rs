@@ -76,6 +76,18 @@ pub struct ProjectData {
     /// Custom fields (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// An R&D Project the Emirates Research and Development Council pre-approved: its spend can earn the R&D Tax
+    /// Credit (Cabinet Decision 215/2025 Art. 3(1)(b); Ministerial Decision 24/2026 Art. 4; docs/CORPORATE-TAX.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rd: Option<RdApproval>,
+}
+
+/// The Council's pre-approval of an R&D Project: the proof a claim is filed with (CD 215/2025 Art. 9(1)(a)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdApproval {
+    pub council_ref: String,
+    pub approved_on: String,
 }
 
 impl Default for ProjectData {
@@ -98,6 +110,7 @@ impl Default for ProjectData {
             exemption_code: None,
             members: Vec::new(),
             custom_fields: Default::default(),
+            rd: None,
         }
     }
 }
@@ -114,6 +127,9 @@ impl ProjectData {
         }
         if self.billing != "fixed_fee" {
             self.fixed_fee = None;
+        }
+        if let Some(rd) = &mut self.rd {
+            rd.council_ref = rd.council_ref.trim().to_string();
         }
     }
 
@@ -166,6 +182,14 @@ impl ProjectData {
         if let (Some(s), Some(end)) = (start, date_field(&mut e, "end_date", &self.end_date)) {
             if end < s {
                 e.add("end_date", "out_of_range");
+            }
+        }
+        if let Some(rd) = &self.rd {
+            e.text("rd.council_ref", &rd.council_ref, 1, 50);
+            match v::parse_date(&rd.approved_on) {
+                None => e.add("rd.approved_on", if rd.approved_on.is_empty() { "required" } else { "invalid_date" }),
+                Some(d) if d > invoices::today() => e.add("rd.approved_on", "out_of_range"),
+                Some(_) => {}
             }
         }
         e.finish()
@@ -310,6 +334,53 @@ pub async fn load_projects(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Pro
     let mut out = rows.iter().map(|r| project_from_row(ctx, r)).collect::<AppResult<Vec<_>>>()?;
     out.sort_by_key(|p| p.data.name.to_lowercase());
     Ok(out)
+}
+
+/// The company's R&D Projects pre-approved by the Council (`ProjectData::rd`).
+pub async fn rd_project_ids(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Uuid>> {
+    Ok(load_projects(st, ctx).await?.into_iter().filter(|p| p.data.rd.is_some()).map(|p| p.id).collect())
+}
+
+/// What the books hold for an R&D Project in `[start, end]`, AED, as a start for the return's claim: the adviser decides
+/// what qualifies (CD 215/2025 Art. 5(3)). Staff costs from the time logged at its cost rates and purchases of salaries
+/// and benefits; consumables from materials, utilities, software and other costs (MD 24/2026 Art. 9(2)); subcontracting
+/// from professional fees; `other` is the rest tagged to it, capitalised or not deductible, which is not suggested.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct RdBooks {
+    pub staff_costs: Decimal,
+    pub consumables: Decimal,
+    pub subcontracting: Decimal,
+    pub other: Decimal,
+}
+
+pub fn rd_books(
+    entries: &[Entry],
+    purchases: &[expenses::StoredExpense],
+    project: Uuid,
+    start: Date,
+    end: Date,
+) -> RdBooks {
+    let within = |d: &str| v::parse_date(d).is_some_and(|d| start <= d && d <= end);
+    let mut out = RdBooks::default();
+    for e in entries.iter().filter(|e| e.project_id == project && e.running_since.is_none() && within(&e.data.date)) {
+        out.staff_costs += e.data.cost();
+    }
+    let kept = purchases.iter().filter(|e| e.data.category != "supplier_advance" && !e.data.customs_release);
+    for part in kept.filter(|e| within(&e.data.date)).flat_map(|e| e.data.parts()) {
+        if part.project_id != Some(project) {
+            continue;
+        }
+        let net = part.totals().net_aed;
+        let bucket = match part.category.as_str() {
+            _ if part.capitalize || !["normal", "pension"].contains(&part.deductibility()) => &mut out.other,
+            "salaries" | "employee_benefits" => &mut out.staff_costs,
+            "cost_of_sales" | "utilities" | "software" | "other" => &mut out.consumables,
+            "professional_fees" => &mut out.subcontracting,
+            _ => &mut out.other,
+        };
+        *bucket += net;
+    }
+    out
 }
 
 pub async fn load_project(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Project> {

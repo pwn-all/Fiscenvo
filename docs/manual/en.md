@@ -1934,6 +1934,17 @@ What the computation includes:
   million and 30% of adjusted EBITDA, the rest carried forward ten years, the oldest used first (Schedule 19);
 - **foreign tax credit**: each source of foreign income with the tax paid on it; each source's credit is at most
   the UAE tax on its income;
+- **R&D tax credit** (Tax Periods from 1 January 2026; Cabinet Decision 215/2025, Ministerial Decision 24/2026): mark
+  each project the Emirates Research and Development Council pre-approved (**Projects → Edit → Pre-approved by the
+  Emirates Research and Development Council**, with the Council's reference and the approval date). The return then
+  has an **R&D tax credit** section: per project, what the books hold for the year (time at the members' cost rates,
+  purchases tagged to the project) and **Use the figures from the accounts**; enter the qualifying staff costs,
+  consumables, subcontracting and cost contribution share, and the average number of R&D staff. A project needs AED
+  500,000 of spend in the year; staff costs count at 130%; the credit is 15% of the first AED 1 million (2 R&D staff),
+  35% of the next million (6 staff) and 50% up to AED 5 million (14 staff). It comes off the tax after the foreign tax
+  credit; what is left is carried to later years and used first. There is none with Small Business Relief, and within
+  five years of a claim, applying Small Business Relief, becoming a Qualifying Free Zone Person or stopping being
+  taxable means repaying the credits used: the return shows the amount;
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
   conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
   exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;

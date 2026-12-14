@@ -115,6 +115,7 @@
 				<p class="muted small">
 					{p.customer_name ?? t('pj.customer_none')} · {tc('pj.billing', p.billing)}{#if p.hourly_rate && hourly}{' · '}{money(p.hourly_rate, p.currency)}/h{/if}{#if p.code}{' · '}<span class="mono">{p.code}</span>{/if}
 					{#if p.status !== 'active'}<span class="badge">{tc('pj.status', p.status)}</span>{/if}
+					{#if p.rd}<span class="badge info" title={t('rd.approved_project')}>{t('rd.badge')} · <bdi>{p.rd.council_ref}</bdi></span>{/if}
 				</p>
 			</div>
 			<div class="row">

@@ -1,5 +1,5 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
-import type { ForeignSource, InterestCap, IpAsset, LossTransfer, Participation, ParticipationIncome, Party, QfzpResult, QfzpRule, QfzpSchedule, TpSchedule } from './ct.ts';
+import type { ForeignSource, InterestCap, IpAsset, LossTransfer, Participation, ParticipationIncome, Party, QfzpResult, QfzpRule, QfzpSchedule, RdClaim, RdFigures, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 import type { Area, Level } from './access.ts';
 import type { LotLine } from './items.ts';
@@ -1249,6 +1249,8 @@ export type CtInputs = {
 	qfzp_capex?: string | null;
 	/** Written by the group's loss transfers only. */
 	loss_transfers?: LossTransfer[];
+	/** The R&D Tax Credit claimed (Cabinet Decision 215/2025 Art. 9). */
+	rd?: RdClaim | null;
 };
 export const AUDIT_OPINIONS = ['unmodified', 'qualified', 'adverse', 'disclaimer'] as const;
 export const CT_ADD_BACKS = [
@@ -1313,6 +1315,8 @@ export type CtFigures = {
 	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
 	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */
 	tp_documentation?: 'revenue' | 'mne_group';
+	/** The R&D Tax Credit, when the company has pre-approved projects or credits were carried in. */
+	rd?: RdFigures;
 };
 /** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
 export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;

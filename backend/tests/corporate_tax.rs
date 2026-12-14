@@ -855,3 +855,142 @@ async fn loss_from_ten_periods_back_still_available() {
         y34["ct"]
     );
 }
+
+/// The R&D Tax Credit (Cabinet Decision 215/2025; Ministerial Decision 24/2026) from a pre-approved project: what the
+/// books hold for it, the claim and its credit, the unused credit used the next year first (from a return worked out
+/// again and from an approved one), a project whose approval is withdrawn, and the checks.
+#[tokio::test]
+async fn rd_tax_credit_from_projects_to_the_return() {
+    let Some(mut ceo) = owner("ct-rd").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Labs LLC", calendar).await;
+    let c = customer(&mut ceo, &base, "Oasis LLC").await;
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = |name: &str, rd: Value| json!({ "name": name, "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }], "rd": rd });
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/projects"),
+            Some(project("Cells", json!({ "council_ref": " ", "approved_on": "2030-01-01" }))),
+        )
+        .await;
+    assert_eq!(
+        (status.as_u16(), err["fields"]["rd.council_ref"].as_str(), err["fields"]["rd.approved_on"].as_str()),
+        (422, Some("required"), Some("out_of_range"))
+    );
+    let approval = json!({ "council_ref": "ERDC-2026-0042", "approved_on": "2026-02-01" });
+    let cells = ceo.ok("POST", &format!("{base}/projects"), Some(project("Solid-state cells", approval.clone()))).await;
+    let pid = cells["id"].as_str().unwrap().to_string();
+    assert_eq!(cells["rd"]["council_ref"], "ERDC-2026-0042");
+    let website = ceo.ok("POST", &format!("{base}/projects"), Some(project("Website", Value::Null))).await;
+
+    // 2026: 3,500,000 of sales, 2,950,000 of salaries and 50,000 of purchases for the project: taxable income 500,000.
+    sell(&mut ceo, &base, &c, "2026-03-15", "3500000").await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-06-30", "6300", "1010", "2950000"))).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/time-entries"),
+        Some(json!({ "project_id": pid, "date": "2026-04-01", "minutes": 600 })),
+    )
+    .await;
+    for (category, net) in [("cost_of_sales", "20000"), ("professional_fees", "30000")] {
+        let vat = (net.parse::<u32>().unwrap() / 20).to_string();
+        ceo.ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-04-02", "supplier_name": "Lab Supplies LLC", "supplier_country": "AE",
+                         "description": "Electrolyte trials", "category": category, "currency": "AED", "net_amount": net,
+                         "vat_amount": vat, "treatment": "standard", "recoverable_percent": "100", "project_id": pid })),
+        )
+        .await;
+    }
+    let ct26 = format!("{base}/filings/ct/2026-01-01");
+    let f = ceo.ok("GET", &ct26, None).await;
+    let projects = f["ct"]["rd"]["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "only the pre-approved project");
+    assert_eq!(
+        projects[0]["books"],
+        json!({ "staff_costs": "5000.00", "consumables": "20000.00", "subcontracting": "30000.00", "other": "0" })
+    );
+
+    // The adviser's claim: 400,000 of staff costs (520,000 with the uplift) and 200,000 of consumables, 2 R&D Staff:
+    // 15% of 720,000 = 108,000, of which the tax of 11,250 takes its share; 96,750 is carried.
+    let spend = |p: &str, staff: &str, consumables: &str| json!({ "project_id": p, "staff_costs": staff, "consumables": consumables });
+    let claim = |projects: Value| json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "projects": projects } } });
+    let f = ceo.ok("PUT", &ct26, Some(claim(json!([spend(&pid, "400000", "200000")])))).await;
+    let r = &f["ct"];
+    assert_eq!(
+        (r["tax_due"].as_str(), r["rd"]["credit"].as_str(), r["rd"]["used"].as_str(), r["payable"].as_str()),
+        (Some("11250.00"), Some("108000.00"), Some("11250.00"), Some("0.00")),
+        "{r}"
+    );
+    assert_eq!(
+        (r["rd"]["expenditure"].as_str(), r["rd"]["carried_forward"].as_str()),
+        (Some("720000.00"), Some("96750.00"))
+    );
+    assert!(has_check(&f, "ct_rd_claim_documents") && has_check(&f, "ct_rd_audit_required"));
+    // Only the company's pre-approved projects, each once, and no negative amounts.
+    let wid = website["id"].as_str().unwrap();
+    let (status, err) = ceo.call("PUT", &ct26, Some(claim(json!([spend(wid, "0", "600000")])))).await;
+    assert_eq!((status.as_u16(), err["fields"]["ct.rd.projects.0.project_id"].as_str()), (422, Some("invalid")));
+    let (status, err) =
+        ceo.call("PUT", &ct26, Some(claim(json!([spend(&pid, "0", "600000"), spend(&pid, "0", "-1")])))).await;
+    assert_eq!(
+        (
+            status.as_u16(),
+            err["fields"]["ct.rd.projects.1.project_id"].as_str(),
+            err["fields"]["ct.rd.projects.1.consumables"].as_str()
+        ),
+        (422, Some("duplicate"), Some("out_of_range"))
+    );
+
+    // 2027: tax 281,250, no claim; 2026's 96,750 is used first, with 2026 worked out again and once it is approved.
+    sell(&mut ceo, &base, &c, "2027-03-15", "3500000").await;
+    let ct27 = format!("{base}/filings/ct/2027-01-01");
+    let used = |f: &Value| {
+        let r = &f["ct"];
+        (
+            r["rd"]["brought_forward"].as_str().map(String::from),
+            r["rd"]["used"].as_str().map(String::from),
+            r["payable"].as_str().map(String::from),
+        )
+    };
+    let expected = (Some("96750.00".to_string()), Some("96750.00".to_string()), Some("184500.00".to_string()));
+    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
+    ceo.ok("PUT", &ct26, Some(json!({ "adjustments": {}, "ct": { "audited": true, "rd": { "staff": "2", "projects": [spend(&pid, "400000", "200000")] } } })))
+        .await;
+    approve(&mut ceo, &ct26).await;
+    assert_eq!(used(&ceo.ok("GET", &ct27, None).await), expected);
+
+    // A 2027 claim of 500,000 adds 75,000 after the carried credit; withdrawn from the register, the project's line no
+    // longer counts and the return says so. The approved 2026 return keeps its credit.
+    let f = ceo.ok("PUT", &ct27, Some(claim(json!([spend(&pid, "0", "500000")])))).await;
+    assert_eq!((f["ct"]["rd"]["used"].as_str(), f["ct"]["payable"].as_str()), (Some("171750.00"), Some("109500.00")));
+    ceo.ok("PUT", &format!("{base}/projects/{pid}"), Some(project("Solid-state cells", Value::Null))).await;
+    let f = ceo.ok("GET", &ct27, None).await;
+    assert_eq!(used(&f), expected);
+    assert!(has_check(&f, "ct_rd_project_not_approved"));
+
+    // 60% changes hands in June 2027 (MD 24/2026 Art. 5): the register forfeits the credit carried in, unless the return
+    // answers that the same business carried on.
+    let holders = format!("{base}/registers/shareholders");
+    let holder = |name: &str, percent: &str| json!({ "name": name, "kind": "natural", "percent": percent });
+    ceo.ok("PUT", &holders, Some(json!({ "effective_on": "2026-01-01", "people": [holder("Aisha", "100")] }))).await;
+    ceo.ok(
+        "PUT",
+        &holders,
+        Some(json!({ "effective_on": "2027-06-01", "people": [holder("Aisha", "40"), holder("Omar", "60")] })),
+    )
+    .await;
+    let f = ceo.ok("GET", &ct27, None).await;
+    assert_eq!(
+        (f["ct"]["rd"]["forfeited"].as_str(), f["ct"]["payable"].as_str()),
+        (Some("96750.00"), Some("281250.00"))
+    );
+    assert!(has_check(&f, "ct_rd_forfeited_continuity"));
+    // No losses to test: the continuity box shows what the register said of the credits.
+    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": false, "register": true }));
+    let f = ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": true } }))).await;
+    assert_eq!(used(&f), expected);
+    assert_eq!(f["ct"]["loss_continuity"], json!({ "holds": true, "register": false }));
+}

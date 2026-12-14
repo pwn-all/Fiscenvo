@@ -1648,16 +1648,36 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
 /// incurred to the end of this one. `None` (the return's default, losses continue) without losses to carry, without
 /// a register on that first day, or when the user answered: the same or a similar business carried on after the
 /// change (Art. 39(1)(b)) is the user's judgement, not the register's.
+/// The same test holds R&D Tax Credits from the oldest one carried in (Ministerial Decision 24/2026 Art. 5(1)): `oldest`
+/// is the end of the period the oldest loss or credit arose in.
 async fn register_continuity(
     st: &AppState,
     ctx: &CompanyCtx,
     s: &Settings,
     answer: &corporate_tax::PeriodInputs,
-    input: &corporate_tax::Input,
+    oldest: Option<Date>,
+    end: Date,
 ) -> AppResult<Option<bool>> {
-    let oldest = input.losses.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| l.origin_end).min();
     let (None, Some(oldest)) = (answer.loss_continuity, oldest) else { return Ok(None) };
-    crate::registers::continuity_keep(st, ctx, ct_period(s, oldest).start, input.end).await
+    crate::registers::continuity_keep(st, ctx, ct_period(s, oldest).start, end).await
+}
+
+fn oldest_loss(input: &corporate_tax::Input) -> Option<Date> {
+    input.losses.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| l.origin_end).min()
+}
+
+fn oldest_credit(input: &corporate_tax::Input) -> Option<Date> {
+    input.rd_carried.credits.iter().map(|b| b.origin_end).min()
+}
+
+/// A period's R&D Tax Credit input: the credits carried in and the claim on the company's pre-approved projects only;
+/// returns the others.
+fn rd_claim(input: &mut corporate_tax::Input, carried: &corporate_tax::RdCarry, approved: &[Uuid]) -> Vec<String> {
+    input.rd_carried = carried.clone();
+    let Some(c) = &mut input.rd else { return Vec::new() };
+    let (kept, dropped) = std::mem::take(&mut c.projects).into_iter().partition(|p| approved.contains(&p.project_id));
+    c.projects = kept;
+    dropped.iter().map(|p: &corporate_tax::RdSpend| p.project_id.to_string()).collect()
 }
 
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
@@ -1688,6 +1708,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let mut losses = profile.opening_losses.clone();
     let mut prior = profile.history.clone();
     let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
+    let mut rd = corporate_tax::RdCarry::default();
+    let rd_register: Vec<crate::projects::Project> =
+        crate::projects::load_projects(st, ctx).await?.into_iter().filter(|p| p.data.rd.is_some()).collect();
+    let rd_projects: Vec<Uuid> = rd_register.iter().map(|p| p.id).collect();
     // A Qualifying Free Zone Person's revenue is classified in every period replayed: postings derived once per basis.
     let derived: [Vec<ledger::Posting>; 2] = if profile.qualifying_free_zone {
         [books.postings(ledger::Basis::Accrual), books.postings(ledger::Basis::Cash)]
@@ -1723,8 +1747,18 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                     prior.clone(),
                     interest.clone(),
                 );
-                if let Some(keep) = register_continuity(st, ctx, &s, &past.data.ct, &input).await? {
+                if let Some(keep) =
+                    register_continuity(st, ctx, &s, &past.data.ct, oldest_loss(&input), input.end).await?
+                {
                     input.loss_continuity = keep;
+                }
+                // shortcut: a Qualifying Free Zone Person's period is replayed at the normal rates, not its 0%/9% tax,
+                // so R&D credits look used up to that tax; approving the period stores the right carry-forward.
+                rd_claim(&mut input, &rd, &rd_projects);
+                if let Some(keep) =
+                    register_continuity(st, ctx, &s, &past.data.ct, oldest_credit(&input), input.end).await?
+                {
+                    input.rd_continuity = keep;
                 }
                 corporate_tax::compute(&input)
             }
@@ -1745,6 +1779,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 _ => None,
             });
         }
+        rd = result.rd_after.clone();
         if result.taxable_person {
             (losses, interest) = (result.losses_after.clone(), result.interest_after.clone());
             if !prior.iter().any(|p| p.start == q.start) {
@@ -1816,13 +1851,19 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // A return that says the losses continue while the register shows more than 50% changed hands: the answer
     // stands (the same business may have carried on, Art. 39(1)(b)), and a data check points at the register.
     let mut register_disagrees = false;
+    let rd_dropped = rd_claim(&mut input, &rd, &rd_projects);
     if f.status != "filed" && f.status != "approved" {
-        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, &input).await? {
+        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_credit(&input), input.end).await? {
+            input.rd_continuity = keep;
+            from_register = true;
+        }
+        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_loss(&input), input.end).await? {
             input.loss_continuity = keep;
             from_register = true;
         } else if f.data.ct.loss_continuity == Some(true) {
             let unanswered = corporate_tax::PeriodInputs::default();
-            register_disagrees = register_continuity(st, ctx, &s, &unanswered, &input).await? == Some(false);
+            register_disagrees =
+                register_continuity(st, ctx, &s, &unanswered, oldest_loss(&input), input.end).await? == Some(false);
         }
     }
     let mut r = corporate_tax::compute(&input);
@@ -1847,10 +1888,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if let Some(tax) = q.as_ref().and_then(|(q, _)| q.tax) {
         r.tax = tax;
         r.zero_rate_band = zero();
-        // Limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
-        (r.foreign_tax_credit, r.foreign_credits) =
-            corporate_tax::foreign_tax_credit(&input.foreign_tax, tax, r.taxable_income);
-        r.payable = r.tax - r.foreign_tax_credit;
+        // The credits are limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
+        corporate_tax::settle(&input, &mut r);
     }
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
         input.cash.as_ref().unwrap_or(&input.accrual)
@@ -1947,6 +1986,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if let Some((_, by)) = exemption_deadline(&profile, f.period.end, &s.holidays) {
         check(&mut checks, "ct_exemption_apply_by", "info", vec![by.to_string()]);
     }
+    if let Some(rd) = &r.rd {
+        if rd.lines.iter().any(|l| !l.spend_total.is_zero()) {
+            check(&mut checks, "ct_rd_claim_blocked", "warning", rd.blockers.clone());
+        }
+        check(&mut checks, "ct_rd_project_not_approved", "warning", rd_dropped);
+        // The claim goes with the Council's pre-approval, a declaration, the breakdown and audited accounts (CD 215/2025
+        // Art. 9(1)).
+        if rd.credit > Decimal::ZERO {
+            check(&mut checks, "ct_rd_claim_documents", "info", vec!["rd".into()]);
+            if f.data.ct.audited != Some(true) {
+                check(&mut checks, "ct_rd_audit_required", "warning", vec!["audited".into()]);
+            }
+        }
+    }
 
     let mut figures = json!({
         "taxable_person": r.taxable_person,
@@ -2001,8 +2054,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "payable": r.payable,
         "warnings": r.warnings,
         "inputs": f.data.ct,
-        // What Art. 39 continuity was taken as, and whether the shareholder register said so (no answer stored).
-        "loss_continuity": { "holds": input.loss_continuity, "register": from_register },
+        // What continuity was taken as (Art. 39; for R&D credits MD 24/2026 Art. 5, the same answer), and whether the
+        // shareholder register said so (no answer stored).
+        "loss_continuity": { "holds": input.loss_continuity && input.rd_continuity, "register": from_register },
         // The full result, so later periods can carry losses forward from what was filed.
         "ct_result": r,
     });
@@ -2020,6 +2074,18 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     if !r.foreign_credits.is_empty() {
         figures["foreign_credits"] = json!(r.foreign_credits);
+    }
+    // The R&D Tax Credit's schedule, with the pre-approved projects and what the books hold for each in the period.
+    if r.rd.is_some() || (!rd_register.is_empty() && f.period.start >= corporate_tax::rd_from()) {
+        let mut projects = Vec::new();
+        for p in &rd_register {
+            let entries = crate::projects::load_entries(st, ctx, Some(p.id)).await?;
+            let books = crate::projects::rd_books(&entries, &inp.expenses, p.id, f.period.start, f.period.end);
+            projects
+                .push(json!({ "id": p.id, "name": p.data.name, "code": p.data.code, "rd": p.data.rd, "books": books }));
+        }
+        figures["rd"] = json!(r.rd.clone().unwrap_or_default());
+        figures["rd"]["projects"] = json!(projects);
     }
     if !participation_lines.is_empty() {
         let exempt = crate::participations::exempt(&participation_lines);
@@ -2685,13 +2751,21 @@ pub(crate) fn current_form(figures: &Value) -> Value {
 
 /// Whether live figures differ from approved ones in what the approval held. For Corporate Tax, a part a later version
 /// shows that the snapshot never had (a new schedule) is no change: its effect on the tax is in `ct_result`, which is
-/// compared. VAT and Excise compare everything, as their optional parts carry amounts of their own.
+/// compared; nor are the R&D projects with what the books hold for each, a starting point for the claim only. VAT and
+/// Excise compare everything, as their optional parts carry amounts of their own.
 fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
-    let mut live = live.clone();
-    if let (true, Some(l), Some(a)) = (kind == "ct", live.as_object_mut(), approved.as_object()) {
-        l.retain(|k, _| a.contains_key(k));
+    let (mut live, mut approved) = (live.clone(), current_form(approved));
+    if kind == "ct" {
+        if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
+            l.retain(|k, _| a.contains_key(k));
+        }
+        for v in [&mut live, &mut approved] {
+            if let Some(rd) = v.get_mut("rd").and_then(Value::as_object_mut) {
+                rd.remove("projects");
+            }
+        }
     }
-    current_form(approved) != live
+    approved != live
 }
 
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
@@ -3881,6 +3955,23 @@ async fn update(
                 e.decimal(field, x, Decimal::ZERO, max, 2);
             }
         }
+        if let Some(rd) = &c.rd {
+            e.decimal("ct.rd.staff", rd.staff, Decimal::ZERO, Decimal::from(1_000_000), 2);
+            if rd.projects.len() > 50 {
+                e.add("ct.rd.projects", "too_many");
+            }
+            let approved = crate::projects::rd_project_ids(&st, &ctx).await?;
+            for (i, p) in rd.projects.iter().enumerate() {
+                if !approved.contains(&p.project_id) {
+                    e.add(format!("ct.rd.projects.{i}.project_id"), "invalid");
+                } else if rd.projects[..i].iter().any(|o| o.project_id == p.project_id) {
+                    e.add(format!("ct.rd.projects.{i}.project_id"), "duplicate");
+                }
+                for (name, amount) in p.amounts() {
+                    e.decimal(&format!("ct.rd.projects.{i}.{name}"), amount, Decimal::ZERO, max, 2);
+                }
+            }
+        }
     }
     let ct_errors = req.ct_errors.unwrap_or_else(|| f.data.ct_errors.clone());
     if kind != "ct" && !ct_errors.is_empty() {
@@ -3942,6 +4033,11 @@ async fn update(
         for x in &mut ct.foreign_tax {
             x.country = x.country.to_ascii_uppercase();
         }
+        // The form sends a line per pre-approved project: those without an amount are no part of the claim.
+        if let Some(rd) = &mut ct.rd {
+            rd.projects.retain(|p| p.amounts().iter().any(|(_, a)| !a.is_zero()));
+        }
+        ct.rd = ct.rd.filter(|rd| !(rd.projects.is_empty() && rd.staff.is_zero()));
         f.data.ct = ct;
     }
     let mut tx = ctx.begin(&st.db).await?;
@@ -5163,6 +5259,10 @@ mod tests {
         let approved = json!({ "tax_due": "10.00" });
         assert!(!changed_since("ct", &approved, &json!({ "tax_due": "10.00", "qfzp_schedule": { "fte": "2" } })));
         assert!(changed_since("ct", &approved, &json!({ "tax_due": "11.00" })));
+        // What the books hold for an R&D project is no part of the return; the credit is.
+        let rd = |used: &str, books: &str| json!({ "rd": { "used": used, "projects": [{ "books": { "staff_costs": books } }] } });
+        assert!(!changed_since("ct", &rd("5.00", "100.00"), &rd("5.00", "250.00")));
+        assert!(changed_since("ct", &rd("5.00", "100.00"), &rd("6.00", "100.00")));
         // A VAT return's optional part that appears is a change (`input_vat`, `bad_debt_relief` carry amounts).
         assert!(changed_since("vat", &approved, &json!({ "tax_due": "10.00", "bad_debt_relief": [] })));
     }
