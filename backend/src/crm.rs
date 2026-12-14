@@ -1094,6 +1094,8 @@ async fn notifications(
             list.extend(crate::attendance::notices(&st, &ctx).await?);
             // Wages and final settlements due (Wage Protection System; payroll's owners and admins).
             list.extend(crate::payroll::notices(&st, &ctx).await?);
+            // Loans maturing, letters of credit and guarantees expiring (bank facilities).
+            list.extend(crate::facilities::notices(&st, &ctx).await?);
         }
         body["notices"] = notices;
         let inventory = staff && ctx.reaches(Area::Inventory, false);

@@ -96,8 +96,8 @@ pub fn benefits_rule_from() -> Date {
 }
 /// How a bill payment was made; `set_off` and `credit_note` apply credit (no money moves), `advance` applies a
 /// supplier advance (from 1450).
-pub const BILL_PAYMENT_METHODS: [&str; 7] =
-    ["bank_transfer", "cheque", "cash", "card", "set_off", "credit_note", "advance"];
+pub const BILL_PAYMENT_METHODS: [&str; 8] =
+    ["bank_transfer", "cheque", "cash", "card", "set_off", "credit_note", "advance", "loan"];
 /// The methods of a payment that moves money (`add_payment`); the others of `BILL_PAYMENT_METHODS` apply credit.
 pub const MONEY_METHODS: [&str; 4] = ["bank_transfer", "cheque", "cash", "card"];
 /// Payment methods that settle a purchase when it is made (not a bill to pay later).
@@ -277,6 +277,8 @@ impl BillPayment {
         match self.method.as_str() {
             "set_off" | "credit_note" | "applied" => None,
             "advance" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::SUPPLIER_ADVANCES)),
+            // The bank paid the supplier with a loan (a trust receipt, `facilities.rs`): owed to the bank instead.
+            "loan" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::BORROWINGS)),
             _ => Some(match self.account.as_deref() {
                 Some(c) if crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH => c,
                 _ if self.method == "cash" => crate::ledger::acct::CASH,
@@ -287,7 +289,8 @@ impl BillPayment {
 
     /// Money paid in cash (MD 256/2026 Art. 4(1)): by the method cash or out of the cash account.
     fn in_cash(&self) -> bool {
-        self.method == "cash" || self.ledger_account() == Some(crate::ledger::acct::CASH)
+        self.method == "cash"
+            || self.ledger_account().is_some_and(|c| c == crate::ledger::acct::CASH || crate::bank::cash_code(c))
     }
 }
 
@@ -1762,14 +1765,32 @@ pub async fn to_json_for(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> 
     Ok(out(e, false, filings::adjusting_only(&st.db, ctx.id).await?))
 }
 
+/// A purchase paid from a cash float (B080, docs/BANK.md "Cash floats"): its payment leaves the float's code, in cash
+/// (MD 256/2026 Art. 4(1)). A bill is paid by the payments recorded on it instead.
+async fn paid_from_float(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &mut ExpenseData,
+    code: Option<String>,
+) -> AppResult<()> {
+    data.paid_account = None;
+    let Some(code) = code.filter(|_| data.due_date.is_none()) else { return Ok(()) };
+    if !crate::bank::cash_floats(st, ctx).await?.iter().any(|(c, _)| *c == code) {
+        return Err(AppError::field("paid_account", "invalid"));
+    }
+    (data.paid_account, data.payment_method) = (Some(code), Some("cash".into()));
+    Ok(())
+}
+
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<ExpenseIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
     data.normalize();
-    data.paid_account = None;
+    let float = data.paid_account.take();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
     data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    paid_from_float(&st, &ctx, &mut data, float).await?;
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
@@ -1826,8 +1847,14 @@ pub async fn update(
     // Checked by the UPDATE itself, so a locked period is reported as such first.
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
-    // The bank account a reconciliation paid it from stays while the payment does.
-    data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    // The bank account a reconciliation paid it from stays while the payment does; a cash float is the member's choice.
+    let float = data.paid_account.take();
+    let by_line = e.data.paid_account.is_some() && crate::bank::linked_expenses(&st, &ctx).await?.contains(&id);
+    if !by_line && e.data.paid_account.as_deref().is_none_or(crate::bank::cash_code) {
+        paid_from_float(&st, &ctx, &mut data, float).await?;
+    } else {
+        data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
+    }
     // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);

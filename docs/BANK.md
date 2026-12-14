@@ -44,6 +44,13 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   amount_required` without it): the line's AED makes the payment's rate, and the difference from the invoice's rate is
   a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)).
 - **Matched to recorded payments** (`payment`, see [Recorded receipts](#recorded-receipts)).
+- **Money back on a supplier credit note** (money in, `{ kind: "expense", id: <credit note> }`): a supplier's refund of
+  an open credit note (a supplier credit note with a due date) is suggested when it is exactly what is left of it, with
+  the supplier's name or the note's number in the text; accepting it records the refund on the note (Dr bank,
+  Cr 2000, as the note's own payment), up to what is left (`422 links: bill_amount_mismatch`). A note in a payment batch
+  is set off there instead (`in_payment_batch`).
+- **A bank facility's movement** (`facility`, with `part`): a loan's drawdown or instalment, a margin held or released,
+  the bank's charge, what an invoked guarantee cost ([FACILITIES.md](FACILITIES.md#api)).
 - **A transfer between own accounts** (`transfer`): see [Payment providers](#payment-providers).
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
@@ -92,8 +99,11 @@ reference: undoing the line removes it, and matching again reuses it instead of 
   (`422 links: already_linked`); undoing the line frees it ([MARKETPLACES.md](MARKETPLACES.md)).
 - **Categorised**: posted straight to a ledger account (bank charges, owner drawings or capital, VAT
   paid to or refunded by the FTA, Corporate Tax, other income, or another own bank account for
-  transfers).
+  transfers), or [split across several](#split-lines).
 - **Ignored**: kept for the record, not part of the books.
+
+Every line has a **Files** panel (link kind `bank_transaction`): the bank's advice, a remittance, a cheque copy
+([FILES.md](FILES.md#links-to-records)).
 
 Suggestions are ranked by amount (exact, part payment or within 1%), invoice or document number in
 the bank text, customer or supplier name, and date (expenses within 5 days). Confidence is high,
@@ -128,6 +138,99 @@ A WPS transfer leaves the bank as one debit for the run's net pay
   or viewers granted payroll totals); a returned salary names an employee, so it needs an owner or admin with the
   payroll area. Either pays salaries as **Mark as paid** does: through an API token, matching or undoing them
   needs the `full` scope (`403 insufficient_scope`).
+
+## Find and match
+
+**Find and match** (`GET /transactions/:id/candidates?q=&kind=`) lists every open document of the line's direction,
+not only the likely ones: invoices, recorded receipts and supplier credit notes for money in; bills and other
+purchases, expense claims, payment batches and refunds recorded on credit notes for money out; a facility's expected
+movements either way. `q` searches the number, name and amount, `kind` keeps one kind; the line's exact amount comes
+first, then the nearest dates; at most 50, of the areas the member reaches. Several can be chosen, each with what it
+takes of the line (an invoice or a bill may take part of its balance).
+
+**A difference** (`difference: { account, amount }` on `/match`, B077): when the documents do not add up to the line,
+what they leave is posted to an account with no VAT effect: bank charges a customer's bank took from a transfer
+(2,985 received for invoices of 1,000 and 2,000: both paid, 15 to 7100 Bank charges, 2100 unchanged), a discount, or a
+margin the bank applied to a payment (to 1190). `amount` is the difference the member saw, unsigned; it must be the
+real one (`422 difference: amount`), and the account any of the chart but the VAT accounts (1300, 1310, 2100), the
+control accounts 1100, 2000 and 1160, whose documents would not show it, income accounts (consideration the VAT return
+would not show) and bank-module accounts (the line's own or another's: a transfer) (`422 difference: account`).
+Without it, allocations that do not add up are refused as before (`422 links: allocations_must_equal_amount`); expense
+claims, payouts, transfers, pay runs and facilities take none (`422 difference: invalid`). The difference posts from the line (`source: "bank"`, Dr the account and Cr the
+bank when less came in or more went out, else the other way), at the account's rate of the day for a foreign account;
+undoing the line takes back the payments and the difference.
+
+## Split lines
+
+A line can be posted to several accounts at once (`POST /transactions/:id/categorise { lines: [{ account, amount, vat?,
+note? }] }`, B077): a loan's principal and interest, a settlement's sales and fees, salary and a bank fee. The amounts
+are in the line's currency, positive, and must add up to it (`422 lines: allocations_must_equal_amount`); each income
+part has its own VAT treatment (exempt, zero-rated, out of scope) and reaches the VAT return and the FTA Audit File on
+its own (`part` numbers the lines). Transfers and marketplace payouts stay whole-line (`422 lines.N.account:
+transfer`). One entry posts the line: the bank side for the whole, each account its share in AED, the last taking the
+rounding.
+
+## Cash floats and entries by hand
+
+A **cash float** (Add account → **Cash float**, kind `cash`, B080) is petty cash kept by a person (`custodian`) or a
+branch, with its own ledger code from **1001–1009** (allocated like bank codes, skipping the company's own accounts), in
+dirhams (`422 currency: invalid` otherwise). It has no statement and no bank feed: its balance is the **ledger
+balance** of its code, so it includes purchases paid from it in Purchases. An existing float's cash goes in the opening
+journal, or comes as a top-up.
+
+- **Entries by hand** (`POST /accounts/:id/entries`, any account; on a bank account for a bank kept without
+  statements): money spent or received posted to an account (`account`, `vat`, or `lines` to split), a purchase
+  (`expense`, money out), a **transfer** from or to another own account (`transfer_account_id`: a float topped up from
+  the bank posts Dr 1001, Cr 1010 once; when the bank's statement shows the withdrawal, categorise its line to the float
+  and the transfer still posts once), a facility's movement (`facility`), or nothing yet (a line to reconcile). The entry
+  is a line like an imported one (`manual: true`), reconciled at once: a failure removes it. Entries in a closed period
+  are refused (`409 period_locked`). An entry nobody reconciled can be removed (`DELETE /transactions/:id`: voided, out of
+  lists and balances, kept for record retention); a statement line cannot (`409 not_manual`).
+- **Purchases paid from a float**: in the purchase form, payment method cash → **Paid from** the float (`paid_account`,
+  a float's code; `422 paid_account: invalid` otherwise). Its payment leaves the float's code, in cash (the AED 100,000
+  cash limit of input tax counts it, MD 256/2026 Art. 4(1)); it is never suggested for a bank line, nor matched to one
+  of another account (`422 links: paid_from_cash`).
+- **Cash count** (`POST /accounts/:id/count { date, counted }`, floats only): the books' balance on the date against
+  what was counted; a difference is posted over or short to 7350 Cash over and short by an entry on the float (1,480
+  counted against 1,500 in the books posts 20 short). Counting again posts nothing more.
+- Floats pay no supplier payment batches and have no reconciliation statement (they are counted).
+
+## Reconciliation statements
+
+**Reconciliation statement** (an AED bank, card or provider account, B078): the bank's balance on a statement date
+against the **ledger balance** of the account's code, with what lies between:
+
+- **book entries not on the statement yet** (unpresented payments, outstanding receipts): entries on the code up to the
+  date that no reconciled line of the account stands for, e.g. a cheque handed over and not cleared, a payment
+  recorded by hand; entries before the statement's start (the account's opening date, else its first line) are in the
+  balance it starts from;
+- **statement lines not in the books**: lines up to the date still to reconcile, or ignored.
+
+The statement lists ledger entries of any document, so it needs the accounting area (view) besides the bank's. It
+should show the ledger balance, less the outstanding entries, plus the unmatched lines; the **difference** must be zero
+to sign it off (`422 statement_balance: difference`). `GET
+/accounts/:id/reconciliation?date&statement_balance` shows it; `POST /accounts/:id/reconciliations { date,
+statement_balance }` **signs it off** (accountant), sealed with who and when, after the last one (`422 date:
+not_after_last`). The account's lines dated on or before a signed-off statement are then locked: matching, categorising,
+ignoring, undoing, removing or adding them, and undoing an import that holds them, answer `409 reconciliation_locked`
+until an **owner reopens** it (`POST /reconciliations/:id/reopen`, audited `bank.reconciliation_reopened`; API tokens
+need `full`). Statements are listed at `GET /reconciliations?account_id`, and each comes as PDF, XLSX or CSV for
+auditors (`GET /reconciliations/:id?format=`). Example (`tests/bank.rs`): an opening balance of 10,000, a cheque of 500
+not cleared and a 25 fee not categorised: the ledger shows 9,500, the statement 9,975, the difference is 0.
+
+## Zero-rated income after the e-invoicing go-live
+
+Income booked from a bank line as **zero-rated** and dated on or after the company's e-invoicing go-live
+([E-INVOICING.md](E-INVOICING.md)) needs an e-invoice (MD 243/2025 Art. 3 and 6(1); a zero-rated supply needs a tax
+invoice anyway, Decree-Law Art. 65(1)): categorising it is refused with `422 vat: needs_einvoice` unless
+`einvoice_reason` says why there is none: `consumer` (a sale to a consumer, MD 244/2025 Art. 5(2)) or an exclusion of
+MD 243/2025 Art. 4(1) (`financial_services`, `sovereign`, `airline_ticket`, `airline_ancillary`, `airway_bill`,
+`tax_group`); the line keeps it and the audit log has `bank.zero_rated_without_einvoice`. Exempt income (deposit
+interest, Executive Regulation Art. 42) and out-of-scope income need none. **Create invoice from this line** (`POST
+/transactions/:id/invoice/issue { customer_id, description }`, sales area; API tokens: `full`) issues an invoice of one
+zero-rated service line for the line's amount on its date (credit transfer when the profile has an IBAN), queued for
+e-invoicing, and matches the line to it. The VAT return lists such lines that record no reason (booked before this
+guard) in the check `bank_income_zero_rated` (warning); all bank income stays in the `bank_income` check (info).
 
 ## Recorded receipts
 
@@ -188,9 +291,18 @@ invoice.
 Runs after every import and whenever an accountant opens the app (the server never holds company keys,
 so it cannot run on its own):
 
-1. **Rules**: "text contains X" (money in, out or both) → post to an account, or (money out) create an
-   expense with a supplier, category and VAT treatment. Rules marked automatic apply without asking;
-   "Always post lines containing this text the same way" in the reconcile panel creates one.
+1. **Rules** (B079): a rule tests a line by its text ("contains X") and up to ten **conditions** on the text,
+   description, reference, counterparty (contains, is, starts with, ends with) or the amount without its sign (is,
+   between, bounds included), all of them or any (`any`), for the accounts it names (`account_ids`, none: every one)
+   and a direction. Then it posts the line to an account (with the VAT treatment of an income account), **splits** it
+   (by percent, a fixed amount, and one split taking the rest; or percentages adding up to 100, the last taking the
+   rounding: a 70/30 split of 100.01 is 70.01 and 30.00; fixed amounts that leave nothing skip the line), or (money out)
+   makes a purchase with a supplier (its profile's TRN and country with `supplier_id`), category and VAT treatment.
+   Rules are tried **highest priority first** (`priority`), then the more specific (more conditions, an account scope or
+   a direction), then the older; the first that fits applies. Rules marked automatic apply without asking; "Always post
+   lines containing this text the same way" in the reconcile panel creates one. Rules are edited (`PUT /rules/:id`,
+   history kept) and **tried** on the lines of the last 90 days before saving (`POST /rules/test`: how many fit and what
+   each would post; nothing is written). Rules saved before conditions existed behave as before.
 2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
@@ -216,7 +328,7 @@ payment money in), and its lines are reconciled the same way:
 
 ## Ledger
 
-Only categorised lines post from the bank module (matched documents post themselves): money in
+Only categorised lines (and a match's difference) post from the bank module (matched documents post themselves): money in
 debits the bank account's ledger code (1010, 1011, … one per account) and credits the chosen account,
 money out the other way round. A line on an income account also carries its VAT treatment and lands in box 5
 (exempt, the default: deposit interest), box 4 (zero-rated) or no box (out of scope) of the VAT return
@@ -235,7 +347,7 @@ Opening balances belong in the opening journal.
 
 ## Security
 
-Accounts, lines, import batches and rules are encrypted with the company key and re-encrypted on key
+Accounts, lines, import batches, rules, reconciliation statements and facilities are encrypted with the company key and re-encrypted on key
 rotation. Plaintext columns: account and import ids, booking date, status and the salted duplicate
 hash. Viewers can read; accountants import and reconcile; admins delete accounts (only without
 reconciled lines, and without lines kept for record retention: voided or with an amendment history,
@@ -269,14 +381,24 @@ All under `/api/companies/:cid/bank`.
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id? }] }`; `kind` also `payment` (a recorded payment, `payment_id`) and `transfer` (`id`: the other own account's line) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
-| POST | `/transactions/:id/categorise` | `{ account, note?, vat? }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise. `422 account: vat_account` for 1300 (input VAT comes from purchases) |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
+| POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
+| GET | `/transactions/:id/candidates?q&kind` | – | open documents for [Find and match](#find-and-match) |
+| POST | `/transactions/:id/invoice/issue` | `{ customer_id, description }` | `{ invoice_id, number, transaction }` ([zero-rated income](#zero-rated-income-after-the-e-invoicing-go-live)) |
+| DELETE | `/transactions/:id` | – | `204`, a line entered by hand not reconciled; `409 not_manual \| already_reconciled \| reconciliation_locked` |
+| POST | `/accounts/:id/entries` | `{ date, amount, description, counterparty?, reference?, account? \| lines? \| expense? \| transfer_account_id? \| facility?, vat?, note?, einvoice_reason? }` | line (`201`) |
+| POST | `/accounts/:id/count` | `{ date, counted }` | `{ date, book, counted, difference, line }` (floats; `422 account: not_cash`) |
+| GET | `/accounts/:id/reconciliation?date&statement_balance` | – | the statement ([Reconciliation statements](#reconciliation-statements)); `422 account: aed_only \| cash_count` |
+| POST | `/accounts/:id/reconciliations` | `{ date, statement_balance }` | signed-off statement; `422 statement_balance: difference`, `date: not_after_last` |
+| GET | `/reconciliations?account_id`, `/reconciliations/:id?format` | – | statements / one (or its PDF, XLSX, CSV) |
+| POST | `/reconciliations/:id/reopen` | – | owner; `409 not_locked` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
 | POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
-| GET / POST / DELETE | `/rules[/:id]` | `{ contains, direction, account? \| supplier, category, treatment, auto }` | rules |
+| GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat? \| splits?: [{ account, percent? \| amount?, vat? }] \| supplier, supplier_id?, category, treatment, auto }` | rules (highest priority first) |
+| POST | `/rules/test` | a rule | `{ matched, lines }` of the last 90 days |
 | POST | `/rules/apply` | – | automation counts |
 
 Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_bank_matches` (read),
@@ -284,11 +406,11 @@ Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_ba
 
 ## Limits
 
-- The reconcile panel accepts one suggestion at a time; splitting one transfer over several invoices
-  is available through the API and the assistant.
+- Reconciliation statements tie dirham accounts to the ledger; a foreign-currency account has no statement yet (its
+  ledger entries are in AED only).
 - Set suggestions of recorded payments cover all payments in hand of a deposit's 30 days, or one day of a provider's;
   any other combination is linked through the API.
 - A Stripe dispute is a line of the clearing account the accountant books by hand (the invoice's payment stays
   recorded). Payment plugins have no payout export yet: their settlement reports are imported as statements.
-- Rules match plain text, not regular expressions or amounts.
+- Rules match plain text and amounts, not regular expressions; contacts set by a rule are suppliers of purchases.
 - Bank feeds (direct connections to UAE banks) are not available; statements are imported as files.

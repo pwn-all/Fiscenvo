@@ -2,7 +2,8 @@
 	// Manual journal entries (never deleted, only reversed) and the full list of postings.
 	import { untrack } from 'svelte';
 	import { get, post } from '#lib/api.ts';
-	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { ACCEPT, readDataUrl, seesLink, uploadProblem } from '#lib/files.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -12,6 +13,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	let { cid, accounts }: { cid: string; accounts: Account[] } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger`);
@@ -60,6 +62,9 @@
 	// New entry ------------------------------------------------------------------------------
 	let open = $state(false);
 	let form = $state({ date: today(), memo: '', reference: '', lines: [] as JournalLine[] });
+	// Supporting documents uploaded with a new entry and linked to it (docs/FILES.md "Links to records").
+	let attach = $state<File[]>([]);
+	let docsOf = $state<string | null>(null);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 	const sum = (k: 'debit' | 'credit') => form.lines.reduce((s, l) => s + Math.round(Number(l[k] || 0) * 100), 0);
@@ -67,6 +72,7 @@
 	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
 
 	function newEntry() {
+		attach = [];
 		form = { date: today(), memo: '', reference: '', lines: [{ account: '', debit: '', credit: '' }, { account: '', debit: '', credit: '' }] };
 		errors = {};
 		open = true;
@@ -77,7 +83,7 @@
 		busy = true;
 		errors = {};
 		try {
-			await post(`${base}/journals`, {
+			const saved = await post<{ id: string }>(`${base}/journals`, {
 				date: form.date,
 				memo: form.memo,
 				reference: form.reference || undefined,
@@ -85,6 +91,11 @@
 			});
 			open = false;
 			toast(t('lg.journal_saved'));
+			for (const f of attach) {
+				const problem = uploadProblem(f.name, f.size);
+				if (problem) toast(`${f.name}: ${tc('v', problem)}`, 'err');
+				else await post(`/api/companies/${cid}/files`, { filename: f.name, file: await readDataUrl(f), links: [{ kind: 'journal', id: saved.id }] }).catch(toastError);
+			}
 			await loadJournals();
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -149,6 +160,9 @@
 									<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>
 									<button class="btn sm ghost" onclick={() => reverse(j, true)}>{t('lg.reenter')}</button>
 								{/if}
+								{#if seesLink('journal', level, isAdmin())}
+									<button class="btn sm ghost icon" aria-label={t('fl.card')} aria-expanded={docsOf === j.id} onclick={() => (docsOf = docsOf === j.id ? null : j.id)}><Icon name="folder" size={16} /></button>
+								{/if}
 							</div>
 						</div>
 						<table class="lines">
@@ -158,6 +172,7 @@
 								{/each}
 							</tbody>
 						</table>
+						{#if docsOf === j.id}<LinkedFiles {cid} kind="journal" id={j.id} />{/if}
 					</li>
 				{/each}
 			</ul>
@@ -220,6 +235,9 @@
 			<span class="badge {diff === 0 ? 'ok' : 'warn'}">{diff === 0 ? t('lg.bs.balanced') : t('lg.difference', { amount: money((Math.abs(diff) / 100).toFixed(2)) })}</span>
 		</div>
 		{#if errors.lines}<p class="err" role="alert">{t(`err.${errors.lines}` as never)}</p>{/if}
+		{#if seesLink('journal', level, isAdmin()) && canWrite('files')}
+			<label class="btn sm attach"><Icon name="upload" size={16} />{attach.length ? t('tr.attached_n', { n: attach.length }) : t('fl.attach')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={(e) => (attach = [...((e.currentTarget as HTMLInputElement).files ?? [])])} /></label>
+		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (open = false)}>{t('common.cancel')}</button>
 			<button class="btn primary" disabled={!ok || busy}>{busy ? t('common.loading') : t('lg.post')}</button>
@@ -228,6 +246,9 @@
 </Modal>
 
 <style>
+	.attach {
+		align-self: flex-start;
+	}
 	.filters {
 		display: grid;
 		gap: var(--s2);

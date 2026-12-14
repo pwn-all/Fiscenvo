@@ -30,3 +30,5 @@ mod roles;
 mod services;
 #[path = "scenarios/trading.rs"]
 mod trading;
+#[path = "scenarios/treasury.rs"]
+mod treasury;

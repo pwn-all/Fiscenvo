@@ -850,6 +850,7 @@
 					<p class="small">{t('prl.paid_on', { date: date(run.paid_on) })}</p>
 				{/if}
 			{/if}
+			{#key run.id}<LinkedFiles {cid} kind="payroll_run" id={run.id} />{/key}
 		</div>
 	{/if}
 </Modal>

@@ -22,6 +22,7 @@
 		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import type { ProjectList } from '#lib/projects.ts';
+	import type { BankOverview } from '#lib/bank.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
@@ -92,7 +93,8 @@
 		| 'pay_later'
 		| 'supplier_office'
 		| 'intended_payment_method'
-		| 'paid_in_cash';
+		| 'paid_in_cash'
+		| 'paid_account';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -137,6 +139,7 @@
 		vat_date: expense?.vat_date ?? '',
 		account: expense?.account ?? '',
 		payment_method: expense?.payment_method ?? '',
+		paid_account: expense?.paid_account ?? '',
 		intended_payment_method: expense?.intended_payment_method ?? '',
 		paid_in_cash: expense?.paid_in_cash ?? false,
 		deductibility: expense?.deductibility ?? '',
@@ -264,6 +267,15 @@
 		get<VatRecoverySettings>(`/api/companies/${cid}/tax-settings/recovery`).then(
 			(s) => (exemptSupplies = s.exempt_supplies),
 			() => {} // without access to the tax settings the choice shows only when already made
+		);
+	});
+
+	// Cash floats a purchase paid in cash can come out of (docs/BANK.md "Cash floats"); without the bank area, none.
+	let floats = $state<{ code: string; name: string }[]>([]);
+	onMount(() => {
+		get<BankOverview>(`/api/companies/${cid}/bank/accounts`).then(
+			(r) => (floats = r.accounts.filter((a) => a.kind === 'cash' && !a.archived).map((a) => ({ code: a.ledger_code, name: a.name }))),
+			() => {}
 		);
 	});
 
@@ -471,6 +483,7 @@
 			useful_life_months: more.capitalize && more.doc !== 'credit_note' && !release ? Number(more.useful_life_months) : undefined,
 			paid_at: more.bill ? undefined : more.paid_at || undefined,
 			payment_method: (more.payment_method || undefined) as ExpenseInput['payment_method'],
+			paid_account: !more.bill && more.payment_method === 'cash' ? more.paid_account || null : null,
 			deductibility: more.deductibility || undefined,
 			private_percent: more.private_percent.trim() || '0',
 			connected_person: more.connected_person,
@@ -773,6 +786,15 @@
 				/>
 			{:else if more.payment_method === 'employee'}
 				<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
+			{:else if more.payment_method === 'cash' && (floats.length || more.paid_account)}
+				<Field
+					id="ex-float"
+					label={t('tr.paid_from')}
+					bind:value={more.paid_account}
+					options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
+					hint={t('tr.paid_from_hint')}
+					error={errors.paid_account}
+				/>
 			{/if}
 			{#if cashOver || expense?.cash_blocked}<p class="alert warn small" role="status">{t('cash.blocked')}</p>{/if}
 			{#if !more.capitalize && !release}

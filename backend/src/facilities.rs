@@ -1,0 +1,1562 @@
+//! Bank facilities (B082-B084): credit lines with a limit; loans with their schedules (term loans, and trust receipts
+//! that settle an import bill); letters of credit for purchase orders; bank guarantees issued for the company or
+//! received from suppliers. Money they move reaches the books as bank lines matched to them (`bank::match_facility`,
+//! `plan`): a loan's drawdown and instalments, a margin held or released, the bank's charges. What moves no money is
+//! posted here (`postings`): a loan's interest accrued month by month, a margin used when a guarantee is invoked. A bill
+//! the bank paid with a loan is paid from the borrowings account (`expenses::BillPayment` method `loan`).
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::access::Area;
+use crate::bank::Split;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::ledger::{self, PostLine, Posting, acct};
+use crate::validate::{self as v, Errors, Input};
+
+/// `line`: a credit line with a limit the others draw on; `loan`; `lc`: a letter of credit; `guarantee`.
+pub const KINDS: [&str; 4] = ["line", "loan", "lc", "guarantee"];
+/// How a loan is repaid: equal instalments, equal principal, all at maturity (a trust receipt), or the bank's own
+/// schedule typed in.
+const METHODS: [&str; 4] = ["annuity", "equal", "bullet", "custom"];
+/// Interest of a period: a twelfth of the yearly rate a month (30/360), or by days over 360 or 365.
+const DAY_COUNTS: [&str; 3] = ["30/360", "act/360", "act/365"];
+const GUARANTEE_KINDS: [&str; 8] =
+    ["performance", "advance_payment", "tender", "retention", "financial", "customs", "labour", "other"];
+/// What a bank line moves (`plan`): a loan's money drawn or repaid, a margin held or released, a charge of the bank, or
+/// what the bank paid on an invoked guarantee beyond its margin.
+pub const PARTS: [&str; 6] = ["drawdown", "instalment", "margin", "release", "charge", "invocation"];
+/// Events (`EventIn`): of a letter of credit, a guarantee, or a loan paying a bill.
+const EVENTS: [&str; 11] = [
+    "amended",
+    "documents",
+    "settled",
+    "trust_receipt",
+    "bill_paid",
+    "extended",
+    "released",
+    "invoked",
+    "claimed",
+    "expired",
+    "cancelled",
+];
+/// A facility's expiry or maturity this close: a notice in the bell and a weekly email (`send_reminders`).
+const REMIND_DAYS: i64 = 30;
+
+/// The facility a bank line moves money of (`bank::TxData::facility`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Ref {
+    pub id: Uuid,
+    pub part: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct FacilityData {
+    pub name: String,
+    /// The bank (a received guarantee: the bank that issued it).
+    pub bank: String,
+    /// The bank's number of the loan, credit or guarantee.
+    pub reference: Option<String>,
+    /// The bank-module account its money moves through (suggestions look for it there).
+    pub account_id: Option<Uuid>,
+    /// The credit line it draws on (`utilisation`).
+    pub line_id: Option<Uuid>,
+    pub currency: String,
+    /// AED per unit when not in AED (a letter of credit or guarantee in dollars).
+    pub rate: Option<Decimal>,
+    /// A line's limit, a loan's principal (AED), a credit's or guarantee's amount.
+    pub amount: Decimal,
+    /// Opened, issued, or the day a loan is drawn and starts accruing interest.
+    pub start: String,
+    /// Expiry, or a loan's maturity.
+    pub expiry: Option<String>,
+    pub notes: Option<String>,
+    pub loan: Option<LoanTerms>,
+    /// A letter of credit's supplier and purchase order.
+    pub supplier: Option<String>,
+    pub purchase_order_id: Option<Uuid>,
+    /// A guarantee: `issued` (for the company, a contingent liability) or `received` (from a supplier, a memo).
+    pub direction: Option<String>,
+    pub guarantee_kind: Option<String>,
+    /// The beneficiary of an issued guarantee, or who gave a received one.
+    pub counterparty: Option<String>,
+    /// The last day a claim may be made under it.
+    pub claim_expiry: Option<String>,
+    /// The order, project or contract it secures (`files` link kinds).
+    pub link: Option<crate::files::RecordLink>,
+    /// The cash margin the bank holds, a percentage of the amount (restricted cash, the 1190 role).
+    pub margin_percent: Decimal,
+    /// A guarantee's commission, a percentage a year, charged every `commission_months`.
+    pub commission_percent: Decimal,
+    pub commission_months: u32,
+    pub events: Vec<Event>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LoanTerms {
+    /// Percent a year.
+    pub rate: Decimal,
+    pub method: String,
+    /// Months between instalments (annuity, equal).
+    pub every: u32,
+    pub day_count: String,
+    /// The bank's schedule (`custom`).
+    pub schedule: Vec<Instalment>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Instalment {
+    pub date: String,
+    pub principal: Decimal,
+    pub interest: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Event {
+    pub kind: String,
+    pub date: String,
+    /// Amended, released, invoked or claimed amount; documents presented; a bill paid (in the bill's currency).
+    pub amount: Option<Decimal>,
+    /// A new expiry (amended, extended), or the trust receipt's maturity.
+    pub expiry: Option<String>,
+    pub expense_id: Option<Uuid>,
+    /// The bill's payment this event recorded (`trust_receipt`, `bill_paid`).
+    pub payment_id: Option<Uuid>,
+    /// The loan a trust receipt made.
+    pub loan_id: Option<Uuid>,
+    pub note: Option<String>,
+    pub by: Option<String>,
+}
+
+pub struct Stored {
+    pub id: Uuid,
+    pub kind: String,
+    pub data: FacilityData,
+}
+
+/// Money a facility expects to move (bank suggestions): signed as the line would be, in `currency`, on the account
+/// with ledger code `code` when it names one.
+pub struct Expected {
+    pub id: Uuid,
+    pub part: &'static str,
+    pub label: String,
+    pub amount: Decimal,
+    pub currency: String,
+    pub code: Option<String>,
+    pub date: Date,
+    /// Words the bank text may carry: the bank and the facility's reference.
+    pub words: Vec<String>,
+}
+
+/// What matching a line does (`bank::match_facility`).
+pub enum Plan {
+    /// Post it across these accounts.
+    Post(Vec<Split>),
+    /// Make it the bank's charge: a purchase of bank charges from the bank.
+    Charge { supplier: String, treatment: String },
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+pub const ROTATED: &[crate::registry::Rotated] = &[crate::registry::Rotated {
+    column: "bank_facilities.data",
+    aad: "bank_facilities",
+    select: "SELECT id, data FROM bank_facilities WHERE company_id = $1",
+    update: "UPDATE bank_facilities SET data = $2 WHERE id = $1",
+}];
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
+    let id: Uuid = r.get("id");
+    Ok(Stored {
+        id,
+        kind: r.get("kind"),
+        data: open_doc(&ctx.dek, "bank_facilities", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+    })
+}
+
+pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let rows = sqlx::query("SELECT id, kind, data FROM bank_facilities WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    let r = sqlx::query("SELECT id, kind, data FROM bank_facilities WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// Writes a facility with its plaintext status and the date its reminders read: a new date reminds again.
+async fn save(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Stored, insert: bool) -> AppResult<()> {
+    crate::revisions::track(&mut *db, ctx, "bank_facilities", f.id, &f.data).await?;
+    let (status, due) = (if closed(f) { "closed" } else { "open" }, reminder_date(f));
+    let sealed = seal_doc(&ctx.dek, "bank_facilities", f.id, &f.data);
+    let sql = if insert {
+        "INSERT INTO bank_facilities (id, company_id, kind, status, expires_on, data) VALUES ($1, $2, $3, $4, $5, $6)"
+    } else {
+        "UPDATE bank_facilities SET status = $4, data = $6, updated_at = now(), \
+         reminded_on = CASE WHEN expires_on IS DISTINCT FROM $5 THEN NULL ELSE reminded_on END, expires_on = $5 \
+         WHERE id = $1 AND company_id = $2 AND kind = $3"
+    };
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(f.id)
+        .bind(ctx.id)
+        .bind(&f.kind)
+        .bind(status)
+        .bind(due)
+        .bind(sealed)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// One change of a facility at a time: two events recorded at once would each save over the other (a bank line matched
+/// to it holds it too, `bank::match_facility`).
+pub(crate) async fn hold(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
+    crate::try_lock(&st.db, &format!("facility:{id}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "This facility is being changed right now; try again"))
+}
+
+/// A facility's name, for a file linked to it (B081).
+pub(crate) async fn label(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    Ok(load(st, ctx, id).await?.data.name)
+}
+
+// ---------------------------------------------------------------------------
+// Figures
+// ---------------------------------------------------------------------------
+
+fn day(s: &str) -> Option<Date> {
+    v::parse_date(s)
+}
+
+/// AED per unit of the facility's currency.
+fn fx(d: &FacilityData) -> Decimal {
+    if d.currency == "AED" { Decimal::ONE } else { d.rate.unwrap_or(Decimal::ONE) }
+}
+
+/// Its expiry after the events that moved it (amended, extended).
+fn expiry(d: &FacilityData) -> Option<Date> {
+    d.events
+        .iter()
+        .rev()
+        .find_map(|e| e.expiry.as_deref().filter(|_| e.kind != "trust_receipt"))
+        .or(d.expiry.as_deref())
+        .and_then(day)
+}
+
+fn has(d: &FacilityData, kinds: &[&str]) -> bool {
+    d.events.iter().any(|e| kinds.contains(&e.kind.as_str()))
+}
+
+fn total(d: &FacilityData, kind: &str) -> Decimal {
+    d.events.iter().filter(|e| e.kind == kind).filter_map(|e| e.amount).sum()
+}
+
+/// A letter of credit's or guarantee's amount after amendments.
+fn face(d: &FacilityData) -> Decimal {
+    d.events.iter().rev().find(|e| e.kind == "amended" && e.amount.is_some()).and_then(|e| e.amount).unwrap_or(d.amount)
+}
+
+/// What a guarantee still secures (released and invoked parts are gone), or a credit leaves undrawn.
+fn open_amount(f: &Stored) -> Decimal {
+    match f.kind.as_str() {
+        "guarantee" => (face(&f.data) - total(&f.data, "released") - total(&f.data, "invoked")).max(Decimal::ZERO),
+        "lc" => (face(&f.data) - total(&f.data, "documents")).max(Decimal::ZERO),
+        _ => f.data.amount,
+    }
+}
+
+fn closed(f: &Stored) -> bool {
+    match f.kind.as_str() {
+        "lc" => has(&f.data, &["settled", "trust_receipt", "expired", "cancelled"]),
+        "guarantee" => has(&f.data, &["expired", "cancelled", "claimed"]) || open_amount(f).is_zero(),
+        "loan" => has(&f.data, &["cancelled"]),
+        _ => false,
+    }
+}
+
+/// The plaintext date reminders read: a loan's maturity, a credit's or guarantee's expiry (the claim expiry when later).
+fn reminder_date(f: &Stored) -> Option<Date> {
+    if closed(f) {
+        return None;
+    }
+    let claim = f.data.claim_expiry.as_deref().and_then(day);
+    expiry(&f.data).max(claim)
+}
+
+/// A loan's schedule: its instalments with what each repays and its interest.
+pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
+    let (Some(t), Some(start), Some(end)) = (&d.loan, day(&d.start), d.expiry.as_deref().and_then(day)) else {
+        return Vec::new();
+    };
+    if t.method == "custom" {
+        return t.schedule.clone();
+    }
+    let rate = t.rate / Decimal::ONE_HUNDRED;
+    let interest = |owed: Decimal, from: Date, to: Date, months: u32| {
+        round2(match t.day_count.as_str() {
+            "act/360" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(360),
+            "act/365" => owed * rate * Decimal::from((to - from).whole_days()) / Decimal::from(365),
+            _ => owed * rate * Decimal::from(months) / Decimal::from(12),
+        })
+    };
+    let principal = d.amount;
+    if t.method == "bullet" {
+        let months = ((end.year() - start.year()) * 12 + end.month() as i32 - start.month() as i32).max(1) as u32;
+        return vec![Instalment {
+            date: end.to_string(),
+            principal,
+            interest: interest(principal, start, end, months),
+        }];
+    }
+    let every = t.every.max(1);
+    let mut dates = Vec::new();
+    let mut k = 1;
+    loop {
+        let due = crate::expenses::add_months(start, (k * every) as i32);
+        if due >= end || dates.len() >= 600 {
+            dates.push(end);
+            break;
+        }
+        dates.push(due);
+        k += 1;
+    }
+    let n = dates.len();
+    // The annuity of the nominal rate of a period, each period's interest by its own days when counted so.
+    let r = rate * Decimal::from(every) / Decimal::from(12);
+    let payment = if r.is_zero() {
+        round2(principal / Decimal::from(n))
+    } else {
+        let mut grow = Decimal::ONE;
+        for _ in 0..n {
+            grow *= Decimal::ONE + r;
+        }
+        round2(principal * r * grow / (grow - Decimal::ONE))
+    };
+    let (mut owed, mut from, mut out) = (principal, start, Vec::with_capacity(n));
+    for (i, due) in dates.into_iter().enumerate() {
+        let i_k = interest(owed, from, due, every);
+        let p_k = if i + 1 == n {
+            owed
+        } else if t.method == "equal" {
+            round2(principal / Decimal::from(n)).min(owed)
+        } else {
+            (payment - i_k).clamp(Decimal::ZERO, owed)
+        };
+        out.push(Instalment { date: due.to_string(), principal: p_k, interest: i_k });
+        (owed, from) = (owed - p_k, due);
+    }
+    out
+}
+
+/// Interest as it accrues (IAS 23, accruals basis): each instalment's interest over its period by days, a share at each
+/// month end in it and the rest on its due date (`ledger::spread`); nothing after the loan is repaid (`until`).
+pub fn accruals(d: &FacilityData, until: Option<Date>) -> Vec<(Date, Decimal)> {
+    let Some(start) = day(&d.start) else { return Vec::new() };
+    let mut from = start;
+    let mut out = Vec::new();
+    for row in schedule(d) {
+        let Some(due) = day(&row.date) else { continue };
+        if due > from && !row.interest.is_zero() {
+            out.extend(ledger::spread(row.interest, from.next_day().unwrap_or(from), due));
+        }
+        from = due;
+    }
+    out.retain(|(d, _)| until.is_none_or(|u| *d <= u));
+    out
+}
+
+/// What the lines matched to a facility moved, in AED: a loan's money drawn (lines, and bills it paid), principal and
+/// interest repaid, its last repayment; the margin held.
+#[derive(Default, Debug, Clone)]
+pub struct Moved {
+    pub drawn: Decimal,
+    pub repaid: Decimal,
+    /// Interest paid out of 2620 (what accrued).
+    pub interest: Decimal,
+    pub last_repaid: Option<Date>,
+    pub margin: Decimal,
+    pub charges: usize,
+    pub lines: Vec<(Date, String, Decimal)>,
+}
+
+/// The accounts reserved for facilities (`ledger::ROLE_ACCOUNTS`): borrowings, accrued interest, interest expense and
+/// margin deposits, at the company's codes.
+struct Roles {
+    borrowings: String,
+    accrued: String,
+    interest: String,
+    margin: String,
+}
+
+impl Roles {
+    fn of(custom: &[ledger::CustomAccount]) -> AppResult<Self> {
+        Ok(Self {
+            borrowings: ledger::role_code_for(custom, acct::BORROWINGS)?,
+            accrued: ledger::role_code_for(custom, acct::ACCRUED_INTEREST)?,
+            interest: ledger::role_code_for(custom, acct::INTEREST_EXPENSE)?,
+            margin: ledger::role_code_for(custom, acct::MARGIN_DEPOSITS)?,
+        })
+    }
+}
+
+async fn moved(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Moved>> {
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let roles = Roles::of(&custom).ok();
+    let mut out: HashMap<Uuid, Moved> = HashMap::new();
+    for (r, date, aed, splits) in crate::bank::facility_lines(st, ctx).await? {
+        let m = out.entry(r.id).or_default();
+        m.lines.push((date, r.part.clone(), aed));
+        let on = |code: Option<&str>| {
+            splits.iter().filter(|s| Some(s.account.as_str()) == code).map(|s| s.amount).sum::<Decimal>()
+        };
+        match r.part.as_str() {
+            "drawdown" => m.drawn += aed,
+            "instalment" => {
+                m.repaid += on(roles.as_ref().map(|x| x.borrowings.as_str()));
+                m.interest += on(roles.as_ref().map(|x| x.accrued.as_str()));
+                m.last_repaid = m.last_repaid.max(Some(date));
+            }
+            "margin" => m.margin -= aed,
+            "release" => m.margin -= aed,
+            "charge" => m.charges += 1,
+            _ => {}
+        }
+    }
+    // Bills a loan paid (a trust receipt): drawn by paying the supplier.
+    for e in crate::expenses::load_range(st, ctx, None, None).await? {
+        for p in e.data.paid().iter().filter(|p| p.method == "loan") {
+            if let Some(id) = p.by {
+                let aed = round2(p.amount * p.rate.unwrap_or_else(|| e.data.fx()));
+                out.entry(id).or_default().drawn += aed;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A loan's figures on `day`: principal outstanding, of it due within the next 12 months (current, IAS 1.69), interest
+/// accrued and not paid.
+fn loan_figures(d: &FacilityData, m: &Moved, on: Date) -> (Decimal, Decimal, Decimal) {
+    let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
+    let rows = schedule(d);
+    let year = crate::expenses::add_months(on, 12);
+    // What the schedule asks for in the next 12 months, after what was repaid ahead of it.
+    let mut ahead = m.repaid;
+    let mut current = Decimal::ZERO;
+    for r in &rows {
+        let p = r.principal.min(ahead);
+        ahead -= p;
+        if day(&r.date).is_some_and(|d| d <= year) {
+            current += r.principal - p;
+        }
+    }
+    let accrued: Decimal = accruals(d, closed_on(d, m)).iter().filter(|(x, _)| *x <= on).map(|x| x.1).sum();
+    (outstanding, current.min(outstanding), accrued - m.interest)
+}
+
+/// The day a loan was repaid in full: no interest accrues after it.
+fn closed_on(d: &FacilityData, m: &Moved) -> Option<Date> {
+    (m.repaid >= d.amount && !d.amount.is_zero()).then_some(m.last_repaid).flatten()
+}
+
+/// What each invocation of a guarantee took from its margin, by date: the margin its lines held that day less what
+/// earlier invocations took (`postings`: Dr 7900, Cr 1190); the bank's line pays the rest (`invocation`).
+fn margin_used(f: &Stored, m: &Moved) -> Vec<(Date, Decimal)> {
+    let mut invoked: Vec<(Date, Decimal)> =
+        f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| Some((day(&e.date)?, e.amount?))).collect();
+    invoked.sort_by_key(|x| x.0);
+    let mut taken = Decimal::ZERO;
+    let mut out = Vec::with_capacity(invoked.len());
+    for (date, amount) in invoked {
+        // A margin line is money out (placed), a release money in.
+        let placed: Decimal =
+            m.lines.iter().filter(|(d, p, _)| *d <= date && (p == "margin" || p == "release")).map(|x| -x.2).sum();
+        let used = round2(amount * fx(&f.data)).min(placed - taken).max(Decimal::ZERO);
+        taken += used;
+        out.push((date, used));
+    }
+    out
+}
+
+/// The margin the bank still holds: placed, less released, less what invocations took (nothing of it comes back).
+fn margin_held(f: &Stored, m: &Moved) -> Decimal {
+    m.margin - margin_used(f, m).iter().map(|x| x.1).sum::<Decimal>()
+}
+
+// ---------------------------------------------------------------------------
+// Bank lines
+// ---------------------------------------------------------------------------
+
+/// What matching a line of `amount` (signed, in the account's `currency`) on `date` to facility `id` as `part` posts.
+pub async fn plan(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    part: &str,
+    (date, amount): (Date, Decimal),
+    (currency, _code): (&str, &str),
+) -> AppResult<Plan> {
+    let invalid = |code: &'static str| AppError::field("links", code);
+    let f = load(st, ctx, id).await.map_err(|_| invalid("invalid"))?;
+    let roles = Roles::of(&ledger::settings(st, ctx).await?.accounts)?;
+    let money_in = amount > Decimal::ZERO;
+    let x = amount.abs();
+    let fits = match (f.kind.as_str(), part) {
+        ("loan", "drawdown") => money_in,
+        ("loan", "instalment") | ("lc" | "guarantee", "margin" | "invocation") | (_, "charge") => !money_in,
+        ("lc" | "guarantee", "release") => money_in,
+        _ => false,
+    };
+    // shortcut: a facility's money moves through dirham accounts; a margin held in dollars would need its own rate.
+    if !fits || currency != "AED" || !PARTS.contains(&part) {
+        return Err(invalid("facility_part"));
+    }
+    let m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    let post = |account: &str, amount: Decimal| Split { account: account.into(), amount, ..Default::default() };
+    Ok(match part {
+        "drawdown" => {
+            if m.drawn + x > f.data.amount {
+                return Err(invalid("exceeds_facility"));
+            }
+            Plan::Post(vec![post(&roles.borrowings, x)])
+        }
+        "instalment" => {
+            // The principal the schedule asks next, the rest interest: out of what accrued (2620), and on the last
+            // repayment what was paid beyond or short of it, to the interest expense, so 2620 clears.
+            let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
+            let mut ahead = m.repaid;
+            let next = schedule(&f.data).iter().find_map(|r| {
+                let p = r.principal.min(ahead);
+                ahead -= p;
+                (r.principal > p).then(|| r.principal - p)
+            });
+            let principal = next.unwrap_or(outstanding).min(outstanding).min(x);
+            if m.drawn.is_zero() {
+                return Err(invalid("not_drawn")); // its drawdown is matched first
+            }
+            if outstanding.is_zero() {
+                return Err(invalid("loan_repaid"));
+            }
+            let interest = x - principal;
+            let mut parts = vec![post(&roles.borrowings, principal)];
+            if principal == outstanding {
+                // Repaid in full: nothing accrues after this day (`closed_on`).
+                let accrued: Decimal = accruals(&f.data, Some(date)).iter().map(|x| x.1).sum();
+                let left = accrued - m.interest;
+                parts.push(post(&roles.accrued, left));
+                parts.push(post(&roles.interest, interest - left));
+            } else {
+                parts.push(post(&roles.accrued, interest));
+            }
+            parts.retain(|p| !p.amount.is_zero());
+            Plan::Post(parts)
+        }
+        "margin" => {
+            let most = round2(face(&f.data) * fx(&f.data));
+            if m.margin + x > most {
+                return Err(invalid("exceeds_facility"));
+            }
+            Plan::Post(vec![post(&roles.margin, x)])
+        }
+        "release" => {
+            if x > margin_held(&f, &m) {
+                return Err(invalid("exceeds_margin"));
+            }
+            Plan::Post(vec![post(&roles.margin, x)])
+        }
+        "invocation" => {
+            if !has(&f.data, &["invoked"]) {
+                return Err(invalid("not_invoked"));
+            }
+            Plan::Post(vec![post(acct::OTHER_EXPENSES, x)])
+        }
+        _ => Plan::Charge { supplier: f.data.bank.clone(), treatment: "standard".into() },
+    })
+}
+
+/// What facilities expect to move, for the bank suggestions: a loan's drawdown and next instalment, a margin to place
+/// or to come back, a guarantee's next commission (with 5% VAT, a bank's fee is taxable: Executive Regulation Art.
+/// 42(1)).
+pub async fn expected(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Expected>> {
+    let all = load_all(st, ctx).await?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let moved = moved(st, ctx).await?;
+    let codes = crate::bank::account_codes(st, ctx).await?;
+    let mut out = Vec::new();
+    for f in &all {
+        let d = &f.data;
+        let m = moved.get(&f.id).cloned().unwrap_or_default();
+        let code = d.account_id.and_then(|a| codes.get(&a).cloned());
+        let words: Vec<String> = [Some(d.bank.clone()), d.reference.clone()].into_iter().flatten().collect();
+        let mut push = |part: &'static str, amount: Decimal, date: Option<Date>| {
+            if let (false, Some(date)) = (amount.is_zero(), date) {
+                out.push(Expected {
+                    id: f.id,
+                    part,
+                    label: d.name.clone(),
+                    amount: round2(amount),
+                    currency: "AED".into(),
+                    code: code.clone(),
+                    date,
+                    words: words.clone(),
+                });
+            }
+        };
+        let start = day(&d.start);
+        match f.kind.as_str() {
+            "loan" if !closed(f) => {
+                if m.drawn.is_zero() {
+                    push("drawdown", d.amount, start);
+                }
+                let mut ahead = m.repaid;
+                if let Some(r) = schedule(d).into_iter().find(|r| {
+                    let p = r.principal.min(ahead);
+                    ahead -= p;
+                    r.principal > p
+                }) {
+                    push("instalment", -(r.principal + r.interest), day(&r.date));
+                }
+            }
+            "lc" | "guarantee" if d.direction.as_deref() != Some("received") => {
+                let margin = round2(face(d) * fx(d) * d.margin_percent / Decimal::ONE_HUNDRED);
+                if !closed(f) && m.margin < margin {
+                    push("margin", -(margin - m.margin), start);
+                }
+                let held = margin_held(f, &m);
+                if closed(f) && held > Decimal::ZERO {
+                    let when = d.events.iter().rev().find_map(|e| day(&e.date));
+                    push("release", held, when);
+                }
+                if f.kind == "guarantee" && !closed(f) && d.commission_months > 0 && !d.commission_percent.is_zero() {
+                    let fee = face(d) * fx(d) * d.commission_percent / Decimal::ONE_HUNDRED
+                        * Decimal::from(d.commission_months)
+                        / Decimal::from(12);
+                    let due =
+                        start.map(|s| crate::expenses::add_months(s, (m.charges as u32 * d.commission_months) as i32));
+                    push("charge", -round2(round2(fee) * Decimal::new(105, 2)), due);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Ledger
+// ---------------------------------------------------------------------------
+
+/// Entries that move no money (`registry::module_postings`): a loan's interest accrued (accrual basis: Dr interest
+/// expense, Cr accrued interest; on the cash basis interest is a cost when paid, `ledger::derive`), and the margin a
+/// guarantee's invocation used (Dr other expenses, Cr margin deposits).
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<ledger::Basis>, Posting)>> {
+    let all = load_all(st, ctx).await?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let role = |c: &str| ledger::role_code(&custom, c).unwrap_or_else(|| c.into());
+    let moved = moved(st, ctx).await?;
+    let mut out = Vec::new();
+    for f in &all {
+        let m = moved.get(&f.id).cloned().unwrap_or_default();
+        let entry = |date: Date, memo: String, lines: Vec<PostLine>| Posting {
+            date,
+            source: "facility",
+            source_id: Some(f.id),
+            reference: f.data.reference.clone().unwrap_or_default(),
+            memo,
+            lines,
+        };
+        if f.kind == "loan" && !has(&f.data, &["cancelled"]) {
+            for (date, amount) in accruals(&f.data, closed_on(&f.data, &m)) {
+                let lines = vec![
+                    PostLine::debit(&role(acct::INTEREST_EXPENSE), amount),
+                    PostLine::credit(&role(acct::ACCRUED_INTEREST), amount),
+                ];
+                out.push((
+                    Some(ledger::Basis::Accrual),
+                    entry(date, format!("Interest accrued: {}", f.data.name), lines),
+                ));
+            }
+        }
+        if f.kind == "guarantee" {
+            // Each invocation uses what is left of the margin first; the bank's line pays the rest (`invocation`).
+            for (date, used) in margin_used(f, &m).into_iter().filter(|x| !x.1.is_zero()) {
+                let lines = vec![
+                    PostLine::debit(acct::OTHER_EXPENSES, used),
+                    PostLine::credit(&role(acct::MARGIN_DEPOSITS), used),
+                ];
+                out.push((None, entry(date, format!("Guarantee invoked: {}", f.data.name), lines)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FacilityIn {
+    kind: String,
+    #[serde(flatten)]
+    data: FacilityData,
+}
+
+async fn validate(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    d: &mut FacilityData,
+    own: Option<Uuid>,
+) -> AppResult<()> {
+    let mut e = Errors::default();
+    if !KINDS.contains(&kind) {
+        e.add("kind", "invalid");
+    }
+    d.name = d.name.trim().to_string();
+    d.bank = d.bank.trim().to_string();
+    e.text("name", &d.name, 1, 100);
+    e.text("bank", &d.bank, 1, 100);
+    e.opt_text("reference", &d.reference, 100);
+    e.opt_text("notes", &d.notes, 1000);
+    e.opt_text("supplier", &d.supplier, 200);
+    e.opt_text("counterparty", &d.counterparty, 200);
+    d.currency = if d.currency.is_empty() { "AED".into() } else { d.currency.to_ascii_uppercase() };
+    if !v::is_currency(&d.currency) || (kind == "loan" && d.currency != "AED") {
+        e.add("currency", "invalid"); // shortcut: loans in dirhams; a foreign-currency loan needs 2610 revalued (fx.rs)
+    }
+    match d.rate {
+        _ if d.currency == "AED" => d.rate = None,
+        Some(r) => e.decimal("rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+        None => e.add("rate", "required"),
+    }
+    e.decimal("amount", d.amount, Decimal::new(1, 2), Decimal::from(100_000_000_000i64), 2);
+    let start = day(&d.start);
+    if start.is_none() {
+        e.add("start", "invalid_date");
+    }
+    let end = d.expiry.as_deref().and_then(day);
+    if d.expiry.is_some() && end.is_none() || (kind != "line" && end.is_none()) {
+        e.add("expiry", "invalid_date");
+    }
+    if let (Some(s), Some(x)) = (start, end)
+        && x <= s
+    {
+        e.add("expiry", "before_start");
+    }
+    if d.claim_expiry.as_deref().is_some_and(|c| day(c).is_none()) {
+        e.add("claim_expiry", "invalid_date");
+    }
+    e.decimal("margin_percent", d.margin_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+    e.decimal("commission_percent", d.commission_percent, Decimal::ZERO, Decimal::from(50), 4);
+    if d.commission_months > 12 {
+        e.add("commission_months", "out_of_range");
+    }
+    let accounts = crate::bank::account_codes(st, ctx).await?;
+    if d.account_id.is_some_and(|a| !accounts.contains_key(&a)) {
+        e.add("account_id", "invalid");
+    }
+    if let Some(line) = d.line_id {
+        let ok = Some(line) != own && load(st, ctx, line).await.is_ok_and(|l| l.kind == "line");
+        if !ok || kind == "line" {
+            e.add("line_id", "invalid");
+        }
+    }
+    match kind {
+        "loan" => match &mut d.loan {
+            None => e.add("loan", "required"),
+            Some(t) => {
+                e.decimal("loan.rate", t.rate, Decimal::ZERO, Decimal::from(100), 4);
+                if !METHODS.contains(&t.method.as_str()) {
+                    e.add("loan.method", "invalid");
+                }
+                if t.day_count.is_empty() {
+                    t.day_count = "30/360".into();
+                }
+                if !DAY_COUNTS.contains(&t.day_count.as_str()) {
+                    e.add("loan.day_count", "invalid");
+                }
+                if ["annuity", "equal"].contains(&t.method.as_str()) && !(1..=12).contains(&t.every) {
+                    e.add("loan.every", "out_of_range");
+                }
+                if t.method == "custom" {
+                    let principal: Decimal = t.schedule.iter().map(|r| r.principal).sum();
+                    let dates: Vec<Option<Date>> = t.schedule.iter().map(|r| day(&r.date)).collect();
+                    let ordered = dates.windows(2).all(|w| w[0] < w[1]) && dates.iter().all(Option::is_some);
+                    let after = dates.first().copied().flatten().zip(start).is_none_or(|(f, s)| f > s);
+                    let money = t.schedule.iter().all(|r| r.principal >= Decimal::ZERO && r.interest >= Decimal::ZERO);
+                    if t.schedule.is_empty()
+                        || t.schedule.len() > 600
+                        || !ordered
+                        || !after
+                        || !money
+                        || principal != d.amount
+                    {
+                        e.add("loan.schedule", "invalid"); // dated after the start, in order, adding up to the principal
+                    }
+                    if let Some(last) = t.schedule.last() {
+                        d.expiry = Some(last.date.clone()); // the last instalment is the maturity
+                    }
+                } else {
+                    t.schedule.clear();
+                }
+            }
+        },
+        _ => d.loan = None,
+    }
+    if kind == "guarantee" {
+        if !d.direction.as_deref().is_some_and(|x| ["issued", "received"].contains(&x)) {
+            e.add("direction", "invalid");
+        }
+        if !d.guarantee_kind.as_deref().is_some_and(|x| GUARANTEE_KINDS.contains(&x)) {
+            e.add("guarantee_kind", "invalid");
+        }
+    } else {
+        (d.direction, d.guarantee_kind, d.claim_expiry) = (None, None, None);
+        (d.commission_percent, d.commission_months) = (Decimal::ZERO, 0);
+    }
+    if d.direction.as_deref() == Some("received") || kind == "line" || kind == "loan" {
+        d.margin_percent = Decimal::ZERO; // a received guarantee is a memo: the company holds no margin for it
+    }
+    if kind != "lc" {
+        (d.supplier, d.purchase_order_id) = (None, None);
+    }
+    if let Some(po) = d.purchase_order_id {
+        let found: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM purchase_orders WHERE id = $1 AND company_id = $2)")
+                .bind(po)
+                .bind(ctx.id)
+                .fetch_one(&st.db)
+                .await?;
+        if !found {
+            e.add("purchase_order_id", "invalid");
+        }
+    }
+    e.finish()?;
+    if let Some(l) = d.link.take() {
+        // The record it secures, as a file links to one (it must exist and this member must see it).
+        let asked = crate::files::LinkIn { kind: l.kind, id: Some(l.id) };
+        if !["sales_order", "purchase_order", "project", "contract", "customer", "supplier"]
+            .contains(&asked.kind.as_str())
+        {
+            return Err(AppError::field("link", "invalid"));
+        }
+        d.link = crate::files::resolve_one(st, ctx, &asked).await?;
+    }
+    Ok(())
+}
+
+/// A facility with what its lines and events make of it.
+fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, on: Date) -> Value {
+    let d = &f.data;
+    let mut j = json!(d);
+    (j["id"], j["kind"], j["status"]) = (json!(f.id), json!(f.kind), json!(if closed(f) { "closed" } else { "open" }));
+    j["expiry"] = json!(expiry(d).map(|x| x.to_string()));
+    j["margin_held"] = json!(margin_held(f, m));
+    j["lines"] = json!(
+        m.lines.iter().map(|(d, p, a)| json!({ "date": d.to_string(), "part": p, "amount": a })).collect::<Vec<_>>()
+    );
+    match f.kind.as_str() {
+        "loan" => {
+            let (outstanding, current, accrued) = loan_figures(d, m, on);
+            let mut ahead = m.repaid;
+            let rows: Vec<Value> = schedule(d)
+                .into_iter()
+                .map(|r| {
+                    let p = r.principal.min(ahead);
+                    ahead -= p;
+                    json!({ "date": r.date, "principal": r.principal, "interest": r.interest, "paid": p == r.principal })
+                })
+                .collect();
+            j["schedule"] = json!(rows);
+            (j["drawn"], j["repaid"], j["outstanding"]) = (json!(m.drawn), json!(m.repaid), json!(outstanding));
+            (j["current"], j["non_current"], j["accrued_interest"]) =
+                (json!(current), json!(outstanding - current), json!(accrued));
+        }
+        "line" => {
+            let used: Decimal =
+                all.iter().filter(|x| x.data.line_id == Some(f.id)).map(|x| utilised(x, moved, on)).sum();
+            (j["utilised"], j["available"]) = (json!(used), json!((d.amount - used).max(Decimal::ZERO)));
+        }
+        _ => {
+            j["open_amount"] = json!(open_amount(f));
+            j["drawn"] = json!(total(d, "documents"));
+        }
+    }
+    j
+}
+
+/// What an instrument uses of its credit line, in AED: a loan's principal outstanding, a credit's or guarantee's
+/// amount until it is closed (a credit settled by a trust receipt passes to the loan).
+fn utilised(f: &Stored, moved: &HashMap<Uuid, Moved>, on: Date) -> Decimal {
+    let m = moved.get(&f.id).cloned().unwrap_or_default();
+    match f.kind.as_str() {
+        "loan" => loan_figures(&f.data, &m, on).0,
+        "lc" if !closed(f) => round2(face(&f.data) * fx(&f.data)),
+        "guarantee" if !closed(f) && f.data.direction.as_deref() == Some("issued") => {
+            round2(open_amount(f) * fx(&f.data))
+        }
+        _ => Decimal::ZERO,
+    }
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let all = load_all(&st, &ctx).await?;
+    let moved = moved(&st, &ctx).await?;
+    let on = crate::filings::today();
+    let empty = Moved::default();
+    Ok(Json(json!(
+        all.iter().map(|f| json_of(f, moved.get(&f.id).unwrap_or(&empty), &all, &moved, on)).collect::<Vec<_>>()
+    )))
+}
+
+async fn one(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Json<Value>> {
+    let all = load_all(&st, &ctx).await?;
+    let f = all.iter().find(|f| f.id == id).ok_or_else(AppError::not_found)?;
+    let moved = moved(&st, &ctx).await?;
+    Ok(Json(json_of(f, moved.get(&id).unwrap_or(&Moved::default()), &all, &moved, crate::filings::today())))
+}
+
+async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<FacilityIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let mut data = req.data;
+    data.events = Vec::new();
+    validate(&st, &ctx, &req.kind, &mut data, None).await?;
+    // A loan's interest accrues from its start: none of it may land in a closed period.
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
+    let f = Stored { id: Uuid::now_v7(), kind: req.kind, data };
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &f, true).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "facility.created", json!({ "facility_id": f.id, "kind": f.kind })).await;
+    let all = load_all(&st, &ctx).await?;
+    let out = json_of(&f, &Moved::default(), &all, &HashMap::new(), crate::filings::today());
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// Edits a facility. Once lines are matched to it (or its interest posted in a closed period), what they were worked
+/// out from stays: a loan's principal, start, rate and schedule (`422 terms_locked`).
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((cid, id)): Path<(Uuid, Uuid)>,
+    req: Input<FacilityIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let lease = hold(&st, id).await?;
+    let done = update_held(State(st.clone()), ctx, Path((cid, id)), req).await;
+    lease.release().await;
+    done
+}
+
+async fn update_held(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<FacilityIn>,
+) -> AppResult<Json<Value>> {
+    let old = load(&st, &ctx, id).await?;
+    let mut data = req.data;
+    data.events = old.data.events.clone();
+    validate(&st, &ctx, &old.kind, &mut data, Some(id)).await?;
+    let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+    let terms =
+        |d: &FacilityData| (d.amount, d.start.clone(), d.expiry.clone(), d.loan.clone(), d.currency.clone(), d.rate);
+    if terms(&data) != terms(&old.data) {
+        if !m.lines.is_empty() || !m.drawn.is_zero() {
+            return Err(AppError::field("amount", "terms_locked"));
+        }
+        // Interest accrued in a closed period stays as it was posted.
+        let before = accruals(&old.data, None).into_iter().map(|x| x.0);
+        let after = accruals(&data, None).into_iter().map(|x| x.0);
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, before.chain(after)).await?;
+    }
+    let f = Stored { data, ..old };
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &f, false).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "facility.updated", json!({ "facility_id": id })).await;
+    let all = load_all(&st, &ctx).await?;
+    let moved = moved(&st, &ctx).await?;
+    Ok(Json(json_of(&f, moved.get(&id).unwrap_or(&Moved::default()), &all, &moved, crate::filings::today())))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    // A line matched to it meanwhile would refer to nothing.
+    let lease = hold(&st, id).await?;
+    let done = remove_held(&st, &ctx, id).await;
+    lease.release().await;
+    done?;
+    ctx.audit(&st.db, "facility.deleted", json!({ "facility_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_held(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let f = load(st, ctx, id).await?;
+    let m = moved(st, ctx).await?.remove(&id).unwrap_or_default();
+    let used = load_all(st, ctx).await?.iter().any(|x| x.data.line_id == Some(id));
+    if !m.lines.is_empty() || !m.drawn.is_zero() || !f.data.events.is_empty() || used {
+        return Err(AppError::conflict("facility_used", "Lines, events or other facilities refer to it"));
+    }
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, ctx, "bank_facilities", id, &Value::Null).await?;
+    sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EventIn {
+    kind: String,
+    date: String,
+    amount: Option<Decimal>,
+    expiry: Option<String>,
+    expense_id: Option<Uuid>,
+    note: Option<String>,
+    /// A trust receipt's interest (`LoanTerms`), and its maturity in `expiry`.
+    loan: Option<LoanTerms>,
+}
+
+/// Records what happened to a credit, guarantee or loan (`EVENTS`). A trust receipt settles the credit's bill with a
+/// new loan: the bill is paid from the borrowings account (Dr 2000, Cr 2610) and the loan accrues its interest.
+async fn add_event(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((cid, id)): Path<(Uuid, Uuid)>,
+    req: Input<EventIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let lease = hold(&st, id).await?;
+    let done = add_event_held(State(st.clone()), ctx, Path((cid, id)), req).await;
+    lease.release().await;
+    done
+}
+
+async fn add_event_held(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EventIn>,
+) -> AppResult<Json<Value>> {
+    let mut f = load(&st, &ctx, id).await?;
+    let mut e = Errors::default();
+    let date = day(&req.date);
+    if date.is_none() {
+        e.add("date", "invalid_date");
+    }
+    let allowed = match f.kind.as_str() {
+        "lc" => {
+            ["amended", "documents", "settled", "trust_receipt", "expired", "cancelled"].contains(&req.kind.as_str())
+        }
+        "guarantee" if f.data.direction.as_deref() == Some("received") => {
+            ["amended", "extended", "claimed", "expired", "released"].contains(&req.kind.as_str())
+        }
+        "guarantee" => {
+            ["amended", "extended", "released", "invoked", "expired", "cancelled"].contains(&req.kind.as_str())
+        }
+        "loan" => ["bill_paid", "cancelled"].contains(&req.kind.as_str()),
+        _ => false,
+    };
+    if !EVENTS.contains(&req.kind.as_str()) || !allowed {
+        e.add("kind", "invalid");
+    }
+    if closed(&f) {
+        e.add("kind", "closed");
+    }
+    if let Some(a) = req.amount {
+        e.decimal("amount", a, Decimal::new(1, 2), Decimal::from(100_000_000_000i64), 2);
+    }
+    if req.expiry.as_deref().is_some_and(|x| day(x).is_none()) {
+        e.add("expiry", "invalid_date");
+    }
+    e.opt_text("note", &req.note, 500);
+    let needs_amount = ["released", "invoked", "claimed", "documents", "bill_paid"].contains(&req.kind.as_str());
+    if needs_amount && req.amount.is_none() {
+        e.add("amount", "required");
+    }
+    if ["extended", "trust_receipt"].contains(&req.kind.as_str()) && req.expiry.is_none() {
+        e.add("expiry", "required");
+    }
+    if ["released", "invoked", "claimed"].contains(&req.kind.as_str())
+        && req.amount.is_some_and(|a| a > open_amount(&f))
+    {
+        e.add("amount", "exceeds_open");
+    }
+    e.finish()?;
+    let date = date.expect("validated");
+    // An invocation posts on its day.
+    if req.kind == "invoked" {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    }
+    // Cancelling a loan takes back all the interest it accrued (`postings`): only one never drawn, with none of that
+    // interest in a closed period.
+    if f.kind == "loan" && req.kind == "cancelled" {
+        let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
+        if !m.lines.is_empty() || !m.drawn.is_zero() {
+            return Err(AppError::conflict("facility_used", "Lines or a bill it paid refer to this loan"));
+        }
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+    }
+    let mut event = Event {
+        kind: req.kind.clone(),
+        date: date.to_string(),
+        amount: req.amount,
+        expiry: req.expiry.clone(),
+        expense_id: req.expense_id,
+        note: req.note.clone(),
+        by: Some(ctx.auth.name.clone()),
+        ..Default::default()
+    };
+    match req.kind.as_str() {
+        "documents" => {
+            if req.expense_id.is_none() {
+                return Err(AppError::field("expense_id", "required"));
+            }
+            crate::expenses::load_one(&st, &ctx, req.expense_id.unwrap_or_default())
+                .await
+                .map_err(|_| AppError::field("expense_id", "invalid"))?;
+            if total(&f.data, "documents") + req.amount.unwrap_or_default() > face(&f.data) {
+                return Err(AppError::field("amount", "exceeds_open"));
+            }
+        }
+        "trust_receipt" | "bill_paid" => {
+            ctx.need(Area::Purchases, true)?;
+            let bill = req.expense_id.ok_or_else(|| AppError::field("expense_id", "required"))?;
+            let loan_id = if req.kind == "trust_receipt" {
+                // The loan the bank gives for the bill, in dirhams at the credit's rate, repaid at maturity.
+                let terms = req.loan.clone().unwrap_or_default();
+                let e = crate::expenses::load_one(&st, &ctx, bill)
+                    .await
+                    .map_err(|_| AppError::field("expense_id", "invalid"))?;
+                let open = e.open_balance();
+                let principal = round2(open * if e.data.currency == "AED" { Decimal::ONE } else { fx(&f.data) });
+                let mut data = FacilityData {
+                    name: format!("Trust receipt · {}", f.data.reference.as_deref().unwrap_or(&f.data.name)),
+                    bank: f.data.bank.clone(),
+                    reference: f.data.reference.clone(),
+                    account_id: f.data.account_id,
+                    line_id: f.data.line_id,
+                    currency: "AED".into(),
+                    amount: principal,
+                    start: date.to_string(),
+                    expiry: req.expiry.clone(),
+                    loan: Some(LoanTerms { method: "bullet".into(), ..terms }),
+                    ..Default::default()
+                };
+                validate(&st, &ctx, "loan", &mut data, None).await?;
+                crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0))
+                    .await?;
+                let loan = Stored { id: Uuid::now_v7(), kind: "loan".into(), data };
+                let mut tx = ctx.begin(&st.db).await?;
+                save(&mut tx, &ctx, &loan, true).await?;
+                tx.commit().await?;
+                event.amount = Some(open);
+                event.loan_id = Some(loan.id);
+                loan.id
+            } else {
+                id
+            };
+            let amount = event.amount.unwrap_or_default();
+            let rate = (f.data.currency != "AED" && f.kind == "lc").then(|| fx(&f.data));
+            match pay_bill(&st, &ctx, bill, loan_id, date, amount, rate).await {
+                Ok(pid) => event.payment_id = Some(pid),
+                Err(err) => {
+                    if req.kind == "trust_receipt" {
+                        sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
+                            .bind(loan_id)
+                            .bind(ctx.id)
+                            .execute(&st.db)
+                            .await?;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        _ => {}
+    }
+    f.data.events.push(event);
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &f, false).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "facility.event", json!({ "facility_id": id, "kind": req.kind })).await;
+    one(State(st), ctx, Path((Uuid::nil(), id))).await
+}
+
+/// Pays bill `bill` from loan `loan` (`expenses::BillPayment` method `loan`, from the borrowings account): the bank paid
+/// the supplier and the company owes the bank instead.
+async fn pay_bill(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    bill: Uuid,
+    loan: Uuid,
+    date: Date,
+    amount: Decimal,
+    rate: Option<Decimal>,
+) -> AppResult<Uuid> {
+    let account = ledger::role_code_for(&ledger::settings(st, ctx).await?.accounts, acct::BORROWINGS)?;
+    let pid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::expenses::change_payments(st, &mut tx, ctx, bill, false, |b, list| {
+        if !b.is_bill() || b.data.credit_note || amount > b.open_balance() || amount <= Decimal::ZERO {
+            return Err(AppError::field("amount", "amount_exceeds_due"));
+        }
+        list.push(crate::expenses::BillPayment {
+            id: pid,
+            date: date.to_string(),
+            amount,
+            method: "loan".into(),
+            account: Some(account),
+            by: Some(loan),
+            rate: rate.filter(|_| b.data.currency != "AED"),
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": bill, "payment_id": pid })).await;
+    Ok(pid)
+}
+
+/// Takes back the last event: its bill payment and the trust receipt's loan go with it (while nothing is matched to
+/// the loan).
+async fn undo_event(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((cid, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let lease = hold(&st, id).await?;
+    let done = undo_event_held(State(st.clone()), ctx, Path((cid, id))).await;
+    lease.release().await;
+    done
+}
+
+async fn undo_event_held(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let mut f = load(&st, &ctx, id).await?;
+    let last = f.data.events.pop().ok_or_else(|| AppError::conflict("no_events", "Nothing to take back"))?;
+    if let Some(d) = day(&last.date).filter(|_| last.kind == "invoked") {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+    }
+    // Taking back a loan's cancellation brings back the interest it accrued.
+    if f.kind == "loan" && last.kind == "cancelled" {
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+    }
+    if let Some(loan) = last.loan_id {
+        let m = moved(&st, &ctx).await?.remove(&loan).unwrap_or_default();
+        if !m.lines.is_empty() {
+            return Err(AppError::conflict("facility_used", "Undo the bank lines matched to the trust receipt first"));
+        }
+    }
+    if let (Some(bill), Some(pid)) = (last.expense_id, last.payment_id) {
+        let mut tx = ctx.begin(&st.db).await?;
+        crate::expenses::change_payments(&st, &mut tx, &ctx, bill, true, |_, list| {
+            list.retain(|p| p.id != pid);
+            Ok(())
+        })
+        .await?;
+        tx.commit().await?;
+    }
+    if let Some(loan) = last.loan_id {
+        sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
+            .bind(loan)
+            .bind(ctx.id)
+            .execute(&st.db)
+            .await?;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &f, false).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "facility.event_undone", json!({ "facility_id": id, "kind": last.kind })).await;
+    one(State(st), ctx, Path((Uuid::nil(), id))).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportQuery {
+    date: Option<String>,
+    format: Option<String>,
+}
+
+/// Commitments and contingencies on a day (IAS 37.86, 37.89; IFRS 7.7): guarantees issued and still open (contingent
+/// liabilities), letters of credit not drawn (commitments), guarantees received (contingent assets), and loans with
+/// their current and non-current principal (IAS 1.69) and the credit lines' use.
+async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Response> {
+    let on = match q.date.as_deref() {
+        Some(x) => day(x).ok_or_else(|| AppError::field("date", "invalid_date"))?,
+        None => crate::filings::today(),
+    };
+    let all = load_all(&st, &ctx).await?;
+    let moved = moved(&st, &ctx).await?;
+    let started = |f: &&Stored| day(&f.data.start).is_some_and(|s| s <= on);
+    let mut rows = Vec::new();
+    for f in all.iter().filter(started) {
+        let d = &f.data;
+        let m = moved.get(&f.id).cloned().unwrap_or_default();
+        let (what, amount) = match f.kind.as_str() {
+            "guarantee" if closed(f) => continue,
+            "guarantee" if d.direction.as_deref() == Some("received") => {
+                ("Guarantee received (contingent asset)", open_amount(f))
+            }
+            "guarantee" => ("Guarantee issued (contingent liability)", open_amount(f)),
+            "lc" if closed(f) => continue,
+            "lc" => ("Letter of credit undrawn (commitment)", open_amount(f)),
+            "loan" => {
+                let (outstanding, current, _) = loan_figures(d, &m, on);
+                if outstanding.is_zero() {
+                    continue;
+                }
+                rows.push(vec![
+                    "Loan: current portion".into(),
+                    d.name.clone(),
+                    d.bank.clone(),
+                    "AED".into(),
+                    current.to_string(),
+                    current.to_string(),
+                    expiry(d).map(|x| x.to_string()).unwrap_or_default(),
+                ]);
+                ("Loan: non-current portion", outstanding - current)
+            }
+            _ => continue,
+        };
+        rows.push(vec![
+            what.into(),
+            d.name.clone(),
+            d.counterparty.clone().unwrap_or_else(|| d.bank.clone()),
+            d.currency.clone(),
+            amount.to_string(),
+            round2(amount * fx(d)).to_string(),
+            expiry(d).map(|x| x.to_string()).unwrap_or_default(),
+        ]);
+    }
+    for f in all.iter().filter(|f| f.kind == "line") {
+        let used: Decimal = all.iter().filter(|x| x.data.line_id == Some(f.id)).map(|x| utilised(x, &moved, on)).sum();
+        rows.push(vec![
+            "Credit line available".into(),
+            f.data.name.clone(),
+            f.data.bank.clone(),
+            "AED".into(),
+            (f.data.amount - used).max(Decimal::ZERO).to_string(),
+            (f.data.amount - used).max(Decimal::ZERO).to_string(),
+            expiry(&f.data).map(|x| x.to_string()).unwrap_or_default(),
+        ]);
+    }
+    let header =
+        ["Item", "Facility", "Bank or party", "Currency", "Amount", "AED", "Expiry"].map(String::from).to_vec();
+    match q.format.as_deref() {
+        Some(format) => {
+            let notes = vec![format!("As at {on}"), "IAS 37.86 and 37.89; IAS 1.69".into()];
+            crate::io::table(format, &format!("facilities-{on}"), "Commitments and contingencies", notes, header, rows)
+                .await
+        }
+        None => Ok(Json(json!({ "date": on.to_string(), "header": header, "rows": rows })).into_response()),
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}/bank/facilities";
+    Router::new()
+        .route(p, get(list).post(create))
+        .route(&format!("{p}/report"), get(report))
+        .route(&format!("{p}/{{id}}"), get(one).put(update).delete(remove))
+        .route(&format!("{p}/{{id}}/events"), post(add_event))
+        .route(&format!("{p}/{{id}}/events/last"), axum::routing::delete(undo_event))
+}
+
+// ---------------------------------------------------------------------------
+// Reminders
+// ---------------------------------------------------------------------------
+
+/// Bell notices: facilities expiring or maturing within 30 days (a week: danger), for members who reach the bank.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if ctx.role < Role::Viewer || !ctx.reaches(Area::Bank, false) {
+        return Ok(Vec::new());
+    }
+    let today = crate::filings::today();
+    let rows: Vec<(Uuid, Date)> = sqlx::query_as(
+        "SELECT id, expires_on FROM bank_facilities WHERE company_id = $1 AND status = 'open' AND expires_on BETWEEN $2 AND $3",
+    )
+    .bind(ctx.id)
+    .bind(today - Duration::days(REMIND_DAYS))
+    .bind(today + Duration::days(REMIND_DAYS))
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, due)| {
+            let tone = if due <= today + Duration::days(7) { "danger" } else { "warn" };
+            json!({ "code": "facility_expiry", "date": due.to_string(), "tone": tone, "key": format!("facility:{id}:{due}:{tone}"),
+                    "href": format!("/c/{}/bank/facilities?open={id}", ctx.id) })
+        })
+        .collect())
+}
+
+/// Emails owners and admins once a week while a facility's expiry or maturity is within 30 days (counts only).
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = crate::invoices::today();
+    let soon = today + Duration::days(REMIND_DAYS);
+    let rows = sqlx::query(
+        "SELECT company_id, count(*) AS n FROM bank_facilities WHERE status = 'open' AND expires_on BETWEEN $1 AND $2 \
+         AND (reminded_on IS NULL OR reminded_on <= $1 - 7) GROUP BY company_id",
+    )
+    .bind(today)
+    .bind(soon)
+    .fetch_all(&st.db)
+    .await?;
+    let mut sent = 0;
+    for r in rows {
+        let (company, n): (Uuid, i64) = (r.get("company_id"), r.get("n"));
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let body = format!(
+            "{n} bank facility(ies) (loans, letters of credit, guarantees) expire or mature within 30 days. Open Fiscenvo → Bank → Facilities to review them.\n\n\
+             {n} من التسهيلات المصرفية (قروض، اعتمادات مستندية، ضمانات) تنتهي أو تستحق خلال 30 يومًا. افتح Fiscenvo ← البنك ← التسهيلات لمراجعتها.{}",
+            crate::mail::FOOTER
+        );
+        if crate::mail::send_later(st, to, "Bank facilities to review / تسهيلات مصرفية للمراجعة".into(), body)
+        {
+            sent += 1;
+        }
+        sqlx::query(
+            "UPDATE bank_facilities SET reminded_on = $2 WHERE company_id = $1 AND status = 'open' AND expires_on BETWEEN $2 AND $3",
+        )
+        .bind(company)
+        .bind(today)
+        .bind(soon)
+        .execute(&st.db)
+        .await?;
+    }
+    Ok(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn loan(
+        amount: &str,
+        start: &str,
+        end: &str,
+        rate: &str,
+        method: &str,
+        every: u32,
+        day_count: &str,
+    ) -> FacilityData {
+        FacilityData {
+            amount: d(amount),
+            start: start.into(),
+            expiry: Some(end.into()),
+            currency: "AED".into(),
+            loan: Some(LoanTerms {
+                rate: d(rate),
+                method: method.into(),
+                every,
+                day_count: day_count.into(),
+                schedule: vec![],
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// B082 (1): a 120,000 annuity at 6% over 12 months repays the principal in 12 equal instalments of 10,327.97, the
+    /// last taking the rounding.
+    #[test]
+    fn annuity_schedule_repays_the_principal() {
+        let f = loan("120000", "2027-01-01", "2028-01-01", "6", "annuity", 1, "30/360");
+        let rows = schedule(&f);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.iter().map(|r| r.principal).sum::<Decimal>(), d("120000"));
+        assert_eq!(rows[0].interest, d("600.00"));
+        assert_eq!(rows[0].principal + rows[0].interest, d("10327.97"));
+        assert_eq!(rows[11].date, "2028-01-01");
+        let equal = schedule(&loan("120000", "2027-01-01", "2028-01-01", "6", "equal", 3, "30/360"));
+        assert_eq!(equal.iter().map(|r| r.principal).collect::<Vec<_>>(), vec![d("30000.00"); 4]);
+        assert_eq!(equal[1].interest, d("1350.00"), "90,000 at 1.5% a quarter");
+    }
+
+    /// B083 (3): a 90-day trust receipt of 367,250 at 8% actual/360 owes 7,345.00 at maturity; 30 days of January
+    /// accrue 2,448.33, the rest by month, the last day taking the rounding.
+    #[test]
+    fn trust_receipt_interest_accrues_by_days() {
+        let f = loan("367250", "2027-01-01", "2027-04-01", "8", "bullet", 0, "act/360");
+        let rows = schedule(&f);
+        assert_eq!((rows.len(), rows[0].principal, rows[0].interest), (1, d("367250"), d("7345.00")));
+        let a = accruals(&f, None);
+        assert_eq!(a[0], (v::parse_date("2027-01-31").unwrap(), d("2448.33")));
+        assert_eq!(a.iter().map(|x| x.1).sum::<Decimal>(), d("7345.00"));
+        assert_eq!(a.last().unwrap().0, v::parse_date("2027-04-01").unwrap());
+        // Repaid on 15 February: nothing accrues after it.
+        assert!(accruals(&f, v::parse_date("2027-02-15")).iter().all(|x| x.0 <= v::parse_date("2027-02-15").unwrap()));
+    }
+
+    /// The current portion is what the schedule repays in the next 12 months (IAS 1.69): a 24-month loan at its start.
+    #[test]
+    fn current_portion_is_the_next_twelve_months() {
+        let f = loan("240000", "2027-01-01", "2029-01-01", "0", "equal", 1, "30/360");
+        let m = Moved { drawn: d("240000"), ..Default::default() };
+        let (outstanding, current, _) = loan_figures(&f, &m, v::parse_date("2027-01-01").unwrap());
+        assert_eq!((outstanding, current), (d("240000"), d("120000.00")));
+        // Two instalments repaid: the next 12 months still hold 12 of them.
+        let m = Moved { drawn: d("240000"), repaid: d("20000"), ..Default::default() };
+        let (outstanding, current, _) = loan_figures(&f, &m, v::parse_date("2027-03-01").unwrap());
+        assert_eq!((outstanding, current), (d("220000"), d("120000.00")));
+    }
+}

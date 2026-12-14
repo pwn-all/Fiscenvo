@@ -1733,6 +1733,57 @@ mod purchases {
     }
 }
 
+mod bank_rules {
+    use super::*;
+
+    /// Bank rules as a member sends them (B079): whatever the body, a rule that passes the checks matches any line
+    /// without panicking, and when it posts a line its parts are positive and add up to it, extreme amounts included.
+    #[test]
+    fn fuzz_bank_rules() {
+        let s = seeds(&[
+            r#"{"contains":"dewa","direction":"out","conditions":[{"field":"amount","op":"between","value":"99","to":"101"}],"account":"6200"}"#,
+            r#"{"direction":"in","any":true,"conditions":[{"field":"counterparty","op":"starts_with","value":"STRIPE"},{"field":"text","op":"contains","value":"payout"}],"splits":[{"account":"4100"},{"account":"7100","percent":"2.5"}]}"#,
+            r#"{"contains":"rent","splits":[{"account":"6100","percent":"70"},{"account":"6200","percent":"30"}],"priority":5}"#,
+            r#"{"contains":"fee","splits":[{"account":"7100","amount":"50"},{"account":"6100"}],"account_ids":[]}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"percent\":",
+            b"\"amount\":",
+            b"\"between\"",
+            b"\"79228162514264337593543950335\"",
+            b"\"-0.001\"",
+            b"\"100.00\"",
+            b"\"splits\":[",
+            b"\"conditions\":[",
+            b"{",
+            b"null",
+        ];
+        let chart: Vec<(String, String)> = crate::ledger::chart_of(&[]).into_iter().map(|a| (a.code, a.name)).collect();
+        let amounts = [
+            "0",
+            "0.01",
+            "-100.01",
+            "1000000000000",
+            "-79228162514264337593543950335",
+            "79228162514264337593543950.33",
+        ];
+        fuzz("bank rules", s, D, nasty_texts(), 3000, move |b| {
+            let Ok(mut r) = serde_json::from_slice::<crate::bank::RuleData>(b) else { return };
+            if !crate::bank::rule_errors(&mut r, &chart, &[], &[]).0.is_empty() {
+                return;
+            }
+            for a in amounts {
+                let amount: Decimal = a.parse().unwrap();
+                let _ = r.matches(&crate::bank::TxData::of(amount, &lossy(b)), uuid::Uuid::nil());
+                if let Some(parts) = r.parts(amount) {
+                    assert!(parts.iter().all(|p| p.amount > Decimal::ZERO));
+                    assert_eq!(parts.iter().map(|p| p.amount).sum::<Decimal>(), amount.abs(), "{parts:?}");
+                }
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Webhooks and tokens (passkeys: passkeys.rs)
 // ---------------------------------------------------------------------------

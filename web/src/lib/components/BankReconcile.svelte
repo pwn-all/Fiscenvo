@@ -2,10 +2,11 @@
 	// Reconcile one bank line: accept a suggestion, create an expense, post to an account, ignore,
 	// ask the AI, or undo. Keyboard: Enter accepts the first suggestion, I ignores, J goes to the next line.
 	import { onMount } from 'svelte';
-	import { get, post } from '#lib/api.ts';
+	import { ApiError, del, get, post } from '#lib/api.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { canWrite, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
 	import type { Expense, ExpenseInput } from '#lib/types.ts';
 	import type { AiBankSuggestion, BankAccount, BankLink, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
 	import ExpenseForm from './ExpenseForm.svelte';
@@ -13,6 +14,8 @@
 	import Icon from './Icon.svelte';
 	import Amount from './Amount.svelte';
 	import History from './History.svelte';
+	import LinkedFiles from './LinkedFiles.svelte';
+	import BankFind from './BankFind.svelte';
 
 	let {
 		cid,
@@ -36,7 +39,7 @@
 	const incoming = $derived(Number(tx.amount) > 0);
 	let suggestions = $state<BankSuggestion[] | null>(null);
 	let busy = $state(false);
-	let mode = $state<'none' | 'expense' | 'post'>('none');
+	let mode = $state<'none' | 'expense' | 'post' | 'find' | 'invoice'>('none');
 	let ai = $state<AiBankSuggestion | null>(null);
 	let target = $state('');
 	let note = $state('');
@@ -46,6 +49,19 @@
 	let alsoRule = $state(false);
 	let ruleText = $state('');
 	let prefill = $state<Partial<ExpenseInput>>({});
+	// Split over several accounts (docs/BANK.md "Split lines"): rows of account, amount and, for income, its VAT.
+	let split = $state(false);
+	let rows = $state<{ account: string; amount: string; vat: string }[]>([]);
+	const isIncome = (code: string) => /^4/.test(code);
+	const splitTotal = $derived(sumAmounts(rows.map((r) => r.amount)));
+	const lineTotal = $derived(Math.abs(Number(tx.amount)).toFixed(2));
+	// Zero-rated income after the e-invoicing go-live needs an e-invoice, or a reason why there is none (B065).
+	let needsEinvoice = $state(false);
+	let reason = $state('');
+	let customers = $state<{ id: string; name: string }[]>([]);
+	let customer = $state('');
+	let invoiceText = $state('');
+	const REASONS = ['consumer', 'financial_services', 'sovereign', 'airline_ticket', 'airline_ancillary', 'airway_bill', 'tax_group'];
 
 	// Quick picks first, then the full chart.
 	const QUICK = ['7100', '3200', '3000', '2100', '2600', '4100', '6300'];
@@ -81,7 +97,7 @@
 		}
 	}
 
-	const icon = (kind: BankLink['kind'] | 'payout' | 'batch' | 'transfer') =>
+	const icon = (kind: BankLink['kind'] | 'payout' | 'batch' | 'transfer' | 'facility') =>
 		kind === 'invoice' || kind === 'payment'
 			? 'file'
 			: kind === 'claim' || kind.startsWith('payroll')
@@ -90,22 +106,80 @@
 					? 'globe'
 					: kind === 'batch' || kind === 'transfer'
 						? 'send'
-						: 'receipt';
+						: kind === 'facility'
+							? 'chart'
+							: 'receipt';
 	// A set of recorded payments (a deposit of cheques, a provider's day) is sent as its links.
 	const accept = (s: BankSuggestion) =>
-		act(() => post<BankTx>(`${base}/match`, { links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id }] }), t('bank.matched'));
+		act(
+			() => post<BankTx>(`${base}/match`, { links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id, part: s.part }] }),
+			t('bank.matched')
+		);
+
+	function startSplit() {
+		split = true;
+		rows = [
+			{ account: target, amount: '', vat: 'exempt' },
+			{ account: '', amount: '', vat: 'exempt' }
+		];
+	}
+
+	async function removeEntry() {
+		busy = true;
+		try {
+			await del(base);
+			toast(t('tr.entry_removed'));
+			onchange({ ...tx, status: 'ignored' });
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function openInvoice() {
+		mode = 'invoice';
+		invoiceText = tx.description;
+		if (!customers.length) {
+			try {
+				customers = (await get<{ id: string; name: string }[]>(`/api/companies/${cid}/customers`)).map((c) => ({ id: c.id, name: c.name }));
+			} catch (e) {
+				toastError(e);
+			}
+		}
+	}
+
+	async function issueInvoice(e: SubmitEvent) {
+		e.preventDefault();
+		if (!customer) return;
+		await act(async () => {
+			const r = await post<{ transaction: BankTx; number: string }>(`${base}/invoice/issue`, { customer_id: customer, description: invoiceText });
+			return r.transaction;
+		}, t('tr.invoice_issued'));
+	}
 
 	async function postToAccount(e: SubmitEvent) {
 		e.preventDefault();
-		if (!target) return;
-		await act(async () => {
-			const updated = await post<BankTx>(`${base}/categorise`, { account: target, note: note || undefined, vat: income ? incomeVat : undefined });
-			if (alsoRule && ruleText.trim().length >= 2) {
-				await post(`/api/companies/${cid}/bank/rules`, { contains: ruleText.trim(), direction: incoming ? 'in' : 'out', account: target, auto: true });
+		if (split ? rows.some((r) => !r.account) : !target) return;
+		const body = split
+			? { lines: rows.map((r) => ({ account: r.account, amount: decimalInput(r.amount), vat: isIncome(r.account) ? r.vat : undefined })), note: note || undefined }
+			: { account: target, note: note || undefined, vat: income ? incomeVat : undefined };
+		busy = true;
+		try {
+			const updated = await post<BankTx>(`${base}/categorise`, { ...body, einvoice_reason: reason || undefined });
+			if (!split && alsoRule && ruleText.trim().length >= 2) {
+				await post(`/api/companies/${cid}/bank/rules`, { contains: ruleText.trim(), direction: incoming ? 'in' : 'out', account: target, vat: income ? incomeVat : undefined, auto: true });
 				toast(t('bank.rule_saved'));
 			}
-			return updated;
-		}, t('bank.categorised_to', { account: accountName(target) }));
+			onchange(updated);
+			toast(split ? t('tr.split_saved') : t('bank.categorised_to', { account: accountName(target) }));
+		} catch (err) {
+			// Zero-rated income after the go-live: say why there is no e-invoice, or issue one from the line.
+			if (err instanceof ApiError && err.fields?.vat === 'needs_einvoice') needsEinvoice = true;
+			else toastError(err);
+		} finally {
+			busy = false;
+		}
 	}
 
 	function startExpense(fromAi?: Record<string, string>) {
@@ -182,9 +256,20 @@
 						<Icon name={icon(l.kind)} size={16} />{tc('bank.kind', l.kind)} {l.label}
 					</a>
 				{/each}
+				{#if tx.difference}
+					<span class="small">{t('tr.difference_posted', { amount: money(String(-Number(tx.difference.amount)), account.currency), account: `${tx.difference.account} · ${accountName(tx.difference.account)}` })}</span>
+				{/if}
+			{:else if tx.status === 'categorised' && tx.splits?.length}
+				<span class="label">{t('tr.split_to')}</span>
+				{#each tx.splits as x, i (i)}
+					<span class="row between small"><span>{x.account} · {accountName(x.account)}{#if x.vat}{' · '}{tc('bank.income_vat', x.vat)}{/if}</span><Amount value={x.amount} currency={account.currency} /></span>
+				{/each}
+				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}
 			{:else if tx.status === 'categorised'}
 				<span>{t('bank.categorised_to', { account: `${tx.account} · ${accountName(tx.account)}` })}</span>
 				{#if /^4/.test(tx.account ?? '')}<span class="small muted">{tc('bank.income_vat', tx.vat ?? 'exempt')}</span>{/if}
+				{#if tx.einvoice_reason}<span class="small muted">{tc('tr.reason', tx.einvoice_reason)}</span>{/if}
+				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}
 				{#if tx.note}<span class="small muted">{tx.note}</span>{/if}
 			{:else}
 				<span class="muted">{t('bank.ignored_note')}</span>
@@ -198,6 +283,18 @@
 				</div>
 			{/if}
 		</div>
+	{:else if mode === 'find'}
+		<BankFind {cid} {tx} {account} {ledger} onmatched={(x) => { onchange(x); mode = 'none'; }} oncancel={() => (mode = 'none')} />
+	{:else if mode === 'invoice'}
+		<form class="stack tight card-inner" onsubmit={issueInvoice}>
+			<p class="small muted">{t('tr.invoice_hint')}</p>
+			<Field id="br-customer" label={t('tr.customer')} bind:value={customer} options={[{ value: '', label: t('common.select') }, ...customers.map((c) => ({ value: c.id, label: c.name }))]} />
+			<Field id="br-inv-text" label={t('tr.invoice_text')} bind:value={invoiceText} maxlength={500} />
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={() => (mode = 'none')}>{t('common.cancel')}</button>
+				<button type="submit" class="btn primary" disabled={busy || !customer}>{t('tr.invoice_issue')}</button>
+			</div>
+		</form>
 	{:else if mode === 'expense'}
 		<ExpenseForm
 			{cid}
@@ -220,7 +317,7 @@
 							<Icon name={icon(s.kind)} size={18} />
 							<span class="grow stack tight">
 								<span class="strong">{s.label}</span>
-								<span class="small muted">{s.links ? t('mny.set', { n: s.links.length }) : s.kind === 'payment' || s.kind === 'transfer' ? `${tc('bank.kind', s.kind)} · ${s.detail}` : s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>
+								<span class="small muted">{s.links ? t('mny.set', { n: s.links.length }) : s.kind === 'facility' ? `${tc('tr.part', s.part ?? '')} · ${date(s.detail)}` : s.kind === 'payment' || s.kind === 'transfer' ? `${tc('bank.kind', s.kind)} · ${s.detail}` : s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>
 							</span>
 							<span class="badge {s.confidence === 'high' ? 'ok' : s.confidence === 'medium' ? 'warn' : ''}">{tc('bank.conf', s.confidence)}</span>
 							<span class="num small"><Amount value={s.amount} currency={account.currency} /></span>
@@ -243,32 +340,63 @@
 		{#if canWrite()}
 			{#if mode === 'post'}
 				<form class="stack tight card-inner" onsubmit={postToAccount}>
-					<Field id="br-account" label={t('bank.account')} bind:value={target} options={[{ value: '', label: t('common.select') }, ...options]} />
-					{#if income}
-						<Field
-							id="br-income-vat"
-							label={t('bank.income_vat')}
-							bind:value={incomeVat}
-							options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
-							hint={t('bank.income_vat_hint')}
-						/>
+					{#if !split}
+						<Field id="br-account" label={t('bank.account')} bind:value={target} options={[{ value: '', label: t('common.select') }, ...options]} />
+						{#if income}
+							<Field
+								id="br-income-vat"
+								label={t('bank.income_vat')}
+								bind:value={incomeVat}
+								options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
+								hint={t('bank.income_vat_hint')}
+							/>
+						{/if}
+					{:else}
+						{#each rows as r, i (i)}
+							<div class="split-row" class:vat={isIncome(r.account)}>
+								<Field id="br-split-{i}" label={t('bank.account')} bind:value={r.account} options={[{ value: '', label: t('common.select') }, ...options]} />
+								<Field id="br-split-amt-{i}" label={t('tr.amount')} bind:value={r.amount} inputmode="decimal" dir="ltr" />
+								{#if isIncome(r.account)}
+									<Field id="br-split-vat-{i}" label={t('bank.income_vat')} bind:value={r.vat} options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} />
+								{/if}
+								{#if rows.length > 2}<button type="button" class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => rows.splice(i, 1)}><Icon name="trash" size={16} /></button>{/if}
+							</div>
+						{/each}
+						<div class="row between">
+							<button type="button" class="btn sm ghost" disabled={rows.length >= 20} onclick={() => rows.push({ account: '', amount: '', vat: 'exempt' })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
+							<span class="small" class:err={splitTotal !== lineTotal}>{t('tr.split_total', { total: money(splitTotal, account.currency), line: money(lineTotal, account.currency) })}</span>
+						</div>
+					{/if}
+					{#if needsEinvoice}
+						<div class="alert warn stack tight" role="alert">
+							<span>{t('tr.needs_einvoice')}</span>
+							<Field id="br-reason" label={t('tr.reason_label')} bind:value={reason} options={[{ value: '', label: t('common.select') }, ...REASONS.map((r) => ({ value: r, label: tc('tr.reason', r) }))]} />
+							{#if incoming && !split}<div><button type="button" class="btn sm" onclick={openInvoice}><Icon name="file" size={16} />{t('tr.invoice_from_line')}</button></div>{/if}
+						</div>
 					{/if}
 					<Field id="br-note" label={t('bank.note')} bind:value={note} optional maxlength={500} />
-					<label class="check"><input type="checkbox" bind:checked={alsoRule} onchange={() => (ruleText ||= (tx.counterparty || tx.description).split(/\s+/).slice(0, 2).join(' '))} /><span>{t('bank.also_rule')}</span></label>
-					{#if alsoRule}<Field id="br-rule" label={t('bank.rule_text')} bind:value={ruleText} />{/if}
-					<div class="row end">
-						<button type="button" class="btn ghost" onclick={() => (mode = 'none')}>{t('common.cancel')}</button>
-						<button type="submit" class="btn primary" disabled={busy || !target}>{t('common.save')}</button>
+					{#if !split}
+						<label class="check"><input type="checkbox" bind:checked={alsoRule} onchange={() => (ruleText ||= (tx.counterparty || tx.description).split(/\s+/).slice(0, 2).join(' '))} /><span>{t('bank.also_rule')}</span></label>
+						{#if alsoRule}<Field id="br-rule" label={t('bank.rule_text')} bind:value={ruleText} />{/if}
+					{/if}
+					<div class="row between">
+						{#if !split}<button type="button" class="btn sm ghost" onclick={startSplit}><Icon name="sliders" size={16} />{t('tr.split')}</button>{:else}<button type="button" class="btn sm ghost" onclick={() => (split = false)}>{t('tr.one_account')}</button>{/if}
+						<div class="row">
+							<button type="button" class="btn ghost" onclick={() => ((mode = 'none'), (split = false), (needsEinvoice = false))}>{t('common.cancel')}</button>
+							<button type="submit" class="btn primary" disabled={busy || (split ? splitTotal !== lineTotal || rows.some((r) => !r.account) : !target) || (needsEinvoice && !reason)}>{t('common.save')}</button>
+						</div>
 					</div>
 				</form>
 			{:else}
 				<div class="row actions">
+					<button class="btn" onclick={() => (mode = 'find')}><Icon name="search" size={18} />{t('tr.find')}</button>
 					{#if !incoming}<button class="btn" onclick={() => startExpense()}><Icon name="receipt" size={18} />{t('bank.create_expense')}</button>{/if}
 					<button class="btn" onclick={() => (mode = 'post')}><Icon name="chart" size={18} />{t('bank.categorise')}</button>
 					{#if aiEnabled}<button class="btn" disabled={busy} onclick={askAi}><Icon name="chat" size={18} />{t('bank.ask_ai')}</button>{/if}
 					<button class="btn ghost" disabled={busy} onclick={() => act(() => post<BankTx>(`${base}/ignore`, { ignored: true }), t('bank.status.ignored'))}>
 						{t('bank.ignore')}
 					</button>
+					{#if tx.manual}<button class="btn ghost danger" disabled={busy} onclick={removeEntry}><Icon name="trash" size={18} />{t('tr.entry_remove')}</button>{/if}
 				</div>
 			{/if}
 		{/if}
@@ -277,7 +405,7 @@
 	{#if incoming && canWrite()}
 		<div><a class="btn sm" href="/c/{cid}/justify?tx={tx.id}"><Icon name="file" size={16} />{t('crm.justify')}</a></div>
 	{/if}
-	{#key tx.id}<History {cid} kind="bank_transactions" id={tx.id} />{/key}
+	{#key tx.id}<LinkedFiles {cid} kind="bank_transaction" id={tx.id} /><History {cid} kind="bank_transactions" id={tx.id} />{/key}
 	<div class="row between foot">
 		<span class="small muted keys">{t('bank.keys')}</span>
 		{#if onnext}<button class="btn sm ghost" onclick={onnext}>{t('bank.next')}<Icon name="chevron" size={16} /></button>{/if}
@@ -310,6 +438,18 @@
 	.actions {
 		gap: 8px;
 	}
+	.split-row {
+		display: grid;
+		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
+		gap: 8px;
+		align-items: end;
+	}
+	.split-row.vat {
+		grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+	}
+	.err {
+		color: var(--danger);
+	}
 	.foot {
 		padding-block-start: var(--s1);
 		border-block-start: 1px solid var(--border);
@@ -320,6 +460,10 @@
 		}
 		.sugg li {
 			flex-wrap: wrap;
+		}
+		.split-row,
+		.split-row.vat {
+			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		}
 	}
 </style>

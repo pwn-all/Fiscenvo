@@ -493,7 +493,9 @@ pub const KEYS: &[&str] = &[
     "backup/jobs/{id}/parts/",
     "bank-feeds/",
     "bank/accounts/",
+    "bank/facilities/",
     "bank/imports/",
+    "bank/reconciliations/",
     "bank/rules/",
     "bank/transactions/",
     "budgets/",
@@ -874,6 +876,22 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("bank/imports/".into(), first_id(&imports));
     let txs = b.ok("GET", &url("bank/transactions"), None).await;
     ids.insert("bank/transactions/".into(), first_id(&txs));
+    // A guarantee (B084) and a reconciliation signed off before the line above (B078: it locks nothing the sweep uses).
+    let facility = post!(
+        "bank/facilities",
+        json!({ "kind": "guarantee", "direction": "issued", "guarantee_kind": "performance", "name": format!("{m} bond"),
+                "bank": format!("{m} bank"), "counterparty": format!("{m} beneficiary"), "amount": "50000",
+                "start": "2026-06-01", "expiry": "2027-06-01", "margin_percent": "10" })
+    );
+    ids.insert("bank/facilities/".into(), id_of(&facility));
+    let preview = b
+        .ok("GET", &url(&format!("bank/accounts/{acc}/reconciliation?date=2026-12-01&statement_balance=0")), None)
+        .await;
+    let rec = post!(
+        format!("bank/accounts/{acc}/reconciliations"),
+        json!({ "date": "2026-12-01", "statement_balance": preview["expected"] })
+    );
+    ids.insert("bank/reconciliations/".into(), id_of(&rec));
     // A bill to pay from the supplier profile with an IBAN.
     let bill = post!(
         "expenses",

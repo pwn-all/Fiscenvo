@@ -19,6 +19,7 @@
 	import type { Locations } from '#lib/inventory.ts';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import History from '#lib/components/History.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -320,6 +321,7 @@
 				{/if}
 			</div>
 		{/if}
+		<LinkedFiles {cid} kind="purchase_order" {id} />
 		{#key po.updated_at}<History {cid} kind="purchase_orders" {id} />{/key}
 	{/if}
 </div>

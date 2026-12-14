@@ -28,12 +28,15 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310
-Pension contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air
-ticket provision, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340
-Air tickets, 6950 Bad debts, 7150 Interest expense, 1520 Right-of-use assets, 1592 Accumulated depreciation on rights of use,
-2630 Current and 2640 Non-current lease liabilities, 7160 Lease interest, 7210 Right-of-use depreciation, 7310 Unrealised exchange differences and 7370 Tax penalties (`ledger::ROLE_ACCOUNTS`) are
-kept for a role: cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
+1170 Undeposited funds, 1190 Margin deposits (restricted cash), 1310 Input VAT suspended, 1450 Advances to suppliers,
+1460 Employee advances and loans, 2310 Pension contributions payable, 2320 End-of-service scheme contributions payable,
+2330 Leave salary provision, 2340 Air ticket provision, 2610 Bank borrowings, 2620 Accrued interest payable, 4150
+Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340 Air tickets, 6950 Bad
+debts, 7150 Interest expense, 1520 Right-of-use assets, 1592 Accumulated depreciation on rights of use, 2630 Current and
+2640 Non-current lease liabilities, 7160 Lease interest, 7210 Right-of-use depreciation, 7310 Unrealised exchange
+differences and 7370 Tax penalties (`ledger::ROLE_ACCOUNTS`) are kept for a role: cheques and cash received and not yet
+deposited ([BANK.md](BANK.md#recorded-receipts)), margins, loans and their interest accrued
+([FACILITIES.md](FACILITIES.md)), input VAT of
 bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
 revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
 ([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans
@@ -51,7 +54,9 @@ check reaches a role through `role_code`, never through the literal code: what i
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
 to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
 pensions, instalments, savings-scheme contributions, leave or ticket provisions, a staff-benefits line without an
-account of its own, a bill to pay later or a supplier's bad-debt notice).
+account of its own, a bill to pay later, a supplier's bad-debt notice, or a bank facility's posting or bank line).
+
+Bank-module codes: bank accounts 1010–1099, cash floats 1001–1009, credit cards 2020–2049 (`bank::bank_code_ok`).
 
 ### Input VAT of unpaid bills
 

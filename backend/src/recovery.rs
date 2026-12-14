@@ -1357,6 +1357,8 @@ mod tests {
         // Income booked from bank lines counts as its box does: exempt interest (5), zero-rated (4), out of scope.
         let line = |amount: &str, treatment: &str| crate::bank::Income {
             id: uuid::Uuid::nil(),
+            part: 1,
+            einvoice_reason: None,
             date: day("2028-05-20"),
             aed: d(amount),
             treatment: treatment.into(),

@@ -34,6 +34,7 @@ pub mod einvoices;
 pub mod error;
 pub mod excise;
 pub mod expenses;
+pub mod facilities;
 pub mod faf;
 pub mod files;
 pub mod filings;
@@ -466,6 +467,11 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),
         Err(e) => tracing::warn!("contract reminders failed: {e:?}"),
+    }
+    match facilities::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} bank facility reminder(s)"),
+        Err(e) => tracing::warn!("bank facility reminders failed: {e:?}"),
     }
     // Today's public exchange rates of the keyless providers, once published (docs/FX-RATES.md).
     fx::refresh(st).await;

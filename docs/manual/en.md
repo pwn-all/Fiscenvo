@@ -1136,6 +1136,34 @@ the card). Money coming in on the card is categorised, not matched to invoices. 
 card from the bank, categorise the bank line to the card's account and the card's payment line to the bank
 account. Details: [BANK.md](../BANK.md#credit-cards).
 
+### 5.9.1 Bank reconciliation, cash floats and bank facilities
+
+- **Find and match.** In a bank line's panel, **Find and match** searches every open invoice, bill, claim, batch and
+  recorded payment; tick several and set what each takes. When they do not add up to the line (a customer's bank kept
+  a fee), post the difference to an account such as 7100 Bank charges: no VAT moves. **Split across accounts** posts
+  one line to several accounts (a loan's principal and interest), each income part with its own VAT treatment.
+- **Rules** test the text, reference, counterparty or amount (e.g. between 99 and 101 and containing "DEWA"), for some
+  accounts only, with a priority; they post, split (by percent, amount or the rest) or make a purchase. **Try on the
+  last 90 days** shows what a rule would do before you save it.
+- **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
+  receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
+  the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
+- **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
+  balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
+  not in the books. With no difference, **Sign off**: the lines up to that date are locked until the owner reopens it
+  (the reopening is in the audit log). Download it as PDF or Excel for your auditor.
+- **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
+  consumer, an excluded transaction) or use **Create invoice from this line**.
+- **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
+  split from the bank, the part due within 12 months), letters of credit with their margin, documents and settlement by
+  payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
+  the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
+  guarantees, undrawn credits and loans for the notes to the accounts.
+- **Files on entries**: journals, fixed assets, bank lines, facilities, purchase orders, pay runs and payment batches
+  keep their supporting documents.
+
+Details: [BANK.md](../BANK.md), [FACILITIES.md](../FACILITIES.md).
+
 ### 5.10 Stock: batches, serial numbers, bins, landed costs and assembly
 
 - **Stock value.** In the item's Stock tab choose **Stock write-down or reversal**. Enter a reason and

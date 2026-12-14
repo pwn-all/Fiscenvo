@@ -3,8 +3,10 @@ export type BankAccount = {
 	id: string;
 	name: string;
 	/** `card`: a credit card, a liability (ledger 2020–2049; docs/BANK.md "Credit cards"); `clearing`: a payment
-	 * provider's balance (docs/BANK.md "Payment providers"). */
-	kind: 'bank' | 'card' | 'clearing';
+	 * provider's balance (docs/BANK.md "Payment providers"); `cash`: a cash float (1001–1009, "Cash floats"), whose
+	 * balance is the ledger's. */
+	kind: 'bank' | 'card' | 'clearing' | 'cash';
+	custodian?: string | null;
 	/** A clearing account's provider (`stripe`, `pos`, `plugin:<install id>`), its fees' VAT and tax invoices. */
 	provider?: string | null;
 	fee_vat?: 'reverse_charge' | 'standard' | null;
@@ -49,12 +51,23 @@ export type BankTx = {
 	note?: string | null;
 	/** VAT treatment of income on an income account (exempt when absent). */
 	vat?: 'zero' | 'out_of_scope' | null;
+	/** Several accounts the line is split across (`account` is then empty). */
+	splits?: BankSplit[];
+	/** What a match wrote off, signed as it moved the bank. */
+	difference?: BankSplit | null;
+	/** Entered by hand (a cash float's movement). */
+	manual?: boolean;
+	facility?: { id: string; part: FacilityPart } | null;
+	einvoice_reason?: string | null;
 };
+export type BankSplit = { account: string; amount: string; vat?: string | null; note?: string | null };
 export type BankSuggestion = {
 	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. `batch`: a supplier
 	 * payment batch the bank paid as one debit; accepting it pays each of its bills. */
-	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch' | 'payroll_run' | 'payroll_return' | 'payment' | 'transfer';
+	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch' | 'payroll_run' | 'payroll_return' | 'payment' | 'transfer' | 'facility';
 	id: string;
+	/** A `facility` candidate's movement. */
+	part?: FacilityPart;
 	/** A `payroll_return`'s employee. */
 	employee_id?: string;
 	/** A `payment` candidate's recorded payment; `links`: several recorded payments the line is together. `transfer`:
@@ -109,15 +122,89 @@ export type ImportResult = {
 	automation?: { rules: number; expenses: number; invoices: number };
 };
 export type BankImport = { id: string; account_id: string; filename?: string | null; format: string; lines: number; created_at: string; reconciled: number };
+export type RuleCondition = { field: 'text' | 'description' | 'reference' | 'counterparty' | 'amount'; op: string; value: string; to?: string | null };
+export type RuleSplit = { account: string; percent?: string | null; amount?: string | null; vat?: string | null };
 export type BankRule = {
 	id: string;
 	contains: string;
 	direction: 'in' | 'out' | 'any';
+	conditions?: RuleCondition[];
+	any?: boolean;
+	account_ids?: string[];
+	priority: number;
 	account?: string | null;
+	vat?: string | null;
+	splits?: RuleSplit[];
 	supplier?: string | null;
 	category?: string | null;
 	treatment?: string | null;
 	auto: boolean;
+};
+
+export type ReconItem = { date: string; kind: string; reference: string; description: string; amount: string; id?: string };
+/** A bank reconciliation statement (docs/BANK.md "Reconciliation statements"). */
+export type Reconciliation = {
+	id?: string;
+	account_id?: string;
+	status?: 'locked' | 'reopened';
+	account: string;
+	code: string;
+	date: string;
+	start?: string | null;
+	statement_balance: string;
+	ledger_balance: string;
+	outstanding: ReconItem[] | number;
+	unmatched: ReconItem[] | number;
+	expected: string;
+	difference: string;
+	by?: string;
+	at?: string;
+	reopened_by?: string;
+	reopened_at?: string;
+};
+
+export type FacilityKind = 'line' | 'loan' | 'lc' | 'guarantee';
+export type FacilityPart = 'drawdown' | 'instalment' | 'margin' | 'release' | 'charge' | 'invocation';
+export type FacilityEvent = { kind: string; date: string; amount?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
+/** A bank facility (docs/FACILITIES.md): a credit line, a loan, a letter of credit or a guarantee, with its figures. */
+export type Facility = {
+	id: string;
+	kind: FacilityKind;
+	status: 'open' | 'closed';
+	name: string;
+	bank: string;
+	reference?: string | null;
+	account_id?: string | null;
+	line_id?: string | null;
+	currency: string;
+	rate?: string | null;
+	amount: string;
+	start: string;
+	expiry?: string | null;
+	notes?: string | null;
+	loan?: { rate: string; method: 'annuity' | 'equal' | 'bullet' | 'custom'; every: number; day_count: string; schedule: { date: string; principal: string; interest: string }[] } | null;
+	supplier?: string | null;
+	purchase_order_id?: string | null;
+	direction?: 'issued' | 'received' | null;
+	guarantee_kind?: string | null;
+	counterparty?: string | null;
+	claim_expiry?: string | null;
+	margin_percent: string;
+	commission_percent: string;
+	commission_months: number;
+	events: FacilityEvent[];
+	margin_held: string;
+	lines: { date: string; part: FacilityPart; amount: string }[];
+	schedule?: { date: string; principal: string; interest: string; paid: boolean }[];
+	drawn?: string;
+	repaid?: string;
+	outstanding?: string;
+	current?: string;
+	non_current?: string;
+	accrued_interest?: string;
+	utilised?: string;
+	available?: string;
+	open_amount?: string;
 };
 export type AiBankSuggestion = {
 	kind: string;

@@ -21,7 +21,7 @@ use crate::{AppState, rfc3339};
 /// Kinds `track` reads itself: the kind (the record's table), the AAD prefix of its sealed rows and the SQL
 /// that locks and reads the stored version for `$1` = record id, `$2` = company id. Company-wide settings
 /// use the company id as record id.
-const TRACKED: [(&str, &str, &str); 17] = [
+const TRACKED: [(&str, &str, &str); 18] = [
     ("expenses", "expenses", "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("invoices", "invoices", "SELECT data FROM invoices WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("customers", "customers", "SELECT data FROM customers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
@@ -58,6 +58,12 @@ const TRACKED: [(&str, &str, &str); 17] = [
     ),
     ("employees", "employees", "SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("bank_rules", "bank_rules", "SELECT data FROM bank_rules WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    // Bank facilities: their terms decide what accrues and what a line repays (B082-B084).
+    (
+        "bank_facilities",
+        "bank_facilities",
+        "SELECT data FROM bank_facilities WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
     (
         "purchasing_settings",
         "purchasing_settings",
@@ -78,7 +84,7 @@ const TRACKED: [(&str, &str, &str); 17] = [
 
 /// Every kind with a history (the API answers only these): the tracked ones plus those whose callers
 /// pass both versions to `record`.
-pub const KINDS: [&str; 19] = [
+pub const KINDS: [&str; 20] = [
     "expenses",
     "invoices",
     "customers",
@@ -94,6 +100,7 @@ pub const KINDS: [&str; 19] = [
     "supplier_check_settings",
     "employees",
     "bank_rules",
+    "bank_facilities",
     "purchasing_settings",
     "payment_batch_settings",
     "recurring",

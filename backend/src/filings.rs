@@ -1043,6 +1043,11 @@ fn vat_figures(
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
     let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
+    // Of it, zero-rated income on or after the e-invoicing go-live that records no reason (a consumer, an exclusion;
+    // B065): a supply that needs an e-invoice (MD 243/2025 Art. 3, 6(1)). Lines booked before the guard have none.
+    let zero = inp.income.iter().filter(|i| i.treatment == "zero" && i.date >= inp.live_from);
+    let zero = zero.filter(|i| i.einvoice_reason.is_none());
+    check(&mut checks, "bank_income_zero_rated", "warning", zero.map(|i| i.id.to_string()).collect());
     correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     // Purchases one of whose lines matches.

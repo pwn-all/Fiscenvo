@@ -288,6 +288,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::pos::ROTATED,
     crate::marketplaces::ROTATED,
     crate::fx::ROTATED,
+    crate::facilities::ROTATED,
     crate::files::ROTATED,
     crate::custom_fields::ROTATED,
     crate::rules::ROTATED,
@@ -327,6 +328,7 @@ pub fn rotated_columns() -> Vec<String> {
 pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<Basis>, Posting)>> {
     let mut all = items::postings(st, ctx).await?;
     all.extend(bank::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
+    all.extend(crate::facilities::postings(st, ctx).await?);
     all.extend(excise::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     all.extend(payroll::postings(st, ctx).await?);
     all.extend(claims::postings(st, ctx).await?);
@@ -401,6 +403,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(sales::routes())
         .merge(crate::orders::routes())
         .merge(bank::routes())
+        .merge(crate::facilities::routes())
         .merge(bankfeeds::routes())
         .merge(payroll::routes())
         .merge(attendance::routes())

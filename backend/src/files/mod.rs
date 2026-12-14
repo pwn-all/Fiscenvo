@@ -381,7 +381,7 @@ fn parse_upload(data_url: Option<&str>, filename: &str) -> AppResult<(Vec<u8>, &
 // Links to records
 // ---------------------------------------------------------------------------
 
-pub const LINK_KINDS: [&str; 12] = [
+pub const LINK_KINDS: [&str; 19] = [
     "customer",
     "invoice",
     "sales_order",
@@ -395,6 +395,15 @@ pub const LINK_KINDS: [&str; 12] = [
     "project",
     "deal",
     "contract",
+    // The evidence behind an entry (B081): a journal's workings, a bank line's advice, an asset's invoice, a purchase
+    // order's quote, a pay run's WPS file, a payment batch's approval, a facility's agreement.
+    "journal",
+    "fixed_asset",
+    "bank_transaction",
+    "bank_facility",
+    "purchase_order",
+    "payroll_run",
+    "payment_batch",
 ];
 
 /// The area whose records a link points at, and the other areas those records show (a delivery note's
@@ -408,6 +417,12 @@ pub fn link_scope(kind: &str) -> Option<(Area, &'static [Area])> {
         "employee" | "applicant" => (Area::People, &[]),
         "project" => (Area::Projects, &[]),
         "deal" | "contract" => (Area::Crm, &[]),
+        "journal" | "fixed_asset" => (Area::Accounting, &[]),
+        "bank_transaction" | "bank_facility" => (Area::Bank, &[]),
+        "purchase_order" => (Area::Purchases, &[]),
+        // A pay run shows salaries: payroll's owners and admins (the area's role ceiling).
+        "payroll_run" => (Area::Payroll, &[]),
+        "payment_batch" => (Area::Purchases, &[Area::Bank]),
         _ => return None,
     })
 }
@@ -508,6 +523,29 @@ async fn label(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResu
             let sql = "SELECT data FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL";
             sealed::<crate::crm::DealData>(st, ctx, sql, "crm_deals", id).await?.title
         }
+        "journal" => {
+            let sql = "SELECT data FROM journals WHERE id = $1 AND company_id = $2";
+            let j = sealed::<crate::ledger::JournalData>(st, ctx, sql, "journals", id).await?;
+            format!("{} · {}", j.date, j.memo.chars().take(80).collect::<String>())
+        }
+        "fixed_asset" => crate::ledger::asset_name(st, ctx, id).await?,
+        "bank_transaction" => {
+            let l = crate::bank::line_facts(st, ctx, id).await?;
+            format!("{} · {} {}", l.date, l.amount, l.currency)
+        }
+        "bank_facility" => crate::facilities::label(st, ctx, id).await?,
+        "purchase_order" => numbered("purchase_orders").await?,
+        "payment_batch" => numbered("payment_batches").await?,
+        "payroll_run" => {
+            let month: Option<time::Date> =
+                sqlx::query_scalar("SELECT month FROM payroll_runs WHERE id = $1 AND company_id = $2")
+                    .bind(id)
+                    .bind(ctx.id)
+                    .fetch_optional(&st.db)
+                    .await?;
+            let month = month.ok_or_else(AppError::not_found)?;
+            format!("Payroll {}-{:02}", month.year(), month.month() as u8)
+        }
         _ => {
             let sql = "SELECT data FROM contracts WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL";
             sealed::<crate::contracts::ContractData>(st, ctx, sql, "contracts", id).await?.title
@@ -550,6 +588,16 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, asked: &[LinkIn], had: &[Recor
     }
     e.finish()?;
     Ok(out)
+}
+
+/// One record a member names (a bank facility's order, project or contract): checked as a file's new link is.
+pub(crate) async fn resolve_one(st: &AppState, ctx: &CompanyCtx, l: &LinkIn) -> AppResult<Option<RecordLink>> {
+    let Some(id) = l.id else { return Ok(None) };
+    match label(st, ctx, &l.kind, id).await {
+        Ok(label) => Ok(Some(RecordLink { kind: l.kind.clone(), id, label })),
+        Err(AppError::Api { code: "not_found", .. }) => Err(AppError::field("link", "not_found")),
+        Err(e) => Err(e),
+    }
 }
 
 /// The names of the live files this member sees linked to records of `kind`, by record: the evidence a register lists.

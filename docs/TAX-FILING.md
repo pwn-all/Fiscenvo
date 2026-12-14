@@ -373,7 +373,11 @@ account): deposit interest, a dividend, an insurance payout. Such a line carries
 
 The amount is the line's AED posting, money out negative (a reversed interest credit reduces box 5). A
 standard-rated supply needs a tax invoice (Decree-Law Art. 65): issue the invoice and match the line to it, so it
-is not offered here. The lines are in the FTA Audit File's supply listing (customer = the counterparty,
+is not offered here. A zero-rated supply needs one too: from the company's e-invoicing go-live, zero-rated income
+on a line is refused unless the line records why there is no e-invoice (a consumer, an excluded transaction), and
+**Create invoice from this line** issues the e-invoice and matches the line ([BANK.md](BANK.md#zero-rated-income-after-the-e-invoicing-go-live));
+the return lists such lines that record no reason, booked before this guard (`bank_income_zero_rated`, warning). A line split across several income accounts
+reports each part with its own treatment. The lines are in the FTA Audit File's supply listing (customer = the counterparty,
 invoice number = the bank reference) and, from tax years using the supplies-based partial exemption percentage,
 in that percentage. Lines categorised before this treatment existed count as exempt; a return approved before
 keeps its approved figures.

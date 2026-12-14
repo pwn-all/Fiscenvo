@@ -335,8 +335,19 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
     Stripe) and payouts matched as transfers;
   - **recorded payments** matched to their statement lines, cheques received into undeposited funds deposited together;
-  - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
-    acceptance.
+  - reconciliation suggestions, one-click payment recording, AI categorisation and bulk acceptance; **find and match**
+    across all open documents with a difference written off (bank charges, no VAT effect), **split lines**, and money
+    back on supplier credit notes;
+  - **rules** with conditions on text and amount ranges, account scope, priority, splits by percent or amount, and a
+    dry run on the last 90 days;
+  - **cash floats** (petty cash per keeper or branch) with entries by hand, top-ups from the bank, purchases paid from
+    them and cash counts posting over or short;
+  - **reconciliation statements** tying the bank to the ledger (outstanding entries, unmatched lines), signed off and
+    locked, as PDF or Excel;
+  - **bank facilities** ([details](docs/FACILITIES.md)): loans with amortisation schedules, monthly interest accrual,
+    instalments split from the bank and the current portion; letters of credit with margins, trust receipts paying the
+    supplier's bill; guarantees issued and received with commission, release and invocation; credit-line use, expiry
+    reminders and a commitments report.
 - **Payroll** ([details](docs/PAYROLL.md)):
   - employees and monthly runs;
   - **WPS salary files (SIF)**;

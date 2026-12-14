@@ -14,6 +14,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import History from '#lib/components/History.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	// `adjusting`: corrections by adjusting entries only (docs/LEDGER.md): a posted asset keeps its acquisition and
 	// depreciation, a disposal is recorded once, and a manual asset is corrected by reversing it and entering it again.
@@ -368,7 +369,7 @@
 			</div>
 		</div>
 	</form>
-	{#if editing}{#key editing.id}<History {cid} kind="fixed_assets" id={editing.id} />{/key}{/if}
+	{#if editing}{#key editing.id}<LinkedFiles {cid} kind="fixed_asset" id={editing.id} /><History {cid} kind="fixed_assets" id={editing.id} />{/key}{/if}
 </Modal>
 
 <style>
