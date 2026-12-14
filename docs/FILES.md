@@ -249,6 +249,16 @@ Judgement calls, documented here and in the folder form:
 - Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.
 - An audit or a dispute extends the periods; raise the folder's years for as long as it lasts.
 
+## Tax archive
+
+Filing a VAT or Excise return and closing the books keep the period's evidence in **Tax archive** at the top level of
+Files (FTA Requirements Document 3.1.3): one folder per period (`VAT 2026-01-01 – 2026-03-31`, `Books closed 2026-01-01 –
+2026-05-31`) with the FTA Audit File and its `.seal`, the return's sealed files and the audit trail export. The folder
+is for owners and admins only (its members are the owners and admins when it is made: the audit trail is theirs to
+read), in the Tax area, and keeps its files 5 years after the year they were added
+(`409 retention` on a deletion); lengthen it for real estate. Archiving a period again adds a version to each file;
+the earlier copy stays. The archive is in the full backup like every file ([TAX-FILING.md](TAX-FILING.md#tax-archive)).
+
 ## Backup
 
 Folders, files and every version, with their bytes, are in the [full backup](BACKUP.md) (`file_folders`,

@@ -2002,6 +2002,10 @@ async fn a_filing_integrator_plugin_submits_and_reports() {
     // Opening it asks the plugin, which reports the FTA's reference.
     let filed = w.owner.ok("GET", &fpath, None).await;
     assert_eq!((filed["status"].as_str(), filed["filing"]["reference"].as_str()), (Some("filed"), Some("FTA-123")));
+    // Filed through the plugin as by hand: what it assessed is in the FTA account.
+    let account = w.owner.ok("GET", &format!("{base}/tax-account"), None).await;
+    let tracked = account["obligations"].as_array().unwrap().iter().any(|o| o["period_start"] == "2026-01-01");
+    assert!(tracked, "{account}");
 }
 
 /// A fake Anthropic API: calls the first plugin tool it is offered, then reports what it got back.

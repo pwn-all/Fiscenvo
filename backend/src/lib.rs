@@ -16,6 +16,7 @@ pub mod calc;
 pub mod calls;
 pub mod cash_purchases;
 pub mod claims;
+pub mod closing;
 pub mod codelists;
 pub mod company;
 pub mod config;
@@ -27,6 +28,7 @@ pub mod crm_import;
 pub mod crypto;
 pub mod custom_fields;
 pub mod customers;
+pub mod disclosures;
 pub mod documents;
 pub mod einvoices;
 pub mod error;
@@ -81,6 +83,7 @@ pub mod smtp;
 pub mod supplier_payments;
 pub mod supplier_portal;
 pub mod suppliers;
+pub mod tax_account;
 pub mod tax_group;
 pub mod team;
 pub mod transfer_pricing;
@@ -351,6 +354,9 @@ pub fn app(state: AppState) -> Router {
         .merge(expenses::routes())
         .merge(cash_purchases::routes())
         .merge(filings::routes())
+        .merge(tax_account::routes())
+        .merge(disclosures::routes())
+        .merge(closing::routes())
         .merge(return_file::routes())
         .merge(recovery::routes())
         .merge(documents::routes())
@@ -440,6 +446,11 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} tax deadline reminder(s)"),
         Err(e) => tracing::warn!("reminders failed: {e:?}"),
+    }
+    match tax_account::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} unpaid tax and lapsing credit reminder(s)"),
+        Err(e) => tracing::warn!("FTA account reminders failed: {e:?}"),
     }
     match people::send_reminders(st).await {
         Ok(0) => {}

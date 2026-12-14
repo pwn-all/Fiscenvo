@@ -1239,6 +1239,47 @@ pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
     .await?)
 }
 
+/// A line categorised to `account` (a tax payable account: `tax_account`), its amount in AED, signed (money in
+/// positive); `422 bank_tx_id: invalid` for any other line.
+pub(crate) async fn tax_line(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: &str) -> AppResult<Decimal> {
+    let t = match load_tx(st, ctx, id).await {
+        Err(AppError::Api { code: "not_found", .. }) => return Err(AppError::field("bank_tx_id", "invalid")),
+        other => other?,
+    };
+    if t.data.account.as_deref() != Some(account) {
+        return Err(AppError::field("bank_tx_id", "invalid"));
+    }
+    let a = load_account(st, ctx, t.account_id).await?;
+    Ok(round2(t.data.amount * t.rate(&a)))
+}
+
+/// The matched lines that paid purchase `id` (read before the transaction that moves them: `move_expense_link`).
+pub(crate) struct Paying(Vec<Tx>);
+
+pub(crate) async fn lines_paying(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Paying> {
+    let all = load_txs(st, ctx, None, Some("matched")).await?;
+    Ok(Paying(all.into_iter().filter(|t| t.data.links.iter().any(|l| l.kind == "expense" && l.id == id)).collect()))
+}
+
+/// Points the matches of `lines` from purchase `from` to its corrected copy `to`, in the caller's transaction (B100:
+/// reverse and re-enter a reconciled purchase). A line changed since it was read answers `409 already_reconciled`.
+pub(crate) async fn move_expense_link(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    lines: Paying,
+    from: Uuid,
+    to: Uuid,
+    label: &str,
+) -> AppResult<()> {
+    for mut t in lines.0 {
+        for l in t.data.links.iter_mut().filter(|l| l.kind == "expense" && l.id == from) {
+            (l.id, l.label) = (to, label.to_string());
+        }
+        save_line(&mut *tx, ctx, &mut t, "matched").await?;
+    }
+    Ok(())
+}
+
 /// Expenses a matched bank line paid.
 pub(crate) async fn linked_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
     Ok(load_txs(st, ctx, None, Some("matched"))
@@ -2660,7 +2701,12 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             vat: None,
             ..t.data.clone()
         };
-        save_tx(st, ctx, t, from).await
+        // A payment to the FTA this line recorded goes with its categorisation.
+        let mut tx = ctx.begin(&st.db).await?;
+        save_line(&mut tx, ctx, t, from).await?;
+        crate::tax_account::link_bank_line(&mut tx, ctx, t.id, None).await?;
+        tx.commit().await?;
+        Ok(())
     }
     .await;
     lease.release().await;
@@ -2701,7 +2747,7 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
             return Err(AppError::field("links", "already_linked"));
         }
         t.data.payout = Some(id);
-        categorise_tx(st, ctx, t, acct::MARKETPLACE, Some(payout.label), None, None).await
+        categorise_tx(st, ctx, t, acct::MARKETPLACE, Some(payout.label), None, None, None).await
     }
     .await;
     lease.release().await;
@@ -2724,8 +2770,8 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     {
         return Err(AppError::field("links", "invalid"));
     }
-    categorise_tx(st, ctx, t, &oa.ledger_code, None, None, None).await?;
-    if waits && let Err(e) = categorise_tx(st, ctx, &mut o, &a.ledger_code, None, None, None).await {
+    categorise_tx(st, ctx, t, &oa.ledger_code, None, None, None, None).await?;
+    if waits && let Err(e) = categorise_tx(st, ctx, &mut o, &a.ledger_code, None, None, None, None).await {
         // The other leg went elsewhere meanwhile: this one is not a transfer then.
         if let Err(undo) = reset_tx(st, ctx, t).await {
             tracing::warn!("bank: line {} stays categorised to {} (undo it): {undo:?}", t.id, oa.ledger_code);
@@ -2846,8 +2892,12 @@ struct CategoriseIn {
     note: Option<String>,
     /// For an income account: its VAT treatment (`INCOME_TREATMENTS`, exempt when left out).
     vat: Option<String>,
+    /// Money out to 2100, 2150 or 2600: the first day of the filed return it pays (`tax_account::link_bank_line`).
+    #[serde(default)]
+    tax_period: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn categorise_tx(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -2856,6 +2906,7 @@ async fn categorise_tx(
     note: Option<String>,
     rule: Option<Uuid>,
     vat: Option<String>,
+    tax_period: Option<Date>,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     // Moving a payout's line elsewhere unmatches the payout.
@@ -2892,8 +2943,25 @@ async fn categorise_tx(
     t.data.note = note;
     t.data.rule_id = rule;
     t.data.by = rule.map(|_| "rule".to_string());
-    save_tx(st, ctx, t, from).await?;
-    ctx.audit(&st.db, "bank.categorised", json!({ "transaction_id": t.id, "account": code })).await;
+    // Money paid to the FTA for a filed return (docs/TAX-FILING.md "FTA account"): the payment in the same transaction.
+    let kind = crate::tax_account::KINDS.into_iter().find(|k| crate::tax_account::payable_account(k) == code);
+    let payment = match (tax_period, kind) {
+        (None, _) => None,
+        (Some(start), Some(kind)) if t.data.amount < Decimal::ZERO => {
+            Some((kind, start, round2(-t.data.amount * t.rate(own.expect("the line's account"))), t.date))
+        }
+        _ => return Err(AppError::field("tax_period", "invalid")),
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    save_line(&mut tx, ctx, t, from).await?;
+    crate::tax_account::link_bank_line(&mut tx, ctx, t.id, payment).await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "bank.categorised",
+        json!({ "transaction_id": t.id, "account": code, "tax_period": tax_period.map(|d| d.to_string()) }),
+    )
+    .await;
     Ok(())
 }
 
@@ -2903,8 +2971,12 @@ async fn categorise(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<CategoriseIn>,
 ) -> AppResult<Json<Value>> {
+    let tax_period = match req.tax_period.as_deref().map(v::parse_date) {
+        Some(None) => return Err(AppError::field("tax_period", "invalid_date")),
+        other => other.flatten(),
+    };
     let mut t = load_tx(&st, &ctx, id).await?;
-    categorise_tx(&st, &ctx, &mut t, &req.account, req.note, None, req.vat).await?;
+    categorise_tx(&st, &ctx, &mut t, &req.account, req.note, None, req.vat, tax_period).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -3287,7 +3359,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let Some(a) = accounts.get(&t.account_id) else { continue };
         if let Some((rid, rule)) = rules.iter().find(|(_, r)| r.matches(&t.data)) {
             let result = match (&rule.account, &rule.supplier, &rule.category) {
-                (Some(code), ..) => categorise_tx(st, ctx, t, code, None, Some(*rid), None).await.map(|_| by_rule += 1),
+                (Some(code), ..) => {
+                    categorise_tx(st, ctx, t, code, None, Some(*rid), None, None).await.map(|_| by_rule += 1)
+                }
                 (None, Some(supplier), Some(category)) if t.data.amount < Decimal::ZERO => {
                     let draft =
                         expense_draft(t, a, supplier, category, rule.treatment.as_deref().unwrap_or("standard"));
@@ -3549,7 +3623,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "categorise_bank_transaction" => {
                 let mut t = load_tx(st, ctx, uuid_arg(input, "transaction_id")?).await?;
                 let code = str_arg(input, "account").unwrap_or_default();
-                categorise_tx(st, ctx, &mut t, &code, str_arg(input, "note"), None, str_arg(input, "vat")).await?;
+                categorise_tx(st, ctx, &mut t, &code, str_arg(input, "note"), None, str_arg(input, "vat"), None).await?;
                 Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
             }
             "create_bank_rule" => {

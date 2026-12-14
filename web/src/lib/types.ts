@@ -802,6 +802,8 @@ export type TaxSettings = {
 	tourist_refund_scheme?: boolean;
 	/** A domestic reverse-charge line without the buyer's declarations or a verified TRN: refused, or only flagged. */
 	rc_declarations?: 'refuse' | 'warn';
+	/** Keep input VAT out of box 9 until the supplier and the supply are verified (FTA Decision 13/2026). */
+	defer_unverified_vat?: boolean;
 };
 /** An official holiday of the Federal Government as this company's deadlines see it (`/tax-settings/holidays`). */
 export type PublicHoliday = { day: string; name: string; holiday: boolean; own: boolean; confirmed: boolean; source: string };
@@ -873,9 +875,138 @@ export type FilingSummary = {
 	status: FilingStatus;
 	days_left: number;
 	state: FilingState;
+	/** A filed return in the FTA account: what it still owes (absent before the account existed). */
+	outstanding?: string | null;
 };
 export type FilingNotice = { code: string; date: string };
-export type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise?: FilingSummary[]; notices: FilingNotice[] };
+/** The VAT registration thresholds over the last 12 months (B097). */
+export type Registration = {
+	registered: boolean;
+	from: string;
+	to: string;
+	supplies: string;
+	expenses: string;
+	upcoming: string;
+	status: 'required' | 'expected' | 'voluntary' | 'deregistration_due' | null;
+	since?: string;
+	apply_by?: string;
+};
+export type FilingsOverview = {
+	configured: boolean;
+	vat: FilingSummary[];
+	ct: FilingSummary[];
+	excise?: FilingSummary[];
+	notices: FilingNotice[];
+	registration?: Registration | null;
+};
+
+/** The FTA account (docs/TAX-FILING.md "FTA account"). */
+export type TaxKind = 'vat' | 'excise' | 'ct';
+export type Obligation = {
+	id: string;
+	kind: TaxKind;
+	period_start: string | null;
+	period_end: string;
+	disclosure_id: string | null;
+	due: string;
+	assessed: string;
+	penalties: string;
+	paid: string;
+	offset: string;
+	outstanding: string;
+	penalty_estimate: string | null;
+	settled_on: string | null;
+	state: 'paid' | 'unpaid' | 'overdue';
+};
+export type CreditLot = {
+	id: string;
+	kind: TaxKind;
+	source: 'return' | 'disclosure' | 'opening' | 'overpayment';
+	period_start: string | null;
+	origin_end: string;
+	amount: string;
+	offset: string;
+	refunded: string;
+	remaining: string;
+	lapsed: string;
+	expires_on: string;
+	state: 'available' | 'expiring' | 'lapsed' | 'used';
+};
+export type TaxRefund = {
+	id: string;
+	kind: TaxKind;
+	amount: string;
+	submitted_on: string;
+	reference: string | null;
+	decided_on: string | null;
+	approved: string | null;
+	paid: string;
+	paid_on: string | null;
+	status: 'submitted' | 'decided' | 'paid';
+};
+export type TaxEntry = {
+	id: string;
+	kind: TaxKind;
+	period_start: string | null;
+	disclosure_id: string | null;
+	entry: string;
+	amount: string;
+	on_date: string;
+	reference: string | null;
+	refund_id: string | null;
+	bank_tx_id: string | null;
+};
+export type TaxAccount = {
+	obligations: Obligation[];
+	lots: CreditLot[];
+	refunds: TaxRefund[];
+	entries: TaxEntry[];
+	available: Record<TaxKind, string>;
+	outstanding: Record<TaxKind, string>;
+};
+
+/** A voluntary disclosure (B095). */
+export type DisclosureRow = { box: string; amount: string; vat: string; note: string };
+export type Disclosure = {
+	id: string;
+	kind: TaxKind;
+	period_start: string;
+	period_end: string;
+	return_due: string;
+	status: 'draft' | 'approved' | 'submitted';
+	aware_on: string;
+	deadline: string;
+	submitted_on: string | null;
+	payment_due: string | null;
+	rows: DisclosureRow[];
+	reason: string;
+	audit_notified: boolean;
+	notes: string | null;
+	book_to: string | null;
+	reference: string | null;
+	approved: { by: string; at: string } | null;
+	before: Record<string, unknown>;
+	after: Record<string, unknown>;
+	difference: string;
+	route: 'required' | 'optional' | 'next_return';
+	penalty: { months: number; audit: boolean; amount: string };
+	outstanding: string | null;
+	paid: boolean;
+};
+
+/** The period-close checklist (B101). */
+export type CloseCheck = { key: string; count: number; ok: boolean; blocking: boolean; href: string };
+export type CloseTask = { id?: string; title: string; assignee: string | null; status: 'open' | 'done'; note?: string | null; done_by?: string | null; done_at?: string | null };
+export type CloseChecklist = {
+	period_start: string;
+	period_end: string;
+	closed: boolean;
+	books_closed_until: string | null;
+	checks: CloseCheck[];
+	tasks: CloseTask[];
+	ready: boolean;
+	signed: { by: string; at: string; override_reason: string | null } | null;
+};
 
 /** `reason`: an item a data check adds (the adviser's decision), confirmed with the reason as its note. */
 export type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string; reason?: boolean };
@@ -922,6 +1053,13 @@ export type Filing = {
 	/** VAT, live: input tax of purchases not verified as FTA Decision 13/2026 asks (check `input_tax_supplier_unverified`). */
 	unverified_input_tax?: string | null;
 	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: 'manual' | 'integrator'; message?: string };
+	/** CT: errors of earlier Tax Periods corrected in this return (fields 9.5.1-9.5.4). */
+	ct_errors?: { period: string; increase: string; description: string }[];
+	/** A filed Corporate Tax return while the books are open to its period's end: the day to close them to. */
+	offer_close_books?: string | null;
+	/** VAT: input tax deferred until verified (out of box 9 here), and released here. */
+	deferred_input_tax?: string | null;
+	released_input_tax?: string | null;
 	vat?: {
 		emirate: string;
 		boxes: VatBox[];

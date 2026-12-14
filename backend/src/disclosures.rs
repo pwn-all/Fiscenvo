@@ -1,0 +1,854 @@
+//! Voluntary disclosures (docs/TAX-FILING.md "Voluntary disclosures"): the correction of a filed VAT, Excise or
+//! Corporate Tax return, prepared from its approved figures (or the last disclosure's), approved, and recorded as
+//! submitted on EmaraTax with the FTA's reference. Filing stays manual: there is no EmaraTax API.
+//!
+//! - Above AED 10,000 of tax difference for one return, the error goes to the FTA by disclosure within 20 Business Days
+//!   of the day it was found (Executive Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended by
+//!   17/2026, Art. 10(1)); errors with no difference in tax but supplies moved between emirates, or zero-rated or
+//!   exempt supplies misreported, too (FTA Decision 8/2024).
+//! - The penalty: 1% of the Tax Difference for each month or part of a month from the day after the return's due date
+//!   to the disclosure; 15% more when made after the FTA notified a tax audit (Cabinet Decision 40/2017 Table 1 items
+//!   11-12 as amended by Cabinet Decision 129/2025; Corporate Tax: Cabinet Decision 75/2023). The tax is due 20
+//!   Business Days after the submission, then 14% a year (item 9(2)(a); `tax_account`).
+//! - Submitting books the tax difference against the account the disclosure names (none: the books already hold it)
+//!   and the penalty on 7370 Tax penalties (`ledger::acct::TAX_PENALTIES`, added back for Corporate Tax), and puts the
+//!   tax in the FTA account. A submitted disclosure is final; a second one for the same return starts from its figures.
+//! - Later VAT and Excise returns refuse a correction of a box a disclosure already corrected (`already_disclosed`),
+//!   and the FTA Audit File lists the disclosure's rows (`OA`/`IA`) on the day it was submitted.
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::filings::{self, Correction};
+use crate::ledger::{self, PostLine, Posting};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "disclosures.data",
+    aad: "disclosures",
+    select: "SELECT id, data FROM disclosures WHERE company_id = $1",
+    update: "UPDATE disclosures SET data = $2, updated_at = now() WHERE id = $1",
+}];
+
+/// Above this tax difference for one return, a disclosure is required (Art. 10(1)); `filings::CORRECTION_LIMIT` too.
+const LIMIT: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
+/// VAT boxes a disclosure corrects (the totals 8, 11-14 follow from them).
+const VAT_BOXES: [&str; 15] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "2", "3", "4", "5", "6", "7", "9", "10"];
+const EXCISE_BOXES: [&str; 6] = ["1", "2", "3", "4", "5", "7"];
+
+/// One box corrected: what it adds to the box's amount (VAT: net; Excise: value; CT: taxable income) and its tax.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Row {
+    #[serde(rename = "box")]
+    pub box_id: String,
+    pub amount: Decimal,
+    pub vat: Decimal,
+    pub note: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Data {
+    pub rows: Vec<Row>,
+    /// Why the return was wrong.
+    pub reason: String,
+    /// Made after the FTA notified a tax audit (Table 1 item 12).
+    pub audit_notified: bool,
+    pub notes: Option<String>,
+    /// The account the tax difference is booked against on submission (an expense or asset of the chart); `None`: the
+    /// books already hold it (a return filed with the approved figures although the books changed).
+    pub book_to: Option<String>,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<String>,
+    pub submitted_by: Option<String>,
+    /// The FTA's reference of the submission.
+    pub reference: Option<String>,
+    /// The figures as submitted: what a later disclosure starts from and the ledger books.
+    pub figures: Option<Value>,
+}
+
+pub struct Stored {
+    pub id: Uuid,
+    pub kind: String,
+    pub period_start: Date,
+    pub status: String,
+    pub aware_on: Date,
+    pub submitted_on: Option<Date>,
+    pub data: Data,
+    pub created_at: OffsetDateTime,
+}
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
+    let id: Uuid = r.get("id");
+    Ok(Stored {
+        id,
+        kind: r.get("kind"),
+        period_start: r.get("period_start"),
+        status: r.get("status"),
+        aware_on: r.get("aware_on"),
+        submitted_on: r.get("submitted_on"),
+        data: open_doc(&ctx.dek, "disclosures", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        created_at: r.get("created_at"),
+    })
+}
+
+const COLUMNS: &str = "id, kind, period_start, status, aware_on, submitted_on, data, created_at";
+
+/// The company's disclosures, oldest first.
+pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM disclosures WHERE company_id = $1 ORDER BY coalesce(submitted_on, aware_on), created_at, id"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r)).collect()
+}
+
+async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM disclosures WHERE id = $1 AND company_id = $2"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// Boxes of `kind`'s return that submitted disclosures of the return starting `start` corrected: a later return may
+/// not correct them again (`filings::update`).
+pub async fn disclosed_boxes(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, String)>> {
+    Ok(load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|d| d.kind == kind && d.status == "submitted")
+        .flat_map(|d| d.data.rows.into_iter().map(move |r| (d.period_start, r.box_id)))
+        .collect())
+}
+
+/// Submitted `kind` disclosures in `[from, to]` as corrections reported on their submission day: the VAT FTA Audit
+/// File's `OA`/`IA` rows (`filings::vat_snapshot`; boxes 2 and 7 have none) and the Excise one's (`faf::build_excise`).
+pub async fn submitted_corrections(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<(Date, Correction)>> {
+    let mut out = Vec::new();
+    for d in load_all(st, ctx).await?.into_iter().filter(|d| d.kind == kind && d.status == "submitted") {
+        let Some(on) = d.submitted_on.filter(|on| from <= *on && *on <= to) else { continue };
+        let reference = d.data.reference.clone().unwrap_or_default();
+        out.extend(d.data.rows.iter().filter(|r| kind != "vat" || (r.box_id != "2" && r.box_id != "7")).map(|r| {
+            (
+                on,
+                Correction {
+                    period: d.period_start.to_string(),
+                    box_id: r.box_id.clone(),
+                    amount: r.amount,
+                    vat: r.vat,
+                    note: format!("Voluntary disclosure {reference}"),
+                    found_on: Some(d.aware_on.to_string()),
+                },
+            )
+        }));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Figures
+// ---------------------------------------------------------------------------
+
+fn num(v: &Value) -> Decimal {
+    match v {
+        Value::String(s) => s.parse().unwrap_or_default(),
+        Value::Number(n) => n.to_string().parse().unwrap_or_default(),
+        _ => Decimal::ZERO,
+    }
+}
+
+/// `figures` (a return's approved figures, or a disclosure's) with `rows` added: the boxes, the totals and the payable.
+pub fn corrected(kind: &str, figures: &Value, rows: &[Row]) -> Value {
+    let mut out = figures.clone();
+    match kind {
+        "vat" => {
+            let mut boxes: BTreeMap<String, (Decimal, Decimal, Decimal)> = BTreeMap::new();
+            for b in figures["boxes"].as_array().into_iter().flatten() {
+                let id = b["box"].as_str().unwrap_or_default().to_string();
+                boxes.insert(id, (num(&b["amount"]), num(&b["vat"]), num(&b["adjustment"])));
+            }
+            for r in rows {
+                let e = boxes.entry(r.box_id.clone()).or_default();
+                (e.0, e.1) = (e.0 + r.amount, e.1 + r.vat);
+            }
+            let at = |b: &BTreeMap<String, (Decimal, Decimal, Decimal)>, k: &str| b.get(k).copied().unwrap_or_default();
+            let outputs = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "2", "3", "4", "5", "6", "7"];
+            let (a8, v8) = outputs
+                .iter()
+                .fold((Decimal::ZERO, Decimal::ZERO), |(a, v), k| (a + at(&boxes, k).0, v + at(&boxes, k).1));
+            let adj8: Decimal = outputs[..7].iter().map(|k| at(&boxes, k).2).sum();
+            let (b9, b10) = (at(&boxes, "9"), at(&boxes, "10"));
+            let (a11, v11, adj11) = (b9.0 + b10.0, b9.1 + b10.1, b9.2 + b10.2);
+            let (due, recoverable) = (v8 + adj8, v11 + adj11);
+            boxes.insert("8".into(), (a8, v8, adj8));
+            boxes.insert("11".into(), (a11, v11, adj11));
+            boxes.insert("12".into(), (Decimal::ZERO, due, Decimal::ZERO));
+            boxes.insert("13".into(), (Decimal::ZERO, recoverable, Decimal::ZERO));
+            boxes.insert("14".into(), (Decimal::ZERO, due - recoverable, Decimal::ZERO));
+            let get = |k: &str| at(&boxes, k);
+            let shown: Vec<Value> = figures["boxes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    let id = b["box"].as_str().unwrap_or_default();
+                    let (a, t, adj) = get(id);
+                    let mut x = b.clone();
+                    for (col, value) in [("amount", a), ("vat", t), ("adjustment", adj)] {
+                        if !x[col].is_null() {
+                            x[col] = json!(round2(value));
+                        }
+                    }
+                    x
+                })
+                .collect();
+            out["boxes"] = json!(shown);
+            out["payable"] = json!(round2(due - recoverable));
+        }
+        "excise" => {
+            let mut boxes: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+            for b in figures["boxes"].as_array().into_iter().flatten() {
+                boxes.insert(b["box"].as_str().unwrap_or_default().into(), (num(&b["value"]), num(&b["tax"])));
+            }
+            for r in rows {
+                let e = boxes.entry(r.box_id.clone()).or_default();
+                (e.0, e.1) = (e.0 + r.amount, e.1 + r.vat);
+            }
+            let at = |b: &BTreeMap<String, (Decimal, Decimal)>, k: &str| b.get(k).copied().unwrap_or_default();
+            let total = ["1", "2", "3", "4", "5"]
+                .iter()
+                .fold((Decimal::ZERO, Decimal::ZERO), |t, k| (t.0 + at(&boxes, k).0, t.1 + at(&boxes, k).1));
+            let payable = total.1 - at(&boxes, "7").1;
+            boxes.insert("6".into(), total);
+            boxes.insert("8".into(), (Decimal::ZERO, payable));
+            let get = |k: &str| at(&boxes, k);
+            let shown: Vec<Value> = figures["boxes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    let (value, tax) = get(b["box"].as_str().unwrap_or_default());
+                    let mut x = b.clone();
+                    (x["value"], x["tax"]) = (json!(round2(value)), json!(round2(tax)));
+                    x
+                })
+                .collect();
+            out["boxes"] = json!(shown);
+            out["payable"] = json!(round2(payable));
+        }
+        _ => {
+            // Corporate Tax: taxable income corrected, the tax by `corporate_tax::tax_impact` from the filed result.
+            let delta: Decimal = rows.iter().filter(|r| r.box_id == "taxable_income").map(|r| r.amount).sum();
+            let result: Option<crate::corporate_tax::Result> =
+                serde_json::from_value(figures["ct_result"].clone()).ok();
+            let impact = match &result {
+                Some(r) => crate::corporate_tax::tax_impact(r, delta),
+                None => round2(delta * crate::corporate_tax::RATE),
+            };
+            out["taxable_income"] = json!(round2(num(&figures["taxable_income"]) + delta));
+            out["tax_due"] = json!(round2(num(&figures["tax_due"]) + impact));
+            out["payable"] = json!(round2(num(&figures["payable"]) + impact));
+        }
+    }
+    out
+}
+
+/// How the law routes the difference (Art. 10(1); FTA Decision 8/2024): `required` above AED 10,000, or with no
+/// difference in tax but supplies moved between emirates or zero-rated or exempt supplies misreported; `optional` for a
+/// difference in the taxpayer's favour; `next_return` up to AED 10,000 (a later return may correct it).
+pub fn route(kind: &str, difference: Decimal, rows: &[Row]) -> &'static str {
+    let emirates: Vec<&Row> = rows.iter().filter(|r| r.box_id.starts_with('1') && r.box_id.len() == 2).collect();
+    let moved = kind == "vat"
+        && emirates.iter().any(|r| r.amount > Decimal::ZERO)
+        && emirates.iter().any(|r| r.amount < Decimal::ZERO);
+    let zero_or_exempt = kind == "vat" && rows.iter().any(|r| r.box_id == "4" || r.box_id == "5");
+    if difference > LIMIT || (difference.is_zero() && (moved || zero_or_exempt)) {
+        "required"
+    } else if difference < Decimal::ZERO {
+        "optional"
+    } else {
+        "next_return"
+    }
+}
+
+/// The penalty for disclosing a Tax Difference of `difference` (positive: tax understated) on a return due `due`, the
+/// disclosure made (or to be made) on `on`: 1% for each month or part from the day after the due date, and 15% more
+/// after an audit notice (Table 1 items 11-12).
+pub fn penalty(difference: Decimal, due: Date, on: Date, audit_notified: bool) -> (u32, Decimal) {
+    if difference <= Decimal::ZERO {
+        return (0, round2(Decimal::ZERO));
+    }
+    let months = due.next_day().map_or(0, |first| crate::tax_account::months_or_part(first, on));
+    let mut rate = Decimal::new(1, 2) * Decimal::from(months);
+    if audit_notified {
+        rate += Decimal::new(15, 2);
+    }
+    (months, round2(difference * rate))
+}
+
+/// The return's approved figures and due date, or the last submitted disclosure's figures before `id`.
+async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, Date, Date)> {
+    let (approved, period) = filings::filed_figures(st, ctx, &d.kind, d.period_start).await?;
+    let mut earlier = load_all(st, ctx).await?.into_iter().filter(|x| {
+        x.kind == d.kind
+            && x.period_start == d.period_start
+            && x.status == "submitted"
+            && x.id != d.id
+            && (d.status != "submitted" || (x.submitted_on, x.created_at) < (d.submitted_on, d.created_at))
+    });
+    let figures = earlier.next_back().and_then(|x| x.data.figures).unwrap_or(approved);
+    Ok((figures, period.due, period.end))
+}
+
+/// A disclosure as the API shows it: its figures before and after, the difference and how the law routes it, the
+/// deadline, the penalty, and the payment due once submitted.
+async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value> {
+    let (before, due, end) = base(st, ctx, d).await?;
+    let after = match (&d.data.figures, d.status.as_str()) {
+        (Some(f), "submitted") => f.clone(),
+        _ => corrected(&d.kind, &before, &d.data.rows),
+    };
+    let difference = round2(num(&after["payable"]) - num(&before["payable"]));
+    let h = filings::holidays(&st.db, ctx.id).await?;
+    let on = d.submitted_on.unwrap_or_else(filings::today);
+    let (months, penalty) = penalty(difference, due, on, d.data.audit_notified);
+    let paid = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, filings::today())
+        .obligations
+        .into_iter()
+        .find(|o| o.disclosure_id == Some(d.id));
+    Ok(json!({
+        "id": d.id, "kind": d.kind, "period_start": d.period_start.to_string(), "period_end": end.to_string(),
+        "return_due": due.to_string(), "status": d.status, "aware_on": d.aware_on.to_string(),
+        "deadline": filings::business_days_after(&h, d.aware_on, 20).to_string(),
+        "submitted_on": d.submitted_on.map(|x| x.to_string()),
+        "payment_due": d.submitted_on.map(|x| filings::business_days_after(&h, x, 20).to_string()),
+        "rows": d.data.rows, "reason": d.data.reason, "audit_notified": d.data.audit_notified, "notes": d.data.notes,
+        "book_to": d.data.book_to, "reference": d.data.reference,
+        "approved": d.data.approved_by.as_ref().map(|by| json!({ "by": by, "at": d.data.approved_at })),
+        "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows),
+        "penalty": { "months": months, "rate_months": "0.01", "audit": d.data.audit_notified, "amount": penalty },
+        "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Ledger
+// ---------------------------------------------------------------------------
+
+/// The entries of submitted disclosures, on their submission day (source `disclosure`, left out of the VAT accounts'
+/// reconciliation as payments to the FTA are): the tax difference against `book_to`, the penalty on 7370.
+pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let all: Vec<Stored> = load_all(st, ctx).await?.into_iter().filter(|d| d.status == "submitted").collect();
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let penalties =
+        ledger::role_code(&custom, ledger::acct::TAX_PENALTIES).unwrap_or_else(|| ledger::acct::TAX_PENALTIES.into());
+    let mut out = Vec::new();
+    for d in &all {
+        let (Some(on), Some(after)) = (d.submitted_on, d.data.figures.as_ref()) else { continue };
+        let (before, due, _) = base(st, ctx, d).await?;
+        let difference = round2(num(&after["payable"]) - num(&before["payable"]));
+        let payable = crate::tax_account::payable_account(&d.kind);
+        let mut lines = Vec::new();
+        if let Some(account) = d.data.book_to.as_deref().filter(|_| !difference.is_zero()) {
+            if difference > Decimal::ZERO {
+                lines.extend([PostLine::debit(account, difference), PostLine::credit(payable, difference)]);
+            } else {
+                lines.extend([PostLine::debit(payable, -difference), PostLine::credit(account, -difference)]);
+            }
+        }
+        let (_, penalty) = penalty(difference, due, on, d.data.audit_notified);
+        if penalty > Decimal::ZERO {
+            lines.extend([PostLine::debit(&penalties, penalty), PostLine::credit(payable, penalty)]);
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        out.push(Posting {
+            date: on,
+            source: "disclosure",
+            source_id: Some(d.id),
+            reference: d.data.reference.clone().unwrap_or_default(),
+            memo: format!("Voluntary disclosure of the {} return from {}", d.kind.to_uppercase(), d.period_start),
+            lines,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/disclosures", get(list_all))
+        .route("/api/companies/{cid}/filings/{kind}/{start}/disclosures", get(list_return).post(create))
+        .route("/api/companies/{cid}/disclosures/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/disclosures/{id}/approve", post(approve))
+        .route("/api/companies/{cid}/disclosures/{id}/submit", post(submit))
+        .route("/api/companies/{cid}/disclosures/{id}/export", get(export))
+}
+
+async fn list_all(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let mut out = Vec::new();
+    for d in load_all(&st, &ctx).await?.iter().rev() {
+        out.push(to_json(&st, &ctx, d).await?);
+    }
+    Ok(Json(json!(out)))
+}
+
+async fn list_return(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, start)): Path<(Uuid, String, String)>,
+) -> AppResult<Json<Value>> {
+    let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
+    let mut out = Vec::new();
+    for d in load_all(&st, &ctx).await?.iter().filter(|d| d.kind == kind && d.period_start == start).rev() {
+        out.push(to_json(&st, &ctx, d).await?);
+    }
+    Ok(Json(json!(out)))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let d = load_one(&st, &ctx, id).await?;
+    Ok(Json(to_json(&st, &ctx, &d).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DisclosureIn {
+    rows: Vec<Row>,
+    reason: String,
+    aware_on: String,
+    audit_notified: bool,
+    notes: Option<String>,
+    book_to: Option<String>,
+}
+
+/// Checks a disclosure's fields for a return of `kind`: `(aware_on, data)`.
+async fn checked(st: &AppState, ctx: &CompanyCtx, kind: &str, req: DisclosureIn) -> AppResult<(Date, Data)> {
+    let mut e = Errors::default();
+    let aware = v::parse_date(&req.aware_on);
+    match aware {
+        None => e.add("aware_on", "invalid_date"),
+        Some(d) if d > filings::today() => e.add("aware_on", "out_of_range"),
+        _ => {}
+    }
+    if req.rows.is_empty() {
+        e.add("rows", "required");
+    }
+    if req.rows.len() > 50 {
+        e.add("rows", "too_long");
+    }
+    let max = Decimal::from(1_000_000_000_000i64);
+    let boxes: &[&str] = match kind {
+        "vat" => &VAT_BOXES,
+        "excise" => &EXCISE_BOXES,
+        _ => &["taxable_income"],
+    };
+    for (i, r) in req.rows.iter().enumerate() {
+        let field = |n: &str| format!("rows.{i}.{n}");
+        if !boxes.contains(&r.box_id.as_str()) {
+            e.add(field("box"), "invalid");
+        }
+        e.decimal(&field("amount"), r.amount, -max, max, 2);
+        e.decimal(&field("vat"), r.vat, -max, max, 2);
+        // Zero-rated and exempt supplies carry no VAT; Corporate Tax rows correct taxable income only.
+        if ((kind == "vat" && (r.box_id == "4" || r.box_id == "5")) || kind == "ct") && !r.vat.is_zero() {
+            e.add(field("vat"), "out_of_range");
+        }
+        e.text(&field("note"), r.note.trim(), 0, 300);
+    }
+    e.text("reason", req.reason.trim(), 1, 2000);
+    e.opt_text("notes", &req.notes, 4000);
+    e.finish()?;
+    let book_to = req.book_to.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    if let Some(code) = &book_to {
+        let s = ledger::settings(st, ctx).await?;
+        let chart = ledger::full_chart(st, ctx, &s).await?;
+        let ok = chart.iter().any(|a| {
+            a.code == *code
+                && matches!(a.kind, ledger::AccountType::Expense | ledger::AccountType::Asset)
+                && !code.starts_with("10")
+                && *code != crate::tax_account::payable_account(kind)
+        });
+        if !ok {
+            return Err(AppError::field("book_to", "invalid"));
+        }
+    }
+    let rows = req
+        .rows
+        .into_iter()
+        .map(|r| Row { amount: round2(r.amount), vat: round2(r.vat), note: r.note.trim().into(), ..r })
+        .collect();
+    let data = Data {
+        rows,
+        reason: req.reason.trim().into(),
+        audit_notified: req.audit_notified,
+        notes: req.notes,
+        book_to,
+        ..Default::default()
+    };
+    Ok((aware.expect("validated"), data))
+}
+
+/// A disclosure of a filed return (accountants prepare, owners and admins approve and submit).
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, start)): Path<(Uuid, String, String)>,
+    Input(req): Input<DisclosureIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let start = v::parse_date(&start).ok_or_else(AppError::not_found)?;
+    filings::filed_figures(&st, &ctx, &kind, start).await?;
+    let (aware, data) = checked(&st, &ctx, &kind, req).await?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO disclosures (id, company_id, kind, period_start, status, aware_on, data, created_by) \
+         VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&kind)
+    .bind(start)
+    .bind(aware)
+    .bind(seal_doc(&ctx.dek, "disclosures", id, &data))
+    .bind(ctx.auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+    ctx.audit_tx(
+        &mut tx,
+        "disclosure.created",
+        json!({ "disclosure_id": id, "kind": kind, "period_start": start.to_string() }),
+    )
+    .await?;
+    tx.commit().await?;
+    let d = load_one(&st, &ctx, id).await?;
+    Ok((StatusCode::CREATED, Json(to_json(&st, &ctx, &d).await?)).into_response())
+}
+
+/// Writes `d`'s status, dates and data if it is still in status `from`.
+async fn save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Stored, from: &str) -> AppResult<()> {
+    let done = sqlx::query(
+        "UPDATE disclosures SET status = $3, aware_on = $4, submitted_on = $5, data = $6, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = $7",
+    )
+    .bind(d.id)
+    .bind(ctx.id)
+    .bind(&d.status)
+    .bind(d.aware_on)
+    .bind(d.submitted_on)
+    .bind(seal_doc(&ctx.dek, "disclosures", d.id, &d.data))
+    .bind(from)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if done == 0 {
+        return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
+    }
+    Ok(())
+}
+
+/// Changes a draft, or an approved disclosure, which goes back to draft.
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DisclosureIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut d = load_one(&st, &ctx, id).await?;
+    if d.status == "submitted" {
+        return Err(AppError::conflict("submitted", "A submitted disclosure cannot change: prepare another one"));
+    }
+    let (aware, data) = checked(&st, &ctx, &d.kind, req).await?;
+    let from = d.status.clone();
+    (d.aware_on, d.data, d.status) = (aware, data, "draft".into());
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &d, &from).await?;
+    ctx.audit_tx(&mut tx, "disclosure.updated", json!({ "disclosure_id": id })).await?;
+    tx.commit().await?;
+    Ok(Json(to_json(&st, &ctx, &d).await?))
+}
+
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let d = load_one(&st, &ctx, id).await?;
+    if d.status == "submitted" {
+        return Err(AppError::conflict("submitted", "A submitted disclosure is kept"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let gone = sqlx::query("DELETE FROM disclosures WHERE id = $1 AND company_id = $2 AND status <> 'submitted'")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if gone == 0 {
+        return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
+    }
+    ctx.audit_tx(&mut tx, "disclosure.deleted", json!({ "disclosure_id": id })).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut d = load_one(&st, &ctx, id).await?;
+    if d.status != "draft" {
+        return Err(AppError::conflict("conflict", "Only a draft is approved"));
+    }
+    (d.data.approved_by, d.data.approved_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    d.status = "approved".into();
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &d, "draft").await?;
+    ctx.audit_tx(&mut tx, "disclosure.approved", json!({ "disclosure_id": id })).await?;
+    tx.commit().await?;
+    Ok(Json(to_json(&st, &ctx, &d).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SubmitIn {
+    reference: String,
+    submitted_on: String,
+}
+
+/// Records the submission on EmaraTax: final from now on, booked on its day, and in the FTA account.
+async fn submit(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SubmitIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut d = load_one(&st, &ctx, id).await?;
+    if d.status != "approved" {
+        return Err(AppError::conflict("conflict", "Approve the disclosure first"));
+    }
+    let mut e = Errors::default();
+    e.text("reference", req.reference.trim(), 1, 60);
+    let on = v::parse_date(&req.submitted_on);
+    match on {
+        None => e.add("submitted_on", "invalid_date"),
+        Some(x) if x > filings::today() || x < d.aware_on => e.add("submitted_on", "out_of_range"),
+        _ => {}
+    }
+    e.finish()?;
+    let on = on.expect("validated");
+    // Its entries post on the submission day, which must be open.
+    filings::ensure_unlocked(&st.db, ctx.id, on).await?;
+    let (before, _, end) = base(&st, &ctx, &d).await?;
+    let after = corrected(&d.kind, &before, &d.data.rows);
+    let difference = round2(num(&after["payable"]) - num(&before["payable"]));
+    if difference.is_zero() && route(&d.kind, difference, &d.data.rows) != "required" {
+        return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
+    }
+    (d.data.figures, d.data.reference, d.data.submitted_by) =
+        (Some(after), Some(req.reference.trim().to_string()), Some(ctx.auth.name.clone()));
+    (d.status, d.submitted_on) = ("submitted".into(), Some(on));
+    let h = filings::holidays(&st.db, ctx.id).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &d, "approved").await?;
+    let mut entry = crate::tax_account::NewEntry::payment(&d.kind, Some(d.period_start), Some(d.id), difference, on);
+    (entry.entry, entry.due_on, entry.origin_end) =
+        ("assessed", Some(filings::business_days_after(&h, on, 20)), Some(end));
+    entry.reference = d.data.reference.clone();
+    crate::tax_account::insert(&mut tx, &ctx, &entry).await?;
+    ctx.audit_tx(
+        &mut tx,
+        "disclosure.submitted",
+        json!({ "disclosure_id": id, "kind": d.kind, "period_start": d.period_start.to_string() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(to_json(&st, &ctx, &d).await?))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+/// The disclosure as previously declared and new figures per box (the EmaraTax form's columns), with its reason,
+/// dates and penalty: sealed JSON, CSV, XLSX or PDF ("Check a return file" reads them).
+async fn export(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<Response> {
+    let d = load_one(&st, &ctx, id).await?;
+    let doc = to_json(&st, &ctx, &d).await?;
+    let format = q.format.as_deref().unwrap_or("json");
+    let key = crate::return_file::key(&st.db).await?;
+    let name = format!("VD-{}-{}-{}", d.kind.to_uppercase(), d.period_start, d.id.simple());
+    ctx.audit(&st.db, "disclosure.exported", json!({ "disclosure_id": id, "format": format })).await;
+    if format == "json" {
+        let profile = ctx.profile(&st.db).await?;
+        let mut out = doc.clone();
+        out["form"] = json!(format!("{}-VD", d.kind.to_uppercase()));
+        out["taxpayer"] = json!({ "legal_name": profile.legal_name, "trn": profile.trn });
+        out["generator"] = json!(crate::version::product());
+        let body = crate::return_file::json(&key, out).into_bytes();
+        return Ok(crate::io::download("application/json", format!("{name}.json"), body));
+    }
+    let (value, tax) = if d.kind == "excise" { ("value", "tax") } else { ("amount", "vat") };
+    let rows_of = |f: &Value| -> BTreeMap<String, (String, String)> {
+        let mut m = BTreeMap::new();
+        for b in f["boxes"].as_array().into_iter().flatten() {
+            let cell = |c: &str| match &b[c] {
+                Value::Null => String::new(),
+                x => x.as_str().map_or_else(|| x.to_string(), str::to_string),
+            };
+            m.insert(b["box"].as_str().unwrap_or_default().to_string(), (cell(value), cell(tax)));
+        }
+        m
+    };
+    let (before, after) = (rows_of(&doc["before"]), rows_of(&doc["after"]));
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for b in doc["before"]["boxes"].as_array().into_iter().flatten() {
+        let k = b["box"].as_str().unwrap_or_default();
+        let (b0, b1) = before.get(k).cloned().unwrap_or_default();
+        let (a0, a1) = after.get(k).cloned().unwrap_or_default();
+        rows.push(vec![k.into(), b0, b1, a0, a1]);
+    }
+    if d.kind == "ct" {
+        for k in ["taxable_income", "tax_due", "payable"] {
+            let cell = |f: &Value| f[k].as_str().unwrap_or_default().to_string();
+            rows.push(vec![k.into(), cell(&doc["before"]), String::new(), cell(&doc["after"]), String::new()]);
+        }
+    }
+    let header = ["Box", "Previously declared", "Tax previously declared", "Corrected", "Tax corrected"]
+        .map(String::from)
+        .to_vec();
+    let text = |k: &str| doc[k].as_str().unwrap_or_default().to_string();
+    let notes = vec![
+        format!(
+            "{} return {} – {} · status {}",
+            d.kind.to_uppercase(),
+            text("period_start"),
+            text("period_end"),
+            d.status
+        ),
+        format!("Error found on {} · disclose by {} · reason: {}", text("aware_on"), text("deadline"), d.data.reason),
+        format!(
+            "Tax difference AED {} · penalty estimate AED {}",
+            doc["difference"].as_str().unwrap_or("0"),
+            doc["penalty"]["amount"].as_str().unwrap_or("0")
+        ),
+    ];
+    crate::return_file::table(&key, format, &name, "Voluntary disclosure", notes, header, rows).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn penalty_is_one_percent_a_month_or_part() {
+        // 10,001 against a return due 28 April 2026, disclosed 1 July: three months, 300.03.
+        assert_eq!(penalty(d("10001"), date!(2026 - 04 - 28), date!(2026 - 07 - 01), false), (3, d("300.03")));
+        // 12,000 disclosed 20 August: four months, 480; after an audit notice 1,800 more.
+        assert_eq!(penalty(d("12000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), false), (4, d("480.00")));
+        assert_eq!(penalty(d("12000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), true), (4, d("2280.00")));
+        // In the taxpayer's favour: none.
+        assert_eq!(penalty(d("-5000"), date!(2026 - 04 - 28), date!(2026 - 08 - 20), true).1, d("0.00"));
+    }
+
+    #[test]
+    fn the_law_routes_the_difference() {
+        let row = |b: &str, amount: &str| Row { box_id: b.into(), amount: d(amount), ..Default::default() };
+        assert_eq!(route("vat", d("10000.01"), &[row("1b", "1")]), "required");
+        assert_eq!(route("vat", d("10000.00"), &[row("1b", "1")]), "next_return");
+        assert_eq!(route("vat", d("-20000"), &[row("9", "1")]), "optional");
+        assert_eq!(
+            route("vat", Decimal::ZERO, &[row("1b", "-5"), row("1a", "5")]),
+            "required",
+            "moved between emirates"
+        );
+        assert_eq!(route("vat", Decimal::ZERO, &[row("4", "100")]), "required", "zero-rated misreported");
+    }
+
+    #[test]
+    fn corrected_figures_recompute_the_totals() {
+        let filed = json!({ "payable": "2500.00", "boxes": [
+            { "box": "1b", "amount": "50000.00", "vat": "2500.00", "adjustment": "0.00" },
+            { "box": "4", "amount": "0.00", "vat": null, "adjustment": null },
+            { "box": "8", "amount": "50000.00", "vat": "2500.00", "adjustment": "0.00" },
+            { "box": "9", "amount": "0.00", "vat": "0.00", "adjustment": "0.00" },
+            { "box": "14", "amount": null, "vat": "2500.00", "adjustment": null },
+        ]});
+        let rows = [Row { box_id: "1b".into(), amount: d("240000"), vat: d("12000"), ..Default::default() }];
+        let after = corrected("vat", &filed, &rows);
+        assert_eq!(after["payable"], "14500.00");
+        let b = |x: &str| after["boxes"].as_array().unwrap().iter().find(|r| r["box"] == x).unwrap().clone();
+        assert_eq!(
+            (b("1b")["vat"].as_str(), b("8")["vat"].as_str(), b("14")["vat"].as_str()),
+            (Some("14500.00"), Some("14500.00"), Some("14500.00"))
+        );
+        assert!(b("4")["vat"].is_null(), "no VAT column on zero-rated supplies");
+        // Excise: box 1 up 2,000, the payable follows.
+        let ex = json!({ "payable": "500.00", "boxes": [{ "box": "1", "value": "1000.00", "tax": "500.00" },
+            { "box": "6", "value": "1000.00", "tax": "500.00" }, { "box": "7", "value": "0.00", "tax": "0.00" },
+            { "box": "8", "value": "0.00", "tax": "500.00" }]});
+        let after = corrected(
+            "excise",
+            &ex,
+            &[Row { box_id: "1".into(), amount: d("4000"), vat: d("2000"), ..Default::default() }],
+        );
+        assert_eq!(after["payable"], "2500.00");
+    }
+}

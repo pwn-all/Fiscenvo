@@ -190,8 +190,32 @@ An Exempt Person (CT Law Art. 4) is ticked in the CT profile, with its exemption
   `ct_exemption_pending`. A date inside a Tax Period is flagged (`ct_exemption_mid_period`): the app cannot split
   the period, your adviser does.
 - Categories (f) to (i) apply to the FTA within 90 Business Days after the end of the Tax Period in which the
-  conditions were met (FTAD15 Art. 2-3); the reminder for that deadline is not built yet.
+  conditions were met (FTAD15 Art. 2-3): until the profile records the day it applied, the Tax page and the bell show
+  `ct_exemption_apply_by` with that date (official holidays skipped), the return of the period has the check of the
+  same name, and owners and admins get one email ([TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 - An Exempt Person cannot join a Tax Group (Art. 40(1)(e)): unchanged.
+
+## Errors of earlier periods
+
+An error of an earlier Tax Period whose tax impact is AED 10,000 or less is corrected in the next return (Executive
+Regulation of the Tax Procedures Law, Cabinet Decision 74/2023 as amended, Art. 10(1)(b); FTA guide CTGTXR1 §9.5,
+fields 9.5.1-9.5.4). The return's **errors of earlier Tax Periods** (`ct_errors` on `PUT /filings/ct/:start`) are rows
+`{ period, increase, description }`: the first day of an earlier Tax Period, the increase in Taxable Income and what
+was wrong. Their total is added back (`add_backs.prior_period_errors`) and the return shows each period with its
+`tax_impact`: the earlier period's filed result taxed again with the increase, 9% on what it moves above the zero-rate
+band (nothing under Small Business Relief; 9% of the whole increase when that period was not filed here). Above AED
+10,000 of impact for one period the check `ct_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
+disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. A 2025 period taxed on 1,000,000: +100,000 has an
+impact of 9,000 (this return), +120,000 of 10,800 (a disclosure). Losses carried forward are not applied again to
+the increase (the impact shown is the larger one).
+
+## Filing
+
+Marking a Corporate Tax return filed locks nothing by itself; its tax goes into the [FTA
+account](TAX-FILING.md#fta-account), due nine months after the period. While the books are open to the period's end
+the filed return offers *Close the books to <period end>* (`offer_close_books`): the existing close-the-books date,
+so an expense of the year answers `409 period_locked` afterwards and adjustments go into an open period. VAT quarters
+reaching past the year keep their own lock.
 
 ## Tax Groups
 

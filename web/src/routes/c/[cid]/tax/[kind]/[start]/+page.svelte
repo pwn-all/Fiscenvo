@@ -14,6 +14,8 @@
 	import VatCorrections from '#lib/components/VatCorrections.svelte';
 	import VatBoxEntries from '#lib/components/VatBoxEntries.svelte';
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
+	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
+	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -47,6 +49,7 @@
 	let adj = $state<Record<string, string>>({});
 	let adjErrors = $state<Record<string, string>>({});
 	let corrections = $state<VatCorrection[]>([]);
+	let ctErrors = $state<{ period: string; increase: string; description: string }[]>([]);
 	let corrErrors = $state<Record<string, string>>({});
 	let notes = $state('');
 	let sbr = $state(false);
@@ -93,6 +96,7 @@
 			: { amount: legacy7 ? '0' : '', vat: legacy7 ?? '', reference: '', note: '' };
 		box7Dirty = false;
 		corrections = (next.corrections ?? []).map((c) => ({ ...c }));
+		ctErrors = (next.ct_errors ?? []).map((x) => ({ ...x }));
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
 		if (next.ct)
@@ -176,7 +180,9 @@
 		if (kind === 'ct') {
 			body.sbr_elected = sbr;
 			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
+			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: x.increase.trim() || '0', description: x.description.trim() }));
 		}
+		if (kind === 'excise') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
 		if (kind === 'vat') {
 			body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
@@ -194,7 +200,7 @@
 			toast(t('common.saved'));
 		} catch (e) {
 			const fields = fieldErrors(e);
-			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7)/.test(k)));
+			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7|ct_errors)/.test(k)));
 			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
 			toastError(e);
 		} finally {
@@ -318,6 +324,7 @@
 				</div>
 			{/if}
 			{#if f.filing?.message}<div class="alert">{f.filing.message}</div>{/if}
+			{#if f.status === 'filed'}<FilingSettlement {cid} {kind} {start} {f} onchange={() => get<Filing>(base).then(apply, () => {})} />{/if}
 
 			{#if f.vat}
 				<section class="card stack">
@@ -436,14 +443,17 @@
 							</table>
 						</div>
 					{/if}
+					{#if f.deferred_input_tax || f.released_input_tax}
+						<p class="small">{t('def.line', { deferred: money(f.deferred_input_tax ?? '0'), released: money(f.released_input_tax ?? '0') })}</p>
+					{/if}
 					{#if Number(f.vat.input_vat.cash_blocked_vat)}
 						<p class="small">{t('ivat.cash_blocked', { amount: money(f.vat.input_vat.cash_blocked_vat) })} <a href="/c/{cid}/reports/cash">{t('cash.title')}</a></p>
 					{/if}
 				</section>
 			{/if}
 
-			{#if kind === 'vat' && (editable || corrections.length)}
-				<VatCorrections bind:corrections errors={corrErrors} {editable} />
+			{#if (kind === 'vat' || kind === 'excise') && (editable || corrections.length)}
+				<VatCorrections bind:corrections errors={corrErrors} {editable} excise={kind === 'excise'} />
 			{/if}
 
 			{#if f.excise}
@@ -454,6 +464,9 @@
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
 				{#if f.ct.qfzp}
 					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:conditions={ctIn.qfzp_conditions} onanswer={save} />
+				{/if}
+				{#if editable || ctErrors.length}
+					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />
 				{/if}
 			{/if}
 

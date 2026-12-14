@@ -17,9 +17,10 @@
 	import History from '#lib/components/History.svelte';
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
 	import CustomReports from '#lib/components/CustomReports.svelte';
+	import CloseChecklist from '#lib/components/ledger/CloseChecklist.svelte';
 
-	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'leases' | 'settings';
-	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'leases', 'settings'];
+	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'leases' | 'close' | 'settings';
+	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'leases', 'close', 'settings'];
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'reports');
 	let settings = $state<LedgerSettings | null>(null);
@@ -68,6 +69,8 @@
 		<CustomReports {cid} />
 	{:else if tab === 'budgets'}
 		<Budgets {cid} {accounts} basis={settings.basis} />
+	{:else if tab === 'close'}
+		<CloseChecklist {cid} onchange={() => load(cid)} />
 	{:else if tab === 'journal'}
 		<Journal {cid} {accounts} />
 	{:else if tab === 'accounts' || tab === 'settings'}

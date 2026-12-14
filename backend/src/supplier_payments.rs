@@ -1745,6 +1745,7 @@ mod tests {
             imported: None,
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
+            deferral: None,
         };
         assert_eq!(owed(&bill(Some("2026-12-20"), &[])), Some(Some("2026-12-20".into())));
         assert_eq!(owed(&bill(Some("2026-12-10"), &[])), Some(Some("2026-12-10".into())), "overdue: still owed");

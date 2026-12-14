@@ -44,7 +44,7 @@ async fn setup_checklist() {
     let fresh = owner.ok("GET", &url, None).await;
     assert_eq!(fresh["dismissed"], false);
     let steps = fresh["steps"].as_object().unwrap();
-    assert_eq!(steps.len(), 11);
+    assert_eq!(steps.len(), 12);
     assert!(steps.values().all(|s| s == "todo"), "{fresh}");
 
     // Marks: skipped, done, back to do.
@@ -83,8 +83,10 @@ async fn setup_checklist() {
         .await;
     let mut accountant = Browser::new(&app);
     join(&mut owner, &base, &format!("acc-{run}@falcon.ae"), "accountant", &mut accountant).await;
+    // Corrections by adjusting entries only (B100): done once the ledger setting is on.
+    owner.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
     let v = owner.ok("GET", &url, None).await;
-    for step in ["einvoicing", "crm", "team", "messengers"] {
+    for step in ["einvoicing", "crm", "team", "messengers", "corrections"] {
         assert_eq!(state(&v, step), "done", "{step}: {v}");
     }
     assert_eq!((state(&v, "email"), state(&v, "ai")), ("skipped".into(), "todo".into()));

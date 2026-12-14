@@ -284,6 +284,50 @@ pub fn reminder(kind: &str, stage: &str, start: &str, end: &str, due: &str, link
     (format!("{subject} / {ar}"), format!("{lead_en}\n{link}\n\n{lead_ar}\n{link}{FOOTER}"))
 }
 
+/// A filed return or a disclosure still unpaid after its due date (`tax_account::send_reminders`).
+pub fn tax_unpaid(
+    kind: &str,
+    period_end: time::Date,
+    due: time::Date,
+    outstanding: rust_decimal::Decimal,
+) -> (String, String) {
+    let (en, ar) = kind_label(kind);
+    (
+        format!("UNPAID: {en} for the period ending {period_end} / غير مدفوع"),
+        format!(
+            "AED {outstanding} of the {en} for the period ending {period_end} was due on {due} and is not paid. Late payment \
+             is charged at 14% a year, monthly. Record the payment in the FTA account once made.\n\n\
+             لم يُدفع مبلغ {outstanding} درهم من {ar} للفترة المنتهية في {period_end}، وكان مستحقًا في {due}. يُحتسب على التأخير \
+             14% سنويًا شهريًا. سجّل الدفعة في حساب الهيئة بعد سدادها."
+        ),
+    )
+}
+
+/// A credit (excess recoverable tax) that lapses soon (Decree-Law 8/2017 Art. 74(3)).
+pub fn credit_lapses(
+    kind: &str,
+    origin_end: time::Date,
+    expires: time::Date,
+    remaining: rust_decimal::Decimal,
+) -> (String, String) {
+    let (en, ar) = kind_label(kind);
+    (
+        format!("Tax credit lapses on {expires} / رصيد ضريبي ينتهي"),
+        format!(
+            "AED {remaining} of credit from the {en} for the period ending {period} can be refunded or used until {expires}; \
+             after that day the right to it lapses. Apply for a refund on EmaraTax before then.\n\n\
+             يمكن استرداد أو استخدام رصيد بقيمة {remaining} درهم من {ar} للفترة المنتهية في {period} حتى {expires}، ويسقط الحق \
+             فيه بعد ذلك. قدّم طلب الاسترداد عبر EmaraTax قبل ذلك التاريخ.",
+            period = origin_end
+        ),
+    )
+}
+
+/// One notice, in English and Arabic, with its link: the subject and the body.
+pub fn notice(subject: &str, en: &str, ar: &str, link: &str) -> (String, String) {
+    (subject.to_string(), format!("{en}\n{link}\n\n{ar}\n{link}{FOOTER}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::check_instance_url as check;

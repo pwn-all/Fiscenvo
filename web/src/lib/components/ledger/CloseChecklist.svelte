@@ -1,0 +1,187 @@
+<script lang="ts">
+	// Accounting → Close (docs/LEDGER.md "Closing a period"): the checks of the period, own tasks, and closing the books to
+	// its last day. A failing check or an open task leaves closing to an owner, with the reason.
+	import { untrack } from 'svelte';
+	import { ApiError, get, post, put } from '#lib/api.ts';
+	import { canWrite, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, dateTime, today } from '#lib/format.ts';
+	import type { CloseChecklist, CloseTask } from '#lib/types.ts';
+	import Field from '../Field.svelte';
+	import Icon from '../Icon.svelte';
+
+	let { cid, onchange }: { cid: string; onchange: () => void } = $props();
+	// The last day of the month before this one.
+	const lastMonthEnd = () => {
+		const d = new Date(today() + 'T00:00:00Z');
+		d.setUTCDate(0);
+		return d.toISOString().slice(0, 10);
+	};
+	let end = $state(lastMonthEnd());
+	let c = $state<CloseChecklist | null>(null);
+	let tasks = $state<CloseTask[]>([]);
+	let members = $state<{ user_id: string; name: string }[]>([]);
+	let busy = $state('');
+	let reason = $state('');
+	let needReason = $state(false);
+	let errors = $state<Record<string, string>>({});
+
+	async function load(day: string) {
+		try {
+			c = await get<CloseChecklist>(`/api/companies/${cid}/close/${day}`);
+			tasks = c.tasks.map((x) => ({ ...x }));
+			needReason = false;
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	$effect(() => {
+		const day = end;
+		untrack(() => /^\d{4}-\d{2}-\d{2}$/.test(day) && load(day));
+	});
+	$effect(() => {
+		untrack(async () => {
+			members = (await get<{ members: { user_id: string; name: string }[] }>(`/api/companies/${cid}/members`).catch(() => ({ members: [] }))).members;
+		});
+	});
+
+	async function saveTasks() {
+		busy = 'tasks';
+		errors = {};
+		try {
+			// "—" in the picker is an empty string: nobody, as the server reads it.
+			c = await put<CloseChecklist>(`/api/companies/${cid}/close/${end}`, { tasks: tasks.map((x) => ({ ...x, title: x.title.trim(), assignee: x.assignee || null })) });
+			tasks = c.tasks.map((x) => ({ ...x }));
+			toast(t('common.saved'));
+		} catch (e) {
+			errors = fieldErrors(e);
+			if (!Object.keys(errors).length) toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function close() {
+		busy = 'close';
+		errors = {};
+		try {
+			c = await post<CloseChecklist>(`/api/companies/${cid}/close/${end}/close`, needReason ? { reason } : {});
+			toast(t('cl.closed', { date: date(end) }));
+			onchange();
+		} catch (e) {
+			if (e instanceof ApiError && e.error === 'close_checks_failed' && isOwner()) needReason = true;
+			errors = fieldErrors(e);
+			if (!Object.keys(errors).length) toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+	const blocking = $derived(c?.checks.filter((x) => x.blocking) ?? []);
+	const review = $derived(c?.checks.filter((x) => !x.blocking) ?? []);
+</script>
+
+<div class="stack">
+<section class="card stack">
+	<div class="stack tight">
+		<h2>{t('cl.title')}</h2>
+		<p class="small muted">{t('cl.hint')}</p>
+	</div>
+	<div class="grid c2">
+		<Field id="cl-end" label={t('cl.period_end')} type="date" bind:value={end} hint={c ? t('cl.covers', { from: date(c.period_start), to: date(c.period_end) }) : undefined} />
+	</div>
+	{#if c?.closed}<div class="alert ok" role="status"><Icon name="lock" size={16} /> {t('cl.closed', { date: date(c.books_closed_until ?? end) })}</div>{/if}
+	{#if c?.signed}<p class="small muted">{t('cl.signed', { name: c.signed.by, date: dateTime(c.signed.at) })}{c.signed.override_reason ? ` · ${c.signed.override_reason}` : ''}</p>{/if}
+</section>
+
+{#if !c}
+	<div class="skeleton" style="height: 200px"></div>
+{:else}
+	{#each [{ title: t('cl.blocking'), list: blocking }, { title: t('cl.review'), list: review }] as group (group.title)}
+		<section class="card flush">
+			<div class="card-title pad"><h2>{group.title}</h2></div>
+			<ul class="list">
+				{#each group.list as x (x.key)}
+					<li class="list-item row between check">
+						<span class="row tight-gap grow">
+							<span class="mark" class:ok={x.ok} class:bad={!x.ok && x.blocking} aria-hidden="true"><Icon name={x.ok ? 'check' : 'alert'} size={16} /></span>
+							<span>{tc('cl.chk', x.key)}</span>
+						</span>
+						{#if !x.ok}<span class="badge {x.blocking ? 'danger' : 'warn'}">{x.count}</span><a class="btn sm" href={x.href}>{t('cl.view')}</a>{/if}
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/each}
+
+	<section class="card stack">
+		<h2>{t('cl.tasks')}</h2>
+		{#each tasks as task, i (i)}
+			<div class="grid c3 task">
+				<Field id="cl-task-{i}" label={t('cl.task')} bind:value={task.title} maxlength={200} readonly={!canWrite()} error={errors[`tasks.${i}.title`]} />
+				<Field id="cl-who-{i}" label={t('cl.assignee')} bind:value={task.assignee} options={[{ value: '', label: '—' }, ...members.map((m) => ({ value: m.user_id, label: m.name }))]} disabled={!canWrite()} />
+				<label class="check done"><input type="checkbox" checked={task.status === 'done'} disabled={!canWrite()} onchange={(e) => (task.status = e.currentTarget.checked ? 'done' : 'open')} /><span>{t('cl.done')}{task.done_by ? ` · ${task.done_by}` : ''}</span></label>
+			</div>
+		{/each}
+		{#if canWrite()}
+			<div class="row wrap">
+				<button class="btn" onclick={() => (tasks = [...tasks, { title: '', assignee: null, status: 'open' }])}><Icon name="plus" size={16} />{t('cl.add_task')}</button>
+				<button class="btn" onclick={saveTasks} disabled={!!busy}>{busy === 'tasks' ? t('common.loading') : t('cl.save')}</button>
+			</div>
+		{/if}
+	</section>
+
+	{#if isAdmin() && !c.closed}
+		<section class="card stack">
+			{#if needReason}
+				<Field id="cl-reason" label={t('cl.reason')} type="textarea" rows={2} bind:value={reason} maxlength={500} error={errors.reason} />
+			{/if}
+			<div class="row end">
+				<button class="btn primary" onclick={close} disabled={!!busy || end > today()}>
+					<Icon name="lock" size={18} />{busy === 'close' ? t('common.loading') : needReason ? t('cl.override') : t('cl.close')}
+				</button>
+			</div>
+		</section>
+	{/if}
+{/if}
+</div>
+
+<style>
+	.pad {
+		padding: var(--s2) var(--s2) 0;
+		margin-block-end: var(--s1);
+	}
+	@media (min-width: 640px) {
+		.pad {
+			padding: var(--s3) var(--s3) 0;
+		}
+	}
+	.check {
+		gap: var(--s2);
+	}
+	.tight-gap {
+		gap: 8px;
+		align-items: center;
+	}
+	.mark {
+		display: inline-flex;
+		color: var(--warn);
+	}
+	.mark.ok {
+		color: var(--ok);
+	}
+	.mark.bad {
+		color: var(--danger);
+	}
+	.task {
+		align-items: end;
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.done {
+		padding-block-end: 10px;
+	}
+	.wrap {
+		flex-wrap: wrap;
+		gap: var(--s1);
+	}
+</style>

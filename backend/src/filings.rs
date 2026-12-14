@@ -302,6 +302,22 @@ pub struct Correction {
     pub found_on: Option<String>,
 }
 
+/// Excise return boxes a correction of an earlier month can go in (B096): the tax due on imports, production and
+/// releases (1-4), stockpiling (5) and the deductible tax (7); the totals 6 and 8 follow.
+const EXCISE_CORRECTION_BOXES: [&str; 6] = ["1", "2", "3", "4", "5", "7"];
+
+/// An error of an earlier Tax Period with a tax impact of AED 10,000 or less, corrected in this Corporate Tax return
+/// (return fields 9.5.1-9.5.4, FTA guide CTGTXR1 §9.5; Executive Regulation of the Tax Procedures Law Art. 10(1)(b)):
+/// it raises this period's Taxable Income by `increase`. Above AED 10,000 of tax a voluntary disclosure corrects it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CtError {
+    /// First day of the earlier Tax Period.
+    pub period: String,
+    pub increase: Decimal,
+    pub description: String,
+}
+
 /// A box EmaraTax fills in itself, as the portal shows it: box 2 from the Tax Refunds for Tourists Scheme's operator,
 /// box 6 from customs (FTA VAT Returns User Guide, boxes 2 and 6).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -574,6 +590,121 @@ async fn einvoice_sources(
     Ok(EinvoiceSources { golive, linked, since })
 }
 
+// ---------------------------------------------------------------------------
+// Deferring unverified input VAT (B177)
+// ---------------------------------------------------------------------------
+
+/// What a filed VAT return's approved figures say of deferred input tax: the purchases it deferred and those it
+/// released, with the day (`figures["input_vat"]["changes"]`).
+#[derive(Default)]
+struct Deferred {
+    deferred: std::collections::HashSet<Uuid>,
+    released: std::collections::HashMap<Uuid, Date>,
+}
+
+/// The days a purchase's input tax (box 9) is out of the returns under "defer input VAT until verified" (FTA Decision
+/// 13/2026 Arts. 3-7; Decree-Law 8/2017 Art. 54 (bis)): from its tax point `tp` until the release (`None`: not yet).
+/// - Its own return takes it when the checks were complete by that return's due date (`verified`), and always once
+///   that return is filed without deferring it.
+/// - Otherwise it is released into the first return not yet filed whose due date is on or after the day the checks
+///   were complete, dated that day within that return's period; a filed return keeps what its snapshot says (it is the
+///   record of what was deferred and released, so nothing is released twice).
+/// - With the setting off, what was deferred is released into the first return not yet filed, on its first day.
+fn deferral_window(
+    cal: &Settings,
+    tp: Date,
+    id: Uuid,
+    verified: Option<Date>,
+    on: bool,
+    filed: &std::collections::HashMap<Date, Deferred>,
+) -> Option<(Date, Option<Date>)> {
+    let own = vat_period(cal, tp);
+    match filed.get(&own.start) {
+        Some(f) if !f.deferred.contains(&id) => return None,
+        Some(_) => {}
+        None if !on || verified.is_some_and(|c| c <= own.due) => return None,
+        None => {}
+    }
+    let mut p = own;
+    for _ in 0..120 {
+        p = vat_period(cal, p.end.next_day()?);
+        match (filed.get(&p.start), verified) {
+            (Some(f), _) => {
+                if let Some(day) = f.released.get(&id) {
+                    return Some((tp, Some(*day)));
+                }
+            }
+            (None, _) if !on => return Some((tp, Some(p.start))),
+            (None, Some(c)) if c <= p.due => return Some((tp, Some(c.clamp(p.start, p.end)))),
+            (None, Some(_)) => {}
+            (None, None) => return Some((tp, None)),
+        }
+    }
+    Some((tp, None))
+}
+
+/// The deferral of every purchase it applies to (`deferral_window`), worked out from the verification records, the VAT
+/// calendar and the filed returns each time. Nothing at all for a company that never switched it on.
+pub(crate) async fn deferrals(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<std::collections::HashMap<Uuid, (Date, Option<Date>)>> {
+    let mut out = std::collections::HashMap::new();
+    let (on, since): (bool, Option<Date>) =
+        sqlx::query_as("SELECT defer_unverified_vat, defer_unverified_vat_since FROM companies WHERE id = $1")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    let Some(cal) = settings(&st.db, ctx.id).await?.filter(|_| since.is_some()) else { return Ok(out) };
+    let rows = sqlx::query(
+        "SELECT period_start, data FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed'",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut filed = std::collections::HashMap::new();
+    for r in rows {
+        let start: Date = r.get("period_start");
+        let aad = filing_aad(ctx.id, "vat", start);
+        let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &r.get::<Vec<u8>, _>("data"))
+            .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
+        let data: FilingData =
+            serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
+        let mut d = Deferred::default();
+        let changes = data.approved.as_ref().map(|a| a.figures["input_vat"]["changes"].clone()).unwrap_or_default();
+        for c in changes.as_array().into_iter().flatten() {
+            let Some(id) = c["expense_id"].as_str().and_then(|x| x.parse::<Uuid>().ok()) else { continue };
+            match (c["reason"].as_str(), c["date"].as_str().and_then(v::parse_date)) {
+                (Some("deferred"), _) => {
+                    d.deferred.insert(id);
+                }
+                (Some("released"), Some(day)) => {
+                    d.released.insert(id, day);
+                }
+                _ => {}
+            }
+        }
+        filed.insert(start, d);
+    }
+    let from = crate::verification::in_force();
+    let purchases = expenses::load_range(st, ctx, Some(from), None).await?;
+    let assessor = crate::verification::Assessor::load(st, ctx, from).await?;
+    for e in purchases.iter().filter(|e| e.imported.is_none() && !e.data.credit_note) {
+        let a = assessor.assess(e.id, &e.data);
+        // Only the input tax the supplier charged on standard-rated lines, and only where the decision asks for checks.
+        let box9: Decimal =
+            e.data.parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum();
+        if a.need == crate::verification::Level::None || box9.is_zero() {
+            continue;
+        }
+        let Some(tp) = e.data.tax_point() else { continue };
+        if let Some(w) = deferral_window(&cal, tp, e.id, assessor.verified_on(&a, &e.data), on, &filed) {
+            out.insert(e.id, w);
+        }
+    }
+    Ok(out)
+}
+
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
 async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
     let mut inp = inputs(st, ctx, p).await?;
@@ -599,6 +730,10 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     // still open and the last 13 months when companies keep years of purchases.
     let (history, unreadable) = expenses::load_readable(st, ctx, p.end).await?;
     (inp.history, inp.unreadable) = (history.into_iter().filter(|e| e.imported.is_none()).collect(), unreadable);
+    let windows = Box::pin(deferrals(st, ctx)).await?;
+    for e in &mut inp.history {
+        e.deferral = windows.get(&e.id).copied();
+    }
     inp.einvoicing = Some(Box::new(einvoice_sources(st, ctx, &inp.history, inp.live_from).await?));
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     inp.late = claimed_late(&cal, &inp.expenses, p);
@@ -651,9 +786,11 @@ pub(crate) struct VatSnapshot {
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
     let mut inp = Box::pin(vat_inputs(st, ctx, &Period { start, end, due: end })).await?;
-    let stored = stored_returns(st, ctx, start, end).await?;
-    let corrections: Vec<(Date, Correction)> =
+    let stored = stored_returns(st, ctx, "vat", start, end).await?;
+    let mut corrections: Vec<(Date, Correction)> =
         stored.iter().flat_map(|(to, data)| data.corrections.iter().map(|c| (*to, c.clone()))).collect();
+    // Voluntary disclosures submitted in the dates: their rows are reported on their submission day (B095).
+    corrections.extend(crate::disclosures::submitted_corrections(st, ctx, "vat", start, end).await?);
     let box7 = stored.iter().any(|(_, d)| {
         d.box7.as_ref().is_some_and(|x| !x.amount.is_zero() || !x.vat.is_zero())
             || d.adjustments.get("7").is_some_and(|x| !x.is_zero())
@@ -673,21 +810,70 @@ pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, e
     })
 }
 
-/// The VAT returns whose periods lie in `[start, end]`, with the last day of each.
-async fn stored_returns(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<Vec<(Date, FilingData)>> {
+/// The corrections of earlier returns that the `kind` returns of `[start, end]` report, with the last day of each
+/// (the Excise FAF lists them: B096).
+pub(crate) async fn corrections_of(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    end: Date,
+) -> AppResult<Vec<(Date, Correction)>> {
+    let stored = stored_returns(st, ctx, kind, start, end).await?;
+    Ok(stored.into_iter().flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).collect())
+}
+
+/// A filed return's approved figures and its period (with the due date it was filed against): what a voluntary
+/// disclosure corrects. `409 not_filed` for a return not filed here. Read as filed, not through today's calendar: the
+/// books post disclosures from it, and a calendar changed or an excise registration ended later must not stop them.
+pub(crate) async fn filed_figures(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+) -> AppResult<(Value, Period)> {
+    let row: Option<(Date, Date, Vec<u8>)> = sqlx::query_as(
+        "SELECT period_end, due_date, data FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+         AND status = 'filed'",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .fetch_optional(&st.db)
+    .await?;
+    let not_filed = || AppError::conflict("not_filed", "Only a filed return is corrected by a voluntary disclosure");
+    let (end, due, enc) = row.ok_or_else(not_filed)?;
+    let aad = filing_aad(ctx.id, kind, start);
+    let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &enc)
+        .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
+    let data: FilingData =
+        serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
+    let a = data.approved.ok_or_else(not_filed)?;
+    Ok((a.figures, Period { start, end, due }))
+}
+
+/// The `kind` returns whose periods lie in `[start, end]`, with the last day of each.
+async fn stored_returns(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    end: Date,
+) -> AppResult<Vec<(Date, FilingData)>> {
     let rows = sqlx::query(
-        "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = 'vat' \
+        "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $4 \
          AND period_start >= $2 AND period_end <= $3 ORDER BY period_start",
     )
     .bind(ctx.id)
     .bind(start)
     .bind(end)
+    .bind(kind)
     .fetch_all(&st.db)
     .await?;
     let mut out = Vec::new();
     for r in rows {
         let (from, to): (Date, Date) = (r.get("period_start"), r.get("period_end"));
-        let aad = filing_aad(ctx.id, "vat", from);
+        let aad = filing_aad(ctx.id, kind, from);
         let plain = crate::crypto::decrypt(&ctx.dek, aad.as_bytes(), &r.get::<Vec<u8>, _>("data"))
             .map_err(|_| AppError::internal(format!("cannot decrypt {aad}")))?;
         let data: FilingData =
@@ -930,8 +1116,13 @@ fn vat_figures(
     let unverified = inp.unverified.iter().map(|(id, _)| id.to_string()).collect();
     check(&mut checks, "input_tax_supplier_unverified", "warning", unverified);
     check(&mut checks, "expense_unreadable", "error", inp.unreadable.iter().map(Uuid::to_string).collect());
-    let adjusted: std::collections::BTreeSet<Uuid> = changes.iter().map(|(e, _)| e.id).collect();
+    let adjusted: std::collections::BTreeSet<Uuid> =
+        changes.iter().filter(|(_, c)| !matches!(c.reason, "deferred" | "released")).map(|(e, _)| e.id).collect();
     check(&mut checks, "input_tax_adjusted", "info", adjusted.iter().map(Uuid::to_string).collect());
+    // Deferred until verified (B177): out of box 9 here, and released here (docs/TAX-FILING.md).
+    let by_reason = |r: &str| changes.iter().filter(|(_, c)| c.reason == r).map(|(e, _)| e.id.to_string()).collect();
+    check(&mut checks, "input_tax_deferred", "info", by_reason("deferred"));
+    check(&mut checks, "input_tax_released", "info", by_reason("released"));
     // Cash payments (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-4; docs/TAX-FILING.md "Cash payments").
     let of = |f: &dyn Fn(&StoredExpense) -> bool| -> Vec<String> {
         inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect()
@@ -1101,6 +1292,12 @@ fn vat_figures(
             .collect();
         figures["input_vat"] =
             json!({ "box9": auto9, "box10": auto10, "changes": rows, "cash_blocked_vat": cash_blocked });
+        let total = |r: &str| changes.iter().filter(|(_, c)| c.reason == r).map(|(_, c)| c.box9.abs()).sum::<Decimal>();
+        let (deferred, released) = (total("deferred"), total("released"));
+        if !deferred.is_zero() || !released.is_zero() {
+            figures["input_vat"]["deferred"] = json!(deferred);
+            figures["input_vat"]["released"] = json!(released);
+        }
     }
     // Box 6 shows customs' figure: the imports recorded here, and box 7 as the difference, for the user to accept.
     if let Some((amount6, vat6)) = prefilled("6") {
@@ -1199,7 +1396,12 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
 }
 
 /// Checks of a VAT return that stop its approval: what they flag goes to the FTA as a voluntary disclosure instead.
-const DISCLOSURE_CHECKS: [&str; 2] = ["correction_needs_voluntary_disclosure", "correction_no_tax_difference"];
+const DISCLOSURE_CHECKS: [&str; 4] = [
+    "correction_needs_voluntary_disclosure",
+    "correction_no_tax_difference",
+    "excise_correction_needs_voluntary_disclosure",
+    "ct_correction_needs_voluntary_disclosure",
+];
 
 /// A VAT figure: `vat` of box `b` of `figures` (`column`: `vat` or `adjustment`).
 fn box_value(figures: &Value, b: &str, column: &str) -> Decimal {
@@ -1253,7 +1455,9 @@ pub(crate) fn vat_accounts(
     let (mut held, mut timing) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
     // A bill's input VAT changes belong to the return of their own day, as the period's own entries do.
     let document = |p: &ledger::Posting| p.source_id.is_some() && p.source != ledger::INPUT_VAT;
-    for p in books.iter().filter(|p| p.source != "bank" && start <= p.date && p.date <= end) {
+    // Payments to the FTA (bank lines) and voluntary disclosures (another return's tax) are not this return's.
+    let settlement = |p: &ledger::Posting| p.source == "bank" || p.source == "disclosure";
+    for p in books.iter().filter(|p| !settlement(p) && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
         // A document's entries here are replaced below by all its VAT; entries of no document are the period's own.
@@ -1266,7 +1470,7 @@ pub(crate) fn vat_accounts(
         "bad_debt" | "bad_debt_recovered" => start <= p.date && p.date <= end,
         _ => document(p) && p.source_id.is_some_and(|id| in_return.contains(&id)),
     };
-    for p in accrual.iter().filter(|p| p.source != "bank").filter(ours) {
+    for p in accrual.iter().filter(|p| !settlement(p)).filter(ours) {
         let (output, input) = vat(p);
         timing = (timing.0 + output, timing.1 + input);
     }
@@ -1386,6 +1590,36 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
 
     let first = s.ct_first.is_some_and(|(a, _)| a == f.period.start);
+    // Errors of earlier Tax Periods raise this one's Taxable Income (return fields 9.5.1-9.5.4); each earlier period's
+    // tax impact, from its filed result, decides whether a return may correct it (B096).
+    let mut adjustments = f.data.adjustments.clone();
+    let mut errors = Vec::new();
+    let mut over_limit = Vec::new();
+    let mut by_period: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for x in &f.data.ct_errors {
+        *by_period.entry(&x.period).or_default() += x.increase;
+    }
+    for (period, increase) in &by_period {
+        let earlier = match v::parse_date(period) {
+            Some(d) => load(st, ctx, "ct", ct_period(&s, d)).await?.data.approved,
+            None => None,
+        };
+        let result =
+            earlier.and_then(|a| serde_json::from_value::<corporate_tax::Result>(a.figures["ct_result"].clone()).ok());
+        let impact = match &result {
+            Some(r) => corporate_tax::tax_impact(r, *increase),
+            None => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
+        };
+        if impact > CORRECTION_LIMIT {
+            over_limit.push(period.to_string());
+        }
+        errors.push(json!({ "period": period, "increase": increase, "tax_impact": impact, "filed_here": result.is_some(),
+                            "descriptions": f.data.ct_errors.iter().filter(|x| x.period == *period).map(|x| &x.description).collect::<Vec<_>>() }));
+    }
+    let errors_total: Decimal = by_period.values().copied().sum();
+    if !errors_total.is_zero() {
+        adjustments.insert("prior_period_errors".into(), errors_total);
+    }
     let (input, pl) = corporate_tax::period_input(
         &books,
         &profile,
@@ -1393,7 +1627,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         f.period.end,
         first,
         &f.data.ct,
-        &f.data.adjustments,
+        &adjustments,
         f.data.sbr_elected,
         losses,
         prior,
@@ -1487,8 +1721,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if pl.tax.by_deductibility.get("pension").is_some_and(|v| *v > Decimal::ZERO) {
         check(&mut checks, "ct_pension_review", "info", vec!["pension".into()]);
     }
+    check(&mut checks, "ct_correction_needs_voluntary_disclosure", "error", over_limit);
+    if let Some((_, by)) = exemption_deadline(&profile, f.period.end, &s.holidays) {
+        check(&mut checks, "ct_exemption_apply_by", "info", vec![by.to_string()]);
+    }
 
-    let figures = json!({
+    let mut figures = json!({
         "taxable_person": r.taxable_person,
         "entity": profile.entity,
         "first_period": first,
@@ -1544,6 +1782,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         // The full result, so later periods can carry losses forward from what was filed.
         "ct_result": r,
     });
+    // Only when there are some: returns approved before keep their figures as they were.
+    if !errors.is_empty() {
+        figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
+    }
     Ok((figures, checks))
 }
 
@@ -1604,6 +1846,8 @@ struct FilingData {
     prefilled: BTreeMap<String, Prefilled>,
     /// VAT: box 7 (`ImportAdjustment`); returns stored before it keep their VAT in `adjustments["7"]`.
     box7: Option<ImportAdjustment>,
+    /// CT: errors of earlier Tax Periods corrected in this return (`CtError`).
+    ct_errors: Vec<CtError>,
 }
 
 struct Ctx {
@@ -1623,8 +1867,10 @@ pub fn aad_for(company: Uuid, kind: &str, start: Date) -> String {
     filing_aad(company, kind, start)
 }
 
-/// `(start, end, paid on)` of the filed returns of `kind` with a payment date (the Excise FAF's TaxPaymentDate).
+/// `(start, end, paid on)` of the filed returns of `kind` with a payment date (the Excise FAF's TaxPaymentDate): the day
+/// the FTA account shows the tax settled (payments recorded or from bank lines), else the date typed when filing.
 pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, Date, Date)>> {
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today());
     let rows = sqlx::query(
         "SELECT period_start, period_end, data FROM filings WHERE company_id = $1 AND kind = $2 AND status = 'filed'",
     )
@@ -1640,7 +1886,11 @@ pub(crate) async fn paid_periods(st: &AppState, ctx: &CompanyCtx, kind: &str) ->
             .map_err(|_| AppError::internal(format!("cannot decrypt {aad} (wrong key or tampered data)")))?;
         let data: FilingData =
             serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?;
-        if let Some(paid) = data.filing.and_then(|f| f.paid_at).as_deref().and_then(v::parse_date) {
+        let settled = account
+            .obligation(kind, start)
+            .filter(|o| o.assessed > Decimal::ZERO && o.outstanding.is_zero())
+            .and_then(|o| o.settled_on);
+        if let Some(paid) = settled.or_else(|| data.filing.and_then(|f| f.paid_at).as_deref().and_then(v::parse_date)) {
             out.push((start, r.get("period_end"), paid));
         }
     }
@@ -1712,9 +1962,33 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
 async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &Ctx, action: &str, details: Value) -> AppResult<()> {
     let mut tx = begin_for(st, ctx, f).await?;
     save_in(&mut tx, ctx, f).await?;
+    // An integrator answering that the FTA has the return files it as `mark_filed` does: in the FTA account, and its
+    // period's files in the tax archive.
+    let filed = f.status == "filed";
+    if filed {
+        let on = f.data.filing.as_ref().and_then(|r| r.filed_at.as_deref()).and_then(v::parse_date);
+        assess_filed(&mut tx, ctx, f, on.unwrap_or_else(today)).await?;
+    }
     ctx.audit_tx(&mut tx, action, details).await?;
     tx.commit().await?;
+    // Best effort, as for `mark_filed`: the return is filed whatever the archive does ("Archive again" redoes it).
+    if filed && f.kind != "ct" {
+        match ctx.refreshed(&st.db).await {
+            Ok(fresh) => crate::return_file::archive_or_log(st, &fresh, &f.kind, f.period).await,
+            Err(e) => tracing::warn!("tax archive of the {} return from {} not written: {e:?}", f.kind, f.period.start),
+        }
+    }
     Ok(())
+}
+
+/// What filing writes in its transaction (docs/TAX-FILING.md "FTA account"): the approved payable, as the FTA now holds
+/// the company to it, paid on the payment date typed when filing (if any).
+async fn assess_filed(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx, filed_on: Date) -> AppResult<()> {
+    let Some(approved) = f.data.approved.as_ref().map(|a| &a.figures) else { return Ok(()) };
+    let payable = approved["payable"].as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+    let paid_on = f.data.filing.as_ref().and_then(|r| r.paid_at.as_deref()).and_then(v::parse_date);
+    let refund = approved["refund_requested"].as_bool().unwrap_or(false);
+    crate::tax_account::assess_return(tx, ctx, &f.kind, &f.period, payable, filed_on, paid_on, refund).await
 }
 
 /// The transaction that saves `f`. A filed VAT or Excise return closes its period (`filed_vat_periods`,
@@ -1769,7 +2043,7 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     };
     let (fig, checks) = match f.kind.as_str() {
         "vat" => vat_figures(&ctx.profile(&st.db).await?, &inp, &f.data.adjustments, f.data.refund_requested),
-        "excise" => excise::figures(st, ctx, &f.period, &f.data.adjustments).await?,
+        "excise" => excise::figures(st, ctx, &f.period, &f.data.adjustments, &f.data.corrections).await?,
         _ => ct_figures(st, ctx, f, &inp).await?,
     };
     Ok((fig, checks, inp))
@@ -1873,16 +2147,26 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
             out
         })
         .collect();
+    // A filed Corporate Tax return locks nothing itself: it offers to close the books to its period's end while they
+    // are open there (B102; docs/CORPORATE-TAX.md "Filing").
+    let open_books = f.kind == "ct"
+        && f.status == "filed"
+        && books_closed_until(&st.db, ctx.id).await?.is_none_or(|d| d < f.period.end);
     Ok(json!({
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
+        "offer_close_books": open_books.then(|| f.period.end.to_string()),
         "checklist": checklist, "checks": checks,
-        "adjustments": f.data.adjustments, "corrections": f.data.corrections, "notes": f.data.notes,
+        "adjustments": f.data.adjustments, "corrections": f.data.corrections, "ct_errors": f.data.ct_errors,
+        "notes": f.data.notes,
         "prefilled": f.data.prefilled, "box7": f.data.box7,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
         "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live),
         "unverified_input_tax": (!inp.unverified.is_empty()).then_some(unverified),
+        // Deferred until verified (B177): what this return keeps out of box 9 and what it takes back in.
+        "deferred_input_tax": shown["input_vat"]["deferred"].clone(),
+        "released_input_tax": shown["input_vat"]["released"].clone(),
         "filing": f.data.filing,
         "vat_accounts": vat_accounts,
         (f.kind.as_str()): shown,
@@ -1904,6 +2188,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/filing-provider", get(get_provider).put(put_provider))
         .route("/api/companies/{cid}/ai", get(ai::get_settings).put(ai::put_settings))
         .route("/api/companies/{cid}/filings", get(overview))
+        .route("/api/companies/{cid}/filings/archive", get(archive_list))
+        .route("/api/companies/{cid}/filings/{kind}/{start}/archive", post(archive))
         .route("/api/companies/{cid}/filings/{kind}/{start}", get(read).put(update))
         .route("/api/companies/{cid}/filings/{kind}/{start}/request-review", post(request_review))
         .route("/api/companies/{cid}/filings/{kind}/{start}/confirm", post(confirm))
@@ -1921,7 +2207,13 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    Ok(Json(settings_json(settings(&st.db, ctx.id).await?)))
+    let mut out = settings_json(settings(&st.db, ctx.id).await?);
+    let defer: bool = sqlx::query_scalar("SELECT defer_unverified_vat FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    out["defer_unverified_vat"] = json!(defer);
+    Ok(Json(out))
 }
 
 fn settings_json(s: Option<Settings>) -> Value {
@@ -1953,6 +2245,8 @@ struct SettingsIn {
     tourist_refund_scheme: Option<bool>,
     /// `refuse` or `warn` (`rc_policy`); left out: unchanged.
     rc_declarations: Option<String>,
+    /// Keep input VAT out of box 9 until the supplier and the supply are verified (B177); left out: unchanged.
+    defer_unverified_vat: Option<bool>,
 }
 
 async fn put_settings(
@@ -2051,8 +2345,29 @@ async fn put_settings(
     .bind(&rc_declarations)
     .execute(&mut *tx)
     .await?;
+    // Deferring input VAT until verified: the first day it was ever on stays, so what it deferred is released when off.
+    if let Some(on) = req.defer_unverified_vat {
+        let before: bool =
+            sqlx::query_scalar("SELECT defer_unverified_vat FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(ctx.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if before != on {
+            sqlx::query(
+                "UPDATE companies SET defer_unverified_vat = $2, defer_unverified_vat_since = coalesce(defer_unverified_vat_since, $3) \
+                 WHERE id = $1",
+            )
+            .bind(ctx.id)
+            .bind(on)
+            .bind(today())
+            .execute(&mut *tx)
+            .await?;
+            let (b, a) = (json!({ "defer_unverified_vat": before }), json!({ "defer_unverified_vat": on }));
+            crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, Some(&b), &a).await?;
+        }
+    }
     tx.commit().await?;
-    ctx.audit(&st.db, "tax.settings_updated", json!({})).await;
+    ctx.audit(&st.db, "tax.settings_updated", json!({ "defer_unverified_vat": req.defer_unverified_vat })).await;
     get_settings(State(st), ctx).await
 }
 
@@ -2237,9 +2552,15 @@ fn filed_due(stored: Option<(&str, Date)>, due: Date) -> Date {
     stored.filter(|(status, _)| *status == "filed").map_or(due, |(_, stored)| stored)
 }
 
-fn summary(kind: &str, p: &Period, status: &str, today: Date) -> Value {
-    let state = if status == "filed" {
+/// A period of the tax calendar: `outstanding` is what a filed return still owes the FTA (`None`: filed before the FTA
+/// account existed, or not filed); a filed return stays due, then overdue, until it is paid (docs/TAX-FILING.md "FTA
+/// account").
+fn summary(kind: &str, p: &Period, status: &str, today: Date, outstanding: Option<Decimal>) -> Value {
+    let unpaid = status == "filed" && outstanding.is_some_and(|o| o > Decimal::ZERO);
+    let state = if status == "filed" && !unpaid {
         "done"
+    } else if unpaid {
+        if today > p.due { "overdue" } else { "due" }
     } else if today < p.start {
         "upcoming"
     } else if today <= p.end {
@@ -2252,6 +2573,7 @@ fn summary(kind: &str, p: &Period, status: &str, today: Date) -> Value {
     json!({
         "kind": kind, "period_start": p.start.to_string(), "period_end": p.end.to_string(), "due_date": p.due.to_string(),
         "status": status, "days_left": (p.due - today).whole_days(), "state": state,
+        "outstanding": outstanding.filter(|_| status == "filed"),
     })
 }
 
@@ -2273,6 +2595,265 @@ pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx) -> AppResult<Dat
             Ok(Date::from_calendar_date(2027, Month::January, 1).expect("valid"))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Registration thresholds and the Exempt Person application (B097)
+// ---------------------------------------------------------------------------
+
+/// Registration is mandatory above this over the previous 12 months, or expected over the next 30 days (Decree-Law
+/// 8/2017 Art. 13; Executive Regulation Art. 7(1)).
+const MANDATORY_THRESHOLD: Decimal = Decimal::from_parts(375_000, 0, 0, false, 0);
+/// Voluntary registration above this (Art. 17; Executive Regulation Art. 8(1)); a registrant below it over 12
+/// consecutive months, and without taxable expenses above it, deregisters (Art. 21(1)(b)).
+const VOLUNTARY_THRESHOLD: Decimal = Decimal::from_parts(187_500, 0, 0, false, 0);
+
+/// What the thresholds count, by month (`month_index`), in AED: taxable supplies (standard-rated, zero-rated, the
+/// buyer's reverse charge and margin-scheme sales, credit notes netted; capital assets sold left out, Art. 20) with the
+/// concerned goods and services received from abroad (reverse charge and imports, Art. 19(2)), and taxable expenses
+/// (standard-rated purchases with them, Art. 17(2)). A disclosed agent's sales are its principal's. A company not
+/// registered charges no VAT, so its sales carry `O` (`pint_ae`): they count, but for supplies made outside the State
+/// (`would_be_taxable`) and exempt ones.
+#[derive(Default, Debug)]
+pub(crate) struct Thresholds {
+    pub supplies: BTreeMap<i32, Decimal>,
+    pub expenses: BTreeMap<i32, Decimal>,
+    /// The first month with a sale: 12 months of history are known from 11 months after it.
+    pub first: Option<i32>,
+}
+
+/// What a sales document adds to the taxable supplies of the thresholds, in AED (`Thresholds`).
+fn taxable_value(s: &Stored, registered: bool) -> Decimal {
+    let counts = |l: &invoices::Line| {
+        ["S", "Z", "AE", "N"].contains(&l.tax_category.as_str())
+            || (!registered && l.tax_category == "O" && !l.would_be_taxable)
+    };
+    let totals = s.doc.totals();
+    let lines = s.doc.input.lines.iter().zip(&totals.lines);
+    sign(s) * lines.filter(|(l, _)| l.asset_id.is_none() && counts(l)).map(|(_, x)| x.net_aed).sum::<Decimal>()
+}
+
+impl Thresholds {
+    pub fn of(invoices: &[Stored], expenses: &[StoredExpense], registered: bool) -> Self {
+        let mut t = Thresholds::default();
+        for s in invoices.iter().filter(|s| s.issued() && !s.doc.input.agent()) {
+            let Some(month) = tax_date(s).map(month_index) else { continue };
+            *t.supplies.entry(month).or_default() += taxable_value(s, registered);
+            t.first = Some(t.first.map_or(month, |f| f.min(month)));
+        }
+        for e in expenses {
+            let Some(month) = e.data.tax_point().map(month_index) else { continue };
+            let sign = if e.data.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+            for d in e.data.parts() {
+                let net = sign * d.totals().net_aed;
+                if matches!(d.treatment.as_str(), "reverse_charge" | "import_goods") {
+                    *t.supplies.entry(month).or_default() += net;
+                    *t.expenses.entry(month).or_default() += net;
+                } else if d.treatment == "standard" {
+                    *t.expenses.entry(month).or_default() += net;
+                }
+            }
+        }
+        t
+    }
+
+    fn rolling(map: &BTreeMap<i32, Decimal>, month: i32) -> Decimal {
+        map.range(month - 11..=month).map(|(_, v)| *v).sum()
+    }
+}
+
+/// The registration a company's last 12 months call for, as of `today` (`registered`: it is registered for VAT):
+/// `required` (supplies above AED 375,000 at the end of a month, `since` that month's end, apply within 30 days:
+/// Executive Regulation Art. 7(2)), `expected` (above it within the next 30 days, `upcoming` supplies), `voluntary`
+/// (above AED 187,500), or `deregistration_due` (a registrant below AED 187,500 over 12 consecutive months, apply within
+/// 20 Business Days: Executive Regulation Art. 14(1)).
+pub(crate) fn registration(t: &Thresholds, registered: bool, upcoming: Decimal, today: Date, h: &Holidays) -> Value {
+    let last = month_index(today) - 1; // the last month that has ended
+    let window = |m: i32| (first_of(m - 11).to_string(), last_of(m).to_string());
+    let (from, to) = window(last);
+    let mut out = json!({
+        "registered": registered, "from": from, "to": to,
+        "supplies": round2(Thresholds::rolling(&t.supplies, last)), "expenses": round2(Thresholds::rolling(&t.expenses, last)),
+        "upcoming": round2(upcoming), "status": null,
+    });
+    if !registered {
+        if let Some(m) = (last - 23..=last).find(|m| Thresholds::rolling(&t.supplies, *m) > MANDATORY_THRESHOLD) {
+            let since = last_of(m);
+            (out["status"], out["since"]) = (json!("required"), json!(since.to_string()));
+            out["apply_by"] = json!((since + Duration::days(30)).to_string());
+        } else if upcoming > MANDATORY_THRESHOLD {
+            (out["status"], out["since"]) = (json!("expected"), json!(today.to_string()));
+            out["apply_by"] = json!((today + Duration::days(30)).to_string());
+        } else if Thresholds::rolling(&t.supplies, last) > VOLUNTARY_THRESHOLD
+            || Thresholds::rolling(&t.expenses, last) > VOLUNTARY_THRESHOLD
+        {
+            out["status"] = json!("voluntary");
+        }
+        return out;
+    }
+    // A registrant: below the voluntary threshold over 12 consecutive months the books hold in full.
+    let below = |m: i32| {
+        t.first.is_some_and(|f| f <= m - 11)
+            && Thresholds::rolling(&t.supplies, m) < VOLUNTARY_THRESHOLD
+            && Thresholds::rolling(&t.expenses, m) <= VOLUNTARY_THRESHOLD
+    };
+    if below(last) {
+        let mut m = last;
+        while m > last - 24 && below(m - 1) {
+            m -= 1;
+        }
+        let since = last_of(m);
+        (out["status"], out["since"]) = (json!("deregistration_due"), json!(since.to_string()));
+        out["apply_by"] = json!(business_days_after(h, since, 20).to_string());
+    }
+    out
+}
+
+/// The notices of `registration`'s block (the bell and the Tax page).
+fn registration_notices(block: &Value, cid: Uuid) -> Vec<Value> {
+    let href = format!("/c/{cid}/tax?tab=returns");
+    match block["status"].as_str() {
+        Some("required") => {
+            vec![json!({ "code": "vat_registration_required", "date": block["apply_by"], "since": block["since"],
+                                         "tone": "danger", "href": href, "key": format!("vat_registration_required:{}", block["since"]) })]
+        }
+        Some("expected") => {
+            vec![json!({ "code": "vat_registration_expected", "date": block["apply_by"], "tone": "warn", "href": href,
+                                         "key": "vat_registration_expected" })]
+        }
+        Some("voluntary") => vec![json!({ "code": "vat_registration_voluntary", "tone": "info", "href": href,
+                                          "key": "vat_registration_voluntary" })],
+        Some("deregistration_due") => {
+            vec![json!({ "code": "vat_deregistration_due", "date": block["apply_by"], "since": block["since"],
+                                                   "tone": "warn", "href": href, "key": format!("vat_deregistration_due:{}", block["since"]) })]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// An Exempt Person of a category that applies to the FTA ((f) to (i)) and has not applied yet: the end of the Tax
+/// Period it applies for and the last day to apply, 90 Business Days after it (FTA Decision 15/2026 Art. 2-3).
+pub(crate) fn exemption_deadline(
+    profile: &corporate_tax::Profile,
+    period_end: Date,
+    h: &Holidays,
+) -> Option<(Date, Date)> {
+    let x = profile.exemption.as_ref().filter(|_| profile.exempt)?;
+    let applies = ["f", "g", "h", "i"].contains(&x.category.as_str()) && x.applied_on.is_none();
+    applies.then(|| (period_end, business_days_after(h, period_end, 90)))
+}
+
+/// The Tax Period an Exempt Person's application reminder is about on `today`: the one that ended last while its 90
+/// Business Days still run (the deadline comes after the period), else the current one.
+fn exemption_period_end(cal: &Settings, today: Date, h: &Holidays) -> Date {
+    let current = ct_period(cal, today);
+    let last = current.start.previous_day().map(|d| ct_period(cal, d)).filter(|p| {
+        cal.ct_first.is_none_or(|(first, _)| p.start >= first) && business_days_after(h, p.end, 90) >= today
+    });
+    last.unwrap_or(current).end
+}
+
+/// The registration block and the Exempt Person deadline with their notices: for a member who reaches sales and
+/// purchases (the block) and Corporate Tax (the deadline).
+async fn registration_data(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    today: Date,
+    cal: Option<&Settings>,
+) -> AppResult<(Value, Vec<Value>)> {
+    let mut notices = Vec::new();
+    let h = holidays(&st.db, ctx.id).await?;
+    let mut block = Value::Null;
+    if ctx.reaches(crate::access::Area::Sales, false) && ctx.reaches(crate::access::Area::Purchases, false) {
+        let invoices = invoices::load_all(st, ctx).await?;
+        let from = first_of(month_index(today) - 35);
+        let expenses = expenses::load_range(st, ctx, Some(from), None).await?;
+        let registered = ctx.profile(&st.db).await?.vat_registered;
+        let t = Thresholds::of(&invoices, &expenses, registered);
+        // Sales dated within the next 30 days, drafts included: the expected supplies (Art. 13(1)(b)).
+        let soon = |s: &&Stored| tax_date(s).is_some_and(|d| today < d && d <= today + Duration::days(30));
+        let upcoming: Decimal = invoices
+            .iter()
+            .filter(|s| (s.issued() || s.status == "draft") && !s.doc.input.agent())
+            .filter(soon)
+            .map(|s| taxable_value(s, registered))
+            .sum();
+        block = registration(&t, registered, upcoming, today, &h);
+        notices.extend(registration_notices(&block, ctx.id));
+    }
+    if let Some(cal) = cal.filter(|_| ctx.reaches(crate::access::Area::Tax, false)) {
+        let profile = corporate_tax::load_profile(st, ctx).await?;
+        if let Some((end, by)) = exemption_deadline(&profile, exemption_period_end(cal, today, &h), &h) {
+            notices.push(json!({ "code": "ct_exemption_apply_by", "date": by.to_string(), "period_end": end.to_string(),
+                                 "tone": if today > by { "danger" } else { "warn" }, "href": format!("/c/{}/settings?tab=tax", ctx.id),
+                                 "key": format!("ct_exemption_apply_by:{end}") }));
+        }
+    }
+    Ok((block, notices))
+}
+
+/// One email to owners and admins for each registration notice and Exempt Person deadline, the first time it shows
+/// (`automation/run`: the figures need the company key).
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if st.mailer.is_none() {
+        return Ok(json!({ "sent": 0 }));
+    }
+    let today = today();
+    let cal = settings(&st.db, ctx.id).await?;
+    let (_, notices) = registration_data(st, ctx, today, cal.as_ref()).await?;
+    let mut sent = 0;
+    for n in &notices {
+        let (code, key) = (n["code"].as_str().unwrap_or_default(), n["key"].as_str().unwrap_or_default());
+        // Once per notice: a notice without a date of its own is keyed on a fixed day (one PostgreSQL can store).
+        let day = n["since"]
+            .as_str()
+            .or(n["period_end"].as_str())
+            .and_then(v::parse_date)
+            .unwrap_or(time::macros::date!(2000 - 01 - 01));
+        let fresh = sqlx::query(
+            "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, 'registration', $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(ctx.id)
+        .bind(day)
+        .bind(key)
+        .execute(&st.db)
+        .await?
+        .rows_affected()
+            == 1;
+        if !fresh {
+            continue;
+        }
+        let date = n["date"].as_str().unwrap_or_default();
+        let (en, ar) = match code {
+            "vat_registration_required" => (
+                format!("Your taxable supplies passed AED 375,000 over 12 months: apply for VAT registration by {date}. Late registration is fined AED 10,000."),
+                format!("تجاوزت توريداتك الخاضعة للضريبة 375,000 درهم خلال 12 شهرًا: قدّم طلب التسجيل في ضريبة القيمة المضافة قبل {date}. غرامة التأخر 10,000 درهم."),
+            ),
+            "vat_registration_expected" => (
+                format!("Your supplies of the next 30 days pass AED 375,000: apply for VAT registration by {date}."),
+                format!("ستتجاوز توريداتك خلال الثلاثين يومًا القادمة 375,000 درهم: قدّم طلب التسجيل قبل {date}."),
+            ),
+            "vat_registration_voluntary" => (
+                "Your supplies or expenses of the last 12 months passed AED 187,500: you may register for VAT voluntarily.".to_string(),
+                "تجاوزت توريداتك أو نفقاتك خلال 12 شهرًا 187,500 درهم: يمكنك التسجيل الطوعي في ضريبة القيمة المضافة.".to_string(),
+            ),
+            "vat_deregistration_due" => (
+                format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
+                format!("بقيت توريداتك الخاضعة للضريبة دون 187,500 درهم خلال 12 شهرًا: قدّم طلب إلغاء التسجيل قبل {date}."),
+            ),
+            _ => (
+                format!("As an Exempt Person you apply to the FTA for the exemption by {date} (90 Business Days after the Tax Period)."),
+                format!("بصفتك شخصًا معفى، قدّم طلب الإعفاء إلى الهيئة قبل {date} (90 يوم عمل بعد الفترة الضريبية)."),
+            ),
+        };
+        let link = format!("{}{}", st.cfg.public_url, n["href"].as_str().unwrap_or_default());
+        let (subject, body) =
+            mail::notice(&format!("{} / {}", en.split(':').next().unwrap_or(&en), "تنبيه ضريبي"), &en, &ar, &link);
+        mail::send_later(st, crate::tax_account::admins(&st.db, ctx.id).await?, subject, body);
+        ctx.audit(&st.db, "tax.reminder_sent", json!({ "kind": "registration", "stage": code })).await;
+        sent += 1;
+    }
+    Ok(json!({ "sent": sent }))
 }
 
 /// VAT/CT periods with deadlines and notices (used by the API and the AI agent).
@@ -2301,9 +2882,31 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         }
     }
 
-    let excise_list = excise_periods(st, ctx, today).await?;
-    let Some(s) = settings(&st.db, ctx.id).await? else {
-        return Ok(json!({ "configured": false, "vat": [], "ct": [], "excise": excise_list, "notices": notices }));
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today);
+    notices.extend(crate::tax_account::notices(&account, ctx.id, today));
+    let excise_list = excise_periods(st, ctx, today, &account).await?;
+    let calendar = settings(&st.db, ctx.id).await?;
+    let (registration, more) = registration_data(st, ctx, today, calendar.as_ref()).await?;
+    notices.extend(more);
+    // Voluntary disclosures not submitted yet: their 20 Business Days from the day the error was found.
+    let open: Vec<(String, Date)> = sqlx::query_as(
+        "SELECT kind, aware_on FROM disclosures WHERE company_id = $1 AND status <> 'submitted' ORDER BY aware_on",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    if !open.is_empty() {
+        let h = holidays(&st.db, ctx.id).await?;
+        for (kind, aware) in open {
+            let by = business_days_after(&h, aware, 20);
+            notices.push(json!({ "code": "disclosure_due", "kind": kind, "date": by.to_string(),
+                                 "tone": if today > by { "danger" } else { "warn" }, "href": format!("/c/{}/tax?tab=disclosures", ctx.id),
+                                 "key": format!("disclosure_due:{kind}:{aware}") }));
+        }
+    }
+    let Some(s) = calendar else {
+        return Ok(json!({ "configured": false, "vat": [], "ct": [], "excise": excise_list, "notices": notices,
+                          "registration": registration }));
     };
     let statuses: BTreeMap<(String, Date), (String, Date)> =
         sqlx::query("SELECT kind, period_start, status, due_date FROM filings WHERE company_id = $1")
@@ -2328,17 +2931,24 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
                 continue;
             }
             p.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), p.due);
-            out.push(summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today));
+            let owed = crate::tax_account::outstanding(&account, kind, p.start);
+            out.push(summary(kind, &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed));
         }
         out
     };
     Ok(
-        json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2), "excise": excise_list, "notices": notices }),
+        json!({ "configured": true, "vat": list("vat", 5), "ct": list("ct", 2), "excise": excise_list, "notices": notices,
+               "registration": registration }),
     )
 }
 
 /// The last excise months (the current one first) of a registered company, from its registration on.
-async fn excise_periods(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Vec<Value>> {
+async fn excise_periods(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    today: Date,
+    account: &crate::tax_account::Account,
+) -> AppResult<Vec<Value>> {
     let profile = excise::load_profile(st, ctx).await?;
     let Some(from) = profile.registered_from.as_deref().and_then(v::parse_date).filter(|_| profile.registered) else {
         return Ok(Vec::new());
@@ -2360,7 +2970,8 @@ async fn excise_periods(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResu
         }
         let stored = statuses.get(&p.start);
         p.due = filed_due(stored.map(|(status, due)| (status.as_str(), *due)), p.due);
-        out.push(summary("excise", &p, stored.map_or("open", |(status, _)| status.as_str()), today));
+        let owed = crate::tax_account::outstanding(account, "excise", p.start);
+        out.push(summary("excise", &p, stored.map_or("open", |(status, _)| status.as_str()), today, owed));
         cursor = p.start - Duration::days(1);
     }
     Ok(out)
@@ -2449,6 +3060,8 @@ struct UpdateIn {
     sbr_elected: Option<bool>,
     refund_requested: Option<bool>,
     ct: Option<corporate_tax::PeriodInputs>,
+    /// CT: the errors of earlier Tax Periods corrected here, all of them (left out: unchanged).
+    ct_errors: Option<Vec<CtError>>,
 }
 
 async fn update(
@@ -2487,25 +3100,35 @@ async fn update(
         }
     }
     let corrections = req.corrections.unwrap_or_else(|| f.data.corrections.clone());
-    if kind != "vat" && !corrections.is_empty() {
+    if kind == "ct" && !corrections.is_empty() {
         e.add("corrections", "invalid");
     }
     if corrections.len() > 50 {
         e.add("corrections", "too_long");
     }
+    // Boxes a submitted voluntary disclosure corrected already (B095): not again in a later return.
+    let disclosed = if corrections.is_empty() && req.ct_errors.as_ref().is_none_or(Vec::is_empty) {
+        Vec::new()
+    } else {
+        crate::disclosures::disclosed_boxes(&st, &ctx, &kind).await?
+    };
+    let boxes: &[&str] = if kind == "excise" { &EXCISE_CORRECTION_BOXES } else { &CORRECTION_BOXES };
     for (i, c) in corrections.iter().enumerate() {
         let field = |name: &str| format!("corrections.{i}.{name}");
         match v::parse_date(&c.period) {
             None => e.add(field("period"), "invalid_date"),
             Some(d) if d >= f.period.start => e.add(field("period"), "out_of_range"), // an earlier return only
+            Some(d) if disclosed.iter().any(|(p, b)| *p == d && *b == c.box_id) => {
+                e.add(field("box"), "already_disclosed")
+            }
             Some(_) => {}
         }
-        if !CORRECTION_BOXES.contains(&c.box_id.as_str()) {
+        if !boxes.contains(&c.box_id.as_str()) {
             e.add(field("box"), "invalid");
         }
         e.decimal(&field("amount"), c.amount, -max, max, 2);
         e.decimal(&field("vat"), c.vat, -max, max, 2);
-        if (c.box_id == "4" || c.box_id == "5") && !c.vat.is_zero() {
+        if kind == "vat" && (c.box_id == "4" || c.box_id == "5") && !c.vat.is_zero() {
             e.add(field("vat"), "out_of_range"); // zero-rated and exempt supplies carry no VAT
         }
         e.text(&field("note"), &c.note, 1, 300);
@@ -2548,6 +3171,27 @@ async fn update(
     if req.ct.as_ref().is_some_and(|c| c.qfzp_conditions.keys().any(|k| !qfzp::CONDITIONS.contains(&k.as_str()))) {
         e.add("ct.qfzp_conditions", "invalid");
     }
+    let ct_errors = req.ct_errors.unwrap_or_else(|| f.data.ct_errors.clone());
+    if kind != "ct" && !ct_errors.is_empty() {
+        e.add("ct_errors", "invalid");
+    }
+    if ct_errors.len() > 20 {
+        e.add("ct_errors", "too_long");
+    }
+    let calendar = if ct_errors.is_empty() { None } else { settings(&st.db, ctx.id).await? };
+    for (i, x) in ct_errors.iter().enumerate() {
+        let field = |name: &str| format!("ct_errors.{i}.{name}");
+        match (v::parse_date(&x.period), &calendar) {
+            (None, _) => e.add(field("period"), "invalid_date"),
+            (Some(d), Some(cal)) if d >= f.period.start || ct_period(cal, d).start != d => {
+                e.add(field("period"), "out_of_range")
+            }
+            (Some(d), _) if disclosed.iter().any(|(p, _)| *p == d) => e.add(field("period"), "already_disclosed"),
+            _ => {}
+        }
+        e.decimal(&field("increase"), x.increase, Decimal::new(1, 2), max, 2);
+        e.text(&field("description"), x.description.trim(), 1, 300);
+    }
     e.finish()?;
     f.data.adjustments = req.adjustments.into_iter().map(|(k, v)| (k, round2(v))).collect();
     f.data.corrections = corrections;
@@ -2558,8 +3202,12 @@ async fn update(
         f.data.adjustments.remove("7"); // box 7 as one entry: its net amount and VAT
         f.data.box7 = Some(x).filter(|x| !(x.amount.is_zero() && x.vat.is_zero()));
     }
+    f.data.ct_errors = ct_errors
+        .into_iter()
+        .map(|x| CtError { increase: round2(x.increase), description: x.description.trim().into(), ..x })
+        .collect();
     if kind == "excise" {
-        excise::check_adjustments(&st, &ctx, &f.period, &f.data.adjustments).await?;
+        excise::check_adjustments(&st, &ctx, &f.period, &f.data.adjustments, &f.data.corrections).await?;
     }
     f.data.notes = req.notes;
     if let Some(sbr) = req.sbr_elected {
@@ -2912,6 +3560,7 @@ async fn mark_filed(
         e.add("paid_at", "invalid_date");
     }
     e.finish()?;
+    let filed_on = v::parse_date(&req.filed_at).expect("validated");
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
     f.data.filing = Some(FilingRecord {
         reference: Some(req.reference.clone()),
@@ -2935,13 +3584,62 @@ async fn mark_filed(
         }
     }
     save_in(&mut tx, &ctx, &f).await?;
+    assess_filed(&mut tx, &ctx, &f, filed_on).await?;
     let accepted = req.accept_changes.then_some(true);
     let details = json!({ "kind": kind, "period_start": start, "accepted_changes": accepted });
     ctx.audit_tx(&mut tx, "filing.filed", details).await?;
     tx.commit().await?;
     let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "filed" });
     crate::webhooks::emit(&st, ctx.id, "filing.filed", data).await;
-    Ok(Json(render(&st, &ctx, &f).await?))
+    // The period's audit file and return files, kept in Files (B099); and a filed Corporate Tax return offers to
+    // close the books for its year (B102).
+    let fresh = ctx.refreshed(&st.db).await?;
+    if kind != "ct" {
+        crate::return_file::archive_or_log(&st, &fresh, &kind, f.period).await;
+    }
+    Ok(Json(render(&st, &fresh, &f).await?))
+}
+
+/// The filed return's sealed files as its export writes them (JSON; for VAT also CSV and XLSX): `(name, bytes, mime)`.
+pub(crate) async fn return_files(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+) -> AppResult<Vec<(String, Vec<u8>, &'static str)>> {
+    let p = resolve(st, ctx, kind, &start.to_string()).await?;
+    let f = load(st, ctx, kind, p).await?;
+    let doc = export_json(st, ctx, &f).await?;
+    let key = crate::return_file::key(&st.db).await?;
+    let name = format!("{}-{}-{}", form_name(kind), p.start, p.end);
+    let mut out =
+        vec![(format!("{name}.json"), crate::return_file::json(&key, doc.clone()).into_bytes(), "application/json")];
+    if kind == "vat" {
+        out.push((format!("{name}.csv"), crate::return_file::csv(&key, &doc).into_bytes(), "text/csv"));
+        out.push((format!("{name}.xlsx"), crate::return_file::xlsx_file(&key, &doc), crate::io::XLSX_TYPE));
+    }
+    Ok(out)
+}
+
+/// Archives a filed VAT or Excise return again (or for the first time, one filed before the archive existed).
+async fn archive(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, start)): Path<(Uuid, String, String)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
+    let f = load(&st, &ctx, &kind, p).await?;
+    if f.status != "filed" || kind == "ct" {
+        return Err(AppError::conflict("not_filed", "A filed VAT or Excise return is archived"));
+    }
+    crate::return_file::archive_return(&st, &ctx, &kind, f.period).await?;
+    Ok(Json(crate::files::archive_listing(&st, &ctx).await?))
+}
+
+/// Tax → Archive: the periods archived at filing and at closing, with their files.
+async fn archive_list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(crate::files::archive_listing(&st, &ctx).await?))
 }
 
 fn form_name(kind: &str) -> &'static str {
@@ -3296,11 +3994,16 @@ pub fn stage(kind: &str, p: &Period, today: Date) -> Option<String> {
     if days_left < 0 {
         return Some("overdue".into());
     }
-    let thresholds: &[i64] = if kind == "vat" { &[14, 7, 3, 1] } else { &[90, 30, 7] };
+    let thresholds: &[i64] = match kind {
+        "vat" => &[14, 7, 3, 1],
+        // Excise returns are due 15 days after the month (Executive Regulation Art. 19 as amended by CD 198/2025).
+        "excise" => &[7, 3, 1],
+        _ => &[90, 30, 7],
+    };
     if let Some(t) = thresholds.iter().rev().find(|t| days_left <= **t) {
         return Some(format!("due_{t}"));
     }
-    (kind == "vat" && today > p.end && (today - p.end).whole_days() <= 3).then(|| "closed".into())
+    (kind != "ct" && today > p.end && (today - p.end).whole_days() <= 3).then(|| "closed".into())
 }
 
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
@@ -3317,11 +4020,20 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         let Some(s) = settings(&st.db, cid).await? else { continue };
         let started: OffsetDateTime =
             sqlx::query_scalar("SELECT created_at FROM companies WHERE id = $1").bind(cid).fetch_one(&st.db).await?;
-        for kind in ["vat", "ct"] {
+        // An excise-registered company's months: its registration is sealed, its excise returns are not.
+        let excise: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'excise')")
+                .bind(cid)
+                .fetch_one(&st.db)
+                .await?;
+        let of = |kind: &str, d: Date| {
+            if kind == "excise" { excise::period(d, &s.holidays) } else { period_of(kind, &s, d) }
+        };
+        for kind in ["vat", "ct", "excise"].into_iter().filter(|k| *k != "excise" || excise) {
             // The period that just ended (returns are prepared after the period) and the one before it.
-            let mut cursor = period_of(kind, &s, today).start - Duration::days(1);
+            let mut cursor = of(kind, today).start - Duration::days(1);
             for _ in 0..2 {
-                let p = period_of(kind, &s, cursor);
+                let p = of(kind, cursor);
                 cursor = p.start - Duration::days(1);
                 let status: Option<String> = sqlx::query_scalar(
                     "SELECT status FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3",
@@ -3544,6 +4256,119 @@ mod tests {
         // The same figure entered in the return (a correction of an earlier one) explains it.
         let entered = vat_accounts((&books, &books), period, &ids, &figures("60.01"), (d("0.01"), Decimal::ZERO));
         assert_eq!(entered["ok"], true, "{entered}");
+    }
+
+    /// B177: where deferred input tax goes. Quarters from January; Q4 2026 is due 28 January 2027.
+    #[test]
+    fn deferred_input_tax_is_released_once_into_the_right_return() {
+        let cal = settings(3, date!(2026 - 01 - 01), 12);
+        let (id, tp) = (Uuid::now_v7(), date!(2026 - 10 - 05));
+        let none = std::collections::HashMap::new();
+        let w = |verified: Option<Date>, on: bool, filed: &std::collections::HashMap<Date, Deferred>| {
+            deferral_window(&cal, tp, id, verified, on, filed)
+        };
+        // Not verified: out of box 9 from its tax point, not released yet.
+        assert_eq!(w(None, true, &none), Some((tp, None)));
+        // Verified on 20 January 2027, Q4 2026 not filed: in Q4 itself (verified by its due date), never deferred.
+        assert_eq!(w(Some(date!(2027 - 01 - 20)), true, &none), None);
+        assert_eq!(w(Some(date!(2027 - 01 - 28)), true, &none), None, "on the due date itself");
+        // Verified on 29 January 2027: Q1 2027 takes it, on that day.
+        assert_eq!(w(Some(date!(2027 - 01 - 29)), true, &none), Some((tp, Some(date!(2027 - 01 - 29)))));
+        // Q4 filed on 15 January deferring it, verified on 20 January: Q1 2027, the filed Q4 as it was.
+        let q4 = Deferred { deferred: [id].into(), ..Default::default() };
+        let filed = std::collections::HashMap::from([(date!(2026 - 10 - 01), q4)]);
+        assert_eq!(w(Some(date!(2027 - 01 - 20)), true, &filed), Some((tp, Some(date!(2027 - 01 - 20)))));
+        // Verified after Q1's period, before its due date: Q1 still, on its last day.
+        assert_eq!(w(Some(date!(2027 - 04 - 10)), true, &filed), Some((tp, Some(date!(2027 - 03 - 31)))));
+        // After Q1's due date: Q2.
+        assert_eq!(w(Some(date!(2027 - 04 - 29)), true, &filed), Some((tp, Some(date!(2027 - 04 - 29)))));
+        // Q1 filed releasing it: the release stays where Q1 put it, whatever is verified later.
+        let mut q1 = Deferred::default();
+        q1.released.insert(id, date!(2027 - 02 - 01));
+        let both = std::collections::HashMap::from([
+            (date!(2026 - 10 - 01), Deferred { deferred: [id].into(), ..Default::default() }),
+            (date!(2027 - 01 - 01), q1),
+        ]);
+        assert_eq!(w(Some(date!(2027 - 06 - 01)), true, &both), Some((tp, Some(date!(2027 - 02 - 01)))));
+        // A filed Q4 that claimed it (filed before the setting): never deferred.
+        let claimed = std::collections::HashMap::from([(date!(2026 - 10 - 01), Deferred::default())]);
+        assert_eq!(w(None, true, &claimed), None);
+        // The setting off: nothing new is deferred, and what Q4 deferred comes back on the first day of Q1.
+        assert_eq!(w(None, false, &none), None);
+        assert_eq!(w(None, false, &filed), Some((tp, Some(date!(2027 - 01 - 01)))));
+    }
+
+    /// B097: the registration thresholds, to the fils.
+    #[test]
+    fn registration_thresholds() {
+        let h = Holidays::default();
+        let today = date!(2026 - 12 - 14);
+        let months = |values: &[(i32, &str)]| -> BTreeMap<i32, Decimal> {
+            values.iter().map(|(m, v)| (month_index(date!(2026 - 01 - 01)) + m, v.parse().unwrap())).collect()
+        };
+        let t = |supplies: BTreeMap<i32, Decimal>, expenses: BTreeMap<i32, Decimal>| Thresholds {
+            first: supplies.keys().next().copied(),
+            supplies,
+            expenses,
+        };
+        let at = Thresholds { supplies: months(&[(9, "375000.00")]), ..Default::default() };
+        assert_eq!(
+            registration(&at, false, Decimal::ZERO, today, &h)["status"],
+            "voluntary",
+            "375,000.00 is not above"
+        );
+        let over = Thresholds { supplies: months(&[(9, "375000.01")]), ..Default::default() };
+        let r = registration(&over, false, Decimal::ZERO, today, &h);
+        assert_eq!(
+            (r["status"].as_str(), r["since"].as_str(), r["apply_by"].as_str()),
+            (Some("required"), Some("2026-10-31"), Some("2026-11-30"))
+        );
+        let expected = registration(&Thresholds::default(), false, "375000.01".parse().unwrap(), today, &h);
+        assert_eq!(
+            (expected["status"].as_str(), expected["apply_by"].as_str()),
+            (Some("expected"), Some("2027-01-13"))
+        );
+        assert_eq!(registration(&Thresholds::default(), false, Decimal::ZERO, today, &h)["status"], Value::Null);
+        // A registrant with twelve months of 12,500 (150,000): deregistration, 20 Business Days after the first month
+        // the twelve months were below.
+        let year: Vec<(i32, &str)> = (-13..=10).map(|m| (m, "12500")).collect();
+        let r = registration(&t(months(&year), BTreeMap::new()), true, Decimal::ZERO, today, &h);
+        assert_eq!(r["status"], "deregistration_due");
+        assert_eq!(
+            r["apply_by"].as_str(),
+            Some(business_days_after(&h, date!(2025 - 11 - 30), 20).to_string().as_str())
+        );
+        // Expenses above the voluntary threshold keep it registered (Art. 21(1)(b), 17(2)); so does a short history.
+        let r = registration(&t(months(&year), months(&[(5, "187500.01")])), true, Decimal::ZERO, today, &h);
+        assert_eq!(r["status"], Value::Null);
+        let r = registration(&t(months(&[(5, "1000")]), BTreeMap::new()), true, Decimal::ZERO, today, &h);
+        assert_eq!(r["status"], Value::Null, "less than 12 months in the books");
+    }
+
+    /// B097: the Exempt Person's application, 90 Business Days after the Tax Period (FTA Decision 15/2026 Art. 2-3).
+    #[test]
+    fn exempt_person_application_deadline() {
+        let mut p = corporate_tax::Profile { exempt: true, ..Default::default() };
+        let end = date!(2026 - 12 - 31);
+        assert_eq!(exemption_deadline(&p, end, &Holidays::default()), None, "no category");
+        p.exemption = Some(corporate_tax::Exemption { category: "f".into(), ..Default::default() });
+        // Monday to Friday only: 6 May 2027; New Year's Day (a Friday) a holiday: 7 May.
+        assert_eq!(exemption_deadline(&p, end, &Holidays::default()), Some((end, date!(2027 - 05 - 06))));
+        let new_year = Holidays::of([date!(2027 - 01 - 01)]);
+        assert_eq!(exemption_deadline(&p, end, &new_year), Some((end, date!(2027 - 05 - 07))));
+        p.exemption.as_mut().unwrap().applied_on = Some("2027-02-01".into());
+        assert_eq!(exemption_deadline(&p, end, &Holidays::default()), None, "applied");
+        p.exemption = Some(corporate_tax::Exemption { category: "a".into(), ..Default::default() });
+        assert_eq!(exemption_deadline(&p, end, &Holidays::default()), None, "a government entity does not apply");
+        // The reminder is about the year just ended until its deadline (6 May 2027), then the current one; never a
+        // year before the first Tax Period.
+        let mut cal = settings(3, date!(2026 - 01 - 01), 12);
+        let on = |cal: &Settings, d: Date| exemption_period_end(cal, d, &Holidays::default());
+        assert_eq!(on(&cal, date!(2026 - 12 - 14)), date!(2026 - 12 - 31));
+        assert_eq!(on(&cal, date!(2027 - 05 - 06)), date!(2026 - 12 - 31));
+        assert_eq!(on(&cal, date!(2027 - 05 - 07)), date!(2027 - 12 - 31));
+        cal.ct_first = Some((date!(2027 - 01 - 01), date!(2027 - 12 - 31)));
+        assert_eq!(on(&cal, date!(2027 - 02 - 01)), date!(2027 - 12 - 31));
     }
 
     #[test]

@@ -490,6 +490,28 @@ impl Assessor {
         }
     }
 
+    /// The day assessment `a` of purchase `d` became covered: the later of the earliest supplier check that covers it
+    /// (its `performed_on`) and its supply check (recorded); `None` while it is at risk. Read by the deferral of input
+    /// VAT until verified (`filings::deferrals`, B177).
+    pub fn verified_on(&self, a: &Assessment, d: &ExpenseData) -> Option<Date> {
+        if !(a.supplier_ok && a.supply_ok) {
+            return None;
+        }
+        let day = v::parse_date(&d.date)?;
+        let supplier = profile_of(&self.profiles, d).and_then(|p| {
+            let covering = self.checks.iter().filter(|c| c.supplier_id == p.id && c.covers(day, a.need));
+            covering.filter_map(|c| v::parse_date(&c.data.performed_on)).min()
+        });
+        let uae = time::macros::offset!(+4);
+        let supply = d
+            .supply_check
+            .as_ref()
+            .and_then(|c| c.at.as_deref())
+            .and_then(|at| OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok())
+            .map(|t| t.to_offset(uae).date());
+        supplier.into_iter().chain(supply).max()
+    }
+
     /// A profile's checks as of `today`: the best one in force, the last complete one, and what its next purchase
     /// needs from its supplies around today.
     fn state(&self, p: &Profile, today: Date) -> Value {

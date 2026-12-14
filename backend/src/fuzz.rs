@@ -2131,4 +2131,58 @@ mod stripe_balance {
         assert_eq!((lines[0].line.amount, lines[1].line.amount), (Decimal::new(105000, 2), Decimal::new(-3300, 2)));
         assert_eq!(lines[3].line.amount, Decimal::new(-5000, 3), "thousandths in KWD");
     }
+
+    /// The FTA account worked out from entries as a crafted backup could restore them (`tax_account::compute`):
+    /// any kinds, signs, dates to the calendar's edges and dangling references never panic.
+    #[test]
+    fn fuzz_tax_account() {
+        use crate::tax_account::{Entry, compute, late_payment};
+        use time::{Date, Duration};
+        let mut rng = Rng::new(0x7a8_0b94);
+        let days = [Date::MIN, Date::MAX, Date::from_calendar_date(2026, time::Month::January, 31).unwrap()];
+        let entries = [
+            "assessed",
+            "payment",
+            "penalty",
+            "opening",
+            "offset",
+            "refund_requested",
+            "refund_decided",
+            "refund_paid",
+            "x",
+        ];
+        // NUMERIC(18, 2): what the column holds at most, whatever a backup says.
+        let amounts = ["0", "-0.01", "0.01", "-9999999999999999.99", "9999999999999999.99", "-5000", "3000.5"];
+        for _ in 0..iterations(300) {
+            let ids: Vec<uuid::Uuid> = (0..4).map(|_| uuid::Uuid::from_u128(rng.next() as u128)).collect();
+            let mut list = Vec::new();
+            for _ in 0..rng.below(12) {
+                let day = |rng: &mut Rng| {
+                    let base = *rng.pick(&days);
+                    base.checked_add(Duration::days(rng.below(800) as i64 - 400)).unwrap_or(base)
+                };
+                list.push(Entry {
+                    id: *rng.pick(&ids),
+                    kind: rng.pick(&["vat", "excise", "ct", ""]).to_string(),
+                    period_start: (rng.below(2) == 0).then(|| day(&mut rng)),
+                    disclosure_id: (rng.below(3) == 0).then(|| *rng.pick(&ids)),
+                    entry: rng.pick(&entries).to_string(),
+                    amount: rng.pick(&amounts).parse::<Decimal>().unwrap(),
+                    on_date: day(&mut rng),
+                    due_on: (rng.below(2) == 0).then(|| day(&mut rng)),
+                    origin_end: (rng.below(2) == 0).then(|| day(&mut rng)),
+                    refund_id: (rng.below(2) == 0).then(|| *rng.pick(&ids)),
+                    reference: Some(rng.text(20)),
+                    bank_tx_id: None,
+                });
+            }
+            let today = day_of(&mut rng, &days);
+            let acc = compute(&list, today);
+            assert!(acc.obligations.len() + acc.lots.len() <= 2 * list.len());
+            let _ = late_payment("vat", Decimal::ONE, today, &[], Date::MAX);
+        }
+        fn day_of(rng: &mut Rng, days: &[Date]) -> Date {
+            *rng.pick(days)
+        }
+    }
 }

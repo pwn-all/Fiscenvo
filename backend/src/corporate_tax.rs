@@ -37,6 +37,22 @@ use crate::validate::{Errors, Input as Body};
 use crate::{qfzp, transfer_pricing};
 
 pub const ZERO_RATE_BAND: i64 = 375_000;
+/// The rate above the band (CT Law Art. 3(1)(b); Cabinet Decision 116/2022).
+pub const RATE: Decimal = Decimal::from_parts(9, 0, 0, false, 2);
+
+/// What adding `delta` to the taxable income of a Tax Period computed as `prev` changes its tax by: the rate on what it
+/// moves above the zero-rate band (none for a Qualifying Free Zone Person's period, whose band is nil), nothing when
+/// Small Business Relief applied or no tax did. The test of a prior-period error (Executive Regulation of the Tax
+/// Procedures Law Art. 10(1): above AED 10,000 a voluntary disclosure) and a Corporate Tax disclosure's tax.
+// shortcut: losses carried forward are not re-applied to the corrected income (the impact is the larger, safe side);
+// work the earlier period out again with the correction when companies with losses report such errors.
+pub fn tax_impact(prev: &Result, delta: Decimal) -> Decimal {
+    if !prev.taxable_person || prev.sbr_applied {
+        return round2(Decimal::ZERO);
+    }
+    let tax = |ti: Decimal| round2((ti - prev.zero_rate_band).max(Decimal::ZERO) * RATE);
+    tax(prev.taxable_income + delta) - tax(prev.taxable_income)
+}
 pub const SMALL_BUSINESS_LIMIT: i64 = 3_000_000;
 pub const CASH_BASIS_LIMIT: i64 = 3_000_000;
 pub const IFRS_FOR_SMES_LIMIT: i64 = 50_000_000;
@@ -87,6 +103,9 @@ pub struct AddBacks {
     pub interest_specific: Decimal,
     /// Other add-backs entered by the user.
     pub other: Decimal,
+    /// Errors of earlier Tax Periods with a tax impact of AED 10,000 or less, corrected here (return fields 9.5.1-9.5.4,
+    /// FTA guide CTGTXR1 §9.5; `filings::CtError`).
+    pub prior_period_errors: Decimal,
 }
 
 impl AddBacks {
@@ -110,6 +129,7 @@ impl AddBacks {
             + self.exempt_income_costs
             + self.interest_specific
             + self.other
+            + self.prior_period_errors
     }
 }
 
@@ -713,6 +733,7 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
         exempt_income_costs: Decimal::ZERO,
         interest_specific: manual("interest_specific"),
         other: manual("other_addbacks"),
+        prior_period_errors: manual("prior_period_errors"),
     }
 }
 

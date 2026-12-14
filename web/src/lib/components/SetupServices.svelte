@@ -11,6 +11,7 @@
 	import SmtpSettings from './SmtpSettings.svelte';
 	import EinvoicingSetup from './EinvoicingSetup.svelte';
 	import AiSetup from './AiSetup.svelte';
+	import AdjustingEntries from './ledger/AdjustingEntries.svelte';
 	import PaymentsSetup from './PaymentsSetup.svelte';
 	import PluginsSettings from './PluginsSettings.svelte';
 	import PhoneSettings from './PhoneSettings.svelte';
@@ -29,6 +30,7 @@
 	const ICONS: Record<SetupStep, IconName> = {
 		email: 'send',
 		einvoicing: 'file',
+		corrections: 'shield',
 		ai: 'sliders',
 		payments: 'wallet',
 		phone: 'phone',
@@ -126,6 +128,12 @@
 								<SmtpSettings {cid} />
 							{:else if id === 'einvoicing'}
 								<EinvoicingSetup {cid} ondone={refresh} />
+							{:else if id === 'corrections'}
+								{#key status}
+									{#await get<{ adjusting_entries_only: boolean }>(`/api/companies/${cid}/ledger/settings`) then s}
+										<AdjustingEntries {cid} on={s.adjusting_entries_only} onchange={refresh} />
+									{/await}
+								{/key}
 							{:else if id === 'ai'}
 								<AiSetup {cid} />
 							{:else if id === 'payments'}

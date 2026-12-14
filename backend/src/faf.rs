@@ -943,6 +943,24 @@ async fn gl_table(
     ))
 }
 
+/// The VAT (or Excise) audit file of `[from, to]`, its name and its seal, for the tax archive (`return_file::archive`).
+pub(crate) async fn file(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+    excise: bool,
+) -> AppResult<(String, String, String)> {
+    let q = RangeIn { from: from.to_string(), to: to.to_string() };
+    let b = if excise { build_excise(st, ctx, &q).await? } else { build(st, ctx, &q).await? };
+    let trn = if excise { excise::load_profile(st, ctx).await?.trn } else { None }
+        .or(ctx.profile(&st.db).await?.trn)
+        .unwrap_or_else(|| if excise { "EXCISE".into() } else { "FAF".into() });
+    let name = format!("{trn}_{}_{from}_{to}.csv", if excise { "ExciseFAF" } else { "FAF" });
+    let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
+    Ok((name, b.csv, seal))
+}
+
 /// The validation summary only (nothing is exported).
 async fn check(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {
     Ok(Json(build(&st, &ctx, &q).await?.summary))
@@ -1200,8 +1218,38 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             money(in_fcy(tax)),
         ]);
     }
-    out += &row(vec!["PurcDataEnd".into(), money(p_value), money(p_tax), receipts.len().to_string()]);
-    let return_imports: Decimal = events.iter().filter(|e| within(e.date) && e.kind == "import").map(|e| e.tax).sum();
+    // Errors of earlier months the returns of the dates corrected (B096), on the last day of the return reporting
+    // each: imports (boxes 1 and 4) here, releases and deductions (3, 7) with the supplies. Production (2) is in the
+    // Stock File and stockpiling (5) has no listing, so theirs are in the return only.
+    let mut corrections = filings::corrections_of(st, ctx, "excise", from, to).await?;
+    // Voluntary disclosures of earlier months, on the day each was submitted (B095).
+    corrections.extend(crate::disclosures::submitted_corrections(st, ctx, "excise", from, to).await?);
+    let correction = |reported: Date, c: &filings::Correction, tax: Decimal, code: &str, purchase: bool| {
+        let what = text(&format!("Correction of the excise return of {}: {}", c.period, c.note), 250);
+        let mut cells =
+            vec![String::new(), String::new(), date(reported), text(&format!("Correction {}", c.period), 50)];
+        if purchase {
+            cells.push(String::new()); // PermitNo
+        }
+        cells.extend(["1".into(), what, money(c.amount), money(tax), code.into()]);
+        if !purchase {
+            cells.push(String::new()); // Country
+        }
+        cells.extend(["XXX".into(), money(Decimal::ZERO), money(Decimal::ZERO)]);
+        row(cells)
+    };
+    let mut corrected_imports = Decimal::ZERO;
+    let mut p_count = receipts.len();
+    for (reported, c) in corrections.iter().filter(|(_, c)| c.box_id == "1" || c.box_id == "4") {
+        out += &correction(*reported, c, c.vat, "T", true);
+        (p_value, p_tax, corrected_imports, p_count) =
+            (p_value + c.amount, p_tax + c.vat, corrected_imports + c.vat, p_count + 1);
+        imports_tax += c.vat;
+    }
+    out += &row(vec!["PurcDataEnd".into(), money(p_value), money(p_tax), p_count.to_string()]);
+    let return_imports: Decimal =
+        events.iter().filter(|e| within(e.date) && e.kind == "import").map(|e| e.tax).sum::<Decimal>()
+            + corrected_imports;
 
     // 3. Supplies: invoice and credit note lines of excise goods, with the excise due on releases from a
     // designated zone (T) and the excise deducted on exports (D, negative).
@@ -1257,9 +1305,17 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             ]);
         }
     }
+    let mut corrected_supplies = Decimal::ZERO;
+    for (reported, c) in corrections.iter().filter(|(_, c)| c.box_id == "3" || c.box_id == "7") {
+        let (tax, code) = if c.box_id == "7" { (-c.vat, "D") } else { (c.vat, "T") };
+        out += &correction(*reported, c, tax, code, false);
+        (s_value, s_tax, s_count, corrected_supplies) =
+            (s_value + c.amount, s_tax + tax, s_count + 1, corrected_supplies + tax);
+    }
     out += &row(vec!["SuppDataEnd".into(), money(s_value), money(s_tax), s_count.to_string()]);
     let return_supplies: Decimal =
-        events.iter().filter(|e| within(e.date) && e.source == "invoice").map(|e| e.tax).sum();
+        events.iter().filter(|e| within(e.date) && e.source == "invoice").map(|e| e.tax).sum::<Decimal>()
+            + corrected_supplies;
 
     // 4. General ledger.
     let (gl, ledger, _) = gl_table(st, ctx, from, to).await?;

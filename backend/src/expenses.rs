@@ -308,7 +308,8 @@ pub struct InputVatChange {
     pub date: Date,
     /// "unpaid": six months after the due date (Executive Regulation Art. 54(2)); "bad_debt": the supplier's write-off
     /// notice (Decree-Law Art. 64(2)); "paid": paid afterwards, recovered again; "cash": paid in cash above the limit
-    /// after the tax point, or paid another way when the cash limit had taken it (Art. 54(3)).
+    /// after the tax point, or paid another way when the cash limit had taken it (Art. 54(3)); "deferred" and
+    /// "released": held until the supplier and the supply are verified (FTA Decision 13/2026, B177).
     pub reason: &'static str,
     /// Input tax added (negative: taken back) in boxes 9 and 10.
     pub box9: Decimal,
@@ -1223,6 +1224,9 @@ pub struct StoredExpense {
     pub imported: Option<time::Date>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+    /// Under "defer input VAT until verified" (B177): its box 9 input tax is out of the returns from its tax point until
+    /// the release day (`None`: still deferred). Set by `filings::deferrals` where returns and the books are worked out.
+    pub deferral: Option<(time::Date, Option<time::Date>)>,
 }
 
 impl StoredExpense {
@@ -1278,8 +1282,13 @@ impl StoredExpense {
     // company with exempt supplies needs it.
     pub fn input_vat_changes(&self) -> Vec<InputVatChange> {
         let d = &self.data;
-        // A reversed bill keeps its changes: the reversal undoes them on their own days (`ledger::derive`).
-        if self.approval.is_some() || self.imported.is_some() || !self.is_bill() || d.credit_note {
+        // A reversed bill keeps its changes: the reversal undoes them on their own days (`ledger::derive`). A purchase
+        // paid when bought changes only while its input tax is deferred until verified (`deferral`, box 9 only).
+        if self.approval.is_some()
+            || self.imported.is_some()
+            || d.credit_note
+            || (!self.is_bill() && self.deferral.is_none())
+        {
             return Vec::new();
         }
         let Some(tp) = d.tax_point() else { return Vec::new() };
@@ -1311,19 +1320,25 @@ impl StoredExpense {
         };
         let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
         let at_tax_point = recovers(tp);
-        let days: std::collections::BTreeSet<Date> = [Some(tp), reduced_on, notice.map(|n| n.0)]
-            .into_iter()
-            .flatten()
-            .chain(d.paid().iter().filter_map(dated))
-            .map(|t| t.max(tp))
-            .collect();
+        // Deferred until verified: box 9's input tax is held in full from the tax point to the release (B177), whatever
+        // else holds part of it, so a six-month take-back inside the window moves nothing twice.
+        let deferred = |t: Date| self.deferral.is_some_and(|(from, until)| from <= t && until.is_none_or(|u| t < u));
+        let (deferred_from, released_on) = self.deferral.map_or((None, None), |(f, u)| (Some(f), u));
+        let days: std::collections::BTreeSet<Date> =
+            [Some(tp), reduced_on, notice.map(|n| n.0), deferred_from, released_on]
+                .into_iter()
+                .flatten()
+                .chain(d.paid().iter().filter_map(dated))
+                .map(|t| t.max(tp))
+                .collect();
         // What 1310 holds and what moved from the cost to 1300, by box: changes are their differences, so the rounding
         // of each state never adds up to a cent left over.
         let (mut held, mut moved) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
         let mut out = Vec::new();
         for t in days {
             let (k, f) = (recovers(t), unpaid_share(t));
-            let now_held = (round2(v9 * k * f), round2(v10 * k * f));
+            let f9 = if deferred(t) { Decimal::ONE } else { f };
+            let now_held = (round2(v9 * k * f9), round2(v10 * k * f));
             let now_moved = (v9 * (k - at_tax_point), v10 * (k - at_tax_point));
             let (box9, box10) =
                 (now_moved.0 - moved.0 - (now_held.0 - held.0), now_moved.1 - moved.1 - (now_held.1 - held.1));
@@ -1335,6 +1350,8 @@ impl StoredExpense {
             }
             let reason = match () {
                 _ if !cost.is_zero() => "cash",
+                _ if released_on == Some(t) && suspended < Decimal::ZERO => "released",
+                _ if deferred_from == Some(t) && deferred(t) && suspended > Decimal::ZERO => "deferred",
                 _ if suspended < Decimal::ZERO => "paid",
                 _ if notice.is_some_and(|(on, _)| on.max(tp) == t) => "bad_debt",
                 _ => "unpaid",
@@ -1368,6 +1385,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpens
         imported,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        deferral: None,
     })
 }
 
@@ -1721,6 +1739,7 @@ pub(crate) async fn insert_row(
         imported: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        deferral: None,
     })
 }
 
@@ -1917,6 +1936,7 @@ pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<D
         imported,
         created_at: now,
         updated_at: now,
+        deferral: None,
     };
     let posted = [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
         .into_iter()
@@ -2510,6 +2530,9 @@ struct ReverseIn {
     updated_at: Option<String>,
     /// The corrected purchase, entered with the reversal.
     replacement: Option<ExpenseIn>,
+    /// A purchase a bank line is matched to: the match moves to the corrected copy in the same transaction (same
+    /// amount and supplier; docs/LEDGER.md "Corrections by adjusting entries").
+    rematch: bool,
 }
 
 /// Reverses a posted purchase (docs/LEDGER.md "Corrections by adjusting entries"): it leaves the returns and reports,
@@ -2524,7 +2547,11 @@ async fn reverse(
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
-    ensure_reversible(&st, &ctx, &e).await?;
+    if body.rematch {
+        // Moving the bank match writes the bank line too.
+        ctx.need(crate::access::Area::Bank, true)?;
+    }
+    ensure_reversible_as(&st, &ctx, &e, body.rematch).await?;
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
     if version != e.updated_at {
         return Err(changed());
@@ -2532,6 +2559,32 @@ async fn reverse(
     let replacement = match body.replacement {
         Some(r) => Some(corrected(&st, &ctx, &e, r).await?),
         None => None,
+    };
+    // The bank line paid this amount to this supplier: the copy it moves to must say the same, and be in the books now.
+    let lines = if body.rematch {
+        let Some((data, _, approval, _)) = &replacement else {
+            return Err(AppError::field("replacement", "required"));
+        };
+        let same_payee =
+            data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
+        // Paid as the line paid it: the same day (so from the same account, `corrected`), not turned into a bill.
+        if !same_payee
+            || data.currency != e.data.currency
+            || crate::bank::to_supplier(data) != crate::bank::to_supplier(&e.data)
+            || data.paid_at != e.data.paid_at
+            || data.due_date != e.data.due_date
+        {
+            return Err(AppError::field("replacement", "rematch_mismatch"));
+        }
+        if approval.is_some() {
+            return Err(AppError::conflict(
+                "approval_pending",
+                "The corrected copy needs approval: reset the bank line first",
+            ));
+        }
+        Some(crate::bank::lines_paying(&st, &ctx, e.id).await?)
+    } else {
+        None
     };
     let file = match &replacement {
         Some(_) => attachment(&st, &ctx, id).await?,
@@ -2579,9 +2632,19 @@ async fn reverse(
         Some(c) if c.approval.is_some() => None,
         _ => Some(reverse_tx(&st, &ctx, &mut tx, &e, version, copy.as_ref().map(|c| c.id)).await?),
     };
+    if let (Some(c), Some(lines)) = (copy.as_ref(), lines) {
+        let label = format!("{} · {}", c.data.supplier_name, c.data.date);
+        crate::bank::move_expense_link(&mut tx, &ctx, lines, e.id, c.id, &label).await?;
+    }
     if reversed.is_some() {
         let replaced_by = copy.as_ref().map(|c| c.id);
-        ctx.audit_tx(&mut tx, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await?;
+        let rematched = body.rematch.then_some(true);
+        ctx.audit_tx(
+            &mut tx,
+            "expense.reversed",
+            json!({ "expense_id": id, "replaced_by": replaced_by, "rematched": rematched }),
+        )
+        .await?;
     }
     tx.commit().await?;
     if let Some(c) = &copy {
@@ -2615,6 +2678,11 @@ async fn ensure_no_pending_correction(tx: &mut sqlx::PgConnection, ctx: &Company
 
 /// `409` unless posted purchase `e` can be reversed now; checked again when an approver approves its corrected copy.
 pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    ensure_reversible_as(st, ctx, e, false).await
+}
+
+/// `ensure_reversible`; with `rematch`, a bank line matched to it is no obstacle (the match moves to the copy).
+async fn ensure_reversible_as(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense, rematch: bool) -> AppResult<()> {
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
@@ -2629,10 +2697,13 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
     }
     crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
     ensure_no_payments(e)?;
-    // shortcut: the bank line would stay matched to the reversed purchase; moving the match to the copy is left to
-    // the user (reset, then match the copy).
-    if crate::bank::linked_expenses(st, ctx).await?.contains(&e.id) {
-        return Err(AppError::conflict("reconciled", "A bank line is matched to this purchase: reset that line first"));
+    // A matched purchase is reversed with its corrected copy, the match moving to it (`rematch`), or after the line is
+    // reset.
+    if !rematch && crate::bank::linked_expenses(st, ctx).await?.contains(&e.id) {
+        return Err(AppError::conflict(
+            "reconciled",
+            "A bank line is matched to this purchase: reverse and re-enter it (the match moves), or reset that line first",
+        ));
     }
     // The reversal is dated as the entries it reverses, a capital purchase's register entries included.
     ensure_open(st, ctx, &e.data, None).await?;
@@ -3394,6 +3465,7 @@ mod tests {
             imported,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            deferral: None,
         };
         let entries = |d: &ExpenseData| -> Vec<_> {
             [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
@@ -3586,6 +3658,7 @@ mod tests {
             imported: None,
             created_at: now,
             updated_at: now,
+            deferral: None,
         }
     }
 

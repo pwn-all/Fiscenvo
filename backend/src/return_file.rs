@@ -180,17 +180,7 @@ pub async fn sealed_list(
     let key = key(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
     let (mime, ext, body) = match format {
-        "csv" => {
-            let mut out = columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n";
-            for r in &rows {
-                let cell = |c: &&str| match &r[*c] {
-                    v @ (Value::Object(_) | Value::Array(_)) => csv_cell(&json!(v.to_string())),
-                    v => csv_cell(v),
-                };
-                out += &(columns.iter().map(cell).collect::<Vec<_>>().join(",") + "\n");
-            }
-            ("text/csv; charset=utf-8", "csv", seal_csv(&key, out).into_bytes())
-        }
+        "csv" => ("text/csv; charset=utf-8", "csv", list_csv(&key, columns, &rows).into_bytes()),
         "json" => {
             let doc = json!({
                 "list": list, "company": profile.legal_name, "trn": profile.trn, "from": from, "to": to,
@@ -202,6 +192,106 @@ pub async fn sealed_list(
         _ => return Err(AppError::field("format", "invalid")),
     };
     Ok(io::download(mime, format!("{name}.{ext}"), body))
+}
+
+/// Records as a sealed CSV: a row per record with `columns`, nested values as JSON, then the seal row.
+pub fn list_csv(key: &Secret32, columns: &[&str], rows: &[Value]) -> String {
+    let mut out = columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n";
+    for r in rows {
+        let cell = |c: &&str| match &r[*c] {
+            v @ (Value::Object(_) | Value::Array(_)) => csv_cell(&json!(v.to_string())),
+            v => csv_cell(v),
+        };
+        out += &(columns.iter().map(cell).collect::<Vec<_>>().join(",") + "\n");
+    }
+    seal_csv(key, out)
+}
+
+// ---------------------------------------------------------------------------
+// Tax archive (B099)
+// ---------------------------------------------------------------------------
+
+/// Years the archive keeps what it holds: the VAT and Excise records' five years (Decree-Law 8/2017 Art. 78; Tax
+/// Procedures Law Art. 6). A company with real estate keeps them 15 years and lengthens the folder's retention.
+pub const ARCHIVE_YEARS: u32 = 5;
+
+/// The period's audit file with its seal, the return's sealed files and the period's audit trail, kept in Files →
+/// "Tax archive/<return>" when a VAT or Excise return is filed (FTA Requirements Document 3.1.3: the FAF when data is
+/// archived). Never stops the filing: a failure is logged, and "Archive" on the return makes it again.
+pub async fn archive_return(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    p: crate::filings::Period,
+) -> AppResult<Vec<uuid::Uuid>> {
+    let title = format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end);
+    let folder = crate::files::archive_folder(st, ctx, &[crate::files::ARCHIVE, &title], ARCHIVE_YEARS).await?;
+    let mut ids = Vec::new();
+    let (name, csv, seal) = crate::faf::file(st, ctx, p.start, p.end, kind == "excise").await?;
+    ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
+    ids.push(
+        crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,
+    );
+    for (name, bytes, mime) in crate::filings::return_files(st, ctx, kind, p.start).await? {
+        ids.push(crate::files::archive_file(st, ctx, folder, &name, &bytes, mime).await?);
+    }
+    let audit = crate::team::audit_csv(st, ctx, p.start, crate::filings::today()).await?;
+    let name = format!("audit-trail-{}-{}.csv", p.start, crate::filings::today());
+    ids.push(crate::files::archive_file(st, ctx, folder, &name, audit.as_bytes(), "text/csv").await?);
+    ctx.audit(
+        &st.db,
+        "filing.archived",
+        json!({ "kind": kind, "period_start": p.start.to_string(), "files": ids.len() }),
+    )
+    .await;
+    Ok(ids)
+}
+
+/// `archive_return`, logged instead of failing (filing never waits on it).
+pub async fn archive_or_log(st: &AppState, ctx: &CompanyCtx, kind: &str, p: crate::filings::Period) {
+    if let Err(e) = archive_return(st, ctx, kind, p).await {
+        tracing::warn!("tax archive of the {kind} return from {} not written: {e:?}", p.start);
+    }
+}
+
+/// When the books are closed to `until`: the VAT audit file (and the Excise one of a registered company) of the days
+/// closed `[from, until]` with their seals and the audit trail, in "Tax archive/Books closed <from> – <until>".
+pub async fn archive_books(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: time::Date,
+    until: time::Date,
+) -> AppResult<Vec<uuid::Uuid>> {
+    // The audit file covers five years at most.
+    let from = from.max(until - time::Duration::days(5 * 365));
+    let title = format!("Books closed {from} – {until}");
+    let folder = crate::files::archive_folder(st, ctx, &[crate::files::ARCHIVE, &title], ARCHIVE_YEARS).await?;
+    let mut ids = Vec::new();
+    let excise = crate::excise::load_profile(st, ctx).await?.registered;
+    for excise in [false, true].into_iter().filter(|x| !x || excise) {
+        let (name, csv, seal) = crate::faf::file(st, ctx, from, until, excise).await?;
+        ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
+        ids.push(
+            crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,
+        );
+    }
+    let audit = crate::team::audit_csv(st, ctx, from, crate::filings::today()).await?;
+    let name = format!("audit-trail-{from}-{}.csv", crate::filings::today());
+    ids.push(crate::files::archive_file(st, ctx, folder, &name, audit.as_bytes(), "text/csv").await?);
+    ctx.audit(
+        &st.db,
+        "ledger.books_archived",
+        json!({ "from": from.to_string(), "until": until.to_string(), "files": ids.len() }),
+    )
+    .await;
+    Ok(ids)
+}
+
+/// `archive_books`, logged instead of failing (closing never waits on it).
+pub async fn archive_books_or_log(st: &AppState, ctx: &CompanyCtx, from: time::Date, until: time::Date) {
+    if let Err(e) = archive_books(st, ctx, from, until).await {
+        tracing::warn!("tax archive of the books closed to {until} not written: {e:?}");
+    }
 }
 
 fn details(doc: &Value) -> Vec<(&'static str, String)> {

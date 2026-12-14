@@ -773,6 +773,111 @@ async fn insert(
     Ok(id)
 }
 
+/// The top folder of what the app archives at filing and at closing (docs/FILES.md "Tax archive").
+pub const ARCHIVE: &str = "Tax archive";
+
+/// The folder at `path` from the root, each made when missing: the first with `years` of retention, all for the Tax
+/// area only, and the first for owners and admins only (it holds the audit trail, which only they read: `team.rs`).
+/// Made under a lock, so two archives at once share their folders.
+pub(crate) async fn archive_folder(st: &AppState, ctx: &CompanyCtx, path: &[&str], years: u32) -> AppResult<Uuid> {
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    // Owners and admins always see a folder with members; naming them shuts everyone else out.
+    let admins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM memberships WHERE company_id = $1 AND role IN ('owner', 'admin') ORDER BY user_id",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut parent: Option<Uuid> = None;
+    for (depth, name) in path.iter().enumerate() {
+        let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, data FROM file_folders WHERE company_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(parent)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut found = None;
+        for (id, sealed) in rows {
+            if open_doc::<FolderData>(&ctx.dek, "file_folders", id, &sealed)?.name == *name {
+                found = Some(id);
+                break;
+            }
+        }
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = Uuid::now_v7();
+                let data = FolderData {
+                    name: name.to_string(),
+                    area: Some(Area::Tax),
+                    members: if depth == 0 { admins.clone() } else { Vec::new() },
+                    retention_years: (depth == 0).then_some(years),
+                };
+                sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
+                    .bind(id)
+                    .bind(ctx.id)
+                    .bind(parent)
+                    .bind(seal_doc(&ctx.dek, "file_folders", id, &data))
+                    .execute(&mut *tx)
+                    .await?;
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    tx.commit().await?;
+    Ok(parent.expect("a path"))
+}
+
+/// Keeps `bytes` as file `name` in `folder`: a new version of the file of that name when there is one (an archive made
+/// again keeps the earlier copy as a version), else a new file.
+pub(crate) async fn archive_file(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    folder: Uuid,
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<Uuid> {
+    let by = ctx.auth.name.clone();
+    let version = VersionData { filename: name.into(), uploaded_by: by.clone(), signature: None };
+    if let Some(f) = load_all(st, ctx).await?.into_iter().find(|f| f.folder_id == Some(folder) && f.data.name == name) {
+        let mut tx = ctx.begin(&st.db).await?;
+        add_version_in(&mut tx, ctx, f.id, bytes, mime, &version).await?;
+        tx.commit().await?;
+        return Ok(f.id);
+    }
+    let date = Some(crate::invoices::today().to_string());
+    let data = FileData { name: name.into(), date, uploaded_by: by, ..Default::default() };
+    insert(st, ctx, Some(folder), &data, bytes, mime, &version).await
+}
+
+/// The archive's periods and their files (Tax → Archive), newest folder first; `null` before anything was archived.
+pub(crate) async fn archive_listing(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let tree = Tree::load(st, ctx, false).await?;
+    let root = tree.0.values().find(|f| f.parent_id.is_none() && f.data.name == ARCHIVE).map(|f| f.id);
+    // As Files shows it: a member the folder is closed to sees nothing of it.
+    let Some(root) = root.filter(|r| tree.reaches(ctx, Some(*r), false)) else { return Ok(Value::Null) };
+    let files = load_all(st, ctx).await?;
+    let mut periods: Vec<&Folder> =
+        tree.0.values().filter(|f| f.parent_id == Some(root) && tree.reaches(ctx, Some(f.id), false)).collect();
+    periods.sort_by_key(|p| std::cmp::Reverse(p.id));
+    let list: Vec<Value> = periods
+        .iter()
+        .map(|p| {
+            let inside: Vec<Value> =
+                files.iter().filter(|f| f.folder_id == Some(p.id)).map(|f| file_json(&tree, ctx, f)).collect();
+            json!({ "folder_id": p.id, "name": p.data.name, "files": inside })
+        })
+        .collect();
+    Ok(json!({ "folder_id": root, "retention_years": tree.retention(Some(root)), "periods": list }))
+}
+
 /// A document the app made as evidence for records (a notice to a customer), kept at the top level of Files and
 /// linked to them, dated today.
 pub(crate) async fn store_generated(

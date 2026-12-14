@@ -1355,7 +1355,23 @@ status.
 - The VAT period is locked (section 10).
 - A filed return cannot be reopened, by anyone.
 - Corrections go into a later period: a net difference up to AED 10,000 in a later return, above that
-  a voluntary disclosure on EmaraTax.
+  a voluntary disclosure (6.13).
+- The return's **Payment** card shows what it owes the FTA, what came from your credits and what is still
+  outstanding, with an estimate of the late-payment penalty (14% a year, charged monthly from the day after the due
+  date). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
+  Excise, 2600 Corporate Tax) and picks the return it pays. Until it is paid, the return stays **overdue** on the Tax
+  page and you get one reminder email.
+- A VAT or Excise return's audit file with its seal, its return files and the audit trail are kept in
+  **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the audit trail). They cannot be
+  deleted for 5 years.
+
+**Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
+with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
+uses a credit against later tax and penalties, oldest first; a credit not used or refunded within five years from
+the end of its period lapses, and you get an email 90 and 30 days before. Choose **Record** (owner or admin) for a
+payment, a penalty the FTA charged, a credit from before Fiscenvo, a credit the FTA used elsewhere, or a refund
+applied for, decided or received. For a refund application, **Largest input tax** on the return exports the
+purchases with the most input tax.
 
 Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
 `filing.approved`, `filing.reopened`, `filing.exported`, `filing.submitted` and `filing.filed`.
@@ -1480,6 +1496,37 @@ country of origin for the e-invoice.
   invoice (more options) or at the point of sale (when paying). A tagged sale needs at least AED 250 of goods excluding
   VAT; items marked **Outside the Tax Refunds for Tourists Scheme** do not count. *Tax → VAT registers → Tax-free sales*
   lists them for the operator's statement.
+
+### 6.13 Voluntary disclosures
+
+An error of a filed return that changes its tax by more than AED 10,000 (or moves supplies between emirates, or
+misreports zero-rated or exempt supplies) goes to the FTA as a voluntary disclosure within 20 business days of
+finding it. On the filed return choose **Prepare a voluntary disclosure**:
+
+1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
+   Tax: taxable income), say why the return was wrong and when you found the error.
+2. Choose the account the extra tax is booked against, or *Nothing* when the books are already right.
+3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
+   penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
+   already notified a tax audit.
+4. An owner or admin approves it, you file it on EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then
+   choose **Record as submitted** with the EmaraTax reference. It is final from then on: its tax is due 20 business
+   days later and appears in the FTA account, the penalty is booked on 7370 Tax penalties, and a later return cannot
+   correct the same box again.
+
+Tax → **Disclosures** lists them all.
+
+### 6.14 VAT registration thresholds and deferred input VAT
+
+The **Tax** page compares your taxable supplies of the last 12 months with the VAT thresholds: above AED 375,000 a
+company not registered must apply within 30 days, above AED 187,500 it may register voluntarily, and a registered
+company below AED 187,500 for 12 months applies to deregister within 20 business days. A notice and one email tell
+you when.
+
+**Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
+makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
+that needs them stays out of box 9 until they are complete, and comes back in the first open return due after that.
+A filed return never changes.
 
 ## 7. Corporate Tax
 
@@ -1712,8 +1759,10 @@ document corrects the books.
 #### Corrections by adjusting entries only
 
 For FTA-accredited use, switch on **Accounting → Settings → Corrections by adjusting entries only** (owner
-or admin). It is off unless you switch it on. Each switch is kept in the History below it and in the audit
-log. While it is on:
+or admin). A company created as VAT-registered starts with it on (the onboarding's *Corrections by adjusting entries*
+step shows it, and you can turn it off there); otherwise it is off unless you switch it on. Each switch is kept in the
+History below it and in the audit log. **Tax → Archive → Certification readiness** shows how your configuration stands
+against the FTA's requirements. While it is on:
 
 - A purchase in the books can no longer be deleted, nor changed in its date, supplier, document number,
   description, category, currency, amounts, VAT treatment, recoverable share, customs fields, service period
@@ -1725,7 +1774,9 @@ log. While it is on:
   **Reverse and save the copy**. Fiscenvo removes the original from the VAT return and the reports, keeps its
   entries in the books with a reversal dated as they were (so the VAT period stays right), and records the
   copy as a new purchase. Each links to the other (**Open the corrected copy**, **Open the reversed
-  original**), and the original's History shows the reversal. **Reverse** alone removes a purchase that
+  original**), and the original's History shows the reversal. When a bank line paid the purchase, Fiscenvo asks
+  whether to move the bank match to the corrected copy in the same step (the copy must keep the amount and the
+  supplier), so the line stays reconciled. **Reverse** alone removes a purchase that
   should not be there. A reversed purchase stays as it is, its file and supplier included.
 - With expense approvals on, a copy that needs approval waits for it like any purchase, and the original stays
   in the books until an approver approves the copy; the approval reverses the original.
@@ -1761,6 +1812,13 @@ A period is closed in either of two ways:
   every date up to and including it is closed. Use it to close a month or a financial year, also inside
   a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
   date cannot be in the future. Closing further (a later date) needs an owner or admin.
+
+**Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
+reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),
+and shows what to review (deliveries not invoiced, balances on clearing accounts, negative stock, foreign balances not
+revalued, VAT and Excise returns not filed). Add your own tasks with who they are for, tick them done, then **Close the
+books**. With something still open only an owner can close, giving the reason. A filed Corporate Tax return offers to
+close the books to the end of its year.
 
 ### 10.2 What is blocked afterwards
 

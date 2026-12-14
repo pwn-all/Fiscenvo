@@ -41,6 +41,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("files", "files"),
     ("file_versions", "files"),
     ("journals", "ledger"),
+    ("close_periods", "ledger"),
     ("ledger_settings", "ledger"),
     ("asset_classes", "ledger"),
     ("leases", "ledger"),
@@ -48,6 +49,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("budgets", "ledger"),
     ("fx_revaluations", "ledger"),
     ("filings", "tax"),
+    ("disclosures", "tax"),
+    ("tax_account_entries", "tax"),
     ("reminder_log", "tax"),
     ("company_holidays", "tax"),
     ("ct_profiles", "tax"),
@@ -226,6 +229,8 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "tourist_refund_scheme",
     "einvoicing_enc",
     "rc_declarations",
+    "defer_unverified_vat",
+    "defer_unverified_vat_since",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";

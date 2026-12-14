@@ -446,6 +446,9 @@ const FIXED: &[(&str, &str)] = &[
     // Not a valid LEI: the lookup is refused before it would call GLEIF.
     ("lookup/lei/", "5493001KJTIIGC8Y1R13"),
     ("reports/vat-registers/", "exports"),
+    ("filings/vat/", "2026-07-01"),
+    // Closing the books to before anything the seed records (`closing.rs`).
+    ("close/", "2025-12-31"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -472,6 +475,8 @@ pub const UNSEEDED: &[&str] = &[
     "attendance/timesheets/",
     "stock/assemblies/",
     "stock/landed-costs/",
+    // A voluntary disclosure needs a filed return (tests/fta_gaps.rs checks its cross-company access).
+    "disclosures/",
 ];
 
 /// Every key the routes need (`route_inventory` checks this list against the source).
@@ -493,6 +498,7 @@ pub const KEYS: &[&str] = &[
     "bank/transactions/",
     "budgets/",
     "calls/",
+    "close/",
     "chats/",
     "chats/{id}/actions/",
     "claims/",
@@ -507,6 +513,7 @@ pub const KEYS: &[&str] = &[
     "custom-reports/",
     "customers/",
     "delivery-notes/",
+    "disclosures/",
     "do-not-call/",
     "documents/",
     "einvoicing/changes/",
@@ -520,6 +527,7 @@ pub const KEYS: &[&str] = &[
     "files/links/",
     "filings/",
     "filings/ct/",
+    "filings/vat/",
     "filings/{kind}/",
     "groups/",
     "history/",
@@ -580,6 +588,7 @@ pub const KEYS: &[&str] = &[
     "stock/transfers/{id}/",
     "suppliers/",
     "suppliers/{id}/checks/",
+    "tax-account/entries/",
     "tax-settings/holidays/",
     "time-entries/",
     "tokens/",
@@ -1011,6 +1020,13 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("webhooks/".into(), id_of(&hook));
     let token = post!("tokens", json!({ "name": format!("{m} zapier"), "scope": "write", "expires_days": 30 }));
     ids.insert("tokens/".into(), id_of(&token));
+    // A credit from before the app in the FTA account (B094).
+    let account = post!(
+        "tax-account/entries",
+        json!({ "entry": "opening", "kind": "vat", "amount": "100", "on_date": "2026-01-10", "origin_end": "2025-12-31",
+                "reference": format!("{m} ref") })
+    );
+    ids.insert("tax-account/entries/".into(), account["entries"][0]["id"].as_str().unwrap().to_string());
     let invite = post!("invitations", json!({ "email": format!("{}-x@sweep.ae", w.run), "role": "viewer" }));
     ids.insert("invitations/".into(), invite["invitation"]["id"].as_str().unwrap().to_string());
     let export = b

@@ -327,7 +327,9 @@ with box 1 as a whole.
 | `blocked_input_claimed` | Entertainment or vehicle costs with recoverable VAT. |
 | `employee_benefit_input_claimed` | Employee benefits dated from 1 October 2026 claiming input tax without an exception that fully holds (a larger family than the employee, one spouse and three children; a new hire housed over 30 days): Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026, FTA Decision 17/2026 ([PURCHASING.md](PURCHASING.md#employee-benefits)). |
 | `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. |
-| `input_tax_supplier_unverified` | Purchases dated from 1 October 2026 whose input tax the supplier charged and FTA Decision 13/2026 wants verified, without a supplier check in force on the purchase date (an enhanced one above AED 375,000) or without their supply checks; the return shows that input tax at risk (`unverified_input_tax`, live and outside the approved figures, so recording a check after approval does not flag the return as changed). A warning, never a figure: Decree-Law Art. 54 (bis) lets the FTA deny it ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). |
+| `input_tax_supplier_unverified` | Purchases dated from 1 October 2026 whose input tax the supplier charged and FTA Decision 13/2026 wants verified, without a supplier check in force on the purchase date (an enhanced one above AED 375,000) or without their supply checks; the return shows that input tax at risk (`unverified_input_tax`, live and outside the approved figures, so recording a check after approval does not flag the return as changed). A warning, and a figure only when the company [defers unverified input VAT](#deferring-unverified-input-vat): Decree-Law Art. 54 (bis) lets the FTA deny it ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). |
+| `input_tax_deferred` | Purchases whose input tax this return keeps out of box 9 until their supplier and supply checks are complete (the setting [Deferring unverified input VAT](#deferring-unverified-input-vat); information). |
+| `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
 | `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in the adjustment column of box 9 or 10 ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
 | `input_tax_cash_over_limit` | Purchases of the period whose value paid, or to be paid, in cash is above AED 100,000: their input tax is not recovered (Executive Regulation Art. 54(3); [Cash payments](#cash-payments); error). |
 | `input_tax_cash_over_aggregate` | Purchases whose cash value takes the cash supplies of the twelve months ending on their date above AED 1,000,000 (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
@@ -442,7 +444,9 @@ Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA 
 
 A correction of AED 10,000.00 exactly stays in the return; AED 10,000.01 goes to a voluntary disclosure. A box 4 or 5
 correction that comes with a tax difference (a standard-rated sale reported as zero-rated) is an ordinary correction.
-Returns approved before 14 December 2026 keep their approval.
+Returns approved before 14 December 2026 keep their approval. A box a submitted [voluntary
+disclosure](#voluntary-disclosures) corrected cannot be corrected again in a later return (`422
+corrections.N.box: already_disclosed`).
 
 ### Bad debt relief
 
@@ -833,24 +837,33 @@ stateDiagram-v2
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
   and does not run on a filed return.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
-  ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a voluntary disclosure. Filed
-  returns cannot be reopened.
+  ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a [voluntary
+  disclosure](#voluntary-disclosures) prepared here. Filed returns cannot be reopened.
+- **Filing** writes what the return assessed into the [FTA account](#fta-account), and a VAT or Excise return's
+  audit file, return files and audit trail into the [tax archive](#tax-archive).
 
 ## Reminders
 
 Emails are sent at most once per stage. Nothing is sent for filed periods or for periods more than
-60 days overdue. Excise returns get no reminder emails: the reminder job runs without the company key,
-and whether a company is registered for excise is sealed with it. The Tax page shows their due dates.
+60 days overdue. Excise returns are reminded of once the company has worked on one here (the reminder job runs without
+the company key, and the excise registration is sealed with it; an excise return row is not).
 
-| VAT | Corporate Tax |
-| --- | ------------- |
-| Period closed: prepare and confirm (first 3 days after the period ends) | 90, 30 and 7 days before the due date |
-| 14, 7, 3 and 1 days before the due date | Overdue |
-| Overdue | |
+| VAT | Excise | Corporate Tax |
+| --- | ------ | ------------- |
+| Period closed: prepare and confirm (first 3 days after the period ends) | The same | 90, 30 and 7 days before the due date |
+| 14, 7, 3 and 1 days before the due date | 7, 3 and 1 days before | Overdue |
+| Overdue | Overdue | |
+
+After filing, the [FTA account](#fta-account) sends one email when a filed return or a disclosure is still unpaid after
+its due date, and one 90 and one 30 days before a credit lapses (owners and admins). The [registration
+thresholds](#registration-thresholds) and the Exempt Person's application date email owners and admins once each,
+from `POST /automation/run` (they read sealed figures).
 
 The Tax page also shows **notices**:
 - refund applications for VAT credits older than 5 years must be made by **31 Dec 2026** (Federal
   Decree-Law 16/2025, Art. 74);
+- returns filed but unpaid, credits lapsing within 90 days, voluntary disclosures due, the registration thresholds
+  and the Exempt Person's application date;
 - the deadline to appoint an e-invoicing ASP;
 - the date e-invoicing becomes mandatory for you. That date is estimated from your last 12 months of
   revenue (as booked: not what you billed as a disclosed agent, and a margin-scheme sale less the VAT on
@@ -859,6 +872,132 @@ The Tax page also shows **notices**:
 Penalties since 14 Apr 2026 (Cabinet Decision 129/2025):
 - late filing: AED 1,000 (AED 2,000 for a repeat within 24 months);
 - late payment: 14% a year, charged monthly.
+
+## FTA account
+
+Tax → **FTA account** settles what is filed (Decree-Law 8/2017 Art. 73-74; Tax Procedures Law Art. 9 and 38). Its
+entries (`tax_account_entries`) hold amounts and dates in plaintext, like the tax calendar, so the daily reminders read
+them without the company key; they carry identifiers and FTA references only.
+
+- **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
+  due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking
+  for its refund (box 15) records the refund application. Returns filed before the account existed are not in it:
+  record a credit from one as a *credit from before the app*.
+- **Credits.** A return with a negative payable, an overpayment, a disclosure in the company's favour and a credit from
+  before the app are credits, usable until five years after the end of the period they arose in (Art. 74(3) as
+  amended by Federal Decree-Law 16/2025): a credit of the quarter ending 31 March 2026 is usable on 31 March 2031 and
+  lapsed on 1 April 2031 (a period ending 29 February runs to 28 February).
+- **The FTA's offsets.** The FTA uses credits against payable tax and penalties of the same tax (Art. 74(2)): the account
+  offsets the oldest usable credit against the oldest liability as soon as both exist. An offset the FTA made against
+  something outside the app is recorded as *credit used elsewhere*.
+- **Refunds.** A refund application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
+  longer lapses; the FTA's decision gives back what it refused, on its credit's own clock; the refund received closes
+  it (with its bank line, categorised to 2100). *Largest input tax* exports the period's purchases with the most input
+  tax for the application (sealed CSV, XLSX, PDF).
+- **Payments** are recorded on a return or a disclosure, or by categorising the bank line to 2100 (VAT), 2150 (Excise)
+  or 2600 (Corporate Tax) with the return it pays (`tax_period`): resetting that line removes its payment. Payments above
+  what is owed become a credit. A payment dated before the return was marked filed here counts from that filing (its
+  own date still decides the late-payment estimate); a payment date typed when filing that is still to come records
+  nothing. Penalties the FTA charged are recorded on the return they concern. The day a filed Excise return is fully
+  paid is its TaxPaymentDate in the Excise FAF (else the date typed when filing).
+- **Outstanding** is what was assessed and charged, less payments and offsets. A filed return still owing after its
+  due date stays *overdue* on the tax calendar, with a notice, until paid.
+- **Late payment (estimate).** 14% a year, charged monthly on what is unpaid: on the day after the due date and on the
+  same day of each month after it, a month without that day on the 1st of the next (Cabinet Decision 40/2017 Table 1
+  item 9 as amended by Cabinet Decision 129/2025 from 14 April 2026, with Cabinet Decision 49/2021; Corporate Tax:
+  Cabinet Decision 75/2023). 100,000.00 due 28 January 2027: 1,166.67 on 29 January, then on 1 March and 29 March. A
+  payment counts from the charge after it; charges are summed unrounded and the total rounded. Payments due before 14
+  April 2026 followed the earlier rule (2%, 4%, then 1% a day): no estimate is shown for them. The estimate is not part
+  of what is outstanding; the FTA's own charge is recorded as a penalty.
+
+Owners and admins record entries; every entry and removal is audited (`tax_account.entry_added`,
+`tax_account.entry_removed`). What filing recorded, and a payment a bank line recorded, are not removed here.
+
+## Voluntary disclosures
+
+A filed return is corrected on EmaraTax by a voluntary disclosure (Tax Procedures Law Art. 10; Executive Regulation
+Art. 10). Fiscenvo prepares it from what was filed: the return's approved figures, or the last submitted disclosure's,
+are *previously declared*; the rows say what each box changes by; the corrected boxes, totals and payable follow.
+
+- **Route.** Above AED 10,000 of tax difference a disclosure is *required*; with no difference but supplies moved
+  between emirates or zero-rated or exempt supplies misreported, too (FTA Decision 8/2024); a difference in the
+  company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead.
+- **Deadline.** 20 Business Days from the day the error was found (`aware_on`), official holidays skipped; a notice
+  shows it until it is submitted.
+- **Penalty.** 1% of the Tax Difference for each month or part from the day after the return's due date to the
+  disclosure (Cabinet Decision 40/2017 Table 1 item 11 as amended); 15% more when it follows an FTA audit notice (item
+  12). 10,001 on a return due 28 April 2026, disclosed 1 July: three months, 300.03; 12,000 disclosed 20 August: four
+  months, 480.
+- **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
+  reference and date): it is final from then on. Its tax is due 20 Business Days after the submission and goes into
+  the [FTA account](#fta-account), where late payment then runs.
+- **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
+  account; none when the books already hold the right figures, as after filing approved figures that differed from
+  the books) with 2100, 2150 or 2600, and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
+  Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
+- **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
+  VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
+  releases and deductions with the supplies, as corrections of earlier months).
+- **Export.** The previously declared and corrected figures, the reason, the dates and the penalty, as sealed JSON, CSV,
+  XLSX or PDF ("Check a return file" reads them).
+
+A Corporate Tax disclosure corrects taxable income; its tax follows at 9% above the zero-rate band of the filed
+period (nothing under Small Business Relief).
+
+## Registration thresholds
+
+The Tax page compares the last 12 complete months with the VAT thresholds (Decree-Law 8/2017 Art. 13, 17, 19-22;
+Executive Regulation Art. 7, 8 and 14; penalties: Cabinet Decision 40/2017 Table 1 items 3-4):
+
+| Company | Test | Notice |
+| ------- | ---- | ------ |
+| Not registered | Taxable supplies of 12 months above AED 375,000.00 at the end of a month | `vat_registration_required`: apply within 30 days |
+| Not registered | Sales dated in the next 30 days above AED 375,000.00 | `vat_registration_expected` |
+| Not registered | Supplies or taxable expenses above AED 187,500.00 | `vat_registration_voluntary` |
+| Registered | Taxable supplies below AED 187,500.00 and taxable expenses not above it, over 12 consecutive months the books hold | `vat_deregistration_due`: apply within 20 Business Days |
+
+Taxable supplies are the standard-rated, zero-rated, reverse-charge and margin-scheme lines of issued invoices (credit
+notes netted, capital assets sold left out: Art. 20) and the services and goods received from abroad (reverse charge
+and imports, Art. 19(2)). A company not registered charges no VAT, so its sales carry `O`: they count, but for supplies
+made outside the State and exempt ones. AED 375,000.00 exactly is not above the threshold; 375,000.01 is.
+
+An Exempt Person of categories (f) to (i) (Corporate Tax Law Art. 4(3)) that has not recorded its application is
+reminded to apply within 90 Business Days after the end of the Tax Period (FTA Decision 15/2026 Art. 2-3): the notice
+`ct_exemption_apply_by` (for the Tax Period that ended last while those 90 Business Days run, else the current one) and
+the check of the same name on the Corporate Tax return; recording the application day in the Corporate Tax profile
+ends it.
+
+## Deferring unverified input VAT
+
+Settings → Tax → *Keep input VAT out of box 9 until the supplier and the supply are verified* (owners and admins,
+off by default, kept in the settings' history). FTA Decision 13/2026 asks for checks before input tax is deducted, and
+Decree-Law Art. 54 (bis) lets the FTA deny what was not verified; the setting makes the return wait for them
+([SUPPLIERS.md](SUPPLIERS.md)):
+
+- A purchase dated from 1 October 2026 that the decision wants checked (not under the AED 10,000 exception of Art. 6),
+  with input tax on standard-rated lines, keeps that tax out of box 9 of its return while its supplier check or its
+  supply check is missing: box 9's adjustment column takes it out, and the books move it from 1300 to 1310 Input VAT
+  suspended on its tax point.
+- Its own return takes it after all when the checks are complete by that return's due date. Otherwise the first
+  return not yet filed whose due date is on or after the day the checks were complete takes it, on that day (within
+  that return's period): box 9's adjustment column and 1310 back to 1300. A check completed on 29 January 2027 for a
+  purchase of October 2026 is recovered in the first quarter of 2027.
+- A filed return never changes: what its approved figures deferred and released is the record, so a release happens
+  once. Turning the setting off releases what is deferred into the first return not yet filed.
+- Checks `input_tax_deferred` and `input_tax_released` list the purchases; the return shows the totals.
+
+Nothing changes for a company that never switched it on. A check completed for a period whose books are closed but
+whose VAT return is not filed moves that period's 1300/1310 entries: file the VAT return before closing (the
+[close checklist](LEDGER.md#closing-a-period) lists unfiled returns).
+
+## Tax archive
+
+When a VAT or Excise return is marked filed, and when the books are closed, Fiscenvo keeps in Files → **Tax archive** (a
+folder of the Tax area for owners and admins only, as the audit trail in it is; retained for 5 years, versions only) the period's FTA Audit File with its `.seal`, the
+return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
+Document 3.1.3). Archiving again adds versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
+return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
+estate keeps VAT records 15 years: lengthen the folder's retention.
 
 ## Corporate Tax filing pack
 

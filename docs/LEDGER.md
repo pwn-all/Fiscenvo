@@ -32,13 +32,15 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 Pension contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air
 ticket provision, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340
 Air tickets, 6950 Bad debts, 7150 Interest expense, 1520 Right-of-use assets, 1592 Accumulated depreciation on rights of use,
-2630 Current and 2640 Non-current lease liabilities, 7160 Lease interest, 7210 Right-of-use depreciation and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are
+2630 Current and 2640 Non-current lease liabilities, 7160 Lease interest, 7210 Right-of-use depreciation, 7310 Unrealised exchange differences and 7370 Tax penalties (`ledger::ROLE_ACCOUNTS`) are
 kept for a role: cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
 bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
 revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
 ([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans
 ([PAYROLL.md](PAYROLL.md)), receivables written off ([Bad debts](#bad-debts); the code is computed when written off and
-kept on the write-off), and interest, where journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+kept on the write-off), interest, where journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)),
+and penalties the FTA charges, booked by a voluntary disclosure or a journal and added back as fines for Corporate Tax
+([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
 that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
@@ -477,8 +479,11 @@ which the lock enforces.
 FTA checklist 2.23 asks that amendments to recorded entries are made only through adjusting entries. An
 owner or admin can make Fiscenvo work that way: **Accounting → Settings → Corrections by adjusting entries
 only** (`PUT /ledger/settings { adjusting_entries_only }`). It is off by default, so existing companies
-work as before; **switch it on for FTA-accredited use**. Each switch is kept in the accounting settings'
-History and in the audit log (`ledger.adjusting_entries_only`).
+work as before; **switch it on for FTA-accredited use**. A company created in the web app's onboarding as
+VAT-registered starts with it on (`adjusting_entries_only: true` on `POST /companies`), and the *Corrections by
+adjusting entries* step of Set up services shows it; Tax → Archive → *Certification readiness* shows a configuration
+with it off as not conforming. Each switch is kept in the accounting settings' History and in the audit log
+(`ledger.adjusting_entries_only`).
 
 While it is on:
 
@@ -525,8 +530,14 @@ entered again ([Journals](#journals)). Every entry of the reversal must be in an
 whose depreciation it removes (a return can be filed before its period ends), and so must the capital assets scheme adjustments the reversal takes away; a closed period
 is corrected by an entry dated in an open one.
 
-Not reversed so, and why: a purchase matched to a bank line (`409 reconciled`: reset the line, reverse and
-re-enter, match the copy), one booked from an approved expense claim (`409 claim_expense`: the claim fixes
+A purchase matched to a bank line is reversed and entered again in one step with `rematch: true` (web: the form
+asks): the line's match moves to the corrected copy in the same transaction, so the line stays reconciled. The copy must
+keep the amount paid to the supplier, the currency and the supplier, and must not wait for approval (`422
+replacement: rematch_mismatch`, `409 approval_pending`); a bill whose payments are recorded on it is corrected after its
+payments are removed, as before.
+
+Not reversed so, and why: a purchase matched to a bank line without `rematch` (`409 reconciled`), one booked from an
+approved expense claim (`409 claim_expense`: the claim fixes
 what the employee is owed; a journal records a difference), one whose cost landed costs took into stock
 (`409 landed_cost`: cancel them first), and an open bill brought over at a cut-over (`409 opening_balance`: the
 opening journal holds it; correct it with a journal).
@@ -565,6 +576,29 @@ closed is refused at its transaction (`409 conflict`; retrying it checks the new
 the trash and restoring one are such writes, and restoring an expense checks its payment date and spread
 months as deleting it does. Of two requests closing the books at once, the second gets `409 conflict`. A
 request that changes `basis` and `books_closed_until` together saves both or neither.
+
+## Closing a period
+
+**Accounting → Close** is the checklist before closing the books to a day (`GET /close/:period_end`), for the days from
+the one after the current close date (the start of the year when the books were never closed):
+
+| Check | Blocks closing |
+| ----- | -------------- |
+| Bank lines not reconciled, dated on or before the day | yes |
+| Draft invoices dated in the period | yes |
+| Purchases waiting for approval dated in the period | yes |
+| Payroll runs of its months not approved | yes |
+| Deliveries not invoiced | no, to review |
+| Balances left on 1160 marketplace clearing, 1170 undeposited funds and 3999 migration clearing | no |
+| Items with negative stock at the day | no |
+| Foreign-currency balances and no revaluation run on the day ([Exchange differences](#exchange-differences)) | no |
+| VAT and Excise returns of the period not filed | no |
+
+The company's own **tasks** (`PUT /close/:period_end { tasks }`: title, the member they are for, `open` or `done`;
+who marked one done and when is kept) are sealed with the company key. **Closing** (`POST /close/:period_end/close`,
+owners and admins) signs the checklist off and sets the close-the-books date; while a blocking check fails or a task is
+open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the
+sign-off; the audit log has `ledger.close_signed` (with `override`) and `ledger.books_closed`.
 
 ## Corporate Tax tags on expenses
 
