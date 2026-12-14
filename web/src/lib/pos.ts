@@ -24,7 +24,7 @@ export type PosItem = {
 /** A buyer to choose at the till (`GET /pos/customers?q=`): name and TRN only. */
 export type PosCustomer = { id: string; name: string; trn: string | null; consumer: boolean };
 
-export type TenderMethod = 'cash' | 'card';
+export type TenderMethod = 'cash' | 'card' | 'loyalty';
 /**
  * A card payment on a terminal (a terminal plugin). The till names only the `operation` it started; the server
  * fills in the rest from what the plugin answered the server itself.
@@ -76,8 +76,12 @@ export type PosSettings = {
 	currencies: PosCurrency[];
 	/** The shop's registers and the stock location each sells from (none: the default location). */
 	registers: PosRegister[];
+	/** The price list the till sells at when its register has none (docs/ITEMS.md "Price lists"). */
+	price_list_id?: string | null;
+	/** Loyalty points (docs/POS.md "Loyalty points"): points per AED paid, AED per point redeemed, months they last. */
+	loyalty?: { earn: string; value: string; expiry_months?: number | null } | null;
 };
-export type PosRegister = { name: string; location_id?: string | null };
+export type PosRegister = { name: string; location_id?: string | null; price_list_id?: string | null };
 export type Drawer = {
 	currency: string;
 	rate: string;
@@ -154,6 +158,8 @@ export type Receipt = {
 	/** Quantity already returned, per line of a sale. */
 	returned: string[];
 	refunds: { id: string; number: string }[];
+	/** The cards a sale was paid with on terminals and what each has left to pay back. */
+	cards?: { install: string; terminal: string; transaction_id: string; card?: string | null; amount: string; left: string }[];
 };
 
 /** `lots`: the batches or serial numbers scanned for this line (the server picks the rest of a batch item first expiry first). */
@@ -263,12 +269,15 @@ export function tenderState(
 	total: string,
 	card: string,
 	cash: string,
-	foreign?: { amount: string; rate: string }
+	foreign?: { amount: string; rate: string },
+	points = '' // AED paid with loyalty points (docs/POS.md "Loyalty points"): the rest is what card and cash settle
 ): { left: string; change: string; error: 'invalid' | 'card_over' | null } {
 	const f = foreign?.amount.trim() ? cents(foreign.amount) === null ? null : cents(valueIn(foreign.amount, foreign.rate)) : 0n;
-	const [t, k, c0] = [cents(total) ?? 0n, cents(card), cents(cash)];
+	const p = points.trim() ? cents(points) : 0n;
+	const [t0, k, c0] = [cents(total) ?? 0n, cents(card), cents(cash)];
 	const c = c0 === null || f === null || c0 < 0n || f < 0n ? null : c0 + f;
-	if (k === null || c === null || k < 0n || c < 0n) return { left: total, change: '0.00', error: 'invalid' };
+	if (k === null || c === null || p === null || k < 0n || c < 0n || p < 0n || p > t0) return { left: total, change: '0.00', error: 'invalid' };
+	const t = t0 - p;
 	if (k > t) return { left: '0.00', change: '0.00', error: 'card_over' };
 	const left = t - k - c;
 	return { left: fmtCents(left > 0n ? left : 0n), change: fmtCents(left < 0n ? -left : 0n), error: null };

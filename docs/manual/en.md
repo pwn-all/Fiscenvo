@@ -145,7 +145,8 @@ Choose **Add a company**. The wizard has five steps:
    (1a to 1g) your standard-rated sales go to, unless a sale is made by an establishment in another emirate
    (6.2).
 4. **Branding & invoicing**: logo, invoice and credit note prefixes (default `INV-` and `CN-`),
-   payment terms and bank details. The IBAN is checked.
+   payment terms and bank details. The IBAN is checked. Tick **Show AED amounts with the Dirham sign** to write AED
+   amounts with the UAE Dirham sign instead of "AED" in the app and on PDFs (e-invoices keep the code AED).
 5. **Review**: check everything and create the company.
 
 At the end, Fiscenvo shows the company **recovery key** once. See 2.7. You become the company's
@@ -498,6 +499,16 @@ the e-invoice is only reported to the FTA, so also send it the PDF tax invoice (
 Deleting a customer moves it to the trash. Issued invoices are not affected: each one keeps a frozen
 copy of the customer's details from the day it was issued.
 
+### 4.1.1 Price lists
+
+**Items → Price lists → New price list** sets trade, wholesale, branch or negotiated prices: a markup or markdown of
+the catalogue price in percent (-10 is 10% off) and prices of single items from a quantity (for example AED 9.50
+from 10 units, AED 9 from 100), valid between two dates. Choose the list in a customer's form (**Price list**): its
+quotes, orders, invoices and recurring invoices take the list's price when you pick an item or change its quantity,
+and so does the till (also per register, in **POS settings**). You can still change a price by hand. Issued documents
+keep their prices; a list that has expired or is archived falls back to the catalogue. A list in use cannot be
+deleted: archive it. Details: [ITEMS.md](../ITEMS.md#price-lists).
+
 ### 4.2 Quotes
 
 1. Open **Sales → Quotes** and create a quote like an invoice. Quotes are numbered `QUO-00001` and up.
@@ -507,6 +518,10 @@ copy of the customer's details from the day it was issued.
    **Convert to sales order**, a draft sales order (section 4.10).
 
 A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
+
+**Proforma.** On a quote or a sales order, **Proforma** downloads it as a *Proforma Invoice* (for an advance, a
+letter of credit or customs), and **Send** offers **Send as a proforma invoice**. It states that it is not a tax
+invoice and books nothing.
 
 ### 4.3 Tax invoices
 
@@ -708,6 +723,12 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   line per batch** in **Settings → Company → Branding & invoicing** to split a line of several batches into one line
   per batch.
 - **A sale paid at the till** to a business: the e-invoice says it is paid, with nothing left due.
+- **Summary and continuous supplies.** A summary tax invoice covers one calendar month (its period cannot cross
+  into the next month) and is due 14 days after that month. On a continuous supply (rent, a retainer, a
+  maintenance contract) you may state the period it bills, the **Billing frequency** and the **Contract reference**
+  and value; a recurring invoice of a continuous supply fills in the period and frequency on each run, and an
+  invoice linked to a customer contract in CRM takes its title and value when issued. With **Other** as the
+  frequency, say how often in the notes.
 
 #### When your customer issues your invoices (self-billing)
 
@@ -851,6 +872,21 @@ pauses and says why.
 A draft can be edited or moved to the trash. An issued invoice or credit note can never be edited or
 deleted, by anyone: every correction is a new document (section 9.3).
 
+### 4.7.1 Subscriptions
+
+Tick **A subscription** on a recurring invoice and name its **Plan** to follow its monthly recurring revenue (MRR,
+AED excluding VAT). On the schedule's page:
+
+- **Change plan** sets the new prices from a date. With **Bill or credit the rest of this period**, Fiscenvo drafts
+  the difference for the rest of the current period by days: an invoice for an upgrade, a credit note of the
+  period's invoice for a downgrade (AED 1,000 a month raised to AED 1,500 on 16 January bills 16/31 of AED 500 =
+  AED 258.06). Check the draft and issue it.
+- **Cancel subscription** stops the invoices from a day, with the reason.
+
+**Recurring → Subscriptions** shows MRR and ARR at each month's end, the active subscriptions and what moved MRR
+(new, upgrades, downgrades, churn), and downloads as CSV, Excel or PDF. Customers see their subscriptions in their
+portal. Details: [SALES.md](../SALES.md#subscriptions).
+
 > Screenshot: an issued tax invoice with the Record payment, Create credit note and Send e-invoice actions
 
 ### 4.8 Exchange rates
@@ -913,6 +949,28 @@ a consumer's simplified tax invoice). Orders, delivery notes, the notification b
 their own (**Sales → Deliveries → New**) and invoiced from there. The reports under **Sales orders → Reports**
 list open orders, the backlog and deliveries not invoiced, and download as CSV, Excel or PDF. Details:
 [SALES-ORDERS.md](../SALES-ORDERS.md).
+
+#### Progress billing and retention (contracting)
+
+1. On the order (or the quote), tick **Retention**: the percent the customer holds back, an optional cap, the release
+   schedule (for example 50% at completion, 50% when the defects-liability period ends) and how VAT is charged:
+   **Charged now on the whole amount**, or **Invoiced with VAT when released**. **Advance recovery %** deducts that
+   share of each invoice from the advance.
+2. Confirm the order. **Bill progress** asks how far each line is (cumulative percent) and drafts the invoice for
+   what is new since the last certificate, less the advance recovered and the retention. The invoice prints a
+   progress certificate block (contract value, certified to date, previously certified, this certificate).
+3. **Add variation** adds an approved variation's lines to the confirmed order.
+4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
+   VAT due (no VAT again); for retention invoiced when released, **Invoice the release** drafts its tax invoice with
+   VAT. **Write off** books what will never be paid as a bad debt.
+
+Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work
+(Decree-Law Art. 26). **Retention report** (on the order and the invoice) lists what is held by age, and the dashboard
+reminds you of releases due and of VAT falling due within 30 days. A subcontractor's bill can hold retention back too:
+**Retention → Hold back** on the bill, **Release** when the work is accepted (5.8). Statements and the aged
+receivables show retention charged with VAT only once released (until then a *Retention* line takes it off the
+balance). To credit such an invoice, release its retention first. Details:
+[SALES-ORDERS.md](../SALES-ORDERS.md#retention).
 
 ### 4.11 Custom fields and automation rules
 
@@ -998,6 +1056,19 @@ company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `d
 runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
 supplier in a payment batch.
+
+### 4.13 Point of sale: loyalty points and card refunds
+
+- **Loyalty points.** In **POS settings → Loyalty points**, set the points a customer earns per AED, the value of a
+  point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
+  them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
+  points earned waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
+  customer do not earn or spend points.
+- **Two cards on one sale.** A refund to card of a sale paid on two terminal cards asks each card's terminal in
+  turn for its own share, never more than that card paid less its earlier refunds.
+- **Price lists** at the till: see 4.1.1.
+
+Details: [POS.md](../POS.md#loyalty-points).
 
 ## 5. Purchases
 
@@ -1243,6 +1314,10 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
 was made, the file is refused: cancel the batch and make a new one.
 
+**Retention on subcontractors' bills.** On a bill to pay later, **Retention → Hold back** keeps a percent of its net
+back until the work is accepted: it waits in 2010 Retention payable, and payment batches, statements and ageing ask
+only for the rest. **Release** makes it payable again. Details: [PURCHASING.md](../PURCHASING.md#retention).
+
 **Payment terms.** On a supplier's page (and in a customer's details) set **Payment terms**: days to pay, counted
 from the document's date or from the end of its month. A bill to pay later is then due on the supplier's terms, an
 invoice on the customer's (else the company's). Details:
@@ -1304,6 +1379,17 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   keep their supporting documents.
 
 Details: [BANK.md](../BANK.md), [FACILITIES.md](../FACILITIES.md).
+
+### 5.9.2 Cash-flow forecast
+
+**Accounting → Cash-flow forecast** starts from today's cash and bank and adds, week by week for 13 weeks (or month by
+month for 6), what is expected in and out: open invoices and bills by due date, recurring invoices and bills,
+approved payroll and the months after it, VAT, excise and Corporate Tax due, loan instalments, cheques waiting to clear
+and your own items. Tick **Customers pay as late as they usually do** to move invoices by each customer's average
+delay. **Add an item** for a what-if (a new loan, a large order) or name a **Scenario** to see it only when chosen;
+move an invoice's or bill's expected date when you know better. Owners and admins set a **Low-balance alert**: the
+dashboard warns of the week the forecast falls below it. Nothing in the forecast is booked. It downloads as CSV,
+Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS.md#cash-flow-forecast).
 
 ### 5.10 Stock: batches, serial numbers, bins, landed costs and assembly
 

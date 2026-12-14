@@ -1,0 +1,408 @@
+//! Subscriptions (B154, docs/SALES.md "Subscriptions"): a recurring invoice schedule marked as a subscription keeps its
+//! plan and a log of its monthly recurring revenue (MRR, AED excl. VAT): the start (new), each change of plan
+//! (expansion or contraction), optionally billed or credited for the rest of the period by days, and the cancellation
+//! (churn). `GET /reports/mrr` derives MRR, ARR and those movements month by month from the logs. The customer portal
+//! lists the customer's subscriptions.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::{Date, Duration};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Line};
+use crate::validate::{self as v, Errors, Input};
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Subscription {
+    /// The plan's name, shown in the report and on the customer portal.
+    pub plan: String,
+    /// Set by the app: what the subscription's MRR became, and when.
+    pub changes: Vec<Change>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Change {
+    pub date: String,
+    /// The MRR from this date, in AED excluding VAT.
+    pub mrr: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The prorated invoice or credit note it made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<Uuid>,
+}
+
+impl Subscription {
+    /// The MRR on `day`: the last change on or before it.
+    pub fn mrr_on(&self, day: Date) -> Decimal {
+        self.changes.iter().rfind(|c| v::parse_date(&c.date).is_some_and(|d| d <= day)).map_or(Decimal::ZERO, |c| c.mrr)
+    }
+
+    /// Records the MRR from `date`, unless it is what it already is.
+    pub fn record(&mut self, date: Date, mrr: Decimal, reason: Option<String>, document_id: Option<Uuid>) {
+        if self.changes.last().is_some_and(|c| c.mrr == mrr) {
+            return;
+        }
+        self.changes.push(Change { date: date.to_string(), mrr, reason, document_id });
+        self.changes.sort_by(|a, b| a.date.cmp(&b.date));
+    }
+}
+
+/// One run's net in AED as monthly revenue: weekly × 52 / 12, quarterly / 3, yearly / 12, each over its interval.
+pub fn monthly(net_aed: Decimal, frequency: &str, interval: u32) -> Decimal {
+    let n = Decimal::from(interval.max(1));
+    round2(match frequency {
+        "weekly" => net_aed * Decimal::from(52) / Decimal::from(12) / n,
+        "quarterly" => net_aed / (Decimal::from(3) * n),
+        "yearly" => net_aed / (Decimal::from(12) * n),
+        _ => net_aed / n,
+    })
+}
+
+/// The share of a period's price for the days from `from` to its end, both included, by days: 16 of 31 days of a
+/// 500 difference is 258.06.
+pub fn prorate(amount: Decimal, from: Date, (start, end): (Date, Date)) -> Decimal {
+    let all = (end - start).whole_days() + 1;
+    let left = (end - from).whole_days() + 1;
+    if all <= 0 || left <= 0 {
+        return round2(Decimal::ZERO);
+    }
+    round2(amount * Decimal::from(left.min(all)) / Decimal::from(all))
+}
+
+/// A template's net per run in its currency and in AED.
+pub fn net(t: &InvoiceInput) -> (Decimal, Decimal) {
+    let fx = if t.currency == "AED" { Decimal::ONE } else { t.exchange_rate.unwrap_or(Decimal::ONE) };
+    let totals = crate::calc::compute_doc(&t.lines, &t.adjustments, &[], fx);
+    (totals.tax_exclusive, round2(totals.tax_exclusive * fx))
+}
+
+/// The month movements of MRR (new, expansion, contraction, churn) from each subscription's log.
+#[derive(Serialize, Debug, Default, PartialEq)]
+pub struct Month {
+    pub month: String,
+    pub mrr: Decimal,
+    pub arr: Decimal,
+    pub new: Decimal,
+    pub expansion: Decimal,
+    pub contraction: Decimal,
+    pub churn: Decimal,
+    pub active: usize,
+}
+
+pub fn months(subs: &[&Subscription], from: Date, to: Date) -> Vec<Month> {
+    let mut out = Vec::new();
+    let mut m = from.replace_day(1).unwrap_or(from);
+    while m <= to {
+        let (start, end) = crate::payroll::month_bounds(m);
+        let mut row = Month { month: start.to_string()[..7].to_string(), ..Default::default() };
+        for s in subs {
+            let mut before = s.mrr_on(start - Duration::DAY);
+            for c in s.changes.iter().filter(|c| v::parse_date(&c.date).is_some_and(|d| start <= d && d <= end)) {
+                match (before.is_zero(), c.mrr.is_zero()) {
+                    (true, false) => row.new += c.mrr,
+                    (false, true) => row.churn += before,
+                    _ if c.mrr > before => row.expansion += c.mrr - before,
+                    _ => row.contraction += before - c.mrr,
+                }
+                before = c.mrr;
+            }
+            let now = s.mrr_on(end);
+            row.mrr += now;
+            row.active += usize::from(!now.is_zero());
+        }
+        row.arr = row.mrr * Decimal::from(12);
+        out.push(row);
+        m = end + Duration::DAY;
+    }
+    out
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/recurring/{id}/change", post(change))
+        .route("/api/companies/{cid}/recurring/{id}/cancel", post(cancel))
+        .route("/api/companies/{cid}/reports/mrr", get(report))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ChangeIn {
+    /// The plan's new lines (prices); the schedule bills them from its next run.
+    lines: Vec<Line>,
+    plan: Option<String>,
+    /// From when (default today).
+    date: Option<String>,
+    /// Bill (or credit) the difference for the rest of the current period, by days.
+    prorate: bool,
+    reason: Option<String>,
+}
+
+/// Upgrades or downgrades a subscription: its template takes the new lines from its next run, its log the new MRR on
+/// `date`; with `prorate`, the difference for the rest of the period the date falls in is drafted as an invoice (more)
+/// or a credit note of the period's invoice (less), the change of consideration of Decree-Law Art. 61(1)(c).
+async fn change(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ChangeIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let r = crate::sales::load_one_recurring(&st, &ctx, id).await?;
+    let mut d = r.data.clone();
+    let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
+        return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));
+    };
+    let mut e = Errors::default();
+    if req.lines.is_empty() {
+        e.add("lines", "required");
+    }
+    e.opt_text("reason", &req.reason, 500);
+    let date = match req.date.as_deref() {
+        None => invoices::today(),
+        Some(x) => v::parse_date(x).unwrap_or_else(|| {
+            e.add("date", "invalid_date");
+            invoices::today()
+        }),
+    };
+    if v::parse_date(&d.start_date).is_some_and(|s| date < s) {
+        e.add("date", "out_of_range");
+    }
+    e.finish()?;
+    let (old_net, _) = net(&d.template);
+    d.template.lines = req.lines;
+    if let Some(p) = req.plan.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        sub.plan = p;
+    }
+    // The schedule's own checks (the template follows the invoice rules), the log kept as it is.
+    d.subscription = Some(sub.clone());
+    let mut d = crate::sales::checked_invoice_schedule(&st, &ctx, d).await?;
+    let (new_net, new_aed) = net(&d.template);
+    let mrr = monthly(new_aed, &d.frequency, d.interval);
+    let mut document = None;
+    if req.prorate && new_net != old_net {
+        let period = crate::sales::period_of(&d, date).ok_or_else(|| AppError::field("date", "out_of_range"))?;
+        let amount = prorate(new_net - old_net, date, period);
+        if !amount.is_zero() {
+            document = Some(prorated(&st, &ctx, id, &d.template, &sub.plan, amount, date, period).await?);
+        }
+    }
+    sub.record(date, mrr, req.reason, document);
+    d.subscription = Some(sub);
+    crate::sales::save_recurring_data(&st, &ctx, id, &d).await?;
+    ctx.audit(&st.db, "subscription.changed", json!({ "recurring_id": id, "document_id": document })).await;
+    crate::portal::touch(&st, &ctx, d.template.customer_id).await;
+    let mut out = crate::sales::recurring_json(&st, &ctx, id).await?;
+    out["prorated_document_id"] = json!(document);
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+/// The draft for a change in the middle of a period: an invoice of the difference, or a credit note of it against the
+/// period's invoice (the last one the schedule issued).
+#[allow(clippy::too_many_arguments)]
+async fn prorated(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    t: &InvoiceInput,
+    plan: &str,
+    amount: Decimal,
+    date: Date,
+    (start, end): (Date, Date),
+) -> AppResult<Uuid> {
+    let first = t.lines.first().cloned().unwrap_or_default();
+    let days = format!("{} of {} days", (end - date).whole_days() + 1, (end - start).whole_days() + 1);
+    let line = Line {
+        description: format!("{plan}: change of plan from {date} to {end} ({days})"),
+        item_type: "S".into(),
+        quantity: Decimal::ONE,
+        unit_code: "C62".into(),
+        unit_price: amount.abs(),
+        tax_category: first.tax_category.clone(),
+        exemption_code: first.exemption_code.clone(),
+        ..Default::default()
+    };
+    let input = if amount > Decimal::ZERO {
+        InvoiceInput {
+            customer_id: t.customer_id,
+            issue_date: invoices::today().to_string(),
+            supply_date: Some(date.to_string()).filter(|d| *d < invoices::today().to_string()),
+            currency: t.currency.clone(),
+            exchange_rate: t.exchange_rate,
+            transaction_flags: t.transaction_flags.clone(),
+            payment_means: t.payment_means.clone(),
+            lines: vec![line],
+            ..Default::default()
+        }
+    } else {
+        let last = crate::sales::last_issued_run(st, ctx, id).await?.ok_or_else(|| {
+            AppError::conflict("nothing_to_credit", "No invoice of this subscription is issued yet to credit")
+        })?;
+        let orig = invoices::load(st, ctx, last).await?;
+        let reason = Some(format!("{plan}: change of plan from {date}"));
+        invoices::note_input(&orig, false, Some(vec![line]), Some("DL8.61.1.C".into()), reason)
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    let doc = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": doc, "recurring_id": id })).await;
+    Ok(doc)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CancelIn {
+    /// The first day without the subscription (default today): no run on or after it.
+    date: Option<String>,
+    reason: Option<String>,
+}
+
+/// Cancels a subscription from `date`: the schedule ends the day before, the log records the churn.
+async fn cancel(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CancelIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let r = crate::sales::load_one_recurring(&st, &ctx, id).await?;
+    let mut d = r.data.clone();
+    let Some(mut sub) = d.subscription.clone().filter(|s| s.cancelled_on.is_none()) else {
+        return Err(AppError::conflict("not_subscription", "This schedule is no active subscription"));
+    };
+    let mut e = Errors::default();
+    e.opt_text("reason", &req.reason, 500);
+    let date = match req.date.as_deref() {
+        None => Some(invoices::today()),
+        Some(x) => v::parse_date(x),
+    };
+    let start = v::parse_date(&d.start_date);
+    match date {
+        None => e.add("date", "invalid_date"),
+        Some(x) if start.is_some_and(|s| x <= s) => e.add("date", "out_of_range"),
+        _ => {}
+    }
+    e.finish()?;
+    let date = date.expect("validated");
+    d.end_date = Some((date - Duration::DAY).to_string());
+    sub.cancelled_on = Some(date.to_string());
+    sub.cancel_reason = req.reason.clone();
+    sub.record(date, Decimal::ZERO, req.reason, None);
+    d.subscription = Some(sub);
+    crate::sales::save_recurring_data(&st, &ctx, id, &d).await?;
+    ctx.audit(&st.db, "subscription.cancelled", json!({ "recurring_id": id })).await;
+    crate::portal::touch(&st, &ctx, d.template.customer_id).await;
+    Ok(Json(crate::sales::recurring_json(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportQuery {
+    /// `YYYY-MM`, default 11 months before `to`.
+    from: Option<String>,
+    /// `YYYY-MM`, default this month.
+    to: Option<String>,
+    format: Option<String>,
+}
+
+/// MRR and ARR at each month's end and its movements in the month (new, expansion, contraction, churn), from every
+/// subscription's log; CSV, XLSX or PDF with `format`.
+async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Response> {
+    let month = |s: &Option<String>, field: &str| -> AppResult<Option<Date>> {
+        match s.as_deref() {
+            None => Ok(None),
+            Some(m) => {
+                v::parse_date(&format!("{m}-01")).map(Some).ok_or_else(|| AppError::field(field, "invalid_date"))
+            }
+        }
+    };
+    let to = month(&q.to, "to")?.unwrap_or_else(invoices::today);
+    let from = month(&q.from, "from")?.unwrap_or_else(|| crate::expenses::add_months(to, -11));
+    if from > to || (to - from).whole_days() > 31 * 60 {
+        return Err(AppError::field("from", "out_of_range"));
+    }
+    let all = crate::sales::subscriptions(&st, &ctx).await?;
+    let subs: Vec<&Subscription> = all.iter().map(|(_, _, s)| s).collect();
+    let rows = months(&subs, from, to);
+    let Some(format) = q.format else {
+        let list: Vec<Value> = all
+            .iter()
+            .map(|(id, name, s)| {
+                json!({ "id": id, "name": name, "plan": s.plan, "mrr": s.mrr_on(invoices::today()),
+                                         "cancelled_on": s.cancelled_on, "changes": s.changes })
+            })
+            .collect();
+        return Ok(Json(json!({ "months": rows, "subscriptions": list })).into_response());
+    };
+    let table: Vec<Vec<String>> = rows
+        .iter()
+        .map(|m| {
+            [m.month.clone()]
+                .into_iter()
+                .chain([m.mrr, m.arr, m.new, m.expansion, m.contraction, m.churn].map(|d| d.to_string()))
+                .chain([m.active.to_string()])
+                .collect()
+        })
+        .collect();
+    ctx.audit(&st.db, "subscriptions.report_exported", json!({ "format": format })).await;
+    crate::io::table(
+        &format,
+        &format!("mrr-{}", to.to_string().get(..7).unwrap_or_default()),
+        "Subscriptions: MRR and ARR",
+        vec!["AED, excluding VAT".into()],
+        ["Month", "MRR", "ARR", "New", "Expansion", "Contraction", "Churn", "Active"].map(String::from).to_vec(),
+        table,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+    fn day(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_is_prorated_by_days_and_counted_as_expansion_a_cancellation_as_churn() {
+        // A 1,000 a month plan from 1 January upgraded to 1,500 on 16 January: 16 of 31 days of 500 is 258.06.
+        let jan = (day("2027-01-01"), day("2027-01-31"));
+        assert_eq!(prorate(d("500"), day("2027-01-16"), jan), d("258.06"));
+        assert_eq!(prorate(d("500"), day("2027-01-01"), jan), d("500.00"), "the first day: the whole period");
+        assert_eq!(prorate(d("500"), day("2027-01-31"), jan), d("16.13"), "the last day: one day of 31");
+        assert_eq!(prorate(d("-500"), day("2027-01-16"), jan), d("-258.06"), "a downgrade credits");
+        let mut s = Subscription { plan: "Pro".into(), ..Default::default() };
+        s.record(day("2027-01-01"), d("1000"), None, None);
+        s.record(day("2027-01-16"), d("1500"), None, None);
+        s.record(day("2027-04-01"), Decimal::ZERO, Some("Moved to a competitor".into()), None);
+        let rows = months(&[&s], day("2027-01-01"), day("2027-04-30"));
+        let jan = &rows[0];
+        assert_eq!((jan.mrr, jan.arr, jan.new, jan.expansion), (d("1500"), d("18000"), d("1000"), d("500")));
+        assert_eq!((rows[1].mrr, rows[1].new, rows[1].expansion), (d("1500"), Decimal::ZERO, Decimal::ZERO));
+        let apr = &rows[3];
+        assert_eq!((apr.mrr, apr.churn, apr.active), (Decimal::ZERO, d("1500"), 0));
+        // Monthly revenue of other frequencies: a quarter of 3,000 is 1,000 a month, a week of 120 is 520.
+        assert_eq!((monthly(d("3000"), "quarterly", 1), monthly(d("120"), "weekly", 1)), (d("1000.00"), d("520.00")));
+        assert_eq!(monthly(d("12000"), "yearly", 1), d("1000.00"));
+    }
+}

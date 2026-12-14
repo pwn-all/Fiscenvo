@@ -67,6 +67,7 @@
 		</div>
 		{#if canWrite() && kind === 'invoice'}
 			<div class="row">
+				<a class="btn" href="/c/{cid}/reports/subscriptions"><Icon name="chart" size={18} />{t('sub.report_title')}</a>
 				<button class="btn" onclick={runNow} disabled={!!busy}><Icon name="refresh" size={18} />{t('rec.run_now')}</button>
 				<a class="btn primary" href="/c/{cid}/recurring/new"><Icon name="plus" size={18} />{t('rec.new')}</a>
 			</div>

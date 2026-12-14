@@ -17,7 +17,7 @@ use crate::ai::{self, Part, nullable};
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, crypto, filings, purchasing, rfc3339};
 
 /// "employee": paid by an employee out of pocket (an expense claim), owed to them until reimbursed.
@@ -95,9 +95,9 @@ pub fn benefits_rule_from() -> Date {
     Date::from_calendar_date(2026, time::Month::October, 1).expect("valid date")
 }
 /// How a bill payment was made; `set_off` and `credit_note` apply credit (no money moves), `advance` applies a
-/// supplier advance (from 1450).
-pub const BILL_PAYMENT_METHODS: [&str; 8] =
-    ["bank_transfer", "cheque", "cash", "card", "set_off", "credit_note", "advance", "loan"];
+/// supplier advance (from 1450), `retention` holds part of it back in retention payable (B151; a negative one releases it).
+pub const BILL_PAYMENT_METHODS: [&str; 9] =
+    ["bank_transfer", "cheque", "cash", "card", "set_off", "credit_note", "advance", "loan", "retention"];
 /// The methods of a payment that moves money (`add_payment`); the others of `BILL_PAYMENT_METHODS` apply credit.
 pub const MONEY_METHODS: [&str; 4] = ["bank_transfer", "cheque", "cash", "card"];
 /// Payment methods that settle a purchase when it is made (not a bill to pay later).
@@ -293,6 +293,8 @@ impl BillPayment {
             "advance" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::SUPPLIER_ADVANCES)),
             // The bank paid the supplier with a loan (a trust receipt, `facilities.rs`): owed to the bank instead.
             "loan" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::BORROWINGS)),
+            // Retention held back from a subcontractor (B151): owed in retention payable until released.
+            "retention" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::RETENTION_PAYABLE)),
             _ => Some(match self.account.as_deref() {
                 Some(c) if crate::ledger::issued_cheque(c) && self.cheque.is_some() => c,
                 Some(c) if crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH => c,
@@ -1339,8 +1341,13 @@ impl StoredExpense {
         if (v9.is_zero() && v10.is_zero()) || payable <= Decimal::ZERO {
             return Vec::new();
         }
-        // A cheque counts when the bank pays it; returned, neither it nor its return does.
-        let dated = |p: &BillPayment| p.money_day();
+        // A cheque counts when the bank pays it; returned, neither it nor its return does. Retention held back (B151)
+        // is not due until released: released, it is unpaid for this rule only six months after its release, as the
+        // rest is after the due date (the agreed date for payment of the retained part is its release).
+        let dated = |p: &BillPayment| match p.method.as_str() {
+            "retention" if p.amount < Decimal::ZERO => v::parse_date(&p.date).map(unpaid_reduced_on),
+            _ => p.money_day(),
+        };
         let unpaid = |t: Date| {
             let paid: Decimal = d.paid().iter().filter(|p| dated(p).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
             (payable - paid).max(Decimal::ZERO)
@@ -1619,6 +1626,7 @@ fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
         o.insert("paid_at".into(), json!(settled.map(|d| d.to_string())));
         o.insert("paid_account".into(), json!(last.and_then(|p| p.account.clone())));
         o.insert("open_balance".into(), json!(e.open_balance()));
+        o.insert("retention_held".into(), json!(retention_held(e))); // B151: in retention payable until released
         let overdue = e.data.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < crate::invoices::today());
         o.insert("overdue".into(), json!(overdue && e.open_balance() > Decimal::ZERO));
     } else if e.data.category == "supplier_advance" {
@@ -1644,6 +1652,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/{id}/reverse", post(reverse))
         .route("/api/companies/{cid}/expenses/{id}/confirm", post(confirm))
         .route("/api/companies/{cid}/expenses/{id}/payments", post(add_payment))
+        .route("/api/companies/{cid}/expenses/{id}/retention", post(hold_retention))
+        .route("/api/companies/{cid}/expenses/{id}/retention/release", post(release_retention))
         .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
         .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
         .route("/api/companies/{cid}/expenses/{id}/bad-debt-notice", post(record_notice).delete(remove_notice))
@@ -2434,6 +2444,116 @@ async fn add_payment(
     tx.commit().await?;
     crate::aml::after_save(&st, &ctx, &pay).await?;
     ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RetentionIn {
+    /// A share of the bill's net (excl. VAT), or an amount in its currency.
+    percent: Option<Decimal>,
+    amount: Option<Decimal>,
+    /// Default: the bill's date when holding, today when releasing.
+    date: Option<String>,
+}
+
+/// Retention held on a subcontractor's bill (B151): what its `retention` entries hold back now, in its currency.
+pub fn retention_held(e: &StoredExpense) -> Decimal {
+    e.data.paid().iter().filter(|p| p.method == "retention").map(|p| p.amount).sum()
+}
+
+/// Holds back retention on a subcontractor's bill (B151, docs/PURCHASING.md "Retention"): a share of its net, or an
+/// amount, moves from what is payable to retention payable (role 2010: Dr 2000 / Cr 2010) until released. It is kept
+/// among the bill's settlements (`retention`; no money moves), so payment batches and statements pay only the rest.
+async fn hold_retention(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<RetentionIn>,
+) -> AppResult<Response> {
+    retention_entry(&st, &ctx, id, req, false).await
+}
+
+/// Releases retention held on a bill (default: all of it): payable again (Dr 2010 / Cr 2000), paid as usual.
+async fn release_retention(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(req): InputOr<RetentionIn>,
+) -> AppResult<Response> {
+    retention_entry(&st, &ctx, id, req, true).await
+}
+
+async fn retention_entry(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: RetentionIn,
+    release: bool,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let bill = load_one(st, ctx, id).await?;
+    let held = retention_held(&bill);
+    let mut e = Errors::default();
+    let amount = match (req.percent, req.amount) {
+        (Some(p), None) if !release => {
+            e.decimal("percent", p, Decimal::new(1, 2), Decimal::ONE_HUNDRED, 2);
+            round2(bill.data.net_amount * p / Decimal::ONE_HUNDRED)
+        }
+        (None, Some(a)) => {
+            e.decimal("amount", a, Decimal::new(1, 2), Decimal::from(1_000_000_000), 2);
+            a
+        }
+        (None, None) if release => held,
+        _ => {
+            e.add("amount", "required");
+            Decimal::ZERO
+        }
+    };
+    if release && (amount > held || held <= Decimal::ZERO) {
+        e.add("amount", "out_of_range");
+    }
+    let date = match req.date.as_deref() {
+        Some(d) => v::parse_date(d),
+        None if release => Some(crate::invoices::today()),
+        None => bill.data.tax_point(),
+    };
+    if date.is_none() {
+        e.add("date", "invalid_date");
+    }
+    if bill.data.credit_note {
+        e.add("amount", "invalid"); // a supplier credit note gives money back: nothing to hold
+    }
+    e.finish()?;
+    let date = date.expect("validated");
+    ensure_not_batched(st, ctx, &[id]).await?;
+    let custom = crate::ledger::settings(st, ctx).await?.accounts;
+    let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_PAYABLE)?;
+    let pid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, after) = change_payments(st, &mut tx, ctx, id, false, |b, list| {
+        ensure_payable(b)?;
+        if b.data.tax_point().is_some_and(|t| date < t) || b.imported.is_some_and(|c| date <= c) {
+            return Err(AppError::field("date", "out_of_range"));
+        }
+        if !release && amount > b.open_balance() {
+            return Err(AppError::field("amount", "amount_exceeds_due"));
+        }
+        list.push(BillPayment {
+            id: pid,
+            date: date.to_string(),
+            amount: if release { -amount } else { amount },
+            method: "retention".into(),
+            account: Some(account),
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    let action = if release { "expense.retention_released" } else { "expense.retention_held" };
+    ctx.audit(&st.db, action, json!({ "expense_id": id, "payment_id": pid })).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
 }
@@ -3945,6 +4065,26 @@ mod tests {
         let mut received = unpaid_bill("1000", "2027-01-31", &[]);
         received.data.received_on = Some("2027-09-10".into());
         assert_eq!(changes(&received), [("2027-09-10".into(), "unpaid", d("-50.00"))]);
+    }
+
+    /// B151: retention held back on a bill is not due until released, so the six months run from its release.
+    #[test]
+    fn retention_is_unpaid_six_months_after_its_release() {
+        // 10% held from the bill's date, the rest paid; released on 10 March 2028 and paid on 20 March: nothing.
+        let bill = |paid: &[(&str, &str, &str)]| {
+            let mut all = vec![("2027-01-01", "105", "retention"), ("2027-01-20", "945", "bank_transfer")];
+            all.extend_from_slice(paid);
+            unpaid_bill("1000", "2027-01-31", &all)
+        };
+        assert!(
+            changes(&bill(&[("2028-03-10", "-105", "retention"), ("2028-03-20", "105", "bank_transfer")])).is_empty()
+        );
+        // Unpaid on 10 September 2028, the day after six months from its release: its share taken back then.
+        let late = bill(&[("2028-03-10", "-105", "retention"), ("2028-12-01", "105", "bank_transfer")]);
+        assert_eq!(
+            changes(&late),
+            [("2028-09-11".into(), "unpaid", d("-5.00")), ("2028-12-01".into(), "paid", d("5.00"))]
+        );
     }
 
     /// B041 (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-5): the VAT-exclusive value of a supply dated from 1

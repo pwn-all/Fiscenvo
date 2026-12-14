@@ -4,11 +4,14 @@
 	import { goto } from '$app/navigation';
 	import { del, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money } from '#lib/format.ts';
+	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import type { Recurring } from '#lib/sales.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
 	import History from '#lib/components/History.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -56,6 +59,60 @@
 		}
 	}
 
+	// --- Subscriptions: a change of plan (prorated if asked) or a cancellation (docs/SALES.md "Subscriptions") -----
+	let changeOpen = $state(false);
+	let ch = $state({ plan: '', prices: [] as string[], date: today(), prorate: true, reason: '' });
+	let chErrors = $state<Record<string, string>>({});
+	function openChange() {
+		if (!r) return;
+		ch = { plan: r.subscription?.plan ?? '', prices: r.template.lines.map((l) => l.unit_price), date: today(), prorate: true, reason: '' };
+		chErrors = {};
+		changeOpen = true;
+	}
+	async function change(e: SubmitEvent) {
+		e.preventDefault();
+		if (!r) return;
+		busy = 'change';
+		try {
+			const lines = r.template.lines.map((l, i) => ({ ...l, unit_price: decimalInput(ch.prices[i] ?? l.unit_price).trim() }));
+			const out = await post<Recurring & { prorated_document_id?: string | null }>(`${base}/change`, {
+				lines,
+				plan: ch.plan.trim() || undefined,
+				date: ch.date,
+				prorate: ch.prorate,
+				reason: ch.reason.trim() || undefined
+			});
+			changeOpen = false;
+			if (out.prorated_document_id) {
+				toast(t('sub.prorated_toast'));
+				await goto(`/c/${cid}/invoices/${out.prorated_document_id}`);
+				return;
+			}
+			r = out;
+			toast(t('sub.changed_toast'));
+		} catch (err) {
+			chErrors = fieldErrors(err);
+			if (!Object.keys(chErrors).length) toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+	let cancelOpen = $state(false);
+	let cn = $state({ date: today(), reason: '' });
+	async function cancelSub(e: SubmitEvent) {
+		e.preventDefault();
+		busy = 'cancel';
+		try {
+			r = await post<Recurring>(`${base}/cancel`, { date: cn.date, reason: cn.reason.trim() || undefined });
+			cancelOpen = false;
+			toast(t('sub.cancelled_toast'));
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+
 	const repeats = $derived(r ? tc('recf', r.frequency) + (r.interval > 1 ? ` · ${t('rec.every_n', { n: r.interval })}` : '') : '');
 	const phase = $derived(!r ? '' : r.last_error ? 'attention' : r.paused ? 'paused' : r.next_run ? 'active' : 'ended');
 	const stateClass: Record<string, string> = { attention: 'danger', paused: 'warn', active: 'ok', ended: '' };
@@ -86,6 +143,10 @@
 			</div>
 			{#if canWrite()}
 				<div class="row">
+					{#if r.subscription && !r.subscription.cancelled_on}
+						<button class="btn" onclick={openChange} disabled={!!busy}>{t('sub.change')}</button>
+						<button class="btn ghost" onclick={() => ((cn = { date: today(), reason: '' }), (cancelOpen = true))} disabled={!!busy}>{t('sub.cancel')}</button>
+					{/if}
 					<button class="btn danger ghost" onclick={remove} disabled={!!busy}><Icon name="trash" size={18} />{t('rec.delete')}</button>
 					<a class="btn" href="/c/{cid}/recurring/{r.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>
 					{#if r.paused}
@@ -98,6 +159,30 @@
 		</div>
 
 		{#if r.last_error}<div class="alert danger" role="alert" style="margin-block-end: 16px">{r.last_error}</div>{/if}
+
+		{#if r.subscription}
+			<section class="card stack tight sub">
+				<div class="row between wrap">
+					<h2>{r.subscription.plan}</h2>
+					<span class="row">
+						<span class="badge info">{t('sub.mrr', { amount: money(r.mrr ?? '0') })}</span>
+						{#if r.subscription.cancelled_on}<span class="badge warn">{t('sub.ends', { date: date(r.subscription.cancelled_on) })}</span>{/if}
+					</span>
+				</div>
+				<ul class="log">
+					{#each r.subscription.changes ?? [] as c, i (i)}
+						<li class="row between wrap">
+							<span class="small">{[date(c.date), c.reason].filter(Boolean).join(' · ')}</span>
+							<span class="row tight">
+								<span class="num small">{money(c.mrr)}</span>
+								{#if c.document_id}<a class="small" href="/c/{cid}/invoices/{c.document_id}">{t('sub.prorated')}</a>{/if}
+							</span>
+						</li>
+					{/each}
+				</ul>
+				<a class="small" href="/c/{cid}/reports/subscriptions">{t('sub.report_link')}</a>
+			</section>
+		{/if}
 
 		<div class="grid c2">
 			<section class="card stack tight">
@@ -145,6 +230,33 @@
 			</section>
 		</div>
 		<History {cid} kind="recurring" {id} />
+		<Modal bind:open={changeOpen} title={t('sub.change_title')}>
+			<form class="stack" onsubmit={change} novalidate>
+				<p class="small muted">{t('sub.change_intro')}</p>
+				<Field id="sub-plan" label={t('sub.plan')} bind:value={ch.plan} maxlength={100} />
+				{#each r.template.lines as l, i (i)}
+					<Field id="sub-price-{i}" label={t('sub.price', { line: l.description, currency: r.currency })} bind:value={ch.prices[i]} inputmode="decimal" dir="ltr" error={chErrors[`lines.${i}.unit_price`]} />
+				{/each}
+				<Field id="sub-date" label={t('sub.from')} type="date" bind:value={ch.date} error={chErrors.date} />
+				<label class="check"><input type="checkbox" bind:checked={ch.prorate} /><span class="stack tight"><span>{t('sub.prorate')}</span><span class="small muted">{t('sub.prorate_hint')}</span></span></label>
+				<Field id="sub-reason" label={t('sub.reason')} bind:value={ch.reason} optional maxlength={500} />
+				<div class="row end">
+					<button type="button" class="btn ghost" onclick={() => (changeOpen = false)}>{t('common.cancel')}</button>
+					<button class="btn primary" disabled={!!busy}>{busy === 'change' ? t('common.loading') : t('sub.change')}</button>
+				</div>
+			</form>
+		</Modal>
+		<Modal bind:open={cancelOpen} title={t('sub.cancel_title')}>
+			<form class="stack" onsubmit={cancelSub} novalidate>
+				<p class="small muted">{t('sub.cancel_intro')}</p>
+				<Field id="sub-cdate" label={t('sub.cancel_from')} type="date" bind:value={cn.date} />
+				<Field id="sub-creason" label={t('sub.reason')} bind:value={cn.reason} optional maxlength={500} />
+				<div class="row end">
+					<button type="button" class="btn ghost" onclick={() => (cancelOpen = false)}>{t('common.cancel')}</button>
+					<button class="btn primary danger" disabled={!!busy}>{busy === 'cancel' ? t('common.loading') : t('sub.cancel')}</button>
+				</div>
+			</form>
+		</Modal>
 	{/if}
 </div>
 
@@ -183,5 +295,18 @@
 		.pad {
 			padding: var(--s3) 28px var(--s1);
 		}
+	}
+	.sub {
+		margin-block-end: var(--s3);
+	}
+	.log {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 6px;
+	}
+	.end {
+		justify-content: flex-end;
 	}
 </style>

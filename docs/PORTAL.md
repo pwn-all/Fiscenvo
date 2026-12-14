@@ -151,9 +151,11 @@ The decrypted snapshot:
                status: "paid" | "partial" | "unpaid"; overdue: boolean; pay_url: string | null }[];
   quotes: { id; number; status: "sent" | "accepted" | "declined" | "expired" | "converted"; issue_date;
             valid_until; currency; total; version }[];
-  statement: { date; kind: "invoice" | "credit_note" | "payment" | "refund" | "write_off" | "cheque" | "cheque_returned";
+  statement: { date; kind: "invoice" | "credit_note" | "payment" | "refund" | "write_off" | "cheque" | "cheque_returned" | "retention";
                number; currency; amount }[];
-  receipts: { id; number; kind: "receipt"; date; currency; amount; documents }[] }
+  receipts: { id; number; kind: "receipt"; date; currency; amount; documents }[];
+  subscriptions: { plan; currency; amount; frequency; interval; next_run: string | null; ends: string | null }[] }
+  // subscriptions: the customer's live ones (docs/SALES.md "Subscriptions"), amount with VAT
 ```
 
 `POST /api/companies/:cid/automation/run` reports `portal: { answers, refreshed }`.

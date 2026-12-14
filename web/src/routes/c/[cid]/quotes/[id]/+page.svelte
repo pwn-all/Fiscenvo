@@ -52,6 +52,17 @@
 		}
 	}
 
+	async function proforma() {
+		busy = 'pdf';
+		try {
+			downloadBlob(await getBlob(`${base}/pdf?proforma=1`), `${quote?.number ?? 'quote'}-proforma.pdf`);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = null;
+		}
+	}
+
 	async function pdf() {
 		busy = 'pdf';
 		try {
@@ -114,6 +125,7 @@
 			<div class="row actions">
 				<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 				<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+				<button class="btn" onclick={proforma} disabled={!!busy} title={t('pf.hint')}><Icon name="file" size={18} />{t('pf.download')}</button>
 				{#if canWrite()}
 					{#if editable}<a class="btn" href="/c/{cid}/quotes/{quote.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>{/if}
 					{#if quote.status === 'draft'}

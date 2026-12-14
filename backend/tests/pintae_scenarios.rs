@@ -1467,3 +1467,57 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
         (Some(sale.as_str()), Some("2027-01-15"))
     );
 }
+
+/// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation
+/// Art. 59(6), 59(13)(b)): 1 January to 5 February is refused, to 31 January taken; the billing frequency (IBT-008)
+/// sits in the invoice period, "other" needs a note (ibr-160-ae); the contract and its value (IBT-012, BTAE-05) are in
+/// the e-invoice; a monthly recurring continuous supply bills its month with frequency MTH.
+#[tokio::test]
+async fn continuous_supplies_state_frequency_period_and_contract() {
+    let Some((_app, mut ceo, base)) = company("continuous").await else { return };
+    let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    let mut summary = invoice(&oasis, &gst_day(0), "00010000", work("100"));
+    (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-02-05"));
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(summary.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["period_end"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_same_month"))
+    );
+    summary["period_end"] = json!("2027-01-31");
+    ceo.ok("POST", &format!("{base}/invoices"), Some(summary)).await;
+
+    let mut retainer = invoice(&oasis, &gst_day(0), "00001000", work("5000"));
+    (retainer["period_start"], retainer["period_end"]) = (json!(gst_day(0)), json!(gst_day(0)));
+    retainer["billing_frequency"] = json!("oth");
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(retainer.clone())).await;
+    assert_eq!((status, err["fields"]["notes"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    retainer["billing_frequency"] = json!("XYZ");
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(retainer.clone())).await;
+    assert_eq!(err["fields"]["billing_frequency"].as_str(), Some("invalid"), "{status}");
+    retainer["billing_frequency"] = json!("MTH");
+    retainer["contract"] = json!({ "reference": "ZXC-CS-03", "value": "1000000" });
+    let id = draft(&mut ceo, &base, retainer).await;
+    ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &id).await;
+    assert!(xml.contains("<cbc:DescriptionCode>MTH</cbc:DescriptionCode></cac:InvoicePeriod>"), "{xml}");
+    assert!(xml.contains(
+        "<cac:ContractDocumentReference><cbc:ID>ZXC-CS-03</cbc:ID><cbc:DocumentDescription>AED 1000000</cbc:DocumentDescription>"
+    ));
+
+    // A monthly recurring continuous supply: each run states its month and MTH. Its template names the frequency
+    // without a period: the schedule gives each run its own.
+    let mut template = invoice(&oasis, &gst_day(0), "00001000", work("5000"));
+    template["billing_frequency"] = json!("MTH");
+    let schedule = json!({ "template": template, "frequency": "monthly", "start_date": gst_day(0) });
+    ceo.ok("POST", &format!("{base}/recurring"), Some(schedule)).await;
+    let ran = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(ran["sales"]["recurring"]["created"], 1, "{ran}");
+    let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
+    let made = list.as_array().unwrap().iter().find(|i| i["status"] == "draft" && i["total"] == "5250.00").unwrap();
+    let doc = ceo.ok("GET", &format!("{base}/invoices/{}", made["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (doc["billing_frequency"].as_str(), doc["period_start"].as_str()),
+        (Some("MTH"), Some(gst_day(0).as_str()))
+    );
+    assert!(doc["period_end"].as_str().unwrap() > gst_day(0).as_str(), "the day before the next run");
+}

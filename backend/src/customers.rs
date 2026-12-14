@@ -100,6 +100,9 @@ pub struct CustomerData {
     /// Customer due diligence for a DPMS or a broker (docs/COMPLIANCE.md "AML"). Absent on every customer saved before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdd: Option<Cdd>,
+    /// The price list it buys at (B153, `pricing.rs`): its prices in quotes, orders, invoices and at the till.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_list_id: Option<Uuid>,
 }
 
 /// Identification kept on the customer for a cash or wire movement at the AML threshold.
@@ -486,6 +489,7 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let now: OffsetDateTime =
@@ -565,6 +569,7 @@ pub async fn update(
     }
     data.normalize();
     data.validate()?;
+    crate::pricing::check_list(&st, &ctx, data.price_list_id, "price_list_id").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     let saved = store(&st, &ctx, id, data, version).await?;

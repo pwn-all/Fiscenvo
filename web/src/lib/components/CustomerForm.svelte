@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import { post, put } from '#lib/api.ts';
+	import { onMount, untrack } from 'svelte';
+	import { get, post, put } from '#lib/api.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -38,6 +38,9 @@
 	// The version a save is checked against: a participant lookup saves the record too.
 	let version = $state(untrack(() => customer?.updated_at));
 	let checking = $state(false);
+	// Price lists to choose from (docs/ITEMS.md "Price lists"); archived ones only when already chosen.
+	let lists = $state<{ id: string; name: string; currency: string; archived: boolean }[]>([]);
+	onMount(() => get<typeof lists>(`/api/companies/${cid}/price-lists`).then((x) => (lists = x), () => {}));
 	const statuses = $derived([
 		{ value: '', label: t('pe.status.auto') },
 		...EINVOICING_STATUSES.map((s) => ({ value: s, label: t(`pe.status.${s}`) }))
@@ -312,6 +315,19 @@
 	</fieldset>
 
 	<PaymentTermsField id="cu-terms" section bind:value={c.payment_terms} hint={t('terms.customer_hint')} error={errors['payment_terms.days']} />
+
+	{#if lists.length}
+		<Field
+			id="cu-price-list"
+			label={t('pl.customer_list')}
+			bind:value={() => c.price_list_id ?? '', (v) => (c.price_list_id = v || null)}
+			options={lists.filter((l) => !l.archived || l.id === c.price_list_id).map((l) => ({ value: l.id, label: `${l.name} · ${l.currency}` }))}
+			placeholder={t('pl.catalogue_prices')}
+			optional
+			hint={t('pl.customer_hint')}
+			error={errors.price_list_id}
+		/>
+	{/if}
 
 	<fieldset class="stack">
 		<legend class="section-title">{t('rcv.credit_section')}</legend>

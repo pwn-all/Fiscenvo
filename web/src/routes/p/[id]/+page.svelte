@@ -4,7 +4,7 @@
 	// sends to the server; the page is decrypted here and nowhere else.
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
 	import { safeUrl } from '#lib/validators.ts';
@@ -140,6 +140,28 @@
 					<div class="card kpi"><span class="muted small">{t('portal.open_quotes')}</span><span class="value">{openQuotes}</span></div>
 				{/if}
 			</section>
+
+			{#if p.subscriptions?.length}
+				<section class="card stack tight">
+					<h2>{t('pt.subscriptions')}</h2>
+					<ul class="subs">
+						{#each p.subscriptions as s, i (i)}
+							<li class="row between wrap">
+								<span class="strong">{s.plan}</span>
+								<span class="small muted">
+									{[
+										money(s.amount, s.currency),
+										tc('recf', s.frequency) + (s.interval > 1 ? ` · ${t('rec.every_n', { n: s.interval })}` : ''),
+										s.ends ? t('sub.ends', { date: date(s.ends) }) : s.next_run ? t('pt.sub_next', { date: date(s.next_run) }) : ''
+									]
+										.filter(Boolean)
+										.join(' · ')}
+								</span>
+							</li>
+						{/each}
+					</ul>
+				</section>
+			{/if}
 
 			{#if notice}<div class="alert" role="status">{notice}</div>{/if}
 
@@ -464,5 +486,12 @@
 		.print-only {
 			display: block;
 		}
+	}
+	.subs {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 6px;
 	}
 </style>

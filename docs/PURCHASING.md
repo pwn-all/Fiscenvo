@@ -285,6 +285,20 @@ bank, carries no VAT (treatment out of scope) and no cost, and is applied to the
 tax invoice for it, imported services paid ahead) is entered as a purchase, and the final bill deducts it on a
 negative line.
 
+## Retention
+
+A contractor holds back a share of a subcontractor's bill until the work is accepted (B151). **Hold back** on a bill
+(`POST /expenses/:id/retention { percent | amount, date? }`, a percent of its net) moves that much of what is
+payable into **2010 Retention payable** (Dr 2000 / Cr 2010): it is kept among the bill's settlements as a
+`retention` entry (no money moves), so the bill's open balance, payment batches, statements and ageing ask only for
+the rest. **Release** (`POST /expenses/:id/retention/release { amount?, date? }`, default all of it) makes it
+payable again (Dr 2010 / Cr 2000) to pay as usual; removing the entry undoes a hold made by mistake. On the cash
+basis nothing moves until the money does. The input tax of the bill is not taken back for the retention held (its
+agreed payment date is its release, Executive Regulation Art. 54(2)); released, the six months of the rule run from
+the release, so retention still unpaid six months after it is released has its input tax taken back the next day and
+recovered when paid. The supplier's own retention invoice (when it invoices retention when released) is simply a
+later bill.
+
 ## Employee benefits
 
 Category `employee_benefits` (6320 Staff benefits): goods and services employees use free of charge for their

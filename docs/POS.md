@@ -320,7 +320,48 @@ With one installed, the payment window offers its terminals, and **Card recorded
   refund runs, the approval pays nothing else. Closing is refused while an approval is unrecorded (`409
   unused_approvals`); an admin may close anyway with a reason (`override_reason`), which the audit log keeps
   with the operation ids (`pos.closed_with_unused_approvals`), and the Z report lists them.
+- **A sale paid on several cards** refunds each card its own share (B156). The sale's receipt lists its terminal
+  cards (`cards`: transaction, card, amount and what is `left` to pay back after the card refunds recorded against
+  it). A terminal refund names the card (`card`: the sale card's `transaction_id`; without it, the card a refund of
+  the sale is open on, else the first with something left) and is refused above what that card has left
+  (`422 amount: out_of_range`), and above what the sale has left after its other refunds, approved ones not yet
+  recorded included. Refunds of different cards of one sale may be open at once; one card has one open refund at a
+  time (`409 terminal_refund_open` for another amount). The credit note then names every card refund
+  (`terminals: [{ operation }…]`): each pays back its approved amount and the rest goes back as `method` says (cash
+  from the drawer, a card by hand, or points). Refunds recorded before a refund named its card count against the
+  first card. The till does this by itself: a refund to card asks each terminal card in turn for its share.
 - A terminal needs the network: offline, only a card recorded by hand is taken.
+
+## Loyalty points
+
+Shops can run loyalty points (B155, *POS settings → Loyalty points*: `loyalty: { earn, value, expiry_months? }`).
+A customer chosen at the till earns `earn` points per AED it paid otherwise than with points (whole points, rounded
+down) and pays with them as a tender (`{ method: "loyalty", amount }`, AED), each point worth `value` AED. The walk-in
+customer neither earns nor pays with points, nor does an offline sale (points are checked online, `422 payments:
+invalid`); spending more than the customer has is `422 payments: loyalty_balance`, checked under a lock of the
+customer so two tills never spend the same points.
+
+- **Derived, never stored twice.** Points are frozen on the sale's till record (earned, redeemed, the value of a
+  point then) and a customer's balance is worked out from its issued POS documents: sending the same sale again
+  finds its receipt (as every sale's `client_id`), so it never earns twice. Points are used oldest first and expire
+  `expiry_months` after they were earned (none without it); `GET /pos/loyalty?customer=` gives the balance and its
+  worth for the till.
+- **Refunds.** A refund takes back the points its share of the sale earned, never more than the sale earned less
+  earlier refunds, nor more than the customer has left (points spent already stay spent). A sale to a named customer
+  can be refunded **as points** (`method: "loyalty"`): the amount comes back as points at the value of a point.
+- **Books** (both bases; IFRS 15.B39-B43): the value of points earned is a liability, deferred revenue in **2400**
+  (Dr 4000 Sales / Cr 2400 on the sale's day); a points tender pays the invoice out of 2400 (`ledger::payment_account`
+  `loyalty`); points a refund takes back return their value to sales; points that expire unused become revenue on
+  the day they expire (breakage, IFRS 15.B46). The tax invoice shows the full price paid partly with points: VAT is on
+  the full price (points are a means of payment the shop issued); a shop whose adviser treats redemption as a discount
+  should not use the points tender. The Z report lists points as a tender of their own; expected cash is unchanged.
+
+## Price lists at the till
+
+A register (or the till as a whole, `price_list_id` in the settings) can sell at a **price list** (B153,
+[ITEMS.md](ITEMS.md#price-lists)): the till shows its prices, and a sale is priced on the server at the list of the
+customer chosen at the till, else the register's, else the catalogue, for the quantity sold on the day of the sale.
+An offline sale at a list price is not a cashier's discount.
 
 ## Printing receipts
 
@@ -409,11 +450,12 @@ needs the `full` scope (it issues documents or moves the cash drawer), as does `
 
 | Method | Path | Role | Body | Returns |
 | ------ | ---- | ---- | ---- | ------- |
-| GET | `/pos` | any | – | `PosState`: settings, this member's limits and open session (with running X figures) |
-| PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
+| GET | `/pos` | any | – | `PosState`: settings (as `PUT /pos/settings` takes them, with `walk_in_customer_id`), this member's limits and open session (with running X figures) |
+| PUT | `/pos/settings` | admin | `{ prefix, cashier_max_discount, cashier_refunds, currencies, registers: [{ name, location_id?, price_list_id? }], price_list_id?, loyalty?: { earn, value, expiry_months? } }` | `PosState` without `session`; `422 prefix: invalid \| taken`, `currencies.N.*`, `registers.N.name: required \| too_long \| duplicate`, `registers.N.location_id: invalid` (not an active location) |
 | GET | `/pos/items` | any | – | the till catalogue: active AED items with `id, name, description, sku, barcode, category, item_type, unit_code, price, currency, tax_category, on_hand, tracking` (no cost) |
 | GET | `/pos/scan?code=` | cashier, accountant+ | – | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }`: what a scanned code is (active AED items) |
 | GET | `/pos/customers?q=` | any | – | up to 20 `{ id, name, trn, consumer }` matching name, legal name or TRN (`q` of 2+ characters, else `[]`) |
+| GET | `/pos/loyalty?customer=` | cashier, accountant+ | – | `{ enabled, points, value, worth }`: a customer's loyalty points |
 | GET | `/pos/sessions` | any | – | `SessionSummary[]`, newest first (200); a cashier gets its own only |
 | POST | `/pos/sessions` | cashier | `{ float, register?, device? }` | `201 Session`; `409 session_open`; `422 register: required \| invalid` once registers are set up |
 | GET | `/pos/sessions/:id` | any (a cashier: its own) | – | `Session` |

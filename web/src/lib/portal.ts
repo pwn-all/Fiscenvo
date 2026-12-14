@@ -43,7 +43,7 @@ export type PortalQuote = {
 	version: string;
 };
 /** A statement line: `amount` raises (+) or lowers (−) what the customer owes. */
-export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund' | 'write_off' | 'cheque' | 'cheque_returned'; number: string; currency: string; amount: string };
+export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund' | 'write_off' | 'cheque' | 'cheque_returned' | 'retention'; number: string; currency: string; amount: string };
 export type PortalPage = {
 	v: number;
 	generated_at: string;
@@ -58,6 +58,8 @@ export type PortalPage = {
 	statement: Entry[];
 	/** Receipt vouchers issued for the customer's payments (docs/SALES.md "Vouchers"); absent on older pages. */
 	receipts?: { id: string; number: string; kind: string; date: string; currency: string; amount: string; documents: string }[];
+	/** The customer's subscriptions (docs/SALES.md "Subscriptions"); absent on older pages. */
+	subscriptions?: { plan: string; currency: string; amount: string; frequency: string; interval: number; next_run: string | null; ends: string | null }[];
 };
 export type Answer = { quote_id: string; decision: 'accepted' | 'declined'; at: string };
 export type Portal = { page: PortalPage; refreshed_at: string; expires_at: string | null; answers: Answer[] };

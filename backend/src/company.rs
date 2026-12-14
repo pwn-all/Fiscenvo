@@ -419,6 +419,10 @@ pub struct CompanyProfile {
     /// Print the total in words (English and Arabic) on invoices, credit and debit notes, quotes and orders (B086).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub amount_in_words: bool,
+    /// Show AED amounts with the UAE Dirham sign (U+20C3) instead of "AED", in the app and on PDFs (B158). E-invoices
+    /// keep the ISO code and receipt printers "AED".
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dirham_sign: bool,
 }
 
 impl Default for CompanyProfile {
@@ -457,6 +461,7 @@ impl Default for CompanyProfile {
             designated_zone: None,
             einvoice_batch_lines: false,
             amount_in_words: false,
+            dirham_sign: false,
         }
     }
 }

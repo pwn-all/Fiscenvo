@@ -53,12 +53,29 @@ pub const ROTATED: &[Rotated] = &[
 ];
 
 const MAX: i64 = 1_000_000_000;
-const TENDERS: [&str; 2] = ["cash", "card"];
+const TENDERS: [&str; 3] = ["cash", "card", "loyalty"];
 
 /// The UNTDID 4461 code a tender's payment is recorded with: 10 cash (posts to 1000 Cash), 48 bank card (1010 Bank, or
-/// the acquirer's clearing account, `payments`).
+/// the acquirer's clearing account, `payments`); points redeemed are `loyalty`, paid out of the points' liability (2400,
+/// `ledger::payment_account`).
 fn means(method: &str) -> &'static str {
-    if method == "cash" { "10" } else { "48" }
+    match method {
+        "cash" => "10",
+        "loyalty" => "loyalty",
+        _ => "48",
+    }
+}
+
+/// Loyalty points (B155, docs/POS.md "Loyalty points"): earned on sales to a named customer, `earn` points per AED paid
+/// (points redeemed excluded), worth `value` AED each when redeemed at the till, expiring `expiry_months` after they were
+/// earned (oldest first). Points outstanding are a liability, deferred revenue in 2400 (IFRS 15.B39-B43).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Loyalty {
+    pub earn: Decimal,
+    pub value: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry_months: Option<u32>,
 }
 
 /// The document's payment means, from the UAE list: cash, else a card (54, credit card: the list has no bank card).
@@ -88,6 +105,12 @@ pub struct PosSettings {
     pub earlier_rates: Vec<PosCurrency>,
     /// The shop's registers. Once there are any, a session opens on one of them and sells from its location.
     pub registers: Vec<PosRegister>,
+    /// The price list the till sells at when its register has none (B153).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_list_id: Option<Uuid>,
+    /// Loyalty points, when the shop runs them (B155).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loyalty: Option<Loyalty>,
 }
 
 /// A register and the stock location it sells from (`None`: the default location, `inventory::location_for`).
@@ -96,6 +119,9 @@ pub struct PosSettings {
 pub struct PosRegister {
     pub name: String,
     pub location_id: Option<Uuid>,
+    /// The price list it sells at (B153); a customer's own list wins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_list_id: Option<Uuid>,
 }
 
 /// A currency the till takes. A sale invoiced in it must use the Central Bank of the UAE's rate on the day
@@ -143,8 +169,24 @@ impl Default for PosSettings {
             currencies: Vec::new(),
             earlier_rates: Vec::new(),
             registers: Vec::new(),
+            price_list_id: None,
+            loyalty: None,
         }
     }
+}
+
+impl PosSettings {
+    /// The price list a session of register `register` sells at: the register's, else the till's.
+    fn price_list(&self, register: Option<&str>) -> Option<Uuid> {
+        let own = register.and_then(|n| self.registers.iter().find(|r| r.name == n)).and_then(|r| r.price_list_id);
+        own.or(self.price_list_id)
+    }
+}
+
+/// Whether a register or the till sells at price list `id` (`pricing.rs` deletes only lists nobody uses).
+pub async fn uses_price_list(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<bool> {
+    let s = load_settings(st, ctx).await?;
+    Ok(s.price_list_id == Some(id) || s.registers.iter().any(|r| r.price_list_id == Some(id)))
 }
 
 async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PosSettings> {
@@ -250,6 +292,10 @@ pub struct TerminalRef {
     /// The provider's reference and the masked card, from the terminal's answer.
     pub reference: Option<String>,
     pub card: Option<String>,
+    /// A refund's card tender: the sale's card payment (its `transaction_id`) it paid back. None on refunds recorded
+    /// before a sale's cards were told apart: they count against its first card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refunds: Option<String>,
 }
 
 /// Foreign cash handed over on an AED sale, valued in AED at the configured rate.
@@ -310,10 +356,11 @@ pub fn settle(
                 }
             },
         };
-        if t.method == "card" {
-            card += value;
-        } else {
+        // A card or points give no change.
+        if t.method == "cash" {
             cash += value;
+        } else {
+            card += value;
         }
     }
     e.finish()?;
@@ -326,9 +373,9 @@ pub fn settle(
     let applied = total - card;
     let mut tenders: Vec<Tender> = given
         .iter()
-        .filter(|t| t.method == "card")
+        .filter(|t| t.method != "cash")
         .map(|t| Tender {
-            method: "card".into(),
+            method: t.method.clone(),
             amount: round2(t.amount),
             currency: None,
             terminal: t.terminal.clone(),
@@ -405,8 +452,10 @@ pub struct TerminalOp {
     /// What was asked.
     pub amount: Decimal,
     pub currency: String,
-    /// A refund: the sale paid back.
+    /// A refund: the sale paid back, and which of its card payments (its `transaction_id`).
     pub sale_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
     /// A refund of an approval no sale recorded: that sale operation (no credit note follows).
     pub approval: Option<Uuid>,
     /// When the till started it (RFC 3339).
@@ -451,6 +500,14 @@ pub struct SaleData {
     pub conflicts: Vec<String>,
     /// A sale: its place in the register's series, taken with the draft (so an interrupted issue resumes).
     pub seq: Option<u32>,
+    /// Loyalty (B155): points this sale earned (a refund: negative, those it takes back of its sale), points its
+    /// `loyalty` tenders redeemed (a refund paid back as points: negative), and the AED value of a point then.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub points: Decimal,
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub redeemed: Decimal,
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub point_value: Decimal,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -843,6 +900,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/pos/terminal/status", post(terminal_status))
         .route("/api/companies/{cid}/pos/terminal/cancel", post(terminal_cancel))
         .route("/api/companies/{cid}/pos/customers", get(till_customers))
+        .route("/api/companies/{cid}/pos/loyalty", get(loyalty_balance))
         .route("/api/companies/{cid}/pos/sales", get(find_sale).post(sell))
         .route("/api/companies/{cid}/pos/sales/{id}", get(read_sale))
         .route("/api/companies/{cid}/pos/sales/{id}/refund", post(refund))
@@ -852,7 +910,8 @@ fn settings_json(ctx: &CompanyCtx, s: &PosSettings) -> Value {
     json!({
         "settings": { "prefix": s.prefix, "cashier_max_discount": s.cashier_max_discount,
                       "cashier_refunds": s.cashier_refunds, "walk_in_customer_id": s.walk_in_customer_id,
-                      "currencies": s.currencies, "registers": s.registers },
+                      "currencies": s.currencies, "registers": s.registers, "price_list_id": s.price_list_id,
+                      "loyalty": s.loyalty },
         "max_discount": max_discount(ctx, s), "can_refund": can_refund(ctx, s),
     })
 }
@@ -876,6 +935,8 @@ struct SettingsIn {
     cashier_refunds: bool,
     currencies: Vec<PosCurrency>,
     registers: Vec<PosRegister>,
+    price_list_id: Option<Uuid>,
+    loyalty: Option<Loyalty>,
 }
 
 async fn put_settings(
@@ -935,6 +996,21 @@ async fn put_settings(
             e.add(format!("registers.{i}.name"), "duplicate");
         }
     }
+    let lists = crate::pricing::load_all(&st, &ctx).await?;
+    let known = |id: &Option<Uuid>| id.is_none_or(|id| lists.iter().any(|l| l.id == id));
+    for (i, _) in registers.iter().enumerate().filter(|(_, r)| !known(&r.price_list_id)) {
+        e.add(format!("registers.{i}.price_list_id"), "invalid");
+    }
+    if !known(&req.price_list_id) {
+        e.add("price_list_id", "invalid");
+    }
+    if let Some(l) = &req.loyalty {
+        e.decimal("loyalty.earn", l.earn, Decimal::new(1, 2), Decimal::ONE_HUNDRED, 2);
+        e.decimal("loyalty.value", l.value, Decimal::new(1, 3), Decimal::ONE_HUNDRED, 3);
+        if l.expiry_months.is_some_and(|m| !(1..=120).contains(&m)) {
+            e.add("loyalty.expiry_months", "out_of_range");
+        }
+    }
     e.finish()?;
     let mut s = load_settings(&st, &ctx).await?;
     let replaced: Vec<PosCurrency> = s.currencies.iter().filter(|c| !currencies.contains(c)).cloned().collect();
@@ -943,6 +1019,8 @@ async fn put_settings(
     s.earlier_rates.drain(..over);
     s.currencies = currencies;
     s.registers = registers;
+    s.price_list_id = req.price_list_id;
+    s.loyalty = req.loyalty;
     s.prefix = req.prefix;
     s.cashier_max_discount = req.cashier_max_discount;
     s.cashier_refunds = req.cashier_refunds;
@@ -1541,6 +1619,7 @@ fn use_ops(
             transaction_id: tx.transaction_id,
             reference: tx.reference,
             card: tx.card,
+            refunds: op.card.clone(),
         };
     }
     Ok(())
@@ -1761,6 +1840,13 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     }
     let catalogue: HashMap<Uuid, items::Item> =
         items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
+    // The customer's price list, else the register's (B153).
+    let lists = crate::pricing::load_all(&st, &ctx).await?;
+    let customer_list = match req.customer_id {
+        Some(c) => crate::customers::load(&st.db, &ctx, c).await.ok().and_then(|c| c.data.price_list_id),
+        None => None,
+    };
+    let list = customer_list.or_else(|| settings.price_list(session.data.register.as_deref()));
     let limit = max_discount(&ctx, &settings);
     // The offline flag is the till's word, not proof: a cashier's offline price must be one the item had since
     // the session opened (the till's copy of the catalogue is from then), within the discount limit.
@@ -1776,9 +1862,11 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         // Online the price is the catalogue's, never the request's. Offline, archived items still count (they
         // were sold), at the price the till charged.
         let item = l.item_id.and_then(|id| catalogue.get(&id)).filter(|it| req.offline.is_some() || !it.data.archived);
-        let Some((item, price)) =
-            item.and_then(|it| Some((it, price_in(it.data.price, &it.data.currency, &currency, rate)?)))
-        else {
+        let listed = |it: &items::Item| {
+            let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
+            price_in(price, &of, &currency, rate)
+        };
+        let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
             e.add(format!("lines.{i}.item_id"), "invalid");
             continue;
         };
@@ -1806,11 +1894,11 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         {
             let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
             let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
-            if !had.any(|d| {
-                !d.archived
-                    && price_in(d.price, &d.currency, &currency, rate)
-                        .is_some_and(|c| net >= c * (Decimal::ONE_HUNDRED - limit))
-            }) {
+            // Its price list's price counts as a catalogue price (the till priced it so).
+            let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
+            if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
+                && !(!item.data.archived && price.is_sign_positive() && at(price))
+            {
                 e.add(format!("lines.{i}.unit_price"), "discount_limit");
             }
         }
@@ -1864,6 +1952,32 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     input.payment_means = document_means(!tenders.is_empty() && tenders.iter().all(|t| t.method == "card")).into();
     // The number, the terminal approvals and the draft are taken together under the session lock.
     let mut tx = ctx.begin(&st.db).await?;
+    // Loyalty (B155): points redeemed by `loyalty` tenders, within the named customer's points (its row locked, so two
+    // tills never spend the same points), and points earned on what it paid otherwise, in whole points.
+    let named = Some(customer_id).filter(|c| Some(*c) != settings.walk_in_customer_id);
+    let used: Decimal = tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum();
+    let (mut points, mut redeemed, mut point_value) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+    match (&settings.loyalty, named) {
+        (Some(l), Some(c)) if currency == "AED" => {
+            if !used.is_zero() {
+                if req.offline.is_some() {
+                    return Err(AppError::field("payments", "invalid")); // points are checked online
+                }
+                sqlx::query("SELECT id FROM customers WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                    .bind(c)
+                    .bind(ctx.id)
+                    .execute(&mut *tx)
+                    .await?;
+                redeemed = (used / l.value).round_dp(4);
+                if redeemed > points_left(&mut tx, &ctx, &settings, c).await? {
+                    return Err(AppError::field("payments", "loyalty_balance"));
+                }
+            }
+            (points, point_value) = (((total - used) * l.earn).floor(), l.value);
+        }
+        _ if !used.is_zero() => return Err(AppError::field("payments", "invalid")),
+        _ => {}
+    }
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
     let taken: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(id).fetch_one(&mut *tx).await?;
@@ -1917,6 +2031,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         offline: req.offline.is_some(),
         conflicts,
         seq: Some(seq),
+        points,
+        redeemed,
+        point_value,
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
@@ -1994,6 +2111,11 @@ async fn receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> 
         "offline": sale.offline, "conflicts": sale.conflicts,
         "returned": (0..s.doc.input.lines.len()).map(|i| back.get(&i).copied().unwrap_or_default()).collect::<Vec<_>>(),
         "refunds": refunds,
+        // The cards it was paid with on terminals and what each has left to pay back.
+        "cards": match refund_of {
+            None if sale.tenders.iter().any(|t| t.terminal.is_some()) => json!(paid_on_terminal(st, ctx, id).await?.0),
+            _ => json!([]),
+        },
     }))
 }
 
@@ -2030,13 +2152,21 @@ async fn find_sale(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<
 async fn till_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let all = items::load_items(&st, &ctx).await?;
     let stock = items::valuations(&st, &ctx, &all).await?;
+    // At the price list of the member's open session's register (B153), for one unit today.
+    let settings = load_settings(&st, &ctx).await?;
+    let session = own_session(&st, &ctx).await?;
+    let list = settings.price_list(session.as_ref().and_then(|s| s.data.register.as_deref()));
+    let lists = crate::pricing::load_all(&st, &ctx).await?;
+    let today = crate::invoices::today();
     Ok(Json(
         all.iter()
             .filter(|i| !i.data.archived && i.data.currency == "AED")
             .map(|i| {
                 let d = &i.data;
+                let (price, currency, _) = crate::pricing::price_for(&lists, list, i, Decimal::ONE, today);
+                let price = if currency == "AED" { price } else { d.price };
                 json!({ "id": i.id, "name": d.name, "description": d.description, "sku": d.sku, "barcode": d.barcode,
-                        "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": d.price,
+                        "category": d.category, "item_type": d.item_type, "unit_code": d.unit_code, "price": price,
                         "currency": d.currency, "tax_category": d.tax_category, "on_hand": stock.get(&i.id).map(|v| v.on_hand), "tracking": d.tracking })
             })
             .collect(),
@@ -2106,6 +2236,9 @@ pub struct RefundIn {
     pub lines: Vec<RefundLine>,
     /// A card refund already approved on a terminal (`POST /pos/terminal/refund`); none: refunded by hand.
     pub terminal: Option<TerminalRef>,
+    /// Card refunds approved on terminals, one per card of a sale paid on several (B156): each pays back its approved
+    /// amount, the rest goes back as `method` says.
+    pub terminals: Vec<TerminalRef>,
     /// How the money goes back: cash (from this drawer) or card.
     pub method: String,
     pub reason: Option<String>,
@@ -2190,16 +2323,17 @@ async fn refund(
     let locations = inventory::load_locations(&st, &ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // Locks the sale, so two refunds of it never both pass the quantity check below.
-    let linked: Option<Uuid> = sqlx::query_scalar(
-        "SELECT session_id FROM pos_sales WHERE invoice_id = $1 AND company_id = $2 AND refund_of IS NULL FOR UPDATE",
+    let linked: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM pos_sales WHERE invoice_id = $1 AND company_id = $2 AND refund_of IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.id)
     .fetch_optional(&mut *tx)
     .await?;
-    if linked.is_none() {
+    let Some(till) = linked else {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
-    }
+    };
+    let till: SaleData = open_doc(&ctx.dek, "pos_sales", id, &till)?;
     // The same refund sent twice at once: the first one took the lock.
     let taken: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1)").bind(cn).fetch_one(&mut *tx).await?;
@@ -2223,9 +2357,12 @@ async fn refund(
     .await?;
     let mut taken_before: Vec<calc::Totals> = Vec::new();
     let mut lots_back: HashMap<usize, Vec<crate::items::LotLine>> = HashMap::new();
+    // Points the sale earned that its earlier refunds already took back (negative).
+    let mut points_back = Decimal::ZERO;
     for r in &earlier {
         let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
         let sale: SaleData = open_doc(&ctx.dek, "pos_sales", r.get("id"), r.get::<Vec<u8>, _>("sale").as_slice())?;
+        points_back += sale.points;
         // A refund's lines follow its `returned` entries (`taken` below).
         for ((line, _), l) in sale.returned.iter().zip(&doc.input.lines) {
             lots_back.entry(*line).or_default().extend(l.lots.iter().cloned());
@@ -2295,12 +2432,26 @@ async fn refund(
         return Ok(Json(json!({ "total": total, "lines": input.lines })).into_response());
     }
     let card_back = req.terminal.clone().filter(|_| req.method == "card");
-    let mut tenders: Vec<Tender> = (!total.is_zero())
-        .then(|| Tender { method: req.method.clone(), amount: total, currency: None, terminal: card_back })
-        .into_iter()
-        .collect();
+    let mut tenders: Vec<Tender> = Vec::new();
     // A card refund approved on a terminal (`terminal_refund`) is recorded once, for exactly its amount.
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
+    let approved = |r: &TerminalRef| {
+        let op = r.operation.and_then(|o| data.terminal_ops.iter().find(|x| x.id == o));
+        round2(op.map(|o| o.tx.as_ref().and_then(|t| t.amount).unwrap_or(o.amount)).unwrap_or_default())
+    };
+    let mut rest = total;
+    for r in &req.terminals {
+        let amount = approved(r);
+        rest -= amount;
+        tenders.push(Tender { method: "card".into(), amount, currency: None, terminal: Some(r.clone()) });
+    }
+    if rest < Decimal::ZERO || req.terminals.len() > 10 {
+        return Err(AppError::field("terminals", "out_of_range"));
+    }
+    if !rest.is_zero() {
+        let terminal = card_back.filter(|_| req.terminals.is_empty());
+        tenders.push(Tender { method: req.method.clone(), amount: rest, currency: None, terminal });
+    }
     use_ops(&mut data, &mut tenders, "refund", Some(id), &input.currency, cn)?;
     store_data(&mut tx, &ctx, session.id, &data).await?;
     let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
@@ -2310,8 +2461,35 @@ async fn refund(
         created_by: Some(ctx.auth.user_id),
         ..Default::default()
     };
-    let sale =
-        SaleData { tenders, returned: taken, sold_at: Some(rfc3339(OffsetDateTime::now_utc())), ..Default::default() };
+    // Loyalty (B155): the refund takes back the points its share of the sale earned (never more than are left), and a
+    // refund paid back as points gives them back.
+    let settings = load_settings(&st, &ctx).await?;
+    let sale_total = orig.doc.totals().tax_inclusive;
+    let value = match till.point_value.is_zero() {
+        true => settings.loyalty.as_ref().map_or(Decimal::ZERO, |l| l.value),
+        false => till.point_value,
+    };
+    let back: Decimal = tenders.iter().filter(|t| t.method == "loyalty").map(|t| t.amount).sum();
+    if !back.is_zero() && (value.is_zero() || orig.doc.input.customer_id == settings.walk_in_customer_id) {
+        return Err(AppError::field("method", "invalid"));
+    }
+    // Points already spent cannot come back: never more than the customer has left.
+    let take_back = match (till.points > Decimal::ZERO && !sale_total.is_zero(), orig.doc.input.customer_id) {
+        (true, Some(c)) => (till.points * total / sale_total)
+            .round()
+            .min(till.points + points_back)
+            .min(points_left(&mut tx, &ctx, &settings, c).await?),
+        _ => Decimal::ZERO,
+    };
+    let sale = SaleData {
+        tenders,
+        returned: taken,
+        sold_at: Some(rfc3339(OffsetDateTime::now_utc())),
+        points: -take_back.max(Decimal::ZERO),
+        redeemed: if back.is_zero() { Decimal::ZERO } else { -(back / value).round_dp(4) },
+        point_value: value,
+        ..Default::default()
+    };
     insert_pending(&mut tx, &ctx, cn, &doc, session.id, Some(id), &sale).await?;
     tx.commit().await?;
     issue(&st, &ctx, cn, session.id, None).await?;
@@ -2337,8 +2515,10 @@ struct TerminalIn {
     terminal: String,
     amount: Decimal,
     currency: Option<String>,
-    /// A refund: the sale whose card is paid back.
+    /// A refund: the sale whose card is paid back, and which of its cards (its `transaction_id`; default: the first
+    /// with something left).
     sale_id: Option<Uuid>,
+    card: Option<String>,
     /// A refund of a terminal approval no sale recorded (instead of `sale_id`): paid back in full.
     approval: Option<Uuid>,
 }
@@ -2416,7 +2596,13 @@ async fn run_op(st: &AppState, ctx: &CompanyCtx, session: Uuid, op: TerminalOp) 
                     let approval = data.terminal_ops.into_iter().find(|o| o.id == a).and_then(|o| o.tx);
                     approval.ok_or_else(AppError::not_found)?.transaction_id
                 }
-                None => paid_on_terminal(st, ctx, op.sale_id.unwrap_or_default()).await?.0.transaction_id,
+                None => match &op.card {
+                    Some(card) => card.clone(),
+                    None => paid_on_terminal(st, ctx, op.sale_id.unwrap_or_default()).await?.0[0]
+                        .paid
+                        .transaction_id
+                        .clone(),
+                },
             };
             terminal::refund(st, ctx, &op.install, &op.terminal, &paid, op.amount, &op.currency, &reference).await?
         }
@@ -2507,11 +2693,20 @@ async fn terminal_cancel(
     Ok(op_json(&keep_answer(&st, &ctx, session, op.id, answer).await?))
 }
 
-/// The terminal payment of a POS sale (its first card tender paid on a terminal), what is left of it to pay
-/// back (the terminal refunds recorded against the sale taken off) and what all its refunds paid back.
-// shortcut: a sale paid on two terminal cards pays back to the first only (the rest in cash or by hand);
-// name the tender in the request if split-card refunds become common.
-async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppResult<(TerminalRef, Decimal, Decimal)> {
+/// A card payment of a POS sale made on a terminal: its tender, what is left of it to pay back (the card refunds
+/// recorded against it taken off) and its place among the sale's cards.
+#[derive(Clone, Debug, Serialize)]
+struct PaidCard {
+    #[serde(flatten)]
+    paid: TerminalRef,
+    amount: Decimal,
+    left: Decimal,
+}
+
+/// The cards a POS sale was paid with on terminals, each with what is left to pay back (B156: a sale paid on two cards
+/// refunds each its own share), and what all its refunds paid back. A refund recorded before refunds named their card
+/// counts against the first.
+async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppResult<(Vec<PaidCard>, Decimal)> {
     let rows = sqlx::query(
         "SELECT invoice_id, refund_of, data FROM pos_sales WHERE company_id = $1 AND (invoice_id = $2 OR refund_of = $2)",
     )
@@ -2519,21 +2714,29 @@ async fn paid_on_terminal(st: &AppState, ctx: &CompanyCtx, sale: Uuid) -> AppRes
     .bind(sale)
     .fetch_all(&st.db)
     .await?;
-    let (mut paid, mut back, mut refunded) = (None, Decimal::ZERO, Decimal::ZERO);
+    let (mut cards, mut back, mut refunded) =
+        (Vec::<PaidCard>::new(), Vec::<(Option<String>, Decimal)>::new(), Decimal::ZERO);
     for r in &rows {
         let data: SaleData =
             open_doc(&ctx.dek, "pos_sales", r.get("invoice_id"), r.get::<Vec<u8>, _>("data").as_slice())?;
-        let card = data.tenders.iter().filter(|t| t.terminal.is_some());
+        let card = data.tenders.iter().filter_map(|t| Some((t.terminal.as_ref()?, t.amount)));
         if r.get::<Option<Uuid>, _>("refund_of").is_some() {
-            back += card.map(|t| t.amount).sum::<Decimal>();
+            back.extend(card.map(|(t, amount)| (t.refunds.clone(), amount)));
             refunded += data.tenders.iter().map(|t| t.amount).sum::<Decimal>();
         } else {
-            paid = card.map(|t| (t.terminal.clone().unwrap_or_default(), t.amount)).next();
+            cards = card.map(|(t, amount)| PaidCard { paid: t.clone(), amount, left: amount }).collect();
         }
     }
-    let (r, amount) =
-        paid.ok_or_else(|| AppError::conflict("no_terminal_payment", "This sale was not paid on a terminal"))?;
-    Ok((r, amount - back, refunded))
+    for (paid, amount) in back {
+        let i = cards.iter().position(|c| paid.as_ref() == Some(&c.paid.transaction_id)).unwrap_or(0);
+        if let Some(c) = cards.get_mut(i) {
+            c.left -= amount;
+        }
+    }
+    if cards.is_empty() {
+        return Err(AppError::conflict("no_terminal_payment", "This sale was not paid on a terminal"));
+    }
+    Ok((cards, refunded))
 }
 
 /// Pays back in full, to its card, a terminal approval of this session that no sale recorded (the till was
@@ -2594,24 +2797,49 @@ async fn terminal_refund(
     if !orig.issued() || orig.kind != "invoice" {
         return Err(AppError::conflict("not_refundable", "Only an issued POS sale can be refunded"));
     }
-    let (paid, card_left, refunded) = paid_on_terminal(&st, &ctx, sale).await?;
-    // Refunds in cash or by hand count too: the card never gets back more than the sale has left.
-    let left = card_left.min(orig.doc.totals().tax_inclusive - refunded);
+    let (cards, refunded) = paid_on_terminal(&st, &ctx, sale).await?;
+    let session_ops = &session.data.terminal_ops;
+    // The card named (its `transaction_id`); else the one a refund of this sale is open on (a till that lost the
+    // operation asks again), else the first with something left.
+    let opened = session_ops.iter().find(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open());
+    let card = match &req.card {
+        Some(c) => {
+            cards.iter().find(|x| x.paid.transaction_id == *c).ok_or_else(|| AppError::field("card", "invalid"))?
+        }
+        None => opened
+            .and_then(|o| cards.iter().find(|x| o.card.as_ref().is_none_or(|c| *c == x.paid.transaction_id)))
+            .or_else(|| cards.iter().find(|x| x.left > Decimal::ZERO))
+            .unwrap_or(&cards[0]),
+    };
+    // Refunds in cash or by hand count too: the card never gets back more than the sale has left, nor more than it paid;
+    // refunds approved on its other cards and not yet recorded are taken off as well.
+    let elsewhere: Decimal = session_ops
+        .iter()
+        .filter(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open())
+        .filter(|o| o.card.as_deref() != Some(card.paid.transaction_id.as_str()))
+        .map(|o| o.amount)
+        .sum();
+    let left = card.left.min(orig.doc.totals().tax_inclusive - refunded - elsewhere);
     let want = TerminalOp {
         id,
         kind: "refund".into(),
-        install: paid.install,
-        terminal: paid.terminal,
+        install: card.paid.install.clone(),
+        terminal: card.paid.terminal.clone(),
         amount: req.amount,
         currency: orig.doc.input.currency,
         sale_id: Some(sale),
+        card: Some(card.paid.transaction_id.clone()),
         ..Default::default()
     };
     let amount = want.amount;
+    let paid = card.paid.transaction_id.clone();
     // shortcut: a card refund of this sale still open at another register is not counted; refunds of one sale
     // at two registers at once are not expected.
     let op = start_op(&st, &ctx, session.id, want, |data| {
-        match data.terminal_ops.iter().find(|o| o.kind == "refund" && o.sale_id == Some(sale) && o.open()) {
+        let open = data.terminal_ops.iter().find(|o| {
+            o.kind == "refund" && o.sale_id == Some(sale) && o.open() && o.card.as_ref().is_none_or(|c| *c == paid)
+        });
+        match open {
             Some(o) if o.amount == amount => Ok(Some(o.clone())),
             Some(_) => Err(AppError::conflict("terminal_refund_open", "Record the card refund of this sale first")),
             None if amount > left => Err(AppError::field("amount", "out_of_range")),
@@ -2628,13 +2856,175 @@ async fn terminal_refund(
 
 /// Cash over and short of closed sessions (see `registry::module_postings`): the counted cash replaces the
 /// expected cash in 1000 Cash, on the closing day (Gulf time).
+/// A loyalty movement of one customer's POS document (B155): points earned (or taken back by a refund), points redeemed
+/// (or given back), the AED value of a point then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointsEvent {
+    pub id: Uuid,
+    pub date: time::Date,
+    pub earned: Decimal,
+    pub redeemed: Decimal,
+    pub value: Decimal,
+}
+
+/// A customer's points by date, oldest earned first used and first to expire (`expiry_months` after they were earned):
+/// what is left on `today`, and each expiry (its day, points and their value).
+pub fn points(
+    events: &[PointsEvent],
+    expiry_months: Option<u32>,
+    today: time::Date,
+) -> (Decimal, Vec<(time::Date, Decimal, Decimal)>) {
+    let mut events: Vec<&PointsEvent> = events.iter().collect();
+    // Stable: a day's events keep the order the till recorded them in (`points_events`), so points earned in the
+    // morning pay in the afternoon; ids (hashes of the till's sale) say nothing of time.
+    events.sort_by_key(|e| e.date);
+    // Lots: (earned on, points left, value of a point).
+    let mut lots: Vec<(time::Date, Decimal, Decimal)> = Vec::new();
+    let mut expired = Vec::new();
+    let expire = |lots: &mut Vec<(time::Date, Decimal, Decimal)>, expired: &mut Vec<_>, until: time::Date| {
+        let Some(months) = expiry_months else { return };
+        for lot in lots.iter_mut() {
+            let ends = crate::expenses::add_months(lot.0, months as i32);
+            if ends <= until && lot.1 > Decimal::ZERO {
+                expired.push((ends, lot.1, lot.2));
+                lot.1 = Decimal::ZERO;
+            }
+        }
+    };
+    for e in events {
+        expire(&mut lots, &mut expired, e.date);
+        // Earned (and given back as points) add a lot; redeemed and taken back use the oldest first.
+        for gained in [e.earned, -e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO) {
+            lots.push((e.date, gained, e.value));
+        }
+        let mut used: Decimal = [-e.earned, e.redeemed].into_iter().filter(|p| *p > Decimal::ZERO).sum();
+        for lot in lots.iter_mut() {
+            let take = used.min(lot.1);
+            lot.1 -= take;
+            used -= take;
+        }
+    }
+    expire(&mut lots, &mut expired, today);
+    (lots.iter().map(|l| l.1).sum(), expired)
+}
+
+/// Every customer's loyalty movements from the POS documents (issued sales and refunds that name one); with
+/// `pending`, also the points that sales not issued yet redeem (a sale is issued after its lock is released, so a
+/// second till must count them to never spend the same points twice).
+// shortcut: a balance opens every POS document of the company (sealed, no customer column to filter on); keep a
+// sealed points ledger per customer when shops with many thousands of sales use loyalty.
+async fn points_events(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+    pending: bool,
+) -> AppResult<HashMap<Uuid, Vec<PointsEvent>>> {
+    let rows = sqlx::query(
+        "SELECT p.invoice_id, p.data, i.data AS doc, i.status FROM pos_sales p JOIN invoices i ON i.id = p.invoice_id \
+         WHERE p.company_id = $1 AND (i.status = 'issued' OR ($2 AND i.status = 'draft')) \
+         ORDER BY p.created_at, p.invoice_id",
+    )
+    .bind(ctx.id)
+    .bind(pending)
+    .fetch_all(db)
+    .await?;
+    let mut out: HashMap<Uuid, Vec<PointsEvent>> = HashMap::new();
+    for r in rows {
+        let id: Uuid = r.get("invoice_id");
+        let mut sale: SaleData = open_doc(&ctx.dek, "pos_sales", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        if r.get::<String, _>("status") == "draft" {
+            (sale.points, sale.redeemed) = (Decimal::ZERO, sale.redeemed.max(Decimal::ZERO));
+        }
+        if sale.points.is_zero() && sale.redeemed.is_zero() {
+            continue;
+        }
+        let doc: InvoiceDoc = open_doc(&ctx.dek, "invoices", id, r.get::<Vec<u8>, _>("doc").as_slice())?;
+        let (Some(c), Some(date)) = (doc.input.customer_id, crate::validate::parse_date(&doc.input.issue_date)) else {
+            continue;
+        };
+        out.entry(c).or_default().push(PointsEvent {
+            id,
+            date,
+            earned: sale.points,
+            redeemed: sale.redeemed,
+            value: sale.point_value,
+        });
+    }
+    Ok(out)
+}
+
+/// A customer's points left today (`409`-free: zero without loyalty).
+async fn points_left(
+    db: &mut PgConnection,
+    ctx: &CompanyCtx,
+    settings: &PosSettings,
+    customer: Uuid,
+) -> AppResult<Decimal> {
+    let Some(l) = &settings.loyalty else { return Ok(Decimal::ZERO) };
+    let events = points_events(db, ctx, true).await?.remove(&customer).unwrap_or_default();
+    Ok(points(&events, l.expiry_months, crate::invoices::today()).0)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PointsQuery {
+    customer: Option<Uuid>,
+}
+
+/// `GET /pos/loyalty?customer`: a customer's points at the till and what they are worth.
+async fn loyalty_balance(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<PointsQuery>,
+) -> AppResult<Json<Value>> {
+    can_sell(&ctx)?;
+    let settings = load_settings(&st, &ctx).await?;
+    let customer = q.customer.ok_or_else(|| AppError::field("customer", "required"))?;
+    let Some(l) = settings.loyalty.clone().filter(|_| Some(customer) != settings.walk_in_customer_id) else {
+        return Ok(Json(json!({ "enabled": settings.loyalty.is_some(), "points": "0", "worth": "0.00" })));
+    };
+    let left = points_left(&mut *st.db.acquire().await?, &ctx, &settings, customer).await?;
+    Ok(Json(json!({ "enabled": true, "points": left.normalize(), "value": l.value, "worth": round2(left * l.value) })))
+}
+
+/// Loyalty entries (both bases): points earned defer their value from sales to 2400 on the sale's day, points a refund
+/// takes back return it, points that expire unused become revenue on the day they expire (IFRS 15.B46 breakage).
+async fn loyalty_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let settings = load_settings(st, ctx).await?;
+    let events = points_events(&mut *st.db.acquire().await?, ctx, false).await?;
+    let entry = |date: time::Date, id: Uuid, memo: &str, aed: Decimal| Posting {
+        date,
+        source: "pos_loyalty",
+        source_id: Some(id),
+        reference: String::new(),
+        memo: memo.into(),
+        lines: if aed >= Decimal::ZERO {
+            vec![PostLine::debit(acct::SALES, aed), PostLine::credit(acct::DEFERRED_REVENUE, aed)]
+        } else {
+            vec![PostLine::debit(acct::DEFERRED_REVENUE, -aed), PostLine::credit(acct::SALES, -aed)]
+        },
+    };
+    let mut out = Vec::new();
+    for (customer, list) in &events {
+        for e in list.iter().filter(|e| !e.earned.is_zero()) {
+            let memo = if e.earned > Decimal::ZERO { "Loyalty points earned" } else { "Loyalty points taken back" };
+            out.push(entry(e.date, e.id, memo, round2(e.earned * e.value)));
+        }
+        let months = settings.loyalty.as_ref().and_then(|l| l.expiry_months);
+        for (date, pts, value) in points(list, months, crate::invoices::today()).1 {
+            out.push(entry(date, *customer, "Loyalty points expired", -round2(pts * value)));
+        }
+    }
+    out.retain(|p| p.lines.iter().any(|l| !l.debit.is_zero()));
+    Ok(out)
+}
+
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
+    let mut out = loyalty_postings(st, ctx).await?;
     let rows =
         sqlx::query("SELECT id, number, data, closed_at FROM pos_sessions WHERE company_id = $1 AND status = 'closed'")
             .bind(ctx.id)
             .fetch_all(&st.db)
             .await?;
-    let mut out = Vec::new();
     for r in rows {
         let id: Uuid = r.get("id");
         let data: SessionData = open_doc(&ctx.dek, "pos_sessions", id, r.get::<Vec<u8>, _>("data").as_slice())?;
@@ -2668,6 +3058,33 @@ fn over_short(id: Uuid, number: i64, date: time::Date, diff: Decimal) -> Option<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn points_are_used_oldest_first_and_expire_after_their_months() {
+        let day = |s: &str| crate::validate::parse_date(s).unwrap();
+        let ev = |d: &str, earned: &str, redeemed: &str| PointsEvent {
+            id: Uuid::now_v7(),
+            date: day(d),
+            earned: earned.parse().unwrap(),
+            redeemed: redeemed.parse().unwrap(),
+            value: Decimal::new(5, 2),
+        };
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        // 100 earned in January, 50 in March; 120 redeemed in April use January's 100 and 20 of March's.
+        let list = [ev("2027-01-10", "100", "0"), ev("2027-03-01", "50", "0"), ev("2027-04-01", "0", "120")];
+        assert_eq!(points(&list, Some(12), day("2027-04-02")), (d("30"), vec![]));
+        // Twelve months after March what is left of it expires: the day before keeps it, the day itself not.
+        assert_eq!(points(&list, Some(12), day("2028-02-29")).0, d("30"));
+        let (left, expired) = points(&list, Some(12), day("2028-03-01"));
+        assert_eq!((left, expired), (d("0"), vec![(day("2028-03-01"), d("30"), Decimal::new(5, 2))]));
+        // A refund takes back what it earned; given back as points they are a new lot.
+        let back = [ev("2027-01-10", "100", "0"), ev("2027-01-11", "-40", "0"), ev("2027-01-12", "0", "-10")];
+        assert_eq!(points(&back, None, day("2030-01-01")).0, d("70"));
+        // One day's sales count in the order the till recorded them, whatever their ids: earned, then paid with.
+        let (mut morning, mut afternoon) = (ev("2027-05-01", "105", "0"), ev("2027-05-01", "99", "105"));
+        (morning.id, afternoon.id) = (Uuid::from_u128(2), Uuid::from_u128(1));
+        assert_eq!(points(&[morning, afternoon], None, day("2027-05-02")).0, d("99"));
+    }
+
     use super::*;
     use std::str::FromStr;
 

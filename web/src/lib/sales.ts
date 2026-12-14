@@ -41,6 +41,8 @@ export type RecurringIn = {
 	auto_send: boolean;
 	send_to: string[];
 	message?: string;
+	/** A subscription: its plan (the server keeps the log). */
+	subscription?: { plan: string };
 };
 
 export type RecurringSummary = {
@@ -60,7 +62,16 @@ export type RecurringSummary = {
 	created_at: string;
 };
 
+/** A subscription's plan and the log of its monthly recurring revenue (AED excl. VAT; docs/SALES.md "Subscriptions"). */
+export type Subscription = {
+	plan: string;
+	changes?: { date: string; mrr: string; reason?: string; document_id?: string }[];
+	cancelled_on?: string | null;
+	cancel_reason?: string | null;
+};
 export type Recurring = RecurringSummary & {
+	subscription?: Subscription;
+	mrr?: string;
 	template: InvoiceInput;
 	start_date: string;
 	end_date?: string | null;

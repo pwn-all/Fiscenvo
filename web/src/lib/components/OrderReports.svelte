@@ -71,6 +71,8 @@
 							<tr><th>{t('so.number')}</th><th>{t('sq.customer')}</th><th>{t('sq.date')}</th><th>{t('so.deliver_by')}</th><th>{t('so.col_delivered')}</th><th>{t('so.col_invoiced')}</th><th class="num">{t('sq.total')}</th></tr>
 						{:else if view === 'backlog'}
 							<tr><th>{t('so.number')}</th><th>{t('sq.customer')}</th><th>{t('so.item')}</th><th class="num">{t('so.ordered')}</th><th class="num">{t('so.delivered_col')}</th><th class="num">{t('so.to_deliver')}</th><th class="num">{t('so.value')}</th></tr>
+						{:else if view === 'progress'}
+							<tr><th>{t('so.number')}</th><th>{t('sq.customer')}</th><th class="num">{t('prog.value')}</th><th class="num">{t('prog.certified')}</th><th class="num">{t('prog.to_bill')}</th><th class="num">{t('prog.retention_held')}</th><th class="num">{t('prog.advance_left')}</th></tr>
 						{:else}
 							<tr><th>{t('dlv.number')}</th><th>{t('sq.customer')}</th><th>{t('so.item')}</th><th class="num">{t('dlv.quantity')}</th><th>{t('dlv.date')}</th><th>{t('so.deadline')}</th></tr>
 						{/if}
@@ -94,6 +96,14 @@
 									<td class="num">{num(s(r.delivered))}</td>
 									<td class="num strong">{num(s(r.to_deliver))} <span class="muted small">{tc('unit', s(r.unit_code))}</span></td>
 									<td class="num nowrap">{money(s(r.value), s(r.currency))}</td>
+								{:else if view === 'progress'}
+									<td><a class="mono strong" href={link(r)}>{s(r.number)}</a></td>
+									<td>{s(r.customer_name)}</td>
+									<td class="num nowrap">{money(s(r.value), s(r.currency))}</td>
+									<td class="num nowrap">{money(s(r.certified), s(r.currency))} <span class="small muted">{num(s(r.percent), 2)}%</span></td>
+									<td class="num nowrap">{money(s(r.to_bill), s(r.currency))}</td>
+									<td class="num nowrap strong">{money(s(r.retention_held), s(r.currency))}</td>
+									<td class="num nowrap">{money(s(r.advance_left), s(r.currency))}</td>
 								{:else}
 									<td><a class="mono strong" href={link(r)}>{s(r.number)}</a>{#if r.order_number}<div class="small muted mono">{s(r.order_number)}</div>{/if}</td>
 									<td>{s(r.customer_name)}</td>

@@ -136,7 +136,9 @@ pub fn invoice_open(s: &Stored, as_of: Date) -> Decimal {
         .filter(|e| e.date <= as_of)
         .map(|e| if e.written_off { e.amount } else { -e.amount })
         .sum();
-    let open = s.doc.totals().tax_inclusive - paid + refunded - written;
+    // Retention withheld upfront waits in 1105 until a release makes it due (B151; `portal::statement` says so too).
+    let t = s.doc.totals();
+    let open = t.tax_inclusive - paid + refunded - written - s.doc.retention_unreleased(&t, as_of);
     if s.kind == "credit_note" { -open } else { open }
 }
 
@@ -397,6 +399,7 @@ fn kind_label(kind: &str) -> &'static str {
         "payment" => "Payment / دفعة",
         "refund" => "Refund / استرداد",
         "write_off" => "Written off / شطب دين معدوم",
+        "retention" => "Retention / مبلغ الاحتفاظ",
         "bill" => "Bill / فاتورة مورد",
         "advance" => "Advance / دفعة مقدمة",
         _ => "",

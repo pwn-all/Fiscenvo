@@ -1,8 +1,17 @@
 import { intlLocale } from './i18n/index.svelte';
+import { withDirham } from './dirham.ts';
+
+// The company shows AED amounts with the UAE Dirham sign (U+20C3) instead of "AED" (`CompanyProfile.dirham_sign`): set
+// when a company is opened.
+let dirhamSign = false;
+export function useDirhamSign(on: boolean) {
+	dirhamSign = on;
+}
 
 // Display only: amounts arrive as exact decimal strings; Number() is safe for formatting.
 export function money(amount: string | null | undefined, currency = 'AED'): string {
 	const n = Number(amount ?? 0);
+	if (dirhamSign && currency === 'AED') return withDirham(n, intlLocale());
 	try {
 		return new Intl.NumberFormat(intlLocale(), {
 			style: 'currency',

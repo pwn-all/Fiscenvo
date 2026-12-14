@@ -151,6 +151,92 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
 Not supported: deposits on margin-scheme, disclosed-agent or reverse-charge orders (`409 deposit_unsupported`);
 deductions of a standalone deposit (no order) are added by hand (a line with `deposit_id`).
 
+## Progress billing (certificates)
+
+Contracts billed as the work goes (fit-out, construction, consulting) bill an order by **progress certificates**
+instead of deliveries. **Bill progress** on a confirmed order asks how far each line is, as a cumulative percent
+(one percent for every line, or per line a percent, a quantity or an amount excluding VAT); the draft invoice bills
+each line's increment since the last certificate: certificates at 30%, 60% and 100% bill 30%, 30% and 40%. The
+increment is a quantity of the order line (30% of 1 lump sum is 0.3), so the order's *invoiced* progress, the
+*partially invoiced* status and the reports work as for any invoice of the order; an amount becomes the nearest
+quantity of four decimals. A cumulative value above 100% answers `422 …: out_of_range`, one below what invoices
+(and drafts) already bill `below_billed`, goods beyond what is delivered `not_delivered` (goods are still invoiced
+as delivered).
+
+- The invoice carries a **certificate** (its number among the order's certificates, the contract value, the
+  order's net certified before it and to date), set again when it is issued so it states the order as it stands;
+  the PDF and the printed view show the block (contract value, certified to date with its percent, previously
+  certified, this certificate).
+- **Advance recovery.** With `advance_recovery` on the order (a percent), each invoice deducts that share of its
+  net from the order's deposits instead of all that is left of them: a 10% advance recovered 10% a certificate is
+  30,000 of a 300,000 certificate. Without it, as before.
+- **Variations.** An approved variation adds lines to a confirmed order (`POST /sales-orders/:id/variation`): the
+  order's own lines, deliveries and invoices stay; the contract value grows and later certificates bill the new
+  lines.
+- The order's view shows the **contract**: value, certified to date and its percent, what is left to bill,
+  retention held and advance left to recover; *Reports → Progress billing* lists them per order (CSV, XLSX, PDF).
+
+From a quote: convert it to an order (the quote's retention terms go with it), then bill progress.
+
+## Retention
+
+A customer may hold back a share of the work certified until the work is complete or the defects-liability period
+ends. `retention` on an order (or a quote, an invoice, a recurring template) sets the terms: a `percent` of the
+work each invoice certifies (the net of its lines before advance deductions), an optional `cap` (on an order, for
+all its invoices together), a release `schedule` (shares by due date, such as half at completion and half when the
+defects-liability period ends) and the VAT treatment:
+
+- **`upfront`**: the tax invoice is billed and taxed in full; the retention is a part of the receivable not yet due.
+  It waits in **1105 Retention receivable** (Dr 1100 for the rest, Dr 1105 for the retention / Cr 4000, Cr 2100),
+  is not in the invoice's *due* (reminders, statements, payment links ask for the rest) and is stated in the
+  e-invoice's payment terms (IBT-020), which keeps the whole amount. **Release** makes it due on its date
+  (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice).
+- **`on_release`**: the retention is left off the tax invoice as a negative line in each tax category (in
+  proportion; the last takes the rounding), so the invoice's VAT is on the rest. The work certified is earned all
+  the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
+  **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its
+  lines name the invoice (`retention_of`) and take 1105 back, at that invoice's exchange rate (a difference is an
+  exchange difference), never revenue again. Releases are checked on issue against what is still held (drafts
+  count) under a lock of the invoice.
+
+VAT: FTA guide VATGRE1 says retention follows the continuous-supply rules of Decree-Law Art. 26(1); certification
+is not a tax point. Left off the tax invoice, the retention is a supply when its tax invoice is issued, when it falls
+due or is paid, and at the latest **one year after the work** (Art. 26(1)(d) as amended by Decree-Law 18/2022). The
+retention report shows that day for each invoice and the dashboard warns 30 days before it; issue the release
+invoice by then.
+
+**Write-off.** Retention that will never be paid is written off on a date (Dr bad debts 6950 / Cr 1105). Upfront
+retention carried VAT on its invoice: to claim it back, release it first and write the invoice off as a bad debt
+(docs/TAX-FILING.md "Bad debt relief"). On-release retention was never invoiced and carries no VAT. A release or
+write-off entered by mistake is undone (`DELETE`), in an open period; dates in a filed or closed period answer
+`409 period_locked`.
+
+**Report and reminders.** *Reports → Retention* (`GET /reports/retention`) lists per invoice what is withheld,
+released, written off and held, its next scheduled release and days overdue, and for on-release retention the day
+its VAT is due at the latest; totals in AED by age (not due, 1-30, 31-90, 91-180, over 180 days). The dashboard
+reminds of releases due and of on-release retention whose VAT falls due within 30 days.
+
+**Subcontractors.** A subcontractor's bill can hold retention back too: see [PURCHASING.md](PURCHASING.md#retention).
+
+Credit notes: a credit note of an on-release invoice copies its retention lines (it reverses the VAT and the 1105
+of what it credits, and what the invoice still holds goes down by as much); on issue its retention lines must give
+back retention its invoice still holds (`422 lines.N.retention: invalid | out_of_range`), and release lines only
+those of the release invoice it credits (`lines.N.retention_of`), which take the retention back into 1105. To credit
+an upfront invoice, release its retention first (undo a write-off of it to release it): until then a credit note of
+it answers `409 retention_held` on issue, as the retention is no receivable yet.
+
+**Statements and ageing.** Upfront retention not yet released is outside 1100 and so outside the invoice's open
+amount in the aged receivables (which reconcile with 1100) and in statements of account, where it shows as a
+*Retention* line on the invoice's date (−) and again on each release (+).
+
+## Proforma invoices
+
+A quote or an order prints as a **proforma invoice** (`GET /quotes/:id/pdf?proforma=1`,
+`GET /sales-orders/:id/pdf?proforma=1`, or sent with `proforma: true` on `POST …/email`): titled *Proforma Invoice
+/ فاتورة مبدئية*, with the bank details and the words *Not a tax invoice*, under the quote's or order's own number
+(a series of its own is not needed). It books nothing and makes no e-invoice. An advance paid against it still
+needs its tax invoice (*Request deposit*, Decree-Law Art. 25(7), within 14 days).
+
 ## API
 
 All routes are under `/api/companies/:cid` (area **Sales**; delivery notes also need a view of **Inventory**,
@@ -164,10 +250,15 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh) |
 | POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
 | POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
-| POST | `/sales-orders/:id/invoice` | – | `201 { invoice_id }` (draft); `409 nothing_to_invoice` |
+| POST | `/sales-orders/:id/invoice` | – or `{ percent? } \| { lines: [{ line, percent? \| quantity? \| amount? }] }` (a progress certificate, cumulative) | `201 { invoice_id }` (draft); `409 nothing_to_invoice`; `422 …: out_of_range \| below_billed \| not_delivered` |
+| POST | `/sales-orders/:id/variation` | `{ lines: Line[] }` | `Order` (confirmed orders only) |
+| POST | `/invoices/:id/retention/release` | `{ amount?, date?, reason? }` | upfront: `Invoice`; on release: `201 { invoice_id }` (a draft tax invoice) |
+| POST | `/invoices/:id/retention/write-off` | `{ amount?, date?, reason? }` | `Invoice` |
+| DELETE | `/invoices/:id/retention/:event` | – | `Invoice`; `409 retention_paid` when payments already settle what a release made due |
+| GET | `/reports/retention?as_of&all&format=csv\|xlsx\|pdf` | – | `{ as_of, rows, ages, total_aed }` or a download |
 | POST | `/sales-orders/:id/deposit` | `{ percent? } \| { amount? }` | `201 { invoice_id }` (draft deposit) |
 | GET | `/sales-orders/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | `SendReq` for email | as for quotes ([SALES.md](SALES.md)); confirmed orders only |
-| GET | `/sales-orders/report?view=open\|backlog\|uninvoiced&format=csv\|xlsx\|pdf` | – | `{ view, rows, total_aed }` or a download |
+| GET | `/sales-orders/report?view=open\|backlog\|progress\|uninvoiced&format=csv\|xlsx\|pdf` | – | `{ view, rows, total_aed }` or a download |
 | POST | `/quotes/:id/order` | – | `{ quote, order_id }` |
 | GET / POST | `/delivery-notes?filter=to_invoice` | `NoteIn` (standalone) | `DeliverySummary[]` / `201 Delivery` |
 | GET / PUT | `/delivery-notes/:id` | `NoteIn` (drafts) | `Delivery` |
@@ -179,7 +270,10 @@ Reading needs any role, changes need accountant or above. Every write applies to
 
 ```ts
 type Fill = 'none' | 'partial' | 'full';
+type Retention = { percent; cap?; vat: 'upfront' | 'on_release'; schedule?: { date; percent }[] };
 type Order = InvoiceLike & { kind: 'sales_order'; number; status; quote: { id; number } | null; quote_id;
+  retention?: Retention; advance_recovery?;
+  contract: { value; certified; percent; to_bill; retention_held; advance_left };
   progress: { line; goods; ordered; delivered; invoiced; drafted; to_deliver; to_invoice; on_hand }[];
   delivered: Fill | null; invoiced: Fill; to_invoice: boolean; deadline: string | null; overdue: boolean;
   deliveries: { id; number; status; date; received_by }[];

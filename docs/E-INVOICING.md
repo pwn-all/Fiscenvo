@@ -128,7 +128,8 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Exports | transaction flag 8 | the buyer's Peppol id, else predefined endpoint `9900000099`; deliver-to address |
 | Deemed supply | transaction flag 2; nothing is paid and only its VAT is booked (see below) | predefined endpoint `9900000097` always, payment means `1`, no due date |
 | Free trade zone | transaction flag 1; a beneficiary other than the buyer (see below) | beneficiary id (BTAE-01): the buyer's TRN, TIN or tax number abroad, or the one given |
-| Summary / continuous supply / e-commerce | flags 4, 5, 7 | invoicing period required for summary invoices; deliver-to address for e-commerce (ibr-142-ae) |
+| Summary / continuous supply / e-commerce | flags 4, 5, 7 | invoicing period required for summary invoices, within one calendar month; a continuous supply's period, billing frequency (IBT-008) and contract (IBT-012, BTAE-05), see below; deliver-to address for e-commerce (ibr-142-ae) |
+| Retention (contracting) | `retention` on an invoice or a sales order (docs/SALES-ORDERS.md) | withheld with VAT: a note in the payment terms (IBT-020); with VAT on release: a negative line, and its release a tax invoice of its own, see below |
 | Deliver to (triangular sales, e-commerce, exports) | a delivery address, recipient and date on the document, or one of the customer's (see below) | `Delivery` (IBG-13): `ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty` |
 | Payment means | the UAE list: 1, 10, 20, 21, 30, 49, 54, 55, 68 | `PaymentMeans` (UNCL 4461); a credit transfer names the payee's IBAN (ibr-192-ae) |
 | Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods (checked on issue; not on a consumer's simplified invoice) |
@@ -525,6 +526,39 @@ once: ibr-sr-51) says "Final invoice for the amount after the advance payments i
 The postings to 2400 do not change. Spreading the advance over the final invoice's line amounts (App. 5 §17.1.1:
 a separate negative line "should not be used where the advance can be appropriately reflected through the
 invoice line amounts") is not built: the negative line is accepted by the official Schematron.
+
+## Continuous supplies and summary invoices
+
+**Continuous supply** (transaction flag 5, B106): the invoice can state the period it bills (IBT-073/074,
+`period_start`, `period_end`), how often it is billed (IBT-008, `billing_frequency`, code list FreqBilling: `DLY`,
+`WKY`, `Q15`, `MTH`, `Q45`, `Q60`, `QTR`, `YRL`, `HYR`, `OTH`; ibr-005-ae) and the contract it bills under
+(`contract: { reference, value? }`: IBT-012 and BTAE-05, written as in the official sample *Continuous supplies*,
+`ContractDocumentReference/ID` and `DocumentDescription` "AED 1000000"). PINT AE 1.0.5 makes all three optional
+(0..1), and no rule asks for them on flag 5; MoF guidelines §12.2(18) ask to keep the contract value current when it
+is used. A frequency sits in the invoice period, so it needs the dates (ibr-co-19: `422 period_start: required`);
+`OTH` needs a note saying how often (ibr-160-ae: `422 notes: required`). An invoice the CRM links to a customer
+contract takes, on issue, the contract's title as its reference and its value when in the invoice's currency
+(docs/CRM.md), unless the draft names one. A recurring schedule of a continuous supply gives each invoice the
+period from its run to the day before the next and the frequency of the schedule (weekly `WKY`, monthly `MTH`, every
+3 months `QTR`, 6 `HYR`, 12 or yearly `YRL`; other intervals none). The period stays as entered for VAT: the date of
+supply of a continuous supply is still the earliest of its invoice, payment or due date (Decree-Law Art. 26).
+
+**Summary tax invoice** (flag 4): it covers the supplies to one person in one calendar month (the PINT AE
+transaction-type list, Executive Regulation Art. 59(6)) and is issued within 14 days after that month (Art.
+59(13)(b)); a period that crosses a month is refused (`422 period_end: not_same_month`): 1 January to 5 February
+is two invoices.
+
+## Retention in e-invoices
+
+Retention ([SALES-ORDERS.md](SALES-ORDERS.md#retention)) is billed so that the e-invoice says what is taxed now:
+
+- **VAT upfront**: the invoice is taxed in full and the payment terms (IBT-020) say what is withheld and until when
+  ("Retention 10% (AED 30,000.00) is withheld from this amount, due on …"). The amount due (IBT-115) stays the whole;
+  the books keep the part held apart until it is released (1105, [LEDGER.md](LEDGER.md#retention)).
+- **VAT on release**: the retention is a negative line of its own ("Less retention 10% (invoiced when released)",
+  quantity -1, the work's VAT category), so the taxable amount and the VAT exclude it; the release is a tax invoice
+  of its own, its line naming the invoice it releases. Both pass the official Schematron
+  (`scripts/validate-pint-ae.sh`, samples `retention-*`).
 
 ## Issue date
 
@@ -1015,6 +1049,9 @@ to the ASP shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD
 | A line's batch number | BTAE-24 | `Item/ItemInstance/LotIdentification/LotNumberID` |
 | Supporting documents | IBG-24, IBT-125 | `AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject` |
 | Paid when issued | IBT-113 | `LegalMonetaryTotal/PrepaidAmount` |
+| Billing frequency of a continuous supply | IBT-008 | `InvoicePeriod/DescriptionCode` |
+| Contract reference and value | IBT-012, BTAE-05 | `ContractDocumentReference/ID`, `DocumentDescription` |
+| Payment terms (with retention withheld) | IBT-020 | `PaymentTerms/Note` |
 
 Other custom fields never reach the XML: PINT AE has no element for user-defined document data (the
 decision and the spec references: [CUSTOMIZATION.md](CUSTOMIZATION.md#documents-and-pint-ae)).

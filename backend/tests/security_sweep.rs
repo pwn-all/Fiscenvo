@@ -455,6 +455,8 @@ const FIXED: &[(&str, &str)] = &[
     ("review/", "invoice"),
     ("review/{kind}/", "00000000-0000-0000-0000-000000000000"),
     ("screening/hits/", "00000000-0000-0000-0000-000000000000"),
+    // A retention release or write-off of an invoice (B151): none on the seeded invoice, so any id is not found.
+    ("invoices/{id}/retention/", "00000000-0000-0000-0000-000000000000"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -550,12 +552,15 @@ pub const KEYS: &[&str] = &[
     "invoices/",
     "invoices/{id}/payments/",
     "invoices/{id}/refunds/",
+    "invoices/{id}/retention/",
     "invoices/{id}/write-offs/",
     "items/",
+    "price-lists/",
     "ledger/leases/",
     "ledger/fixed-assets/",
     "ledger/fx-revaluations/",
     "ledger/journals/",
+    "ledger/forecast-items/",
     "ledger/recurring-journals/",
     "lookup/lei/",
     "members/",
@@ -888,6 +893,22 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "lines": [{ "account": "1010", "debit": "200000" }, { "account": "3000", "credit": "200000" }] })
     );
     ids.insert("ledger/journals/".into(), id_of(&journal));
+    // A price list (B153) and a forecast what-if item (B152).
+    ids.insert(
+        "price-lists/".into(),
+        id_of(&post!(
+            "price-lists",
+            json!({ "name": format!("{m} trade"), "percent": "-10",
+                                            "items": [{ "item_id": paper, "min_quantity": "10", "price": "20" }] })
+        )),
+    );
+    ids.insert(
+        "ledger/forecast-items/".into(),
+        id_of(&post!(
+            "ledger/forecast-items",
+            json!({ "date": "2026-12-20", "amount": "-500", "description": format!("{m} rent") })
+        )),
+    );
     // Open items at that opening (docs/MIGRATION.md): previewed only, so the seeded books stay as they are.
     post!(
         "opening-items/preview",

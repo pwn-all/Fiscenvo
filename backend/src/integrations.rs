@@ -454,8 +454,9 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 // A public link to a company file, a signature or an upload request reaches people outside.
                 || (first == "files" && ["share", "signature", "requests"].contains(&last))))
         // `stock/options`: per-location costing changes every cost of sales from its date.
+        // `…-settings` (the cash-forecast alert) too.
         || ((*method == Method::PUT || *method == Method::PATCH)
-            && (SETTINGS.contains(&first) || last == "settings" || tail == "stock/options"))
+            && (SETTINGS.contains(&first) || last == "settings" || last.ends_with("-settings") || tail == "stock/options"))
         // Who clocks as which employee decides whose time a member sees: a settings change.
         || (*method == Method::PUT && tail.starts_with("attendance/people/"))
         // Folders carry access rules and retention.
@@ -1404,6 +1405,9 @@ mod tests {
         }
         assert!(!ok(Scope::Write, Method::PUT, &p("/sales/settings")), "reminder emails are a setting");
         assert!(!ok(Scope::Write, Method::PUT, &p("/stock/options")), "per-location costing is a setting");
+        let alert = p("/ledger/forecast-settings");
+        assert!(!ok(Scope::Write, Method::PUT, &alert) && ok(Scope::Full, Method::PUT, &alert), "a policy setting");
+        assert!(ok(Scope::Write, Method::POST, &p("/ledger/forecast-items")), "a what-if item is record data");
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),

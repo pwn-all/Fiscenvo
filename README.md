@@ -100,7 +100,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   exchange differences report and the general ledger in the document's currency
   ([details](docs/FX-RATES.md#exchange-differences)).
 - Line discounts, goods vs services, HS codes, units, purchase-order and buyer references.
-- Transaction types: free zone, deemed supply, summary, continuous supply, e-commerce, export.
+- Transaction types: free zone, deemed supply, summary (one calendar month), continuous supply (period, billing
+  frequency IBT-008, contract reference and value), e-commerce, export.
 - Partial payments, receivables, overdue tracking, a 12-month revenue chart.
 - Credit notes applied to an open invoice or refunded to the customer; supplier credit notes reverse
   the purchase.
@@ -277,6 +278,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 
 - A **product and service catalogue** with stock, moving-average cost and cost of sales. Items can be
   **added with AI** from text, a photo, a PDF or a price list ([details](docs/ITEMS.md)).
+- **Price lists** per customer and register: a markup or markdown of the catalogue price, item prices by quantity,
+  valid between dates; quotes, orders, invoices and the till take the customer's price
+  ([details](docs/ITEMS.md#price-lists)).
 - **Inventory across warehouses and shops**: stock per location, transfers with goods in transit, stock
   counts with variances and approval posted to the books, reorder points that turn into purchase orders
   to the preferred supplier, and a stock valuation by location as at any date (CSV, XLSX, PDF)
@@ -296,9 +300,17 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   invoice (or a full one to a business) with an 80 mm receipt in English and Arabic, printed through the
   dialog or straight to an ESC/POS printer (with the cash drawer), and a **cashier** role that sees no books
   ([details](docs/POS.md)).
+- **Loyalty points** at the till: earned, spent as a tender, expiring and taken back on refunds, their value a
+  liability in deferred revenue; a sale paid on two cards is refunded to each card its own share
+  ([details](docs/POS.md#loyalty-points)).
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
+- **Subscriptions** on recurring invoices: plan changes prorated by days as an invoice or a credit note,
+  cancellations, and MRR, ARR, new, expansion, contraction and churn by month, also in the customer portal
+  ([details](docs/SALES.md#subscriptions)).
+- **Proforma invoices** from quotes and sales orders, printed or emailed, and the **UAE Dirham sign** in place of
+  "AED" in the app and on PDFs as an option ([details](docs/SALES-ORDERS.md#proforma-invoices)).
 - **Receipt and payment vouchers** (RV and PV, each number given once, in English and Arabic with the amount in words,
   listed in the customer portal) and the **total in words** in English and Arabic on invoices, credit and debit notes,
   quotes and orders ([details](docs/SALES.md#vouchers)).
@@ -309,6 +321,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   the 14-day VAT invoice deadline of delivered goods in the bell and reports (Decree-Law Art. 25, 67), and
   deposits as tax invoices for advances held in customer advances and deducted on the final invoice
   ([details](docs/SALES-ORDERS.md)).
+- **Progress billing and retention** for contracting: cumulative progress certificates, approved variations,
+  advance recovery by percent, retention withheld with VAT now or invoiced with VAT when released (Decree-Law Art.
+  26), release schedules, write-offs, a retention report with reminders, and retention on subcontractors' bills
+  ([details](docs/SALES-ORDERS.md#progress-billing-certificates)).
 - A **customer portal**: one private, encrypted link per customer with every issued invoice and credit
   note, quotes to accept or decline, a statement of account, PDF downloads and online payment; English
   and Arabic, revocable, with an expiry ([details](docs/PORTAL.md)).
@@ -337,6 +353,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
   summary on a weekly, monthly, quarterly or yearly schedule ([details](docs/REPORTS.md)).
+- A **13-week cash-flow forecast** from today's cash and bank: open invoices (optionally as late as each customer
+  pays) and bills, recurring documents, payroll, tax due, loan instalments and cheques, with what-if items, scenarios
+  and a low-balance alert; nothing is booked ([details](docs/REPORTS.md#cash-flow-forecast)).
 - **Custom fields** on customers, items, invoices, quotes and sales orders, delivery notes, purchases, supplier
   profiles, projects, deals, employees (Payroll and People) and files
   (text, number, date, yes/no, choices, links, email, web address; required, defaults, English and Arabic

@@ -2918,6 +2918,12 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     // Exports at day 60 and day 80 of their 90 without complete evidence (Executive Regulation Art. 30(1)); a member who
     // does not reach sales records is not told about them.
     if ctx.reaches(crate::access::Area::Sales, false) {
+        // Retention due back, and on-release retention whose VAT falls due a year after the work (B151).
+        notices.extend(crate::retention::notices(st, ctx, today).await?);
+        // The cash-flow forecast below the low-balance alert (B152).
+        if ctx.reaches(crate::access::Area::Accounting, false) {
+            notices.extend(crate::forecast::notices(st, ctx).await?);
+        }
         let all = invoices::load_all(st, ctx).await?;
         if let Some((n, by, late)) = crate::vat_records::exports_due(&all, today) {
             notices.push(json!({ "code": "export_evidence_due", "date": by.to_string(), "n": n,

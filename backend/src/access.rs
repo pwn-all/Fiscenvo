@@ -246,7 +246,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // `einvoices/submit` hands several invoices over at once (a self-billed one also needs purchases: invoices.rs).
         [
             "invoices" | "einvoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales"
-            | "marketplaces" | "statements",
+            | "marketplaces" | "statements" | "price-lists",
             ..,
         ] => one(Sales),
         // Stripe's balance becomes lines of its clearing account and its fees purchases (docs/BANK.md).
@@ -290,6 +290,10 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["ledger", "reports", "aged-receivables"] => Some(Scope::In(Accounting, &[Sales])),
         ["ledger", "reports", "aged-payables"] => Some(Scope::In(Accounting, &[Purchases])),
         ["ledger" | "budgets", ..] => one(Accounting),
+        // Retention held on progress invoices (B151, retention.rs): the sales documents one by one.
+        ["reports", "retention"] => one(Sales),
+        // Subscriptions' recurring revenue (B154, subscriptions.rs), from the recurring invoices.
+        ["reports", "mrr"] => one(Sales),
         // Purchases and how they were paid (cash_purchases.rs).
         ["reports", "cash-purchases"] => Some(Scope::In(Tax, &[Purchases])),
         // The VAT registers list invoices and purchases one by one (docs/TAX-FILING.md "Registers").

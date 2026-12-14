@@ -135,7 +135,7 @@ are not built: reminders go by email.
 type Statement = { party: { id; name; trn?; email? }; from: string; to: string; accounts: Account[] };
 type Account = {
   currency: string; opening: string; closing: string;
-  lines: { date; kind: "invoice"|"credit_note"|"payment"|"refund"|"write_off"|"bill"|"advance"; number; doc_id; amount; balance }[];
+  lines: { date; kind: "invoice"|"credit_note"|"payment"|"refund"|"write_off"|"retention"|"bill"|"advance"; number; doc_id; amount; balance }[];
   items: Item[];                 // open at `to`, by date
   aging: string[];               // not yet due, 1-30, 31-60, 61-90, over 90 (in the account's currency)
 };

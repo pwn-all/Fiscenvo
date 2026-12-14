@@ -1173,3 +1173,250 @@ async fn offline_prices_till_payments_and_closing_during_an_issue() {
     let z = &closed["report"];
     assert_eq!((z["sales"].as_u64(), z["voided"].clone()), (Some(4), json!([])), "{z}");
 }
+
+/// Price lists (B153): customer A on "Trade 10%" pays 90 for an item priced 100, customer B pays 100; a 10-unit break
+/// overrides the percent; VAT is 5% of the price charged; an expired list stops applying; changing a list leaves issued
+/// documents alone; the till sells at its register's list (and the customer's own list wins there).
+#[tokio::test]
+async fn price_lists_price_customers_documents_and_the_till() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pl-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Wholesale LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003", "tin": "1001234567",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let item = id(&ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Olive oil 5 L", "item_type": "S", "unit_code": "C62",
+                                                            "price": "100", "currency": "AED", "tax_category": "S" })),
+        )
+        .await);
+    let (status, body) = ceo
+        .call(
+            "POST",
+            &format!("{base}/price-lists"),
+            Some(json!({ "name": "Trade", "percent": "-10",
+               "items": [{ "item_id": uuid::Uuid::now_v7(), "min_quantity": "10", "price": "85" }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, body["fields"]["items.0.item_id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let trade = id(&ceo
+        .ok(
+            "POST",
+            &format!("{base}/price-lists"),
+            Some(json!({ "name": "Trade", "percent": "-10",
+               "items": [{ "item_id": item, "min_quantity": "10", "price": "85" }] })),
+        )
+        .await);
+    let customer = |name: &str, list: Option<&str>| {
+        json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+                "tin": "1007654321",
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+                "price_list_id": list })
+    };
+    let (status, _) = ceo
+        .call("POST", &format!("{base}/customers"), Some(customer("Ghost", Some(&uuid::Uuid::now_v7().to_string()))))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "an unknown price list");
+    let a = id(&ceo.ok("POST", &format!("{base}/customers"), Some(customer("Alpha", Some(&trade)))).await);
+    let b = id(&ceo.ok("POST", &format!("{base}/customers"), Some(customer("Beta", None))).await);
+    let price = |c: &str, q: &str| format!("{base}/items/{item}/price?customer={c}&quantity={q}");
+    let p = ceo.ok("GET", &price(&a, "1"), None).await;
+    assert_eq!((p["price"].as_str(), p["list"]["name"].as_str()), (Some("90"), Some("Trade")));
+    assert_eq!(ceo.ok("GET", &price(&b, "1"), None).await["price"], "100");
+    assert_eq!(ceo.ok("GET", &price(&a, "9.9999"), None).await["price"], "90");
+    assert_eq!(ceo.ok("GET", &price(&a, "10"), None).await["price"], "85", "the 10-unit break overrides the percent");
+
+    // An invoice at the list price: VAT is 5% of the price charged; changing the list leaves it alone.
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date().to_string();
+    let inv = id(&ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "customer_id": a, "issue_date": today, "currency": "AED",
+               "payment_means": "30", "transaction_flags": "00000000",
+               "lines": [{ "description": "Olive oil 5 L", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                           "unit_price": "90", "tax_category": "S", "item_id": item }] })),
+        )
+        .await);
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    assert_eq!(
+        (issued["totals"]["tax_total"].as_str(), issued["totals"]["tax_inclusive"].as_str()),
+        (Some("4.50"), Some("94.50"))
+    );
+    let yesterday = (time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date()
+        - time::Duration::days(1))
+    .to_string();
+    ceo.ok(
+        "PUT",
+        &format!("{base}/price-lists/{trade}"),
+        Some(json!({ "name": "Trade", "percent": "-20", "valid_to": yesterday })),
+    )
+    .await;
+    assert_eq!(
+        ceo.ok("GET", &price(&a, "1"), None).await["price"],
+        "100",
+        "an expired list falls back to the catalogue"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["totals"]["tax_inclusive"], "94.50");
+    let (status, body) = ceo.call("DELETE", &format!("{base}/price-lists/{trade}"), None).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("in_use")));
+
+    // --- The till: the register's list; a customer's own list wins ----------------------------------------
+    let shop =
+        id(&ceo.ok("POST", &format!("{base}/price-lists"), Some(json!({ "name": "Shop", "percent": "5" }))).await);
+    let staff =
+        id(&ceo.ok("POST", &format!("{base}/price-lists"), Some(json!({ "name": "Staff", "percent": "-50" }))).await);
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false,
+                           "registers": [{ "name": "Front", "price_list_id": shop }] });
+    ceo.ok("PUT", &format!("{base}/pos/settings"), Some(settings)).await;
+    let state = ceo.ok("GET", &format!("{base}/pos"), None).await;
+    assert_eq!(state["settings"]["registers"][0]["price_list_id"].as_str(), Some(shop.as_str()));
+    ceo.ok("POST", &format!("{base}/pos/sessions"), Some(json!({ "float": "0", "register": "Front", "device": "d1" })))
+        .await;
+    let till = ceo.ok("GET", &format!("{base}/pos/items"), None).await;
+    assert_eq!(till[0]["price"], "105", "the till shows its register's prices");
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/pos/sales"),
+            Some(json!({ "lines": [{ "item_id": item, "quantity": "1" }],
+               "payments": [{ "method": "cash", "amount": "200" }], "device": "d1" })),
+        )
+        .await;
+    assert_eq!(sale["document"]["lines"][0]["unit_price"], "105");
+    ceo.ok("PUT", &format!("{base}/customers/{b}"), Some(customer("Beta", Some(&staff)))).await;
+    let sale = ceo
+        .ok(
+            "POST",
+            &format!("{base}/pos/sales"),
+            Some(json!({ "lines": [{ "item_id": item, "quantity": "1" }], "customer_id": b,
+               "payments": [{ "method": "cash", "amount": "200" }], "device": "d1" })),
+        )
+        .await;
+    assert_eq!(sale["document"]["lines"][0]["unit_price"], "50", "the customer's own list wins at the till");
+}
+
+/// Loyalty points (B155): a named customer earns a point per AED paid, redeems them as a tender worth AED 0.05 each
+/// (never more than it has; sending the same sale twice awards nothing twice), a refund takes back what its share earned
+/// and can pay back as points; 2400 holds the points outstanding at their value.
+#[tokio::test]
+async fn loyalty_points_are_earned_redeemed_and_taken_back() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("loy-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Coffee LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (base, pos) = (format!("/api/companies/{cid}"), format!("/api/companies/{cid}/pos"));
+    let beans = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Beans 1 kg", "item_type": "S", "unit_code": "C62",
+               "price": "100", "currency": "AED", "tax_category": "S" })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let maryam = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Maryam",
+               "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let settings = json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": true,
+                           "loyalty": { "earn": "1", "value": "0.05", "expiry_months": 12 } });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    // The till and the settings page read them back (saving the page again keeps them).
+    let till = ceo.ok("GET", &pos, None).await;
+    assert_eq!(
+        (till["settings"]["loyalty"]["earn"].as_str(), till["settings"]["loyalty"]["expiry_months"].as_u64()),
+        (Some("1"), Some(12))
+    );
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "d1" }))).await;
+    let balance = |b: &Value| (b["points"].as_str().unwrap().to_string(), b["worth"].as_str().unwrap().to_string());
+    let loyalty = format!("{pos}/loyalty?customer={maryam}");
+    let sale = |qty: &str, payments: Value, client: &str| {
+        json!({ "lines": [{ "item_id": beans, "quantity": qty }], "customer_id": maryam, "payments": payments,
+                "device": "d1", "client_id": client })
+    };
+    // 105.00 paid in cash: 105 points, worth 5.25; sent twice, it counts once.
+    let first = sale("1", json!([{ "method": "cash", "amount": "105" }]), "00000000-0000-4000-8000-0000000000a1");
+    let s1 = ceo.ok("POST", &format!("{pos}/sales"), Some(first.clone())).await;
+    ceo.ok("POST", &format!("{pos}/sales"), Some(first)).await;
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("105".into(), "5.25".into()));
+    // More points than it has: refused; 5.25 of them pay part of the next sale, which earns on the 99.75 paid in cash.
+    let over = sale(
+        "1",
+        json!([{ "method": "loyalty", "amount": "5.30" }, { "method": "cash", "amount": "99.70" }]),
+        "00000000-0000-4000-8000-0000000000a2",
+    );
+    let (status, err) = ceo.call("POST", &format!("{pos}/sales"), Some(over)).await;
+    assert_eq!(
+        (status, err["fields"]["payments"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("loyalty_balance"))
+    );
+    let paid = sale(
+        "1",
+        json!([{ "method": "loyalty", "amount": "5.25" }, { "method": "cash", "amount": "99.75" }]),
+        "00000000-0000-4000-8000-0000000000a3",
+    );
+    let s2 = ceo.ok("POST", &format!("{pos}/sales"), Some(paid)).await;
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("99".into(), "4.95".into()), "105 − 105 + 99");
+    // The walk-in customer neither earns nor pays with points.
+    let walk_in = json!({ "lines": [{ "item_id": beans, "quantity": "1" }], "payments": [{ "method": "loyalty", "amount": "1" }, { "method": "cash", "amount": "104" }], "device": "d1" });
+    let (status, _) = ceo.call("POST", &format!("{pos}/sales"), Some(walk_in)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Refunding the second sale takes back its 99 points; refunded as points, 105.00 comes back as 2,100 points.
+    let s2_id = s2["document"]["id"].as_str().unwrap();
+    let refund = json!({ "lines": [{ "line": 0, "quantity": "1" }], "method": "loyalty" });
+    ceo.ok("POST", &format!("{pos}/sales/{s2_id}/refund"), Some(refund)).await;
+    assert_eq!(balance(&ceo.ok("GET", &loyalty, None).await), ("2100".into(), "105.00".into()));
+    // The liability: the points outstanding at their value (2400 credit 105.00).
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date() + time::Duration::days(1);
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
+    let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "2400").cloned().unwrap();
+    assert_eq!(
+        (row["debit"].as_str().map(|d| d.parse::<f64>().unwrap()), row["credit"].as_str()),
+        (Some(0.0), Some("105.00")),
+        "{row}"
+    );
+    let _ = s1;
+}

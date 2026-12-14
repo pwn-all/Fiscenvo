@@ -1,0 +1,547 @@
+//! Retention on contracts (B151; docs/SALES-ORDERS.md "Retention"): the share of each progress invoice a customer holds
+//! back until the work is complete or the defects-liability period ends. Withheld `upfront`, it is a part of the
+//! invoice's receivable not yet due (1105, VAT charged on the whole); a release makes it due. Left off an `on_release`
+//! tax invoice (its retention lines), it is work certified all the same (1105) and is invoiced with its VAT when
+//! released. Either may be written off. The report ages what is held by its due dates; the dashboard reminds of
+//! releases due and of on-release retention whose VAT falls due a year after the work (Decree-Law Art. 26(1)(d)).
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::Date;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, InvoiceInput, Line, RetentionEvent, Stored};
+use crate::validate::{self as v, Errors, Input, InputOr};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/invoices/{id}/retention/release", post(release))
+        .route("/api/companies/{cid}/invoices/{id}/retention/write-off", post(write_off))
+        .route("/api/companies/{cid}/invoices/{id}/retention/{event}", delete(cancel))
+        .route("/api/companies/{cid}/reports/retention", get(report))
+}
+
+/// What became of an issued invoice's retention, in its currency.
+#[derive(Serialize, Debug, Default, Clone, PartialEq)]
+pub struct Held {
+    pub vat: String,
+    pub withheld: Decimal,
+    /// Upfront: released by hand; on release: billed by later invoices (drafts included, so two never bill it twice).
+    pub released: Decimal,
+    pub written_off: Decimal,
+    pub held: Decimal,
+    /// The first scheduled release not yet made in full.
+    pub due: Option<String>,
+    /// On release: the last day its VAT may wait, a year after the work was provided (Decree-Law Art. 26(1)(d)).
+    pub vat_by: Option<String>,
+}
+
+/// What later invoices bill of the on-release retention of invoice `id` (issued ones and drafts), less what issued
+/// credit notes of them give back; `skip`: a document left out (the one being issued).
+fn released_by(docs: &[Stored], id: Uuid, skip: Option<Uuid>) -> Decimal {
+    let mut out = Decimal::ZERO;
+    for s in docs.iter().filter(|s| Some(s.id) != skip && ["invoice", "credit_note"].contains(&s.kind.as_str())) {
+        let credit = s.kind == "credit_note";
+        if credit && !s.issued() {
+            continue;
+        }
+        let t = s.doc.totals();
+        for (_, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention_of == Some(id)) {
+            out += if credit { -lt.net } else { lt.net };
+        }
+    }
+    out
+}
+
+/// What issued credit notes of invoice `id` give back of the retention it left off (their retention lines reverse its
+/// VAT-free 1105, `check_credit`).
+fn credited(docs: &[Stored], id: Uuid) -> Decimal {
+    let of = |c: &Stored| c.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) == Some(id);
+    docs.iter()
+        .filter(|c| c.issued() && c.kind == "credit_note" && of(c))
+        .map(|c| c.doc.input.retention_withheld(&c.doc.totals()))
+        .sum()
+}
+
+/// The retention of an issued invoice ([`Held`]), less what credit notes of it gave back; `None` when it holds none.
+pub fn state(s: &Stored, docs: &[Stored]) -> Option<Held> {
+    let r = s.doc.input.retention.as_ref().filter(|_| s.issued() && s.kind == "invoice")?;
+    let t = s.doc.totals();
+    let withheld = s.doc.input.retention_withheld(&t) - credited(docs, s.id);
+    if withheld <= Decimal::ZERO {
+        return None;
+    }
+    let sum = |k: &str| s.doc.retention_events.iter().filter(|e| e.kind == k).map(|e| e.amount).sum::<Decimal>();
+    let released = if r.vat == "upfront" { sum("release") } else { released_by(docs, s.id, None) };
+    let written_off = sum("write_off");
+    let settled = released + written_off;
+    let mut share = Decimal::ZERO;
+    let due = r
+        .schedule
+        .iter()
+        .find(|d| {
+            share += round2(withheld * d.percent / Decimal::ONE_HUNDRED);
+            share > settled
+        })
+        .map(|d| d.date.clone());
+    let vat_by = (r.vat == "on_release")
+        .then(|| crate::filings::tax_date(s).and_then(|d| crate::sales::add_months(d, 12)))
+        .flatten()
+        .map(|d| d.to_string());
+    Some(Held { vat: r.vat.clone(), withheld, released, written_off, held: withheld - settled, due, vat_by })
+}
+
+/// Checks the retention a document releases when it is issued (in the issuing transaction, the invoices it releases
+/// locked): each an issued on-release invoice of the same customer and currency, at most what it still holds. The
+/// release lines take that invoice's exchange rate, at which the retention leaves 1105.
+pub async fn check_invoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    s: &mut Stored,
+) -> AppResult<()> {
+    let t = s.doc.totals();
+    let lines = &s.doc.input.lines;
+    if !s.doc.input.retention_withheld(&t).is_zero() || lines.iter().any(|l| l.retention_of.is_some()) {
+        let custom = crate::ledger::settings(st, ctx).await?.accounts;
+        s.doc.retention_account =
+            Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_RECEIVABLE)?);
+    }
+    if s.kind == "credit_note" {
+        return check_credit(st, ctx, tx, s).await;
+    }
+    let lines = &s.doc.input.lines;
+    let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.retention_of).collect();
+    if ids.is_empty() || s.kind != "invoice" {
+        return Ok(());
+    }
+    ids.sort();
+    ids.dedup();
+    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    let docs = invoices::load_all(st, ctx).await?;
+    let mut e = Errors::default();
+    for id in &ids {
+        let field = s.doc.input.lines.iter().position(|l| l.retention_of == Some(*id)).unwrap_or_default();
+        let field = format!("lines.{field}.retention_of");
+        let Some(o) = docs.iter().find(|o| o.id == *id) else {
+            e.add(field, "invalid");
+            continue;
+        };
+        let held = state(o, &docs).filter(|h| h.vat == "on_release");
+        let fits = o.doc.input.customer_id == s.doc.input.customer_id && o.doc.input.currency == s.doc.input.currency;
+        let Some(h) = held.filter(|_| fits) else {
+            e.add(field, "invalid");
+            continue;
+        };
+        let now: Decimal = s
+            .doc
+            .input
+            .lines
+            .iter()
+            .zip(&t.lines)
+            .filter(|(l, _)| l.retention_of == Some(*id))
+            .map(|(_, lt)| lt.net)
+            .sum();
+        if now + released_by(&docs, *id, Some(s.id)) > h.withheld - h.written_off {
+            e.add(field, "out_of_range");
+        }
+        for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of == Some(*id)) {
+            l.retention_rate = Some(o.doc.fx());
+        }
+    }
+    e.finish()
+}
+
+/// Checks a credit note when it is issued (B151), the invoices it credits locked:
+/// - an invoice withholding retention upfront is credited once that retention is released (`409 retention_held`):
+///   what it still holds is not due, so crediting it would leave the customer a credit for money never paid;
+/// - its retention lines give back retention its original invoice left off and still holds, at most that;
+/// - its release lines (`retention_of`) are those of the release invoice it credits, and put the retention back in
+///   1105 at the rate it came in at.
+async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Stored) -> AppResult<()> {
+    let note = s.doc.input.credit_note.clone().unwrap_or_default();
+    let mut credits: Vec<Uuid> =
+        note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id)).collect();
+    credits.sort();
+    credits.dedup();
+    let lines = &s.doc.input.lines;
+    let back = s.doc.input.retention_withheld(&s.doc.totals());
+    let at =
+        |f: fn(&Line) -> bool, name: &str| format!("lines.{}.{name}", lines.iter().position(f).unwrap_or_default());
+    let (back_field, release_field) =
+        (at(|l| l.retention, "retention"), at(|l| l.retention_of.is_some(), "retention_of"));
+    let releases = lines.iter().any(|l| l.retention_of.is_some());
+    if credits.is_empty() {
+        return match (back.is_zero(), releases) {
+            (false, _) => Err(AppError::field(back_field, "invalid")),
+            (true, true) => Err(AppError::field(release_field, "invalid")),
+            (true, false) => Ok(()),
+        };
+    }
+    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(&credits)
+        .fetch_all(&mut *tx)
+        .await?;
+    for id in &credits {
+        let held = invoices::load(st, ctx, *id).await.ok().filter(|o| o.kind == "invoice");
+        if held.is_some_and(|o| !o.doc.retention_unreleased(&o.doc.totals(), Date::MAX).is_zero()) {
+            return Err(AppError::conflict(
+                "retention_held",
+                "Release the invoice's retention first (undo a write-off of it to release it): a credit note cannot \
+                 credit retention that is not due",
+            ));
+        }
+    }
+    if back.is_zero() && !releases {
+        return Ok(());
+    }
+    let docs = invoices::load_all(st, ctx).await?;
+    let original = note.original_invoice_id.and_then(|id| docs.iter().find(|o| o.id == id));
+    let mut e = Errors::default();
+    if !back.is_zero() {
+        match original.and_then(|o| state(o, &docs)).filter(|h| h.vat == "on_release") {
+            None => e.add(back_field, "invalid"),
+            Some(h) if back > h.held => e.add(back_field, "out_of_range"),
+            Some(_) => {}
+        }
+    }
+    // A release it credits bills retention of these invoices (`retention_of`); their rates take it back into 1105.
+    let billed: Vec<Uuid> =
+        original.iter().flat_map(|o| o.doc.input.lines.iter().filter_map(|l| l.retention_of)).collect();
+    let mut wrong = false;
+    for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of.is_some()) {
+        let from = l.retention_of.filter(|id| billed.contains(id)).and_then(|id| docs.iter().find(|o| o.id == id));
+        l.retention_rate = from.map(|o| o.doc.fx());
+        wrong |= from.is_none();
+    }
+    if wrong {
+        e.add(release_field, "invalid");
+    }
+    e.finish()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EventIn {
+    /// Default: all that is still held.
+    amount: Option<Decimal>,
+    /// Upfront releases and write-offs: the day it becomes due or is written off (default today).
+    date: Option<String>,
+    reason: Option<String>,
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Stored, Held, Vec<Stored>)> {
+    let docs = invoices::load_all(st, ctx).await?;
+    let s = docs.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    let held = state(s, &docs).ok_or_else(|| AppError::conflict("no_retention", "This invoice holds no retention"))?;
+    let s = invoices::load(st, ctx, id).await?; // read again for the write: `docs` keeps the others
+    Ok((s, held, docs))
+}
+
+/// The amount asked (default: all still held), more than nothing and at most what is held, and the event's date: valid,
+/// not before the invoice's entry, in an open period (`409 period_locked`).
+async fn checked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    held: &Held,
+    req: &EventIn,
+) -> AppResult<(Decimal, Date)> {
+    let mut e = Errors::default();
+    let amount = round2(req.amount.unwrap_or(held.held));
+    if amount <= Decimal::ZERO || amount > held.held {
+        e.add("amount", "out_of_range");
+    } else if let Some(a) = req.amount {
+        e.decimal("amount", a, Decimal::ZERO, held.held, 2);
+    }
+    let date = match req.date.as_deref() {
+        None => Some(invoices::today()),
+        Some(d) => v::parse_date(d),
+    };
+    match date {
+        None => e.add("date", "invalid_date"),
+        Some(d) if crate::filings::tax_date(s).is_some_and(|t| d < t) => e.add("date", "out_of_range"),
+        _ => {}
+    }
+    e.opt_text("reason", &req.reason, 500);
+    e.finish()?;
+    let date = date.expect("validated");
+    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    Ok((amount, date))
+}
+
+/// Releases retention: upfront, it becomes due on its date (Dr 1100 / Cr 1105, no VAT: it was charged on the invoice);
+/// on release, a draft tax invoice bills it with its VAT, its own supply (`201 { invoice_id }`).
+async fn release(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(req): InputOr<EventIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let (mut s, held, _) = load(&st, &ctx, id).await?;
+    if held.vat == "upfront" {
+        let (amount, date) = checked(&st, &ctx, &s, &held, &req).await?;
+        let eid = Uuid::now_v7();
+        let event = RetentionEvent {
+            id: eid,
+            date: date.to_string(),
+            amount,
+            kind: "release".into(),
+            account: None,
+            reason: req.reason,
+        };
+        s.doc.retention_events.push(event);
+        invoices::save(&st, &ctx, &mut s).await?;
+        ctx.audit(&st.db, "invoice.retention_released", json!({ "invoice_id": id, "event_id": eid })).await;
+        return Ok(Json(s.to_json(None)).into_response());
+    }
+    let mut e = Errors::default();
+    let amount = round2(req.amount.unwrap_or(held.held));
+    if amount <= Decimal::ZERO || amount > held.held {
+        e.add("amount", "out_of_range");
+    }
+    e.finish()?;
+    let input = release_input(&s, amount);
+    let mut tx = ctx.begin(&st.db).await?;
+    let inv = invoices::insert_draft_in(&ctx, &mut tx, input).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv, "kind": "invoice", "retention_of": id }))
+        .await;
+    crate::rules::emit(&st, ctx.id, "invoice", inv, "created", &[], &[]).await;
+    Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv }))).into_response())
+}
+
+/// A draft tax invoice for `amount` of an on-release invoice's retention: a line per tax category of its retention
+/// lines, in proportion, the last taking the rounding; dated today, a supply of its own (Decree-Law Art. 26(1)).
+fn release_input(s: &Stored, amount: Decimal) -> InvoiceInput {
+    let o = &s.doc.input;
+    let t = s.doc.totals();
+    let parts: Vec<(&Line, Decimal)> =
+        o.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention).map(|(l, lt)| (l, -lt.net)).collect();
+    let whole: Decimal = parts.iter().map(|p| p.1).sum();
+    let number = s.number.clone().unwrap_or_default();
+    let (mut given, n) = (Decimal::ZERO, parts.len());
+    let mut lines = Vec::new();
+    for (k, (l, part)) in parts.into_iter().enumerate() {
+        let price = if k + 1 == n { amount - given } else { round2(amount * part / whole) };
+        given += price;
+        if price > Decimal::ZERO {
+            lines.push(Line {
+                description: format!("Retention released, tax invoice {number} of {}", o.issue_date),
+                item_type: "S".into(),
+                quantity: Decimal::ONE,
+                unit_code: "C62".into(),
+                unit_price: price,
+                tax_category: l.tax_category.clone(),
+                exemption_code: l.exemption_code.clone(),
+                retention_of: Some(s.id),
+                ..Default::default()
+            });
+        }
+    }
+    InvoiceInput {
+        customer_id: o.customer_id,
+        issue_date: invoices::today().to_string(),
+        currency: o.currency.clone(),
+        exchange_rate: o.exchange_rate,
+        transaction_flags: o.transaction_flags.clone(),
+        purchase_order: o.purchase_order.clone(),
+        buyer_reference: o.buyer_reference.clone(),
+        payment_means: o.payment_means.clone(),
+        sales_order_id: o.sales_order_id,
+        emirate: o.emirate.clone(),
+        lines,
+        ..Default::default()
+    }
+}
+
+/// Writes retention off that will never be paid: Dr bad debts (role 6950) / Cr 1105. Upfront retention had its VAT on
+/// the invoice: release it first and write the receivable off as a bad debt to claim that VAT back (docs/TAX-FILING.md
+/// "Bad debt relief"). On-release retention was never invoiced, so it carries no VAT.
+async fn write_off(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EventIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let (mut s, held, _) = load(&st, &ctx, id).await?;
+    let (amount, date) = checked(&st, &ctx, &s, &held, &req).await?;
+    let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+    let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
+    let eid = Uuid::now_v7();
+    s.doc.retention_events.push(RetentionEvent {
+        id: eid,
+        date: date.to_string(),
+        amount,
+        kind: "write_off".into(),
+        account: Some(account),
+        reason: req.reason,
+    });
+    invoices::save(&st, &ctx, &mut s).await?;
+    ctx.audit(&st.db, "invoice.retention_written_off", json!({ "invoice_id": id, "event_id": eid })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+/// Takes a release or write-off back (entered by mistake), in an open period; on release what is billed stays billed.
+async fn cancel(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, event)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    let e = s.doc.retention_events.iter().find(|e| e.id == event).ok_or_else(AppError::not_found)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.date).unwrap_or(Date::MIN)).await?;
+    // What a release made due may be paid already: it stays due rather than leave more paid than owed.
+    if e.kind == "release" && s.doc.totals().due < e.amount {
+        return Err(AppError::conflict("retention_paid", "Payments already settle what this release made due"));
+    }
+    s.doc.retention_events.retain(|e| e.id != event);
+    invoices::save(&st, &ctx, &mut s).await?;
+    ctx.audit(&st.db, "invoice.retention_event_cancelled", json!({ "invoice_id": id, "event_id": event })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+/// Ageing buckets of what is held, by days past its next due date (`not_due` without one or before it).
+const BUCKETS: [(&str, i64); 5] =
+    [("not_due", 0), ("1_30", 30), ("31_90", 90), ("91_180", 180), ("over_180", i64::MAX)];
+
+fn bucket(days: i64) -> &'static str {
+    BUCKETS.iter().find(|(_, upto)| days <= *upto).map_or("over_180", |b| b.0)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportQuery {
+    as_of: Option<String>,
+    format: Option<String>,
+    /// Released and written off in full too.
+    all: bool,
+}
+
+/// The retention report: per invoice what is withheld, released, written off and held, its next due date and age, and
+/// for on-release retention the last day its VAT may wait; totals in AED by age (CSV, XLSX or PDF with `format`).
+async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ReportQuery>) -> AppResult<Response> {
+    let as_of = match q.as_of.as_deref() {
+        None => invoices::today(),
+        Some(d) => v::parse_date(d).ok_or_else(|| AppError::field("as_of", "invalid_date"))?,
+    };
+    let docs = invoices::load_all(&st, &ctx).await?;
+    let customers = invoices::customer_map(&st, &ctx).await?;
+    let mut rows = Vec::new();
+    let mut buckets: Vec<(&str, Decimal)> = BUCKETS.iter().map(|b| (b.0, Decimal::ZERO)).collect();
+    for s in docs.iter().filter(|s| v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= as_of)) {
+        let Some(h) = state(s, &docs) else { continue };
+        if h.held.is_zero() && !q.all {
+            continue;
+        }
+        let days = h.due.as_deref().and_then(v::parse_date).map_or(0, |d| (as_of - d).whole_days().max(0));
+        let held_aed = round2(h.held * s.doc.fx());
+        let age = bucket(days);
+        if let Some(b) = buckets.iter_mut().find(|b| b.0 == age) {
+            b.1 += held_aed;
+        }
+        rows.push(json!({
+            "invoice_id": s.id, "number": s.number, "issue_date": s.doc.input.issue_date,
+            "customer_name": s.customer_name(&customers), "sales_order_id": s.doc.input.sales_order_id,
+            "vat": h.vat, "currency": s.doc.input.currency, "withheld": h.withheld, "released": h.released,
+            "written_off": h.written_off, "held": h.held, "held_aed": held_aed, "due": h.due, "days_overdue": days,
+            "age": age, "vat_by": h.vat_by,
+        }));
+    }
+    let key = |r: &Value| {
+        (r["issue_date"].as_str().unwrap_or("").to_string(), r["number"].as_str().unwrap_or("").to_string())
+    };
+    rows.sort_by_key(key);
+    let total: Decimal = buckets.iter().map(|b| b.1).sum();
+    let Some(format) = q.format else {
+        let ages: serde_json::Map<String, Value> = buckets.iter().map(|(k, a)| (k.to_string(), json!(a))).collect();
+        return Ok(
+            Json(json!({ "as_of": as_of.to_string(), "rows": rows, "ages": ages, "total_aed": total })).into_response()
+        );
+    };
+    let header = [
+        ("number", "Invoice"),
+        ("issue_date", "Date"),
+        ("customer_name", "Customer"),
+        ("vat", "VAT"),
+        ("currency", "Currency"),
+        ("withheld", "Withheld"),
+        ("released", "Released"),
+        ("written_off", "Written off"),
+        ("held", "Held"),
+        ("held_aed", "Held (AED)"),
+        ("due", "Due"),
+        ("days_overdue", "Days overdue"),
+        ("vat_by", "VAT due by (Art. 26)"),
+    ];
+    let cell = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        x => x.to_string(),
+    };
+    let table: Vec<Vec<String>> = rows.iter().map(|r| header.iter().map(|(k, _)| cell(&r[*k])).collect()).collect();
+    ctx.audit(&st.db, "retention.report_exported", json!({ "format": format })).await;
+    crate::io::table(
+        &format,
+        &format!("retention-{as_of}"),
+        "Retention",
+        vec![format!("As at {as_of}"), format!("Held (AED): {total}")],
+        header.iter().map(|(_, h)| h.to_string()).collect(),
+        table,
+    )
+    .await
+}
+
+/// The dashboard's notices (`filings::overview_data`): retention whose scheduled release has come and is still held,
+/// and on-release retention whose VAT falls due within 30 days, a year after the work (Art. 26(1)(d)): invoice it.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Vec<Value>> {
+    let docs = invoices::load_all(st, ctx).await?;
+    let (mut due, mut vat): (Vec<Date>, Vec<Date>) = (Vec::new(), Vec::new());
+    for s in &docs {
+        let Some(h) = state(s, &docs).filter(|h| h.held > Decimal::ZERO) else { continue };
+        due.extend(h.due.as_deref().and_then(v::parse_date).filter(|d| *d <= today));
+        vat.extend(h.vat_by.as_deref().and_then(v::parse_date).filter(|d| *d <= today + time::Duration::days(30)));
+    }
+    let href = format!("/c/{}/reports/retention", ctx.id);
+    let mut out = Vec::new();
+    if let Some(first) = due.iter().min() {
+        out.push(json!({ "code": "retention_due", "date": first.to_string(), "n": due.len(), "href": href,
+                         "key": format!("retention_due:{first}:{}", due.len()) }));
+    }
+    if let Some(first) = vat.iter().min() {
+        out.push(json!({ "code": "retention_vat_due", "date": first.to_string(), "n": vat.len(), "href": href,
+                         "tone": if *first < today { "danger" } else { "warn" },
+                         "key": format!("retention_vat_due:{first}:{}", vat.len()) }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_by_days_past_due() {
+        assert_eq!(
+            [0, 1, 30, 31, 90, 91, 180, 181].map(bucket),
+            ["not_due", "1_30", "1_30", "31_90", "31_90", "91_180", "91_180", "over_180"]
+        );
+    }
+}

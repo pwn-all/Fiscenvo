@@ -36,7 +36,7 @@
 	let card = $state<SalesCard | null>(null);
 	let busy = $state<string | null>(null);
 	let open = $state(false);
-	let form = $state({ to: '', cc: '', subject: '', message: '', language: 'both', attach_xml: true });
+	let form = $state({ to: '', cc: '', subject: '', message: '', language: 'both', attach_xml: true, proforma: false });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 
@@ -89,7 +89,7 @@
 	}
 
 	function openSend() {
-		form = { to: '', cc: '', subject: '', message: '', language: 'both', attach_xml: true };
+		form = { to: '', cc: '', subject: '', message: '', language: 'both', attach_xml: true, proforma: false };
 		errors = {};
 		error = '';
 		open = true;
@@ -107,7 +107,8 @@
 				subject: form.subject.trim() || undefined,
 				message: form.message.trim() || undefined,
 				language: form.language,
-				attach_xml: kind === 'invoice' ? form.attach_xml : undefined
+				attach_xml: kind === 'invoice' ? form.attach_xml : undefined,
+				proforma: (kind === 'quote' || kind === 'sales-order') && form.proforma ? true : undefined
 			});
 			toast(t('mail.sent'));
 			open = false;
@@ -271,6 +272,9 @@
 				{ value: 'ar', label: t('mail.lang_ar') }
 			]}
 		/>
+		{#if kind === 'quote' || kind === 'sales-order'}
+			<label class="check"><input type="checkbox" bind:checked={form.proforma} /><span>{t('pf.email')}</span></label>
+		{/if}
 		{#if kind === 'invoice'}
 			<label class="check"><input type="checkbox" bind:checked={form.attach_xml} /><span>{t('mail.attach_xml')}</span></label>
 		{/if}

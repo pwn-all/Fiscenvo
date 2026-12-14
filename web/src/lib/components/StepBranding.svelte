@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { DIRHAM } from '#lib/dirham.ts';
 	import type { CompanyProfile } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import LogoPicker from './LogoPicker.svelte';
@@ -56,6 +57,8 @@
 	</label>
 	<label class="row small"><input type="checkbox" bind:checked={profile.amount_in_words} />{t('vch.amount_in_words')}</label>
 	<p class="hint">{t('vch.amount_in_words_hint')}</p>
+	<label class="row small"><input type="checkbox" bind:checked={profile.dirham_sign} />{t('dh.toggle', { sign: DIRHAM })}</label>
+	<p class="hint">{t('dh.hint')}</p>
 </div>
 
 <style>

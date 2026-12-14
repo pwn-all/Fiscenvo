@@ -50,6 +50,12 @@ export function areaOf(path: string): Area | null {
 	const [, c, , seg = '', sub] = path.split('/');
 	if (c !== 'c') return null;
 	if (seg === 'reports' && (sub === 'vat' || sub === 'cash')) return 'tax';
+	// Retention held on progress invoices (`access::route_scope` "reports/retention").
+	if (seg === 'reports' && sub === 'retention') return 'sales';
+	// Subscriptions' recurring revenue (`access::route_scope` "reports/mrr").
+	if (seg === 'reports' && sub === 'subscriptions') return 'sales';
+	// The cash-flow forecast is a ledger report (`ledger/reports/cash-forecast`).
+	if (seg === 'reports' && sub === 'forecast') return 'accounting';
 	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
 }
 

@@ -62,6 +62,8 @@ export type Order = Omit<Invoice, 'kind' | 'status'> & {
 	overdue: boolean;
 	deliveries: { id: string; number: string; status: DeliveryStatus; date: string; received_by: string | null }[];
 	invoices: OrderDoc[];
+	/** Progress billing: the value (net), certified on issued invoices, retention held, deposits left to recover. */
+	contract: { value: string; certified: string; percent: string; to_bill: string; retention_held: string; advance_left: string };
 };
 
 export type DeliveryStatus = 'draft' | 'delivered' | 'cancelled';
@@ -117,8 +119,8 @@ export type DeliverySummary = {
 	received: boolean;
 };
 
-export type ReportView = 'open' | 'backlog' | 'uninvoiced';
-export const REPORT_VIEWS: ReportView[] = ['open', 'backlog', 'uninvoiced'];
+export type ReportView = 'open' | 'backlog' | 'progress' | 'uninvoiced';
+export const REPORT_VIEWS: ReportView[] = ['open', 'backlog', 'progress', 'uninvoiced'];
 export type Report = { view: ReportView; rows: Record<string, string | number | null>[]; total_aed: string };
 
 export const ORDER_TONE: Record<OrderStatus, string> = { draft: '', confirmed: 'info', closed: 'ok', cancelled: 'danger' };

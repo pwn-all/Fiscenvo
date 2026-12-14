@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.ts';
-	import { app, errorText, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import type { Dashboard, Filing, FilingsOverview, FilingSummary } from '#lib/types.ts';
@@ -21,6 +21,8 @@
 	let vat = $state<Filing | null>(null);
 	let range = $state<6 | 12>(Number(localStorage.getItem('dash_range')) === 12 ? 12 : 6);
 	let feed = $state<'all' | 'invoices' | 'expenses'>('all');
+	// The next 13 weeks (docs/REPORTS.md "Cash-flow forecast"): its lowest balance and the first week below zero.
+	let forecast = $state<{ lowest: string | null; shortfall: string | null; periods: { start: string; closing: string }[] } | null>(null);
 
 	$effect(() => {
 		const id = cid;
@@ -35,6 +37,8 @@
 				const p = next(f.vat);
 				if (p) vat = await get<Filing>(`/api/companies/${id}/filings/vat/${p.period_start}`).catch(() => null);
 			}, () => {});
+			forecast = null;
+			if (level('accounting') !== 'none') get<typeof forecast>(`/api/companies/${id}/ledger/reports/cash-forecast`).then((f) => (forecast = f), () => {});
 			await loadDashboard(id);
 			// Card payments made through payment links since the last visit (best effort).
 			post<{ recorded: number }>(`/api/companies/${id}/payments/sync`).then(
@@ -272,6 +276,13 @@
 						</div>
 					</div>
 					{#key range}<CashflowChart data={months} />{/key}
+					{#if forecast?.lowest}
+						{@const low = forecast.periods.reduce((a, p) => (Number(p.closing) < Number(a.closing) ? p : a), forecast.periods[0]!)}
+						<a class="forecast small" class:neg={!!forecast.shortfall} href="/c/{cid}/reports/forecast">
+							<Icon name="chart" size={14} />
+							{forecast.shortfall ? t('fc.dash_short', { date: date(forecast.shortfall) }) : t('fc.dash_low', { amount: money(forecast.lowest), date: date(low.start) })}
+						</a>
+					{/if}
 				</section>
 
 				<section class="card age rise" style="grid-area: age; --i: 4">
@@ -792,5 +803,15 @@
 			width: 58px;
 			height: 58px;
 		}
+	}
+	.forecast {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		margin-block-start: 8px;
+		color: var(--muted);
+	}
+	.forecast.neg {
+		color: var(--danger, #dc2626);
 	}
 </style>

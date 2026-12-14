@@ -24,6 +24,15 @@ use crate::sales::grouped;
 
 const REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexSansArabic-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../assets/fonts/IBMPlexSansArabic-Bold.ttf");
+/// The UAE Dirham sign (U+20C3, Unicode 18.0) only, which the main font lacks (B158; `scripts/dirham-font.py`).
+const DIRHAM: &[u8] = include_bytes!("../assets/fonts/FiscenvoDirham.ttf");
+/// The UAE Dirham sign (B158): it stands left of the amount, instead of "AED" (CBUAE guidelines).
+pub const DIRHAM_SIGN: char = '\u{20C3}';
+
+/// How a currency is written before an amount: the Dirham sign for AED when the company prints it (B158), else its code.
+pub fn currency_mark<'a>(s: &CompanyProfile, code: &'a str) -> &'a str {
+    if s.dirham_sign && code == "AED" { "\u{20C3}" } else { code }
+}
 
 // A4 in points, page margin, and where content stops above the page footer.
 const W: f32 = 595.28;
@@ -63,6 +72,9 @@ pub struct Doc {
     pub principal: Option<Box<crate::customers::CustomerData>>,
     /// Custom fields marked "print", listed with the document facts (docs/CUSTOMIZATION.md).
     pub fields: Vec<crate::invoices::Attribute>,
+    /// A quote or order printed as a proforma invoice (B157): titled so, "not a tax invoice", no ledger or VAT effect.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub proforma: bool,
 }
 
 impl Doc {
@@ -77,65 +89,78 @@ enum Op {
     Rect { x: f32, y: f32, w: f32, h: f32, color: Rgb },
 }
 
-/// A shaped run: its text, glyphs in visual order and advance in ems.
-type Run = (String, Vec<KrillaGlyph>, f32);
+/// A shaped run: its text, glyphs in visual order, advance in ems and its font (`Shaper::faces`).
+type Run = (String, Vec<KrillaGlyph>, f32, usize);
 
 struct Shaper {
-    faces: [Face<'static>; 2],
+    /// Regular, bold, and the Dirham sign's own font.
+    faces: [Face<'static>; 3],
 }
 
 impl Shaper {
     fn new() -> Self {
         let face = |data| Face::from_slice(data, 0).expect("embedded font parses");
-        Self { faces: [face(REGULAR), face(BOLD)] }
+        Self { faces: [face(REGULAR), face(BOLD), face(DIRHAM)] }
     }
 
-    /// Splits one line into direction runs (visual order) and shapes each.
+    /// Splits one line into direction runs (visual order) and shapes each; the Dirham sign is a run of its own font.
     fn runs(&self, text: &str, bold: bool) -> Vec<Run> {
-        let face = &self.faces[usize::from(bold)];
-        let upem = face.units_per_em() as f32;
         let info = BidiInfo::new(text, None);
         let mut out = Vec::new();
         for para in &info.paragraphs {
             let (levels, runs) = info.visual_runs(para, para.range.clone());
             for r in runs {
-                let s = &text[r.clone()];
-                let mut buf = UnicodeBuffer::new();
-                buf.push_str(s);
-                buf.guess_segment_properties();
-                buf.set_direction(if levels[r.start].is_rtl() {
-                    Direction::RightToLeft
-                } else {
-                    Direction::LeftToRight
-                });
-                let shaped = rustybuzz::shape(face, &[], buf);
-                let mut clusters: Vec<usize> = shaped.glyph_infos().iter().map(|g| g.cluster as usize).collect();
-                clusters.sort_unstable();
-                clusters.dedup();
-                let mut width = 0.0;
-                let glyphs = shaped
-                    .glyph_infos()
-                    .iter()
-                    .zip(shaped.glyph_positions())
-                    .map(|(g, p)| {
-                        let start = g.cluster as usize;
-                        let end = clusters.iter().copied().find(|&c| c > start).unwrap_or(s.len());
-                        width += p.x_advance as f32 / upem;
-                        KrillaGlyph::new(
-                            GlyphId::new(g.glyph_id),
-                            p.x_advance as f32 / upem,
-                            p.x_offset as f32 / upem,
-                            p.y_offset as f32 / upem,
-                            p.y_advance as f32 / upem,
-                            start..end,
-                            None,
-                        )
-                    })
-                    .collect();
-                out.push((s.to_string(), glyphs, width));
+                let rtl = levels[r.start].is_rtl();
+                let mut parts: Vec<(&str, usize)> = Vec::new();
+                for piece in text[r.clone()].split_inclusive(DIRHAM_SIGN) {
+                    let head = piece.strip_suffix(DIRHAM_SIGN).unwrap_or(piece);
+                    parts.extend(
+                        [(head, usize::from(bold)), (&piece[head.len()..], 2)].into_iter().filter(|p| !p.0.is_empty()),
+                    );
+                }
+                if rtl {
+                    parts.reverse();
+                }
+                for (s, font) in parts {
+                    out.push(self.shape(s, font, rtl));
+                }
             }
         }
         out
+    }
+
+    fn shape(&self, s: &str, font: usize, rtl: bool) -> Run {
+        let face = &self.faces[font];
+        let upem = face.units_per_em() as f32;
+        let mut buf = UnicodeBuffer::new();
+        buf.push_str(s);
+        buf.guess_segment_properties();
+        buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
+        let shaped = rustybuzz::shape(face, &[], buf);
+        let mut clusters: Vec<usize> = shaped.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+        clusters.sort_unstable();
+        clusters.dedup();
+        let mut width = 0.0;
+        let glyphs = shaped
+            .glyph_infos()
+            .iter()
+            .zip(shaped.glyph_positions())
+            .map(|(g, p)| {
+                let start = g.cluster as usize;
+                let end = clusters.iter().copied().find(|&c| c > start).unwrap_or(s.len());
+                width += p.x_advance as f32 / upem;
+                KrillaGlyph::new(
+                    GlyphId::new(g.glyph_id),
+                    p.x_advance as f32 / upem,
+                    p.x_offset as f32 / upem,
+                    p.y_offset as f32 / upem,
+                    p.y_advance as f32 / upem,
+                    start..end,
+                    None,
+                )
+            })
+            .collect();
+        (s.to_string(), glyphs, width, font)
     }
 
     fn width(&self, text: &str, size: f32, bold: bool) -> f32 {
@@ -476,7 +501,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     for c in 0..7 {
         xs[c + 1] = xs[c] + if c == 1 { desc_w } else { widths[c] };
     }
-    let net_label = format!("Amount ({})", i.currency);
+    let net_label = format!("Amount ({})", currency_mark(s, &i.currency));
     let heads = [
         ("#", ""),
         ("Description", "الوصف"),
@@ -580,29 +605,50 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
         bi("Total incl. VAT", "الإجمالي شامل الضريبة")
     };
     if !delivery {
-        sums.push((total_label, format!("{} {}", i.currency, grouped(t.tax_inclusive)), true));
+        sums.push((total_label, format!("{} {}", currency_mark(s, &i.currency), grouped(t.tax_inclusive)), true));
     }
     if foreign && margin && !delivery {
-        sums.push((bi("Total (AED)", "الإجمالي (درهم)"), format!("AED {}", grouped(t.tax_inclusive_aed)), false));
+        sums.push((
+            bi("Total (AED)", "الإجمالي (درهم)"),
+            format!("{} {}", currency_mark(s, "AED"), grouped(t.tax_inclusive_aed)),
+            false,
+        ));
     } else if foreign && !delivery {
-        sums.push((bi("VAT (AED)", "الضريبة (درهم)"), format!("AED {}", grouped(t.tax_total_aed)), false));
+        sums.push((
+            bi("VAT (AED)", "الضريبة (درهم)"),
+            format!("{} {}", currency_mark(s, "AED"), grouped(t.tax_total_aed)),
+            false,
+        ));
         sums.push((
             bi("Total incl. VAT (AED)", "الإجمالي شامل الضريبة (درهم)"),
-            format!("AED {}", grouped(t.tax_inclusive_aed)),
+            format!("{} {}", currency_mark(s, "AED"), grouped(t.tax_inclusive_aed)),
             false,
         ));
     }
     // Written off as a bad debt (docs/TAX-FILING.md "Bad debt relief"): what is neither paid nor still due. A deemed
     // supply asks for nothing at all.
-    let written = if i.deemed() { Decimal::ZERO } else { (t.tax_inclusive - t.paid - t.due).max(Decimal::ZERO) };
-    if d.kind == "invoice" && (t.paid > Decimal::ZERO || written > Decimal::ZERO) {
+    let written = if i.deemed() {
+        Decimal::ZERO
+    } else {
+        (t.tax_inclusive - t.paid - t.due - t.retention_held).max(Decimal::ZERO)
+    };
+    let held = t.retention_held;
+    if d.kind == "invoice" && (t.paid > Decimal::ZERO || written > Decimal::ZERO || held > Decimal::ZERO) {
         if t.paid > Decimal::ZERO {
             sums.push((bi("Paid", "المدفوع"), grouped(t.paid), false));
         }
         if written > Decimal::ZERO {
             sums.push((bi(WRITTEN_OFF.0, WRITTEN_OFF.1), grouped(written), false));
         }
-        sums.push((bi("Balance due", "الرصيد المستحق"), format!("{} {}", i.currency, grouped(t.due)), true));
+        // Upfront retention (B151): billed and taxed, paid when released.
+        if held > Decimal::ZERO {
+            sums.push((bi("Retention held", "المبلغ المحتجز"), format!("-{}", grouped(held)), false));
+        }
+        sums.push((
+            bi("Balance due", "الرصيد المستحق"),
+            format!("{} {}", currency_mark(s, &i.currency), grouped(t.due)),
+            true,
+        ));
     }
     if y + sums.len() as f32 * 16.0 + 8.0 > BOTTOM {
         l.pages.push(Vec::new());
@@ -650,7 +696,7 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     }
     // Decree-Law Art. 65 and Executive Regulation Art. 59: only a tax invoice is one; the goods' tax invoice follows
     // within 14 days of their delivery (Art. 67(1)).
-    if delivery {
+    if delivery || d.proforma {
         add(bi("Not a tax invoice", "ليست فاتورة ضريبية"), 8.5, true, INK);
     }
     // Nothing is paid for a deemed supply (Decree-Law Art. 11): its tax is ours to pay.
@@ -672,6 +718,29 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     }
     if let Some(terms) = i.terms.as_deref() {
         add(terms.to_string(), 8.5, false, INK);
+    }
+    if let Some(terms) = crate::invoices::retention_terms(i, t).filter(|_| tax_document) {
+        add(terms, 8.5, false, INK);
+    }
+    // A progress certificate (B151): the work certified on the order to date, before and by this invoice.
+    if let Some(c) = i.certificate.as_ref().filter(|_| d.kind == "invoice") {
+        let pct = |x: Decimal| {
+            if c.contract.is_zero() {
+                String::new()
+            } else {
+                format!(" ({}%)", crate::calc::round2(x * Decimal::ONE_HUNDRED / c.contract).normalize())
+            }
+        };
+        add(
+            bi(&format!("Progress certificate {} · order {}", c.number, c.order_number), "شهادة إنجاز"),
+            7.5,
+            true,
+            MUTED,
+        );
+        add(format!("Contract value {}", grouped(c.contract)), 8.5, false, INK);
+        add(format!("Certified to date {}{}", grouped(c.to_date), pct(c.to_date)), 8.5, true, INK);
+        add(format!("Previously certified {}{}", grouped(c.previous), pct(c.previous)), 8.5, false, INK);
+        add(format!("This certificate {}", grouped(c.to_date - c.previous)), 8.5, true, INK);
     }
     if let Some(url) = d.pay_url.as_deref() {
         add(bi("Pay online", "ادفع عبر الإنترنت"), 7.5, true, MUTED);
@@ -754,6 +823,8 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
 /// The document's title in English and Arabic.
 fn title(d: &Doc) -> (&'static str, &'static str) {
     match (d.kind.as_str(), d.type_code.as_deref()) {
+        // A request for payment before the supply, never a tax invoice (Executive Regulation Art. 59).
+        ("quote" | "sales_order", _) if d.proforma => ("Proforma Invoice", "فاتورة مبدئية"),
         ("quote", _) => ("Quotation", "عرض سعر"),
         ("sales_order", _) => ("Sales Order", "أمر بيع"),
         ("delivery_note", _) => ("Delivery Note", "إشعار تسليم"),
@@ -1768,7 +1839,7 @@ fn draw(doc: &mut Document, l: &Layout) {
 
 /// `draw` on pages of `w` × `h` points (a cheque leaf).
 fn draw_sized(doc: &mut Document, l: &Layout, w: f32, h: f32) {
-    let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
+    let fonts = [REGULAR, BOLD, DIRHAM].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
     let size = PageSettings::from_wh(w, h).expect("a valid page size");
     for ops in &l.pages {
         let mut page = doc.start_page_with(size.clone());
@@ -1785,8 +1856,8 @@ fn draw_sized(doc: &mut Document, l: &Layout, w: f32, h: f32) {
             match op {
                 Op::Text { x, y, size, bold, text, .. } => {
                     let mut x = *x;
-                    for (run, glyphs, width) in l.sh.runs(text, *bold) {
-                        let font = fonts[usize::from(*bold)].clone();
+                    for (run, glyphs, width, font) in l.sh.runs(text, *bold) {
+                        let font = fonts[font].clone();
                         surface.draw_glyphs(Point::from_xy(x, *y), &glyphs, font, &run, *size, false);
                         x += width * size;
                     }
@@ -2418,6 +2489,69 @@ mod tests {
         assert_eq!(ascii_hex(b"48"), None, "no end");
     }
 
+    /// The text of a PDF's compressed streams (fonts, ToUnicode maps, page content), for what a reader extracts.
+    fn inflated(pdf: &[u8]) -> String {
+        use std::io::Read;
+        let mut out = String::new();
+        let mut at = 0;
+        while let Some(i) = pdf[at..].windows(6).position(|w| w == b"stream") {
+            let start = at + i + 6;
+            let start = start + if pdf[start..].starts_with(b"\r\n") { 2 } else { 1 };
+            let Some(len) = pdf[start..].windows(9).position(|w| w == b"endstream") else { break };
+            let mut text = Vec::new();
+            if flate2::read::ZlibDecoder::new(&pdf[start..start + len]).read_to_end(&mut text).is_ok() {
+                out.push_str(&String::from_utf8_lossy(&text));
+            }
+            at = start + len + 9;
+        }
+        out
+    }
+
+    #[test]
+    fn the_dirham_sign_replaces_aed_and_is_embedded_with_its_own_glyph() {
+        let lines = vec![Line {
+            description: "Consulting".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: Decimal::from(1234),
+            tax_category: "S".into(),
+            ..Default::default()
+        }];
+        let doc = |sign: bool| Doc {
+            kind: "quote".into(),
+            draft: false,
+            number: "QT-00001".into(),
+            type_code: None,
+            totals: crate::calc::compute(&lines, &[], Decimal::ONE),
+            input: InvoiceInput {
+                issue_date: "2027-01-15".into(),
+                currency: "AED".into(),
+                lines: lines.clone(),
+                ..Default::default()
+            },
+            seller: CompanyProfile { legal_name: "Falcon".into(), dirham_sign: sign, ..Default::default() },
+            buyer: None,
+            pay_url: None,
+            uuid: None,
+            simplified: false,
+            principal: None,
+            fields: Vec::new(),
+            proforma: false,
+        };
+        assert_eq!(currency_mark(&doc(true).seller, "AED"), "\u{20C3}");
+        assert_eq!(currency_mark(&doc(true).seller, "USD"), "USD", "other currencies keep their code");
+        let on = inflated(&render(&doc(true)).unwrap());
+        // The glyph's font is embedded and maps back to U+20C3 (ToUnicode), so text extraction reads the sign.
+        assert!(on.to_ascii_uppercase().contains("20C3"), "a ToUnicode entry for the sign");
+        let off = render(&doc(false)).unwrap();
+        assert!(!inflated(&off).to_ascii_uppercase().contains("20C3"), "off: no sign and no extra font");
+        assert_eq!(off, render(&doc(false)).unwrap(), "off: the same bytes every time");
+        // The shaper draws the sign from its own font, the rest from the main one.
+        let runs = Shaper::new().runs("Total \u{20C3} 1,296.70", false);
+        let fonts: Vec<usize> = runs.iter().map(|r| r.3).collect();
+        assert_eq!((fonts, runs[1].0.as_str()), (vec![0, 2, 0], "\u{20C3}"));
+    }
+
     #[test]
     fn long_invoice_with_arabic_buyer_spans_pages() {
         let lines: Vec<Line> = (0..60)
@@ -2481,8 +2615,15 @@ mod tests {
                 name_ar: Some("المشروع".into()),
                 value: "Villa 12".into(),
             }],
+            proforma: false,
         };
         assert_eq!(title(&doc).0, "Tax Invoice");
+        // A quote or order printed as a proforma is never a tax invoice (B157).
+        for kind in ["quote", "sales_order"] {
+            let pf = Doc { kind: kind.into(), proforma: true, ..doc.clone() };
+            assert_eq!(title(&pf), ("Proforma Invoice", "فاتورة مبدئية"));
+        }
+        assert_eq!(title(&Doc { proforma: true, ..doc.clone() }).0, "Tax Invoice", "an invoice is never a proforma");
         assert_eq!(title(&Doc { simplified: true, ..doc.clone() }).0, "Simplified Tax Invoice");
         assert_eq!(title(&Doc { simplified: true, type_code: Some("480".into()), ..doc.clone() }).0, "Invoice");
         let credit =

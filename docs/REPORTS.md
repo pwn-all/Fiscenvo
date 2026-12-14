@@ -123,6 +123,7 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 | `profit_and_loss` | accounts by P&L group with subtotals, gross profit, profit before tax, net profit |
 | `balance_sheet` | at the period end; earnings of the current and of earlier financial years shown apart |
 | `cash_flow` | a direct-method cash summary: opening cash and bank (accounts `10xx`), money in and out by activity (customers, refunds, suppliers and expenses including bills paid later and expense claims reimbursed, salaries, fixed assets, other bank lines, journals), closing balance; moves between cash accounts cancel out |
+| `cash_forecast` | the 13-week cash-flow forecast from the day the pack is made: each week's opening, in, out and closing balance ([below](#cash-flow-forecast)); expected, never booked |
 | `aged_receivables` | open invoice balances at the period end by customer and currency: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due") and what was written off as a bad debt, with the AED total, the receivables account 1100 and the difference; payments dated after the period end are ignored ([STATEMENTS.md](STATEMENTS.md#ageing-aged-receivables-and-payables)) |
 | `aged_payables` | the same for bills and supplier credit notes by supplier, reconciled with payables (2000) and what stock receipts and landed costs booked before their bill |
 | `vat_summary` | the VAT 201 boxes as the return would prefill them for the period (Federal Decree-Law No. 8 of 2017 on VAT and its Executive Regulation; box layout as in EmaraTax), before return adjustments; a summary, not a filed return |
@@ -219,6 +220,33 @@ Field errors: `name`, `reports: required | too_many`, `reports.N: invalid`, `sta
 `period: invalid`, `schedule.every: invalid`, `schedule.weekday | schedule.day | schedule.month: out_of_range`,
 `members: required`, `members.N: invalid`, `emails.N: invalid_email | invalid`, `emails: too_many`,
 `formats: required | invalid`.
+
+## Cash-flow forecast
+
+*Accounting → Cash-flow forecast* (B152, `forecast.rs`): from today's cash and bank balance (1000, the bank module's
+accounts and floats, money received and not yet deposited; accrual basis), the money expected in and out, week by
+week for 13 weeks (`weeks` 1–26) or month by month (`months` 1–12, the first from today to the month's end), each
+period's opening, in, out and closing balance. Nothing is posted.
+
+| Source | Expected |
+| --- | --- |
+| `receivable` | open invoices (less open credit notes) on their due date, in AED at their rate; with *Paid as late as usual* (`delay`) moved by the customer's average days late on invoices it paid in full |
+| `payable` | open bills on their due date |
+| `recurring` | the next runs of recurring invoices and bills, with the company's payment terms |
+| `payroll` | approved runs on their pay day, and the months after the latest run at its net, on the 1st of the next month |
+| `tax` | VAT, excise and Corporate Tax returns assessed and unpaid on their due dates; the VAT of periods not filed whose return falls due in the horizon, as the return stands now (Decree-Law Art. 70: 28 days after the period) |
+| `loan` | facility instalments ([FACILITIES.md](FACILITIES.md)) |
+| `cheque` | cheques waiting to clear, on their date (AED cheques) |
+| `manual` | what-if items (`POST /ledger/forecast-items { date, amount, description, scenario? }`, sealed): positive in, negative out; with a `scenario`, only when that scenario is chosen. An item with `document_id` (no amount) moves an open invoice's or bill's expected date instead (the last move wins) |
+
+What is overdue is expected today. A member sees only the sources of the areas they reach (sales, purchases,
+payroll totals, tax, bank). The report names the first period below zero (`shortfall`) and below the
+**low-balance alert** (`low`): owners and admins set it (`PUT /ledger/forecast-settings { low_balance }`), and the
+dashboard then warns of the week the forecast falls below it (`cash_low`). Downloads: `format=csv|xlsx|pdf`; the
+pack statement `cash_forecast`.
+
+Limits: Corporate Tax of a year not yet filed is not estimated; cheques in another currency, card balances and
+deposits under margin are left out.
 
 ## Limits
 

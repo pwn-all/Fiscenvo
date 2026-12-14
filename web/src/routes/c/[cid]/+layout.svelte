@@ -12,6 +12,7 @@
 	import { lightDismiss } from '#lib/dismiss.ts';
 	import { settingsTabs } from '#lib/settings.ts';
 	import { applyTheme, ui } from '#lib/theme.svelte.ts';
+	import { useDirhamSign } from '#lib/format.ts';
 	import type { Company } from '#lib/types.ts';
 	import Icon, { type IconName } from '#lib/components/Icon.svelte';
 	import Mark from '#lib/components/Mark.svelte';
@@ -54,6 +55,7 @@
 			const company = await get<Company>(`/api/companies/${id}`);
 			if (id !== cid) return; // a slower answer for the company left meanwhile
 			app.company = company;
+			useDirhamSign(!!company.profile.dirham_sign);
 			localStorage.setItem('last_company', id);
 			status = 'ready';
 			// Due automation (recurring invoices, bank rules…) needs the company key, so it runs while a member is here.
@@ -71,6 +73,7 @@
 			const offline = e instanceof ApiError && e.status === 0 && shell && page.url.pathname.startsWith(`/c/${id}/pos`);
 			if (offline && (await hasDeviceKey())) {
 				app.company = JSON.parse(shell);
+				useDirhamSign(!!app.company?.profile.dirham_sign);
 				status = 'ready';
 				return;
 			}
