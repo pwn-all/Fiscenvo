@@ -1140,6 +1140,24 @@ test('sales orders: deposit lines per VAT category, the deadline of delivered go
 	assert.deepEqual(areasOf(`${c}/deliveries/x`), ['sales', 'inventory']);
 });
 
+test('sales orders: fixed deposits never allocate a negative category after rounding', () => {
+	const breakdown = (['S', 'Z', 'E', 'O'] as const).map((category) => ({
+		category, rate: category === 'S' ? '5' : category === 'Z' ? '0' : null, taxable: '1.00', tax: '0.00'
+	}));
+	for (const amount of ['0.01', '0.02', '0.03', '0.05', '1.02', '3.99', '4.00']) {
+		const lines = depositLines(breakdown, { amount });
+		assert.ok(lines.every((l) => !l.unit_price.startsWith('-')), `${amount}: no category can consume more than the remaining deposit`);
+		assert.equal(sumAmounts(lines.map((l) => l.unit_price)), amount, 'the requested net amount is preserved');
+		assert.equal(computeTotals(lines).tax_exclusive, amount);
+	}
+	assert.deepEqual(depositLines(breakdown, { amount: '0.02' }).map((l) => l.unit_price), ['0.01', '0.01', '0.00', '0.00']);
+	// The same rounding happens on a large advance when the last category has a very small share.
+	const uneven = breakdown.map((b, i) => ({ ...b, taxable: i === 3 ? '0.01' : '1000.00' }));
+	const lines = depositLines(uneven, { amount: '1000.01' });
+	assert.deepEqual(lines.map((l) => l.unit_price), ['333.34', '333.34', '333.33', '0.00']);
+	assert.equal(sumAmounts(lines.map((l) => l.unit_price)), '1000.01');
+});
+
 test('attendance clock: one tap per state, the running total, typed punches in UAE time', () => {
 	assert.deepEqual(nextActions('out'), { main: 'in' });
 	assert.deepEqual(nextActions('in'), { main: 'out', other: 'break_start' });

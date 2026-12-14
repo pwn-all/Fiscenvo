@@ -1159,6 +1159,16 @@ pub async fn issue_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<S
     issue_in_series(st, ctx, id, None).await
 }
 
+/// All dates a document reaches, shared by issuing and restoring issued invoices.
+pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
+    [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
+        .into_iter()
+        .flat_map(|b| crate::ledger::invoice_postings(s, b))
+        .map(|p| p.date)
+        .chain(crate::filings::tax_date(s))
+        .collect()
+}
+
 /// [`issue_one`] with a number the caller assigned from a series of its own (a point-of-sale register's,
 /// docs/POS.md) instead of the profile's invoice series; the unique index still refuses a number used twice.
 /// Credit notes always use the credit note series.
@@ -1238,10 +1248,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     }
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
-    let mut dates: Vec<Date> =
-        crate::ledger::invoice_postings(&s, crate::ledger::Basis::Accrual).iter().map(|p| p.date).collect();
-    dates.extend(crate::filings::tax_date(&s));
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(Box::new(seller));

@@ -37,6 +37,11 @@ use crate::{AppState, audit};
 pub const BODY_LIMIT: usize = 8 * 1024 * 1024; // 5 MiB receipts arrive base64-encoded
 const SIGNATURE_WINDOW_MS: i64 = 5 * 60 * 1000;
 
+/// Keeps the inclusive request timestamp window well-defined for every parsed i64.
+fn signature_in_window(now_ms: i64, timestamp_ms: i64) -> bool {
+    now_ms.abs_diff(timestamp_ms) <= SIGNATURE_WINDOW_MS as u64
+}
+
 // ---------------------------------------------------------------------------
 // Guards: rate limiting and the signature replay cache (shared by all instances through
 // PostgreSQL, see migrations/0018_shared_state.sql), and KDF concurrency (per process, CPU-bound)
@@ -306,7 +311,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
     // Proof of possession of the device key.
     let ts: i64 =
         header_str(&parts.headers, "x-einv-ts").parse().map_err(|_| AppError::unauthorized("bad_signature"))?;
-    if (now.unix_timestamp() * 1000 - ts).abs() > SIGNATURE_WINDOW_MS {
+    if !signature_in_window(now.unix_timestamp() * 1000, ts) {
         return Err(AppError::unauthorized("bad_signature"));
     }
     let sig = crypto::b64u_decode(header_str(&parts.headers, "x-einv-sig"))
@@ -1356,6 +1361,20 @@ pub async fn confirm_password(st: &AppState, user: Uuid, password: &str) -> AppR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_window_handles_boundaries_without_overflow() {
+        let now = 1_800_000_000_000i64;
+        for timestamp in [now, now - SIGNATURE_WINDOW_MS, now + SIGNATURE_WINDOW_MS] {
+            assert!(signature_in_window(now, timestamp), "the five-minute boundary is inclusive");
+        }
+        for timestamp in [now - SIGNATURE_WINDOW_MS - 1, now + SIGNATURE_WINDOW_MS + 1, i64::MIN, i64::MAX] {
+            assert!(!signature_in_window(now, timestamp), "out-of-window timestamps are refused");
+        }
+        assert!(signature_in_window(i64::MIN, i64::MIN + SIGNATURE_WINDOW_MS));
+        assert!(signature_in_window(i64::MAX, i64::MAX - SIGNATURE_WINDOW_MS));
+        assert!(!signature_in_window(i64::MIN, i64::MAX));
+    }
 
     #[test]
     fn password_blocklist() {

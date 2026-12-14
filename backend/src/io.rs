@@ -635,7 +635,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
     d.normalize();
     let date = d.validate()?;
-    if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
+    if expenses::posting_dates(&d, None).iter().any(|date| filed.iter().any(|(s, e)| s <= date && date <= e)) {
         return Err(AppError::field("date", "period_locked"));
     }
     Ok((d, date))
@@ -870,6 +870,25 @@ pub(crate) fn restored_payments(doc: &InvoiceDoc, issued: bool, filed: &[(Date, 
     }
 }
 
+/// A restored issued invoice must keep closed books unchanged, including its revenue-recognition dates.
+fn restored_postings(doc: &InvoiceDoc, kind: &str, filed: &[(Date, Date)]) -> AppResult<()> {
+    let now = OffsetDateTime::now_utc();
+    let s = invoices::Stored {
+        id: Uuid::nil(),
+        kind: kind.into(),
+        status: "issued".into(),
+        number: None,
+        doc: doc.clone(),
+        imported: None,
+        created_at: now,
+        updated_at: now,
+    };
+    if invoices::posting_dates(&s).iter().any(|d| filed.iter().any(|(start, end)| start <= d && d <= end)) {
+        return Err(AppError::field("issue_date", "period_locked"));
+    }
+    Ok(())
+}
+
 /// Highest numeric suffix among `numbers` that start with `prefix` (e.g. INV-00042 → 42).
 pub(crate) fn max_sequence<'a>(numbers: impl Iterator<Item = &'a str>, prefix: &str) -> i64 {
     numbers.filter_map(|n| n.strip_prefix(prefix)?.parse::<i64>().ok()).max().unwrap_or(0)
@@ -971,10 +990,7 @@ async fn import_backup(
                 if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {
                     return Err(AppError::field("doc", "invalid"));
                 }
-                let tax_date = v::parse_date(doc.input.supply_date.as_deref().unwrap_or(&doc.input.issue_date));
-                if tax_date.is_some_and(|d| filed.iter().any(|(s, e)| *s <= d && d <= *e)) {
-                    return Err(AppError::field("issue_date", "period_locked"));
-                }
+                restored_postings(&doc, &kind, &filed)?;
                 if let Some(&existing) = numbers.get(&n) {
                     return Ok((existing, None)); // already present: skip
                 }
@@ -1169,6 +1185,54 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expense_import_checks_service_and_payment_dates() {
+        let closed = [(Date::MIN, v::parse_date("2026-01-31").unwrap())];
+        let row = json!({
+            "date": "2026-02-15", "supplier_name": "Supplier", "description": "Consulting",
+            "net_amount": "100", "vat_amount": "0", "currency": "AED"
+        });
+        assert!(expense_row(row.clone(), &closed).is_ok(), "a purchase wholly in the open period is accepted");
+        for fields in
+            [json!({ "service_start": "2026-01-01", "service_end": "2026-01-31" }), json!({ "paid_at": "2026-01-31" })]
+        {
+            let mut input = row.clone();
+            input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            assert!(
+                matches!(expense_row(input.clone(), &closed), Err(AppError::Validation(f))
+                    if f.iter().any(|(key, code)| key == "date" && *code == "period_locked")),
+                "the document date is open but its postings reach closed books: {input}"
+            );
+            assert!(expense_row(input, &[]).is_ok(), "the same purchase is valid with the books open");
+        }
+    }
+
+    #[test]
+    fn invoice_restore_checks_revenue_recognition_dates() {
+        let closed = [(Date::MIN, v::parse_date("2026-01-31").unwrap())];
+        let mut doc = InvoiceDoc {
+            input: invoices::InvoiceInput {
+                issue_date: "2026-02-15".into(),
+                period_start: Some("2026-01-01".into()),
+                period_end: Some("2026-01-31".into()),
+                lines: vec![invoices::Line {
+                    quantity: rust_decimal::Decimal::ONE,
+                    unit_price: rust_decimal::Decimal::from(100),
+                    tax_category: "S".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(restored_postings(&doc, "invoice", &closed), Err(AppError::Validation(f))
+                if f.iter().any(|(key, code)| key == "issue_date" && *code == "period_locked")));
+        assert!(restored_postings(&doc, "invoice", &[]).is_ok());
+        doc.input.period_start = Some("2026-02-01".into());
+        doc.input.period_end = Some("2026-02-28".into());
+        assert!(restored_postings(&doc, "invoice", &closed).is_ok(), "revenue wholly in the open period is accepted");
+    }
 
     #[test]
     fn sequence_after_import() {

@@ -154,7 +154,11 @@ export function depositLines(breakdown: Totals['breakdown'], opts: { percent?: s
 	return parts.map((b, i) => {
 		let share: bigint;
 		if (pct) share = div(cents(b.taxable) * pct.v, 100n * 10n ** BigInt(pct.s));
-		else share = i === parts.length - 1 ? left : div(cents(opts.amount!) * cents(b.taxable), total);
+		else {
+			share = i === parts.length - 1 ? left : div(cents(opts.amount!) * cents(b.taxable), total);
+			// Rounding several small shares up must not make the last category negative.
+			if (share > left) share = left;
+		}
 		left -= share;
 		return { description: '', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: fmtCents(share), tax_category: b.category };
 	});

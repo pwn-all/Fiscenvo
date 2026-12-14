@@ -899,6 +899,11 @@ pub(crate) async fn ensure_open(
     data: &ExpenseData,
     imported: Option<Date>,
 ) -> AppResult<()> {
+    filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(data, imported)).await
+}
+
+/// All dates a purchase reaches, shared by manual entry and imports.
+pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<Date> {
     let now = time::OffsetDateTime::now_utc();
     let e = StoredExpense {
         id: Uuid::nil(),
@@ -916,8 +921,7 @@ pub(crate) async fn ensure_open(
         .into_iter()
         .flat_map(|b| crate::ledger::expense_postings(&e, b))
         .map(|p| p.date);
-    let dates: Vec<Date> = posted.chain(v::parse_date(&data.date)).collect();
-    filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
+    posted.chain(v::parse_date(&data.date)).collect()
 }
 
 /// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).

@@ -1779,7 +1779,7 @@ fn profit_and_loss_of(src: &Sources, chart: &Chart, from: Date, to: Date, basis:
         .filter(|p| p.source == "disposal" && p.date >= from && p.date <= to)
         .flat_map(|p| &p.lines)
         .map(|l| match l.account.as_str() {
-            acct::BANK => l.debit,
+            acct::BANK => l.debit - l.credit,
             // Sold on an invoice, the disposal takes its proceeds out of other income (`asset_postings`).
             acct::OTHER_INCOME => l.debit - l.credit,
             _ => Decimal::ZERO,
@@ -3678,6 +3678,32 @@ mod tests {
         };
         assert_eq!(revenue("2900000"), (d("2960000"), d("2960000"), ct::Basis::Cash));
         assert_eq!(revenue("2950000"), (d("3010000"), d("3010000"), ct::Basis::Accrual), "over AED 3m");
+    }
+
+    #[test]
+    fn a_reversed_disposal_adds_no_proceeds_to_revenue() {
+        // A disposal recorded before sales moved to invoices, then reversed. Its entries and their
+        // reversals remain in the ledger, but neither basis keeps income or proceeds from the mistake.
+        let data = AssetData {
+            name: "Van".into(),
+            acquired: "2026-01-10".into(),
+            cost: d("50000"),
+            useful_life_months: 60,
+            paid_from: acct::BANK.into(),
+            disposed: Some("2026-06-30".into()),
+            proceeds: Some(d("60000")),
+            reversal: Some(Reversal { at: "2026-07-01T00:00:00Z".into(), by: Uuid::nil(), replaced_by: None }),
+            ..Default::default()
+        };
+        let src = Sources {
+            assets: vec![StoredAsset { id: Uuid::now_v7(), expense_id: None, data }],
+            ..sources_of(vec![], vec![])
+        };
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), basis);
+            assert_eq!(pl.other_income, Decimal::ZERO, "{basis:?}");
+            assert_eq!(pl.disposal_proceeds, Decimal::ZERO, "reversed proceeds must cancel ({basis:?})");
+        }
     }
 
     /// A reversed asset posts nothing after its reversal: no depreciation (and its reversal) for the months after.

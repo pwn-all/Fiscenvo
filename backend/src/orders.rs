@@ -661,6 +661,24 @@ pub struct DepositIn {
     pub amount: Option<Decimal>,
 }
 
+/// A fixed amount is split without spending more than remains; the last category takes the rounding.
+fn deposit_amounts(parts: &[&calc::Breakdown], share: Decimal, requested: Option<Decimal>) -> Vec<Decimal> {
+    let mut given = Decimal::ZERO;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(k, b)| {
+            let amount = match requested {
+                Some(a) if k + 1 == parts.len() => a - given,
+                Some(a) => round2(b.taxable * share).min(a - given),
+                None => round2(b.taxable * share),
+            };
+            given += amount;
+            amount
+        })
+        .collect()
+}
+
 /// A draft tax invoice for an advance on an order (Decree-Law Art. 25(7)): one line per tax category of the
 /// order, in proportion to its net. Issuing it is the date of supply of the advance.
 pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: DepositIn) -> AppResult<Stored> {
@@ -703,14 +721,7 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
     e.finish()?;
     let parts: Vec<&calc::Breakdown> = t.breakdown.iter().filter(|b| b.taxable > Decimal::ZERO).collect();
     let mut lines = Vec::new();
-    let mut given = Decimal::ZERO;
-    for (k, b) in parts.iter().enumerate() {
-        // An amount is met exactly: the last category takes the rounding.
-        let amount = match req.amount {
-            Some(a) if k + 1 == parts.len() => a - given,
-            _ => round2(b.taxable * share),
-        };
-        given += amount;
+    for (b, amount) in parts.iter().zip(deposit_amounts(&parts, share, req.amount)) {
         let source = i.lines.iter().find(|l| l.tax_category == b.category);
         lines.push(Line {
             description: format!("Advance payment for sales order {}", o.number),
@@ -3063,6 +3074,37 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn fixed_deposits_stay_nonnegative_and_add_up() {
+        let mut breakdown: Vec<_> = ["S", "Z", "E", "O"]
+            .into_iter()
+            .map(|category| calc::Breakdown {
+                category: category.into(),
+                rate: calc::display_rate(category),
+                taxable: d("1"),
+                tax: Decimal::ZERO,
+            })
+            .collect();
+        let parts: Vec<_> = breakdown.iter().collect();
+        for cents in 1..=400 {
+            let total = Decimal::new(cents, 2);
+            let amounts = deposit_amounts(&parts, total / d("4"), Some(total));
+            assert!(amounts.iter().all(|a| *a >= Decimal::ZERO), "{total}: {amounts:?}");
+            assert_eq!(amounts.iter().copied().sum::<Decimal>(), total);
+        }
+        assert_eq!(deposit_amounts(&parts, d("0.005"), Some(d("0.02"))), vec![d("0.01"), d("0.01"), d("0"), d("0")]);
+        assert_eq!(deposit_amounts(&parts, d("0.25"), None), vec![d("0.25"); 4]);
+        // The same rounding matters on a large advance when the last category has a very small share.
+        for (part, taxable) in breakdown.iter_mut().zip(["1000", "1000", "1000", "0.01"]) {
+            part.taxable = d(taxable);
+        }
+        let parts: Vec<_> = breakdown.iter().collect();
+        assert_eq!(
+            deposit_amounts(&parts, d("1000.01") / d("3000.01"), Some(d("1000.01"))),
+            vec![d("333.34"), d("333.34"), d("333.33"), d("0")]
+        );
     }
 
     #[test]
