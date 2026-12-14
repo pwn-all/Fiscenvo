@@ -28,11 +28,13 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310
-Pension contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air
-ticket provision, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340
-Air tickets, 6950 Bad debts, 7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are
-kept for a role: cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
+1120 PDC receivable (cheques in hand), 1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers,
+1460 Employee advances and loans, 2060 PDC payable (cheques issued), 2310 Pension contributions payable, 2320
+End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air ticket provision, 4150 Interest
+income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340 Air tickets, 6950 Bad debts,
+7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are kept for a role: cheques of
+the register held until they clear, and those issued until the bank pays them ([BANK.md](BANK.md#cheques)), cheques
+and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
 bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
 revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
 ([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans

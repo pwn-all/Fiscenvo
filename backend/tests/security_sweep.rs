@@ -446,6 +446,7 @@ const FIXED: &[(&str, &str)] = &[
     // Not a valid LEI: the lookup is refused before it would call GLEIF.
     ("lookup/lei/", "5493001KJTIIGC8Y1R13"),
     ("reports/vat-registers/", "exports"),
+    ("cheques/{id}/", "deposit"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -488,6 +489,7 @@ pub const KEYS: &[&str] = &[
     "backup/jobs/{id}/parts/",
     "bank-feeds/",
     "bank/accounts/",
+    "bank/cheque-books/",
     "bank/imports/",
     "bank/rules/",
     "bank/transactions/",
@@ -495,6 +497,8 @@ pub const KEYS: &[&str] = &[
     "calls/",
     "chats/",
     "chats/{id}/actions/",
+    "cheques/",
+    "cheques/{id}/",
     "claims/",
     "claims/{id}/receipts/",
     "contracts/",
@@ -851,6 +855,15 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("bank/imports/".into(), first_id(&imports));
     let txs = b.ok("GET", &url("bank/transactions"), None).await;
     ids.insert("bank/transactions/".into(), first_id(&txs));
+    // A cheque book of the account and a security cheque held (posts nothing).
+    let book = post!("bank/cheque-books", json!({ "account_id": acc, "first": "000100", "last": "000199" }));
+    ids.insert("bank/cheque-books/".into(), id_of(&book));
+    let cheque = post!(
+        "cheques",
+        json!({ "direction": "in", "number": "990001", "bank": "ADCB", "party": format!("{m} tenant"), "amount": "5000",
+                "date": "2026-10-01", "cheque_date": "2026-12-31", "security": true })
+    );
+    ids.insert("cheques/".into(), id_of(&cheque));
     // A bill to pay from the supplier profile with an IBAN.
     let bill = post!(
         "expenses",

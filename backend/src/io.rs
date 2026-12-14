@@ -651,8 +651,19 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
     // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
     // a planned date still to come makes a bill due then, as in manual entry.
-    let kept: Vec<expenses::BillPayment> = d
+    // A cheque of the register (not in this file) comes back as the bank payment of the day the bank paid it.
+    let paid: Vec<expenses::BillPayment> = d
         .paid()
+        .iter()
+        .filter_map(|p| match (p.cheque, p.cleared.as_ref()) {
+            (None, _) => Some(p.clone()),
+            (Some(_), Some(c)) if p.amount > rust_decimal::Decimal::ZERO => {
+                Some(expenses::BillPayment { date: c.date.clone(), account: Some(c.account.clone()), ..p.clone() })
+            }
+            _ => None,
+        })
+        .collect();
+    let kept: Vec<expenses::BillPayment> = paid
         .iter()
         .filter(|p| d.due_date.is_some() && expenses::MONEY_METHODS.contains(&p.method.as_str()))
         .filter(|p| v::parse_date(&p.date).is_some() && p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2)
@@ -662,6 +673,9 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             account: p.account.clone().filter(|c| crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH),
             applied_with: None,
             by: None,
+            cheque: None,
+            cleared: None,
+            voucher: None,
             ..p.clone()
         })
         .collect();
@@ -1093,6 +1107,23 @@ async fn import_backup(
                 }
                 r => r?,
             }
+            // The cheque register is not in this file (the full backup has it): a cheque's payments come back as the money
+            // it brought, a bank payment on the day it cleared; held, bounced or returned, nothing.
+            doc.payments = std::mem::take(&mut doc.payments)
+                .into_iter()
+                .filter_map(|p| match (p.cheque, p.deposit.clone()) {
+                    (None, _) => Some(invoices::Payment { voucher: None, ..p }),
+                    (Some(_), Some(d)) if p.amount > rust_decimal::Decimal::ZERO => Some(invoices::Payment {
+                        date: d.date,
+                        account: Some(d.account),
+                        deposit: None,
+                        cheque: None,
+                        voucher: None,
+                        ..p
+                    }),
+                    _ => None,
+                })
+                .collect();
             restored_payments(&doc, status == "issued", &filed)?;
             // Bad debts written off (`vat_records`): only on issued invoices, each within what was open and booked to
             // the bad-debts account's ten codes (`ledger::role_code`).

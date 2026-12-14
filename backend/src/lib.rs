@@ -15,6 +15,7 @@ pub mod budgets;
 pub mod calc;
 pub mod calls;
 pub mod cash_purchases;
+pub mod cheques;
 pub mod claims;
 pub mod codelists;
 pub mod company;
@@ -90,8 +91,10 @@ pub mod vat_records;
 pub mod verification;
 pub mod version;
 pub mod voice;
+pub mod vouchers;
 pub mod web;
 pub mod webhooks;
+pub mod words;
 
 use std::sync::Arc;
 
@@ -455,6 +458,11 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),
         Err(e) => tracing::warn!("contract reminders failed: {e:?}"),
+    }
+    match cheques::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} cheque reminder(s)"),
+        Err(e) => tracing::warn!("cheque reminders failed: {e:?}"),
     }
     // Today's public exchange rates of the keyless providers, once published (docs/FX-RATES.md).
     fx::refresh(st).await;

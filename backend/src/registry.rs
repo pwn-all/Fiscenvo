@@ -79,6 +79,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crate::fx::TOOLS,
     crate::people::TOOLS,
     crate::custom_fields::TOOLS,
+    crate::cheques::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -173,6 +174,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(crate::custom_fields::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = Box::pin(crate::cheques::call(st, ctx, name, input)).await {
         return r;
     }
     Ok((json!({ "error": "unknown tool" }), None))
@@ -291,6 +295,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::rules::ROTATED,
     crate::einvoices::ROTATED,
     crate::mandate::ROTATED,
+    crate::cheques::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -440,6 +445,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::rules::routes())
         .merge(crate::einvoices::routes())
         .merge(crate::mandate::routes())
+        .merge(crate::cheques::routes())
+        .merge(crate::vouchers::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

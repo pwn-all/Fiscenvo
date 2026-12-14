@@ -387,6 +387,8 @@ const CRITICAL_VERBS: &[&str] = &[
     // A write-off claims VAT back in the return; its notice is emailed to the customer.
     "write-offs",
     "bad-debt-notice",
+    // A cheque printed on its leaf is a payment instrument.
+    "print",
 ];
 
 fn insufficient(scope: Scope) -> AppError {

@@ -2,7 +2,7 @@
 	// A bill's payments (docs/PURCHASING.md "Bills and payments"): what is still owed and since when it is due, each
 	// payment and credit applied, a payment recorded by hand and an open credit note or advance of the supplier applied.
 	// Payments a bank line or a payment batch recorded are undone where they were made.
-	import { del, post } from '#lib/api.ts';
+	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -101,6 +101,17 @@
 		}
 	}
 
+	/** The payment voucher of a payment (a supplier's refund: a receipt voucher), numbered the first time (docs/SALES.md). */
+	async function voucher(p: BillPayment) {
+		try {
+			downloadBlob(await getBlob(`${base}/voucher?payment_id=${p.id}`), `${p.voucher ?? 'payment-voucher'}.pdf`);
+			if (!p.voucher) onchange(await get<Expense>(base));
+		} catch (err) {
+			toastError(err);
+		}
+	}
+	const MONEY = ['bank_transfer', 'cheque', 'cash', 'card'];
+
 	const payments = $derived(expense.payments ?? []);
 	const label = (p: BillPayment) => others.find((o) => o.id === p.applied_with)?.document_number;
 
@@ -161,10 +172,13 @@
 				<li class="row between wrap pay">
 					<span class="stack tight">
 						<span class="strong">{tc('pay.method', p.method)}</span>
-						<span class="small muted">{date(p.date)}{#if p.reference ?? label(p)}{' · '}{p.reference ?? label(p)}{/if}{#if p.by}{' · '}{p.method === 'set_off' ? t('pay.by_batch') : t('pay.by_line')}{/if}</span>
+						<span class="small muted">{date(p.date)}{#if p.reference ?? label(p)}{' · '}{p.reference ?? label(p)}{/if}{#if p.cheque}{' · '}<a href="/c/{cid}/bank?view=cheques&cheque={p.cheque}">{Number(p.amount) < 0 ? t('chq.returned_entry') : p.cleared ? t('chq.paid_by_bank', { date: date(p.cleared.date) }) : t('chq.outstanding_entry')}</a>{:else if p.by}{' · '}{p.method === 'set_off' ? t('pay.by_batch') : t('pay.by_line')}{/if}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}</span>
 					</span>
 					<span class="row">
 						<span class="num strong">{money(p.amount, expense.currency)}</span>
+						{#if MONEY.includes(p.method) && Number(p.amount) > 0}
+							<button type="button" class="btn sm ghost icon" aria-label={expense.credit_note ? t('vch.receipt') : t('vch.payment')} title={expense.credit_note ? t('vch.receipt') : t('vch.payment')} onclick={() => voucher(p)}><Icon name="receipt" size={16} /></button>
+						{/if}
 						{#if canWrite() && !p.by}
 							<button type="button" class="btn sm ghost icon" aria-label={t('pay.delete')} title={t('pay.delete')} onclick={() => remove(p)}><Icon name="trash" size={16} /></button>
 						{/if}

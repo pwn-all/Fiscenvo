@@ -169,7 +169,7 @@ impl Quote {
         if self.doc.customer.is_none() {
             o.insert("customer".into(), json!(live));
         }
-        o.insert("totals".into(), json!(self.totals()));
+        o.insert("totals".into(), crate::words::with_words(json!(self.totals()), &self.doc.input.currency));
         o.insert("payments".into(), json!([]));
         o.insert("einvoice".into(), json!({ "status": "not_sent" }));
         o.insert("created_at".into(), json!(rfc3339(self.created_at)));

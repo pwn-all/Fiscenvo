@@ -57,6 +57,7 @@ Fiscenvo takes the other path. The table also shows where established products a
 | Documents, e-signature, document requests | ✅ simple e-signature | Folders; Zoho Sign Premium+ | E-signature Plus+ | Folders | Enterprise (Documents, Sign) | Attachments only |
 | Custom fields, no-code automation | ✅ | Fields Standard+; workflows Professional+ | Workflows Advanced only | – | Rules (Community); Studio Enterprise | Fields Plus+; approvals Premium+ |
 | Supplier portal, bank payment files | ✅ pain.001 or CSV | Portal Premium+; BillPay add-on | Bill Pay US only | Generic CSV; no portal | PO portal; ISO 20022 Enterprise | – |
+| Post-dated cheques, cheque printing | ✅ register, PDC accounts, UAE leaves | No PDC (add-ons); printing US and Canada only | ? | – | Check printing; PDC via apps | ? |
 | FTA Audit File (FAF) | ✅ VAT and excise | ✅ VAT and excise | ? | ✅ | ? | ? |
 | Per-company encryption, device-bound sessions | ✅⁹ | – | – | – | – | – |
 
@@ -268,6 +269,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Quotes** (converted to invoices in one click), **recurring invoices** with automatic issuing and
   sending, **email** with a PDF copy and the PINT AE XML attached, **zero-knowledge share links**, and automatic
   **payment reminders** ([details](docs/SALES.md)).
+- **Receipt and payment vouchers** (RV and PV, each number given once, in English and Arabic with the amount in words,
+  listed in the customer portal) and the **total in words** in English and Arabic on invoices, credit and debit notes,
+  quotes and orders ([details](docs/SALES.md#vouchers)).
 - **Sales orders, delivery notes and deposits**: quote → order → partial deliveries → partial invoices, stock
   reserved by open orders and moved once at delivery (batches first expiry first out, serial numbers and bins
   named on the note, kits issued as their components; returns take the same units back), signed proof of
@@ -313,6 +317,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
     Stripe) and payouts matched as transfers;
   - **recorded payments** matched to their statement lines, cheques received into undeposited funds deposited together;
+  - **cheque register**: post-dated cheques received and issued (PDC receivable 1120, PDC payable 2060), schedules of
+    cheques for rent and instalments, deposits, clearing by the bank line that carries the cheque number (never before
+    the cheque date), bounces with replacements, partial payment by the bank, maturity and stale-cheque reminders and a
+    maturity calendar; **cheque books** with printing on the bank leaf (date boxes, amount in words in English or
+    Arabic, A/C Payee Only, calibration print) and supplier payment batches paid by cheque
+    ([details](docs/BANK.md#cheques));
   - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
     acceptance.
 - **Payroll** ([details](docs/PAYROLL.md)):

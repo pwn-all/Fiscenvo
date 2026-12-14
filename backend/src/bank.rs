@@ -189,7 +189,8 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
 struct Link {
     /// "invoice", "expense" or "claim" (an approved expense claim this line reimburses); "payroll_run" (a run's
     /// WPS transfer) or "payroll_return" (an employee's salary returned or paid again, `employee_id`); "payment" (a
-    /// receipt already recorded on invoice `id`, or a refund on a credit note, `payment_id`: B064).
+    /// receipt already recorded on invoice `id`, or a refund on a credit note, `payment_id`: B064); "cheque" (a
+    /// cheque of the register the bank paid, `cheques.rs`: B085).
     kind: String,
     id: Uuid,
     /// The payment recorded on the invoice by this match; of a `payment` link, the recorded one it reconciles.
@@ -594,10 +595,13 @@ async fn code_in_use(st: &AppState, ctx: &CompanyCtx, code: &str) -> AppResult<b
             || s.doc.online_refunds.iter().any(|r| ours(&r.account))
     });
     Ok(invoices
-        || expenses::load_range(st, ctx, None, None)
-            .await?
-            .iter()
-            .any(|e| ours(&e.data.paid_account) || e.data.paid().iter().any(|p| ours(&p.account))))
+        || expenses::load_range(st, ctx, None, None).await?.iter().any(|e| {
+            ours(&e.data.paid_account)
+                || e.data
+                    .paid()
+                    .iter()
+                    .any(|p| ours(&p.account) || p.cleared.as_ref().is_some_and(|d| d.account == code))
+        }))
 }
 
 /// The clearing account of `provider` (B062): its id, currency and switch date.
@@ -915,6 +919,16 @@ async fn delete_account(
             "payment_batches",
             "Supplier payment batches pay from this account; cancel them first",
         ));
+    }
+    // Cheque books and the cheques of the register keep naming it (B085, B088).
+    let cheques: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cheque_books WHERE account_id = $1 AND company_id = $2)")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if cheques {
+        return Err(AppError::conflict("lines_kept", "Cheque books of this account are kept; archive it instead"));
     }
     // Record retention: lines with an amendment history (voided ones included) are kept, so their account is.
     let kept: bool = sqlx::query_scalar(
@@ -1255,6 +1269,9 @@ pub(crate) struct Payer {
     pub bic: Option<String>,
     pub currency: String,
     pub rate: Decimal,
+    /// Its ledger code (cheques drawn on it are paid from there).
+    pub code: String,
+    pub bank: Option<String>,
 }
 
 pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
@@ -1262,7 +1279,15 @@ pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
     if a.card() || a.clearing() || a.archived {
         return Err(AppError::field("account_id", "invalid"));
     }
-    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency })
+    Ok(Payer {
+        rate: a.rate(),
+        name: a.name,
+        iban: a.iban,
+        bic: a.bic,
+        currency: a.currency,
+        code: a.ledger_code,
+        bank: a.bank,
+    })
 }
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
@@ -1465,6 +1490,8 @@ struct Book {
     /// Unmatched lines of the company's own accounts, the other leg of a transfer between them (B062: a payment
     /// provider's payout): `(line, account ledger code, account name, AED signed, date)`.
     legs: Vec<(Uuid, String, String, Decimal, Date)>,
+    /// Cheques of the register waiting for the bank (B085).
+    cheques: Vec<crate::cheques::Open>,
 }
 
 /// A payment recorded on a document that a bank line may be: money in on an invoice, money out on a credit note.
@@ -1566,8 +1593,11 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             s.doc
                 .payments
                 .iter()
-                // A marketplace's receipts are its payout's (`payout`); credit applied moves no money.
-                .filter(|p| p.applied_with.is_none() && p.deposit.is_none() && p.method != "marketplace")
+                // A marketplace's receipts are its payout's (`payout`); credit applied moves no money; a cheque of the
+                // register clears as one (`cheque`).
+                .filter(|p| {
+                    p.applied_with.is_none() && p.deposit.is_none() && p.method != "marketplace" && p.cheque.is_none()
+                })
                 .filter(|p| !reconciled.contains(&p.id))
                 .filter_map(move |p| {
                     let account = ledger::payment_account(p).to_string();
@@ -1595,17 +1625,20 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
             Some((t.id, a.ledger_code.clone(), a.name.clone(), round2(t.data.amount * a.rate()), t.date))
         })
         .collect();
-    let mut book = Book { invoices, expenses, claims, payouts, batches, receipts, legs };
+    let cheques = crate::cheques::open_for_bank(st, ctx).await?;
+    let mut book = Book { invoices, expenses, claims, payouts, batches, receipts, legs, cheques };
     // Only documents of the areas this member sees (`access.rs`): the bank area alone shows neither.
     if !ctx.reaches(Area::Sales, false) {
         book.invoices.clear();
         book.payouts.clear(); // marketplace settlements are sales
         book.receipts.clear();
+        book.cheques.retain(|c| !c.incoming);
     }
     if !ctx.reaches(Area::Purchases, false) {
         book.expenses.clear();
         book.claims.clear();
         book.batches.clear();
+        book.cheques.retain(|c| c.incoming);
     }
     Ok(book)
 }
@@ -1788,6 +1821,28 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
             out.push(c);
         }
     }
+    // A cheque of the register the bank paid (B085): its exact amount, the right way, never before its date (Decree-Law
+    // 50/2022 Art. 648); its number in the bank's text decides (a deposit slip or a cheque debit carries it).
+    for c in book.cheques.iter().filter(|c| c.currency == currency && c.incoming == (d.amount > Decimal::ZERO)) {
+        if c.amount != d.amount.abs() || date < c.cheque_date {
+            continue;
+        }
+        let (mut score, mut reasons) = (50i32, vec!["amount"]);
+        if has_number(&c.number) {
+            score += 40;
+            reasons.push("number");
+        }
+        if has_name(&c.party) {
+            score += 20;
+            reasons.push("name");
+        }
+        if (date - c.cheque_date).whole_days() <= 7 {
+            score += 10;
+            reasons.push("date");
+        }
+        let detail = format!("{} · {}", c.party, c.cheque_date);
+        out.push(candidate("cheque", c.id, format!("Cheque {}", c.number), detail, c.amount, score, reasons));
+    }
     // The other leg of a transfer between own accounts (a payment provider's payout leaving its clearing account):
     // the same AED the other way within 5 days, as the ledger pairs them (`build_postings`).
     let aed = d.amount; // shortcut: legs compare in the line's own currency, exact for AED accounts (payouts).
@@ -1907,7 +1962,9 @@ fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
 /// reference in the bank text, and no other such number in the text.
 fn auto_pick(cands: &[Candidate]) -> Option<&Candidate> {
     let top = cands.first().filter(|c| {
-        ["invoice", "payment"].contains(&c.kind) && c.reasons.contains(&"amount") && c.reasons.contains(&"number")
+        ["invoice", "payment", "cheque"].contains(&c.kind)
+            && c.reasons.contains(&"amount")
+            && c.reasons.contains(&"number")
     })?;
     (cands.iter().filter(|c| c.reasons.contains(&"number")).count() == 1).then_some(top)
 }
@@ -2043,6 +2100,10 @@ async fn receipt_link(
         return Err(AppError::field("links", "payment_not_matchable"));
     }
     let p = doc.doc.payments.iter().find(|p| p.id == pid && p.applied_with.is_none()).ok_or_else(invalid)?;
+    // A cheque of the register clears as the cheque (`cheque` links), so its status follows.
+    if p.cheque.is_some() {
+        return Err(AppError::field("links", "payment_not_matchable"));
+    }
     if p.deposit.is_some() || reconciled.contains(&pid) {
         return Err(AppError::conflict("already_reconciled", "This payment is already reconciled with a bank line"));
     }
@@ -2103,6 +2164,12 @@ async fn apply_match(
         return match links.as_slice() {
             [l] => match_transfer(st, ctx, t, a, l.id).await,
             _ => Err(AppError::field("links", "transfer_only")),
+        };
+    }
+    if links.iter().any(|l| l.kind == "cheque") {
+        return match links.as_slice() {
+            [l] => match_cheque(st, ctx, t, a, l.id, by).await,
+            _ => Err(AppError::field("links", "cheque_only")),
         };
     }
     let lease = lock_line(st, t).await?;
@@ -2431,6 +2498,9 @@ async fn record_links(
             by: Some(t.id),
             // In the account's own foreign currency the bill is paid at the account's rate (B063).
             rate: (a.currency != AED).then(|| a.rate()),
+            cheque: None,
+            cleared: None,
+            voucher: None,
         };
         let pid = payment.id;
         let mut tx = ctx.begin(&st.db).await?;
@@ -2569,6 +2639,9 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
     }
     for l in links.iter().filter(|l| l.kind == "payment") {
         reconcile_payment(st, ctx, l, None).await?;
+    }
+    for l in links.iter().filter(|l| l.kind == "cheque") {
+        crate::cheques::unclear(st, ctx, l.id, line).await?;
     }
     for l in links {
         match (l.kind.as_str(), l.employee_id) {
@@ -2733,6 +2806,41 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
         return Err(e);
     }
     Ok(())
+}
+
+/// A cheque of the register the bank paid (`cheque`, B085): a deposit of a received cheque or the debit of an issued
+/// one, for what it holds on its documents, on or after its date. The cheque's documents and the line are written in
+/// one transaction; the line's undo takes the clearing back (`cheques::unclear`).
+async fn match_cheque(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    id: Uuid,
+    by: Option<&str>,
+) -> AppResult<()> {
+    require_open(t)?;
+    if a.card() || a.clearing() {
+        return Err(AppError::field("links", "payment_not_matchable"));
+    }
+    let lease = lock_line(st, t).await?;
+    let done = async {
+        let mut tx = ctx.begin(&st.db).await?;
+        let account = (t.account_id, a.ledger_code.as_str(), a.currency.as_str());
+        let (label, touched) =
+            crate::cheques::clear_by_line(st, &mut tx, ctx, id, t.id, account, t.date, t.data.amount).await?;
+        t.data.links =
+            vec![Link { kind: "cheque".into(), id, amount: t.data.amount.abs(), label, ..Default::default() }];
+        t.data.by = by.map(str::to_string);
+        save_line(&mut tx, ctx, t, "unmatched").await?;
+        tx.commit().await?;
+        touched.finish(st, ctx).await;
+        ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": 1, "by": by })).await;
+        Ok(())
+    }
+    .await;
+    lease.release().await;
+    done
 }
 
 /// A payroll run's WPS transfer (`payroll_run`, money out: exactly the run's net pay in AED), or one employee's
@@ -3146,6 +3254,7 @@ fn consume(book: &mut Book, pick: &Candidate, amount: Decimal) {
         let used: Vec<Uuid> = pick.links_in().iter().filter_map(|l| l.payment_id).collect();
         book.receipts.retain(|r| !used.contains(&r.payment));
         book.legs.retain(|l| l.0 != pick.id);
+        book.cheques.retain(|c| c.id != pick.id);
     }
 }
 
@@ -3679,6 +3788,7 @@ mod tests {
             }],
             receipts: Vec::new(),
             legs: Vec::new(),
+            cheques: Vec::new(),
         }
     }
 

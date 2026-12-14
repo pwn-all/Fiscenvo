@@ -153,6 +153,8 @@ export type CompanyProfile = {
 	payment_terms_days: number;
 	bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string };
 	invoice_footer?: string;
+	/** Print the total in words (English and Arabic) on invoices, notes, quotes and orders (docs/SALES.md). */
+	amount_in_words?: boolean;
 	brand_color?: string;
 	/** Tax agency (TAN) and tax agent (TAAN) filing for the company: the head of the FTA Audit File. */
 	tax_agency_name?: string;
@@ -271,7 +273,20 @@ export type Line = {
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
-export type Payment = { id: string; date: string; amount: string; method: string; reference?: string; online?: boolean; provider?: string | null; applied_with?: string | null };
+export type Payment = {
+	id: string;
+	date: string;
+	amount: string;
+	method: string;
+	reference?: string;
+	online?: boolean;
+	provider?: string | null;
+	applied_with?: string | null;
+	/** The cheque of the register this payment is (or returns, when negative): changed there (docs/BANK.md "Cheques"). */
+	cheque?: string | null;
+	/** Its receipt (or refund's payment) voucher number, given when first printed (docs/SALES.md "Vouchers"). */
+	voucher?: string | null;
+};
 
 /** A refund of an online payment through its provider, kept on the invoice that holds the payment (docs/API.md). */
 export type OnlineRefund = {
@@ -306,6 +321,8 @@ export type Totals = {
 	margin_vat: string;
 	margin_vat_aed?: string;
 	lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
+	/** The total in words, English and Arabic (printed when the company asks: `CompanyProfile.amount_in_words`). */
+	words?: { en: string; ar: string };
 };
 
 export type EinvoiceStatus = 'not_sent' | 'queued' | 'submitted' | 'accepted' | 'rejected' | 'failed';
@@ -637,6 +654,10 @@ export type BillPayment = {
 	applied_with?: string | null;
 	/** The bank line or payment batch that recorded it. */
 	by?: string | null;
+	/** The cheque of the register this payment is (or returns, when negative); cleared when the bank paid it. */
+	cheque?: string | null;
+	cleared?: { line: string; account: string; date: string } | null;
+	voucher?: string | null;
 };
 
 export type ExpenseInput = {

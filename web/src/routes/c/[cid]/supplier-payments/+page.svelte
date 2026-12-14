@@ -48,16 +48,18 @@
 	// --- New batch -----------------------------------------------------------------------------------------
 	let open = $state(false);
 	let step = $state(1);
-	let form = $state({ account_id: '', execution_date: today(), due_by: today(), note: '' });
+	let form = $state({ account_id: '', execution_date: today(), due_by: today(), note: '', method: 'transfer' });
 	let bills = $state<Bill[] | null>(null);
 	let profiles = $state<Supplier[]>([]);
 	let accountReady = $state(true);
+	// A bill a batch can take: with the supplier's bank details for a transfer file, its profile for a cheque.
+	const usable = (b: Bill) => (form.method === 'cheque' ? !!b.cheque_ready : b.ready);
 	let picked = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
 	function start() {
-		form = { account_id: accounts[0]?.id ?? '', execution_date: today(), due_by: plusDays(14), note: '' };
+		form = { account_id: accounts[0]?.id ?? '', execution_date: today(), due_by: plusDays(14), note: '', method: 'transfer' };
 		step = 1;
 		bills = null;
 		picked = [];
@@ -111,7 +113,7 @@
 		busy = true;
 		errors = {};
 		try {
-			const b = await post<Batch>(base, { account_id: form.account_id, execution_date: form.execution_date, expense_ids: picked, note: form.note.trim() || undefined });
+			const b = await post<Batch>(base, { account_id: form.account_id, execution_date: form.execution_date, expense_ids: picked, note: form.note.trim() || undefined, method: form.method });
 			toast(t('spay.created', { number: b.number }));
 			open = false;
 			await goto(`/c/${cid}/supplier-payments/${b.id}`);
@@ -259,6 +261,16 @@
 					error={errors.account_id}
 					onchange={() => ((bills = null), (picked = []))}
 				/>
+				<Picker
+					id="pb-method"
+					label={t('chq.batch_method')}
+					bind:value={form.method}
+					options={[
+						{ value: 'transfer', label: t('chq.batch_transfer'), hint: t('chq.batch_transfer_hint') },
+						{ value: 'cheque', label: t('chq.batch_cheque'), hint: t('chq.batch_cheque_hint') }
+					]}
+					onchange={() => (picked = [])}
+				/>
 				<div class="grid c2">
 					<Field id="pb-date" label={t('spay.execution')} type="date" bind:value={form.execution_date} hint={t('spay.execution_hint')} error={errors.execution_date} />
 					<Field id="pb-due" label={t('spay.due_by')} type="date" bind:value={form.due_by} onblur={() => (bills = null)} />
@@ -269,12 +281,12 @@
 			{#if !bills}
 				<div class="skeleton" style="height: 160px"></div>
 			{:else}
-				{#if !accountReady}<div class="alert danger" role="alert">{t('spay.no_iban_account')}</div>{/if}
+				{#if !accountReady && form.method !== 'cheque'}<div class="alert danger" role="alert">{t('spay.no_iban_account')}</div>{/if}
 				{#if !bills.length}
 					<p class="muted">{t('spay.no_bills')}</p>
 				{:else}
 					<div class="row between">
-						<button class="btn sm ghost" onclick={() => (picked = bills!.filter((b) => b.ready).map((b) => b.id))}>{t('spay.select_all')}</button>
+						<button class="btn sm ghost" onclick={() => (picked = bills!.filter(usable).map((b) => b.id))}>{t('spay.select_all')}</button>
 						<span class="small strong num">{t('spay.selected', { n: picked.length, amount: money(total, account?.currency ?? 'AED') })}</span>
 					</div>
 					<ul class="list bills">
@@ -282,8 +294,8 @@
 							{@const payee = payeeOf(profiles, b)}
 							{@const choose = !b.batch && !b.iban && !payee.linked && (payee.fits.length > 0 || payee.dangling)}
 							<li>
-								<label class="list-item pick" class:off={!b.ready}>
-									<input type="checkbox" checked={picked.includes(b.id)} disabled={!b.ready} onchange={() => toggle(b.id)} />
+								<label class="list-item pick" class:off={!usable(b)}>
+									<input type="checkbox" checked={picked.includes(b.id)} disabled={!usable(b)} onchange={() => toggle(b.id)} />
 									<span class="grow stack tight">
 										<span class="strong">{b.supplier_name}</span>
 										<span class="small muted">
@@ -291,7 +303,7 @@
 										</span>
 										{#if b.batch}
 											<span class="small"><span class="badge {tone(b.state)}">{t('spay.in_batch', { number: b.batch.number })}</span></span>
-										{:else if !b.iban}
+										{:else if !b.iban && form.method !== 'cheque'}
 											<span class="small">
 												<span class="badge warn">{t('spay.bill_no_iban')}</span>
 												{#if payee.linked}<a href="/c/{cid}/suppliers/{b.supplier_id}">{t('spay.add_bank')}</a>{:else if !choose || (isAdmin() && !payee.fits.length)}<a href="/c/{cid}/suppliers">{t('spay.add_bank')}</a>{/if}
@@ -311,7 +323,7 @@
 				{#if errors.expense_ids}<p class="small error-text">{tc('v', errors.expense_ids)}</p>{/if}
 				<div class="row between">
 					<button class="btn" onclick={() => go(1)}>{t('common.back')}</button>
-					<button class="btn primary" onclick={() => go(3)} disabled={!picked.length || !accountReady}>{t('common.next')}</button>
+					<button class="btn primary" onclick={() => go(3)} disabled={!picked.length || (!accountReady && form.method !== 'cheque')}>{t('common.next')}</button>
 				</div>
 			{/if}
 		{:else}

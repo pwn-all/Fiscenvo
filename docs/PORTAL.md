@@ -11,7 +11,9 @@ One private link per customer. The customer opens it without an account and sees
   the goods), each with a PDF ([SALES-ORDERS.md](SALES-ORDERS.md)); deposit invoices are labelled
   *Advance payment*;
 - a **statement of account** for any period: opening balance, each invoice, credit note, payment and
-  refund with a running balance, and the closing balance, per currency; printable;
+  refund (a cheque received, and a cheque returned unpaid, are named so) with a running balance, and the closing
+  balance, per currency; printable;
+- the **receipt vouchers** issued for their payments, each with its PDF ([SALES.md](SALES.md#vouchers));
 - the company's name, logo and brand colour, the time the page was last updated and how to contact the
   company.
 
@@ -149,7 +151,9 @@ The decrypted snapshot:
                status: "paid" | "partial" | "unpaid"; overdue: boolean; pay_url: string | null }[];
   quotes: { id; number; status: "sent" | "accepted" | "declined" | "expired" | "converted"; issue_date;
             valid_until; currency; total; version }[];
-  statement: { date; kind: "invoice" | "credit_note" | "payment" | "refund"; number; currency; amount }[] }
+  statement: { date; kind: "invoice" | "credit_note" | "payment" | "refund" | "write_off" | "cheque" | "cheque_returned";
+               number; currency; amount }[];
+  receipts: { id; number; kind: "receipt"; date; currency; amount; documents }[] }
 ```
 
 `POST /api/companies/:cid/automation/run` reports `portal: { answers, refreshed }`.

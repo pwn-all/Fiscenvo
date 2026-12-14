@@ -55,13 +55,15 @@ pub const EVENTS: &[(&str, &[&str])] = &[
     ("timesheet", &["approved"]),
     ("applicant", &["stage_changed"]),
     ("file", &["created", "updated", "field_changed", "request_fulfilled", "daily", "weekly"]),
+    // Cheques of the register (docs/BANK.md "Cheques"): `maturing` within `days` of their date, `bounced`.
+    ("cheque", &["maturing", "bounced"]),
 ];
 /// Events found by date in `automate` rather than queued by a change.
 const SCHEDULED: &[&str] =
-    &["daily", "weekly", "overdue", "below_reorder", "invoice_due", "batch_expiring", "document_expiring"];
+    &["daily", "weekly", "overdue", "below_reorder", "invoice_due", "batch_expiring", "document_expiring", "maturing"];
 /// Scheduled events that run once per record (within the 90 days the run log is kept); the other conditions
 /// (below reorder, a batch or an employee document expiring) at most weekly per record.
-const ONCE: &[&str] = &["overdue", "invoice_due"];
+const ONCE: &[&str] = &["overdue", "invoice_due", "maturing"];
 const OPS: &[&str] = &["eq", "ne", "contains", "gt", "lt", "empty", "not_empty"];
 /// Objects whose records have a customer (an email "to the customer", a task on the customer).
 const WITH_CUSTOMER: &[&str] = &["customer", "invoice", "quote", "sales_order", "delivery_note", "project", "deal"];
@@ -382,10 +384,16 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef) -> AppResul
     if d.field.as_deref().is_some_and(|k| field_def(k).is_none()) {
         e.add("field", "invalid");
     }
-    // overdue: days past the due date; invoice_due: days before the VAT invoice deadline (at most its 14).
-    d.days = d.days.filter(|_| ["overdue", "invoice_due"].contains(&d.event.as_str()));
-    let range = if d.event == "invoice_due" { 0..=orders::INVOICE_DAYS as u32 } else { 1..=365 };
-    if ["overdue", "invoice_due"].contains(&d.event.as_str()) && !d.days.is_some_and(|n| range.contains(&n)) {
+    // overdue: days past the due date; invoice_due: days before the VAT invoice deadline (at most its 14); maturing:
+    // days before a cheque's date (at most 90).
+    let with_days = ["overdue", "invoice_due", "maturing"];
+    d.days = d.days.filter(|_| with_days.contains(&d.event.as_str()));
+    let range = match d.event.as_str() {
+        "invoice_due" => 0..=orders::INVOICE_DAYS as u32,
+        "maturing" => 0..=90,
+        _ => 1..=365,
+    };
+    if with_days.contains(&d.event.as_str()) && !d.days.is_some_and(|n| range.contains(&n)) {
         e.add("days", "out_of_range");
     }
     d.weekday = d.weekday.filter(|_| d.event == "weekly");
@@ -770,6 +778,14 @@ fn applies(def: &RuleDef, event: &str, r: &Value, due: &BTreeSet<Uuid>) -> bool 
         "overdue" => r["days_overdue"].as_i64().unwrap_or(0) >= i64::from(def.days.unwrap_or(1)),
         // A delivery's VAT invoice deadline (Decree-Law Art. 67(1)) is `days` or fewer away, or passed.
         "invoice_due" => r["days_to_deadline"].as_i64().is_some_and(|d| d <= i64::from(def.days.unwrap_or(0))),
+        // A cheque still held or outstanding `days` or fewer before its date (or past it).
+        "maturing" => {
+            ["in_hand", "issued"].contains(&r["status"].as_str().unwrap_or_default())
+                && r["cheque_date"]
+                    .as_str()
+                    .and_then(crate::validate::parse_date)
+                    .is_some_and(|d| (d - crate::invoices::today()).whole_days() <= i64::from(def.days.unwrap_or(7)))
+        }
         _ => due.contains(&record_id(r)),
     }
 }

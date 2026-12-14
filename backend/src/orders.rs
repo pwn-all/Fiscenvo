@@ -1283,7 +1283,7 @@ fn order_doc_json(o: &Order, b: &Book) -> Value {
     if o.doc.customer.is_none() {
         obj.insert("customer".into(), json!(o.customer(&b.customers)));
     }
-    obj.insert("totals".into(), json!(o.totals()));
+    obj.insert("totals".into(), crate::words::with_words(json!(o.totals()), &o.doc.input.currency));
     obj.insert("payments".into(), json!([]));
     obj.insert("einvoice".into(), json!({ "status": "not_sent" }));
     obj.insert("delivered".into(), json!(delivered));

@@ -30,6 +30,7 @@ To get the details, the receiver calls the [HTTP API](API.md) with an [API token
 | ----- | ------ |
 | `invoice.issued`, `credit_note.issued` | `object`, `id`, `number`, `status: "issued"` |
 | `payment.recorded`, `payment.deleted` | `object` (`invoice` or `credit_note`), `id`, `number`, `status` (`paid`, `partial`, `unpaid`), `payment_id` |
+| `cheque.bounced` | `id` (the cheque), `direction` (`in` received, `out` issued), `status` ([BANK.md](BANK.md#cheques)) |
 | `invoice.paid`, `invoice.partially_paid` | as `payment.recorded`, sent with it for invoices |
 | `quote.created` | `object: "quote"`, `id`, `number`, `status: "draft"` |
 | `quote.converted` | `object: "quote"`, `id`, `number`, `status: "converted"`, `invoice_id` (or `sales_order_id`) |

@@ -49,6 +49,8 @@
 	</fieldset>
 
 	<Field id="co-invoice_footer" label={t('f.invoice_footer')} type="textarea" bind:value={profile.invoice_footer} optional maxlength={500} />
+	<label class="row small"><input type="checkbox" bind:checked={profile.amount_in_words} />{t('vch.amount_in_words')}</label>
+	<p class="hint">{t('vch.amount_in_words_hint')}</p>
 </div>
 
 <style>

@@ -182,6 +182,27 @@
 						</ul>
 					</section>
 				{/if}
+				{#if p.receipts?.length}
+					<h3 class="receipts-title">{t('vch.receipts')}</h3>
+					<section class="card flush">
+						<ul class="list">
+							{#each p.receipts as r (r.id)}
+								<li class="list-item doc">
+									<span class="grow stack tight">
+										<span class="strong mono">{r.number}</span>
+										<span class="small muted">{date(r.date)} · {r.documents}</span>
+									</span>
+									<span class="num strong amounts">{money(r.amount, r.currency)}</span>
+									<span class="row actions">
+										<button class="btn sm" onclick={() => download(r.id, r.number)} disabled={busy === r.id} aria-label={t('portal.pdf_of', { number: r.number })}>
+											<Icon name="download" size={16} />PDF
+										</button>
+									</span>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
 			{:else if tab === 'quotes'}
 				{#if !p.quotes.length}
 					<section class="card empty"><p>{t('portal.no_quotes')}</p></section>
@@ -323,6 +344,9 @@
 </div>
 
 <style>
+	.receipts-title {
+		margin-block: var(--s3) var(--s1);
+	}
 	.portal {
 		min-height: 100dvh;
 		display: flex;

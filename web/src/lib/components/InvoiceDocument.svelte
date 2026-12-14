@@ -262,6 +262,15 @@
 		</dl>
 	</section>
 
+	<!-- The total in words, as the PDF prints it (docs/SALES.md "Amount in words"). -->
+	{#if seller.amount_in_words && invoice.totals.words}
+		<section class="words">
+			<div class="cap">{@render L('p.in_words')}</div>
+			<p class="strong">{invoice.totals.words.en}</p>
+			<p class="strong ar" dir="rtl">{invoice.totals.words.ar}</p>
+		</section>
+	{/if}
+
 	<footer class="foot">
 		{#if seller.invoice_footer && !selfBilled}<p class="pre">{seller.invoice_footer}</p>{/if}
 		{#if invoice.uuid}<p class="mono small muted">UUID {invoice.uuid}</p>{/if}
@@ -269,6 +278,15 @@
 </article>
 
 <style>
+	.words {
+		margin-top: 12px;
+	}
+	.words p {
+		margin: 2px 0;
+	}
+	.words .ar {
+		text-align: right;
+	}
 	.deliver {
 		margin-top: 10px;
 	}

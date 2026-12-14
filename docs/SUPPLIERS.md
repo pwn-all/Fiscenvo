@@ -209,6 +209,10 @@ wait for an update.
 
 ## Paying suppliers
 
+A batch can also pay **by cheque** (`method: "cheque"`, [BANK.md](BANK.md#printing-cheques)): no IBANs, one cheque per
+supplier profile for its bills, issued when the batch is marked sent (the batch is then paid; the cheques clear by
+their own bank lines) and printed from Bank → Cheques.
+
 Purchases → **Supplier payments**. A **bill** is an approved purchase to pay later that is still owed
 ([PURCHASING.md](PURCHASING.md#bills-and-payments)): entered with a due date (or *pay later*, due on the supplier's
 payment terms), billed from a purchase order, or an open bill brought over from another app
@@ -397,7 +401,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note? }` (bills; the suppliers' open credit notes are added) | `201 Batch` with `items`; `422 expense_ids.N: no_iban \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |

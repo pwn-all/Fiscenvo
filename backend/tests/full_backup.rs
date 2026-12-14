@@ -525,6 +525,13 @@ async fn full_backup_round_trip() {
         Some(json!({ "content": CSV, "format": null, "filename": "statement" })),
     )
     .await;
+    // A cheque book and a post-dated cheque settling the open invoice (docs/BANK.md "Cheques"): its payment on the
+    // invoice names the cheque, the cheque names the invoice; both come back under their new ids.
+    let book = json!({ "account_id": acc, "first": "000300", "last": "000349" });
+    ceo.ok("POST", &format!("{bank}/cheque-books"), Some(book)).await;
+    let pdc = json!({ "direction": "in", "number": "004001", "bank": "FAB", "party": "Gone Trading LLC", "amount": "1050",
+                      "date": "2026-12-06", "cheque_date": "2027-01-15", "links": [{ "id": g }] });
+    ceo.ok("POST", &put("cheques"), Some(pdc)).await;
 
     let ravi = ceo
         .ok(
@@ -955,6 +962,13 @@ async fn full_backup_round_trip() {
         bytes(&ceo, &format!("{base}/files/{}/content", file["id"].as_str().unwrap())).await.1,
         "files byte for byte"
     );
+    let cheques = ceo.ok("GET", &format!("{target}/cheques"), None).await;
+    let pdc = &cheques["items"][0];
+    let linked = pdc["links"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(linked, g, "the cheque names the restored invoice");
+    let restored = ceo.ok("GET", &format!("{target}/invoices/{linked}"), None).await;
+    assert!(restored["payments"].as_array().unwrap().iter().any(|p| p["cheque"] == pdc["id"]), "{restored}");
+    assert_eq!(ceo.ok("GET", &format!("{target}/bank/cheque-books"), None).await["items"][0]["next"], "000300");
     // Numbering continues after the restored documents.
     let next = ceo.ok("POST", &format!("{target}/invoices"), Some(invoice_for(&ceo, &target).await)).await;
     let next = ceo.ok("POST", &format!("{target}/invoices/{}/issue", next["id"].as_str().unwrap()), None).await;

@@ -113,7 +113,7 @@
 					{/if}
 					{#if is('approved')}
 						<button class="btn primary" onclick={() => act('sent', () => post<Batch>(`${base}/mark-sent`), 'spay.sent_toast')} disabled={!!busy}>
-							<Icon name="check" size={18} />{t('spay.mark_sent')}
+							<Icon name="check" size={18} />{batch.method === 'cheque' ? t('chq.batch_issue') : t('spay.mark_sent')}
 						</button>
 					{/if}
 					{#if is('sent', 'paid')}
@@ -134,13 +134,20 @@
 						{#if !batch.can_approve}<br />{t('spay.own_batch_hint')}{/if}
 					</div>
 				{/if}
-				<h2>{t('spay.file')}</h2>
-				<p class="small muted">{t('spay.file_hint')}</p>
-				<div class="row wrap">
-					<button class="btn" onclick={() => download('pain001')} disabled={!is('approved', 'sent', 'paid') || !!busy}><Icon name="download" size={18} />{t('spay.download_pain')}</button>
-					<button class="btn" onclick={() => download('csv')} disabled={!is('approved', 'sent', 'paid') || !!busy}><Icon name="download" size={18} />{t('spay.download_csv')}</button>
-				</div>
-				{#if is('sent')}<p class="small muted">{t('spay.reconcile_hint')}</p>{/if}
+				{#if batch.method === 'cheque'}
+					<!-- Paid by cheque (docs/BANK.md "Cheques"): marking it sent issues a cheque per supplier, printed from Bank → Cheques. -->
+					<h2>{t('chq.batch_cheque')}</h2>
+					<p class="small muted">{is('paid') ? t('chq.batch_issued', { n: batch.cheques?.length ?? 0 }) : t('chq.batch_cheque_hint')}</p>
+					{#if is('paid')}<a class="btn" href="/c/{cid}/bank?view=cheques"><Icon name="printer" size={18} />{t('chq.open_register')}</a>{/if}
+				{:else}
+					<h2>{t('spay.file')}</h2>
+					<p class="small muted">{t('spay.file_hint')}</p>
+					<div class="row wrap">
+						<button class="btn" onclick={() => download('pain001')} disabled={!is('approved', 'sent', 'paid') || !!busy}><Icon name="download" size={18} />{t('spay.download_pain')}</button>
+						<button class="btn" onclick={() => download('csv')} disabled={!is('approved', 'sent', 'paid') || !!busy}><Icon name="download" size={18} />{t('spay.download_csv')}</button>
+					</div>
+					{#if is('sent')}<p class="small muted">{t('spay.reconcile_hint')}</p>{/if}
+				{/if}
 			</section>
 			<section class="card stack tight small">
 				<span>{t('spay.made_by', { name: batch.created_by_name })} · {dateTime(batch.created_at)}</span>
@@ -157,7 +164,7 @@
 					<li class="list-item transfer">
 						<span class="grow stack tight">
 							<span class="strong">{tr.first.supplier_name}</span>
-							<span class="small muted mono" dir="ltr">{tr.first.iban}{tr.first.bic ? ` · ${tr.first.bic}` : ''}</span>
+							{#if tr.first.iban}<span class="small muted mono" dir="ltr">{tr.first.iban}{tr.first.bic ? ` · ${tr.first.bic}` : ''}</span>{/if}
 							<span class="small muted">{t('spay.reference')}: <span class="mono">{tr.ref}</span></span>
 							<span class="small">
 								{#each tr.items as i (i.expense_id)}

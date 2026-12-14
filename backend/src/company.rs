@@ -401,6 +401,9 @@ pub struct CompanyProfile {
     /// the FTA's list names it; `None`: the mainland (docs/TAX-FILING.md "Designated zones").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub designated_zone: Option<String>,
+    /// Print the total in words (English and Arabic) on invoices, credit and debit notes, quotes and orders (B086).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub amount_in_words: bool,
 }
 
 impl Default for CompanyProfile {
@@ -437,6 +440,7 @@ impl Default for CompanyProfile {
             taan: None,
             vat_group: false,
             designated_zone: None,
+            amount_in_words: false,
         }
     }
 }
