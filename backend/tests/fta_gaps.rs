@@ -1936,6 +1936,14 @@ async fn voluntary_disclosures_from_the_filed_return() {
     let (status, err) = code(b.call("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit.clone())).await);
     assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("conflict")), "approve first");
     b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let later = format!("{base}/filings/vat/2026-07-01");
+    let draft = json!({"adjustments": {}, "corrections": [
+        {"period":"2026-01-01", "box":"1b", "amount":"240000", "vat":"12000", "note":"Invoices left out"}
+    ]});
+    b.ok("PUT", &later, Some(draft)).await;
+    let (status, err) = code(b.call("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit.clone())).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("already_corrected")));
+    b.ok("PUT", &later, Some(json!({"adjustments": {}, "corrections": []}))).await;
     let vd = b.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
     // Due 28 April 2026, disclosed 20 August: four months or part at 1%, 480.
     assert_eq!(
@@ -2064,6 +2072,29 @@ async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
         Some("out_of_range")
     );
 
+    let today = fiscenvo::filings::today().to_string();
+    let rows = json!([{"box":"taxable_income", "amount":"120000"}]);
+    let vd = b
+        .ok(
+            "POST",
+            &format!("{y25}/disclosures"),
+            Some(json!({
+                "rows":rows, "reason":"Income left out", "aware_on":today
+            })),
+        )
+        .await;
+    let path = format!("{base}/disclosures/{}", id(&vd));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = json!({"reference":"CT-VD-1", "submitted_on":today});
+    let (status, error) = code(b.call("POST", &format!("{path}/submit"), Some(submit.clone())).await);
+    assert_eq!((status, error.as_deref()), (StatusCode::CONFLICT, Some("already_corrected")));
+    b.ok("PUT", &y26, Some(json!({"ct_errors":[]}))).await;
+    b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+    assert_eq!(
+        refused(b.call("PUT", &y26, Some(err("120000"))).await, "ct_errors.0.period").1.as_deref(),
+        Some("already_disclosed")
+    );
+
     // Excise: a correction of January in February's return, in box 1 and the audit file; above 10,000 a disclosure.
     let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
                          "activities": ["importer"], "export_evidence": true });
@@ -2095,7 +2126,6 @@ async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
     }
     b.ok("POST", &format!("{jan}/approve"), None).await;
     b.ok("POST", &format!("{jan}/mark-filed"), Some(json!({ "reference": "EX-JAN", "filed_at": "2026-02-10" }))).await;
-    let today = fiscenvo::filings::today().to_string();
     let rows = json!([{ "box": "1", "amount": "4000", "vat": "2000", "note": "Import left out" }]);
     let vd = b
         .ok(
@@ -2107,7 +2137,15 @@ async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
     assert_eq!((vd["difference"].as_str(), vd["after"]["payable"].as_str()), (Some("2000.00"), Some("2000.00")));
     b.ok("POST", &format!("{base}/disclosures/{}/approve", id(&vd)), None).await;
     let submit = json!({ "reference": "EX-VD-1", "submitted_on": today });
-    b.ok("POST", &format!("{base}/disclosures/{}/submit", id(&vd)), Some(submit)).await;
+    let path = format!("{base}/disclosures/{}/submit", id(&vd));
+    let (status, error) = code(b.call("POST", &path, Some(submit.clone())).await);
+    assert_eq!((status, error.as_deref()), (StatusCode::CONFLICT, Some("already_corrected")));
+    b.ok("PUT", &feb, Some(json!({"corrections":[]}))).await;
+    b.ok("POST", &path, Some(submit)).await;
+    assert_eq!(
+        refused(b.call("PUT", &feb, Some(row("2000"))).await, "corrections.0.box").1.as_deref(),
+        Some("already_disclosed")
+    );
     let month = format!("{}-01", &today[..7]);
     let faf = b.ok("GET", &format!("{base}/faf/excise?from={month}&to={today}"), None).await;
     assert!(faf["content"].as_str().unwrap().contains("Voluntary disclosure EX-VD-1"), "{}", faf["summary"]);

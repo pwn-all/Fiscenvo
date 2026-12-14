@@ -151,6 +151,10 @@ async fn bad_debt_relief_follows_article_64() {
         (written["payment_status"].as_str(), written["totals"]["due"].as_str()),
         (Some("written_off"), Some("0.00"))
     );
+    let report = json!({"name":"Write-offs", "source":"invoices", "columns":["number","status"],
+        "filters":{"status":["written_off"]}});
+    let result = owner.ok("POST", &format!("{base}/custom-reports/preview"), Some(report)).await;
+    assert_eq!(result["rows"], json!([[written["number"], "written_off"]]));
     // No double relief: nothing is left to write off, and a credit note would relieve the same VAT again.
     let res = owner.call("POST", &off(&big), Some(w("2026-07-20", "2026-07-20"))).await;
     assert_eq!(field(&res, "amount").as_deref(), Some("out_of_range"));
@@ -354,6 +358,17 @@ async fn domestic_reverse_charge_needs_declarations() {
     let (_, csv) = owner.call("GET", &format!("{base}/export/customers.csv"), None).await;
     assert!(csv.as_str().unwrap().contains("DL8.48.8.1 2026-01-10; DL8.48.8.2 2026-01-20..2026-12-31"), "{csv}");
     assert_eq!(check(&q1, "domestic_reverse_charge_conditions").unwrap()["severity"], "error");
+    let path = format!("{base}/customers/{other}");
+    for (from, until, flagged) in
+        [("2026-03-02", "2026-03-31", true), ("2026-02-01", "2026-02-28", true), ("2026-02-01", "2026-03-01", false)]
+    {
+        let mut c = owner.ok("GET", &path, None).await;
+        c["trn_verified_on"] = json!("2026-02-28");
+        c["rc_declarations"] = json!([{"goods_types":["DL8.48.8.2"], "received_on":from, "valid_until":until}]);
+        owner.ok("PUT", &path, Some(c)).await;
+        let f = owner.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+        assert_eq!(check(&f, "domestic_reverse_charge_conditions").is_some(), flagged);
+    }
 }
 
 /// Executive Regulation Art. 30 as amended by Cabinet Decision 100/2024: a goods export leaves within 90 days of its

@@ -302,6 +302,12 @@ async fn locations_transfers_counts_reorder_and_valuation() {
     assert_eq!(billed["purchase_order"]["status"], "partially_billed");
     let sug = ceo.ok("GET", &format!("{stock}/reorder"), None).await["suggestions"].clone();
     assert_eq!((sug[0]["on_hand"].as_str(), sug[0]["on_order"].as_str()), (Some("25"), Some("38")), "{sug}");
+    // Billing the remaining quantity in advance leaves it on order until the goods actually arrive.
+    let rest = json!({ "date": "2026-11-20", "lines":[{"line":0,"quantity":"38"}] });
+    let billed = ceo.ok("POST", &format!("{po_url}/bill"), Some(rest)).await;
+    assert_eq!(billed["purchase_order"]["status"], "billed");
+    let sug = ceo.ok("GET", &format!("{stock}/reorder"), None).await["suggestions"].clone();
+    assert_eq!(sug[0]["on_order"], "38");
     ceo.ok("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-20" }))).await;
     let item = ceo.ok("GET", &item_url, None).await;
     assert_eq!(item["stock"]["locations"][&shop], "63", "received where the order said");

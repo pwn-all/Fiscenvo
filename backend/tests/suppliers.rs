@@ -123,6 +123,53 @@ async fn suppliers_portal_and_payments() {
     adm.register("Omar", &adm_email, pw).await;
     verify_email(&mut adm, &inbox, &adm_email).await;
     adm.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    // A supplier check ending within 30 days (FTA Decision 13/2026 Art. 5(1)): a bell notice and one email.
+    let notices = format!("{base}/notifications?notices=true");
+    let due =
+        |v: &Value| v["notices"].as_array().unwrap().iter().filter(|n| n["code"] == "supplier_check_expiring").count();
+    let check = |offset: i64, complete: bool| {
+        json!({"performed_on":day(offset), "person":"legal", "incorporation":complete,
+            "identity_document":true, "premises":"visit", "premises_fit":true})
+    };
+    let address = profile["address"].clone();
+    let renewed =
+        ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Renewed", "address":address}))).await;
+    let renewed = format!("{base}/suppliers/{}/checks", renewed["id"].as_str().unwrap());
+    // Expired, incomplete, or replaced by a later complete check (valid 64 more days): nothing to remind of.
+    for (offset, complete) in [(-370, true), (-340, false), (-300, true), (-340, true)] {
+        ceo.ok("POST", &renewed, Some(check(offset, complete))).await;
+        assert_eq!(due(&adm.ok("GET", &notices, None).await), 0, "{offset} {complete}");
+    }
+    let s = ceo
+        .ok("POST", &format!("{base}/suppliers"), Some(json!({"name":"Check Trading", "address":profile["address"]})))
+        .await;
+    let supplier = s["id"].as_str().unwrap();
+    ceo.ok("POST", &format!("{base}/suppliers/{supplier}/checks"), Some(check(-340, true))).await;
+    assert_eq!(due(&adm.ok("GET", &notices, None).await), 1);
+    for count in [1, 0] {
+        assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["supplier_check_reminders"], count);
+    }
+    assert_eq!(due(&ceo.ok("GET", &notices, None).await), 1);
+    let supplier_link = format!("/c/{cid}/suppliers/{supplier}");
+    for email in [&ceo_email, &adm_email] {
+        let delivered = || {
+            inbox
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.contains(email) && common::decode_mail(m).contains(&supplier_link))
+                .count()
+        };
+        for _ in 0..100 {
+            if delivered() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(delivered(), 1);
+    }
+    ceo.ok("DELETE", &format!("{base}/suppliers/{supplier}"), None).await;
+    assert_eq!(due(&ceo.ok("GET", &notices, None).await), 0);
     // Automation rules hear of acknowledged orders and of approved or sent payment batches, each once.
     let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].clone();
     let mut rules = Vec::new();

@@ -433,3 +433,54 @@ async fn redate(u: &mut User, base: &str, id: &str, date: &str) {
     doc["issue_date"] = json!(date);
     u.put(&format!("{base}/invoices/{id}"), doc).await;
 }
+
+/// B037: an asset handed over on the last day of the quarter, invoiced the next day (VAT Law Art. 25).
+#[tokio::test]
+async fn asset_sale_across_vat_periods() {
+    let Some(mut co) = Co::start("Huda", profile("Falcon Services LLC", "Falcon", "100123456700003")).await else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({"vat_period_months":3, "vat_first_period_start":"2026-01-01","ct_year_end_month":12}),
+    )
+    .await;
+    let buyer = u
+        .post(
+            &p("customers"),
+            json!({"kind":"business","name":"Logistics","legal_name":"Logistics LLC", "trn":TRN_LOGISTICS,
+        "address":{"street":"Khalifa St","city":"Dubai","emirate":"DXB","country":"AE"}}),
+        )
+        .await;
+    let assets = p("ledger/fixed-assets");
+    let van = u.post(&assets,json!({"name":"Van", "acquired":"2026-01-01","cost":"60000","residual":"60000","useful_life_months":60,"paid_from":"1010"})).await;
+    let mut sale = invoice(
+        &buyer,
+        "2026-07-01",
+        "AED",
+        json!([{"asset_id":van["id"],"description":"Van","item_type":"G","hs_code":"870421",
+        "unit_code":"H87","quantity":"1","unit_price":"65000","tax_category":"S"}]),
+    );
+    sale["supply_date"] = json!("2026-06-30");
+    let issued = issue(u, &base, sale).await;
+    assert_eq!(issued["booked_on_supply"], true);
+    let disposed = &u.get(&assets).await[0];
+    assert_eq!(disposed["disposed"], "2026-06-30");
+    assert_eq!(disposed["sale"]["invoice_id"], issued["id"]);
+    assert_eq!(d(&disposed["proceeds"]), dec("65000"));
+    let before = tb(u, &base, "2026-06-29").await;
+    assert_eq!((before.get("4100"), before.get("1500")), (Decimal::ZERO, dec("60000")));
+    for (from, to, vat) in [("2026-04-01", "2026-06-30", "3250"), ("2026-07-01", "2026-09-30", "0")] {
+        let t = check_books(u, &base, to, to, Expect::default()).await;
+        assert_eq!(t.get("4100"), dec("-5000"));
+        assert_eq!(t.get("1100"), dec("68250"));
+        assert_eq!(t.get("1150"), Decimal::ZERO);
+        // The register's disposal on the date of supply takes the van out of the books then.
+        assert_eq!((t.get("1500"), t.get("1590")), (Decimal::ZERO, Decimal::ZERO));
+        let f = check_vat(u, &base, from, to, to).await;
+        assert_eq!(vat_box(&f, "12").1, dec(vat));
+    }
+}

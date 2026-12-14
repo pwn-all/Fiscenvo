@@ -466,6 +466,8 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
     )
     .await;
     ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({"enabled":true,"invoices":{"enabled":true}})))
+        .await;
     let acc_email = format!("acc-{run}@fees.ae");
     let invite =
         ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": acc_email, "role": "accountant" }))).await;
@@ -480,6 +482,14 @@ async fn marketplace_fees_skip_approvals_and_credits_mirror_recovery() {
                 "rows": [{ "date": date, "kind": "fee", "amount": fee }, { "date": date, "kind": "fee_vat", "amount": vat }],
                 "payouts": [] })
     };
+
+    let sales = json!({"marketplace":"noon", "reference":"SALE-1", "rows":[
+        {"date":"2027-06-01", "order":"N-1", "kind":"sale", "amount":"105.00"}], "payouts":[]});
+    let sale = acc.ok("POST", &format!("{mk}/import"), Some(sales)).await;
+    let invoice = docs(&sale["settlement"], "invoice")[0]["id"].as_str().unwrap();
+    let issued = acc.ok("GET", &format!("{base}/invoices/{invoice}"), None).await;
+    assert_eq!(issued["status"], "issued");
+    assert!(issued["approval"].is_null());
 
     // An accountant's import with approvals on: the fees are booked, not left waiting.
     let s =

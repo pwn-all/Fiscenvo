@@ -83,7 +83,8 @@ happens:
 | `block` | refused: `409 credit_limit_exceeded` (with the amounts) or `409 credit_hold` |
 
 On hold, a document is refused in both `warn` and `block`. An **owner or admin** may go ahead with a reason
-(`credit_override_reason`, 3–500 characters, in the issue body or the order's status change): the reason is kept, sealed,
+(`credit_override_reason`, 3–500 characters, in the issue body, the order's status change or, for an invoice waiting
+for approval, the approval: [PURCHASING.md](PURCHASING.md#approvals)): the reason is kept, sealed,
 on the document (`credit_check`, outcome `overridden`, with who and when) and the audit log records `customer.credit_override`
 (ids only). Anyone else gets `403` with a reason, and so does an API token without the `full` scope.
 

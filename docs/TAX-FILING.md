@@ -517,7 +517,9 @@ goods no declaration dated on or before the date of supply covers, or without a 
 (`422 lines.N.tax_category: rc_conditions_unmet`, `customer.trn_verified_on: required`), unless the company chose to
 be warned instead (*Settings → Tax*, `rc_declarations: warn`): the return then flags it
 (`domestic_reverse_charge_conditions`). The issued invoice keeps the buyer's declarations as they were when it was
-issued. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
+issued. For missing evidence the live check also consults the same customer with the same TRN. Recording
+a declaration later can clear the flag when its actual receipt, validity, goods and verification cover the supply.
+Scrap still needs the individual supply's declaration. Filed snapshots stay unchanged. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
 Decree-Law Art. 78(1)(j)); all of them are in the customers export and the backup.
 
 ### Exports
@@ -939,6 +941,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   account; none when the books already hold the right figures, as after filing approved figures that differed from
   the books) with 2100, 2150 or 2600, and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
+- **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,
+  this period), submission stops with `409 already_corrected`. Remove the conflicting draft correction first.
 - **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
   VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
   releases and deductions with the supplies, as corrections of earlier months).

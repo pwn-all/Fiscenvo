@@ -1044,6 +1044,17 @@ supplies not verified**) with the amount at risk; it never changes the boxes. **
 checks** downloads every check with its evidence and the policy, sealed, for an FTA audit. Details:
 [SUPPLIERS.md](../SUPPLIERS.md#verification-before-input-tax-is-deducted).
 
+#### Supplier checks and advance bills
+
+Owners and admins can open the supplier from the bell during the last 30 days of a check. Automation also
+emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
+open the billed purchase order and select **Receive** as each delivery arrives.
+
+When reviewing sales, filter invoice reports by **Written off**. Approving an invoice whose customer is past its
+credit limit or on hold asks the approver why it goes ahead; the reason is kept on the invoice. For reverse-charge
+sales, enter any missing buyer evidence with its actual dates. Before submitting a voluntary disclosure, remove any
+duplicate correction from a later draft.
+
 ### 5.2 Expenses
 
 To record a purchase:

@@ -111,7 +111,7 @@ pub const SOURCES: &[Source] = &[
             DATE,
             field("number", "Number", Kind::Text),
             choice("kind", "Type", &["invoice", "credit_note"]),
-            choice("status", "Status", &["draft", "unpaid", "partial", "paid", "overdue"]),
+            choice("status", "Status", &["draft", "unpaid", "partial", "paid", "overdue", "written_off"]),
             CUSTOMER,
             CUSTOMER_ID,
             field("due_date", "Due date", Kind::Date),

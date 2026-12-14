@@ -183,11 +183,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Purchase orders** emailed to suppliers, partial receipts into stock, and several bills per order, each checked
   line by line against what was ordered or received and the order's prices (two- or three-way matching with
   tolerances); a bill beyond them is held from payment until an admin releases it. Supplier e-invoices are matched
-  to open orders line by line ([details](docs/PURCHASING.md)).
+  to open orders line by line. When the supplier invoices an order in full before delivery, its goods can still be
+  received as they arrive ([details](docs/PURCHASING.md)).
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
   and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for
   approval ([details](docs/SUPPLIERS.md)).
-- **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
+- **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk. Owners and admins are reminded 30 days before a supplier check expires ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
   bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).

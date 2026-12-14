@@ -691,6 +691,15 @@ impl InboundDoc {
         }
     }
 
+    fn identity(&self) -> (String, Option<String>) {
+        if let Some(p) = &self.parsed
+            && let (Some(uuid), Some(endpoint)) = (&p.uuid, &p.supplier.endpoint)
+        {
+            return (uuid.clone(), Some(endpoint.clone()));
+        }
+        (crypto::hex(&crypto::sha256(self.xml.as_bytes())), None)
+    }
+
     fn status(&self) -> &'static str {
         if self.parsed.is_some() { "ready" } else { "invalid" }
     }
@@ -906,8 +915,7 @@ async fn store(st: &AppState, ctx: &CompanyCtx, xml: String, filename: Option<St
 }
 
 /// Received e-invoices the provider holds (docs/INBOUND.md "From the provider"): stored once each, by the provider's
-/// reference; one whose UUID is here already (uploaded, or in the inbox) is not stored again, that copy takes the
-/// reference. The automation run fetches when Settings → E-invoicing says so (`automate`), "Fetch now" any time.
+/// reference. Additional references for the same sender and UUID (or identical XML) stay on that copy. The automation run fetches when Settings → E-invoicing says so (`automate`), "Fetch now" any time.
 pub async fn fetch(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let settings = crate::company::load_asp(st, ctx).await?;
@@ -945,7 +953,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::AspSettings) -> AppResult<Value> {
     let all = load_all(st, ctx).await?;
     let known: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT asp_ref FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL")
+        sqlx::query_scalar("SELECT unnest(array_append(asp_aliases, asp_ref)) FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL")
             .bind(ctx.id)
             .fetch_all(&st.db)
             .await?
@@ -968,16 +976,17 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         }
         Err(e) => return Err(e),
     };
-    let mut uuids: std::collections::HashMap<String, Uuid> =
-        all.iter().filter_map(|s| s.doc.parsed.as_ref().and_then(|p| p.uuid.clone()).map(|u| (u, s.id))).collect();
+    let mut seen: std::collections::HashMap<_, _> = all.iter().map(|s| (s.doc.identity(), s.id)).collect();
     let mut tx = ctx.begin(&st.db).await?;
     let mut stored = 0;
     for d in docs {
         let doc = InboundDoc::new(d.xml, None);
-        let uuid = doc.parsed.as_ref().and_then(|p| p.uuid.clone());
-        if let Some(same) = uuid.as_ref().and_then(|u| uuids.get(u)) {
+        let identity = doc.identity();
+        if let Some(same) = seen.get(&identity) {
             sqlx::query(
-                "UPDATE inbound_invoices SET asp_ref = $3 WHERE id = $1 AND company_id = $2 AND asp_ref IS NULL",
+                "UPDATE inbound_invoices SET asp_ref = coalesce(asp_ref, $3), \
+                 asp_aliases = CASE WHEN asp_ref IS NULL THEN asp_aliases ELSE array_append(asp_aliases, $3) END \
+                 WHERE id = $1 AND company_id = $2",
             )
             .bind(same)
             .bind(ctx.id)
@@ -1002,9 +1011,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
         .await?;
         if done.rows_affected() > 0 {
             stored += 1;
-            if let Some(u) = uuid {
-                uuids.insert(u, id);
-            }
+            seen.insert(identity, id);
         }
     }
     sqlx::query("UPDATE companies SET einvoice_inbound_cursor = $2 WHERE id = $1")
@@ -1640,6 +1647,15 @@ mod tests {
     <cac:Price><cbc:PriceAmount currencyID="AED">100.00</cbc:PriceAmount></cac:Price>
   </cac:InvoiceLine>
 </Invoice>"#;
+
+    #[test]
+    fn delivery_identity_includes_the_sender() {
+        let identity = |xml: &str| InboundDoc::new(xml.to_owned(), None).identity();
+        let invoice = SAMPLE.replace("<cbc:IssueDate>", "<cbc:UUID>same</cbc:UUID><cbc:IssueDate>");
+        assert_eq!(identity(&invoice), identity(&invoice.replace("SUP-001", "OTHER")));
+        assert_ne!(identity(&invoice), identity(&invoice.replace("1001112223", "1002223334")));
+        assert_ne!(identity(SAMPLE), identity(&SAMPLE.replace("SUP-001", "OTHER")));
+    }
 
     #[test]
     fn parses_and_checks_a_pint_ae_invoice() {

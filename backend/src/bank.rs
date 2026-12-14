@@ -3625,7 +3625,7 @@ async fn categorise_tx(
     e.finish()?;
     let zero = splits.iter().any(|x| x.vat.as_deref() == Some("zero"));
     let reason = reason.filter(|_| zero);
-    if zero && t.date >= crate::filings::einvoicing_golive(st, ctx).await? {
+    if zero && t.date >= crate::filings::einvoicing_golive(st, ctx, t.date, t.date).await? {
         match reason.as_deref() {
             None => return Err(AppError::field("vat", "needs_einvoice")),
             Some(r) if !einvoice_reason_ok(r) => return Err(AppError::field("einvoice_reason", "invalid")),

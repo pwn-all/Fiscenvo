@@ -1302,6 +1302,16 @@ pub async fn credit_json(st: &AppState, ctx: &CompanyCtx, c: &Customer, all: &[S
                "exposure": owed + orders, "mode": policy.mode, "include_orders": policy.include_orders }))
 }
 
+pub(crate) fn validate_override(ctx: &CompanyCtx, r: &str) -> AppResult<()> {
+    ctx.require(Role::Admin)?;
+    // A person's exceptional decision (as an excise `override`): an API token needs the full scope, also on an
+    // order's status change, whose path does not show it.
+    crate::integrations::require_full_scope(&ctx.auth)?;
+    let mut e = Errors::default();
+    e.text("credit_override_reason", r, 3, 500);
+    e.finish()
+}
+
 /// Checks a new invoice or confirmed order of `amount` AED against its customer's credit, in the transaction that
 /// issues or confirms it: the customer's row is locked first, so two documents at once never both use the same room
 /// under the limit. `order`: the order the invoice bills (with the amount it takes off what the order still holds).
@@ -1350,13 +1360,7 @@ pub async fn credit_check(
         at: rfc3339(OffsetDateTime::now_utc()),
     };
     if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
-        ctx.require(Role::Admin)?;
-        // A person's exceptional decision (as an excise `override`): an API token needs the full scope, also on an
-        // order's status change, whose path does not show it.
-        crate::integrations::require_full_scope(&ctx.auth)?;
-        let mut e = Errors::default();
-        e.text("credit_override_reason", r, 3, 500);
-        e.finish()?;
+        validate_override(ctx, r)?;
         return Ok(Some(check("overridden", Some(r.to_string()))));
     }
     if policy.mode == "warn" && !hold {

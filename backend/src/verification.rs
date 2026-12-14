@@ -78,6 +78,10 @@ pub fn valid_until(on: Date) -> Date {
     }
 }
 
+fn due_soon(until: Date, today: Date) -> bool {
+    (0..=30).contains(&(until - today).whole_days())
+}
+
 /// The same day a year earlier (29 February: the 28th): where "the previous 12 months" start.
 fn year_before(d: Date) -> Date {
     d.replace_year(d.year() - 1)
@@ -237,6 +241,87 @@ async fn load_checks(st: &AppState, ctx: &CompanyCtx, supplier: Option<Uuid>) ->
             })
         })
         .collect()
+}
+
+/// Each supplier's last complete check (the one its page shows, `Assessor::state`) when it ends within 30 days: an
+/// older check a newer one replaced reminds of nothing. Deleted suppliers are left out.
+async fn expiring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Check, Date)>> {
+    let today = crate::filings::today();
+    let active: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM suppliers WHERE company_id = $1").bind(ctx.id).fetch_all(&st.db).await?;
+    let active: std::collections::HashSet<_> = active.into_iter().collect();
+    let mut last: HashMap<Uuid, (Check, Date)> = HashMap::new();
+    for c in load_checks(st, ctx, None).await? {
+        let Some(until) = c.data.valid_until().filter(|_| c.data.level() > Level::None) else { continue };
+        if active.contains(&c.supplier_id) && last.get(&c.supplier_id).is_none_or(|(_, u)| until > *u) {
+            last.insert(c.supplier_id, (c, until));
+        }
+    }
+    let mut due: Vec<(Check, Date)> = last.into_values().filter(|(_, until)| due_soon(*until, today)).collect();
+    due.sort_by_key(|(c, until)| (*until, c.id));
+    Ok(due)
+}
+
+/// The bell's notices (`crm::notifications`) for owners and admins with Purchases.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if ctx.role < Role::Admin || !ctx.reaches(crate::access::Area::Purchases, false) {
+        return Ok(Vec::new());
+    }
+    Ok(expiring(st, ctx)
+        .await?
+        .into_iter()
+        .map(|(c, until)| {
+            json!({
+                "code":"supplier_check_expiring", "key":format!("supplier_check:{}",c.id), "tone":"warn",
+                "date":until.to_string(), "title":c.data.supplier_name,
+                "href":format!("/c/{}/suppliers/{}",ctx.id,c.supplier_id)
+            })
+        })
+        .collect())
+}
+
+/// The automation step (`registry::automate`): one email per expiring check to owners and admins with Purchases,
+/// once (`supplier_checks.reminded`, claimed before it is queued).
+pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    if st.mailer.is_none() {
+        return Ok(0);
+    }
+    let due = expiring(st, ctx).await?;
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let to: Vec<String> = sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+         AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'purchases' IS DISTINCT FROM 'none')",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    if to.is_empty() {
+        return Ok(0);
+    }
+    let mut sent = 0;
+    for (c, until) in due {
+        let claimed = sqlx::query(
+            "UPDATE supplier_checks SET reminded = true WHERE company_id = $1 AND id = $2 AND updated_at = $3 AND NOT reminded"
+        ).bind(ctx.id).bind(c.id).bind(c.updated_at).execute(&st.db).await?;
+        if claimed.rows_affected() == 0 {
+            continue;
+        }
+        let (name, link) =
+            (&c.data.supplier_name, format!("{}/c/{}/suppliers/{}", st.cfg.public_url, ctx.id, c.supplier_id));
+        let body = format!(
+            "The supplier check for {name} expires on {until}. Review the supplier and record a new check if you still \
+             buy from them.\n\nتنتهي صلاحية التحقق من المورد {name} في {until}. يرجى مراجعة المورد وتسجيل تحقق جديد إذا \
+             كنت لا تزال تشتري منه.\n\n{link}{}",
+            crate::mail::FOOTER
+        );
+        let subject = "Supplier check expiring / انتهاء صلاحية التحقق من المورد".to_string();
+        crate::mail::send_later(st, to.clone(), subject, body);
+        ctx.audit(&st.db, "supplier.check_reminder", json!({"check_id":c.id})).await;
+        sent += 1;
+    }
+    Ok(sent)
 }
 
 /// A check's label where a file links to it (`files::label`).
@@ -536,7 +621,7 @@ impl Assessor {
             "sufficient": level.is_some_and(|l| l >= need),
             "valid_until": last.map(|d| d.to_string()),
             "expired": last.is_some_and(|d| d < today),
-            "due_soon": last.is_some_and(|d| d >= today && (d - today).whole_days() <= 30),
+            "due_soon": last.is_some_and(|d| due_soon(d, today)),
             "requirement": requirement,
             "previous_12m": previous,
             // Recorded from today on, or the company's expectation when larger.
@@ -746,9 +831,10 @@ async fn update(
     let d = prepared(&st, &ctx, &p, d).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "supplier_checks", check, &d).await?;
+    // A correction may move its date: its expiry is reminded of again (`remind`).
     let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
-        "UPDATE supplier_checks SET data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND supplier_id = $3 \
-         RETURNING created_at, updated_at",
+        "UPDATE supplier_checks SET data = $4, updated_at = now(), reminded = false \
+         WHERE id = $1 AND company_id = $2 AND supplier_id = $3 RETURNING created_at, updated_at",
     )
     .bind(check)
     .bind(ctx.id)
@@ -932,7 +1018,12 @@ mod tests {
 
     #[test]
     fn a_check_lasts_twelve_months() {
-        assert_eq!(valid_until(d("2026-10-01")), d("2027-09-30"));
+        let until = valid_until(d("2026-10-01"));
+        assert_eq!(until, d("2027-09-30"));
+        assert!(!due_soon(until, d("2027-08-30")));
+        assert!(due_soon(until, d("2027-08-31")));
+        assert!(due_soon(until, until));
+        assert!(!due_soon(until, d("2027-10-01")));
         assert_eq!(valid_until(d("2028-02-29")), d("2029-02-28"));
         assert_eq!(valid_until(d("2026-12-31")), d("2027-12-30"));
         assert_eq!((year_before(d("2026-10-05")), year_after(d("2026-10-05"))), (d("2025-10-05"), d("2027-10-05")));

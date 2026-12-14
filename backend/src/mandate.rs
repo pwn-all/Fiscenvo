@@ -296,7 +296,7 @@ async fn revenue(st: &AppState, ctx: &CompanyCtx, p: &Profile) -> AppResult<Reve
 
 type Cache = std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, Revenue)>>;
 /// The Revenue in the books, kept ten minutes for what runs often (issuing every document of a batch: recurring
-/// invoices, a till's sales; the dashboard notices). The profile, the worklist and the VAT return read it afresh,
+/// invoices, a till's sales; the dashboard notices and VAT returns). The profile and the worklist read it afresh,
 /// and refresh it here.
 static BOOKS_REVENUE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Default::default);
 const KEEP: std::time::Duration = std::time::Duration::from_secs(600);
@@ -333,18 +333,15 @@ pub async fn scope(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Profile, Scope
     Ok((p, s))
 }
 
-/// Whether e-invoicing applies to a document dated `d`. Every Person is in from 1 July 2027 and only the first phase
-/// earlier, so the books are read only for a document between 1 January and 30 June 2027 of a Person phased by them.
-pub async fn applies_on(st: &AppState, ctx: &CompanyCtx, p: &Profile, d: Date) -> AppResult<bool> {
-    let entered = p.revenue_aed.zip(day(&p.revenue_year_end));
-    let without_books = entered.map(|(amount, to)| Revenue { amount_aed: amount, from: None, to, source: "entered" });
-    let s = decide(p, without_books.clone());
-    if s.live_from.is_some_and(|l| l <= d) || p.phase != "auto" || without_books.is_some() || d < date!(2027 - 01 - 01)
-    {
-        return Ok(s.live_from.is_some_and(|l| l <= d));
+/// A go-live date sufficient to classify supplies in this period. Only Jan–Jun 2027 can differ
+/// between the two Revenue phases (MD 244/2025 Art. 5).
+pub(crate) async fn live_for(st: &AppState, ctx: &CompanyCtx, p: &Profile, start: Date, end: Date) -> AppResult<Date> {
+    let live = decide(p, None).live_from.unwrap_or(Date::MAX);
+    if p.phase != "auto" || end < date!(2027 - 01 - 01) || start >= live {
+        return Ok(live);
     }
     let r = recent_revenue(st, ctx, p).await?;
-    Ok(decide(p, Some(r)).live_from.is_some_and(|l| l <= d))
+    Ok(decide(p, Some(r)).live_from.unwrap_or(Date::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -472,7 +469,7 @@ pub async fn on_issue(
     };
     s.doc.issued_late_days = issued_late(s);
     s.doc.einvoice_due = None;
-    if !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none() && applies_on(st, ctx, &p, on).await? {
+    if !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none() && on >= live_for(st, ctx, &p, on, on).await? {
         let h = filings::holidays(&st.db, ctx.id).await?;
         s.doc.einvoice_due = deadline(s, &h).map(|d| d.to_string());
     }

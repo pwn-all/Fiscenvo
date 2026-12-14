@@ -494,6 +494,12 @@ pub struct Po {
 }
 
 impl Po {
+    pub fn can_receive(&self) -> bool {
+        // Closing a short delivery also sets "billed", but leaves lines partly billed.
+        (allowed(&self.status, "receive") || (self.status == "billed" && self.doc.progress() == "billed"))
+            && self.doc.input.lines.iter().any(|l| l.received < l.quantity)
+    }
+
     pub fn summary(&self) -> Value {
         let t = self.doc.totals();
         json!({
@@ -513,6 +519,7 @@ impl Po {
         o.insert("number".into(), json!(self.number));
         o.insert("status".into(), json!(self.status));
         o.insert("expense_id".into(), json!(self.expense_id));
+        o.insert("can_receive".into(), json!(self.can_receive()));
         o.insert("totals".into(), json!(self.doc.totals()));
         o.insert("created_at".into(), json!(rfc3339(self.created_at)));
         o.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
@@ -979,7 +986,7 @@ pub struct ReceiveIn {
 pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveIn) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
     let mut po = load(st, ctx, id).await?;
-    if !allowed(&po.status, "receive") {
+    if !po.can_receive() {
         return Err(not_allowed(&po.status));
     }
     let date = req.date.filter(|d| !d.is_empty()).unwrap_or_else(|| invoices::today().to_string());
@@ -1060,7 +1067,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     }
     // Goods billed ahead of their arrival are cleared by the latest bill; the others by the next bill (`claim_bill`).
     let ahead = po.doc.input.lines.iter().any(|l| l.billed > l.received);
-    let bill = po.doc.bills.last().map(|b| b.expense_id).filter(|_| ahead);
+    let bill = po.expense_id.filter(|_| ahead);
     for r in &wanted {
         po.doc.input.lines[r.line].received += r.quantity;
     }
@@ -2103,7 +2110,7 @@ mod tests {
         assert!(allowed("partially_received", "receive") && !allowed("partially_received", "cancel"));
         assert!(allowed("received", "bill") && !allowed("received", "receive"));
         for a in ["edit", "send", "receive", "bill", "cancel", "delete"] {
-            assert!(!allowed("billed", a), "billed orders are final: {a}");
+            assert!(!allowed("billed", a), "status alone cannot authorize {a}");
         }
         assert!(allowed("cancelled", "delete") && !allowed("cancelled", "bill"));
         assert!(allowed("partially_billed", "receive") && allowed("partially_billed", "bill"));
