@@ -246,11 +246,17 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["sales-orders", ..] => one(Sales),
         // A delivery note moves stock at a location: it shows the inventory area's locations.
         ["delivery-notes", ..] => Some(Scope::In(Sales, &[Inventory])),
+        // Approval requests of every kind: the queue lists only the kinds whose area the member sees, each decision
+        // is a route of its record's area (`invoices/…/approve`, `ledger/journals/…/approve`); the rules are a setting.
+        ["approvals", "settings"] => one(Settings),
+        ["approvals"] => Some(Scope::Shell),
         ["expenses" | "expense-approvals" | "documents" | "inbound" | "inbox" | "purchase-orders" | "claims", ..] => {
             one(Purchases)
         }
         // Supplier profiles and portals; payment batches pay bills from a bank account (docs/SUPPLIERS.md).
         ["suppliers", ..] => one(Purchases),
+        // Recurring bills (B090); recurring journals are `ledger/recurring-journals`.
+        ["recurring-bills", ..] => one(Purchases),
         ["payment-batches", ..] => Some(Scope::In(Purchases, &[Bank])),
         // Landed costs list purchases and move their cost into stock (docs/ITEMS.md "Landed costs").
         ["stock", "landed-costs", ..] => Some(Scope::In(Inventory, &[Purchases])),
@@ -302,12 +308,13 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
 pub fn kind_area(kind: &str) -> Option<Area> {
     Some(match kind {
         "customer" | "customers" | "invoice" | "invoices" | "items" | "recurring" => Area::Sales,
-        "expense" | "expenses" | "document" | "suppliers" | "supplier_checks" | "purchase_orders" => Area::Purchases,
+        "expense" | "expenses" | "document" | "suppliers" | "supplier_checks" | "purchase_orders"
+        | "recurring_bills" => Area::Purchases,
         "purchasing_settings" | "payment_batch_settings" => Area::Purchases,
         "deal" | "note" | "task" | "contract" => Area::Crm,
         "file" | "folder" => Area::Files,
         "bank_transactions" | "bank_rules" | "bank_facilities" => Area::Bank,
-        "fixed_assets" | "ledger_settings" => Area::Accounting,
+        "fixed_assets" | "ledger_settings" | "recurring_journals" => Area::Accounting,
         "ct_profiles" | "tax_settings" | "supplier_check_settings" => Area::Tax,
         "employees" => Area::Payroll,
         "companies" => Area::Settings,
@@ -589,6 +596,11 @@ mod tests {
         for k in crate::revisions::KINDS {
             assert!(kind_area(k).is_some(), "history kind {k} has no area");
         }
+        // Recurring bills and journals keep their history in the area of what they make, not the invoices' (Sales).
+        assert_eq!(
+            (kind_area("recurring_bills"), kind_area("recurring_journals")),
+            (Some(Area::Purchases), Some(Area::Accounting))
+        );
         for k in ["customer", "invoice", "expense", "document", "deal", "note", "task", "contract", "file", "folder"] {
             assert!(kind_area(k).is_some(), "trash kind {k} has no area");
         }

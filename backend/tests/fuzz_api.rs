@@ -215,8 +215,31 @@ async fn fuzz_api_imports() {
         { "number": "OB-1", "date": "2026-05-01", "due_date": "2026-06-01", "contact": "Oasis", "trn": "100765432100003", "total": "1200", "open": "1000" },
         { "number": "OB-2", "date": "2026-06-30", "contact": "Nile", "currency": "USD", "rate": "3.6725", "open": "100", "credit": false }
     ]);
+    // An order with plenty to bill, line by line (B089).
+    let po = json!({ "supplier": { "name": "Gulf Paper", "trn": "100222333444003" }, "issue_date": "2026-11-01", "currency": "AED",
+        "lines": [{ "description": "Paper", "quantity": "1000000", "unit_code": "C62", "unit_price": "1", "tax_category": "S" }] });
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(po)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/purchase-orders/{po}/mark-sent"), None).await;
     let targets: Vec<(&str, String, Value)> = vec![
         ("scan pages", format!("{base}/documents"), json!({ "filename": "scan.jpg", "pages": [png, png] })),
+        (
+            "order bill lines",
+            format!("{base}/purchase-orders/{po}/bill"),
+            json!({ "date": "2026-11-20", "allow_duplicate": true, "lines": [{ "line": 0, "quantity": "2.5", "unit_price": "1.02" }] }),
+        ),
+        (
+            "recurring bill",
+            format!("{base}/recurring-bills"),
+            json!({ "frequency": "monthly", "interval": 1, "start_date": "2027-01-01", "max_runs": 12, "book": false,
+                    "bill": { "supplier_name": "Marina Towers", "description": "Rent", "category": "rent", "currency": "AED",
+                              "net_amount": "10000", "vat_amount": "500", "treatment": "standard" } }),
+        ),
+        (
+            "recurring journal",
+            format!("{base}/ledger/recurring-journals"),
+            json!({ "frequency": "monthly", "start_date": "2027-01-31", "reverse": true, "journal": { "memo": "Accrual",
+                    "lines": [{ "account": "6100", "debit": "100", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "100" }] } }),
+        ),
         (
             "bank csv",
             format!("{base}/bank/accounts/{account}/preview"),
@@ -268,6 +291,13 @@ async fn fuzz_api_imports() {
             json!({ "adjustments": { "1b": "-10" }, "prefilled": { "2": { "amount": "-2000", "vat": "-100" },
                 "6": { "amount": "20000", "vat": "1000" } }, "box7": { "amount": "1000", "vat": "50", "reference": "101-1", "note": "Customs" },
                 "corrections": [{ "period": "2026-01-01", "box": "1b", "amount": "100", "vat": "5", "note": "x", "found_on": "2026-04-10" }] }),
+        ),
+        (
+            "approval rules",
+            format!("{base}/approvals/settings"),
+            json!({ "enabled": true, "threshold_aed": "5000", "invoices": { "enabled": true, "threshold_aed": "50000" },
+                    "journals": { "enabled": false }, "matching": { "bill_on": "received", "quantity_tolerance_pct": "2.5",
+                    "price_tolerance_pct": "1" } }),
         ),
         (
             "holiday",

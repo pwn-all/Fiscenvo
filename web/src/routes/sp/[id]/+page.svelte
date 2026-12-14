@@ -35,7 +35,8 @@
 	const brand = $derived(p?.buyer.brand_color && /^#[0-9a-f]{6}$/i.test(p.buyer.brand_color) ? p.buyer.brand_color : null);
 	const answerOf = (o: SupplierOrder) => portal?.answers.find((a) => a.po_id === o.id)?.decision ?? o.answer;
 	const canAnswer = (o: SupplierOrder) => !answerOf(o) && ['sent', 'partially_received', 'received'].includes(o.status);
-	const canSend = (o: SupplierOrder) => ['sent', 'partially_received', 'received'].includes(o.status);
+	// A partly billed order takes the invoice for the rest (as `purchasing::allowed(status, "bill")`).
+	const canSend = (o: SupplierOrder) => ['sent', 'partially_received', 'received', 'partially_billed'].includes(o.status);
 	const openOrders = $derived(p ? p.orders.filter(canAnswer).length : 0);
 	const owed = $derived(
 		p

@@ -14,17 +14,29 @@
 	import SetupCard from './SetupCard.svelte';
 	import Stepper from './Stepper.svelte';
 
-	type Mailbox = { configured: boolean; host?: string; port?: number; username?: string; folder?: string; has_password?: boolean };
-	const blank = () => ({ host: '', port: 993, username: '', password: '', folder: 'INBOX' });
+	// `kind` "bills": the mailbox for bills (docs/PURCHASING.md "Bills by email"), with its allow-list of senders.
+	type Result = { messages: number; documents: number; einvoices: number; ignored: number; refused: string[]; error?: string };
+	type Mailbox = {
+		configured: boolean;
+		host?: string;
+		port?: number;
+		username?: string;
+		folder?: string;
+		has_password?: boolean;
+		senders?: string[];
+		state?: { checked_at: string | null; last_result: Result | null } | null;
+	};
+	const blank = () => ({ host: '', port: 993, username: '', password: '', folder: 'INBOX', senders: '' });
 
-	let { cid }: { cid: string } = $props();
-	const url = $derived(`/api/companies/${cid}/outreach/mailbox`);
+	let { cid, kind = 'outreach' }: { cid: string; kind?: 'outreach' | 'bills' } = $props();
+	const bills = $derived(kind === 'bills');
+	const url = $derived(bills ? `/api/companies/${cid}/smtp/bills-mailbox` : `/api/companies/${cid}/outreach/mailbox`);
 	let current = $state<Mailbox | null>(null);
 	let form = $state(blank());
 	let provider = $state('');
 	let editServer = $state(false);
 	let errs = $state<Record<string, string>>({});
-	let busy = $state<'' | 'save' | 'test' | 'remove'>('');
+	let busy = $state<'' | 'save' | 'test' | 'remove' | 'check'>('');
 	let open = $state(false);
 	let step = $state(1);
 
@@ -33,7 +45,9 @@
 
 	function fill(m: Mailbox) {
 		current = m;
-		form = m.configured ? { host: m.host ?? '', port: m.port ?? 993, username: m.username ?? '', password: '', folder: m.folder ?? 'INBOX' } : blank();
+		form = m.configured
+			? { host: m.host ?? '', port: m.port ?? 993, username: m.username ?? '', password: '', folder: m.folder ?? 'INBOX', senders: (m.senders ?? []).join('\n') }
+			: blank();
 		provider = presetOf(m.host) ?? '';
 		editServer = provider === 'other';
 	}
@@ -109,7 +123,8 @@
 		}
 		busy = 'save';
 		try {
-			fill(await put<Mailbox>(url, { ...form, port: Number(form.port), password: form.password || null }));
+			const senders = form.senders.split(/[\s,;]+/).filter(Boolean);
+			fill(await put<Mailbox>(url, { ...form, port: Number(form.port), password: form.password || null, senders: bills ? senders : undefined }));
 			toast(t('out.mb_saved'));
 			open = false;
 			step = 1;
@@ -154,14 +169,41 @@
 		}
 	}
 
+	// What the last read of the mailbox for bills brought (counts and reasons only).
+	const summary = (r: Result) =>
+		r.error
+			? t('wf.mail.error', { code: r.error })
+			: t('wf.mail.result', { messages: r.messages, documents: r.documents, einvoices: r.einvoices }) +
+				(r.refused.length ? ` ${t('wf.mail.refused', { list: r.refused.map((x) => tc('wf.mail.reason', x)).join(', ') })}` : '');
+	async function checkNow() {
+		busy = 'check';
+		try {
+			const r = await post<Result>(`/api/companies/${cid}/inbound/mailbox/fetch`);
+			toast(summary(r));
+			fill(await get<Mailbox>(url));
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
 	const status = $derived(
-		!current ? t('common.loading') : current.configured ? t('out.mb_status_on', { user: current.username ?? '', host: current.host ?? '' }) : t('out.mb_status_off')
+		!current
+			? t('common.loading')
+			: current.configured
+				? t('out.mb_status_on', { user: current.username ?? '', host: current.host ?? '' }) +
+					(bills && current.state?.last_result ? ` · ${summary(current.state.last_result)}` : '')
+				: bills
+					? t('wf.mail.status_off')
+					: t('out.mb_status_off')
 	);
 </script>
 
-<SetupCard id="mb" icon="inbox" title={t('mbw.title')} {status} done={!!current?.configured} bind:open>
+<SetupCard id={bills ? 'bmb' : 'mb'} icon="inbox" title={bills ? t('wf.mail.title') : t('mbw.title')} {status} done={!!current?.configured} bind:open>
 	{#snippet actions()}
 		{#if current?.configured}<button type="button" class="btn" onclick={test} disabled={!!busy}><Icon name="inbox" size={18} />{busy === 'test' ? t('common.loading') : t('out.mb_test')}</button>{/if}
+		{#if bills && current?.configured}<button type="button" class="btn" onclick={checkNow} disabled={!!busy}><Icon name="refresh" size={18} />{busy === 'check' ? t('common.loading') : t('wf.mail.check')}</button>{/if}
 	{/snippet}
 
 	<Stepper steps={STEPS.map((k, i) => ({ label: t(k), done: i + 1 < step }))} current={step} onpick={jump} />
@@ -176,7 +218,7 @@
 		}}
 	>
 		{#if step === 1}
-			<p class="muted">{t('out.mb_intro')}</p>
+			<p class="muted">{bills ? t('wf.mail.intro') : t('out.mb_intro')}</p>
 			<Picker id="mb-provider" label={t('mailp.provider')} bind:value={provider} options={providerOpts} placeholder={t('mailp.choose')} error={errs.provider} onchange={pickProvider} />
 			{#if provider}
 				{#if !editServer}
@@ -211,6 +253,9 @@
 			</div>
 		{:else}
 			<Field id="mb-folder" label={t('out.mb_folder')} bind:value={form.folder} dir="ltr" hint={t('mbw.folder_hint')} error={errs.folder} />
+			{#if bills}
+				<Field id="mb-senders" label={t('wf.mail.senders')} type="textarea" rows={3} bind:value={form.senders} dir="ltr" hint={t('wf.mail.senders_hint')} optional error={errs.senders ?? Object.entries(errs).find(([k]) => k.startsWith('senders.'))?.[1]} />
+			{/if}
 			<dl class="review">
 				<dt>{t('mailp.provider')}</dt><dd>{tc('mailp', provider || 'other')}</dd>
 				<dt>{t('smtp.server')}</dt><dd class="mono" dir="ltr">{form.host}:{form.port} · TLS</dd>

@@ -149,7 +149,8 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
         .iter()
         .filter(|r| r.e.data.supplier_id == Some(p.id))
         .map(|r| {
-            let state = if r.state == "scheduled" { "unpaid" } else { r.state }; // a batch not sent is not news to them
+            // A batch not sent, or a hold of our own, is not news to them.
+            let state = if matches!(r.state, "scheduled" | "on_hold") { "unpaid" } else { r.state };
             json!({ "id": r.e.id, "number": r.e.data.document_number, "date": r.e.data.date, "due_date": r.due,
                     "currency": r.e.data.currency, "amount": r.amount, "state": state,
                     "paid_at": (state == "paid").then(|| r.e.settled_on().map(|d| d.to_string())).flatten() })

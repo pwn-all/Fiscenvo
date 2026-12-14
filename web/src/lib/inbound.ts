@@ -2,7 +2,9 @@
 export type InboundStatus = 'ready' | 'invalid' | 'converted' | 'dismissed';
 export type InboundSummary = {
 	id: string;
-	source: 'upload' | 'inbox' | 'supplier' | 'asp';
+	source: 'upload' | 'inbox' | 'supplier' | 'asp' | 'email';
+	/** Who emailed it to the mailbox for bills (`source` "email"): a copy, not an e-invoicing delivery. */
+	sender?: string | null;
 	status: InboundStatus;
 	received_at: string;
 	expense_id?: string;
@@ -50,4 +52,6 @@ export type InboundDetail = InboundSummary & {
 	preview?: { description: string; category: string; treatment: string; net_amount: string; vat_amount: string }[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
 	purchase_order?: { id: string; number: string; total: string; status: string } | null;
+	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. */
+	expected_bill?: { id: string; date: string; description: string; net_amount: string; currency: string } | null;
 };

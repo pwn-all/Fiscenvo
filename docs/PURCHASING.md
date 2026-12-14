@@ -1,14 +1,17 @@
-# Purchase orders and expense approvals
+# Purchase orders, matching, approvals, recurring bills and bills by email
 
 ## Purchase orders
 
 A purchase order is a commitment to a supplier. Nothing reaches the VAT return or Corporate Tax until
 the order is billed (turned into a purchase).
 
-- **Statuses:** draft → sent → partially received → received → billed, or cancelled.
+- **Statuses:** draft → sent → partially received → received → partially billed → billed, or cancelled.
   - Only drafts can be edited.
   - Drafts and cancelled orders can be deleted.
   - An order can be cancelled while nothing has been received.
+  - An order is partly billed while some of it is billed and billed once every line is billed in full; a partly billed
+    order still receives goods and takes more bills. **Close** (`POST …/close`) ends a partly billed order whose rest
+    will not come (a short delivery): it becomes billed.
   - Billed orders are final.
 - **Numbering:** `PO-00001`, per company. Numbers are never reused.
 - **Supplier:** name, TRN, email, country and address are kept on the order. The form suggests suppliers
@@ -30,8 +33,11 @@ the order is billed (turned into a purchase).
   - the stock receipts and the order are saved together: a second receipt of the same units at the same
     moment (another tab, a retry) gets `409 purchase_order_changed` and books nothing.
 - **Billing** creates the purchase (an expense), a bill to pay later due on the supplier's payment terms
-  ([SUPPLIERS.md](SUPPLIERS.md#payment-terms); none: on its date):
-  - it covers what was received, or the whole order when nothing was received;
+  ([SUPPLIERS.md](SUPPLIERS.md#payment-terms); none: on its date). An order takes several bills
+  ([Several bills and matching](#several-bills-and-matching)):
+  - it covers what the request names (`lines: [{ line, quantity, unit_price? }]`, the supplier's quantities and prices),
+    else what was received and is not billed yet, or, when nothing was received at all, what was ordered and is not
+    billed yet; nothing left to bill answers `409 nothing_to_bill`;
   - it has a line per order line with that line's VAT category (see [Lines](#lines)): an order mixing S, Z
     and E lines bills into one purchase whose lines land in their own boxes; one line is the purchase itself;
   - lines of stock-tracked items get category `cost_of_sales`, the others `other` (`category` in the request
@@ -47,13 +53,117 @@ the order is billed (turned into a purchase).
     a second bill at the same moment gets `409 purchase_order_changed` and records nothing;
   - the stock receipts are linked to the purchase: on the purchase's date its cost of the received goods
     clears what the receipts left owed (Dr 2000 / Cr 5000), so stock is not paid for twice and the
-    receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings));
+    receipts' own period never changes ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Each bill clears the
+    receipts no bill cleared yet; goods that arrive after a bill billed them ahead are cleared by that bill;
   - when the purchase waits for approval, the receipts are linked once it is approved.
-  - Limitation: one purchase per order. A second supplier invoice for the rest of a partly billed order
-    is recorded as a separate expense.
 - **Incoming e-invoices:** when a supplier e-invoice matches an open order, the conversion offers to bill
-  that order. A match needs the same supplier (TRN, else name), the same currency, and a net amount within
-  1% (at least 1.00) of the received value, or of the ordered value when nothing was received.
+  that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within
+  1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when
+  nothing was received). The e-invoice's lines are matched to the order's: by the order line they name
+  (`OrderLineReference/LineID`, BT-132, numbered from 1 as on the order), else the same description, else the same
+  position when both have as many lines; a line on no order line is a difference (`unordered`). The purchase is the
+  e-invoice as the supplier issued it.
+
+## Several bills and matching
+
+An order is billed in as many bills as the supplier sends (B089). Each order line keeps what arrived (`received`) and
+what was billed (`billed`, by every bill); each bill is kept on the order (`bills: [{ expense_id, date,
+document_number, lines: [{ line, quantity, unit_price, net }], variances, by, at }]`), so no quantity is billed twice
+without it being seen.
+
+Every bill is checked line by line against the company's matching rules (Purchases → Approvals → Documents, admins;
+`matching` in the approval settings):
+
+- **A bill may cover** (`bill_on`): what was ordered (`ordered`, two-way matching, the default: billing works as before)
+  or what was received (`received`, three-way matching: goods must arrive before they are billed);
+- **Quantity tolerance** (`quantity_tolerance_pct`): a line's billed quantity, with every earlier bill, may exceed the
+  ordered (or received) quantity by this share;
+- **Price tolerance** (`price_tolerance_pct`): a line's billed amount may exceed its quantity at the order's price by
+  this share (compared on the rounded line amounts).
+
+A difference beyond them (`variances: [{ line, kind: quantity | price | unordered, expected, actual }]`: a quantity
+billed in all against the one allowed, a line amount against its amount at the order's price) **holds the bill from
+payment batches**: it is booked like any bill (its VAT and cost count), it is listed with `state: "on_hold"` among the
+bills to pay and a batch refuses it (`422 expense_ids.N: on_hold`), until an admin or the owner other than the member
+who recorded it approves it (Approvals → Documents, or `POST …/purchase-orders/:id/bills/:bill/approve`). Rejecting it
+keeps it held (a disputed bill: the supplier sends a credit note) and it can still be approved later. The decision
+stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
+bank is a person's decision and is not held.
+
+Orders billed before several bills (one bill, billed and final) read as before: their lines show what that bill
+covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
+
+## Approvals
+
+Approvals are off by default; owners and admins set them per kind of document under **Purchases → Approvals** (`PUT
+/approvals/settings`). The rule is the expenses' ([Expense approvals](#expense-approvals)): accountants always wait,
+admins above the kind's threshold (AED, VAT included), the owner never; nobody decides on their own document but the
+owner. The decider sends the `updated_at` of the request they reviewed; a document changed after it was submitted is
+refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
+
+- **Sales invoices and credit notes:** issuing (`POST /invoices/:id/issue`, also the assistant's tool and a recurring
+  schedule that issues on its own) answers `202` with the draft and its `approval` instead; the draft keeps no number
+  until an admin approves it, and the approval issues it with the next number of its series (gapless). A rejected
+  draft shows why; issuing it again submits it again. Credit and re-issue (`POST /invoices/:id/reissue`), whose credit
+  note is issued at once, is refused while the member's credit notes wait (`409 approval_required`). Till receipts
+  (point of sale) and marketplace settlement invoices are issued by their own flows and do not wait.
+- **Purchase orders:** emailing or marking sent answers `202` with the order and its `approval`; once approved as it
+  is (an edit needs a new approval), it can be emailed or marked sent.
+- **Manual journals** (and their reversals, recurring journals): a journal that waits (`202 { id, approval: "pending"
+  }`) is not in the books, the reports or the trial balance until approved (`posted: false` in the list); approving it
+  posts it (refused when its date is in a closed period, `409 period_locked`); a rejected one never posts and cannot be
+  reversed (`409 not_posted`).
+- **Bills held by matching:** see [Several bills and matching](#several-bills-and-matching).
+
+Approvers get an email when something is submitted, the maker when it is decided. Automation rules hear `submitted`
+(invoices, orders) and `approved` (orders) ([CUSTOMIZATION.md](CUSTOMIZATION.md)). The requests are rows of
+`approval_requests` (kind, record, state and submitter in plaintext; what was submitted and the decision sealed with
+the company key); each request stays with its decision for the history. The assistant and MCP clients list the queue
+(`list_expense_approvals`, `requests`) and never decide: there is no tool for it.
+
+## Recurring bills
+
+Rent, subscriptions and utilities repeat (Purchases → Recurring bills, `/recurring-bills`; B090). A schedule holds the
+purchase (supplier, description, category, amounts, VAT treatment, currency) and its cadence as recurring invoices do
+([SALES.md](SALES.md): weekly, monthly, quarterly or yearly, every N, first and last date, at most N times). Each run
+of the automation (`POST /automation/run`, when a member opens the app) makes the due bills, each dated on its run,
+covering its period (from that date to the day before the next one: the cost is spread over it on the accrual basis),
+due on the supplier's payment terms; missed runs are caught up (at most 36 per schedule and call), each date once even
+when two runs meet (`recurring_runs`).
+
+- **Expected bills** (default): each run makes an *expected bill* (`approval: "expected"`), out of the books like one
+  waiting for approval: no cost, no input VAT, nothing owed. The supplier's invoice confirms it (`POST
+  /expenses/:id/confirm { document_number, date?, received_on?, updated_at? }`: booked, or waiting for approval as any
+  purchase of that member) or its e-invoice replaces it: an incoming e-invoice suggests the expected bill it most likely
+  is (`expected_bill`: same supplier, currency, net within 1%), and converting it with `replaces` moves the expected
+  bill to the trash in the same transaction, so cost and VAT are there once (Decree-Law Art. 55(1): input tax needs the
+  tax invoice).
+- **Booked bills** (`book: true`): each run books the purchase at once (expense approvals apply to the member the
+  automation runs for); a run into a closed period (a filed VAT period or closed books) is not made: the schedule
+  pauses with the reason and that date is skipped, so resuming it goes on with the next one.
+
+## Bills by email
+
+A mailbox for bills (Settings → Email server → **Mailbox for bills**, owners and admins, browser sessions only; B091):
+suppliers email their bills to it and each automation run (and **Check now**, `POST /inbound/mailbox/fetch`, accountants)
+reads up to 20 new messages:
+
+- PDF and image attachments land in the document inbox (`uploaded_by: "Email: <sender>"`), e-invoice XML (UBL, PINT AE)
+  among the incoming e-invoices with `source: "email"` and the `sender`: a copy received by email, not a delivery
+  through the e-invoicing network (MD 243/2025), checked and converted like any other;
+- what an attachment is comes from its content, not its name; a PDF with active content (JavaScript, launch actions,
+  embedded files) is refused, an attachment above its limit (5 MB, XML 2 MB) or a message above 2 MB is skipped, and
+  at most 10 attachments of a message are taken (the rest count as ignored); each
+  refusal is in the run's result (`refused: ["active_content" | "too_large"]`), the settings card and the audit trail
+  (`bills_mailbox.refused`, reason only);
+- **Only from these senders** (`senders`: addresses or `@domains`): other senders are ignored (empty: everyone). The
+  sender address can be forged: the allow-list filters, it does not authenticate;
+- each message is read once: a UID checkpoint per folder and its Message-ID (hashed with the company id) claimed in the
+  transaction that stores what it brought, so a copy of the same message adds nothing.
+
+Use a mailbox or folder for bills only: it is read from its oldest message. The sign-in is sealed with the company key
+(`companies.bills_imap_enc`, re-encrypted on key rotation, not in backups); IMAP over TLS only. The mailbox is read
+only while a member's request holds the company key.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
@@ -65,7 +175,11 @@ the order is billed (turned into a purchase).
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding |
-| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate? }` → `{ purchase_order, expense }` |
+| POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
+| POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | A partly billed order whose rest will not come: billed |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
+| POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/reject` | admin | `{ comment, updated_at? }`: keeps it held |
+| POST | `/api/companies/:cid/purchase-orders/:id/approve`, `…/reject` | admin | An order waiting for approval before it goes out |
 | POST | `/api/companies/:cid/purchase-orders/:id/cancel` | accountant | Only while nothing was received |
 
 `PoInput`: `{ supplier: { name, trn?, email?, country, address? }, issue_date, expected_date?, currency,
@@ -224,7 +338,18 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | ------ | ---- | ---- | - |
 | GET | `/api/companies/:cid/expense-approvals` | viewer | `{ settings, pending, rejected }` with `submitted_by_name` and `can_decide` |
 | GET | `/api/companies/:cid/expense-approvals/count` | viewer | `{ pending, rejected }`: expenses this member can decide, and their own rejected ones |
-| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` |
+| PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` (the expenses' rule only) |
+| GET | `/api/companies/:cid/approvals` | viewer | `{ settings, requests }`: pending requests of the kinds whose area the member sees, and those rejected in the last 30 days (`kind`, `record_id`, `parent_id`, `label`, `amount_aed`, `variances`, `submitted_by_name`, `can_decide`, `decision`) |
+| PUT | `/api/companies/:cid/approvals/settings` | admin | `{ enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
+| POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | A sales invoice or credit note waiting for approval: approving issues it |
+| POST | `/api/companies/:cid/ledger/journals/:id/approve`, `…/reject` | admin | A manual journal waiting for approval: approving posts it |
+| GET / POST | `/api/companies/:cid/recurring-bills` | viewer / accountant | Schedules; `{ name?, frequency, interval, start_date, end_date?, max_runs?, book, bill: ExpenseInput }` |
+| GET / PUT / DELETE | `/api/companies/:cid/recurring-bills/:id` | viewer / accountant | With `upcoming` dates and `history` (`run_date`, `document_id`, `status`: expected, pending, booked, rejected, deleted) |
+| POST | `/api/companies/:cid/recurring-bills/:id/pause` | accountant | `{ paused }` |
+| POST | `/api/companies/:cid/expenses/:id/confirm` | accountant | An expected bill confirmed by the supplier's invoice |
+| GET / PUT / DELETE | `/api/companies/:cid/smtp/bills-mailbox` | admin (session) | `{ host, port, username, password?, folder, senders }`; GET adds `state: { checked_at, last_result }` |
+| POST | `/api/companies/:cid/smtp/bills-mailbox/test` | admin (session) | Signs in and opens the folder |
+| POST | `/api/companies/:cid/inbound/mailbox/fetch` | accountant | Reads the mailbox for bills now: `{ messages, documents, einvoices, ignored, refused, error? }` |
 | POST | `/api/companies/:cid/expenses/:id/approve` | admin | `{ comment?, updated_at? }` → the expense with its new `updated_at`; `409 period_locked` when an entry it books (its date, payment or spread months) is in a closed period |
 | POST | `/api/companies/:cid/expenses/:id/reject` | admin | `{ comment, updated_at? }` (comment required) |
 
@@ -235,5 +360,6 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | `list_purchase_orders` | read | Summaries, or one order with lines and receipts |
 | `create_purchase_order` | write | A draft |
 | `send_purchase_order` | critical | Email to the supplier (needs a human confirmation in the chat) |
-| `list_expense_approvals` | read | The queue; deciding is human-only |
+| `list_expense_approvals` | read | The queue (expenses, and `requests` of the other kinds); deciding is human-only |
+| `create_recurring_bill` | write | A recurring bill schedule (expected bills unless `book`) |
 | `list_bills_to_pay`, `list_payment_batches`, `create_payment_batch` | read / write | Supplier payments ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)); approving and sending stay human |

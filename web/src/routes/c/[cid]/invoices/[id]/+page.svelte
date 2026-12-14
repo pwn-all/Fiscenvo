@@ -97,7 +97,8 @@
 			const issued = await overCredit((reason) => post<Invoice>(`${base}/issue`, reason ? { credit_override_reason: reason } : undefined), isAdmin(), prompt);
 			if (!issued) return;
 			inv = issued;
-			toast(t('view.issued_toast', { number: inv.number ?? '' }));
+			// Still a draft: the company's rules sent it for approval; its number comes when it is approved.
+			toast(inv.status === 'draft' ? t('wf.submitted_toast') : t('view.issued_toast', { number: inv.number ?? '' }));
 			if (inv.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
@@ -635,6 +636,15 @@
 			<p class="alert info no-print" style="margin-bottom: 16px">{t('ei.raised_note')}</p>
 		{/if}
 
+		{#if inv.approval && inv.status === 'draft'}
+			<p class="alert {inv.approval.status === 'rejected' ? 'danger' : 'warn'} no-print" role="status" style="margin-bottom: 16px">
+				{#if inv.approval.status === 'rejected'}
+					{t('wf.approval.rejected', { name: inv.approval.decision?.by_name ?? '', comment: inv.approval.decision?.comment ?? '' })}
+				{:else if inv.approval.status === 'pending'}
+					{t('wf.approval.pending', { date: date(inv.approval.created_at.slice(0, 10)) })}
+				{/if}
+			</p>
+		{/if}
 		{#if inv.b2c && inv.status === 'draft'}
 			<p class="alert info no-print" style="margin-bottom: 16px">{t('b2c.draft')}</p>
 		{:else if reportedOnly && inv.status === 'draft'}

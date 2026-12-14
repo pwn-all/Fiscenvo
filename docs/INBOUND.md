@@ -145,7 +145,7 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
-| GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier` or `asp`. |
+| GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking`, `duplicate_of`, `raised_by_buyer` and `invoice_id`; `source` is `upload`, `inbox`, `supplier`, `asp` or `email` (a copy emailed to the mailbox for bills, with its `sender`: [PURCHASING.md](PURCHASING.md#bills-by-email)). The detail suggests the open `purchase_order` it bills and the `expected_bill` of a recurring schedule it is; `POST …/convert` takes `purchase_order_id` (its lines are matched to the order's) and `replaces` (that expected bill goes to the trash as it is booked). |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
 | GET | `/api/companies/:cid/inbound/:id` | Detail, with `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |

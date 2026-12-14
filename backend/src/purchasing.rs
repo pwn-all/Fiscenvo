@@ -130,6 +130,8 @@ pub struct PoLine {
     pub tax_category: String,
     /// Quantity received so far (kept by the server).
     pub received: Decimal,
+    /// Quantity billed so far, by every bill recorded against the order (kept by the server).
+    pub billed: Decimal,
 }
 
 impl Default for PoLine {
@@ -142,6 +144,7 @@ impl Default for PoLine {
             unit_price: Decimal::ZERO,
             tax_category: "S".into(),
             received: Decimal::ZERO,
+            billed: Decimal::ZERO,
         }
     }
 }
@@ -206,6 +209,10 @@ pub struct Receipt {
     pub movements: Vec<Uuid>,
     pub by: String,
     pub at: String,
+    /// The bill whose purchase clears what these receipts left owed (`link_stock`): the first bill recorded after
+    /// them, or the latest one when they arrive after a bill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expense_id: Option<Uuid>,
 }
 
 /// The encrypted document in `purchase_orders.data`.
@@ -221,6 +228,90 @@ pub struct PoDoc {
     /// The supplier's answer in its portal (docs/SUPPLIERS.md), written in by the next member request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supplier_ack: Option<SupplierAck>,
+    /// The bills recorded against the order, oldest first (an order billed before several bills has none: `decode`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bills: Vec<PoBill>,
+}
+
+/// One supplier bill against the order: what it billed of each line and how that matched (B089).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct PoBill {
+    pub expense_id: Uuid,
+    pub date: String,
+    pub document_number: Option<String>,
+    pub lines: Vec<BilledLine>,
+    /// Differences from the order beyond the company's tolerances: the bill is held from payment batches until an
+    /// admin approves it (`approvals`, kind `bill`).
+    pub variances: Vec<Variance>,
+    pub by: String,
+    pub at: String,
+}
+
+/// What a bill charged for one order line, in the order's currency.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BilledLine {
+    pub line: usize,
+    pub quantity: Decimal,
+    pub unit_price: Decimal,
+    /// The line's amount as billed (excluding VAT).
+    pub net: Decimal,
+}
+
+/// A difference between a bill and its order: `quantity` (billed in all above what was received, or ordered,
+/// plus the tolerance), `price` (above the order's price plus the tolerance) or `unordered` (a bill line that is on
+/// no order line). `expected` and `actual` are quantities (cumulative) or line amounts.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Variance {
+    pub line: Option<usize>,
+    pub kind: String,
+    pub expected: Decimal,
+    pub actual: Decimal,
+}
+
+/// How bills are matched to their orders (purchasing settings, sealed).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Matching {
+    /// "ordered" (two-way: up to what was ordered) or "received" (three-way: up to what arrived).
+    pub bill_on: String,
+    /// How far above the allowed quantity, and above the order's price, a bill may go and still match (percent).
+    pub quantity_tolerance_pct: Decimal,
+    pub price_tolerance_pct: Decimal,
+}
+
+impl Default for Matching {
+    fn default() -> Self {
+        Self { bill_on: "ordered".into(), quantity_tolerance_pct: Decimal::ZERO, price_tolerance_pct: Decimal::ZERO }
+    }
+}
+
+/// Where a bill differs from its order beyond the tolerances. `bill` holds this bill's lines; the order's lines carry
+/// what earlier bills billed (`billed`) and what arrived (`received`).
+pub fn variances(lines: &[PoLine], bill: &[BilledLine], m: &Matching, unordered: &[Decimal]) -> Vec<Variance> {
+    let pct = |p: Decimal| Decimal::ONE + p / Decimal::ONE_HUNDRED;
+    let mut out = Vec::new();
+    for b in bill {
+        let Some(l) = lines.get(b.line) else { continue };
+        let base = if m.bill_on == "received" { l.received } else { l.quantity };
+        let (limit, total) = (base * pct(m.quantity_tolerance_pct), l.billed + b.quantity);
+        if total > limit {
+            out.push(Variance { line: Some(b.line), kind: "quantity".into(), expected: base, actual: total });
+        }
+        let allowed = round2(b.quantity * l.unit_price * pct(m.price_tolerance_pct));
+        if b.net > allowed {
+            out.push(Variance { line: Some(b.line), kind: "price".into(), expected: l.net(b.quantity), actual: b.net });
+        }
+    }
+    out.extend(unordered.iter().map(|net| Variance {
+        line: None,
+        kind: "unordered".into(),
+        expected: Decimal::ZERO,
+        actual: *net,
+    }));
+    out
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -249,7 +340,7 @@ impl PoInput {
             l.description = l.description.trim().to_string();
             l.unit_code = l.unit_code.trim().to_ascii_uppercase();
             l.tax_category = l.tax_category.trim().to_ascii_uppercase();
-            l.received = Decimal::ZERO;
+            (l.received, l.billed) = (Decimal::ZERO, Decimal::ZERO);
         }
     }
 
@@ -339,10 +430,15 @@ impl PoDoc {
         }
     }
 
-    /// Received when every line is in full, partly received when anything arrived.
-    fn receipt_status(&self) -> &'static str {
+    /// Billed when every line is billed in full, partly billed when anything was; else received when every line
+    /// arrived in full, partly received when anything arrived.
+    fn progress(&self) -> &'static str {
         let lines = &self.input.lines;
-        if lines.iter().all(|l| l.received >= l.quantity) {
+        if lines.iter().all(|l| l.billed >= l.quantity) {
+            "billed"
+        } else if lines.iter().any(|l| l.billed > Decimal::ZERO) {
+            "partially_billed"
+        } else if lines.iter().all(|l| l.received >= l.quantity) {
             "received"
         } else if lines.iter().any(|l| l.received > Decimal::ZERO) {
             "partially_received"
@@ -350,10 +446,27 @@ impl PoDoc {
             "sent"
         }
     }
+
+    /// What the next bill covers when it names no lines: what arrived and is not billed yet; when nothing arrived at
+    /// all, what was ordered and is not billed yet.
+    fn billable(&self) -> Vec<BilledLine> {
+        let lines = &self.input.lines;
+        let any_received = lines.iter().any(|l| l.received > Decimal::ZERO);
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let q = (if any_received { l.received } else { l.quantity } - l.billed).max(Decimal::ZERO);
+                BilledLine { line: i, quantity: q, unit_price: l.unit_price, net: l.net(q) }
+            })
+            .filter(|b| b.quantity > Decimal::ZERO)
+            .collect()
+    }
 }
 
 /// Which actions an order in `status` allows. Drafts are the only editable state; anything received
-/// cannot be cancelled (bill it, or correct stock).
+/// cannot be cancelled (bill it, or correct stock). A partly billed order takes more goods and bills until it is
+/// billed in full or closed (nothing more is expected).
 pub fn allowed(status: &str, action: &str) -> bool {
     matches!(
         (status, action),
@@ -361,6 +474,7 @@ pub fn allowed(status: &str, action: &str) -> bool {
             | ("sent", "send" | "receive" | "bill" | "cancel")
             | ("partially_received", "send" | "receive" | "bill")
             | ("received", "bill")
+            | ("partially_billed", "receive" | "bill" | "close")
             | ("cancelled", "delete")
     )
 }
@@ -408,12 +522,20 @@ impl Po {
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Po> {
     let id: Uuid = r.get("id");
+    let status: String = r.get("status");
+    let mut doc: PoDoc = open_doc(&ctx.dek, "purchase_orders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    // An order billed once, before several bills: its one bill covered what arrived, or all of it.
+    if status == "billed" && doc.bills.is_empty() {
+        for b in doc.billable() {
+            doc.input.lines[b.line].billed = b.quantity;
+        }
+    }
     Ok(Po {
         id,
         number: r.get("number"),
-        status: r.get("status"),
+        status,
         expense_id: r.get("expense_id"),
-        doc: open_doc(&ctx.dek, "purchase_orders", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        doc,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -533,7 +655,10 @@ async fn read(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     crate::supplier_portal::apply_answers(&st, &ctx).await?;
-    Ok(Json(load(&st, &ctx, id).await?.to_json()))
+    let po = load(&st, &ctx, id).await?;
+    let mut out = with_holds(&st, &ctx, &po).await?;
+    out["approval"] = crate::approvals::state_of(&st, &ctx, "purchase_order", id).await?;
+    Ok(Json(out))
 }
 
 async fn download_pdf(
@@ -670,16 +795,26 @@ async fn cancel(
     Ok(Json(po.to_json()))
 }
 
+/// The order with its approval (`202`) when the company's rules make it wait before it goes out.
+async fn waiting(st: &AppState, ctx: &CompanyCtx, po: &Po) -> AppResult<Response> {
+    let mut out = po.to_json();
+    out["approval"] = crate::approvals::state_of(st, ctx, "purchase_order", po.id).await?;
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
 /// For orders sent outside the app (phone, WhatsApp, the supplier's portal).
 async fn mark_sent(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
     if po.status != "draft" {
         return Err(not_allowed(&po.status));
+    }
+    if crate::approvals::gate_po(&st, &ctx, &po).await? {
+        return waiting(&st, &ctx, &po).await;
     }
     po.status = "sent".into();
     po.doc.sent_at.get_or_insert_with(now);
@@ -687,7 +822,7 @@ async fn mark_sent(
     ctx.audit(&st.db, "purchase_order.marked_sent", json!({ "purchase_order_id": id })).await;
     crate::supplier_portal::touch_supplier(&st, &ctx, &po.doc.input.supplier).await; // to acknowledge in its portal
     crate::rules::emit(&st, ctx.id, "purchase_order", id, "sent", &[], &[]).await;
-    Ok(Json(po.to_json()))
+    Ok(Json(po.to_json()).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -742,7 +877,8 @@ fn compose(company: &str, po: &Po, message: Option<&str>) -> (String, String) {
     (subject, body)
 }
 
-pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> AppResult<Po> {
+/// Emails the order. `Ok((order, false))` when it waits for approval instead (`approvals::gate_po`): nothing is sent.
+pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> AppResult<(Po, bool)> {
     ctx.require(Role::Accountant)?;
     let po = load(st, ctx, id).await?;
     if !allowed(&po.status, "send") {
@@ -767,6 +903,9 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     let to = if req.to.is_empty() { po.doc.input.supplier.email.clone().into_iter().collect() } else { req.to };
     if to.is_empty() {
         return Err(AppError::field("to", "required"));
+    }
+    if crate::approvals::gate_po(st, ctx, &po).await? {
+        return Ok((po, false));
     }
     let mailer = crate::smtp::mailer(st, ctx)
         .await?
@@ -811,7 +950,7 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     let data = json!({ "object": "purchase_order", "id": po.id, "number": po.number, "status": po.status });
     crate::webhooks::emit(st, ctx.id, "purchase_order.sent", data).await;
     crate::supplier_portal::touch_supplier(st, ctx, &po.doc.input.supplier).await;
-    Ok(po)
+    Ok((po, true))
 }
 
 async fn email(
@@ -819,8 +958,11 @@ async fn email(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<SendIn>,
-) -> AppResult<Json<Value>> {
-    Ok(Json(send_po(&st, &ctx, id, req).await?.to_json()))
+) -> AppResult<Response> {
+    match send_po(&st, &ctx, id, req).await? {
+        (po, true) => Ok(Json(po.to_json()).into_response()),
+        (po, false) => waiting(&st, &ctx, &po).await,
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -916,6 +1058,9 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     for (_, item, m) in &checked {
         movements.push(items::insert_movement(&mut tx, ctx, item.id, m).await?);
     }
+    // Goods billed ahead of their arrival are cleared by the latest bill; the others by the next bill (`claim_bill`).
+    let ahead = po.doc.input.lines.iter().any(|l| l.billed > l.received);
+    let bill = po.doc.bills.last().map(|b| b.expense_id).filter(|_| ahead);
     for r in &wanted {
         po.doc.input.lines[r.line].received += r.quantity;
     }
@@ -925,10 +1070,17 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
         movements: movements.clone(),
         by: ctx.auth.name.clone(),
         at: now(),
+        expense_id: bill,
     });
-    po.status = po.doc.receipt_status().into();
+    po.status = po.doc.progress().into();
     save_in(&mut tx, ctx, &mut po).await?;
     tx.commit().await?;
+    if let Some(eid) = bill.filter(|_| !movements.is_empty()) {
+        // In the books already: its purchase clears them now (one waiting for approval does once approved).
+        if expenses::load_one(st, ctx, eid).await.is_ok_and(|e| e.approval.is_none()) {
+            items::link_receipts(st, ctx, &movements, eid).await?;
+        }
+    }
     for (mid, (_, item, m)) in movements.iter().zip(&checked) {
         ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind }))
             .await;
@@ -946,32 +1098,85 @@ async fn receive(
     Ok(Json(receive_po(&st, &ctx, id, req).await?.to_json()))
 }
 
+/// What a bill charges for one order line.
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct BillIn {
-    date: Option<String>,
-    /// The supplier's invoice number.
-    document_number: Option<String>,
-    category: Option<String>,
-    /// Record it although a purchase with this supplier and number is already recorded (the duplicate check of
-    /// manual entry, FTA checklist 2.17).
-    #[serde(default)]
-    allow_duplicate: bool,
+pub struct BillLineIn {
+    pub line: usize,
+    pub quantity: Decimal,
+    /// The supplier's price per unit, excluding VAT (default: the order's).
+    pub unit_price: Option<Decimal>,
 }
 
-/// The purchase an order turns into: what was received (everything ordered when nothing was), a line per order
-/// line with its own VAT treatment, so a bill mixing categories reports each in its box. Each category's VAT is the
-/// order's (rounded on the category's total), shared over its lines. A foreign supplier charges no UAE VAT: the buyer
-/// self-accounts for it (reverse charge) at 5% on the lines that would be standard rated here; its zero-rated, exempt
-/// and out-of-scope lines carry none. The bill is paid later, due on the supplier's terms (`bill_po`).
-fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct BillIn {
+    pub date: Option<String>,
+    /// The supplier's invoice number.
+    pub document_number: Option<String>,
+    pub category: Option<String>,
+    /// Record it although a purchase with this supplier and number is already recorded (the duplicate check of
+    /// manual entry, FTA checklist 2.17).
+    pub allow_duplicate: bool,
+    /// What this bill charges, per order line; empty: everything billable (`PoDoc::billable`).
+    pub lines: Vec<BillLineIn>,
+}
+
+/// The lines a bill request charges (those at 0 are not on it), checked against the order; field errors name the
+/// request's own positions (`lines.N`).
+fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
+    let wanted: Vec<(usize, &BillLineIn)> = req.iter().enumerate().filter(|(_, r)| !r.quantity.is_zero()).collect();
+    if wanted.is_empty() {
+        if !req.is_empty() {
+            return Err(AppError::field("lines", "required"));
+        }
+        let all = po.doc.billable();
+        if all.is_empty() {
+            return Err(AppError::conflict(
+                "nothing_to_bill",
+                "Everything that arrived on this order is billed: receive more, name the lines, or close the order",
+            ));
+        }
+        return Ok(all);
+    }
+    let (mut e, max) = (Errors::default(), Decimal::from(MAX));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (i, r) in wanted {
+        let f = |k: &str| format!("lines.{i}.{k}");
+        match po.doc.input.lines.get(r.line) {
+            Some(l) if seen.insert(r.line) => {
+                let price = r.unit_price.unwrap_or(l.unit_price);
+                if r.quantity < Decimal::ZERO {
+                    e.add(f("quantity"), "out_of_range");
+                }
+                e.decimal(&f("quantity"), r.quantity, Decimal::ZERO, max, 4);
+                e.decimal(&f("unit_price"), price, Decimal::ZERO, max, 4);
+                out.push(BilledLine {
+                    line: r.line,
+                    quantity: r.quantity,
+                    unit_price: price,
+                    net: round2(r.quantity * price),
+                });
+            }
+            _ => e.add(f("line"), "invalid"),
+        }
+    }
+    e.finish()?;
+    Ok(out)
+}
+
+/// The purchase a bill of the order records: a line per billed order line with its own VAT treatment, so a bill
+/// mixing categories reports each in its box. Each category's VAT is rounded on the category's total, shared over its
+/// lines. A foreign supplier charges no UAE VAT: the buyer self-accounts for it (reverse charge) at 5% on the lines
+/// that would be standard rated here; its zero-rated, exempt and out-of-scope lines carry none. The bill is paid later,
+/// due on the supplier's terms (`bill_po`).
+fn bill_data(po: &Po, catalogue: &[items::Item], date: String, bill: &[BilledLine]) -> ExpenseData {
     let d = &po.doc.input;
-    let any_received = d.lines.iter().any(|l| l.received > Decimal::ZERO);
-    let qty = |l: &PoLine| if any_received { l.received } else { l.quantity };
     let foreign = d.supplier.country != "AE";
     let stock =
         |l: &PoLine| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).is_some_and(|i| i.data.track_stock);
-    let billed: Vec<&PoLine> = d.lines.iter().filter(|l| !qty(l).is_zero()).collect();
+    let billed: Vec<(&PoLine, &BilledLine)> = bill.iter().map(|b| (&d.lines[b.line], b)).collect();
     let treatment = |c: &str| match (foreign, c) {
         (true, "S" | "AE") | (false, "AE") => "reverse_charge",
         (false, "S") => "standard",
@@ -981,31 +1186,30 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
     };
     let mut vat: Vec<Decimal> = vec![Decimal::ZERO; billed.len()];
     for t in ["standard", "reverse_charge"] {
-        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(&billed[i].tax_category) == t).collect();
+        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(&billed[i].0.tax_category) == t).collect();
         let Some(&last) = idx.last() else { continue };
-        let net = |i: usize| billed[i].net(qty(billed[i]));
-        let total = round2(idx.iter().map(|&i| net(i)).sum::<Decimal>() * Decimal::new(5, 2));
+        let total = round2(idx.iter().map(|&i| billed[i].1.net).sum::<Decimal>() * Decimal::new(5, 2));
         for &i in &idx {
             vat[i] = if i == last {
                 total - idx.iter().filter(|&&j| j != last).map(|&j| vat[j]).sum::<Decimal>()
             } else {
-                round2(net(i) * Decimal::new(5, 2))
+                round2(billed[i].1.net * Decimal::new(5, 2))
             };
         }
     }
     let lines = billed
         .iter()
         .zip(vat)
-        .map(|(l, vat)| PurchaseLine {
+        .map(|((l, b), vat)| PurchaseLine {
             description: if l.description.trim().is_empty() { po.number.clone() } else { l.description.clone() },
             category: if stock(l) { "cost_of_sales" } else { "other" }.into(),
-            net_amount: l.net(qty(l)),
+            net_amount: b.net,
             vat_amount: vat,
             treatment: treatment(&l.tax_category).into(),
             ..Default::default()
         })
         .collect();
-    let descriptions: Vec<&str> = billed.iter().map(|l| l.description.as_str()).collect();
+    let descriptions: Vec<&str> = billed.iter().map(|(l, _)| l.description.as_str()).collect();
     ExpenseData {
         date,
         supplier_name: d.supplier.name.clone(),
@@ -1021,25 +1225,19 @@ fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
     }
 }
 
-pub async fn bill_po(
-    st: &AppState,
-    ctx: &CompanyCtx,
-    id: Uuid,
-    date: Option<String>,
-    document_number: Option<String>,
-    category: Option<String>,
-    allow_duplicate: bool,
-) -> AppResult<(Po, StoredExpense)> {
+pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> AppResult<(Po, StoredExpense)> {
     ctx.require(Role::Accountant)?;
-    let po = load(st, ctx, id).await?;
+    let mut po = load(st, ctx, id).await?;
     if !allowed(&po.status, "bill") {
         return Err(not_allowed(&po.status));
     }
+    let lines = bill_lines(&po, &req.lines)?;
+    let matching = settings(st, ctx).await?.matching;
     let catalogue = items::load_items(st, ctx).await?;
-    let date = date.filter(|d| !d.is_empty()).unwrap_or_else(|| invoices::today().to_string());
-    let mut data = bill_data(&po, &catalogue, date);
-    data.document_number = document_number.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    if let Some(c) = category.filter(|c| !c.is_empty()) {
+    let date = req.date.filter(|d| !d.is_empty()).unwrap_or_else(|| invoices::today().to_string());
+    let mut data = bill_data(&po, &catalogue, date, &lines);
+    data.document_number = req.document_number.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if let Some(c) = req.category.filter(|c| !c.is_empty()) {
         data.category = c.clone();
         for l in &mut data.lines {
             l.category = c.clone();
@@ -1048,42 +1246,109 @@ pub async fn bill_po(
     data.normalize();
     data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
-    let mut po = po;
     // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second
-    // click waits for the first and finds the order billed.
-    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, allow_duplicate).await?;
-    claim_bill(&mut tx, ctx, &mut po, expense.id).await?;
+    // click waits for the first and finds the quantities billed.
+    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, req.allow_duplicate).await?;
+    let held = claim_bill(&mut tx, ctx, &mut po, &expense, lines, &[], &matching).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
-    billed(st, ctx, &po, &expense).await?;
+    billed(st, ctx, &po, &expense, held).await?;
     Ok((po, expense))
 }
 
-/// Marks an order billed by `expense` (from the order itself or a supplier e-invoice) on the transaction
-/// that records the expense: an order billed meanwhile (`409 purchase_order_changed`) rolls the expense back,
-/// so it is never in the books twice.
-pub async fn claim_bill(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &mut Po, expense: Uuid) -> AppResult<()> {
+/// Records on the order what `expense` bills of it (`bill`; `unordered`: the amounts of a supplier invoice's lines
+/// that are on no order line), in the transaction that records the expense: an order billed meanwhile (`409
+/// purchase_order_changed`) rolls the expense back, so no quantity is billed twice. Stock receipts not cleared by a
+/// bill yet are cleared by this one. A bill beyond the matching tolerances is held from payment batches until an admin
+/// approves it (an approval request of kind `bill`): returns whether it is held.
+pub async fn claim_bill(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    po: &mut Po,
+    expense: &StoredExpense,
+    bill: Vec<BilledLine>,
+    unordered: &[Decimal],
+    matching: &Matching,
+) -> AppResult<bool> {
     if !allowed(&po.status, "bill") {
         return Err(not_allowed(&po.status));
     }
-    po.status = "billed".into();
-    po.expense_id = Some(expense);
-    save_in(db, ctx, po).await
+    let found = variances(&po.doc.input.lines, &bill, matching, unordered);
+    for b in &bill {
+        po.doc.input.lines[b.line].billed += b.quantity;
+    }
+    for r in po.doc.receipts.iter_mut().filter(|r| r.expense_id.is_none()) {
+        r.expense_id = Some(expense.id);
+    }
+    po.doc.bills.push(PoBill {
+        expense_id: expense.id,
+        date: expense.data.date.clone(),
+        document_number: expense.data.document_number.clone(),
+        lines: bill,
+        variances: found.clone(),
+        by: ctx.auth.name.clone(),
+        at: now(),
+    });
+    po.status = po.doc.progress().into();
+    po.expense_id = Some(expense.id);
+    save_in(db, ctx, po).await?;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    let doc = crate::approvals::Submitted {
+        label: format!("{} · {}", po.number, po.doc.input.supplier.name),
+        amount_aed: expense.data.totals().total_aed,
+        version: rfc3339(expense.updated_at),
+        parent: Some(po.id),
+        variances: found,
+        ..Default::default()
+    };
+    crate::approvals::submit(db, ctx, "bill", expense.id, &doc).await?;
+    Ok(true)
 }
 
-/// Once the bill is committed: its stock receipts move onto the purchase once the purchase is in the
-/// books (now, or when approved).
-pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense) -> AppResult<()> {
+/// Once the bill is committed: the stock receipts it clears move onto the purchase once the purchase is in the books
+/// (now, or when approved); approvers hear of a bill held by its matching.
+pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredExpense, held: bool) -> AppResult<()> {
     if expense.approval.is_none() {
         link_stock(st, ctx, po, expense.id).await?;
     }
-    ctx.audit(&st.db, "purchase_order.billed", json!({ "purchase_order_id": po.id, "expense_id": expense.id })).await;
+    let details = json!({ "purchase_order_id": po.id, "expense_id": expense.id, "held": held });
+    ctx.audit(&st.db, "purchase_order.billed", details).await;
+    if held {
+        let label = format!("{} · {}", po.number, po.doc.input.supplier.name);
+        crate::approvals::notify_submitted(st, ctx, "bill", &label, expense.data.totals().total_aed).await;
+    }
     Ok(())
 }
 
+/// The stock receipts a bill clears (an order billed before several bills: all of them).
 async fn link_stock(st: &AppState, ctx: &CompanyCtx, po: &Po, expense_id: Uuid) -> AppResult<()> {
-    let ids: Vec<Uuid> = po.doc.receipts.iter().flat_map(|r| r.movements.iter().copied()).collect();
+    let old = po.doc.bills.is_empty();
+    let ids: Vec<Uuid> = po
+        .doc
+        .receipts
+        .iter()
+        .filter(|r| old || r.expense_id == Some(expense_id))
+        .flat_map(|r| r.movements.iter().copied())
+        .collect();
     if ids.is_empty() { Ok(()) } else { items::link_receipts(st, ctx, &ids, expense_id).await }
+}
+
+/// The order with the approval state of each bill held by its matching (`hold`: pending, approved or rejected).
+pub async fn with_holds(st: &AppState, ctx: &CompanyCtx, po: &Po) -> AppResult<Value> {
+    let mut out = po.to_json();
+    if po.doc.bills.iter().any(|b| !b.variances.is_empty()) {
+        let states = crate::approvals::latest(st, ctx, &["bill"]).await?;
+        if let Some(bills) = out["bills"].as_array_mut() {
+            for b in bills {
+                let state = b["expense_id"].as_str().and_then(|e| e.parse().ok()).and_then(|e: Uuid| states.get(&e));
+                b["hold"] = json!(state.map(|r| r.status.clone()));
+                b["hold_request"] = json!(state.map(|r| r.summary()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn bill(
@@ -1092,13 +1357,30 @@ async fn bill(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<BillIn>,
 ) -> AppResult<Json<Value>> {
-    let (po, expense) =
-        bill_po(&st, &ctx, id, req.date, req.document_number, req.category, req.allow_duplicate).await?;
-    Ok(Json(json!({ "purchase_order": po.to_json(), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
+    let (po, expense) = bill_po(&st, &ctx, id, req).await?;
+    let expense = expenses::to_json_for(&st, &ctx, &expense).await?;
+    Ok(Json(json!({ "purchase_order": with_holds(&st, &ctx, &po).await?, "expense": expense })))
 }
 
-/// The open order (sent or received, not billed) that a supplier invoice most likely bills: same
-/// supplier (TRN, else name) and currency, net amount within 1% (at least 1.00).
+/// A partly billed order whose rest will not come (a short delivery): billed, final.
+async fn close(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut po = load(&st, &ctx, id).await?;
+    if !allowed(&po.status, "close") {
+        return Err(not_allowed(&po.status));
+    }
+    po.status = "billed".into();
+    save(&st, &ctx, &mut po).await?;
+    ctx.audit(&st.db, "purchase_order.closed", json!({ "purchase_order_id": id })).await;
+    Ok(Json(with_holds(&st, &ctx, &po).await?))
+}
+
+/// The open order (sent, received or partly billed) that a supplier invoice most likely bills: same supplier (TRN,
+/// else name) and currency, net amount within 1% (at least 1.00) of what is still billable on it.
 pub async fn match_for(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1117,13 +1399,43 @@ pub async fn match_for(
         .into_iter()
         .filter(|p| allowed(&p.status, "bill") && same(&p.doc.input.supplier) && p.doc.input.currency == currency)
         .filter_map(|p| {
-            let t = p.doc.totals();
-            let target = if t.received_net.is_zero() { t.net } else { t.received_net };
+            let target: Decimal = p.doc.billable().iter().map(|b| b.net).sum();
             let gap = (target - net).abs();
             (gap <= tolerance).then_some((gap, p))
         })
         .min_by_key(|(gap, _)| *gap);
     Ok(best.map(|(_, p)| json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status })))
+}
+
+/// A supplier invoice line as `map_lines` reads it: the order line it names (BT-132), its description, quantity, unit
+/// price and amount.
+pub type InvoiceLine = (Option<String>, String, Decimal, Option<Decimal>, Decimal);
+
+/// A supplier invoice's lines on the order's lines: by the order line it names (BT-132, numbered from 1 as on the
+/// order), else the same description, else the same position when both have as many lines. Returns the billed lines
+/// and the amounts of the invoice lines that are on none (each order line takes one invoice line).
+pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Decimal>) {
+    let order = &po.input.lines;
+    let (mut taken, mut billed, mut unordered) = (std::collections::HashSet::new(), Vec::new(), Vec::new());
+    for (i, (reference, description, quantity, price, net)) in lines.iter().enumerate() {
+        let by_ref = reference.as_deref().and_then(|r| r.trim().parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+        let by_name = || order.iter().position(|l| v::fold(&l.description) == v::fold(description));
+        let by_place = || (lines.len() == order.len()).then_some(i);
+        let found = [by_ref.filter(|n| *n < order.len()), by_name(), by_place()]
+            .into_iter()
+            .flatten()
+            .find(|n| !taken.contains(n));
+        match found {
+            Some(n) => {
+                taken.insert(n);
+                let unit_price =
+                    price.unwrap_or_else(|| if quantity.is_zero() { *net } else { (*net / *quantity).round_dp(4) });
+                billed.push(BilledLine { line: n, quantity: *quantity, unit_price, net: *net });
+            }
+            None => unordered.push(*net),
+        }
+    }
+    (billed, unordered)
 }
 
 /// Suppliers seen on orders and purchases, for the order form.
@@ -1157,13 +1469,41 @@ pub async fn known_suppliers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<S
 // Expense approvals
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+/// Who needs approval for one kind of document: with it on, accountants always; admins only above `threshold_aed`
+/// (the total in AED, VAT included); the owner never.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Rule {
+    pub enabled: bool,
+    pub threshold_aed: Option<Decimal>,
+}
+
+/// The company's approval rules (`purchasing_settings`, sealed): expenses (stored flat, as before the other kinds),
+/// sales invoices, credit notes, purchase orders and manual journals (`approvals.rs`), and how bills are matched to
+/// their purchase orders.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct ApprovalSettings {
-    pub enabled: bool,
-    /// With approvals on, accountants' expenses always wait for approval; admins' only above this
-    /// total in AED (VAT included). The owner's never do.
-    pub threshold_aed: Option<Decimal>,
+    #[serde(flatten)]
+    pub expenses: Rule,
+    pub invoices: Rule,
+    pub credit_notes: Rule,
+    pub purchase_orders: Rule,
+    pub journals: Rule,
+    pub matching: Matching,
+}
+
+impl ApprovalSettings {
+    /// The rule of an approval request kind (`approvals::KINDS`; bills held by matching have none).
+    pub fn rule(&self, kind: &str) -> Option<&Rule> {
+        Some(match kind {
+            "invoice" => &self.invoices,
+            "credit_note" => &self.credit_notes,
+            "purchase_order" => &self.purchase_orders,
+            "journal" => &self.journals,
+            _ => return None,
+        })
+    }
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<ApprovalSettings> {
@@ -1175,7 +1515,7 @@ pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<ApprovalSett
 }
 
 /// The rule itself, kept pure for tests.
-pub fn needs_approval(s: &ApprovalSettings, role: Role, total_aed: Decimal) -> bool {
+pub fn needs_approval(s: &Rule, role: Role, total_aed: Decimal) -> bool {
     s.enabled && role != Role::Owner && (role < Role::Admin || s.threshold_aed.is_some_and(|t| total_aed > t))
 }
 
@@ -1184,7 +1524,7 @@ pub async fn approval_needed(st: &AppState, ctx: &CompanyCtx, data: &ExpenseData
     if ctx.role == Role::Owner {
         return Ok(false);
     }
-    Ok(needs_approval(&settings(st, ctx).await?, ctx.role, data.totals().total_aed))
+    Ok(needs_approval(&settings(st, ctx).await?.expenses, ctx.role, data.totals().total_aed))
 }
 
 /// Admins and the owner decide; nobody but the owner decides on their own expense.
@@ -1360,14 +1700,9 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     e.approval = approval;
     e.decision = Some(json!(decision));
     if approve {
-        let po: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM purchase_orders WHERE company_id = $1 AND expense_id = $2")
-                .bind(ctx.id)
-                .bind(id)
-                .fetch_optional(&st.db)
-                .await?;
-        if let Some(po) = po {
-            link_stock(st, ctx, &load(st, ctx, po).await?, id).await?;
+        let bills = |p: &&Po| p.expense_id == Some(id) || p.doc.bills.iter().any(|b| b.expense_id == id);
+        for po in load_all(st, ctx).await?.iter().filter(bills) {
+            link_stock(st, ctx, po, id).await?;
         }
     }
     notify_decided(st, ctx, &e, approve, comment.as_deref()).await;
@@ -1434,23 +1769,47 @@ async fn count(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Va
     .bind(ctx.auth.user_id)
     .fetch_one(&st.db)
     .await?;
+    // With the invoices, orders, journals and held bills (`approvals`) this member can decide.
     let to_decide: i64 = if ctx.role >= Role::Admin { r.get("to_decide") } else { 0 };
-    Ok(Json(json!({ "pending": to_decide, "rejected": r.get::<i64, _>("mine_rejected") })))
+    let others = crate::approvals::to_decide(&st, &ctx).await?;
+    Ok(Json(json!({ "pending": to_decide + others, "rejected": r.get::<i64, _>("mine_rejected") })))
 }
 
+/// Expense approvals only (`{ enabled, threshold_aed }`), as before the other kinds: those keep their rules.
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(s): Input<ApprovalSettings>,
+    Input(rule): Input<Rule>,
 ) -> AppResult<Json<ApprovalSettings>> {
     ctx.require(Role::Admin)?;
-    if let Some(t) = s.threshold_aed {
-        let mut e = Errors::default();
-        e.decimal("threshold_aed", t, Decimal::ZERO, Decimal::from(MAX), 2);
-        e.finish()?;
+    let s = ApprovalSettings { expenses: rule, ..settings(&st, &ctx).await? };
+    Ok(Json(save_settings(&st, &ctx, s).await?))
+}
+
+/// Every rule at once (`PUT /approvals/settings`).
+pub async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: ApprovalSettings) -> AppResult<ApprovalSettings> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    for (k, r) in [
+        ("", &s.expenses),
+        ("invoices.", &s.invoices),
+        ("credit_notes.", &s.credit_notes),
+        ("purchase_orders.", &s.purchase_orders),
+        ("journals.", &s.journals),
+    ] {
+        if let Some(t) = r.threshold_aed {
+            e.decimal(&format!("{k}threshold_aed"), t, Decimal::ZERO, Decimal::from(MAX), 2);
+        }
     }
+    let m = &s.matching;
+    if !["ordered", "received"].contains(&m.bill_on.as_str()) {
+        e.add("matching.bill_on", "invalid");
+    }
+    e.decimal("matching.quantity_tolerance_pct", m.quantity_tolerance_pct, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+    e.decimal("matching.price_tolerance_pct", m.price_tolerance_pct, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+    e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, &ctx, "purchasing_settings", ctx.id, &s).await?;
+    crate::revisions::track(&mut tx, ctx, "purchasing_settings", ctx.id, &s).await?;
     sqlx::query(
         "INSERT INTO purchasing_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",
@@ -1460,8 +1819,8 @@ async fn put_settings(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "purchasing.approvals_updated", json!({ "enabled": s.enabled })).await;
-    Ok(Json(s))
+    ctx.audit(&st.db, "purchasing.approvals_updated", json!({ "enabled": s.expenses.enabled })).await;
+    Ok(s)
 }
 
 pub fn routes() -> Router<AppState> {
@@ -1475,6 +1834,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/purchase-orders/{id}/receive", post(receive))
         .route("/api/companies/{cid}/purchase-orders/{id}/bill", post(bill))
         .route("/api/companies/{cid}/purchase-orders/{id}/cancel", post(cancel))
+        .route("/api/companies/{cid}/purchase-orders/{id}/close", post(close))
         .route("/api/companies/{cid}/expense-approvals", get(get_queue))
         .route("/api/companies/{cid}/expense-approvals/count", get(count))
         .route("/api/companies/{cid}/expense-approvals/settings", put(put_settings))
@@ -1544,10 +1904,33 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_expense_approvals",
-        description: "Expenses waiting for approval and recently rejected ones. Approving or rejecting is done by an admin in the app only; the assistant cannot do it.",
+        description: "Expenses waiting for approval and recently rejected ones, and (`requests`) invoices, credit notes, purchase orders, journals and bills held by their purchase order's matching that wait for approval. Approving or rejecting is done by an admin in the app only; the assistant cannot do it.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({}), &[]),
+    },
+    Tool {
+        name: "create_recurring_bill",
+        description: "Schedule a bill that repeats (rent, subscriptions, utilities): each run records the purchase dated on the run, covering its period, due on the supplier's terms. By default each one is an expected bill (out of the books until the supplier's invoice confirms it or its e-invoice replaces it); book=true books each as it is made. Runs are made when the app is opened.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            obj(
+                json!({
+                    "supplier_name": { "type": "string" }, "supplier_trn": { "type": "string" },
+                    "description": { "type": "string" },
+                    "category": { "type": "string", "description": "expense category, e.g. rent, utilities, software, office" },
+                    "net_amount": { "type": "string" }, "vat_amount": { "type": "string" },
+                    "treatment": { "type": "string", "description": "standard (default), zero, exempt, out_of_scope, reverse_charge" },
+                    "currency": { "type": "string", "description": "default AED" },
+                    "frequency": { "type": "string", "enum": ["weekly", "monthly", "quarterly", "yearly"] },
+                    "start_date": { "type": "string", "description": "first bill YYYY-MM-DD, default today" },
+                    "end_date": { "type": "string" }, "max_runs": { "type": "integer" },
+                    "book": { "type": "boolean" }
+                }),
+                &["supplier_name", "description", "net_amount", "frequency"],
+            )
+        },
     },
 ];
 
@@ -1627,11 +2010,44 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let to =
                     input["to"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
                 let req = SendIn { to: to.unwrap_or_default(), cc: Vec::new(), message: s("message") };
-                let po = send_po(st, ctx, po.id, req).await?;
+                let (po, sent) = send_po(st, ctx, po.id, req).await?;
+                if !sent {
+                    // The company's rules send it for approval first: a person decides, never the assistant.
+                    let summary = format!("{} sent for approval", po.number);
+                    return Ok((json!({ "submitted_for_approval": true, "order": po.summary() }), card(summary, po.id)));
+                }
                 let summary = format!("Sent {} to {}", po.number, po.doc.sent_to.join(", "));
                 Ok((po.summary(), card(summary, po.id)))
             }
-            "list_expense_approvals" => Ok((queue(st, ctx).await?, None)),
+            "list_expense_approvals" => {
+                let mut out = queue(st, ctx).await?;
+                out["requests"] = json!(crate::approvals::queue(st, ctx).await?);
+                Ok((out, None))
+            }
+            "create_recurring_bill" => {
+                let t = |k: &str, d: &str| s(k).unwrap_or_else(|| d.to_string());
+                let bill: ExpenseData = serde_json::from_value(json!({
+                    "supplier_name": t("supplier_name", ""), "supplier_trn": s("supplier_trn"), "description": t("description", ""),
+                    "category": t("category", "other"), "net_amount": t("net_amount", "0"), "vat_amount": t("vat_amount", "0"),
+                    "treatment": t("treatment", "standard"), "currency": t("currency", "AED"),
+                }))
+                .map_err(|e| AppError::bad_request(format!("Invalid bill: {e}")))?;
+                let data = crate::sales::RecurringData {
+                    frequency: t("frequency", "monthly"),
+                    start_date: t("start_date", &invoices::today().to_string()),
+                    end_date: s("end_date"),
+                    max_runs: input["max_runs"].as_str().and_then(|m| m.parse().ok()),
+                    book: input["book"] == true || input["book"] == "true",
+                    bill: Some(bill),
+                    ..Default::default()
+                };
+                let r = crate::sales::insert_kind(st, ctx, data, "bill").await?;
+                let summary = format!("Recurring {} bill: {} from {}", r["frequency"].as_str().unwrap_or(""),
+                    r["name"].as_str().unwrap_or(""), r["next_run"].as_str().unwrap_or("-"));
+                let link = Some(format!("/c/{}/recurring?kind=bill", ctx.id));
+                Ok((json!({ "created": { "id": r["id"], "next_run": r["next_run"], "upcoming": r["upcoming"] } }),
+                    Some(ChatAction { tool: name.into(), ok: true, summary, link })))
+            }
             _ => Ok((json!({ "error": "unknown tool" }), None)),
         }
     }
@@ -1690,14 +2106,111 @@ mod tests {
             assert!(!allowed("billed", a), "billed orders are final: {a}");
         }
         assert!(allowed("cancelled", "delete") && !allowed("cancelled", "bill"));
+        assert!(allowed("partially_billed", "receive") && allowed("partially_billed", "bill"));
+        assert!(allowed("partially_billed", "close") && !allowed("partially_billed", "cancel"));
+        assert!(!allowed("received", "close") && !allowed("billed", "close"));
 
         let mut po = order(vec![line("10", "2", "S"), line("1", "100", "Z")]);
-        assert_eq!(po.doc.receipt_status(), "sent");
+        assert_eq!(po.doc.progress(), "sent");
         po.doc.input.lines[0].received = d("4");
-        assert_eq!(po.doc.receipt_status(), "partially_received");
+        assert_eq!(po.doc.progress(), "partially_received");
         po.doc.input.lines[0].received = d("10");
         po.doc.input.lines[1].received = d("1");
-        assert_eq!(po.doc.receipt_status(), "received");
+        assert_eq!(po.doc.progress(), "received");
+        po.doc.input.lines[0].billed = d("4");
+        assert_eq!(po.doc.progress(), "partially_billed");
+        po.doc.input.lines[0].billed = d("10");
+        po.doc.input.lines[1].billed = d("1");
+        assert_eq!(po.doc.progress(), "billed");
+    }
+
+    /// B089: a 100-unit order billed 40, 35 and 25 as the goods arrive; no unit is billed twice.
+    #[test]
+    fn several_bills_per_order() {
+        let mut po = order(vec![line("100", "10", "S")]);
+        let qty = |po: &Po| po.doc.billable().iter().map(|b| b.quantity).sum::<Decimal>();
+        assert_eq!(qty(&po), d("100"), "nothing arrived: the whole order is billable");
+        for (arrived, billed) in [("40", "40"), ("75", "35"), ("100", "25")] {
+            po.doc.input.lines[0].received = d(arrived);
+            let next = po.doc.billable();
+            assert_eq!((next.len(), next[0].quantity, next[0].net), (1, d(billed), d(billed) * d("10")));
+            po.doc.input.lines[0].billed += next[0].quantity;
+        }
+        assert!(po.doc.billable().is_empty(), "everything is billed: nothing left");
+        assert_eq!(po.doc.progress(), "billed");
+        // Explicit lines are checked against the order.
+        let req = |line: usize, q: &str| BillLineIn { line, quantity: d(q), unit_price: None };
+        assert!(bill_lines(&po, &[req(1, "1")]).is_err(), "no such line");
+        assert!(bill_lines(&po, &[req(0, "1"), req(0, "1")]).is_err(), "a line twice");
+        assert!(bill_lines(&po, &[req(0, "-1")]).is_err(), "negative");
+        let at = |r: &[BillLineIn]| match bill_lines(&po, r) {
+            Err(AppError::Validation(f)) => f.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        assert_eq!(at(&[req(0, "0"), req(5, "1")]), ["lines.1.line"], "the request's own position");
+        assert_eq!(at(&[req(0, "0")]), ["lines"], "lines all at 0: nothing on the bill");
+        assert!(matches!(bill_lines(&po, &[]), Err(AppError::Api { code: "nothing_to_bill", .. })));
+        let one = bill_lines(&po, &[BillLineIn { line: 0, quantity: d("2"), unit_price: Some(d("10.5")) }]).unwrap();
+        assert_eq!(one, [BilledLine { line: 0, quantity: d("2"), unit_price: d("10.5"), net: d("21.00") }]);
+    }
+
+    /// B089: quantity and price checks per line, against what arrived (three-way) or what was ordered (two-way).
+    #[test]
+    fn matching_finds_variances() {
+        let three = Matching { bill_on: "received".into(), ..Default::default() };
+        let mut po = order(vec![line("100", "10", "S")]);
+        let b = |q: &str, net: &str| BilledLine { line: 0, quantity: d(q), unit_price: d("10"), net: d(net) };
+        // 60 of 100 arrived, a bill for 60: matched; a second one for 50: more than arrived.
+        po.doc.input.lines[0].received = d("60");
+        assert!(variances(&po.doc.input.lines, &[b("60", "600")], &three, &[]).is_empty());
+        po.doc.input.lines[0].billed = d("60");
+        let v = variances(&po.doc.input.lines, &[b("50", "500")], &three, &[]);
+        assert_eq!(v, [Variance { line: Some(0), kind: "quantity".into(), expected: d("60"), actual: d("110") }]);
+        // Two-way: up to what was ordered; 110 is still more than 100.
+        let two = Matching::default();
+        assert_eq!(variances(&po.doc.input.lines, &[b("40", "400")], &two, &[]), []);
+        assert_eq!(variances(&po.doc.input.lines, &[b("50", "500")], &two, &[])[0].expected, d("100"));
+        // An invoice for 100 against 80 received is 20 units over even when its total is the order's.
+        po.doc.input.lines[0] = PoLine { received: d("80"), ..line("100", "10", "S") };
+        let v = variances(&po.doc.input.lines, &[b("100", "1000")], &three, &[]);
+        assert_eq!((v.len(), v[0].actual - v[0].expected), (1, d("20")));
+        // A quantity tolerance of 5%: 84 of 80 received matches, 84.01 does not.
+        let lax = Matching { quantity_tolerance_pct: d("5"), ..three.clone() };
+        assert!(variances(&po.doc.input.lines, &[b("84", "840")], &lax, &[]).is_empty());
+        assert_eq!(variances(&po.doc.input.lines, &[b("84.01", "840.10")], &lax, &[]).len(), 1);
+        // Price 3% above the order with a 2% tolerance: an exception; exactly 2% above matches.
+        let priced = Matching { price_tolerance_pct: d("2"), ..Matching::default() };
+        let at = |net: &str| BilledLine { line: 0, quantity: d("10"), unit_price: d("0"), net: d(net) };
+        assert!(variances(&po.doc.input.lines, &[at("102")], &priced, &[]).is_empty());
+        let v = variances(&po.doc.input.lines, &[at("103")], &priced, &[]);
+        assert_eq!(v, [Variance { line: Some(0), kind: "price".into(), expected: d("100"), actual: d("103") }]);
+        assert_eq!(variances(&po.doc.input.lines, &[at("100.01")], &Matching::default(), &[]).len(), 1, "0% tolerance");
+        // A charge on no order line (freight the order did not have).
+        let v = variances(&po.doc.input.lines, &[], &two, &[d("75")]);
+        assert_eq!(v, [Variance { line: None, kind: "unordered".into(), expected: d("0"), actual: d("75") }]);
+    }
+
+    /// B089: a supplier e-invoice's lines on the order's: by the order line it names, by description, by position.
+    #[test]
+    fn invoice_lines_map_to_order_lines() {
+        let mut po = order(vec![line("10", "5", "S"), line("2", "100", "S")]);
+        po.doc.input.lines[0].description = "A4 paper".into();
+        po.doc.input.lines[1].description = "Toner".into();
+        let l =
+            |r: Option<&str>, d_: &str, q: &str, net: &str| (r.map(str::to_string), d_.to_string(), d(q), None, d(net));
+        // By reference (BT-132 "2" is the second line), by description, and a freight line on neither.
+        let (billed, rest) = map_lines(
+            &po.doc,
+            &[l(Some("2"), "Cartridge", "2", "200"), l(None, "a4 PAPER", "10", "50"), l(None, "Freight", "1", "30")],
+        );
+        assert_eq!(
+            billed.iter().map(|b| (b.line, b.quantity, b.unit_price)).collect::<Vec<_>>(),
+            [(1, d("2"), d("100")), (0, d("10"), d("5"))]
+        );
+        assert_eq!(rest, [d("30")]);
+        // Same number of lines, other names: by position.
+        let (billed, rest) = map_lines(&po.doc, &[l(None, "Paper", "10", "50"), l(None, "Ink", "2", "200")]);
+        assert_eq!((billed.len(), billed[1].line, rest.len()), (2, 1, 0));
     }
 
     #[test]
@@ -1706,7 +2219,7 @@ mod tests {
         let t = po.doc.totals();
         assert_eq!((t.net, t.vat, t.total), (d("125.00"), d("1.25"), d("126.25")));
         let bill = |po: &Po| {
-            let mut e = bill_data(po, &[], "2026-12-05".into());
+            let mut e = bill_data(po, &[], "2026-12-05".into(), &po.doc.billable());
             e.normalize();
             e
         };
@@ -1742,15 +2255,23 @@ mod tests {
 
     #[test]
     fn approval_rule() {
-        let off = ApprovalSettings::default();
+        let off = Rule::default();
         assert!(!needs_approval(&off, Role::Accountant, d("10")));
-        let on = ApprovalSettings { enabled: true, threshold_aed: Some(d("5000")) };
+        let on = Rule { enabled: true, threshold_aed: Some(d("5000")) };
         assert!(needs_approval(&on, Role::Accountant, d("10")), "accountants always need approval");
         assert!(!needs_approval(&on, Role::Admin, d("5000")));
         assert!(needs_approval(&on, Role::Admin, d("5000.01")));
         assert!(!needs_approval(&on, Role::Owner, d("1000000")));
-        let no_threshold = ApprovalSettings { enabled: true, threshold_aed: None };
+        let no_threshold = Rule { enabled: true, threshold_aed: None };
         assert!(!needs_approval(&no_threshold, Role::Admin, d("1000000")));
+        // Stored before the other kinds: the flat rule is the expenses' and the others are off.
+        let old: ApprovalSettings = serde_json::from_value(json!({ "enabled": true, "threshold_aed": "10" })).unwrap();
+        assert_eq!(
+            (old.expenses.clone(), old.invoices.enabled, old.matching.clone()),
+            (Rule { enabled: true, threshold_aed: Some(d("10")) }, false, Matching::default())
+        );
+        assert_eq!(serde_json::to_value(&old).unwrap()["enabled"], true, "still flat");
+        assert!(old.rule("journal").is_some() && old.rule("bill").is_none());
     }
 
     #[test]

@@ -31,6 +31,11 @@ export type Journal = {
 	reverses?: string;
 	reversed: boolean;
 	created_at: string;
+	/** Not in the books while it waits for approval, or once rejected (docs/PURCHASING.md "Approvals"). */
+	posted?: boolean;
+	approval?: import('./purchasing.ts').ApprovalRequest | null;
+	/** A recurring accrual's reversal on the 1st, made with it. */
+	auto_reversal?: boolean;
 };
 
 export type TrialBalance = {

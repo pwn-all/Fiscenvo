@@ -57,11 +57,11 @@
 	let detail = $state<InboundDetail | null>(null);
 	let open = $state(false);
 	// `treatment` empty: line by line, as the document's VAT categories say.
-	let conv = $state({ category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '' });
+	let conv = $state({ category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
 
 	function show(d: InboundDetail) {
 		detail = d;
-		conv = { category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '' };
+		conv = { category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
 		open = true;
 	}
 
@@ -85,6 +85,7 @@
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
 			// A document our customer raised for us is booked as our sale: no purchase options apply.
 			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'exchange_rate', 'purchase_order_id']) delete body[k];
+			else if (detail.expected_bill && conv.replace) body.replaces = detail.expected_bill.id;
 			const r = await post<{ inbound: InboundDetail; expense?: { id: string }; invoice?: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
 			detail = { ...detail, ...r.inbound, parsed: detail.parsed, suggestion: detail.suggestion };
 			toast(detail.raised_by_buyer ? t('ei.booked_sale') : t('inb.converted_toast'));
@@ -207,7 +208,7 @@
 								<span class="grow stack tight">
 									<span class="strong">{d.supplier_name ?? d.filename ?? t('inbst.invalid')}</span>
 									<span class="small muted">
-										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : d.source === 'asp' ? t('mnd.source_asp') : t('inb.source_upload')}
+										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : d.source === 'asp' ? t('mnd.source_asp') : d.source === 'email' ? `${t('wf.in.email_copy')} · ${d.sender ?? ''}` : t('inb.source_upload')}
 									</span>
 									<span class="row tight-row">
 										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>
@@ -344,6 +345,15 @@
 							{/if}
 							{#if detail.blocking?.length}
 								<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
+							{/if}
+							{#if detail.source === 'email'}
+								<p class="small muted">{t('wf.in.email_copy_hint', { sender: detail.sender ?? '' })}</p>
+							{/if}
+							{#if detail.expected_bill}
+								<label class="check">
+									<input type="checkbox" bind:checked={conv.replace} />
+									<span>{t('wf.in.replaces', { date: date(detail.expected_bill.date), amount: money(detail.expected_bill.net_amount, detail.expected_bill.currency) })}</span>
+								</label>
 							{/if}
 							{#if detail.purchase_order}
 								<label class="check">

@@ -437,6 +437,24 @@ and in no return. VAT comes from invoices and purchases, payments to the FTA are
 correction of a filed return is entered on a later return ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)).
 Reversing an older journal that touched them stays possible.
 
+When the company's rules ask for it ([PURCHASING.md](PURCHASING.md#approvals): accountants always, admins above an
+amount, the owner never), a new journal or reversal waits for an admin or the owner other than its maker (`202 {
+id, approval: "pending" }`): it is listed (`posted: false`, `approval`) but is in no report, trial balance or return
+until approved; approving posts it (`POST /journals/:id/approve`, refused into a closed period), a rejected one never
+posts and is not reversed (`409 not_posted`).
+
+### Recurring journals
+
+Accruals, allocations and other entries that repeat (Accounting → Journal → **Recurring journals**,
+`/ledger/recurring-journals`; B090): a schedule holds the entry (memo, lines; no VAT accounts) and its cadence as
+recurring invoices do; each run of the automation posts it dated on the run (a monthly accrual: start on a month's last
+day). With `reverse` the entry is reversed on the first day of the next month in the same run (`auto_reversal` on the
+reversal, which posts with its journal and waits for approval with it). Each date is made once, also by two runs at the
+same moment, and no copy of a month is made again once it is done; a run dated in a closed period (a filed VAT period or
+closed books) is not made: the schedule pauses with the reason and that date is skipped, so resuming it goes on with
+the next one (the closed month is not made later). Edits of a schedule are in the amendment history as
+`recurring_journals` (recurring bills: `recurring_bills`), each in its own area.
+
 ## Amendments
 
 The FTA's Tax Accounting Software checklist asks that recorded entries are protected once a period is
@@ -630,9 +648,13 @@ of the financial year of `to`/`as_of` (which default to today).
 | PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason?, adjusting_entries_only? }`; `adjusting_entries_only`: [corrections by adjusting entries only](#corrections-by-adjusting-entries), audited; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
 | GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null) with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
-| GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
-| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }`; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
-| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |
+| GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`, `posted`, `approval`, `auto_reversal`) |
+| POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
+| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in a closed period (also on create); `409 not_posted` for a journal not approved |
+| POST | `/journals/:id/approve`, `/journals/:id/reject` | admin | `{ comment?, updated_at? }` (a reason to reject) |
+| GET / POST | `/recurring-journals` | viewer / accountant | `{ name?, frequency, interval, start_date, end_date?, max_runs?, reverse, journal: { memo, reference?, lines } }` |
+| GET / PUT / DELETE | `/recurring-journals/:id` | viewer / accountant | With `upcoming` and `history` (`status`: posted, pending, rejected) |
+| POST | `/recurring-journals/:id/pause` | accountant | `{ paused }` |
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |

@@ -32,7 +32,9 @@
 		'purchasing_settings',
 		'payment_batch_settings',
 		'recurring',
-		'purchase_orders'
+		'purchase_orders',
+		'recurring_bills',
+		'recurring_journals'
 	];
 	let tab = $state<'log' | 'amendments'>('log');
 	let filters = $state({ from: '', to: '', user_id: '', action: '', record: '', kind: '' });

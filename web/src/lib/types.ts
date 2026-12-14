@@ -485,6 +485,8 @@ export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_anci
 export type EinvoiceExclusion = (typeof EINVOICE_EXCLUSIONS)[number];
 
 export type Invoice = InvoiceInput & {
+	/** A draft sent for approval (docs/PURCHASING.md "Approvals"): waiting, or rejected with the reason. */
+	approval?: import('./purchasing.ts').ApprovalRequest | null;
 	/** Where its e-invoice goes, `scheme:value`: on a predefined endpoint (`0235:99000000…`) nobody receives it over Peppol. */
 	buyer_endpoint?: string;
 	/** A deemed supply booked as its VAT only: nothing to collect. */
@@ -808,8 +810,8 @@ export type Expense = ExpenseInput & {
 	attachment_type?: string;
 	totals: { net_aed: string; vat_aed: string; recoverable_vat_aed: string; residual_vat_aed: string; total_aed: string };
 	locked: boolean;
-	/** Expense approvals (docs/PURCHASING.md): null when booked. */
-	approval?: 'pending' | 'rejected' | null;
+	/** Expense approvals (docs/PURCHASING.md): null when booked; `expected`: a recurring bill waiting for the supplier's invoice. */
+	approval?: 'pending' | 'rejected' | 'expected' | null;
 	/** Booked at some point: deleting it voids it and keeps it (record retention). */
 	ever_booked?: boolean;
 	submitted_by?: string | null;

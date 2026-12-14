@@ -59,7 +59,7 @@ const LOCAL: UtcOffset = match UtcOffset::from_hms(4, 0, 0) {
 };
 const IMAP_AAD: &str = "companies-imap";
 /// Bytes read of one message from the mailbox.
-const FETCH_MAX: usize = 2 * 1024 * 1024;
+pub(crate) const FETCH_MAX: usize = 2 * 1024 * 1024;
 /// Bytes one IMAP command may collect before its tagged answer (a fetched message, a long SEARCH).
 const COMMAND_MAX: usize = 4 * FETCH_MAX;
 /// Phrases that mean "stop writing to me" (English and Arabic).
@@ -493,15 +493,15 @@ async fn mailbox_test(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     Ok(Json(json!({ "ok": true, "messages": fetched.exists })))
 }
 
-fn imap_error(code: &'static str) -> AppError {
+pub(crate) fn imap_error(code: &'static str) -> AppError {
     AppError::new(StatusCode::BAD_GATEWAY, "imap_failed", format!("The mailbox could not be read ({code})"))
 }
 
 // --- A minimal IMAP4rev1 client: LOGIN, SELECT, UID SEARCH, UID FETCH BODY.PEEK[], LOGOUT -----------
 
 pub(crate) struct Fetched {
-    uid_validity: u64,
-    exists: u64,
+    pub(crate) uid_validity: u64,
+    pub(crate) exists: u64,
     /// (uid, raw RFC 5322 message)
     pub(crate) messages: Vec<(u64, Vec<u8>)>,
 }
@@ -509,7 +509,7 @@ pub(crate) struct Fetched {
 /// Reads up to `limit` messages after `last_uid` (all of them when the folder's UIDVALIDITY changed).
 /// TLS is mandatory and the certificate is checked against the host name; plaintext only to a
 /// loopback test server with `ALLOW_INSECURE_SMTP`.
-async fn imap_fetch(
+pub(crate) async fn imap_fetch(
     cfg: &Config,
     m: &MailboxSettings,
     last: Option<(u64, u64)>,

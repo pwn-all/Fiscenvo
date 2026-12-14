@@ -408,6 +408,7 @@
 			<div class="stack loose">
 				<SmtpSettings {cid} />
 				<MailboxSettings {cid} />
+				<MailboxSettings {cid} kind="bills" />
 				<AgentSettings {cid} />
 			</div>
 		{:else}<div class="alert">{t('smtp.admin_only')}</div>{/if}

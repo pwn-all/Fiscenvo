@@ -940,7 +940,9 @@ errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit 
 once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to
 stock with the credit note and leave again with the new invoice), which settles what is still owed on it; and a
 draft copy dated today, without the old date of supply (the credit note and the new invoice fall in the same
-period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once.
+period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once. Where
+the member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)) it is refused (`409
+approval_required`): the credit note is then made and issued for approval on its own.
 
 ## Excluded transactions and VAT groups
 

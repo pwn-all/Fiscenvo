@@ -55,6 +55,9 @@ pub struct PartyInfo {
 #[serde(default)]
 pub struct ParsedLine {
     pub description: String,
+    /// The buyer's purchase order line it bills (BT-132, `OrderLineReference/LineID`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_line: Option<String>,
     pub quantity: Decimal,
     pub unit_code: Option<String>,
     pub unit_price: Option<Decimal>,
@@ -225,6 +228,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
                 description: text(at(l, "cac:Item/cbc:Name"))
                     .or_else(|| text(at(l, "cac:Item/cbc:Description")))
                     .unwrap_or_default(),
+                order_line: text(at(l, "cac:OrderLineReference/cbc:LineID")),
                 quantity: amount(el(l, CBC, qty_tag)).unwrap_or(Decimal::ONE),
                 unit_code: el(l, CBC, qty_tag).and_then(|q| q.attribute("unitCode")).map(str::to_string),
                 unit_price: amount(at(l, "cac:Price/cbc:PriceAmount")),
@@ -674,13 +678,16 @@ struct InboundDoc {
     /// Raised for us by a customer: the sale it was booked as (`raised_by_buyer`).
     #[serde(skip_serializing_if = "Option::is_none")]
     invoice_id: Option<Uuid>,
+    /// Who emailed it to the bills mailbox (`source` "email", `bills_mailbox.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
 }
 
 impl InboundDoc {
     fn new(xml: String, filename: Option<String>) -> Self {
         match parse_ubl(&xml) {
-            Ok(p) => Self { filename, xml, parsed: Some(p), error: None, purchase_order_id: None, invoice_id: None },
-            Err(e) => Self { filename, xml, parsed: None, error: Some(e), purchase_order_id: None, invoice_id: None },
+            Ok(p) => Self { filename, xml, parsed: Some(p), ..Default::default() },
+            Err(e) => Self { filename, xml, error: Some(e), ..Default::default() },
         }
     }
 
@@ -738,7 +745,7 @@ impl Stored {
             "raised_by_buyer": p.is_some_and(|p| raised_by_buyer(p, us)), "filename": self.doc.filename, "error": self.doc.error,
             "kind": p.map(|p| p.kind.clone()), "number": p.map(|p| p.number.clone()), "issue_date": p.map(|p| p.issue_date.clone()),
             "supplier_name": p.map(|p| p.supplier.name.clone()), "supplier_trn": p.and_then(|p| p.supplier.trn.clone()),
-            "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable),
+            "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable), "sender": self.doc.sender,
             "blocking": checks.as_deref().map(blocking), "checks": checks, "duplicate_of": dup,
         })
     }
@@ -855,6 +862,28 @@ pub(crate) async fn insert_from_supplier(
     .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
     .execute(db)
     .await?;
+    Ok(id)
+}
+
+/// An e-invoice XML that arrived as an email attachment in the bills mailbox (`source` "email"): a copy, not a delivery
+/// through the e-invoicing network (Ministerial Decision 243/2025: e-invoices are exchanged through accredited
+/// providers), stored like an upload in the caller's transaction with who sent it.
+pub(crate) async fn insert_from_mailbox(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    xml: String,
+    filename: Option<String>,
+    sender: String,
+) -> AppResult<Uuid> {
+    let doc = InboundDoc { sender: Some(sender), ..InboundDoc::new(xml, filename) };
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO inbound_invoices (id, company_id, source, status, data) VALUES ($1, $2, 'email', $3, $4)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(doc.status())
+        .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+        .execute(db)
+        .await?;
     Ok(id)
 }
 
@@ -1000,6 +1029,9 @@ struct ConvertIn {
     allow_duplicate: bool,
     /// The open purchase order this invoice bills (see `purchasing::match_for`).
     purchase_order_id: Option<Uuid>,
+    /// The expected bill (a recurring bill's, `expenses::expected_for`) this invoice is: it goes to the trash as the
+    /// invoice is booked, so the cost and its VAT are there once.
+    replaces: Option<Uuid>,
     /// Why it is booked although a blocking check failed (`BLOCKING`): a person's decision, kept in the notes.
     confirm: Option<String>,
 }
@@ -1029,6 +1061,9 @@ async fn convert(
             "A customer raised this for you: it is booked as your sale",
         ));
     }
+    if po.is_some() && p.kind != "invoice" {
+        return Err(AppError::field("purchase_order_id", "invalid")); // a credit note bills no order
+    }
     let blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
@@ -1056,6 +1091,18 @@ async fn convert(
     let date = data.validate()?;
     // One commit for the expense and the converted mark, and only from `ready`: a retry or a second tab
     // gets a 409 and its expense is rolled back.
+    // The order's lines it bills (B089): matched and checked line by line against what was ordered and received.
+    let billing = match po.as_ref() {
+        Some(po) => {
+            let lines: Vec<_> = p
+                .lines
+                .iter()
+                .map(|l| (l.order_line.clone(), l.description.clone(), l.quantity, l.unit_price, l.net))
+                .collect();
+            Some((crate::purchasing::map_lines(&po.doc, &lines), crate::purchasing::settings(st, ctx).await?.matching))
+        }
+        None => None,
+    };
     let file = Some((item.doc.xml.as_bytes(), "application/xml"));
     let (expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
     let done = sqlx::query(
@@ -1070,17 +1117,43 @@ async fn convert(
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("not_ready", "This invoice was converted or dismissed meanwhile"));
     }
+    if let Some(old) = opts.replaces {
+        let gone = sqlx::query(
+            "UPDATE expenses SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 \
+             AND approval = 'expected' AND deleted_at IS NULL",
+        )
+        .bind(old)
+        .bind(ctx.id)
+        .bind(ctx.auth.user_id)
+        .execute(&mut *tx)
+        .await?;
+        if gone.rows_affected() == 0 {
+            return Err(AppError::field("replaces", "invalid"));
+        }
+        // Its schedule's history shows the bill that came instead.
+        sqlx::query(
+            "UPDATE recurring_runs SET invoice_id = $2 WHERE invoice_id = $1 \
+             AND recurring_id IN (SELECT id FROM recurring WHERE company_id = $3)",
+        )
+        .bind(old)
+        .bind(expense.id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    }
     // The purchase order it bills is marked in the same commit: billed meanwhile, nothing is recorded.
-    if let Some(po) = po.as_mut() {
-        crate::purchasing::claim_bill(&mut tx, ctx, po, expense.id).await?;
+    let mut held = false;
+    if let (Some(po), Some(((lines, unordered), matching))) = (po.as_mut(), billing) {
+        held = crate::purchasing::claim_bill(&mut tx, ctx, po, &expense, lines, &unordered, &matching).await?;
     }
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
     if let Some(po) = &po {
-        crate::purchasing::billed(st, ctx, po, &expense).await?;
+        crate::purchasing::billed(st, ctx, po, &expense, held).await?;
     }
     let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
-    let details = json!({ "inbound_id": id, "expense_id": expense.id, "overridden": overridden });
+    let details =
+        json!({ "inbound_id": id, "expense_id": expense.id, "overridden": overridden, "replaced": opts.replaces });
     ctx.audit(&st.db, "inbound.converted", details).await;
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();
@@ -1129,7 +1202,9 @@ async fn read(
     let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let us = Us::load(&st, &ctx).await?;
     let mut out = s.detail(s.duplicate(&all, &exp), &us);
-    let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready") {
+    // Only an invoice bills an order (a credit note is converted on its own).
+    let invoice = s.doc.parsed.as_ref().is_some_and(|p| p.kind == "invoice");
+    let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready" && invoice) {
         Some(po) => {
             crate::purchasing::load(&st, &ctx, po).await.ok().filter(|p| crate::purchasing::allowed(&p.status, "bill"))
         }
@@ -1139,7 +1214,7 @@ async fn read(
         // The order the supplier named in its portal (it was one of its own open orders then).
         out["purchase_order"] =
             json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status });
-    } else if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready") {
+    } else if let Some(p) = s.doc.parsed.as_ref().filter(|_| s.status == "ready" && invoice) {
         out["purchase_order"] = json!(
             crate::purchasing::match_for(
                 &st,
@@ -1151,6 +1226,12 @@ async fn read(
             )
             .await?
         );
+    }
+    if let Some(p) = s.doc.parsed.as_ref().filter(|p| s.status == "ready" && p.kind == "invoice") {
+        // The expected bill of a recurring schedule it most likely is (B090): converting it with `replaces` books it
+        // in its place.
+        let (trn, name) = (p.supplier.trn.as_deref(), &p.supplier.name);
+        out["expected_bill"] = json!(expenses::expected_for(&st, &ctx, trn, name, &p.currency, p.tax_exclusive).await?);
     }
     Ok(Json(out))
 }

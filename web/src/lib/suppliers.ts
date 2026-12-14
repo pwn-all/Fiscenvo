@@ -131,7 +131,7 @@ export function payeeOf(profiles: Supplier[], b: { supplier_name: string; suppli
 	return { linked, dangling: !!b.supplier_id && !linked, fits: linked ? [] : profiles.filter((p) => p.id && fitsBill(p, b)) };
 }
 
-export type BillState = 'unpaid' | 'scheduled' | 'in_progress' | 'paid';
+export type BillState = 'unpaid' | 'on_hold' | 'scheduled' | 'in_progress' | 'paid';
 export type Bill = {
 	id: string;
 	supplier_name: string;
@@ -222,14 +222,14 @@ export type PaymentSettings = {
 
 /** Tone of a batch or bill state badge. */
 export const tone = (s: string) =>
-	({ paid: 'ok', approved: 'info', sent: 'info', in_progress: 'info', pending: 'warn', scheduled: 'warn', unpaid: '', cancelled: '' })[s] ?? '';
+	({ paid: 'ok', approved: 'info', sent: 'info', in_progress: 'info', pending: 'warn', scheduled: 'warn', on_hold: 'danger', unpaid: '', cancelled: '' })[s] ?? '';
 
 // --- The supplier's page ---------------------------------------------------------------------------------
 
 export type SupplierOrder = {
 	id: string;
 	number: string;
-	status: 'sent' | 'partially_received' | 'received' | 'billed' | 'cancelled';
+	status: 'sent' | 'partially_received' | 'received' | 'partially_billed' | 'billed' | 'cancelled';
 	issue_date: string;
 	expected_date: string | null;
 	currency: string;

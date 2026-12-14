@@ -1,13 +1,14 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
 import type { Expense } from './types.ts';
 
-export type PoStatus = 'draft' | 'sent' | 'partially_received' | 'received' | 'billed' | 'cancelled';
-export const PO_STATUSES: PoStatus[] = ['draft', 'sent', 'partially_received', 'received', 'billed', 'cancelled'];
+export type PoStatus = 'draft' | 'sent' | 'partially_received' | 'received' | 'partially_billed' | 'billed' | 'cancelled';
+export const PO_STATUSES: PoStatus[] = ['draft', 'sent', 'partially_received', 'received', 'partially_billed', 'billed', 'cancelled'];
 export const PO_TONE: Record<PoStatus, string> = {
 	draft: '',
 	sent: 'info',
 	partially_received: 'warn',
 	received: 'accent',
+	partially_billed: 'accent',
 	billed: 'ok',
 	cancelled: 'danger'
 };
@@ -22,6 +23,8 @@ export type PoLine = {
 	unit_price: string;
 	tax_category: PoLineCategory;
 	received?: string;
+	/** Billed so far, by every bill of the order. */
+	billed?: string;
 };
 export type PoInput = {
 	supplier: Supplier;
@@ -37,6 +40,37 @@ export type PoInput = {
 	custom_fields?: Record<string, unknown>;
 };
 export type PoReceipt = { date: string; lines: { line: number; quantity: string }[]; movements: string[]; by: string; at: string };
+/** A difference between a bill and its order (docs/PURCHASING.md "Several bills and matching"). */
+export type Variance = { line: number | null; kind: 'quantity' | 'price' | 'unordered'; expected: string; actual: string };
+/** An approval request (invoices, credit notes, orders, journals, bills held by matching). */
+export type ApprovalKind = 'invoice' | 'credit_note' | 'purchase_order' | 'journal' | 'bill';
+export type ApprovalRequest = {
+	id: string;
+	kind: ApprovalKind;
+	record_id: string;
+	parent_id?: string | null;
+	status: 'pending' | 'approved' | 'rejected';
+	label: string;
+	amount_aed: string;
+	variances?: Variance[];
+	decision?: { status: string; by_name: string; at: string; comment: string | null } | null;
+	submitted_by_name?: string | null;
+	can_decide?: boolean;
+	mine?: boolean;
+	created_at: string;
+	updated_at: string;
+};
+export type PoBill = {
+	expense_id: string;
+	date: string;
+	document_number?: string | null;
+	lines: { line: number; quantity: string; unit_price: string; net: string }[];
+	variances: Variance[];
+	by: string;
+	at: string;
+	hold?: 'pending' | 'approved' | 'rejected' | null;
+	hold_request?: ApprovalRequest | null;
+};
 export type PurchaseOrder = PoInput & {
 	id: string;
 	number: string;
@@ -48,6 +82,9 @@ export type PurchaseOrder = PoInput & {
 	created_by?: string | null;
 	/** The supplier's answer in its portal (docs/SUPPLIERS.md). */
 	supplier_ack?: { decision: 'accepted' | 'rejected'; at: string; note: string | null } | null;
+	bills?: PoBill[];
+	/** Its approval before it goes out, when the company's rules ask for one. */
+	approval?: ApprovalRequest | null;
 	totals: { net: string; vat: string; total: string; total_aed: string; received_net: string };
 	created_at: string;
 	updated_at: string;
@@ -67,6 +104,31 @@ export type PoSummary = {
 	total_aed: string;
 };
 
-export type ApprovalSettings = { enabled: boolean; threshold_aed?: string | null };
+export type Rule = { enabled: boolean; threshold_aed?: string | null };
+export type Matching = { bill_on: 'ordered' | 'received'; quantity_tolerance_pct: string; price_tolerance_pct: string };
+/** Expenses' rule (flat) and the other kinds' (docs/PURCHASING.md "Approvals"). */
+export type ApprovalSettings = Rule & {
+	invoices?: Rule;
+	credit_notes?: Rule;
+	purchase_orders?: Rule;
+	journals?: Rule;
+	matching?: Matching;
+};
+export type RequestQueue = { settings: ApprovalSettings; requests: ApprovalRequest[] };
+/** Where a request is decided (its record's area). */
+export function decideUrl(cid: string, r: ApprovalRequest, verb: 'approve' | 'reject'): string {
+	const b = `/api/companies/${cid}`;
+	if (r.kind === 'invoice' || r.kind === 'credit_note') return `${b}/invoices/${r.record_id}/${verb}`;
+	if (r.kind === 'purchase_order') return `${b}/purchase-orders/${r.record_id}/${verb}`;
+	if (r.kind === 'journal') return `${b}/ledger/journals/${r.record_id}/${verb}`;
+	return `${b}/purchase-orders/${r.parent_id}/bills/${r.record_id}/${verb}`;
+}
+/** The page of a request's record. */
+export function recordHref(cid: string, r: ApprovalRequest): string {
+	if (r.kind === 'invoice' || r.kind === 'credit_note') return `/c/${cid}/invoices/${r.record_id}`;
+	if (r.kind === 'purchase_order') return `/c/${cid}/purchase-orders/${r.record_id}`;
+	if (r.kind === 'journal') return `/c/${cid}/accounting?tab=journal`;
+	return `/c/${cid}/purchase-orders/${r.parent_id}`;
+}
 export type QueuedExpense = Expense & { submitted_by_name?: string | null; can_decide: boolean };
 export type ApprovalQueue = { settings: ApprovalSettings; pending: QueuedExpense[]; rejected: QueuedExpense[] };

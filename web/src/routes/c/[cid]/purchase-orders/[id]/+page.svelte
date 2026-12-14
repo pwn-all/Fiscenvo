@@ -56,7 +56,8 @@
 		busy = name;
 		try {
 			po = await run();
-			toast(t(done as 'po.saved'));
+			// Marked sent but still a draft: it waits for approval (docs/PURCHASING.md "Approvals").
+			toast(name === 'sent' && po.status === 'draft' ? t('wf.submitted_toast') : t(done as 'po.saved'));
 			return true;
 		} catch (e) {
 			toastError(e);
@@ -82,7 +83,7 @@
 			const to = mail.to.split(/[,;\s]+/).filter(Boolean);
 			po = await post<PurchaseOrder>(`${base}/email`, { to, message: mail.message.trim() || undefined });
 			emailOpen = false;
-			toast(t('po.sent_toast'));
+			toast(po.status === 'draft' ? t('wf.submitted_toast') : t('po.sent_toast'));
 		} catch (err) {
 			mailErrs = fieldErrors(err);
 			toastError(err);
@@ -142,15 +143,35 @@
 
 	// --- Bill ----------------------------------------------------------------------------------------
 	let billOpen = $state(false);
-	let bill = $state({ date: today(), document_number: '' });
+	let bill = $state({ date: today(), document_number: '', qty: [] as string[], price: [] as string[] });
+	let billErrs = $state<Record<string, string>>({});
+	// What the next bill covers by default: what arrived and is not billed yet; with nothing arrived, what was ordered.
+	const billable = (i: number) => {
+		const l = po!.lines[i]!;
+		const any = po!.lines.some((x) => Number(x.received ?? 0) > 0);
+		return Math.max(0, (any ? Number(l.received ?? 0) : Number(l.quantity)) - Number(l.billed ?? 0));
+	};
+	function openBill() {
+		bill = { date: today(), document_number: '', qty: po!.lines.map((_, i) => String(billable(i))), price: po!.lines.map((l) => l.unit_price) };
+		billErrs = {};
+		billOpen = true;
+	}
+	async function closeOrder() {
+		if (!(await ask({ title: t('wf.close_title'), body: t('wf.close_body'), confirm: t('wf.close') }))) return;
+		await act('close', () => post<PurchaseOrder>(`${base}/close`), 'wf.closed_toast');
+	}
 	async function makeBill(e: SubmitEvent) {
 		e.preventDefault();
 		busy = 'bill';
+		billErrs = {};
+		// Every line, in the order's order: those at 0 are not on the bill (all at 0: `lines: required`).
+		const lines = bill.qty.map((q, line) => ({ line, quantity: q.trim() || '0', unit_price: bill.price[line]?.trim() || undefined }));
 		try {
 			const send = (allow_duplicate: boolean) =>
 				post<{ purchase_order: PurchaseOrder; expense: { id: string } }>(`${base}/bill`, {
 					date: bill.date,
 					document_number: bill.document_number.trim() || undefined,
+					lines,
 					allow_duplicate
 				});
 			let r;
@@ -166,6 +187,13 @@
 			billOpen = false;
 			toast(t('po.billed_toast'));
 		} catch (err) {
+			// `lines.N.field`: N is the order line (one sent per line).
+			billErrs = Object.fromEntries(
+				Object.entries(fieldErrors(err)).map(([k, v]) => {
+					const m = /^lines\.(\d+)\.(.*)$/.exec(k);
+					return [m ? `${m[2]}.${m[1]}` : k, v];
+				})
+			);
 			toastError(err);
 		} finally {
 			busy = '';
@@ -218,13 +246,16 @@
 					{#if is('draft')}
 						<button class="btn" onclick={() => act('sent', () => post<PurchaseOrder>(`${base}/mark-sent`), 'po.saved')} disabled={!!busy}>{t('po.mark_sent')}</button>
 					{/if}
-					{#if is('sent', 'partially_received')}
+					{#if is('sent', 'partially_received') || (is('partially_billed') && po.lines.some((_, i) => outstanding(i) > 0))}
 						<button class="btn" onclick={openReceive} disabled={!!busy}><Icon name="box" size={18} />{t('po.receive')}</button>
 					{/if}
-					{#if is('sent', 'partially_received', 'received')}
-						<button class="btn primary" onclick={() => ((bill = { date: today(), document_number: '' }), (billOpen = true))} disabled={!!busy}>
+					{#if is('sent', 'partially_received', 'received', 'partially_billed')}
+						<button class="btn primary" onclick={openBill} disabled={!!busy}>
 							<Icon name="receipt" size={18} />{t('po.bill')}
 						</button>
+					{/if}
+					{#if is('partially_billed')}
+						<button class="btn ghost" onclick={closeOrder} disabled={!!busy}>{t('wf.close')}</button>
 					{/if}
 					{#if is('draft', 'sent')}
 						<button class="btn ghost danger" onclick={cancel} disabled={!!busy}>{t('po.cancel')}</button>
@@ -238,6 +269,18 @@
 				<a class="btn primary" href="/c/{cid}/expenses?open={po.expense_id}"><Icon name="receipt" size={18} />{t('po.open_expense')}</a>
 			{/if}
 		</div>
+
+		{#if po.approval && po.status === 'draft'}
+			<div class="alert {po.approval.status === 'rejected' ? 'danger' : po.approval.status === 'approved' ? 'ok' : 'warn'}" role="status">
+				{#if po.approval.status === 'pending'}
+					<strong>{t('wf.approval.pending', { date: date(po.approval.created_at.slice(0, 10)) })}</strong>
+				{:else if po.approval.status === 'approved'}
+					<strong>{t('wf.approval.approved', { name: po.approval.decision?.by_name ?? '' })}</strong> {t('wf.po_approved_hint')}
+				{:else}
+					<strong>{t('wf.approval.rejected', { name: po.approval.decision?.by_name ?? '', comment: po.approval.decision?.comment ?? '' })}</strong>
+				{/if}
+			</div>
+		{/if}
 
 		{#if po.supplier_ack}
 			<div class="alert {po.supplier_ack.decision === 'accepted' ? 'ok' : 'danger'}" role="status">
@@ -279,6 +322,7 @@
 									<th>{t('po.description')}</th>
 									<th class="num">{t('po.ordered')}</th>
 									<th class="num">{t('po.received')}</th>
+									<th class="num">{t('wf.billed')}</th>
 									<th class="num">{t('po.price')}</th>
 									<th>{t('po.vat')}</th>
 									<th class="num">{t('po.net')}</th>
@@ -290,6 +334,7 @@
 										<td>{l.description}</td>
 										<td class="num">{num(l.quantity)} <span class="muted small">{tc('unit', l.unit_code)}</span></td>
 										<td class="num" class:done={Number(l.received) >= Number(l.quantity)}>{num(l.received ?? '0')}</td>
+										<td class="num" class:done={Number(l.billed ?? 0) === Number(l.quantity)} class:over={Number(l.billed ?? 0) > Number(l.quantity)}>{num(l.billed ?? '0')}</td>
 										<td class="num">{money(l.unit_price, po.currency)}</td>
 										<td>{tc('tax', l.tax_category)}</td>
 										<td class="num">{money(lineNet(l.quantity, l.unit_price), po.currency)}</td>
@@ -306,8 +351,41 @@
 					{#if po.notes}<p class="small pre">{po.notes}</p>{/if}
 				</section>
 
-				{#if po.receipts.length}
-					<aside class="card stack">
+				{#if po.receipts.length || po.bills?.length}
+					<aside class="stack">
+						{#if po.bills?.length}
+							<section class="card stack">
+								<h2>{t('wf.bills')}</h2>
+								<ul class="stack tight receipts">
+									{#each po.bills as b (b.expense_id)}
+										<li class="stack tight">
+											<div class="row between">
+												<a href="/c/{cid}/expenses?open={b.expense_id}" class="strong">{b.document_number ?? date(b.date)}</a>
+												<span class="num">{money(b.lines.reduce((s, x) => s + Number(x.net), 0).toFixed(2), po.currency)}</span>
+											</div>
+											<span class="small muted">{date(b.date)} · {b.by}</span>
+											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency)}</span>{/each}
+											{#if !b.variances.length}
+												<span><span class="badge ok">{t('wf.matched')}</span></span>
+											{:else}
+												{#each b.variances as v, i (i)}
+													<span class="small warn-text">{t(`wf.var.${v.kind}` as 'wf.var.quantity', { expected: v.kind === 'quantity' ? num(v.expected) : money(v.expected, po.currency), actual: v.kind === 'quantity' ? num(v.actual) : money(v.actual, po.currency) })}</span>
+												{/each}
+												<span class="row hold">
+													<span class="badge {b.hold === 'approved' ? 'ok' : b.hold === 'rejected' ? 'danger' : 'warn'}">
+														{b.hold === 'approved' ? t('wf.hold.approved', { name: b.hold_request?.decision?.by_name ?? '' }) : b.hold === 'rejected' ? t('wf.hold.rejected', { name: b.hold_request?.decision?.by_name ?? '' }) : t('wf.hold.pending')}
+													</span>
+													{#if b.hold !== 'approved'}<a class="small" href="/c/{cid}/approvals?tab=documents">{t('wf.review')}</a>{/if}
+												</span>
+												{#if b.hold_request?.decision?.comment}<span class="small">“{b.hold_request.decision.comment}”</span>{/if}
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							</section>
+						{/if}
+						{#if po.receipts.length}
+					<section class="card stack">
 						<h2>{t('po.receipts')}</h2>
 						<ul class="stack tight receipts">
 							{#each po.receipts as r, i (i)}
@@ -317,6 +395,8 @@
 								</li>
 							{/each}
 						</ul>
+					</section>
+						{/if}
 					</aside>
 				{/if}
 			</div>
@@ -389,11 +469,45 @@
 	{/if}
 </Modal>
 
-<Modal bind:open={billOpen} title={t('po.bill_title')}>
+<Modal bind:open={billOpen} title={t('po.bill_title')} wide>
 	<form class="stack" onsubmit={makeBill} novalidate>
 		<p class="small muted">{t('po.bill_hint')}</p>
-		<Field id="po-bill-date" label={t('po.bill_date')} type="date" bind:value={bill.date} />
-		<Field id="po-bill-number" label={t('po.bill_number')} bind:value={bill.document_number} optional dir="ltr" />
+		<div class="grid c2">
+			<Field id="po-bill-date" label={t('po.bill_date')} type="date" bind:value={bill.date} error={billErrs.date} />
+			<Field id="po-bill-number" label={t('po.bill_number')} bind:value={bill.document_number} optional dir="ltr" error={billErrs.document_number} />
+		</div>
+		{#if po}
+			<div class="stack tight">
+				<strong>{t('wf.bill_lines')}</strong>
+				<span class="small muted">{t('wf.bill_lines_hint')}</span>
+			</div>
+			<div class="table-wrap">
+				<table class="table">
+					<thead>
+						<tr><th>{t('po.description')}</th><th class="num ref-col">{t('po.ordered')}</th><th class="num ref-col">{t('po.received')}</th><th class="num ref-col">{t('wf.billed')}</th><th class="num">{t('wf.this_bill')}</th><th class="num">{t('wf.price')}</th></tr>
+					</thead>
+					<tbody>
+						{#each po.lines as l, i (i)}
+							<tr>
+								<td>{l.description}</td>
+								<td class="num ref-col">{num(l.quantity)}</td>
+								<td class="num ref-col">{num(l.received ?? '0')}</td>
+								<td class="num ref-col">{num(l.billed ?? '0')}</td>
+								<td class="num">
+									<input class="qty" aria-label="{t('wf.this_bill')}: {l.description}" inputmode="decimal" dir="ltr" bind:value={bill.qty[i]} aria-invalid={!!billErrs[`quantity.${i}`]} />
+									{#if billErrs[`quantity.${i}`]}<span class="err small" role="alert">{tc('v', billErrs[`quantity.${i}`])}</span>{/if}
+								</td>
+								<td class="num">
+									<input class="qty" aria-label="{t('wf.price')}: {l.description}" inputmode="decimal" dir="ltr" bind:value={bill.price[i]} aria-invalid={!!billErrs[`unit_price.${i}`]} />
+									{#if billErrs[`unit_price.${i}`]}<span class="err small" role="alert">{tc('v', billErrs[`unit_price.${i}`])}</span>{/if}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+			{#if billErrs.lines}<div class="alert danger" role="alert">{tc('v', billErrs.lines)}</div>{/if}
+		{/if}
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (billOpen = false)}>{t('common.cancel')}</button>
 			<button class="btn primary" type="submit" disabled={busy === 'bill'}><Icon name="receipt" size={18} />{t('po.bill')}</button>
@@ -455,5 +569,22 @@
 	}
 	.receive-date {
 		max-width: 220px;
+	}
+	.warn-text,
+	.over {
+		color: var(--warn);
+	}
+	.hold {
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	/* On a phone the bill's inputs stay in view: what was ordered, received and billed is on the order itself. */
+	@media (max-width: 639px) {
+		.ref-col {
+			display: none;
+		}
+		.qty {
+			width: 64px;
+		}
 	}
 </style>

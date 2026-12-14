@@ -38,7 +38,9 @@ export const en = {
 	'amd.kind.purchasing_settings': 'Purchase approval settings',
 	'amd.kind.payment_batch_settings': 'Supplier payment settings',
 	'amd.kind.recurring': 'Recurring invoices',
-	'amd.kind.purchase_orders': 'Purchase orders'
+	'amd.kind.purchase_orders': 'Purchase orders',
+	'amd.kind.recurring_bills': 'Recurring bills',
+	'amd.kind.recurring_journals': 'Recurring journals'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -80,5 +82,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'amd.kind.purchasing_settings': 'إعدادات الموافقة على المشتريات',
 	'amd.kind.payment_batch_settings': 'إعدادات الدفع للموردين',
 	'amd.kind.recurring': 'الفواتير المتكررة',
-	'amd.kind.purchase_orders': 'أوامر الشراء'
+	'amd.kind.purchase_orders': 'أوامر الشراء',
+	'amd.kind.recurring_bills': 'فواتير الموردين المتكررة',
+	'amd.kind.recurring_journals': 'قيود اليومية المتكررة'
 };

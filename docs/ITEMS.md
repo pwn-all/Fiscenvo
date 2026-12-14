@@ -305,7 +305,7 @@ An item has an overall reorder point (`reorder_level`, on all its stock includin
 location (`reorder`), which replace the overall one. An item is **low** when stock at the point's scope is
 at or below the level. The quantity to suggest is the point's quantity (default: the level itself), and at
 least what brings stock plus open orders back to the level; nothing when open purchase orders (drafts,
-sent, partly received: what is still to arrive, at their delivery location) already do. Low items show in the
+sent, partly received, partly billed: what is still to arrive, at their delivery location) already do. Low items show in the
 notification bell and under Inventory → Reorder, grouped by preferred supplier.
 
 "Create purchase orders" makes **draft** purchase orders through the purchasing module: one per supplier

@@ -77,6 +77,7 @@ import * as einvextras from './modules/einvextras.ts';
 import * as treasury from './modules/treasury.ts';
 import * as receivables from './modules/receivables.ts';
 import * as cheques from './modules/cheques.ts';
+import * as workflows from './modules/workflows.ts';
 
 export const en = {
 	...coreEn,
@@ -154,6 +155,7 @@ export const en = {
 	...treasury.en,
 	...receivables.en,
 	...cheques.en,
+	...workflows.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -236,4 +238,5 @@ export const ar: Record<Key, string> = {
 	...treasury.ar,
 	...receivables.ar,
 	...cheques.ar,
+	...workflows.ar,
 };
