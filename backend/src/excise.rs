@@ -442,8 +442,18 @@ pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
     }
     match (b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some(), exported(s)) {
         (true, false) => Some("release"),
-        (false, true) if b.profile.export_evidence => Some("export"),
+        (false, true) if export_deducted(b, s) => Some("export"),
         _ => None,
+    }
+}
+
+/// An export's excise is deducted (on its date) once its own evidence was complete while that date's excise period was
+/// open (`ExportEvidence::excise_deducted`, invoices issued from per-export evidence on); documents issued before, when
+/// the company keeps the proof of its exports (`Profile::export_evidence`).
+pub fn export_deducted(b: &Books, s: &Stored) -> bool {
+    match s.doc.export_evidence_required {
+        true => s.doc.export_evidence.as_ref().is_some_and(|e| e.excise_deducted),
+        false => b.profile.export_evidence,
     }
 }
 
@@ -936,24 +946,23 @@ pub async fn figures(
         .collect();
     incomplete.sort();
     check("excise_content_missing", "warning", incomplete);
-    if !b.profile.export_evidence {
-        let main = b.main();
-        check(
-            "excise_exports_not_deducted",
-            "info",
-            b.invoices
-                .iter()
-                .filter(|s| {
-                    s.kind == "invoice"
-                        && exported(s)
-                        && in_period(&s.doc.input.issue_date)
-                        && has_excise(s)
-                        && b.zone(s.doc.input.location_id.unwrap_or(main)).is_none()
-                })
-                .map(|s| s.id.to_string())
-                .collect(),
-        );
-    }
+    let main = b.main();
+    check(
+        "excise_exports_not_deducted",
+        "info",
+        b.invoices
+            .iter()
+            .filter(|s| {
+                s.kind == "invoice"
+                    && exported(s)
+                    && in_period(&s.doc.input.issue_date)
+                    && has_excise(s)
+                    && b.zone(s.doc.input.location_id.unwrap_or(main)).is_none()
+                    && !export_deducted(&b, s)
+            })
+            .map(|s| s.id.to_string())
+            .collect(),
+    );
     let sources: Vec<Uuid> = b.invoices.iter().filter(|s| in_period(&s.doc.input.issue_date)).map(|s| s.id).collect();
     check(
         "excise_stamp_overrides",

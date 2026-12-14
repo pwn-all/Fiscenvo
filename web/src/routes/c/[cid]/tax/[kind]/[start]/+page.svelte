@@ -74,9 +74,11 @@
 		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
 		// manual part only: the partial exemption and capital assets adjustments are added by the server.
 		const washUp = next.vat?.recovery?.adjustment;
+		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
+		const relief = next.vat?.bad_debt_relief ?? {};
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
-			const v = b.box === '9' && washUp ? '0.00' : b.adjustment;
+			const v = (b.box === '9' && washUp) || relief[b.box] ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
 		}
 		adj = a;
@@ -347,6 +349,9 @@
 												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
 													{@render adjInput(id, t('fw.col_adjustment'))}
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_plus', { amount: money(washUp) })}</span>{/if}
+													{#if f.vat?.bad_debt_relief?.[id]}<span class="hint block">{t('bd.box_plus', { amount: money(f.vat.bad_debt_relief[id]) })}</span>{/if}
+												{:else if f.vat?.bad_debt_relief?.[id]}
+													{money(b.adjustment)}<span class="hint block">{t('bd.box_includes', { amount: money(f.vat.bad_debt_relief[id]) })}</span>
 												{:else if id === '9' && washUp}
 													{money(b.adjustment)}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>
 												{:else}
@@ -412,7 +417,7 @@
 						{#each f.checks as c (c.code)}
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
-								{#if c.refs.length && !c.code.startsWith('ct_')}
+								{#if c.refs.length && !c.code.startsWith('ct_') && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 									</span>

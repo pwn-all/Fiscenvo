@@ -7,6 +7,10 @@ e-invoices use, [INBOUND.md](INBOUND.md); names compare folded: case, spaces, Un
 characters aside, so a look-alike spelling is the same supplier). A supplier has one profile: creating it again returns the existing
 one.
 
+A profile also keeps the **reverse charge declarations the company gave** the supplier (`rc_declarations_given`: the
+goods, the day given, until when; metal scrap one per purchase), records VAT law asks to keep for those supplies
+(Decree-Law Art. 78(1)(j), [TAX-FILING.md](TAX-FILING.md#domestic-reverse-charge)).
+
 A profile carries the company's **custom fields** of suppliers ([CUSTOMIZATION.md](CUSTOMIZATION.md), record
 type `supplier`: a rating, a category, a contract end), checked when the profile is saved, and **files** of
 Files can be linked to it and show on its page (purchases area).

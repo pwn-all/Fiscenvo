@@ -756,7 +756,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .map(|s| s.summary(s.customer_name(&customers), today_d))
                     .filter(|x| input["kind"].as_str().is_none_or(|k| x["kind"] == k))
                     .filter(|x| input["status"].as_str().is_none_or(|k| x["status"] == k))
-                    .filter(|x| input["unpaid_only"] != true || (x["status"] == "issued" && x["payment_status"] != "paid"))
+                    // Written off as a bad debt: no longer asked for (docs/TAX-FILING.md "Bad debt relief").
+                    .filter(|x| {
+                        input["unpaid_only"] != true
+                            || (x["status"] == "issued" && !["paid", "written_off"].iter().any(|p| x["payment_status"] == *p))
+                    })
                     .filter(|x| input["overdue_only"] != true || x["overdue"] == true)
                     .take(limit)
                     .collect();

@@ -187,6 +187,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **Reconciliation with the books**: the VAT accounts against boxes 12 and 13, split into entered figures and
     timing; income booked by manual journals is flagged.
   - Due dates skip weekends and the official UAE holidays, with announced dates corrected per company.
+  - **Output VAT rules the law sets**: bad debts written off after six months with a bilingual notice to the
+    customer, their VAT relieved in the emirate's box 1 and due again when paid; domestic reverse-charge sales issued
+    only with the buyer's declarations and a verified TRN; exports with their evidence and 90-day deadline (and the
+    excise deduction per export); the margin scheme's purchases, stock book and purchase invoice; designated zones
+    and tourist tax-free tags; all in **VAT registers** ([details](docs/TAX-FILING.md#bad-debt-relief)).
 - A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
   - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
     paid (cash, revenue up to AED 3M).

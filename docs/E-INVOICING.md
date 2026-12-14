@@ -125,6 +125,19 @@ company (§10.4 scenario 1), give its name and identifier on the invoice; withou
 refused (`beneficiary.id: required`). PINT AE carries the identifier only (`BuyerCustomerParty`); the PDF also
 prints the name.
 
+**Designated zones.** A supply to or from a party established in a free zone is the guidelines' scenario 1 ("A supply to
+or from a party established in a Free Zone", §10.4; a Free Zone is "a designated and defined geographic area within the
+State that is specified in a decision issued by the Cabinet", §4). When the company's profile or the buyer names its
+designated zone (`designated_zone`, [TAX-FILING.md](TAX-FILING.md#designated-zones)), issuing sets flag 1 itself, with
+the beneficiary above; the user can still set it by hand.
+
+**Export details.** An export may carry its customs declaration (BTAE-21, `customs_declaration`,
+`StatementDocumentReference/ID`), its Incoterms 2020 rule (BTAE-22, `incoterms`, `Delivery/DeliveryTerms/ID` with
+`schemeID="Incoterms"`; delivery terms always carry their code, ibr-196-ae) and each good's country of origin (IBT-159,
+`origin_country`, `Item/OriginCountry/IdentificationCode`) when the supplier wishes to declare them (MoF guidelines
+§12.2(11)). They are frozen on issue with the document; the export's evidence for its zero rate, its customs
+declaration included, is recorded after issue ([TAX-FILING.md](TAX-FILING.md#exports)).
+
 ## Deemed supplies
 
 A deemed supply (Federal Decree-Law 8/2017 Art. 11: goods or services given away, put to private use, or still
@@ -364,11 +377,16 @@ credit note with reverse-charge (`AE`) lines prints, in English and Arabic, on t
 > Federal Decree-Law No. 8 of 2017).
 
 The clause comes from the line's goods type (BTAE-09): `DL8.48.3.x` (oil, gas and hydrocarbons) is
-Art. 48(3), `DL8.48.8.x` (gold and diamonds, electronic devices, metal scrap, named by Cabinet decision
-under Art. 48(8)) is Art. 48(8); a document with both prints both. PINT AE has no document-level note
+Art. 48(3), `DL8.48.8.x` (precious metals and stones and jewellery: gold, silver, palladium, platinum, diamonds, pearls,
+rubies, sapphires, emeralds, Cabinet Decision 127/2024; electronic devices; metal scrap, Cabinet Decision 153/2025;
+named by Cabinet decision under Art. 48(8)) is Art. 48(8); a document with both prints both. PINT AE has no document-level note
 for it, but each line has IBT-185, "a textual statement of the reason ... why no VAT is being charged"
 (`Item/ClassifiedTaxCategory/TaxExemptionReason`): the XML puts the English statement there on every
 reverse-charge line, which the official Schematron accepts.
+
+Issuing a reverse-charge line needs the buyer's written declarations, received before the date of supply (for metal
+scrap, those of this supply), and its registration verified with the FTA's tool by then; otherwise the supply is
+standard rated ([TAX-FILING.md](TAX-FILING.md#domestic-reverse-charge)).
 
 ## Debit notes
 
@@ -682,6 +700,9 @@ period), to correct and issue. The two are linked (`replaces`, `reissued_as`); a
 | Buyer's Peppol participant (else its TIN, or a predefined endpoint) | IBT-049, scheme IBT-049-1 (EAS) | `AccountingCustomerParty/Party/EndpointID/@schemeID` |
 | Buyer's TIN (else its tax number abroad, or a person's Emirates ID) | IBT-046 | `AccountingCustomerParty/Party/PartyIdentification/ID` (`@schemeID="0235"` for a TIN) |
 | Free-zone beneficiary's identifier | BTAE-01 | `BuyerCustomerParty/Party/PartyIdentification/ID` |
+| Export's customs declaration | BTAE-21 | `StatementDocumentReference/ID` (invoices) |
+| Incoterms 2020 rule | BTAE-22 | `Delivery/DeliveryTerms/ID[@schemeID='Incoterms']` |
+| Country of origin of a good | IBT-159 | `Item/OriginCountry/IdentificationCode` |
 | Deliver-to date, address, recipient and its TRN or TIN | IBT-072, IBG-15, IBT-070 | `Delivery/ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty/PartyName/Name`, `DeliveryParty/PartyIdentification/ID` |
 | Supplier profile IBAN (self-billed credit transfer) | IBT-084 | `PaymentMeans/PayeeFinancialAccount/ID` |
 | Item custom fields marked "print" (frozen on issue) | IBG-32: IBT-160 name, IBT-161 value | `Item/AdditionalItemProperty/Name`, `Value` |

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, post } from '#lib/api.ts';
+	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -78,6 +78,15 @@
 		items = i >= 0 ? list.with(i, e) : [e, ...list];
 		open = false;
 		toast(t('exp.saved'));
+	}
+
+	/** The buyer's own purchase invoice of goods bought for the profit margin scheme (Art. 29(6)(b)), to have signed. */
+	async function marginInvoice(e: Expense) {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/expenses/${e.id}/margin-purchase-invoice`), `margin-purchase-${e.document_number ?? e.id}.pdf`);
+		} catch (err) {
+			toastError(err);
+		}
 	}
 
 	async function remove(e: Expense) {
@@ -210,6 +219,10 @@
 					{#if byId(editing.reversal.replaced_by)}<button class="btn sm ghost" onclick={() => edit(byId(editing!.reversal!.replaced_by)!)}>{t('exp.open_correction')}</button>{/if}
 				{:else if editing.corrects && byId(editing.corrects)}
 					<button class="btn sm ghost" onclick={() => edit(byId(editing!.corrects)!)}>{t('exp.open_reversed')}</button>
+				{/if}
+				{#if editing.treatment === 'margin_goods' && !editing.supplier_trn && !editing.credit_note}
+					<!-- Goods for the profit margin scheme bought from a person who is not registered (Executive Regulation Art. 29(6)(b)). -->
+					<button class="btn sm ghost" onclick={() => marginInvoice(editing!)}>{t('mg.purchase_invoice')}</button>
 				{/if}
 				{#if editing.adjusting_only && !correcting && canWrite() && !editing.locked}
 					<button class="btn sm" onclick={() => (correcting = true)}>{t('exp.reenter')}</button>

@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, sumAmounts, suggestVat } from './calc.ts';
+import { computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity } from './validators.ts';
 import { autoMap, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, presetKind, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -1804,3 +1804,38 @@ test('receipt: the page count a document states (FTA Decision 4/2026: every page
 	assert.equal(statedPages('Total 105.00 of 2 items'), null);
 	assert.equal(statedPages('Page 1'), null);
 });
+
+test('designated zones: what each case suggests (Decree-Law Art. 51; Executive Regulation Art. 30(3))', () => {
+	const contacts = {
+		mainland_registered: { zone: false, abroad: false },
+		zone_registered: { zone: true, abroad: false },
+		zone_unregistered: { zone: true, abroad: false },
+		non_gcc: { zone: false, abroad: true }
+	};
+	const want: Record<string, string | null> = {
+		'mainland.mainland_registered.G': null,
+		'mainland.mainland_registered.S': null,
+		'mainland.zone_registered.G': 'S mainland_to_zone',
+		'mainland.zone_registered.S': 'S services',
+		'mainland.zone_unregistered.G': 'S mainland_to_zone',
+		'mainland.zone_unregistered.S': 'S services',
+		'mainland.non_gcc.G': null,
+		'mainland.non_gcc.S': null,
+		'zone.mainland_registered.G': 'S zone_to_mainland',
+		'zone.mainland_registered.S': 'S services',
+		'zone.zone_registered.G': 'O zone_to_zone',
+		'zone.zone_registered.S': 'S services',
+		'zone.zone_unregistered.G': 'O zone_to_zone',
+		'zone.zone_unregistered.S': 'S services',
+		'zone.non_gcc.G': 'Z export',
+		'zone.non_gcc.S': null
+	};
+	for (const company of ['mainland', 'zone'] as const)
+		for (const [name, contact] of Object.entries(contacts))
+			for (const type of ['G', 'S']) {
+				const s = suggestCategory(company === 'zone', contact, type);
+				const key = `${company}.${name}.${type}`;
+				assert.equal(s ? `${s.category} ${s.reason}` : null, want[key], key);
+			}
+});
+

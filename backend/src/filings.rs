@@ -102,6 +102,8 @@ pub struct Settings {
     pub ct_first: Option<(Date, Date)>,
     /// Retailers in the Tax Refunds for Tourists Scheme report the refunds in box 2 (Cabinet Decision 41/2018).
     pub tourist_refunds: bool,
+    /// `rc_policy`.
+    pub rc_declarations: String,
     /// What due dates skip.
     pub holidays: Holidays,
 }
@@ -109,7 +111,7 @@ pub struct Settings {
 pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>> {
     let r = sqlx::query(
         "SELECT vat_period_months, vat_first_period_start, ct_year_end_month, reminders, ct_first_period_start, \
-         ct_first_period_end, tourist_refund_scheme FROM companies WHERE id = $1",
+         ct_first_period_end, tourist_refund_scheme, rc_declarations FROM companies WHERE id = $1",
     )
     .bind(company)
     .fetch_one(db)
@@ -126,6 +128,7 @@ pub async fn settings(db: &PgPool, company: Uuid) -> AppResult<Option<Settings>>
                 reminders: r.get("reminders"),
                 ct_first: first.0.zip(first.1),
                 tourist_refunds: r.get("tourist_refund_scheme"),
+                rc_declarations: r.get("rc_declarations"),
                 holidays: holidays(db, company).await?,
             })
         }
@@ -189,6 +192,16 @@ pub async fn filed_vat_periods(db: &PgPool, company: Uuid) -> AppResult<Vec<(Dat
     let mut out: Vec<(Date, Date)> = rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect();
     out.extend(books_closed_until(db, company).await?.map(|d| (Date::MIN, d)));
     Ok(out)
+}
+
+/// What issuing a domestic reverse-charge supply without its conditions does (`invoices::rc_unmet`): `refuse` (the
+/// default), or `warn`, issued and flagged in the VAT return (`domestic_reverse_charge_conditions`).
+pub async fn rc_policy(db: &PgPool, company: Uuid) -> AppResult<String> {
+    Ok(sqlx::query_scalar("SELECT rc_declarations FROM companies WHERE id = $1")
+        .bind(company)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or_else(|| "refuse".into()))
 }
 
 /// The "close the books up to" date an owner or admin set, if any.
@@ -393,6 +406,17 @@ fn sign(s: &Stored) -> Decimal {
     if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE }
 }
 
+/// A bad debt written off or recovered in a return's period, with what the return and the FAF show of its invoice.
+#[derive(Clone)]
+pub(crate) struct BadDebtRow {
+    pub emirate: Option<String>,
+    pub invoice: Uuid,
+    pub number: String,
+    pub customer: String,
+    pub trn: Option<String>,
+    pub event: invoices::BadDebt,
+}
+
 struct Inputs {
     invoices: Vec<Stored>,
     drafts: Vec<Stored>,
@@ -419,13 +443,39 @@ struct Inputs {
     /// The return's period and the VAT calendar, for the return a correction belongs in.
     period: Period,
     calendar: Option<Settings>,
+    /// Bad debts written off, and recovered, in the period (whatever the invoice's own period), with the emirate of
+    /// the supply: the relief and the VAT due again (`InvoiceDoc::bad_debts`).
+    bad_debts: Vec<BadDebtRow>,
+    /// Issued invoices with standard-rated VAT still unpaid more than six months after their supply by the period's
+    /// end: their VAT can be relieved once written off and the customer told (`bad_debt_candidates`).
+    bad_debt_candidates: Vec<Uuid>,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
     let all = invoices::load_all(st, ctx).await?;
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut bad_debts, mut bad_debt_candidates) = (Vec::new(), Vec::new());
     for s in all {
+        // A document brought over at a cut-over is written off here too: its relief is this company's.
+        if s.issued() && !s.doc.input.agent() {
+            let events = s.doc.bad_debts().events.into_iter().filter(|e| p.start <= e.date && e.date <= p.end);
+            let buyer = s.doc.customer.as_ref().map(|c| &c.data);
+            bad_debts.extend(events.map(|event| BadDebtRow {
+                emirate: s.doc.input.emirate.clone(),
+                invoice: s.id,
+                number: s.number.clone().unwrap_or_default(),
+                customer: buyer.map(|c| c.legal_name().to_string()).unwrap_or_default(),
+                trn: buyer.and_then(|c| c.trn.clone()),
+                event,
+            }));
+            let t = s.doc.totals();
+            let taxed = !(t.tax_total_aed + t.margin_vat_aed).is_zero();
+            let due = taxed && !t.due.is_zero() && crate::vat_records::relief_from(&s).is_some_and(|d| d < p.end);
+            if due && crate::vat_records::writable(&s).is_ok() {
+                bad_debt_candidates.push(s.id);
+            }
+        }
         if !in_returns(&s) {
             continue;
         }
@@ -457,6 +507,8 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         income_journals: Vec::new(),
         period: *p,
         calendar: None,
+        bad_debts,
+        bad_debt_candidates,
     })
 }
 
@@ -508,6 +560,8 @@ pub(crate) struct VatSnapshot {
     pub corrections: Vec<(Date, Correction)>,
     /// A return of the dates has a box 7 figure (it adjusts imports without a document).
     pub box7: bool,
+    /// Bad debts written off and recovered in the dates (the VAT due again on a recovery is a supply row of the FAF).
+    pub bad_debts: Vec<BadDebtRow>,
     pub drafts: usize,
     pub pending: usize,
     pub figures: Value,
@@ -533,6 +587,7 @@ pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, e
         income: inp.income,
         corrections,
         box7,
+        bad_debts: inp.bad_debts,
     })
 }
 
@@ -648,6 +703,17 @@ fn vat_figures(
             add(b, round2(c.amount), round2(c.vat));
         }
     }
+    // Bad debts in the emirate box of the supply (Decree-Law Art. 64; FTA VATP024): the relief in the adjustment column,
+    // VAT only and negative as that column takes it; on a payment after the write-off the VAT is due again, in the VAT
+    // column (the adjustment column takes no positive amount: FTA VAT Returns User Guide, boxes 1a-1g).
+    let mut relief: BTreeMap<&str, Decimal> = BTreeMap::new();
+    for r in &inp.bad_debts {
+        let b = emirate_box(r.emirate.as_deref().or(profile.address.emirate.as_deref()));
+        match r.event.written_off {
+            true => *relief.entry(b).or_insert_with(zero) -= r.event.vat,
+            false => add(b, zero(), r.event.vat),
+        }
+    }
 
     let a = |b: &str| adj.get(b).copied().unwrap_or_else(zero);
     let get = |b: &str| rows.get(b).copied().unwrap_or((zero(), zero()));
@@ -658,8 +724,9 @@ fn vat_figures(
     let (mut out_amount, mut out_vat, mut out_adj) = (zero(), zero(), zero());
     for (b, _) in EMIRATE_BOXES {
         let (amount, vat) = get(b);
-        push(b, Some(amount), Some(vat), Some(a(b)));
-        (out_amount, out_vat, out_adj) = (out_amount + amount, out_vat + vat, out_adj + a(b));
+        let adjustment = a(b) + relief.get(b).copied().unwrap_or_else(zero);
+        push(b, Some(amount), Some(vat), Some(adjustment));
+        (out_amount, out_vat, out_adj) = (out_amount + amount, out_vat + vat, out_adj + adjustment);
     }
     // Boxes 2 and 6 as EmaraTax prefills them, when entered: the tourist refunds the scheme's operator reported (zero or
     // negative, lowering the output tax) and the imports customs reported; box 6 is otherwise the imports recorded here.
@@ -798,6 +865,43 @@ fn vat_figures(
     if !rc_sales.is_zero() {
         check(&mut checks, "domestic_reverse_charge_sales", "info", vec![rc_sales.to_string()]);
     }
+    // Issued without the buyer's declarations or a verified registration (warned only, or before the check existed):
+    // the supply is standard rated, its VAT due in box 1 (VATP047).
+    check(
+        &mut checks,
+        "domestic_reverse_charge_conditions",
+        "error",
+        inp.invoices
+            .iter()
+            .filter(|s| !invoices::rc_unmet(&s.doc, tax_date(s)).is_empty())
+            .map(|s| s.id.to_string())
+            .collect(),
+    );
+    check(&mut checks, "bad_debt_candidates", "info", inp.bad_debt_candidates.iter().map(Uuid::to_string).collect());
+    // Exports whose goods were not shown to have left by their deadline: taxed at 5% as a supply in the State
+    // (Executive Regulation Art. 30(9)), unless a debit note charges it already.
+    let on = inp.period.end.min(today());
+    let charged = crate::vat_records::charged_exports(inp.invoices.iter().chain(&inp.others));
+    let overdue =
+        inp.invoices.iter().chain(&inp.others).filter(|s| invoices::export_overdue(s, on, charged.contains(&s.id)));
+    check(&mut checks, "export_evidence_missing", "warning", overdue.map(|s| s.id.to_string()).collect());
+    // Goods between two designated zones are outside the scope while they stay under customs control (Decree-Law Art.
+    // 51(1)): 5% on them may be tax that was not due (docs/TAX-FILING.md "Designated zones").
+    let zoned = |s: &&Stored| {
+        s.doc.seller.as_ref().is_some_and(|p| p.designated_zone.is_some())
+            && s.doc.customer.as_ref().is_some_and(|c| c.data.designated_zone.is_some())
+            && s.doc.input.lines.iter().any(|l| l.tax_category == "S" && l.item_type == "G")
+    };
+    check(
+        &mut checks,
+        "dz_goods_standard_rated",
+        "warning",
+        inp.invoices.iter().filter(zoned).map(|s| s.id.to_string()).collect(),
+    );
+    let mut recovered: Vec<String> =
+        inp.bad_debts.iter().filter(|r| !r.event.written_off).map(|r| r.invoice.to_string()).collect();
+    recovered.dedup();
+    check(&mut checks, "bad_debt_recovered", "info", recovered);
     let ids =
         |f: &dyn Fn(&StoredExpense) -> bool| inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect();
     if inp.recovery.as_ref().is_some_and(|r| !r.period.computed) {
@@ -833,6 +937,10 @@ fn vat_figures(
     }
     if let Some(x) = inp.box7.as_ref().filter(|x| !x.amount.is_zero() || !x.vat.is_zero()) {
         figures["import_adjustment"] = json!({ "reference": x.reference, "note": x.note });
+    }
+    // Only when there is some: returns approved before keep their figures as they were.
+    if !relief.is_empty() {
+        figures["bad_debt_relief"] = json!(relief);
     }
     (figures, checks)
 }
@@ -903,7 +1011,9 @@ pub(crate) fn entered(figures: &Value, corrections: &[Correction]) -> (Decimal, 
     let (oa, ia) = corrections.iter().fold((Decimal::ZERO, Decimal::ZERO), |(o, i), c| {
         if c.input() { (o, i + round2(c.vat)) } else { (o + round2(c.vat), i) }
     });
-    let output = box_value(figures, "8", "adjustment")
+    // Bad-debt relief books (`ledger::write_off_postings`): it is no entered figure.
+    let relief: Decimal = figures["bad_debt_relief"].as_object().into_iter().flat_map(|m| m.values()).map(num).sum();
+    let output = box_value(figures, "8", "adjustment") - relief
         + box_value(figures, "2", "vat")
         + box_value(figures, "7", "vat")
         + customs.unwrap_or_default()
@@ -940,7 +1050,12 @@ pub(crate) fn vat_accounts(
             timing = (timing.0 - output, timing.1 - input);
         }
     }
-    for p in accrual.iter().filter(|p| p.source != "bank" && p.source_id.is_some_and(|id| in_return.contains(&id))) {
+    // A bad debt's entries belong to the return of their own date, whichever return holds the invoice.
+    let ours = |p: &&ledger::Posting| match p.source {
+        "bad_debt" | "bad_debt_recovered" => start <= p.date && p.date <= end,
+        _ => p.source_id.is_some_and(|id| in_return.contains(&id)),
+    };
+    for p in accrual.iter().filter(|p| p.source != "bank").filter(ours) {
         let (output, input) = vat(p);
         timing = (timing.0 + output, timing.1 + input);
     }
@@ -1583,11 +1698,11 @@ fn settings_json(s: Option<Settings>) -> Value {
             "ct_year_end_month": s.ct_year_end_month, "reminders": s.reminders,
             "ct_first_period_start": s.ct_first.map(|f| f.0.to_string()),
             "ct_first_period_end": s.ct_first.map(|f| f.1.to_string()),
-            "tourist_refund_scheme": s.tourist_refunds,
+            "tourist_refund_scheme": s.tourist_refunds, "rc_declarations": s.rc_declarations,
         }),
         None => {
             json!({ "configured": false, "vat_period_months": 3, "vat_first_period_start": null, "ct_year_end_month": 12, "reminders": true,
-                    "tourist_refund_scheme": false })
+                    "tourist_refund_scheme": false, "rc_declarations": "refuse" })
         }
     }
 }
@@ -1603,6 +1718,8 @@ struct SettingsIn {
     ct_first_period_end: Option<String>,
     /// Left out: unchanged.
     tourist_refund_scheme: Option<bool>,
+    /// `refuse` or `warn` (`rc_policy`); left out: unchanged.
+    rc_declarations: Option<String>,
 }
 
 async fn put_settings(
@@ -1623,6 +1740,9 @@ async fn put_settings(
     }
     if !(1..=12).contains(&req.ct_year_end_month) {
         e.add("ct_year_end_month", "out_of_range");
+    }
+    if req.rc_declarations.as_deref().is_some_and(|p| p != "refuse" && p != "warn") {
+        e.add("rc_declarations", "invalid");
     }
     // First Tax Period: 6 to 18 months, ending on the last day of the financial year-end month (CTP003).
     let date_of = |field: &str, raw: &Option<String>, e: &mut Errors| match raw
@@ -1664,6 +1784,11 @@ async fn put_settings(
     e.finish()?;
     let old = settings(&st.db, ctx.id).await?;
     let tourist_refunds = req.tourist_refund_scheme.unwrap_or_else(|| old.as_ref().is_some_and(|s| s.tourist_refunds));
+    let rc_declarations = match (req.rc_declarations, &old) {
+        (Some(p), _) => p,
+        (None, Some(o)) => o.rc_declarations.clone(),
+        (None, None) => rc_policy(&st.db, ctx.id).await?,
+    };
     let new = Settings {
         vat_months: req.vat_period_months,
         vat_anchor: anchor.expect("validated"),
@@ -1671,6 +1796,7 @@ async fn put_settings(
         reminders: req.reminders.unwrap_or(true),
         ct_first: first,
         tourist_refunds,
+        rc_declarations: rc_declarations.clone(),
         holidays: Holidays::default(),
     };
     let before = old.map(|s| settings_json(Some(s)));
@@ -1678,7 +1804,8 @@ async fn put_settings(
     crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, before.as_ref(), &settings_json(Some(new))).await?;
     sqlx::query(
         "UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, reminders = $5, \
-         ct_first_period_start = $6, ct_first_period_end = $7, tourist_refund_scheme = $8 WHERE id = $1",
+         ct_first_period_start = $6, ct_first_period_end = $7, tourist_refund_scheme = $8, rc_declarations = $9 \
+         WHERE id = $1",
     )
     .bind(ctx.id)
     .bind(req.vat_period_months)
@@ -1688,6 +1815,7 @@ async fn put_settings(
     .bind(first.map(|f| f.0))
     .bind(first.map(|f| f.1))
     .bind(tourist_refunds)
+    .bind(&rc_declarations)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1901,15 +2029,19 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 /// The day e-invoicing becomes mandatory for this company. MD 244/2025 as amended: revenue of AED 50M or more in the
 /// last 365 days goes live 1 Jan 2027 (ASP by 30 Oct 2026), everyone else 1 Jul 2027 (ASP by 31 Mar 2027).
 pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx) -> AppResult<Date> {
+    Ok(golive_of(&invoices::load_all(st, ctx).await?))
+}
+
+/// [`einvoicing_golive`] from the company's sales documents.
+fn golive_of(all: &[Stored]) -> Date {
     let year_ago = today() - Duration::days(365);
-    let revenue: Decimal = invoices::load_all(st, ctx)
-        .await?
+    let revenue: Decimal = all
         .iter()
         .filter(|s| s.status == "issued" && tax_date(s).is_some_and(|d| d >= year_ago))
         .map(|s| sign(s) * s.doc.booked_aed().0) // our revenue: not an agent's sales for its principals
         .sum();
     let (y, m) = if revenue >= Decimal::from(50_000_000) { (2027, Month::January) } else { (2027, Month::July) };
-    Ok(Date::from_calendar_date(y, m, 1).expect("valid"))
+    Date::from_calendar_date(y, m, 1).expect("valid")
 }
 
 /// VAT/CT periods with deadlines and notices (used by the API and the AI agent).
@@ -1921,7 +2053,8 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     if today <= date(2026, Month::December, 31) {
         notices.push(json!({ "code": "vat_credit_refund_deadline", "date": "2026-12-31" }));
     }
-    let golive = einvoicing_golive(st, ctx).await?;
+    let all = invoices::load_all(st, ctx).await?; // decrypted once for the notices below
+    let golive = golive_of(&all);
     let asp_by = if golive <= date(2027, Month::January, 1) {
         date(2026, Month::October, 30)
     } else {
@@ -1932,6 +2065,15 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     }
     if today <= golive {
         notices.push(json!({ "code": "einvoicing_golive", "date": golive.to_string() }));
+    }
+    // Exports at day 60 and day 80 of their 90 without complete evidence (Executive Regulation Art. 30(1)); a member who
+    // does not reach sales records is not told about them.
+    if ctx.reaches(crate::access::Area::Sales, false) {
+        if let Some((n, by, late)) = crate::vat_records::exports_due(&all, today) {
+            notices.push(json!({ "code": "export_evidence_due", "date": by.to_string(), "n": n,
+                                 "tone": if late { "danger" } else { "warn" }, "key": format!("export_evidence:{n}:{late}"),
+                                 "href": format!("/c/{}/reports/vat-registers?kind=exports", ctx.id) }));
+        }
     }
 
     let excise_list = excise_periods(st, ctx, today).await?;
@@ -3012,6 +3154,7 @@ mod tests {
             reminders: true,
             ct_first: None,
             tourist_refunds: false,
+            rc_declarations: "refuse".into(),
             holidays: Holidays::default(),
         }
     }

@@ -27,6 +27,8 @@
 	import SendShare from '#lib/components/SendShare.svelte';
 	import History from '#lib/components/History.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import BadDebtCard from '#lib/components/BadDebtCard.svelte';
+	import ExportEvidenceCard from '#lib/components/ExportEvidenceCard.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
@@ -770,6 +772,10 @@
 						</section>
 						{/if}
 				{/if}
+				{#if inv.status === 'issued' && inv.kind === 'invoice' && !inv.deemed && !inv.deposit && !inv.principal_id && (Number(inv.totals.due) > 0 || inv.write_offs?.length)}
+					<BadDebtCard {cid} {inv} onchange={(x) => (inv = x)} />
+				{/if}
+				{#if inv.export_deadline !== undefined}<ExportEvidenceCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
 				<LinkedFiles {cid} kind="invoice" id={inv.id} />
 				<History {cid} kind="invoices" id={inv.id} />
 			</aside>

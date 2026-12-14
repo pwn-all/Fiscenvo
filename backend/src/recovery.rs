@@ -1086,6 +1086,7 @@ mod tests {
             reminders: false,
             ct_first: None,
             tourist_refunds: false,
+            rc_declarations: "refuse".into(),
             holidays: Default::default(),
         }
     }
@@ -1296,6 +1297,8 @@ mod tests {
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),
+            origin_country: None,
+            margin_sources: Vec::new(),
         };
         Stored {
             id: uuid::Uuid::now_v7(),

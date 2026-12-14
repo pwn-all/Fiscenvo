@@ -752,6 +752,23 @@ async fn insert(
     Ok(id)
 }
 
+/// A document the app made as evidence for records (a notice to a customer), kept at the top level of Files and
+/// linked to them, dated today.
+pub(crate) async fn store_generated(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+    links: Vec<RecordLink>,
+) -> AppResult<Uuid> {
+    let by = ctx.auth.name.clone();
+    let date = Some(crate::invoices::today().to_string());
+    let data = FileData { name: name.into(), date, links, uploaded_by: by.clone(), ..Default::default() };
+    let version = VersionData { filename: name.into(), uploaded_by: by, signature: None };
+    insert(st, ctx, None, &data, bytes, mime, &version).await
+}
+
 async fn insert_in(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,

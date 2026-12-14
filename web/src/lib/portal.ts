@@ -13,7 +13,7 @@ export type PortalDoc = {
 	total: string;
 	paid: string;
 	due: string;
-	status: 'paid' | 'partial' | 'unpaid';
+	status: 'paid' | 'partial' | 'unpaid' | 'written_off';
 	overdue: boolean;
 	pay_url: string | null;
 	/** A tax invoice for an advance payment (docs/SALES-ORDERS.md). */
@@ -43,7 +43,7 @@ export type PortalQuote = {
 	version: string;
 };
 /** A statement line: `amount` raises (+) or lowers (−) what the customer owes. */
-export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund'; number: string; currency: string; amount: string };
+export type Entry = { date: string; kind: 'invoice' | 'credit_note' | 'payment' | 'refund' | 'write_off'; number: string; currency: string; amount: string };
 export type PortalPage = {
 	v: number;
 	generated_at: string;

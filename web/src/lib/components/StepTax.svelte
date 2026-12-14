@@ -91,6 +91,7 @@
 			</div>
 		</div>
 	</div>
+	<Field id="co-designated_zone" label={t('dz.company_zone')} bind:value={profile.designated_zone} optional maxlength={100} hint={t('dz.company_zone_hint')} error={errors.designated_zone} />
 	<details class="agent" open={!!(profile.tax_agency_name || profile.tax_agent_name)}>
 		<summary>{t('faf.agent_section')}</summary>
 		<div class="stack tight">

@@ -45,6 +45,10 @@ pub struct SupplierData {
     /// When its bills are due; `None`: on their date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<crate::customers::PaymentTerms>,
+    /// The written declarations the company gave this supplier for the domestic reverse charge (Decree-Law Art.
+    /// 78(1)(j): records of such supplies "including any declarations provided"); metal scrap one per purchase.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rc_declarations_given: Vec<crate::customers::RcDeclaration>,
 }
 
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
@@ -89,6 +93,7 @@ impl SupplierData {
         if let Some(t) = &self.payment_terms {
             t.validate(&mut e, "payment_terms");
         }
+        crate::customers::RcDeclaration::validate(&self.rc_declarations_given, &mut e, "rc_declarations_given.", true);
         e.finish()
     }
 

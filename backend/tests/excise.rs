@@ -281,7 +281,19 @@ async fn excise_from_import_to_filed_return() {
     let export = ceo
         .ok("POST", &format!("{base}/invoices"), Some(draft(&globex, "2026-10-12", &energy, "10", &main, true)))
         .await;
-    ceo.ok("POST", &format!("{base}/invoices/{}/issue", export["id"].as_str().unwrap()), None).await;
+    let export = export["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{export}/issue"), None).await;
+    // Its own proof of export makes it deductible (Executive Regulation Art. 16; docs/TAX-FILING.md "Exports").
+    let evidence = json!({ "kind": "direct", "exported_on": "2026-10-13", "customs_declaration": "101-1",
+                           "transport_document": "AWB 176-1" });
+    let ev = ceo.ok("PUT", &format!("{base}/invoices/{export}/export-evidence"), Some(evidence)).await;
+    assert_eq!(ev["export_evidence"]["excise_deducted"], true, "{ev}");
+    // The same export without its proof: not deducted (box 7 below holds the first only), and listed.
+    let unproven = ceo
+        .ok("POST", &format!("{base}/invoices"), Some(draft(&globex, "2026-10-12", &energy, "10", &main, true)))
+        .await;
+    let unproven = unproven["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{unproven}/issue"), None).await;
     // Raw material for other excise goods: deductible. A shortage in the zone: a release.
     movement(
         &mut ceo,
@@ -328,6 +340,8 @@ async fn excise_from_import_to_filed_return() {
         decl["zone_movements"].as_array().unwrap().iter().map(|m| m["movement"].as_str().unwrap()).collect();
     assert_eq!(zone_moves, ["import_to_zone", "release", "release", "lost", "enter_zone"], "{decl}");
     assert!(f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_stamp_overrides"));
+    let not_deducted = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "excise_exports_not_deducted");
+    assert_eq!(not_deducted.map(|c| c["refs"].clone()), Some(json!([unproven])), "{}", f["checks"]);
     // Stockpiling is entered (box 5); only listed rows can be adjusted.
     let (status, _) = ceo.call("PUT", &oct, Some(json!({ "adjustments": { "1": "10" } }))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -670,7 +684,11 @@ async fn notes_counts_and_corrections() {
     // Before the registration (1 Jan 2026): no excise, in the return or the FAF.
     issue(draft(&oasis, "2025-12-20", &cigs, "10", &zone, false)).await;
     let sale = issue(draft(&oasis, "2026-10-10", &cigs, "50", &zone, false)).await;
-    issue(draft(&globex, "2026-10-12", &energy, "10", &main, true)).await;
+    let export = issue(draft(&globex, "2026-10-12", &energy, "10", &main, true)).await;
+    // Deductible with its own proof of export (docs/TAX-FILING.md "Exports").
+    let evidence = json!({ "kind": "direct", "exported_on": "2026-10-13", "customs_declaration": "101-1",
+                           "transport_document": "AWB 176-1" });
+    ceo.ok("PUT", &format!("{base}/invoices/{}/export-evidence", export["id"].as_str().unwrap()), Some(evidence)).await;
 
     // A debit note (more consideration) and a price-only credit note on the zone sale, dated in October.
     let mut note = async |path: &str, date: &str| {

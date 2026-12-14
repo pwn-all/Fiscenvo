@@ -87,6 +87,7 @@ async fn expenses_filings_email_and_ai() {
         reminders: true,
         ct_first: None,
         tourist_refunds: false,
+        rc_declarations: "refuse".into(),
         holidays: Default::default(),
     };
     let today = filings::today();

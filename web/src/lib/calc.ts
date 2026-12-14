@@ -158,3 +158,23 @@ export function suggestVat(net: string, treatment: string, customs = 'reverse_ch
 	const vat = ['standard', 'reverse_charge', 'import_goods'].includes(treatment) && !(treatment === 'import_goods' && customs === 'suspended');
 	return vat ? percentOf(net, 5) : '0.00';
 }
+
+/**
+ * What designated zones say a line's VAT category is (Decree-Law Art. 51; Executive Regulation Art. 30(3) and 51;
+ * docs/TAX-FILING.md "Designated zones"), with the reason to show: `null` when no zone is involved. Services are taxed
+ * as in the State; goods between two zones are out of scope while they stay under customs control (consumed in the
+ * zone, 5%); goods moved into a zone are no export; goods leaving a zone for the mainland are the importer's to account
+ * for, so out of scope only when the customer imports them. The user keeps the last word.
+ */
+export function suggestCategory(
+	sellerZone: boolean,
+	buyer: { zone: boolean; abroad: boolean },
+	itemType: string
+): { category: TaxCategory; reason: 'export' | 'services' | 'zone_to_zone' | 'mainland_to_zone' | 'zone_to_mainland' } | null {
+	if (!sellerZone && !buyer.zone) return null;
+	const goods = itemType !== 'S';
+	if (buyer.abroad) return goods ? { category: 'Z', reason: 'export' } : null;
+	if (!goods) return { category: 'S', reason: 'services' };
+	if (sellerZone && buyer.zone) return { category: 'O', reason: 'zone_to_zone' };
+	return { category: 'S', reason: buyer.zone ? 'mainland_to_zone' : 'zone_to_mainland' };
+}

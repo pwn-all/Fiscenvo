@@ -382,6 +382,9 @@ const CRITICAL_VERBS: &[&str] = &[
     "correct",
     "reissue",
     "peppol-check",
+    // A write-off claims VAT back in the return; its notice is emailed to the customer.
+    "write-offs",
+    "bad-debt-notice",
 ];
 
 fn insufficient(scope: Scope) -> AppError {

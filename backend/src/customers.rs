@@ -56,6 +56,73 @@ pub struct CustomerData {
     /// When this customer pays; `None`: the company's payment terms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<PaymentTerms>,
+    /// Its written declarations for the domestic reverse charge: registered, and buying the goods to resell or to use
+    /// in production (Decree-Law Art. 48(4); Cabinet Decisions 127/2024 and 153/2025 Art. 2(3)). Metal scrap needs
+    /// one for each supply (FTA VATP047): it is recorded on the invoice (`InvoiceInput::rc_declared_on`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rc_declarations: Vec<RcDeclaration>,
+    /// When its TRN was last checked with the FTA's "TRN verification" tool (VATP047), and the result as a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trn_verified_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trn_verification_file_id: Option<Uuid>,
+    /// The name of the VAT designated zone it is established in (Cabinet Decision 59/2017 as amended), as the FTA's
+    /// list names it; `None`: the mainland or abroad (docs/TAX-FILING.md "Designated zones").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub designated_zone: Option<String>,
+}
+
+/// A buyer's written declaration for the domestic reverse charge (`CustomerData::rc_declarations`), or one the
+/// company gave a supplier (`suppliers::SupplierData::rc_declarations_given`): the goods it covers (`invoices::RC_GOODS`),
+/// when it was received or given, until when it holds, and the signed copy in Files.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RcDeclaration {
+    pub goods_types: Vec<String>,
+    pub received_on: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<Uuid>,
+}
+
+impl RcDeclaration {
+    /// Field errors under `p`; `scrap`: metal scrap may be named (a declaration given for one purchase).
+    pub fn validate(list: &[RcDeclaration], e: &mut Errors, p: &str, scrap: bool) {
+        if list.len() > 50 {
+            e.add(p.trim_end_matches('.'), "too_long");
+        }
+        for (i, d) in list.iter().enumerate() {
+            let f = |name: &str| format!("{p}{i}.{name}");
+            if d.goods_types.is_empty() {
+                e.add(f("goods_types"), "required");
+            }
+            for g in &d.goods_types {
+                if !crate::invoices::RC_GOODS.contains(&g.as_str()) {
+                    e.add(f("goods_types"), "invalid");
+                } else if g == crate::invoices::RC_SCRAP && !scrap {
+                    e.add(f("goods_types"), "per_supply");
+                }
+            }
+            let from = v::parse_date(&d.received_on);
+            if from.is_none() {
+                e.add(f("received_on"), if d.received_on.is_empty() { "required" } else { "invalid_date" });
+            }
+            match d.valid_until.as_deref().map(v::parse_date) {
+                Some(None) => e.add(f("valid_until"), "invalid_date"),
+                Some(Some(u)) if from.is_some_and(|f| u < f) => e.add(f("valid_until"), "out_of_range"),
+                _ => {}
+            }
+        }
+    }
+
+    /// It covers `goods` supplied on `date`: received on or before it (Art. 2(3): "prior to the date of supply")
+    /// and still holding.
+    pub fn covers(&self, goods: &str, date: time::Date) -> bool {
+        self.goods_types.iter().any(|g| g == goods)
+            && v::parse_date(&self.received_on).is_some_and(|r| r <= date)
+            && self.valid_until.as_deref().and_then(v::parse_date).is_none_or(|u| date <= u)
+    }
 }
 
 /// Payment terms agreed with a customer or a supplier (docs/SUPPLIERS.md "Payment terms"): due `days` after the
@@ -119,6 +186,11 @@ impl CustomerData {
         self.email = self.email.take().map(|e| e.to_lowercase());
         self.phone = self.phone.take().map(|p| p.replace([' ', '-', '(', ')'], ""));
         self.address.normalize();
+        self.designated_zone = self.designated_zone.take().map(|z| z.trim().to_string()).filter(|z| !z.is_empty());
+        for d in &mut self.rc_declarations {
+            d.goods_types.sort();
+            d.goods_types.dedup();
+        }
     }
 
     pub fn validate(&self) -> AppResult<()> {
@@ -171,6 +243,13 @@ impl CustomerData {
         if let Some(t) = &self.payment_terms {
             t.validate(&mut e, "payment_terms");
         }
+        RcDeclaration::validate(&self.rc_declarations, &mut e, "rc_declarations.", false);
+        e.opt("trn_verified_on", &self.trn_verified_on, |d| v::parse_date(d).is_some(), "invalid_date");
+        // Both are about its VAT registration.
+        if (self.trn_verified_on.is_some() || !self.rc_declarations.is_empty()) && self.trn.is_none() {
+            e.add("trn", "required");
+        }
+        e.opt_text("designated_zone", &self.designated_zone, 100);
         e.finish()
     }
 }

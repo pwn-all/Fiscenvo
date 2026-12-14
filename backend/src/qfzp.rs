@@ -483,6 +483,8 @@ mod tests {
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),
+            origin_country: None,
+            margin_sources: Vec::new(),
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {

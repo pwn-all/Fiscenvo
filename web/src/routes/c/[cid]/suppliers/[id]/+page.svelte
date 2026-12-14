@@ -19,7 +19,8 @@
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import PaymentTermsField from '#lib/components/PaymentTermsField.svelte';
-	import type { PaymentTerms } from '#lib/types.ts';
+	import RcDeclarations from '#lib/components/RcDeclarations.svelte';
+	import type { PaymentTerms, RcDeclaration } from '#lib/types.ts';
 	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -27,7 +28,7 @@
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
-	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null });
+	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null, rc_declarations_given: [] as RcDeclaration[] });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -47,7 +48,8 @@
 				iban: s.iban ?? '',
 				bic: s.bic ?? '',
 				custom_fields: { ...(s.custom_fields ?? {}) },
-				payment_terms: s.payment_terms ?? null
+				payment_terms: s.payment_terms ?? null,
+				rc_declarations_given: (s.rc_declarations_given ?? []).map((d) => ({ ...d, valid_until: d.valid_until ?? '' }))
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -73,7 +75,8 @@
 				iban: blank(form.iban),
 				bic: blank(form.bic),
 				custom_fields: $state.snapshot(form.custom_fields),
-				payment_terms: $state.snapshot(form.payment_terms)
+				payment_terms: $state.snapshot(form.payment_terms),
+				rc_declarations_given: $state.snapshot(form.rc_declarations_given).map((d) => ({ ...d, valid_until: d.valid_until || undefined }))
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -129,6 +132,13 @@
 				</div>
 				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
+				{#if write || form.rc_declarations_given.length}
+					<details open={!!form.rc_declarations_given.length}>
+						<summary class="strong small">{t('rcd.given_title')}</summary>
+						<p class="small muted">{t('rcd.given_hint')}</p>
+						<RcDeclarations bind:list={form.rc_declarations_given} idp="sup-rcd" prefix="rc_declarations_given." scrap {errors} />
+					</details>
+				{/if}
 				{#if write}
 					<div class="row between">
 						<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('common.delete')}</button>

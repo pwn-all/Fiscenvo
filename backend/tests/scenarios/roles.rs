@@ -288,7 +288,7 @@ async fn roles_without_a_free_code_refuse_only_what_books_to_them() {
     let u = &mut co.owner;
     let chart = u.get(&accounts).await;
     let roles: Vec<&str> = chart.as_array().unwrap().iter().filter_map(|a| a["role"].as_str()).collect();
-    assert_eq!(roles, ["4150", "6305", "6320", "7150"], "1450, 1460 and 2310 have no free code");
+    assert_eq!(roles, ["4150", "6305", "6320", "6950", "7150"], "1450, 1460 and 2310 have no free code");
 
     let advance = purchase("2026-10-05", "supplier_advance", "5000", "0", json!({}));
     let err = u.fails(StatusCode::CONFLICT, "POST", &expenses, Some(advance)).await;

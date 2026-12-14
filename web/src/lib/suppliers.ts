@@ -15,6 +15,8 @@ export type Supplier = {
 	custom_fields?: Record<string, unknown>;
 	/** When its bills are due; absent: on their date. */
 	payment_terms?: import('./types.ts').PaymentTerms | null;
+	/** Reverse charge declarations the company gave this supplier (docs/TAX-FILING.md "Domestic reverse charge"). */
+	rc_declarations_given?: import('./types.ts').RcDeclaration[];
 };
 
 /** A name as the server compares it (`validate::fold`): NFKC, without invisible characters, spaces collapsed, lower-cased. */

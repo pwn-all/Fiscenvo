@@ -2,8 +2,8 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
-	import { computeTotals } from '#lib/calc.ts';
-	import { addDays, money, today } from '#lib/format.ts';
+	import { computeTotals, suggestCategory } from '#lib/calc.ts';
+	import { addDays, date, money, today } from '#lib/format.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
@@ -12,6 +12,7 @@
 		DEBIT_REASONS,
 		CURRENCIES,
 		EXEMPTION_CODES,
+		INCOTERMS,
 		ITEM_TYPES,
 		PAYMENT_MEANS,
 		RC_GOODS_TYPES,
@@ -21,6 +22,7 @@
 		type Customer,
 		type Delivery,
 		type Emirate,
+		type Expense,
 		type Invoice,
 		type InvoiceInput,
 		type Line
@@ -31,6 +33,7 @@
 	import FxRate from './FxRate.svelte';
 	import Modal from './Modal.svelte';
 	import CustomerForm from './CustomerForm.svelte';
+	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
 	import { trimLots, type Item } from '#lib/items.ts';
 	import type { Locations, LookupMatch } from '#lib/inventory.ts';
@@ -72,7 +75,8 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary'
+				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
+				'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			const copy = $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
@@ -243,6 +247,45 @@
 	const DEEMED = 1;
 	const MARGIN = 2;
 	const AGENT = 5;
+
+	// Profit margin scheme: the purchases a line's goods were bought with and the costs of buying them, whose cost is its
+	// purchase price (Executive Regulation Art. 29(5)); goods bought for the scheme first.
+	let marginSources = $state<{ id: string; goods: boolean; label: string }[] | null>(null);
+	$effect(() => {
+		if (flags[MARGIN] && !marginSources) untrack(loadSources);
+	});
+	async function loadSources() {
+		marginSources = [];
+		try {
+			const list = await get<Expense[]>(`/api/companies/${cid}/expenses`);
+			const zero = (e: Expense) => Number(e.totals.recoverable_vat_aed) === 0 && Number(e.totals.residual_vat_aed) === 0;
+			marginSources = list
+				.filter((e) => !e.credit_note && !e.reversal && (e.treatment === 'margin_goods' || zero(e)))
+				.map((e) => ({ id: e.id, goods: e.treatment === 'margin_goods', label: `${date(e.date)} · ${e.supplier_name} · ${e.description} · ${money(e.totals.total_aed)}` }))
+				.sort((a, b) => Number(b.goods) - Number(a.goods));
+		} catch {
+			// Without the purchases area the purchase price is typed.
+		}
+	}
+	function toggleSource(line: Line, id: string, on: boolean) {
+		line.margin_sources = on ? [...(line.margin_sources ?? []), id] : (line.margin_sources ?? []).filter((x) => x !== id);
+	}
+
+	// Designated zones (docs/TAX-FILING.md): the category the zones suggest for a line, when it differs.
+	const zoneHint = (l: Line) => {
+		if (selfBilled || flags[MARGIN] || mode === 'template') return null;
+		const s = suggestCategory(!!app.company?.profile.designated_zone, { zone: !!buyer?.designated_zone, abroad: !!buyer && buyer.address.country !== 'AE' }, l.item_type);
+		return s && s.category !== l.tax_category ? s : null;
+	};
+	// Domestic reverse charge: what the buyer's records lack for a line on its date of supply (the server refuses or warns).
+	const supplied = $derived(inv.supply_date || inv.issue_date);
+	const rcMissing = (l: Line) =>
+		l.tax_category === 'AE' &&
+		l.rc_goods_type !== 'DL8.48.8.3' &&
+		!(buyer?.rc_declarations ?? []).some((d) => d.goods_types.includes(l.rc_goods_type ?? '') && d.received_on <= supplied && (!d.valid_until || supplied <= d.valid_until));
+	const scrap = $derived(inv.lines.some((l) => l.tax_category === 'AE' && l.rc_goods_type === 'DL8.48.8.3'));
+	const unverified = $derived(inv.lines.some((l) => l.tax_category === 'AE') && !(buyer?.trn_verified_on && buyer.trn_verified_on <= supplied));
+	const exporting = $derived(!selfBilled && (flags[7] || (!!buyer && buyer.address.country !== 'AE')));
 	const generalFlags = $derived(
 		TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT && i !== DEEMED))
 	);
@@ -406,13 +449,19 @@
 				discount_percent: opt(l.discount_percent),
 				gtin: opt(l.gtin),
 				purchase_price: l.tax_category === 'N' ? opt(l.purchase_price) : undefined,
+				margin_sources: l.tax_category === 'N' && l.margin_sources?.length ? l.margin_sources : undefined,
+				origin_country: exporting && l.item_type !== 'S' ? opt(l.origin_country) : undefined,
 				lots: withLots(l) && l.lots?.length ? trimLots(l.lots, l.quantity) : undefined
 			})),
 			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined,
 			// A self-billed invoice is the supplier's document: the company's sales fields are not on it.
 			custom_fields: inv.kind === 'self_billed' ? {} : inv.custom_fields,
 			delivery: deliveryPayload(inv.delivery),
-			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined
+			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined,
+			rc_declared_on: scrap ? opt(inv.rc_declared_on) : undefined,
+			customs_declaration: exporting ? opt(inv.customs_declaration) : undefined,
+			incoterms: exporting ? inv.incoterms || undefined : undefined,
+			tax_free_tag: opt(inv.tax_free_tag)
 		};
 	}
 
@@ -748,6 +797,31 @@
 								</div>
 							{/if}
 						</div>
+						{#if line.tax_category === 'N' && marginSources?.length}
+							<details class="line-extra" open={!!line.margin_sources?.length}>
+								<summary class="small strong">{t('mg.sources', { n: line.margin_sources?.length ?? 0 })}</summary>
+								<p class="hint">{t('mg.sources_hint')}</p>
+								<div class="sources">
+									{#each marginSources as s (s.id)}
+										<label class="check small"><input type="checkbox" checked={line.margin_sources?.includes(s.id)} onchange={(e) => toggleSource(line, s.id, e.currentTarget.checked)} /><span>{#if s.goods}<span class="badge info">{t('mg.goods')}</span> {/if}{s.label}</span></label>
+									{/each}
+								</div>
+								{#if lineErr(i, 'margin_sources')}<span class="err">{tc('v', lineErr(i, 'margin_sources'))}</span>{/if}
+							</details>
+						{/if}
+						{#if zoneHint(line)}
+							{@const z = zoneHint(line)!}
+							<p class="alert info small line-extra">
+								{t('dz.suggest', { category: tc('tax', z.category) })} {t(`dz.reason.${z.reason}`)}
+								<button type="button" class="btn sm" onclick={() => ((line.tax_category = z.category), onCategory(line))}>{t('dz.apply')}</button>
+							</p>
+						{/if}
+						{#if rcMissing(line)}<p class="alert warn small line-extra">{t('rcd.missing')}</p>{/if}
+						{#if exporting && line.item_type !== 'S'}
+							<div class="line-extra origin">
+								<CountrySelect id="l{i}-origin" label={t('xp.origin')} bind:value={line.origin_country} optional error={lineErr(i, 'origin_country')} />
+							</div>
+						{/if}
 						{#if withLots(line)}
 							<div class="line-lots">
 								<LotsEditor
@@ -773,6 +847,28 @@
 				<button type="button" class="btn" onclick={() => inv.lines.push(emptyLine(flags[MARGIN]))}><Icon name="plus" size={18} />{t('ed.add_line')}</button>
 			</div>
 		</section>
+
+		{#if scrap || unverified}
+			<section class="card stack tight">
+				<h2>{t('rcd.invoice_title')}</h2>
+				{#if unverified}<p class="alert warn small">{t('rcd.unverified')}</p>{/if}
+				{#if scrap}
+					<p class="small muted">{t('rcd.scrap_hint')}</p>
+					<div class="grid c2"><Field id="inv-rc-on" label={t('rcd.scrap_received')} type="date" bind:value={inv.rc_declared_on} optional error={errors.rc_declared_on} /></div>
+				{/if}
+			</section>
+		{/if}
+
+		{#if exporting && mode === 'invoice' && !isCredit}
+			<section class="card stack tight">
+				<h2>{t('xp.details')}</h2>
+				<p class="small muted">{t('xp.details_hint')}</p>
+				<div class="grid c2">
+					<Field id="inv-customs" label={t('xp.customs_declaration')} bind:value={inv.customs_declaration} optional dir="ltr" maxlength={50} error={errors.customs_declaration} />
+					<Field id="inv-incoterms" label={t('xp.incoterms')} bind:value={inv.incoterms} options={[{ value: '', label: t('common.none') }, ...INCOTERMS.map((c) => ({ value: c, label: c }))]} error={errors.incoterms} />
+				</div>
+			</section>
+		{/if}
 
 		{#if inv.kind !== 'self_billed'}
 			<section class="card"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
@@ -829,6 +925,9 @@
 							</div>
 						{/if}
 					</fieldset>
+				{/if}
+				{#if mode === 'invoice' && inv.kind === 'invoice' && !isDebit && buyer?.kind === 'individual'}
+					<Field id="inv-tft" label={t('tf.tag')} bind:value={inv.tax_free_tag} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} error={errors.tax_free_tag} />
 				{/if}
 				<div class="grid c2">
 					<Field id="inv-po" label={t('ed.po')} bind:value={inv.purchase_order} optional dir="ltr" />
@@ -960,8 +1059,21 @@
 	.confirm {
 		align-items: flex-start;
 	}
-	.line-lots {
+	.line-lots,
+	.line-extra {
 		margin-block-start: 10px;
+	}
+	.line-extra .btn {
+		margin-inline-start: 6px;
+	}
+	.sources {
+		display: grid;
+		gap: 4px;
+		max-block-size: 220px;
+		overflow-y: auto;
+	}
+	.origin {
+		max-inline-size: 320px;
 	}
 	.scan {
 		flex-wrap: nowrap;

@@ -486,8 +486,18 @@ type Customer = {
                                    // 422 trn: required); self-billed invoices need it (E-INVOICING.md "Self-billing")
   custom_fields?: Record<string, string | boolean | string[]>; // the company's custom fields (CUSTOMIZATION.md),
                                    // checked on save: 422 custom_fields.<key>: invalid | required | invalid_choice | …
+  rc_declarations?: {              // its written declarations for the domestic reverse charge (TAX-FILING.md
+    goods_types: string[];         // "Domestic reverse charge"): RC_GOODS but metal scrap (422 …goods_types:
+    received_on: string;           // per_supply: declared on each invoice), up to 50; needs trn (422 trn: required)
+    valid_until?: string; file_id?: string;
+  }[];
+  trn_verified_on?: string;        // YYYY-MM-DD: its TRN last checked with the FTA's TRN verification tool
+  trn_verification_file_id?: string;
+  designated_zone?: string;        // the VAT designated zone it is established in, as the FTA's list names it (up to 100)
 };
 ```
+
+Suppliers carry the declarations the company gave them (`rc_declarations_given`, the same shape, metal scrap allowed).
 
 ## Invoices and credit notes
 
@@ -517,7 +527,13 @@ type Line = {
   exemption_code?: "DL8.46.1" | "DL8.46.2" | "DL8.46.3" | "DL8.46.4"; // required for E
   rc_goods_type?: string;          // required for AE: DL8.48.3.1|DL8.48.3.2|DL8.48.3.3|DL8.48.8.1|DL8.48.8.2|DL8.48.8.3
   gtin?: string;                   // required for AE (Peppol scheme 0160)
-  purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue
+  purchase_price?: string;         // N lines (margin scheme): what one unit cost to buy, required on issue; set on issue
+                                   // from margin_sources when they are given
+  margin_sources?: string[];       // N lines: the margin_goods purchase of the goods and costs of buying them with no input
+                                   // tax recovered (up to 20); on issue 422 lines.N.margin_sources: invalid |
+                                   // input_tax_recovered | no_purchase | already_sold (TAX-FILING.md "Profit margin
+                                   // scheme records")
+  origin_country?: string;         // country of origin of the goods (IBT-159, ISO 3166; 422 …origin_country: invalid)
   order_line?: { id: string; line: number }; // the sales order line (or standalone delivery note line) it bills:
                                    // goods billed so left stock on their delivery note; checked on issue (the same
                                    // item_id), when the line takes the batches, serials and kit components that left
@@ -557,7 +573,8 @@ type Invoice = {
   kind: "invoice" | "credit_note" | "self_billed";       // self_billed: we raise the supplier's tax invoice, or with
                                                         // credit_note its tax credit note (below)
   status: "draft" | "issued";
-  payment_status: "unpaid" | "partial" | "paid";         // credit notes are always "paid"
+  payment_status: "unpaid" | "partial" | "paid" | "written_off"; // credit notes are always "paid"; written_off:
+                                  // nothing more is due because the rest is written off as a bad debt
   number: string | null;          // assigned on issue (self-billed: their own series, SB-00001; their credit
                                   // notes another, SBCN-00001)
   uuid: string | null;            // BTAE-07, assigned on issue
@@ -616,7 +633,34 @@ type Invoice = {
                                   // only (97 deemed supply, 98 buyer not on Peppol, 99 export), send the PDF
   deemed?: boolean;               // a deemed supply (flag 2) booked as VAT only: totals.due is 0, nothing to collect
   imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
+  rc_declared_on?: string;        // metal scrap (DL8.48.8.3) under the reverse charge: when the buyer's declarations for
+                                  // this supply were received (dropped without such a line)
+  customs_declaration?: string;   // an export's customs declaration (BTAE-21, up to 50), printed in the e-invoice
+  incoterms?: string;             // its Incoterms 2020 rule (BTAE-22): EXW|FCA|CPT|CIP|DAP|DPU|DDP|FAS|FOB|CFR|CIF
+                                  // (422 incoterms: invalid)
+  tax_free_tag?: string;          // a tourist's tax-free tag (up to 50): on issue 422 tax_free_tag: not_in_scheme |
+                                  // below_minimum (under AED 250 of standard-rated goods excluding VAT)
+  write_offs?: WriteOff[];        // bad debts written off (below)
+  bad_debts?: { id: string; date: string; written_off: boolean; aed: string; vat: string }[]; // read-only: the
+                                  // write-offs and the payments recovering them, with the VAT relieved or due again
+  relief_from?: string | null;    // read-only, issued invoices: the day after which bad-debt relief is possible
+  export_evidence?: ExportEvidence; // a goods export's evidence (below)
+  export_deadline?: string;       // read-only, goods exports only: the day the goods must have left by
   created_at: string; updated_at: string; issued_at?: string;
+};
+
+type WriteOff = { id: string; date: string; amount: string; reason?: string; notified_on: string;
+                  notice_file_id?: string; account: string }; // account: the bad-debts account (6950 or its own code)
+
+type ExportEvidence = {
+  kind: "direct" | "indirect";
+  exported_on?: string;           // the goods left the UAE (or entered a customs suspension); not before the supply
+  customs_declaration?: string; transport_document?: string; official_evidence?: string; // up to 100 each
+  suspension: boolean;            // put into a customs suspension: its customs declaration proves it
+  extension_until?: string;       // the FTA's extension of the 90 days (Executive Regulation Art. 30(7))
+  files: string[];                // up to 20 files of this company (422 files: invalid)
+  note?: string;
+  excise_deducted: boolean;       // read-only: its excise is deducted as an export (EXCISE.md)
 };
 
 type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" | "number" |
@@ -672,12 +716,21 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit`; after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
 | GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML (`…/xml` serves what was sent) |
 | POST | `/api/companies/:cid/invoices/:id/einvoice/correct` | `{lines?, purchase_order?, buyer_reference?, payment_means?}` | `Invoice`: corrects an e-invoice the provider refused before the buyer or the FTA had it (status `rejected`, or `failed` and never accepted, delivered or reported) and sends it again: the seller's, buyer's and principal's details are taken again from their records, under the same number, dates and amounts and a new UUID. `lines` are the document's lines with only `name`, `item_type`, `hs_code` and `gtin` changed (`422 lines.N.<field>: as_issued` otherwise); `409 not_correctable`; `422` with PINT AE problems as on issue. Accountant+; tokens need `full` |
+| POST | `/api/companies/:cid/invoices/:id/write-offs` | `{date, amount?, reason?, notified_on, notice_file_id?}` | `Invoice`: writes off what is still due (default all) as a bad debt and claims its VAT back in the return of `date` ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)). `422 date: too_early` (not more than six months after the date of supply), `date: before_cutover` (a document brought over, on or before its cut-over), `notified_on: required \| out_of_range` (after `date` or before the supply), `amount: out_of_range`, `amount: credited` (more than is left once the invoice's own credit notes are counted: their VAT was already reduced; the default amount leaves them out), `notice_file_id: invalid`; `409 not_writable` (not an issued invoice of our sale, an advance or a deemed supply), `vat_not_reported` (its period's VAT return is not filed), `period_locked`, `no_free_code`, `invoice_changed`. Accountant+; tokens need `full`; audited `invoice.written_off` |
+| DELETE | `/api/companies/:cid/invoices/:id/write-offs/:wid` | – | `Invoice`: takes a write-off back; `409 period_locked` when its date or a later payment's is in a closed period. Audited `invoice.write_off_cancelled` |
+| POST | `/api/companies/:cid/invoices/:id/bad-debt-notice` | `{amount?, email?, to?}` | `{file_id, notified_on, amount, emailed}`: the notice of the amount written off (English and Arabic; `amount` defaults to and is checked as for the write-off), kept in Files linked to the invoice and the customer; with `email: true` sent to `to` (up to 10) or the customer's address through the company's mail server (`422 to: required`, `409 email_disabled`, `424 email_failed`). Accountant+; tokens need `full`; audited `invoice.bad_debt_notice` |
+| PUT | `/api/companies/:cid/invoices/:id/export-evidence` | `ExportEvidence` | `Invoice`: records a goods export's evidence after issue, in any period (it changes no figure; history kept). `409 not_export` unless it is an issued invoice of zero-rated goods to a buyer abroad or flagged as an export; `422 kind \| exported_on \| files …`; `409 period_locked` when completing or removing it would move an excise deduction already in a filed excise period. Audited `invoice.export_evidence_updated` |
 | POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`), linked back (`reissued_as`). `409 conflict` once re-issued or for a credit note. Accountant+; tokens need `full` |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
 period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?,
-emirate?, delivery?, beneficiary?`.
+emirate?, delivery?, beneficiary?, rc_declared_on?, customs_declaration?, incoterms?, tax_free_tag?`.
+
+Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods on or before the date of
+supply (metal scrap: `rc_declared_on`) and its TRN verified by then: `422 lines.N.tax_category: rc_conditions_unmet`,
+`customer.trn_verified_on: required`, unless the company's tax setting `rc_declarations` is `warn`. A supply by or to a
+party in a designated zone sets transaction flag 1 on issue.
 
 Issuing also refuses a summary, deemed-supply or margin-scheme document that is wholly exempt or out of scope
 (`422 transaction_flags: not_for_out_of_scope`, ibr-157-ae), a buyer on a predefined endpoint identified only by a
@@ -941,6 +994,12 @@ Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
            box4_zero: string; box5_exempt: string; out_of_scope: string; reverse_charge: string } }
 ```
 
+`GET /api/companies/:cid/reports/vat-registers/:kind?from&to&format` (tax area with a view of sales and purchases):
+the VAT registers ([TAX-FILING.md](TAX-FILING.md#registers)), `kind` one of `bad_debts`, `exports`, `margin` (the
+profit margin scheme's stock book up to `to`) or `tax_free`; dates default to this year. JSON `{kind, from, to,
+columns: string[], rows: string[][]}`, or with `format` `csv`, `xlsx` or `pdf` a download (audited `report.exported`).
+`404` for another kind, `422 from \| to: invalid_date`.
+
 Issued invoices minus issued credit notes, selected as the VAT return selects them (docs/TAX-FILING.md): by tax
 point (`supply_date` when given, else `issue_date`; a credit note's is its `issue_date`), without documents
 brought over at a migration cut-over or billed as a disclosed agent. Box 1 is by each document's `emirate` (the
@@ -1116,6 +1175,7 @@ type Expense = ExpenseInput & {
 | GET | `/api/companies/:cid/expenses/:id/attachments` | – | every version, oldest first: `[{version, sha256, type, size, pages, added_by, added_at, removed_by, removed_at, current}]` ([FILES.md](FILES.md#purchase-files)) |
 | GET | `/api/companies/:cid/expenses/:id/attachments/:version` | – | that version's bytes, as it was |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin: `Expense` paid to another supplier profile ([SUPPLIERS.md](SUPPLIERS.md)) |
+| GET | `/api/companies/:cid/expenses/:id/margin-purchase-invoice` | – | `application/pdf`: the buyer's own purchase invoice of goods bought for the profit margin scheme from a person who is not registered (Executive Regulation Art. 29(6)(b)), with lines for the seller's address and signature. `409 not_margin_goods`, `registered_seller` (a supplier TRN: it issues its own) |
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` (`suggestion.lines` when the document mixes treatments) |
 | POST | `/api/companies/:cid/expenses/:id/payments` | `{ date, amount, method?: "bank_transfer"\|"cheque"\|"cash"\|"card", account?, reference? }` | `201 Expense`: a payment of a bill by hand (part payments leave the rest open). `409 not_a_bill \| not_posted \| period_locked \| in_payment_batch` (a batch not paid yet holds it), `422 amount: amount_exceeds_due`, `date: before_cutover`, `account: invalid` |
 | DELETE | `/api/companies/:cid/expenses/:id/payments/:pid` | – | `Expense`: removes a payment recorded by hand or credit applied (from both documents). `409 payment_linked`: a bank line or batch recorded it |
@@ -1198,6 +1258,9 @@ type TaxSettings = {
   ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
   reminders: boolean;             // email reminders to owners, admins and accountants
   tourist_refund_scheme: boolean; // in the Tax Refunds for Tourists Scheme: box 2 takes the refunds (PUT: left out, unchanged)
+  rc_declarations: "refuse" | "warn"; // a reverse-charge line without the buyer's declarations or its verified TRN:
+                                  // refused on issue (default) or issued and flagged in the VAT return (PUT: left
+                                  // out, unchanged; 422 rc_declarations: invalid)
 };
 ```
 

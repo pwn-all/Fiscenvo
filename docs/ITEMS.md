@@ -58,6 +58,8 @@ type ItemData = {
   name: string;                 // 1–200
   description?: string;         // invoice line text; the name when empty
   sku?: string;                 // ≤ 64
+  tourist_refund_excluded?: boolean; // goods outside the Tax Refunds for Tourists Scheme: a tax-free tag does not count
+                                // them (TAX-FILING.md "Tax-free tags")
   item_type: 'G' | 'S' | 'B';   // goods, services, both
   unit_code: string;            // UN/ECE Rec 20, e.g. H87, C62, HUR
   price: string;                // per unit, excluding VAT, ≥ 0, ≤ 4 decimals

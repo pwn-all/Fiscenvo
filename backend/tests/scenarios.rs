@@ -10,6 +10,8 @@ mod support;
 mod agency;
 #[path = "scenarios/backup.rs"]
 mod backup;
+#[path = "scenarios/bad_debts.rs"]
+mod bad_debts;
 #[path = "scenarios/concurrency.rs"]
 mod concurrency;
 #[path = "scenarios/einvoicing.rs"]

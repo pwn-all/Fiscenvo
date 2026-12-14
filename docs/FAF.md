@@ -93,6 +93,9 @@ SupplyValueAED, VATValueAED, TaxCode, Country, FCYCode, SupplyFCY, VATFCY.
   then the corrections of earlier returns to output figures (`OA`; boxes 3 and 6, and input tax `IA`, are in the
   purchase listing), dated on the last day of the return reporting them, numbered `Correction <period>`
   ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)).
+- Last, the VAT due again on bad debts recovered in the period: one `SR` row each, the customer and invoice number of
+  the invoice written off, dated on the payment, a value of 0.00 and the VAT, as box 1 has it. The relief itself is in
+  the return's adjustment column, which the listing does not carry ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)).
 - A debit note is an invoice (an additional tax invoice, see [E-INVOICING.md](E-INVOICING.md#debit-notes)),
   so its lines are positive, under its own number and date.
 - Each line's AED amounts are its share of its tax category's total on the document. The VAT return
@@ -117,7 +120,8 @@ TransactionID (`T` plus the posting number), SourceDocumentID, SourceType, Debit
 
   | Source | SourceType |
   | ------ | ---------- |
-  | invoices and debit notes | `AR` |
+  | invoices and debit notes, bad debts recovered | `AR` |
+  | receivables written off as bad debts ([LEDGER.md](LEDGER.md#bad-debts)) | `AR Cancel` |
   | credit notes | `AR Credit Note` |
   | expenses and supplier debit notes | `AP` |
   | supplier credit notes | `AP Credit Note` |

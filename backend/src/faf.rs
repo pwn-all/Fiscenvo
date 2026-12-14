@@ -92,7 +92,9 @@ fn purchase_code(d: &crate::expenses::ExpenseData) -> &'static str {
 /// is AP, flipped: its payment is money coming back.
 fn source_type(source: &str, supplier_credit: bool) -> &'static str {
     match (source, supplier_credit) {
-        ("invoice", _) => "AR",
+        ("invoice" | "bad_debt_recovered", _) => "AR",
+        // A receivable written off as a bad debt (RD Appendix 1 "AR cancel").
+        ("bad_debt", _) => "AR Cancel",
         ("credit_note", _) => "AR Credit Note",
         ("payment", _) | ("expense_payment", true) => "Cash Receipt",
         ("refund", _) | ("expense_payment", false) => "Cash Disbursement",
@@ -575,6 +577,26 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         }
         (s_net, s_vat, s_count) = (s_net + c.amount, s_vat + c.vat, s_count + 1);
         out += &correction_row(*reported, c, i, false);
+    }
+    // VAT due again on bad debts recovered (docs/TAX-FILING.md "Bad debt relief"): a standard-rated row of VAT only, in
+    // box 1 like the return. The relief itself is the return's adjustment column, which the listing does not carry.
+    for r in snap.bad_debts.iter().filter(|r| !r.event.written_off) {
+        (reported_vat, s_vat, s_count) = (reported_vat + r.event.vat, s_vat + r.event.vat, s_count + 1);
+        out += &row(vec![
+            text(&r.customer, 100),
+            text(r.trn.as_deref().unwrap_or(""), 15),
+            date(r.event.date),
+            text(&r.number, 50),
+            "1".into(),
+            "Bad debt recovered: VAT due again".into(),
+            money(Decimal::ZERO),
+            money(r.event.vat),
+            "SR".into(),
+            String::new(),
+            "XXX".into(),
+            money(Decimal::ZERO),
+            money(Decimal::ZERO),
+        ]);
     }
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
@@ -1180,6 +1202,8 @@ mod tests {
             "excise",
             "payroll",
             "vat_recovery",
+            "bad_debt",
+            "bad_debt_recovered",
         ] {
             for credit in [false, true] {
                 assert!(source_type(src, credit).len() <= 20 && !source_type(src, credit).contains('_'), "{src}");
