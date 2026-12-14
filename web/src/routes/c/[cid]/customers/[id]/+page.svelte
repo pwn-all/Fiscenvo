@@ -22,9 +22,10 @@
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
+	import AccountStatement from '#lib/components/AccountStatement.svelte';
 
-	type Tab = 'timeline' | 'deals' | 'tasks' | 'contracts' | 'calls' | 'portal';
-	const TABS: Tab[] = ['timeline', 'deals', 'tasks', 'contracts', 'calls', 'portal'];
+	type Tab = 'timeline' | 'statement' | 'deals' | 'tasks' | 'contracts' | 'calls' | 'portal';
+	const TABS: Tab[] = ['timeline', 'statement', 'deals', 'tasks', 'contracts', 'calls', 'portal'];
 	const NOTE_KINDS = ['note', 'call', 'meeting', 'email'] as const;
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -106,7 +107,10 @@
 		quote_created: 'clipboard',
 		quote_sent: 'clipboard',
 		quote_accepted: 'approve',
-		contract: 'book'
+		contract: 'book',
+		sent_statement: 'send',
+		sent_dunning: 'send',
+		sent_whatsapp: 'chat'
 	};
 	const isNote = (e: TimelineEvent) => (NOTE_KINDS as readonly string[]).includes(e.type);
 	const canEdit = (e: TimelineEvent) => canWrite() && (isAdmin() || e.author_id === app.me?.user.id);
@@ -189,6 +193,12 @@
 				<p class="muted small">
 					{tc('kind', customer.kind)}{#if customer.trn} · TRN <span class="mono">{customer.trn}</span>{/if}{#if customer.address.city} · {customer.address.city}{/if}
 				</p>
+				{#if customer.credit_hold || customer.dunning_pause}
+					<p class="row badges">
+						{#if customer.credit_hold}<span class="badge danger">{t('rcv.on_hold')}</span>{/if}
+						{#if customer.dunning_pause}<span class="badge warn">{customer.dunning_pause.until ? t('rcv.paused_until', { date: date(customer.dunning_pause.until) }) : t('rcv.paused')}</span>{/if}
+					</p>
+				{/if}
 			</div>
 			{#if canWrite()}
 				<div class="row">
@@ -211,7 +221,7 @@
 		<div class="tabs seg" role="tablist" aria-label={customer.name}>
 			{#each TABS.filter((x) => x !== 'portal' || canWrite()) as x (x)}
 				<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>
-					{x === 'calls' ? t('call.tab') : x === 'portal' ? t('portal.tab') : t(`crm.tab_${x}`)}
+					{x === 'calls' ? t('call.tab') : x === 'portal' ? t('portal.tab') : x === 'statement' ? t('rcv.statement') : t(`crm.tab_${x}`)}
 					{#if x === 'deals' && deals.length}<span class="count">{deals.length}</span>{/if}
 					{#if x === 'tasks' && tasks.some((y) => !y.done)}<span class="count">{tasks.filter((y) => !y.done).length}</span>{/if}
 					{#if x === 'contracts' && contracts.length}<span class="count">{contracts.length}</span>{/if}
@@ -264,6 +274,8 @@
 											{/if}
 										</div>
 									{/if}
+								{:else if e.type.startsWith('sent_')}
+									<span class="small muted">{e.title ?? ''}{#if e.ok === false} <span class="badge danger">{t('mail.failed')}</span>{/if}</span>
 								{:else if e.amount}
 									<span class="small muted row between">
 										<span class="num">{money(e.amount, e.currency ?? 'AED')}</span>
@@ -316,6 +328,8 @@
 			{/if}
 		{:else if tab === 'calls'}
 			<CallPanel {cid} {customer} onchange={refresh} />
+		{:else if tab === 'statement'}
+			<AccountStatement {cid} customerId={customer.id} email={customer.email ?? null} credit={customer.credit ?? null} />
 		{:else if tab === 'portal'}
 			{#if canWrite()}<CustomerPortal {cid} customerId={customer.id} customerEmail={customer.email ?? null} />{/if}
 		{:else}
@@ -427,6 +441,11 @@
 {/if}
 
 <style>
+	.badges {
+		gap: 6px;
+		flex-wrap: wrap;
+		margin: 0;
+	}
 	.cf:not(:empty) {
 		margin-block-end: var(--s2);
 	}

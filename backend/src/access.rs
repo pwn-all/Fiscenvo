@@ -214,7 +214,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ] => one(Settings),
         ["payment-settings" | "setup" | "fx-settings", ..] => one(Settings),
         // Whole-company copies: every area must be visible.
-        ["export" | "import" | "migrate" | "archive" | "backup", ..] => Some(Scope::In(Settings, &Area::ALL)),
+        ["export" | "import" | "migrate" | "archive" | "backup" | "opening-items", ..] => {
+            Some(Scope::In(Settings, &Area::ALL))
+        }
         ["custom-reports" | "report-packs", ..] => Some(Scope::In(Reports, &Area::ALL)),
         ["dashboard"] => Some(Scope::In(Reports, &[Sales, Purchases])),
         ["faf", ..] => Some(Scope::In(Tax, &[Sales, Purchases, Accounting])),
@@ -233,7 +235,7 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // `einvoices/submit` hands several invoices over at once (a self-billed one also needs purchases: invoices.rs).
         [
             "invoices" | "einvoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales"
-            | "marketplaces",
+            | "marketplaces" | "statements",
             ..,
         ] => one(Sales),
         // Stripe's balance becomes lines of its clearing account and its fees purchases (docs/BANK.md).
@@ -262,6 +264,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         }
         ["bank" | "bank-feeds", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
+        // Ageing lists the customers' and suppliers' documents one by one (docs/STATEMENTS.md).
+        ["ledger", "reports", "aged-receivables"] => Some(Scope::In(Accounting, &[Sales])),
+        ["ledger", "reports", "aged-payables"] => Some(Scope::In(Accounting, &[Purchases])),
         ["ledger" | "budgets", ..] => one(Accounting),
         // Purchases and how they were paid (cash_purchases.rs).
         ["reports", "cash-purchases"] => Some(Scope::In(Tax, &[Purchases])),

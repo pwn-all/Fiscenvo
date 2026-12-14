@@ -229,6 +229,14 @@ export type Customer = {
 	trn_verification_file_id?: string;
 	/** The VAT designated zone it is established in, as the FTA's list names it. */
 	designated_zone?: string;
+	/** What it may owe in AED (docs/STATEMENTS.md "Credit control"); absent: no limit. */
+	credit_limit?: string | null;
+	/** On credit hold: no new invoice or confirmed order without an owner's or admin's reason. */
+	credit_hold?: boolean;
+	/** Payment reminders stopped for it (a dispute, a promise to pay). */
+	dunning_pause?: { until?: string | null; reason?: string | null } | null;
+	/** On GET: its limit and hold with what it owes and has on order (AED). */
+	credit?: import('./receivables.ts').Credit;
 };
 /** A self-billing agreement: from when, until when (none: open-ended), and whether it leaves credit notes out. */
 export type SelfBillingAgreement = { agreed_on: string; valid_until?: string | null; invoices_only?: boolean };
@@ -493,6 +501,10 @@ export type Invoice = InvoiceInput & {
 	overpaid?: string;
 	/** Brought over from another app at this cut-over date: never e-invoiced here, not in VAT returns. */
 	imported_cutover?: string | null;
+	/** Issued past its customer's credit limit or hold: warned, or an owner's or admin's reason (docs/STATEMENTS.md). */
+	credit_check?: import('./receivables.ts').CreditCheck | null;
+	/** Payment reminders stopped for this invoice. */
+	dunning_pause?: import('./receivables.ts').DunningPause | null;
 	/** Disclosed agent billing: the principal (frozen on issue). */
 	principal?: Customer | null;
 	/** Self-billed: the purchase it was booked as. */

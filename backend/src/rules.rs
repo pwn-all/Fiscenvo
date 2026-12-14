@@ -37,7 +37,7 @@ use crate::{AppState, orders, rfc3339};
 
 /// Events each object offers. `updated` also queues `field_changed` when custom fields changed.
 pub const EVENTS: &[(&str, &[&str])] = &[
-    ("customer", &["created", "updated", "field_changed", "daily", "weekly"]),
+    ("customer", &["created", "updated", "field_changed", "credit_exceeded", "daily", "weekly"]),
     ("item", &["created", "updated", "field_changed", "below_reorder", "batch_expiring", "daily", "weekly"]),
     ("invoice", &["created", "updated", "field_changed", "issued", "paid", "overdue", "daily", "weekly"]),
     ("quote", &["created", "updated", "field_changed", "accepted", "converted", "daily", "weekly"]),

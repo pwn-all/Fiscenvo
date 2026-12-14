@@ -109,6 +109,20 @@ export const SYNONYMS = {
 		joining_date: ['joiningdate', 'dateofjoining', 'doj', 'hiredate'],
 		routing_code: ['routingcode', 'agentid', 'bankroutingcode', 'routing', 'wpsagentid'],
 		designation: ['designation', 'jobtitle', 'position']
+	},
+	// Open invoices or bills at a cut-over (docs/MIGRATION.md "Open items from a spreadsheet"), as other apps' aged
+	// receivables and payables exports name their columns.
+	opening: {
+		number: ['invoicenumber', 'invoiceno', 'billnumber', 'billno', 'number', 'documentnumber', 'reference', 'ref', 'no'],
+		date: ['invoicedate', 'billdate', 'date', 'documentdate', 'transactiondate', 'txndate'],
+		due_date: ['duedate', 'due', 'paymentdue'],
+		contact: ['customername', 'suppliername', 'vendorname', 'customer', 'supplier', 'vendor', 'contactname', 'contact', 'name', 'party'],
+		trn: ['trn', 'taxregistrationnumber', 'vatnumber', 'taxnumber'],
+		currency: ['currency', 'currencycode'],
+		rate: ['exchangerate', 'rate', 'fxrate'],
+		total: ['total', 'invoicetotal', 'billtotal', 'amount', 'totalamount', 'gross'],
+		open: ['balance', 'balancedue', 'amountdue', 'open', 'openamount', 'outstanding', 'outstandingamount', 'due_amount', 'dueamount'],
+		credit: ['type', 'documenttype', 'credit', 'iscredit']
 	}
 } as const;
 
@@ -634,5 +648,41 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 		reference,
 		problems,
 		types: [...types.entries()].map(([key, t]) => ({ key, count: t.count, total: sumAmounts(t.amounts) }))
+	};
+}
+
+/** One open document for `POST /opening-items` (docs/MIGRATION.md): amounts as plain decimals, a credit note when the
+ * type column says so or the open amount is negative. The server checks every row again. */
+export type OpeningRow = {
+	number: string;
+	date: string;
+	due_date?: string;
+	contact: string;
+	trn?: string;
+	currency?: string;
+	rate?: string;
+	total?: string;
+	open: string;
+	credit: boolean;
+};
+
+export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): OpeningRow {
+	const get = cellOf(cells, map);
+	const amount = (s: string) => (s ? normDecimal(s) : null);
+	const open = amount(get('open')) ?? amount(get('total')) ?? '';
+	const total = amount(get('total'));
+	const credit = /credit|^cn$|return/i.test(get('credit')) || open.startsWith('-');
+	const abs = (x: string | null) => (x && x.startsWith('-') ? x.slice(1) : (x ?? undefined));
+	return {
+		number: get('number'),
+		date: normDate(get('date'), fmt) ?? get('date'),
+		due_date: opt(normDate(get('due_date'), fmt) ?? get('due_date')),
+		contact: get('contact'),
+		trn: opt(get('trn').replace(/\D/g, '')),
+		currency: opt(get('currency').toUpperCase()),
+		rate: opt(get('rate')),
+		total: abs(total),
+		open: abs(open) ?? '',
+		credit
 	};
 }

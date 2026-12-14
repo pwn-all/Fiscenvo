@@ -148,6 +148,7 @@ type RuleDef = {
 | `overdue` | invoice | due amount left `days` or more after the due date; once per invoice |
 | `accepted`, `converted` | quote | accepted by a member or on the customer portal; turned into an invoice |
 | `confirmed` | sales_order | confirmed (a draft becoming the customer's order) |
+| `credit_exceeded` | customer | an invoice or sales order would take it past its credit limit, or it is on credit hold (refused, warned or overridden: [STATEMENTS.md](STATEMENTS.md#credit-control)) |
 | `delivered` | delivery_note | marked delivered (the goods left stock) |
 | `invoice_due` | delivery_note | delivered goods not yet invoiced whose VAT invoice deadline (Decree-Law Art. 67(1): 14 days, a consumer's the same day) is `days` or fewer away, or passed; once per note |
 | `submitted`, `approved` | expense | waiting for approval (new or resubmitted); approved |

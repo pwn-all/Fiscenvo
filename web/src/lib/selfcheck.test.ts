@@ -1879,3 +1879,35 @@ test('designated zones: what each case suggests (Decree-Law Art. 51; Executive R
 			}
 });
 
+
+import { bucketOf, grouped as groupedAmount, whatsappText, whatsappUrl } from './receivables.ts';
+import { mapOpening } from './importers.ts';
+
+test('WhatsApp: the wa.me link carries the +971 number, the share link and one amount, never the lines', () => {
+	const text = whatsappText({
+		kind: 'invoice',
+		company: 'Falcon Trading',
+		number: 'INV-00012',
+		currency: 'AED',
+		amount: '1050',
+		date: '31 Jan 2027',
+		url: 'https://books.test/s/0193#k3y'
+	});
+	const url = whatsappUrl('+971501234567', text)!;
+	assert.ok(url.startsWith('https://wa.me/971501234567?text='), url);
+	const sent = decodeURIComponent(url.split('?text=')[1]!);
+	assert.ok(sent.includes('https://books.test/s/0193#k3y') && sent.includes('AED 1,050.00') && sent.includes('الفاتورة'));
+	assert.deepEqual(sent.match(/\d[\d,]*\.\d\d/g), ['1,050.00', '1,050.00'], 'the amount due, once per language, nothing else');
+	assert.equal(whatsappUrl('0501234567', text), null, 'a local number is no E.164 number: share or copy instead');
+	assert.equal(whatsappUrl(null, text), null);
+	assert.ok(!whatsappText({ kind: 'delivery-note', company: 'F', number: 'DN-1', url: 'u' }).match(/\d+\.\d\d/), 'a delivery note has no price');
+	assert.equal(groupedAmount('-1234567.8'), '-1,234,567.80');
+});
+
+test('ageing buckets and open items from a spreadsheet', () => {
+	assert.deepEqual([0, -3, 1, 30, 31, 60, 61, 90, 91].map((d) => bucketOf(d, [30, 60, 90])), [0, 0, 1, 1, 2, 2, 3, 3, 4]);
+	const m = autoMap(['Invoice Number', 'Invoice Date', 'Due Date', 'Customer Name', 'Currency', 'Total', 'Balance Due', 'Type'], 'opening');
+	assert.deepEqual([m.number, m.date, m.due_date, m.contact, m.total, m.open, m.credit], [0, 1, 2, 3, 5, 6, 7]);
+	const row = mapOpening(['INV-7', '31/12/2026', '30/01/2027', 'Oasis', 'aed', '1,050.00', '(500.00)', 'Credit Note'], m, 'DMY');
+	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', open: '500.00', credit: true });
+});

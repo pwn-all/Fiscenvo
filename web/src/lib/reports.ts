@@ -49,7 +49,7 @@ export type Delivery = {
 export type PackDef = { name: string; reports: string[]; standard: string[]; period: string; schedule: Schedule; members: string[]; emails: string[]; formats: string[] };
 export type Pack = PackDef & { id: string; next_run: string; deliveries: Delivery[] };
 
-export const STANDARD = ['profit_and_loss', 'balance_sheet', 'cash_flow', 'aged_receivables', 'vat_summary'];
+export const STANDARD = ['profit_and_loss', 'balance_sheet', 'cash_flow', 'aged_receivables', 'aged_payables', 'vat_summary'];
 export const PACK_PERIODS = ['last_month', 'last_quarter', 'year_to_date', 'last_year'];
 /** Each value filter and the field it matches (the server checks the same pairs). */
 export const FILTERS = [

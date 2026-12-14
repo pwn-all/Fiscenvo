@@ -449,6 +449,8 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::rules::routes())
         .merge(crate::einvoices::routes())
         .merge(crate::mandate::routes())
+        .merge(crate::statements::routes())
+        .merge(crate::opening::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

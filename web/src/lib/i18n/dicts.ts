@@ -75,6 +75,7 @@ import * as vatrules from './modules/vatrules.ts';
 import * as hrextras from './modules/hrextras.ts';
 import * as einvextras from './modules/einvextras.ts';
 import * as treasury from './modules/treasury.ts';
+import * as receivables from './modules/receivables.ts';
 
 export const en = {
 	...coreEn,
@@ -150,6 +151,7 @@ export const en = {
 	...hrextras.en,
 	...einvextras.en,
 	...treasury.en,
+	...receivables.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -230,4 +232,5 @@ export const ar: Record<Key, string> = {
 	...hrextras.ar,
 	...einvextras.ar,
 	...treasury.ar,
+	...receivables.ar,
 };

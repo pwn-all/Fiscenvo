@@ -48,6 +48,7 @@
 	import LocalAccess from '#lib/components/LocalAccess.svelte';
 	import CustomFieldsSettings from '#lib/components/CustomFieldsSettings.svelte';
 	import AutomationRules from '#lib/components/AutomationRules.svelte';
+	import ReceivablesSettings from '#lib/components/ReceivablesSettings.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	const cid = $derived(page.params.cid!);
@@ -311,7 +312,11 @@
 	{:else if tab === 'einvoicing'}
 		<div class="stack loose"><EinvoicingSetup {cid} /></div>
 	{:else if tab === 'payments'}
-		<PaymentsSetup {cid} />
+		<!-- Getting paid: payment reminders, monthly statements and credit control (also under Sales → Recurring invoices). -->
+		<div class="stack loose">
+			<PaymentsSetup {cid} />
+			{#if level('sales') !== 'none'}<ReceivablesSettings {cid} />{/if}
+		</div>
 	{:else if tab === 'tax'}
 		{#if !tax || !fprov}
 			<div class="skeleton" style="height: 240px"></div>

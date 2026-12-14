@@ -12,6 +12,7 @@
 	import FullBackup from './FullBackup.svelte';
 	import Icon from './Icon.svelte';
 	import MigrateWizard from './MigrateWizard.svelte';
+	import OpeningItems from './OpeningItems.svelte';
 
 	let { cid }: { cid: string } = $props();
 	const MAX_ROWS = 5000;
@@ -209,6 +210,7 @@
 	{/if}
 
 	{#if admin}<MigrateWizard {cid} />{/if}
+	{#if admin}<OpeningItems {cid} />{/if}
 
 	{#if admin}
 		<details class="card stack">

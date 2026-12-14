@@ -23,7 +23,8 @@
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
 		if (cur?.password && !password) return;
-		finish(cur?.password ? password : true);
+		if (cur?.reason && password.trim().length < 3) return;
+		finish(cur?.password ? password : cur?.reason ? password.trim() : true);
 	}
 </script>
 
@@ -36,6 +37,12 @@
 				<label for="confirm-password">{t('team.password_prompt')}</label>
 				<!-- svelte-ignore a11y_autofocus -->
 				<input id="confirm-password" type="password" autocomplete="current-password" bind:value={password} autofocus required />
+			</div>
+		{:else if cur?.reason}
+			<div class="field">
+				<label for="confirm-reason">{cur.reason}</label>
+				<!-- svelte-ignore a11y_autofocus -->
+				<textarea id="confirm-reason" rows="3" maxlength="500" bind:value={password} autofocus required minlength="3"></textarea>
 			</div>
 		{/if}
 		<div class="row end">

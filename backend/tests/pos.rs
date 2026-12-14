@@ -221,13 +221,17 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         .ok(
             "POST",
             &format!("{base}/customers"),
-            Some(json!({ "kind": "individual", "name": "Omar (sole trader)", "trn": "100765432100003",
+            Some(json!({ "kind": "individual", "name": "Omar (sole trader)", "trn": "100765432100003", "credit_hold": true,
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
         )
         .await["id"]
         .as_str()
         .unwrap()
         .to_string();
+    // On credit hold with credit control on: a sale paid at the till takes no credit, so it goes through
+    // (docs/STATEMENTS.md "Credit control").
+    let credit = |mode: &str| json!({ "credit": { "mode": mode } });
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(credit("block"))).await;
     let r3 = till
         .ok(
             "POST",
@@ -235,6 +239,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
             Some(json!({ "customer_id": firm, "lines": one(&mug, "1"), "payments": [{ "method": "card", "amount": "21" }] })),
         )
         .await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(credit("off"))).await;
     assert_eq!((r3["document"]["number"].as_str(), r3["document"]["b2c"].as_bool()), (Some("POS-1-0003"), Some(false)));
     assert_eq!(r3["document"]["payment_means"], "54", "a card sale: credit card, the UAE list has no bank card");
     let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;

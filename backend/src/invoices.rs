@@ -668,6 +668,13 @@ pub struct InvoiceDoc {
     /// Raised by the buyer under a self-billing agreement and booked from the e-invoice it sent ([`RaisedByBuyer`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raised_by_buyer: Option<RaisedByBuyer>,
+    /// Issued past its customer's credit limit or hold: in warn mode, or by an owner or admin with a reason
+    /// (docs/STATEMENTS.md "Credit control").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_check: Option<crate::statements::CreditCheck>,
+    /// Payment reminders stopped for this invoice (a dispute, a promise to pay).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dunning_pause: Option<crate::customers::DunningPause>,
 }
 
 /// The evidence of an export of goods (Executive Regulation Art. 30(1)-(5), as amended by Cabinet Decision 100/2024).
@@ -1977,13 +1984,23 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What issuing may carry (the body is optional).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct IssueIn {
+    /// An owner's or admin's reason to issue past the customer's credit limit or hold.
+    pub credit_override_reason: Option<String>,
+}
+
 pub async fn issue(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    crate::validate::InputOr(req): crate::validate::InputOr<IssueIn>,
 ) -> AppResult<Json<Value>> {
     // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
-    Ok(Json(Box::pin(issue_one(&st, &ctx, id)).await?.to_json(None)))
+    let reason = req.credit_override_reason.as_deref();
+    Ok(Json(Box::pin(issue_with(&st, &ctx, id, None, reason)).await?.to_json(None)))
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
@@ -2006,6 +2023,17 @@ pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
 /// docs/POS.md) instead of the profile's invoice series; the unique index still refuses a number used twice.
 /// Credit notes always use the credit note series.
 pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<&str>) -> AppResult<Stored> {
+    issue_with(st, ctx, id, number, None).await
+}
+
+/// [`issue_in_series`], past the customer's credit limit or hold with an owner's or admin's `credit_override_reason`.
+pub async fn issue_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    number: Option<&str>,
+    credit_override_reason: Option<&str>,
+) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load_any(st, ctx, id, true).await?;
     if s.issued() {
@@ -2196,6 +2224,17 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // One transaction: the stamp check holds until the invoice is issued, and the counter update and the
     // status change commit together, so numbering has no gaps.
     let mut tx = ctx.begin(&st.db).await?;
+    // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
+    // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
+    // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
+    let t = s.doc.totals();
+    let unpaid = round2(t.due * s.doc.fx());
+    if s.kind == "invoice" && !credit && !s.doc.deemed && !s.doc.input.deposit && unpaid > Decimal::ZERO {
+        let customer = s.doc.input.customer_id.unwrap_or_default();
+        let order = s.doc.input.sales_order_id.map(|o| (o, t.tax_inclusive_aed));
+        s.doc.credit_check =
+            crate::statements::credit_check(st, ctx, &mut tx, customer, unpaid, order, credit_override_reason).await?;
+    }
     // One purchase backs one margin-scheme sale (its stock book line).
     crate::vat_records::margin_unique(st, ctx, &mut tx, &s).await?;
     // A fixed asset it sells leaves the register with it (or comes back with a credit note).
@@ -2319,6 +2358,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     let issued = json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id });
     ctx.audit_tx(&mut tx, "invoice.issued", issued).await?;
     tx.commit().await?;
+    crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
     match &booked {
         // A purchase, not a sale: integrations hear of the expense it booked.
         Some(e) => crate::expenses::inserted(st, ctx, e).await,

@@ -728,6 +728,20 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("invoices/{id}/payments/".into(), paid["payments"][0]["id"].as_str().unwrap().to_string());
     let share = b.ok("POST", &url(&format!("invoices/{inv}/share")), None).await;
     ids.insert("shares/".into(), id_of(&share));
+    // Receivables follow-up (docs/STATEMENTS.md): a statement emailed, a run, a WhatsApp send, a reminder pause.
+    post!(
+        format!("customers/{cust}/statement/email"),
+        json!({ "from": "2026-11-01", "until": "2026-12-31", "type": "open", "message": format!("{m} statement") })
+    );
+    post!(
+        "statements/email",
+        json!({ "customer_ids": [cust], "filter": "all", "from": "2026-11-01", "until": "2026-12-31", "type": "activity",
+                "message": format!("{m} run") })
+    );
+    b.ok("POST", &url(&format!("invoices/{inv}/whatsapp")), None).await; // no body
+    let pause = json!({ "pause": { "until": "2027-01-31", "reason": format!("{m} disputed") } });
+    b.ok("PUT", &url(&format!("invoices/{inv}/reminders")), Some(pause.clone())).await;
+    bodies.push(("PUT", format!("invoices/{inv}/reminders"), pause));
     // E-invoices handed over in bulk, through the built-in sandbox (nothing leaves).
     b.ok("PUT", &url("einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
     post!("einvoices/submit", json!({ "ids": [inv] }));
@@ -839,6 +853,13 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "lines": [{ "account": "1010", "debit": "200000" }, { "account": "3000", "credit": "200000" }] })
     );
     ids.insert("ledger/journals/".into(), id_of(&journal));
+    // Open items at that opening (docs/MIGRATION.md): previewed only, so the seeded books stay as they are.
+    post!(
+        "opening-items/preview",
+        json!({ "cutover": "2026-10-01", "kind": "invoices",
+                "rows": [{ "number": format!("{m}-OPEN-1"), "date": "2026-09-01", "due_date": "2026-10-01",
+                           "contact": format!("{m} Oasis"), "trn": "100765432100003", "open": "100" }] })
+    );
     let asset = post!(
         "ledger/fixed-assets",
         json!({ "name": format!("{m} van"), "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })

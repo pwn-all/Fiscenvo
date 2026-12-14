@@ -86,6 +86,37 @@ pub struct CustomerData {
     /// list names it; `None`: the mainland or abroad (docs/TAX-FILING.md "Designated zones").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub designated_zone: Option<String>,
+    /// What it may owe in AED, open sales orders included when the company counts them (docs/STATEMENTS.md "Credit
+    /// control"); `None`: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_limit: Option<rust_decimal::Decimal>,
+    /// On credit hold: no new invoice or confirmed order without an owner's or admin's reason (set by hand or by a
+    /// payment-reminder level that escalates).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub credit_hold: bool,
+    /// Payment reminders stopped for it (a dispute, a promise to pay).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dunning_pause: Option<DunningPause>,
+}
+
+/// Payment reminders stopped for a customer or an invoice (docs/SALES.md "Payment reminders"): until the day given
+/// (included), or until lifted.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct DunningPause {
+    pub until: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl DunningPause {
+    pub fn active(&self, today: time::Date) -> bool {
+        self.until.as_deref().and_then(v::parse_date).is_none_or(|u| today <= u)
+    }
+
+    pub fn validate(&self, e: &mut Errors, p: &str) {
+        e.opt(&format!("{p}until"), &self.until, |d| v::parse_date(d).is_some(), "invalid_date");
+        e.opt_text(&format!("{p}reason"), &self.reason, 500);
+    }
 }
 
 /// A buyer's written declaration for the domestic reverse charge (`CustomerData::rc_declarations`), or one the
@@ -311,6 +342,14 @@ impl CustomerData {
             e.add("trn", "required");
         }
         e.opt_text("designated_zone", &self.designated_zone, 100);
+        if self.credit_limit.is_some_and(|l| {
+            l.is_sign_negative() || l.normalize().scale() > 2 || l > rust_decimal::Decimal::from(1_000_000_000_000u64)
+        }) {
+            e.add("credit_limit", "out_of_range");
+        }
+        if let Some(p) = &self.dunning_pause {
+            p.validate(&mut e, "dunning_pause.");
+        }
         e.finish()
     }
 }
@@ -422,15 +461,17 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 
-/// The customer, with `overpaid`: invoices paid beyond their total and not refunded (a credit on them).
+/// The customer, with `overpaid`: invoices paid beyond their total and not refunded (a credit on them), and `credit`:
+/// its limit, hold and what it owes (`statements::credit_json`).
 async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let mut out = serde_json::json!(load(&st.db, &ctx, id).await?);
-    let overpaid: Vec<serde_json::Value> = crate::invoices::load_all(&st, &ctx)
-        .await?
+    let customer = load(&st.db, &ctx, id).await?;
+    let mut out = serde_json::json!(customer);
+    let all = crate::invoices::load_all(&st, &ctx).await?;
+    let overpaid: Vec<serde_json::Value> = all
         .iter()
         .filter(|s| s.doc.input.customer_id == Some(id))
         .filter_map(|s| {
@@ -441,7 +482,20 @@ async fn read(
         })
         .collect();
     out["overpaid"] = serde_json::json!(overpaid);
+    out["credit"] = crate::statements::credit_json(&st, &ctx, &customer, &all).await?;
     Ok(Json(out))
+}
+
+/// Puts a customer on credit hold (a payment-reminder level that escalates) or takes it off.
+pub async fn set_credit_hold(st: &AppState, ctx: &CompanyCtx, id: Uuid, on: bool) -> AppResult<()> {
+    let mut c = load(&st.db, ctx, id).await?;
+    if c.data.credit_hold == on {
+        return Ok(());
+    }
+    c.data.credit_hold = on;
+    store(st, ctx, id, c.data, v::version(&Some(c.updated_at))?).await?;
+    ctx.audit(&st.db, "customer.credit_hold", json!({ "customer_id": id, "on": on })).await;
+    Ok(())
 }
 
 /// A customer as an edit sends it: with `updated_at` of the version the edit started from, the save is
@@ -462,6 +516,11 @@ pub async fn update(
 ) -> AppResult<Json<Customer>> {
     ctx.require(Role::Accountant)?;
     let mut data = body.data;
+    // The credit limit and hold are an owner's or admin's (going past them needs one too): others' edits keep them.
+    if ctx.role < Role::Admin {
+        let stored = load(&st.db, &ctx, id).await?.data;
+        (data.credit_limit, data.credit_hold) = (stored.credit_limit, stored.credit_hold);
+    }
     data.normalize();
     data.validate()?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;

@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/customers/{id}/portal", get(read).post(create).delete(revoke))
         .route("/api/companies/{cid}/customers/{id}/portal/email", post(email))
+        .route("/api/companies/{cid}/customers/{id}/portal/whatsapp", post(whatsapp))
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -66,15 +67,19 @@ pub fn public_routes() -> Router<AppState> {
 
 /// One line of a statement of account, in the document's currency. `amount` raises (+) or lowers (−)
 /// what the customer owes.
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Entry {
     pub date: String,
-    /// "invoice", "credit_note", "payment" (received), "refund" (credit paid back) or "write_off" (a bad debt the
-    /// company no longer asks for, docs/TAX-FILING.md "Bad debt relief").
+    /// "invoice", "credit_note", "payment" (received), "refund" (credit or an overpayment paid back) or "write_off"
+    /// (a bad debt the company no longer asks for, docs/TAX-FILING.md "Bad debt relief"). A supplier's account
+    /// (`statements::supplier_entries`) also has "bill" and "advance".
     pub kind: &'static str,
     pub number: String,
     pub currency: String,
     pub amount: Decimal,
+    /// The document the line belongs to (staff statements and ageing group by it; never on the portal page).
+    #[serde(skip)]
+    pub doc: Uuid,
 }
 
 /// A customer's account from their issued documents, as the ledger books it (docs/LEDGER.md):
@@ -93,10 +98,15 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
             number: number.clone(),
             currency: i.currency.clone(),
             amount,
+            doc: s.id,
         };
         out.push(if cn { entry(&i.issue_date, "credit_note", -total) } else { entry(&i.issue_date, "invoice", total) });
         for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
             out.push(if cn { entry(&p.date, "refund", p.amount) } else { entry(&p.date, "payment", -p.amount) });
+        }
+        // Paid beyond the total and given back to the original payment (`ledger::overpayment_refunds`).
+        for r in s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded") {
+            out.push(entry(r.date.as_deref().unwrap_or(&i.issue_date), "refund", r.amount));
         }
         // Written off: no longer asked for; what a later payment recovers is owed again (and paid, above).
         for e in s.doc.bad_debts().events {
@@ -564,6 +574,31 @@ async fn email(
         ));
     }
     Ok(Json(json!({ "ok": true, "to": to, "portal": portal })))
+}
+
+/// "Send on WhatsApp" for the customer's portal link (its statement and documents): the link (created, or refreshed)
+/// and the customer's phone for the `wa.me` link the browser opens; logged on the customer's timeline.
+async fn whatsapp(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, customer)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
+    let c = customers::load(&st.db, &ctx, customer).await?;
+    let portal = ensure(&st, &ctx, customer, None).await?;
+    let log = sales::EmailLog {
+        to: c.data.phone.clone().into_iter().collect(),
+        origin: "whatsapp".into(),
+        ok: true,
+        by: Some(ctx.auth.name.clone()),
+        at: sales::now(),
+        ..Default::default()
+    };
+    sales::insert_log(&st, &ctx, "customer", customer, Some(customer), None, &log).await?;
+    ctx.audit(&st.db, "portal.whatsapp", json!({ "portal_id": portal.id, "customer_id": customer })).await;
+    let company = ctx.profile(&st.db).await?.display_name().to_string();
+    Ok(Json(json!({ "url": portal.url, "phone": c.data.phone, "company": company, "portal": portal })))
 }
 
 // ---------------------------------------------------------------------------
