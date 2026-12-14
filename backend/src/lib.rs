@@ -37,6 +37,7 @@ pub mod dbsc;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;
+pub mod emaratax;
 pub mod error;
 pub mod excise;
 pub mod expenses;

@@ -304,8 +304,7 @@ pub async fn archive_return(
     kind: &str,
     p: crate::filings::Period,
 ) -> AppResult<Vec<uuid::Uuid>> {
-    let title = format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end);
-    let folder = crate::files::archive_folder(st, ctx, &[crate::files::ARCHIVE, &title], ARCHIVE_YEARS).await?;
+    let folder = period_folder(st, ctx, kind, p).await?;
     let mut ids = Vec::new();
     let (name, csv, seal) = crate::faf::file(st, ctx, p.start, p.end, kind == "excise").await?;
     ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
@@ -325,6 +324,31 @@ pub async fn archive_return(
     )
     .await;
     Ok(ids)
+}
+
+/// The folder of a VAT or Excise return's period in the tax archive ("Tax archive/VAT <start> – <end>").
+async fn period_folder(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    p: crate::filings::Period,
+) -> AppResult<uuid::Uuid> {
+    let title = format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end);
+    crate::files::archive_folder(st, ctx, &[crate::files::ARCHIVE, &title], ARCHIVE_YEARS).await
+}
+
+/// Keeps `bytes` as file `name` with the return of `kind` for `p` in the tax archive (a new version of a file of that
+/// name), as the filled EmaraTax template is kept.
+pub async fn keep(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    (kind, p): (&str, crate::filings::Period),
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<uuid::Uuid> {
+    let folder = period_folder(st, ctx, kind, p).await?;
+    crate::files::archive_file(st, ctx, folder, name, bytes, mime).await
 }
 
 /// `archive_return`, logged instead of failing (filing never waits on it).
@@ -661,26 +685,7 @@ fn check_xml(judge: Judge, text: &str) -> &'static str {
 /// shared strings), removed, renamed or edited (styles, relationships, the seal's row) is a change. `Err` is the
 /// check's answer when the file cannot be read so.
 fn xlsx_parts(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, String), &'static str> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unsigned")?;
-    // One part per central directory entry: two of one name would let a reader open another one than this check.
-    let entries = bytes.windows(4).filter(|w| *w == b"PK\x01\x02").count();
-    if entries != zip.len() || zip.len() > 32 {
-        return Err("changed");
-    }
-    let mut parts = std::collections::BTreeMap::new();
-    // `limit` bounds all the parts together, so a small upload cannot unpack into much more.
-    let mut left = limit;
-    for i in 0..zip.len() {
-        let mut part = zip.by_index(i).map_err(|_| "changed")?;
-        let name = part.name().map_err(|_| "changed")?.to_string();
-        let mut body = Vec::new();
-        // A broken checksum or parts too large: edited inside the zip.
-        part.by_ref().take(left.saturating_add(1) as u64).read_to_end(&mut body).map_err(|_| "changed")?;
-        left = left.checked_sub(body.len()).ok_or("changed")?;
-        if parts.insert(name, body).is_some() {
-            return Err("changed");
-        }
-    }
+    let mut parts: std::collections::BTreeMap<String, Vec<u8>> = zip_parts(bytes, limit)?.into_iter().collect();
     let (range, seal) = {
         let text = std::str::from_utf8(parts.get(SHEET).ok_or("unsigned")?).map_err(|_| "changed")?;
         let doc = crate::validate::xml(text).map_err(|_| "changed")?;
@@ -697,6 +702,34 @@ fn xlsx_parts(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, String), &'static 
         }
     }
     Ok((content, seal))
+}
+
+/// Every part of a zip in its order, `(name, bytes)`; `Err` (the check's answer) when it cannot be read (`unsigned`),
+/// or holds more than 32 parts, two of one name, a broken checksum or parts that unpack to more than `limit` together
+/// (`changed`).
+pub(crate) fn zip_parts(bytes: &[u8], limit: usize) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unsigned")?;
+    // One part per central directory entry: two of one name would let a reader open another one than this check.
+    let entries = bytes.windows(4).filter(|w| *w == b"PK\x01\x02").count();
+    if entries != zip.len() || zip.len() > 32 {
+        return Err("changed");
+    }
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    // `limit` bounds all the parts together, so a small upload cannot unpack into much more.
+    let mut left = limit;
+    for i in 0..zip.len() {
+        let mut part = zip.by_index(i).map_err(|_| "changed")?;
+        let name = part.name().map_err(|_| "changed")?.to_string();
+        let mut body = Vec::new();
+        // A broken checksum or parts too large: edited inside the zip.
+        part.by_ref().take(left.saturating_add(1) as u64).read_to_end(&mut body).map_err(|_| "changed")?;
+        left = left.checked_sub(body.len()).ok_or("changed")?;
+        if parts.iter().any(|(n, _)| *n == name) {
+            return Err("changed");
+        }
+        parts.push((name, body));
+    }
+    Ok(parts)
 }
 
 fn check_pdf(judge: Judge, bytes: &[u8]) -> &'static str {

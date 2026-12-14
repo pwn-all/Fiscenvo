@@ -17,6 +17,8 @@
 	import VatBoxEntries from '#lib/components/VatBoxEntries.svelte';
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
+	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
+	import { sumAmounts } from '#lib/calc.ts';
 	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
@@ -85,8 +87,7 @@
 		const unpaid = next.vat?.input_vat;
 		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
 		const relief: Record<string, string | undefined> = next.vat?.bad_debt_relief ?? {};
-		const auto = (box: string) =>
-			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box as VatBoxId];
+		const auto = (box: string) => (box === '9' && (Number(washUp) || Number(unpaid?.box9) || Number(unpaid?.box10))) || !!relief[box as VatBoxId];
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
 			const v = auto(b.box) || (next.vat?.emirate_split && /^1[a-g]$/.test(b.box)) ? '0.00' : b.adjustment;
@@ -156,10 +157,12 @@
 	];
 	const payable = $derived(Number(f?.vat?.payable ?? 0));
 	const washUp = $derived(Number(f?.vat?.recovery?.adjustment) ? f!.vat!.recovery!.adjustment : null);
-	// What bills' input VAT changes add to the adjustment column of box 9 and 10 (docs/TAX-FILING.md "Unpaid bills").
+	// What bills' input VAT changes add to box 9's adjustment column, the reverse charge's too: the inputs have no other
+	// (docs/TAX-FILING.md "Unpaid bills").
 	const billsAdj = (id: string) => {
-		const v = id === '9' ? f?.vat?.input_vat?.box9 : id === '10' ? f?.vat?.input_vat?.box10 : undefined;
-		return Number(v) ? v! : null;
+		const v = f?.vat?.input_vat;
+		const sum = id === '9' && v ? sumAmounts([v.box9, v.box10]) : '0';
+		return Number(sum) ? sum : null;
 	};
 
 	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
@@ -432,7 +435,7 @@
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>{/if}
 													{#if billsAdj(id)}<span class="hint block">{t('ivat.box_includes', { amount: money(billsAdj(id)) })}</span>{/if}
 												{:else}
-													{money(adj[id] ?? b.adjustment)}
+													{money(b.adjustment)}
 												{/if}
 											</td>
 										</tr>
@@ -473,6 +476,8 @@
 				<VatBoxEntries {f} {tourist} {editable} bind:pre2 bind:pre6 bind:box7 errors={corrErrors} onbox7={() => (box7Dirty = true)} />
 			{/if}
 
+			{#if f.vat && f.approved && f.status !== 'open' && f.status !== 'in_review' && canWrite()}<EmaraTaxTemplate {cid} {start} />{/if}
+
 			{#if f.vat_accounts}<VatAccountsCard accounts={f.vat_accounts} />{/if}
 
 			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
@@ -484,7 +489,6 @@
 						<p class="small muted">{t('ivat.card_sub')}</p>
 					</div>
 					{#if f.vat.input_vat.changes.length}
-						{@const box10 = f.vat.input_vat.changes.some((c) => Number(c.box10))}
 						<div class="table-wrap">
 							<table class="table">
 								<thead>
@@ -492,7 +496,6 @@
 										<th>{t('ivat.col_date')}</th>
 										<th>{t('ivat.col_reason')}</th>
 										<th class="num">{t('ivat.col_box', { box: '9' })}</th>
-										{#if box10}<th class="num">{t('ivat.col_box', { box: '10' })}</th>{/if}
 									</tr>
 								</thead>
 								<tbody>
@@ -500,8 +503,7 @@
 										<tr>
 											<td class="nowrap"><a href="/c/{cid}/expenses?open={c.expense_id}">{date(c.date)}</a></td>
 											<td>{tc('ivat.reason', c.reason)}</td>
-											<td class="num nowrap">{money(c.box9)}</td>
-											{#if box10}<td class="num nowrap">{money(c.box10)}</td>{/if}
+											<td class="num nowrap">{money(sumAmounts([c.box9, c.box10]))}</td>
 										</tr>
 									{/each}
 								</tbody>

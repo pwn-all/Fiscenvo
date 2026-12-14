@@ -872,6 +872,36 @@ async fn fta_evidence_pack() {
             "as_exported": acc.ok("POST", &check, Some(json!({ "file": file }))).await["status"],
             "one_figure_edited": acc.ok("POST", &check, Some(json!({ "file": edited }))).await["status"] }));
     }
+    // The EmaraTax offline template (the blank one EmaraTax gives to download), filled from the approved return: every
+    // box's input cells hold its approved figures (box 1's relief positive, as the template subtracts it).
+    let blank = include_bytes!("fixtures/emaratax/vat201-template.xlsx");
+    let file =
+        format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(blank));
+    let filled = download(&acc, "POST", &format!("{q4}/emaratax-template"), Some(json!({ "file": file }))).await;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(filled.clone())).unwrap();
+    let mut sheet = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut sheet).unwrap();
+    let doc = roxmltree::Document::parse(&sheet).unwrap();
+    let cell = |r: String| -> String {
+        let c = doc.descendants().find(|n| n.has_tag_name("c") && n.attribute("r") == Some(r.as_str()));
+        c.and_then(|c| c.children().find(|v| v.has_tag_name("v"))).and_then(|v| v.text()).unwrap_or("").into()
+    };
+    let rows =
+        [("1a", 13), ("1b", 15), ("1c", 17), ("1d", 19), ("1e", 21), ("1f", 23), ("1g", 25), ("3", 29), ("4", 31)];
+    let rows = rows.into_iter().chain([("5", 33), ("7", 37), ("9", 45), ("10", 47)]);
+    for (id, row) in rows {
+        let b = filing["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap();
+        assert_eq!(cell(format!("H{row}")), b["amount"].as_str().unwrap(), "box {id}");
+        if let Some(vat) = b["vat"].as_str() {
+            assert_eq!(cell(format!("K{row}")), vat, "box {id}");
+        }
+    }
+    pack.file(
+        "vat-return/2026Q4-emaratax-template.xlsx",
+        &filled,
+        "A6-2, A6-3",
+        "EmaraTax's offline VAT 201 template filled from the approved return: every box's input cells and the refund and profit margin scheme answers; the rest of the workbook as EmaraTax made it",
+    );
     pack.json(
         "vat-return/2026Q4-file-check.json",
         &json!(checks),

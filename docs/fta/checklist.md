@@ -475,9 +475,12 @@ the numbers used elsewhere stay valid.
    EmaraTax VAT 201 numbering, where boxes 2 and 7 mean other things than on the 2017 form.
    The VAT and Excise FAF are sealed too, by a `.seal` file kept beside them.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
-   is no public EmaraTax filing API. The return is filed by typing the figures, or sent to an
-   FTA-approved integrator through the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says
-   the integration "is not an immediate need" (p. 13).
+   is no public EmaraTax filing API. The return is filed by typing the figures, by uploading EmaraTax's
+   offline template filled from the approved return (14 December 2026, B098;
+   [TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)), or sent to an FTA-approved integrator through
+   the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says the integration "is not an immediate
+   need" (p. 13). Left: one upload of a filled template to EmaraTax, recorded in
+   [test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format).
 3. *Closed 12 December 2026:* self-billed invoices and credit notes (RD 3.1). **Invoices → Self-billed**
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD

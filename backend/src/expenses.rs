@@ -333,8 +333,9 @@ pub struct BadDebtNotice {
     pub amount: Decimal,
 }
 
-/// A change of the input tax a bill recovers after its tax point (`StoredExpense::input_vat_changes`), reported in the
-/// adjustment column of box 9 or 10 of the return holding `date`.
+/// A change of the input tax a bill recovers after its tax point (`StoredExpense::input_vat_changes`), reported in box
+/// 9's adjustment column of the return holding `date`, the reverse charge's too (EmaraTax's VAT 201 has no other input
+/// adjustment column).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct InputVatChange {
     #[serde(serialize_with = "ymd")]
@@ -344,7 +345,7 @@ pub struct InputVatChange {
     /// after the tax point, or paid another way when the cash limit had taken it (Art. 54(3)); "deferred" and
     /// "released": held until the supplier and the supply are verified (FTA Decision 13/2026, B177).
     pub reason: &'static str,
-    /// Input tax added (negative: taken back) in boxes 9 and 10.
+    /// Input tax added (negative: taken back): of what boxes 9 (`box9`) and 10 (`box10`, the reverse charge) recovered.
     pub box9: Decimal,
     pub box10: Decimal,
     /// What moves into 1310 Input VAT suspended (negative: back out of it) and out of the purchase's cost into 1300

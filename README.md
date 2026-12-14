@@ -225,6 +225,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   XML, JSON and CSV exports, sealed against changes.
   - Boxes 2, 6 and 7 as EmaraTax shows them: tourist refunds for scheme retailers, customs' import figure beside
     the imports recorded, and box 7 as a net amount and VAT proposed from the difference.
+  - **EmaraTax's offline template, filled for you**: upload the blank VAT 201 template downloaded from EmaraTax and
+    get it back with every box of the approved return and the refund and profit margin scheme answers, ready to upload
+    to EmaraTax; a copy is kept in the tax archive. Every input tax adjustment goes in box 9, as on EmaraTax, which has
+    none in box 10 ([details](docs/TAX-FILING.md#emaratax-offline-template)).
   - Corrections of earlier returns routed as the law says: above AED 10,000, or with no tax difference (supplies
     moved between emirates, zero-rated or exempt supplies misreported), approval is refused in favour of a voluntary
     disclosure.

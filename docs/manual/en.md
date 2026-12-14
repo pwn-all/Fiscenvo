@@ -1418,8 +1418,9 @@ You can enter adjustments while the return is **Open** or **In review**:
 
 - boxes 1a to 1g: negative amounts only (for example a real estate adjustment); bad debts you write off on their
   invoices are added by Fiscenvo (6.9), and the box shows what it includes;
-- boxes 9 and 10: any sign. Fiscenvo adds what unpaid bills and cash payments change on top of yours (5.8), and
-  shows it under the box.
+- box 9: any sign. Fiscenvo adds what unpaid bills and cash payments change on top of yours (5.8), and shows it under
+  the box. Box 10 has no adjustment column: EmaraTax's VAT 201 has one for the inputs, so every input tax adjustment
+  goes in box 9, the reverse charge's too.
 
 Totals are always calculated. Write the reason in **Notes for the team**.
 
@@ -1488,7 +1489,7 @@ Fiscenvo checks the period's data and lists what it finds:
 | Income booked by manual journals | Each journal crediting an income account in the period is listed: a standard-rated sale needs a tax invoice. |
 | Box 6 differs from customs | Check your imports against the customs declarations and enter the difference in box 7. |
 | Corrections that need a voluntary disclosure, or found late | See **Corrections of earlier returns** (6.3). |
-| Bills whose input VAT this return takes back or recovers | Information: unpaid six months after their due date, written off by the supplier, paid later or paid in cash above the limit (5.8). The amounts are in box 9's and 10's adjustment columns and in **Unpaid bills and cash payments**. |
+| Bills whose input VAT this return takes back or recovers | Information: unpaid six months after their due date, written off by the supplier, paid later or paid in cash above the limit (5.8). The amounts are in box 9's adjustment column (box 10 has none) and in **Unpaid bills and cash payments**. |
 | Input VAT not recovered: paid in cash above AED 100,000 | Check how the purchase was paid; if it was paid by bank, record that payment (5.8). |
 | Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
 | Input VAT without the tax invoice on file, typed in instead of the e-invoice received, or a reverse charge or import without its documents | Attach the supplier's invoice (and the customs declaration number for imports), or convert the e-invoice received. |
@@ -1522,7 +1523,8 @@ There is no public FTA filing interface, so the default is manual filing:
 1. Choose **Export JSON**, **Export CSV**, **XLSX** or **XML**. The figures are in EmaraTax box order;
    every file names your company and TRN, the tax period and the Fiscenvo version, and, once the
    vendor is certified, the vendor's name and FTA registration number.
-2. File the return on EmaraTax.
+2. File the return on EmaraTax: type the figures in, or upload EmaraTax's offline template filled by Fiscenvo
+   (below).
 
 Every return file carries a **seal** that only the Fiscenvo server can make: the VAT return, the Excise
 return (EX200) and the Corporate Tax pack with its transfer pricing schedule, in every format. To see
@@ -1549,6 +1551,21 @@ it was exported.
    tick that the approved figures were filed on EmaraTax; the changes then go into a later return. While a
    return is being marked filed, nothing new can be recorded in its period.
 
+**EmaraTax offline template.** Instead of typing each box, an accountant, admin or owner can let Fiscenvo fill the
+template EmaraTax offers for the return:
+
+1. In EmaraTax, open the VAT 201 return of the period and download the offline template.
+2. On the approved return in Fiscenvo, under **Upload to EmaraTax with its offline template**, choose **Choose the
+   template** and pick the downloaded file. Fiscenvo writes every box from the approved return, answers the refund and
+   profit margin scheme questions and downloads the filled file (`VAT201-<TRN>-<start>-<end>.xlsx`). A copy is kept in
+   **Files → Tax archive** with the return.
+3. In EmaraTax, upload the completed template, check boxes 2 and 6 (EmaraTax fills them from the tourist refund
+   operator and customs, so the template's totals leave them out until then) and submit.
+
+Box 1a to 1g adjustments (bad debt relief) go into the template as positive numbers, as the template subtracts them.
+Fiscenvo refuses a file that is not this template, or a template whose layout EmaraTax has changed, rather than fill
+the wrong cells: download the template again or type the figures in.
+
 If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing**.
 Then **Submit to tax integrator** sends the approved figures, and the integrator's answer updates the
 status. A **filing plugin**'s answer is only shown: when it reports the return filed, an owner or admin chooses
@@ -1574,9 +1591,9 @@ filing before the period locks. When it reports the return rejected, reopen the 
   date). An owner or admin records the payment there, or categorises the bank line to **2100 VAT payable** (2150
   Excise, 2600 Corporate Tax) and picks the return it pays. Until it is paid, the return stays **overdue** on the Tax
   page and you get one reminder email.
-- A VAT or Excise return's audit file with its seal, its return files and the audit trail are kept in
-  **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the audit trail). They cannot be
-  deleted for 5 years.
+- A VAT or Excise return's audit file with its seal, its return files, the filled EmaraTax template (if one was made)
+  and the audit trail are kept in **Files → Tax archive** (Tax → Archive lists them; owners and admins only, like the
+  audit trail). They cannot be deleted for 5 years.
 
 **Tax → FTA account** lists every filed return and disclosure with what it owes, your **credits** (a return
 with a negative payable, an overpayment, a credit from before Fiscenvo) and your **refund applications**. The FTA
@@ -1587,7 +1604,8 @@ applied for, decided or received. For a refund application, **Largest input tax*
 purchases with the most input tax.
 
 Every step is in the audit log: `filing.updated`, `filing.review_requested`, `filing.checklist`,
-`filing.approved`, `filing.reopened`, `filing.exported`, `filing.submitted` and `filing.filed`.
+`filing.approved`, `filing.reopened`, `filing.exported`, `filing.template_filled`, `filing.submitted` and
+`filing.filed`.
 
 > Screenshot: a VAT 201 return with the boxes, data checks, Team checklist and Approve button
 

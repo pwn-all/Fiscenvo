@@ -18,8 +18,9 @@ markets itself as an FTA "Digital Tax Integrator", but how a vendor obtains that
 
 What the app does today:
 
-1. **Manual filing (default).** You approve the return, then type the figures into EmaraTax (or use its
-   offline template). Export JSON, CSV, XLSX or XML in EmaraTax box order, each sealed and naming the
+1. **Manual filing (default).** You approve the return, then type the figures into EmaraTax, or let Fiscenvo fill
+   EmaraTax's offline template and upload that ([EmaraTax offline template](#emaratax-offline-template)). Export JSON,
+   CSV, XLSX or XML in EmaraTax box order, each sealed and naming the
    taxpayer and TRN, the period and the software name and version ([Return files](#return-files)), then *Mark as filed* with the FTA
    reference number. Marking it filed **locks the period**: nothing dated inside it can be added,
    edited or deleted.
@@ -101,6 +102,44 @@ Not done, because nothing is published to build it on: encrypting the file, the 
 filing on EmaraTax (above). The RD's return layout (Appendix 8) is the 2017 form; the files follow the
 current EmaraTax VAT 201 numbering.
 
+## EmaraTax offline template
+
+EmaraTax offers each VAT 201 return as an Excel template to complete offline and upload ("Download offline template",
+"Upload completed template": FTA EmaraTax VAT 201 user manual, October 2022, pp. 16-17). Fiscenvo fills that template
+from the approved return, so nothing is typed by hand:
+
+1. In EmaraTax, open the period's VAT 201 return and download the offline template.
+2. On the approved return in Fiscenvo (approved, submitted or filed), *Upload to EmaraTax with its offline template* →
+   choose the file (`POST /filings/vat/:start/emaratax-template`, at most 2 MB; accountants, admins and owners).
+   Fiscenvo writes the approved figures into the template's input cells and gives the file back as
+   `VAT201-<TRN>-<start>-<end>.xlsx`; a copy is kept with the return in the [tax archive](#tax-archive) (filled again: a
+   new version) and the audit trail records `filing.template_filled` (the period and the file's id).
+3. In EmaraTax, upload the completed template, check boxes 2 and 6 and submit.
+
+What is written, from the approved snapshot (a return approved before 14 December 2026 reads as today's form: a box 10
+adjustment it held is box 9's):
+
+| Box | Template cells |
+| --- | -------------- |
+| 1a–1g | Amount, VAT, and the adjustment as a **positive** number: the template subtracts it (box 8's adjustment is `-(O13+…+O25)`, its validation takes 0 to 99,999,999,999.99), where Fiscenvo and the online form show bad debt relief as a negative figure |
+| 3, 7 | Amount and VAT (box 7 either sign) |
+| 4, 5 | Amount |
+| 9 | Amount, VAT and the adjustment (either sign): every input tax adjustment |
+| 10 | Amount and VAT: the template, like the online form, has no box 10 adjustment |
+| 2, 6 | Nothing: the template has no input cells for them, EmaraTax fills them from the tourist refund operator and customs, so the template's own totals leave them out until then |
+| 8, 11–14 | Nothing: they are the template's formulas. The workbook is set to recalculate on open (`fullCalcOnLoad`) |
+| Refund, profit margin scheme | The Yes/No answer: the cell the buttons are linked to (1 Yes, 2 No) and the checked button |
+
+Every other part of the file stays byte for byte as EmaraTax made it (styles, protection, formulas, the other cells).
+The template can only be downloaded inside EmaraTax and its layout is published nowhere, so Fiscenvo checks it against
+the template users download today (`backend/tests/fixtures/emaratax/vat201-template.xlsx`): the box number and label of
+each row and the unlocked input cells. Any other file, or a template whose layout EmaraTax changed, is refused
+(`422 file: template_unrecognised`) rather than filled in the wrong cells; then type the figures in. So is a file
+carrying macros (a VBA project, refused in every Office upload) or a part named to unpack outside its folder or over
+another part, as the filled file is kept in the tax archive. A figure outside the template's validation (more than
+99,999,999,999.99 either way, or a positive box 1 adjustment) is refused too (`409 template_out_of_range`). The
+voluntary disclosure (VD) template is not filled yet: no blank one was available to check against.
+
 ## Tax calendar
 
 *Settings → Tax & filing*:
@@ -158,8 +197,8 @@ filing reference stay encrypted.
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
-| 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. Adjustment column: your adjustment plus the changes of reverse-charge and import bills, as in box 9. |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column, the only input one: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point, reverse-charge and import bills included ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
+| 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. **No adjustment column**: EmaraTax's VAT 201, the online form and its offline template alike, has one for the inputs, box 9's (as the FTA VAT Returns User Guide describes it), so every input tax adjustment goes there and a box 10 adjustment is refused (`422 adjustments.10: use_box_9`; a zero is dropped). A box 10 adjustment a return stored before 14 December 2026 shows in box 9's column; approved and filed returns keep their snapshots. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
 The **tax point** is the invoice's *date of supply* when set, otherwise the issue date. A **credit note** has no
@@ -219,9 +258,9 @@ unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bil
 
 ### Unpaid bills and cash payments
 
-The input tax a bill recovers at its tax point can change afterwards. Each change goes in the adjustment column of box
-9 (box 10 for the reverse charge and imports declared in the return) of the return of the period holding its day, is
-listed by the check `input_tax_adjusted` and in the return's *Unpaid bills and cash payments* card, and books on its
+The input tax a bill recovers at its tax point can change afterwards. Each change goes in box 9's adjustment column of
+the return of the period holding its day, a reverse-charge or import bill's too (the inputs have no other adjustment
+column: [VAT 201 prefill](#vat-201-prefill), box 10), is listed by the check `input_tax_adjusted` and in the return's *Unpaid bills and cash payments* card, and books on its
 day ([LEDGER.md](LEDGER.md#input-vat-of-unpaid-bills)). The changes are worked out from the bill's due date, its
 payments and a supplier's notice every time the return is: never stored, so a return worked out again never repeats
 one, and a return already filed keeps its approved figures (a payment or a notice that would change it is refused,
@@ -361,7 +400,7 @@ with box 1 as a whole.
 | `input_tax_supplier_unverified` | Purchases dated from 1 October 2026 whose input tax the supplier charged and FTA Decision 13/2026 wants verified, without a supplier check in force on the purchase date (an enhanced one above AED 375,000) or without their supply checks; the return shows that input tax at risk (`unverified_input_tax`, live and outside the approved figures, so recording a check after approval does not flag the return as changed). A warning, and a figure only when the company [defers unverified input VAT](#deferring-unverified-input-vat): Decree-Law Art. 54 (bis) lets the FTA deny it ([SUPPLIERS.md](SUPPLIERS.md#verification-before-input-tax-is-deducted)). |
 | `input_tax_deferred` | Purchases whose input tax this return keeps out of box 9 until their supplier and supply checks are complete (the setting [Deferring unverified input VAT](#deferring-unverified-input-vat); information). |
 | `input_tax_released` | Deferred input tax whose checks were completed, recovered in this return (information). |
-| `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in the adjustment column of box 9 or 10 ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
+| `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in box 9's adjustment column ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
 | `input_tax_cash_over_limit` | Purchases of the period whose value paid, or to be paid, in cash is above AED 100,000: their input tax is not recovered (Executive Regulation Art. 54(3); [Cash payments](#cash-payments); error). |
 | `input_tax_cash_over_aggregate` | Purchases whose cash value takes the cash supplies of the twelve months ending on their date above AED 1,000,000 (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
 | `cash_part_paid` | Paid partly in cash: the value is above AED 100,000, the cash share is not; recovered, the adviser decides (warning). |
@@ -1116,7 +1155,8 @@ whose VAT return is not filed moves that period's 1300/1310 entries: file the VA
 When a VAT or Excise return is marked filed, and when the books are closed, Fiscenvo keeps in Files → **Tax archive** (a
 folder of the Tax area for owners and admins only, as the audit trail in it is; retained for 5 years, versions only) the period's FTA Audit File with its `.seal`, the
 return's sealed files (JSON; for VAT also CSV and XLSX) and the audit trail from the period's start (FTA Requirements
-Document 3.1.3). Archiving again adds versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
+Document 3.1.3). A filled [EmaraTax offline template](#emaratax-offline-template) is kept there too, each time one is
+made. Archiving again adds versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
 estate keeps VAT records 15 years: lengthen the folder's retention.
 

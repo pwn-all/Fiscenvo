@@ -120,6 +120,13 @@ export async function postBlob(path: string, body: unknown): Promise<Blob> {
 	return (await request('POST', path, body)).blob();
 }
 
+/** Signed POST returning a file and the name the server gave it (`Content-Disposition`). */
+export async function postFile(path: string, body: unknown): Promise<{ blob: Blob; name: string | null }> {
+	const res = await request('POST', path, body);
+	const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? null;
+	return { blob: await res.blob(), name };
+}
+
 const logoCache = new Map<string, string>();
 
 /** Company logo as an object URL (img src cannot carry signature headers). */
