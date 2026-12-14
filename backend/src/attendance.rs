@@ -10,6 +10,7 @@
 //!
 //! Sealed with the company key: the settings, every punch, request, leave type, date range and figure.
 pub mod calc;
+pub mod hijri;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -399,10 +400,15 @@ impl Leave {
     /// Days the request covers: calendar days, except annual leave counted in working days when the company
     /// chose so (rest days and public holidays then do not count).
     fn days(&self, settings: &Settings) -> u32 {
+        self.days_from(settings, Date::MIN)
+    }
+
+    /// The days of the request from `first` on.
+    fn days_from(&self, settings: &Settings, first: Date) -> u32 {
         let (from, to) = self.range();
         let schedule = settings.schedule_of(self.employee_id);
         let working = self.doc.kind == "annual" && settings.policy.annual_leave_days.as_deref() == Some("working");
-        dates(from, to)
+        dates(from.max(first), to)
             .filter(|d| !working || calc::plan(schedule, &settings.exceptions, self.employee_id, *d).kind == "work")
             .count() as u32
     }
@@ -666,6 +672,10 @@ struct Book {
     sheets: Vec<Sheet>,
     /// Absent days of every approved month, per employee: only for balances (`with_absences`).
     absences: HashMap<Uuid, u32>,
+    /// Payroll's facts the balances need (`with_absences`): days encashed by approved runs per employee, and the
+    /// full-time week part-time leave is a share of.
+    encashed: HashMap<Uuid, Decimal>,
+    full_time: Decimal,
     now: OffsetDateTime,
 }
 
@@ -679,15 +689,19 @@ impl Book {
             leaves: load_leave(st, ctx, employee).await?,
             sheets: load_sheets(st, ctx, employee, Some(from)).await?,
             absences: HashMap::new(),
+            encashed: HashMap::new(),
+            full_time: Decimal::from(48),
             now: now(),
         })
     }
 
-    /// Adds the absent days of every approved month, which annual leave balances need.
+    /// Adds the absent days of every approved month and payroll's encashed days and full-time week, which annual
+    /// leave balances need.
     async fn with_absences(mut self, st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Self> {
         for x in load_sheets(st, ctx, employee, None).await? {
             *self.absences.entry(x.employee_id).or_default() += x.data.totals.absent_days;
         }
+        (self.full_time, self.encashed) = crate::payroll::leave_facts(st, ctx).await?;
         Ok(self)
     }
 
@@ -719,8 +733,18 @@ impl Book {
         let unpaid = sum("unpaid", "approved") + self.absences.get(&e.id).copied().unwrap_or(0);
         let joining = v::parse_date(&e.data.joining_date).unwrap_or(as_of);
         let until = e.data.end_date.as_deref().and_then(v::parse_date).map_or(as_of, |end| end.min(as_of));
-        let accrued = calc::annual_accrued(joining, until, unpaid);
+        // A part-time worker's leave is their hours' share (Executive Regulation Art. 18).
+        let ratio = crate::payroll::provisions::ratio(e.data.hours_per_week, self.full_time);
+        let accrued = calc::annual_accrued(joining, until, unpaid, ratio);
+        // Days paid in cash instead (Executive Regulation Art. 19(1)), by approved payroll runs.
+        let encashed = self.encashed.get(&e.id).copied().unwrap_or_default();
         let taken = Decimal::from(sum("annual", "approved"));
+        // Approved annual leave after `as_of`: taken from the balance already, still unused on that day.
+        let ahead: u32 = mine
+            .iter()
+            .filter(|l| l.doc.kind == "annual" && l.status == "approved")
+            .map(|l| l.days_from(&self.settings, as_of.next_day().expect("a day")))
+            .sum();
         let year = calc::service_year(joining, as_of);
         let leave = leave_by_day(&self.leaves, e, &person);
         let sick = |pay: Pay| {
@@ -730,22 +754,35 @@ impl Book {
                 .count()
         };
         json!({
-            "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken,
-                        "pending": sum("annual", "pending"), "balance": round2(accrued + person.annual_adjustment - taken),
+            "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,
+                        "pending": sum("annual", "pending"), "ahead": ahead,
+                        "balance": round2(accrued + person.annual_adjustment - taken - encashed),
                         "counts": self.settings.policy.annual_leave_days },
             "sick": { "full": sick(Pay::Full), "half": sick(Pay::Half), "unpaid": sick(Pay::Unpaid), "max": 90 },
         })
     }
 }
 
-/// Annual leave days not taken at `as_of`, for a leaver's final settlement (`payroll::settlement`); `None` when
-/// the company keeps no leave here (no attendance settings): the balance would count every day accrued as unused.
+/// Annual leave days not taken at `as_of`, for a leaver's final settlement (`payroll::settlement`; leave approved
+/// for after the last day is never taken); `None` when the company keeps no leave here (no attendance settings): the
+/// balance would count every day accrued as unused.
 pub(crate) async fn annual_balance(
     st: &AppState,
     ctx: &CompanyCtx,
     e: &Employee,
     as_of: Date,
 ) -> AppResult<Option<Decimal>> {
+    Ok(annual_balances(st, ctx, std::slice::from_ref(e), as_of).await?.and_then(|b| b.get(&e.id).map(|x| x.1)))
+}
+
+/// The same for several employees, with the days still unused on `as_of` (the balance and the approved leave after
+/// it): leave encashment and the leave-salary provision (`payroll::approve_run`).
+pub(crate) async fn annual_balances(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    employees: &[Employee],
+    as_of: Date,
+) -> AppResult<Option<HashMap<Uuid, (Decimal, Decimal)>>> {
     let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance_settings WHERE company_id = $1)")
         .bind(ctx.id)
         .fetch_one(&st.db)
@@ -754,8 +791,14 @@ pub(crate) async fn annual_balance(
         return Ok(None);
     }
     let first = as_of.replace_day(1).expect("day 1");
-    let book = Book::load(st, ctx, Some(e.id), first).await?.with_absences(st, ctx, Some(e.id)).await?;
-    Ok(Some(book.balances(e, as_of)["annual"]["balance"].as_str().and_then(|b| b.parse().ok()).unwrap_or_default()))
+    let one = (employees.len() == 1).then(|| employees[0].id);
+    let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one).await?;
+    let balance = |e: &Employee| -> (Decimal, Decimal) {
+        let a = &book.balances(e, as_of)["annual"];
+        let balance: Decimal = a["balance"].as_str().and_then(|b| b.parse().ok()).unwrap_or_default();
+        (balance, balance + Decimal::from(a["ahead"].as_u64().unwrap_or(0)))
+    };
+    Ok(Some(employees.iter().map(|e| (e.id, balance(e))).collect()))
 }
 
 async fn employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
@@ -2174,24 +2217,34 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
 
 /// The public holidays of the private sector (Cabinet Resolution No. 27 of 2024; paid, Decree-Law Art. 28(1)),
 /// as suggestions an admin confirms: Islamic holidays follow the moon sighting, so their dates are the expected
-/// ones (`moon: true`) and are known only for the years listed here. Ramadan is suggested too, for its reduced
-/// hours (Executive Regulation Art. 15(2)).
+/// ones of the Umm al-Qura calendar (`moon: true`, `hijri::to_gregorian`, years 2019–2076), every occurrence that
+/// touches the year. Ramadan is suggested too, for its reduced hours (Executive Regulation Art. 15(2)).
 pub fn holidays(year: i32) -> Vec<Value> {
     let fixed = |name: &str, from: &str, to: &str| json!({ "kind": "holiday", "name": name, "from": format!("{year}-{from}"), "to": format!("{year}-{to}"), "moon": false });
-    let moon = |kind: &str, name: &str, from: &str, to: &str| json!({ "kind": kind, "name": name, "from": from, "to": to, "moon": true });
-    let mut out = vec![fixed("New Year's Day", "01-01", "01-01")];
-    // Expected dates for 1448 AH (Umm al-Qura calendar, as reported by the press in December 2026); Eid Al
-    // Fitr gains a day if Ramadan has 30 days.
-    if year == 2027 {
-        out.extend([
-            moon("ramadan", "Ramadan", "2027-02-08", "2027-03-08"),
-            moon("holiday", "Eid Al Fitr", "2027-03-09", "2027-03-11"),
-            moon("holiday", "Arafah Day", "2027-05-15", "2027-05-15"),
-            moon("holiday", "Eid Al Adha", "2027-05-16", "2027-05-18"),
-            moon("holiday", "Hijri New Year", "2027-06-06", "2027-06-06"),
-            moon("holiday", "Prophet's Birthday", "2027-08-14", "2027-08-14"),
-        ]);
+    let mut islamic = Vec::new();
+    for h in hijri::years() {
+        let g = |m: u8, d: u8| hijri::to_gregorian(h, m, d);
+        let ramadan_end = g(10, 1).and_then(Date::previous_day);
+        let new_year = hijri::to_gregorian(h + 1, 1, 1);
+        for (kind, name, from, to) in [
+            ("ramadan", "Ramadan", g(9, 1), ramadan_end),
+            // 1–3 Shawwal, 9 Dhu al-Hijjah, 10–12 Dhu al-Hijjah, 1 Muharram, 12 Rabi al-Awwal (Art. 1).
+            ("holiday", "Eid Al Fitr", g(10, 1), g(10, 3)),
+            ("holiday", "Arafah Day", g(12, 9), g(12, 9)),
+            ("holiday", "Eid Al Adha", g(12, 10), g(12, 12)),
+            ("holiday", "Hijri New Year", new_year, new_year),
+            ("holiday", "Prophet's Birthday", g(3, 12), g(3, 12)),
+        ] {
+            if let (Some(from), Some(to)) = (from, to) {
+                if from.year() == year || to.year() == year {
+                    islamic.push((from, json!({ "kind": kind, "name": name, "from": from.to_string(), "to": to.to_string(), "moon": true })));
+                }
+            }
+        }
     }
+    islamic.sort_by_key(|(from, _)| *from);
+    let mut out = vec![fixed("New Year's Day", "01-01", "01-01")];
+    out.extend(islamic.into_iter().map(|(_, h)| h));
     out.push(fixed("National Day", "12-02", "12-03"));
     out
 }

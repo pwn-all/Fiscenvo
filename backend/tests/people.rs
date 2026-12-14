@@ -319,7 +319,7 @@ async fn people_and_recruitment_end_to_end() {
     let bell = sara.ok("GET", &p("notifications?notices=true"), None).await;
     assert_eq!(
         bell["hr_documents"],
-        json!({ "expiring": 2, "pending": 1 }),
+        json!({ "expiring": 2, "pending": 1, "certificates": 0, "emiratisation": 0 }),
         "the passport and the expired ID (60 days)"
     );
     assert!(omar.ok("GET", &p("notifications?notices=true"), None).await["hr_documents"].is_null());
@@ -628,4 +628,122 @@ async fn people_and_recruitment_end_to_end() {
     broken["consent"] = json!(false);
     assert_eq!(Browser::new(&app).call("POST", &apply, Some(broken)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(Browser::new(&app).call("POST", &apply, Some(form(pdf(b"cv")))).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Unemployment insurance (ILOE) policies remind like other documents and a renewal replaces the old one; the
+/// Emiratisation targets count current UAE nationals in skilled jobs, insured with the GPSSA and paid the minimum wage,
+/// for owners and admins who reach both People and Payroll.
+#[tokio::test]
+async fn iloe_and_emiratisation() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let today = fiscenvo::invoices::today();
+    let day = |n: i64| (today + Duration::days(n)).to_string();
+    let email = format!("ceo-{run}@emirati.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Oasis Services LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p = |t: &str| format!("/api/companies/{cid}/{t}");
+
+    // --- ILOE: an expiring policy reminds, a renewal replaces it ---------------------------------------------------
+    let hassan = ceo
+        .ok("POST", &p("people"), Some(json!({ "name": "Hassan", "nationality": "EG", "joining_date": day(-200) })))
+        .await;
+    let docs = p(&format!("people/{}/documents", id(&hassan)));
+    let policy =
+        ceo.ok("POST", &docs, Some(json!({ "kind": "iloe", "number": "ILOE-1", "expires_on": day(30) }))).await;
+    assert_eq!(ceo.ok("GET", &p("notifications?notices=true"), None).await["hr_documents"]["expiring"], 1);
+    fiscenvo::people::send_reminders(&state).await.unwrap();
+    let reminded: Option<i32> = sqlx::query_scalar("SELECT reminded FROM employee_documents WHERE id = $1::uuid")
+        .bind(id(&policy))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(reminded, Some(30), "the 30-day stage, like any document");
+    ceo.ok("POST", &docs, Some(json!({ "kind": "iloe", "number": "ILOE-2", "expires_on": day(395) }))).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM employee_documents WHERE id = $1::uuid")
+        .bind(id(&policy))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(status, "replaced");
+
+    // --- Emiratisation at 31 December 2026: 50 current employees (a leaver left out), 40 in skilled jobs ------------
+    let emirati = |name: &str, person: &str, basic: &str| {
+        json!({ "name": name, "person_id": person, "nationality": "AE", "joining_date": "2024-01-01",
+                "routing_code": "803320101", "iban": "AE070331234567890123456", "basic": basic, "housing": "0",
+                "transport": "0", "other_allowances": "0", "pension": { "scheme": "gpssa", "registered_on": "2024-01-01" } })
+    };
+    let mariam = ceo.ok("POST", &p("employees"), Some(emirati("Mariam", "501", "7000"))).await;
+    let saeed = ceo.ok("POST", &p("employees"), Some(emirati("Saeed", "502", "5500"))).await;
+    for e in [&mariam, &saeed] {
+        let mut hr = ceo.ok("GET", &p(&format!("people/{}", id(e))), None).await;
+        hr["skilled"] = json!(true);
+        ceo.ok("PUT", &p(&format!("people/{}", id(e))), Some(hr)).await;
+    }
+    for i in 0..47 {
+        let body = json!({ "name": format!("Staff {i}"), "nationality": "IN", "joining_date": "2025-01-01", "skilled": i < 38 });
+        ceo.ok("POST", &p("people"), Some(body)).await;
+    }
+    ceo.ok(
+        "POST",
+        &p("people"),
+        Some(json!({ "name": "Gone", "nationality": "IN", "joining_date": "2024-01-01", "end_date": "2026-06-30", "skilled": true })),
+    )
+    .await;
+    let path = p("people/emiratisation?as_of=2026-12-31");
+    let r = ceo.ok("GET", &path, None).await;
+    assert_eq!(
+        (&r["employees"], &r["skilled"], &r["band"], &r["target"], &r["counted"], &r["shortfall"]),
+        (&json!(50), &json!(40), &json!("large"), &json!(4), &json!(1), &json!(3)),
+        "{r}"
+    );
+    assert_eq!(
+        r["not_counted"],
+        json!([{ "employee_id": saeed["id"], "name": "Saeed", "reason": "below_minimum_wage" }])
+    );
+    // A company of 20–49 in a listed sector (MoHRE counts its permits: the band is a setting), with its own fine.
+    let mut s = ceo.ok("GET", &p("people/settings"), None).await;
+    s["emiratisation"] = json!({ "band": "small", "listed_sector": true, "fine": "96000" });
+    ceo.ok("PUT", &p("people/settings"), Some(s)).await;
+    let r = ceo.ok("GET", &path, None).await;
+    assert_eq!((&r["target"], &r["shortfall"], &r["fine"]), (&json!(2), &json!(1), &json!("96000.00")), "{r}");
+    // People and Payroll both: an HR admin without payroll, or a payroll admin without People, is refused.
+    let mut admins = Vec::new();
+    for (name, area) in [("Hr", "payroll"), ("Pay", "people")] {
+        let mail = format!("{}-{run}@emirati.ae", name.to_lowercase());
+        let invite = ceo.ok("POST", &p("invitations"), Some(json!({ "email": mail, "role": "admin" }))).await;
+        let mut b = Browser::new(&app);
+        b.register(name, &mail, PW).await;
+        verify_email(&mut b, &inbox, &mail).await;
+        b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+        let members = ceo.ok("GET", &p("members"), None).await;
+        let uid =
+            members["members"].as_array().unwrap().iter().find(|m| m["email"] == mail).unwrap()["user_id"].clone();
+        let access = json!({ "access": { area: "none" } });
+        ceo.ok("PUT", &p(&format!("members/{}/access", uid.as_str().unwrap())), Some(access)).await;
+        admins.push(b);
+    }
+    for b in &mut admins {
+        let (status, err) = b.call("GET", &path, None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    }
 }

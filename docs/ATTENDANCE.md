@@ -81,10 +81,15 @@ warns instead of refusing in these cases:
   - **Time → Setup → Calendar → UAE public holidays** suggests the year's list from Cabinet Resolution
     No. 27 of 2024: New Year, Eid Al Fitr, Arafah Day, Eid Al Adha, Hijri New Year, the Prophet's
     Birthday and National Day. Ramadan is suggested too.
-  - Islamic holidays follow the moon sighting. Their expected dates are built in only for 2027 and
-    marked **Moon sighting**.
+  - Islamic holidays follow the moon sighting. Their expected dates come from the Umm al-Qura calendar (the Hijri
+    calendar Saudi Arabia publishes, as the ICU library ships it), built in for 1440–1500 AH, so for any year from 2019
+    to 2076: 1–3 Shawwal (Eid Al Fitr), 9 Dhu al-Hijjah (Arafah Day), 10–12 Dhu al-Hijjah (Eid Al Adha), 1 Muharram
+    (Hijri New Year), 12 Rabi al-Awwal (the Prophet's Birthday) and Ramadan, every one that touches the year (some
+    years see two). They are marked **Moon sighting** and show the Hijri date beside them; the Cabinet may still move
+    a holiday or add days (FAHR's announcements).
   - Nothing is added until an admin confirms the list, with any dates changed.
   - Fixed holidays are suggested for any year.
+  - People shows an employee's document expiry dates in the Hijri calendar too (Umm al-Qura, from the browser).
 - **Approved months keep their calendar.** Changing an exception inside a month with an approved
   timesheet is refused (`409 timesheet_approved`).
 
@@ -166,7 +171,13 @@ warns instead of refusing in these cases:
   - Unpaid leave is not service (Art. 33(2)).
   - Unpaid absence (absent days of approved timesheets) is treated the same way. The law has no express
     rule for leave; Art. 51(4) excludes it for the gratuity.
-- **Balance** = earned + adjustment − approved annual leave.
+- **Part-time workers** (Payroll: contracted hours a week against the full-time week) earn their hours' share of the
+  30 days, part of a day counted as a day and never below five days a year (Executive Regulation, Cabinet Resolution
+  No. 1 of 2022, Art. 18): 15 days a year at 20 of 40 hours.
+- **Balance** = earned + adjustment − approved annual leave − days encashed by approved payroll runs (`encashed`:
+  leave paid in cash by agreement, Executive Regulation Art. 19(1); [PAYROLL.md](PAYROLL.md#leave-salary-and-air-tickets)).
+  Approved leave counts as soon as it is approved; `ahead` gives its days after the date, still unused on it (the
+  leave salary provision counts them).
   - The per-person **adjustment** carries in leave from before the app, or corrects the balance.
   - Leave carried forward needs the employer's approval and is limited to half the year's leave
     (Art. 29(5), Executive Regulation Art. 19(1)). The app does not expire carried leave.
@@ -372,8 +383,8 @@ Resolution No. 1 of 2022).
   uaelegislation.gov.ae and mohre.gov.ae could not be reached directly.
 - **Checked against:** the u.ae guidance pages on working hours, leave, Ramadan and public holidays.
 - **The Arabic text prevails** (Art. 66); it was not compared.
-- **Holidays:** Cabinet Resolution No. 27 of 2024. The 2027 dates are the press's expected dates
-  (December 2026), to be confirmed at the moon sighting.
+- **Holidays:** Cabinet Resolution No. 27 of 2024. Islamic dates are the Umm al-Qura calendar's expected dates (the
+  2027 ones match what the press reported in December 2026), to be confirmed at the moon sighting.
 - **Amendments:** none were found from 2025 or 2026 for these articles, up to about October 2026.
 
 | Rule | Article |

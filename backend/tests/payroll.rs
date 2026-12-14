@@ -40,6 +40,25 @@ async fn join(app: &axum::Router, ceo: &mut Browser, base: &str, email: &str, ro
     (b, me["user_id"].as_str().unwrap().to_string())
 }
 
+/// `join` on a server that sends mail: the invitee confirms their email first.
+async fn join_mailed(
+    app: &axum::Router,
+    ceo: &mut Browser,
+    base: &str,
+    inbox: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    email: &str,
+    role: &str,
+) -> (Browser, String) {
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(role, email, "correct horse battery staple").await;
+    verify_email(&mut b, inbox, email).await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await["members"].clone();
+    let me = members.as_array().unwrap().iter().find(|m| m["email"] == email).unwrap();
+    (b, me["user_id"].as_str().unwrap().to_string())
+}
+
 /// The 2026 profit and loss, the balance sheet at its end, the 2026 Corporate Tax figures and the FAF warnings
 /// for November and December, as this member sees them.
 async fn books(b: &mut Browser, base: &str) -> [Value; 4] {
@@ -960,4 +979,294 @@ async fn payroll_due_reminders_name_no_one() {
     );
     let sent = inbox.lock().unwrap()[before..].iter().filter(|m| m.contains(&email)).count();
     assert_eq!(sent, 1, "once per stage");
+}
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+/// The bytes of a download (PDFs and CSVs), as the browser receives them.
+async fn bytes_of(b: &Browser, path: &str) -> (StatusCode, Vec<u8>) {
+    use http_body_util::BodyExt;
+    let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", path, "", true)).await.unwrap();
+    (res.status(), res.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+/// Payslips (downloaded, emailed as encrypted links, in self-service), salary certificates employees ask for, the
+/// leave-salary and air-ticket provisions with in-service encashment, and the ILOE fine's reference.
+#[tokio::test]
+async fn payslips_certificates_and_provisions() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let ceo_email = format!("slip-{run}@payroll.ae");
+    ceo.register("Aisha", &ceo_email, "correct horse battery staple").await;
+    verify_email(&mut ceo, &inbox, &ceo_email).await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok(
+        "PUT",
+        &p("payroll/settings"),
+        Some(json!({ "employer_id": "330894", "routing_code": "203526101", "full_time_hours": "40" })),
+    )
+    .await;
+    // Attendance keeps the leave: its balances measure the leave-salary provision.
+    let hours = json!({ "start": "08:00", "end": "17:00", "break_minutes": 60 });
+    ceo.ok("PUT", &p("attendance/settings"), Some(json!({ "version": null,
+        "policy": { "grace_minutes": 5, "annual_leave_days": "calendar",
+                    "rates": { "overtime": "1.25", "night": "1.5", "rest_day": "1.5", "holiday": "1.5", "basis": "basic", "pay_rest_days": true } },
+        "schedules": [{ "name": "Office", "days": [hours, hours, hours, hours, hours, null, null] }], "exceptions": [] })))
+        .await;
+    let mut ravi = person("Ravi", "401", "IN", "2024-01-01", "6000", "2000", None);
+    ravi["transport"] = json!("500");
+    ravi["air_ticket"] = json!({ "amount": "2400", "every_months": 12 });
+    let ravi = ceo.ok("POST", &p("employees"), Some(ravi)).await;
+    assert_eq!(ravi["iloe"], json!({ "category": "A", "monthly_premium": "5" }), "basic up to AED 16,000");
+    // Lina joined into the alternative end-of-service savings scheme (Cabinet Resolution 96/2023): no gratuity accrues.
+    let mut lina = person("Lina", "402", "JO", "2025-03-01", "16000.01", "0", None);
+    lina["eos"] = json!({ "scheme": "savings", "from": "2025-03-01" });
+    let lina = ceo.ok("POST", &p("employees"), Some(lina)).await;
+    assert_eq!(lina["iloe"]["category"], "B");
+    let (rid, lid) = (ravi["id"].as_str().unwrap().to_string(), lina["id"].as_str().unwrap().to_string());
+    // Ravi signs in as an employee, linked to his record.
+    let (mut me, me_id) =
+        join_mailed(&app, &mut ceo, &base, &inbox, &format!("ravi-{run}@payroll.ae"), "employee").await;
+    let mut profile = ceo.ok("GET", &p(&format!("people/{rid}")), None).await;
+    profile["user_id"] = json!(me_id);
+    ceo.ok("PUT", &p(&format!("people/{rid}")), Some(profile)).await;
+
+    // --- November: 4 days of leave encashed, the ticket accrues; an ILOE fine needs its reference ---------------
+    let nov = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let nov_id = nov["id"].as_str().unwrap().to_string();
+    let (i, _) = line_of(&nov, &ravi);
+    let edit = |days: &str, note: Option<&str>| {
+        json!({ "lines": [{ "employee_id": rid, "leave_encashment_days": days,
+                            "deduction_items": [{ "kind": "iloe_fine", "amount": "400", "note": note }] }] })
+    };
+    let (status, err) = ceo.call("PUT", &p(&format!("payroll/runs/{nov_id}")), Some(edit("365", None))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (
+            err["fields"][format!("lines.{i}.deduction_items.0.note")].as_str(),
+            err["fields"][format!("lines.{i}.leave_encashment_days")].as_str()
+        ),
+        (Some("required"), Some("exceeds_leave_balance")),
+        "{err}"
+    );
+    let nov = ceo.ok("PUT", &p(&format!("payroll/runs/{nov_id}")), Some(edit("4", Some("MoHRE ref 77/2026")))).await;
+    let (_, l) = line_of(&nov, &ravi);
+    // 4 days at the wage (8,500 / 30): 1,133.33, paid with November; the fine comes off net pay only.
+    assert_eq!(l["leave_encashment"], json!({ "days": "4", "amount": "1133.33" }));
+    assert_eq!(dec(&l["net"]), d("9233.33"), "8,500 + 1,133.33 − 400");
+    // Annual leave approved for January is taken from the balance, yet still unused at the end of November.
+    let jan = json!({ "kind": "annual", "from": "2027-01-04", "to": "2027-01-05" });
+    let jan = me.ok("POST", &p("attendance/me/leave"), Some(jan)).await["leave"][0]["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &p(&format!("attendance/leave/{jan}/approve")), Some(json!({}))).await;
+    let leave_before = ceo.ok("GET", &p("attendance/leave"), None).await;
+    let balance = |v: &Value| {
+        let b = v["balances"].as_array().unwrap().iter().find(|b| b["employee_id"] == rid.as_str()).unwrap().clone();
+        (dec(&b["annual"]["balance"]), b["annual"]["encashed"].clone())
+    };
+    let annual = |v: &Value| {
+        v["balances"].as_array().unwrap().iter().find(|b| b["employee_id"] == rid.as_str()).unwrap()["annual"].clone()
+    };
+    assert_eq!((&annual(&leave_before)["taken"], &annual(&leave_before)["ahead"]), (&json!("2"), &json!(2)));
+    let (before, _) = balance(&leave_before);
+    // Leave booked since the edit (here an adjustment) leaves less than the encashment: approval refuses it too.
+    let adjust = |days: &str| json!({ "user_id": me_id, "overtime_exempt": false, "annual_adjustment": days });
+    ceo.ok("PUT", &p(&format!("attendance/people/{rid}")), Some(adjust("-365"))).await;
+    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.leave_encashment_days")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_leave_balance")),
+        "{err}"
+    );
+    ceo.ok("PUT", &p(&format!("attendance/people/{rid}")), Some(adjust("0"))).await;
+    let nov = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    let (_, l) = line_of(&nov, &ravi);
+    let days = dec(&l["provision"]["leave_days"]);
+    // 1,065 days of service: 30 × 1,065 / 365 = 87.53 unused at 30 November (January's 2 included), 4 encashed.
+    assert_eq!(days, d("83.53"));
+    assert_eq!(
+        dec(&l["provision"]["leave"]),
+        (days * Decimal::from(200)).round_dp(2),
+        "a day's basic wage: 6,000 / 30"
+    );
+    assert_eq!(dec(&l["provision"]["ticket"]), Decimal::from(200), "2,400 every 12 months");
+    let (after, encashed) = balance(&ceo.ok("GET", &p("attendance/leave"), None).await);
+    assert_eq!((before - after, encashed), (Decimal::from(4), json!("4")), "the encashed days leave the balance");
+    // A leaver is paid the leave approved for after the last day, never taken (a draft, deleted again): 30 × 1,096
+    // / 365 = 90.08 days at 31 December, less the 4 encashed.
+    let draft = json!({ "employee_id": rid, "last_day": "2026-12-31", "reason": "resignation" });
+    let draft = ceo.ok("POST", &p("payroll/settlements"), Some(draft)).await;
+    assert_eq!(dec(&draft["settlement"]["leave_days"]), d("86.08"), "{draft}");
+    let deleted = ceo.call("DELETE", &p(&format!("payroll/runs/{}", draft["id"].as_str().unwrap())), None).await;
+    assert!(deleted.0.is_success(), "{deleted:?}");
+    let t = tb_of(&mut ceo, &base, "2026-11-30", "accrual").await;
+    let leave: Decimal = nov["lines"].as_array().unwrap().iter().map(|l| dec(&l["provision"]["leave"])).sum();
+    assert_eq!((t["2330"], t["2340"]), (-leave, Decimal::from(-200)));
+    // Salaries are the fixed pay less the fine; the encashment came out of 2330.
+    assert_eq!(pl_of(&mut ceo, &base, "2026-11-01", "2026-11-30", "accrual", "6300").await, d("24100.01"));
+    let report = ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
+    assert_eq!(
+        (dec(&report["total_leave_provision"]), dec(&report["total_ticket_provision"])),
+        (-t["2330"], -t["2340"]),
+        "the provisions report equals the ledger"
+    );
+    // Her 5.83% (less than five years of service) is owed to the scheme, listed in its CSV; her gratuity provision is 0.
+    assert_eq!((t["2320"], dec(&report["total_scheme_contributions"])), (d("-932.80"), d("932.80")));
+    assert_eq!(dec(&report["total_provision"]), -t["2300"]);
+    let mine = report["employees"].as_array().unwrap().iter().find(|e| e["employee_id"] == lid.as_str()).unwrap();
+    assert_eq!((dec(&mine["provision"]), mine["scheme"].as_str()), (Decimal::ZERO, Some("savings")));
+    let (status, csv) = bytes_of(&ceo, &p(&format!("payroll/runs/{nov_id}/scheme-contributions"))).await;
+    let csv = String::from_utf8(csv).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        csv.lines().count() == 2 && csv.contains("savings") && csv.contains("5.83") && csv.contains("932.80"),
+        "{csv}"
+    );
+    tb_of(&mut ceo, &base, "2026-11-30", "cash").await;
+
+    // --- Payslips --------------------------------------------------------------------------------------------------
+    let dec_run = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let dec_id = dec_run["id"].as_str().unwrap().to_string();
+    let (status, pdf) = bytes_of(&ceo, &p(&format!("payroll/runs/{nov_id}/payslips/{rid}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let slot = fiscenvo::pdf::ProbeSlot::take().await.unwrap();
+    assert!(fiscenvo::pdf::readable(&pdf, &slot), "a PDF the reader opens");
+    drop(slot);
+    assert_eq!(bytes_of(&ceo, &p(&format!("payroll/runs/{dec_id}/payslips/{rid}"))).await.0, StatusCode::NOT_FOUND);
+    // Self-service: their own payslips of approved runs only, adding up to the run line and the WPS file.
+    let mine = me.ok("GET", &p("people/me"), None).await;
+    let slips = mine["payslips"].as_array().unwrap();
+    assert_eq!(slips.len(), 1, "December is a draft: {mine}");
+    assert_eq!(
+        (&slips[0]["gross"], &slips[0]["deductions"], &slips[0]["net"]),
+        (&l["gross"], &l["deductions"], &l["net"])
+    );
+    let sif = ceo.ok("GET", &p(&format!("payroll/runs/{nov_id}/sif")), None).await;
+    let edr =
+        sif["content"].as_str().unwrap().lines().find(|x| x.starts_with("EDR,00000000000401")).unwrap().to_string();
+    let f: Vec<&str> = edr.split(',').collect();
+    assert_eq!(dec(&json!(f[7])) + dec(&json!(f[8])), dec(&slips[0]["net"]), "{edr}");
+    assert_eq!(bytes_of(&me, &p(&format!("people/me/payslips/{nov_id}"))).await.0, StatusCode::OK);
+    assert_eq!(bytes_of(&me, &p(&format!("people/me/payslips/{dec_id}"))).await.0, StatusCode::NOT_FOUND);
+    let settle = json!({ "employee_id": lid, "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0" });
+    let lina_run = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
+    let lina_run = lina_run["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &p(&format!("payroll/runs/{lina_run}/approve")), None).await;
+    assert_eq!(
+        bytes_of(&me, &p(&format!("people/me/payslips/{lina_run}"))).await.0,
+        StatusCode::NOT_FOUND,
+        "a run that does not pay him"
+    );
+    assert_eq!(bytes_of(&me, &p(&format!("payroll/runs/{nov_id}/payslips/{rid}"))).await.0, StatusCode::FORBIDDEN);
+    // An HR admin whose payroll is closed gets no payslip.
+    let (mut hr, hr_id) = join_mailed(&app, &mut ceo, &base, &inbox, &format!("hr-{run}@payroll.ae"), "admin").await;
+    ceo.ok("PUT", &p(&format!("members/{hr_id}/access")), Some(json!({ "access": { "payroll": "none" } }))).await;
+    let (status, err) = hr.call("GET", &p(&format!("payroll/runs/{nov_id}/payslips/{rid}")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
+    // Emailed: one link per employee, encrypted; the audit log counts them.
+    let sent = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/payslips/send")), None).await;
+    assert_eq!(
+        (sent["sent"].as_i64(), &sent["skipped"][0]["name"]),
+        (Some(1), &json!("Lina")),
+        "no address for Lina: {sent}"
+    );
+    let mail = common::wait_mail(&inbox, "salary slip from Falcon Trading LLC for 2026-11").await;
+    let link = mail.split("https://books.test/s/").nth(1).unwrap().split('#').next().unwrap().to_string();
+    let share = Browser::new(&app).ok("GET", &format!("/api/share/{link}"), None).await;
+    assert_eq!(share["kind"], "payslip");
+    let audited = |action: &'static str| {
+        let (db, cid) = (db.clone(), cid.clone());
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = $2")
+                .bind(cid)
+                .bind(action)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(audited("payroll.payslips_sent").await, 1);
+
+    // --- Certificates: Ravi asks for a salary certificate for his bank and an experience certificate ------------
+    let asked = me
+        .ok("POST", &p("people/me/certificates"), Some(json!({ "kind": "salary", "addressee": "Emirates NBD" })))
+        .await;
+    let (status, err) = me.call("POST", &p("people/me/certificates"), Some(json!({ "kind": "salary" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_requested")));
+    let other = me.ok("POST", &p("people/me/certificates"), Some(json!({ "kind": "experience" }))).await;
+    let list = ceo.ok("GET", &p("people"), None).await;
+    let row = list.as_array().unwrap().iter().find(|x| x["id"] == rid.as_str()).unwrap();
+    assert_eq!(row["certificate_requests"], 2);
+    let bell = ceo.ok("GET", &p("notifications?notices=true"), None).await;
+    assert_eq!(bell["hr_documents"]["certificates"], 2);
+    let issue = json!({ "kind": "salary", "request_id": asked["id"] });
+    assert_eq!(
+        hr.call("POST", &p(&format!("people/{rid}/certificates")), Some(issue.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, pdf) = {
+        use http_body_util::BodyExt;
+        let req = ceo.request("POST", &p(&format!("people/{rid}/certificates")), &issue.to_string(), true);
+        let res = tower::ServiceExt::oneshot(ceo.app.clone(), req).await.unwrap();
+        (res.status(), res.into_body().collect().await.unwrap().to_bytes().to_vec())
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF"));
+    let (status, err) = ceo.call("POST", &p(&format!("people/{rid}/certificates")), Some(issue)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_requested")), "answered once");
+    // The experience certificate needs the contract's end: HR refuses the request, with a reason he sees.
+    let reject = p(&format!("people/{rid}/certificates/{}/reject", other["id"].as_str().unwrap()));
+    ceo.ok("POST", &reject, Some(json!({ "note": "Issued at the end of your contract" }))).await;
+    let mine = me.ok("GET", &p("people/me"), None).await;
+    let certs = mine["certificates"].as_array().unwrap();
+    let salary = certs.iter().find(|c| c["kind"] == "salary").unwrap();
+    assert_eq!(
+        (salary["status"].as_str(), salary["number"].as_i64(), salary["addressee"].as_str()),
+        (Some("issued"), Some(1), Some("Emirates NBD"))
+    );
+    let refused = certs.iter().find(|c| c["kind"] == "experience").unwrap();
+    assert_eq!(
+        (refused["status"].as_str(), refused["note"].as_str()),
+        (Some("rejected"), Some("Issued at the end of your contract"))
+    );
+    let mine_pdf = p(&format!("people/me/certificates/{}", salary["id"].as_str().unwrap()));
+    let (status, again) = bytes_of(&me, &mine_pdf).await;
+    assert!(status == StatusCode::OK && again.starts_with(b"%PDF"));
+    let refused_pdf = p(&format!("people/me/certificates/{}", refused["id"].as_str().unwrap()));
+    assert_eq!(bytes_of(&me, &refused_pdf).await.0, StatusCode::NOT_FOUND);
+    let (mut lina_b, lina_user) =
+        join_mailed(&app, &mut ceo, &base, &inbox, &format!("lina-{run}@payroll.ae"), "employee").await;
+    let mut lina_hr = ceo.ok("GET", &p(&format!("people/{lid}")), None).await;
+    lina_hr["user_id"] = json!(lina_user);
+    ceo.ok("PUT", &p(&format!("people/{lid}")), Some(lina_hr)).await;
+    assert_eq!(bytes_of(&lina_b, &mine_pdf).await.0, StatusCode::NOT_FOUND, "someone else's certificate");
+    assert_eq!(lina_b.ok("GET", &p("people/me"), None).await["certificates"], json!([]));
+    for (action, n) in
+        [("people.certificate_requested", 2), ("people.certificate_issued", 1), ("people.certificate_rejected", 1)]
+    {
+        assert_eq!(audited(action).await, n, "{action}");
+    }
+    let mut old = person("Old", "403", "IN", "2020-01-01", "5000", "0", None);
+    old["end_date"] = json!("2026-01-31");
+    let old = ceo.ok("POST", &p("employees"), Some(old)).await;
+    let path = p(&format!("people/{}/certificates", old["id"].as_str().unwrap()));
+    let (status, err) = ceo.call("POST", &path, Some(json!({ "kind": "salary" }))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("employee_left")),
+        "a leaver's is an experience certificate"
+    );
 }

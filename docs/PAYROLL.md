@@ -2,7 +2,8 @@
 
 Payroll covers employees, monthly pay runs, the WPS salary information file (SIF), end-of-service
 gratuity, pension contributions of UAE and GCC nationals, loans and salary advances, final settlements with
-the experience certificate, and the WPS payday calendar. Salaries are sensitive: every page, API route and
+the experience certificate, the WPS payday calendar, salary slips and salary certificates, the leave salary and air
+ticket provisions, part-time work and the savings schemes that replace gratuity. Salaries are sensitive: every page, API route and
 assistant tool requires the **Owner** or
 **Admin** role. Accountants and viewers cannot see employees or pay. An owner or admin can give an
 accountant or a viewer the payroll totals in their books (Team → Access, payroll **Totals only**; see
@@ -77,6 +78,19 @@ Art. 29).
 
 Postings: the pension share is owed to the fund (2310), loan and advance instalments repay 1460; absence,
 penalties and the other deductions reduce the salary cost (6300) as before.
+
+### Unemployment insurance (ILOE)
+
+Federal Decree-Law No. 13 of 2022 and Cabinet Resolution No. 97 of 2022: every employee holds an Involuntary Loss of
+Employment policy, category A for a basic salary up to AED 16,000 (AED 5 a month) and B above it (AED 10 a month), the
+premium being the employee's. Each employee shows their category (`iloe: { category, monthly_premium }`, to those who
+reach payroll: it follows the salary). People keeps the policy as a document of kind `iloe` (expiry reminders, a
+renewal replaces the old policy, and the employees without one: [PEOPLE.md](PEOPLE.md#uae-documents)). A fine the
+Ministry collects through the WPS or the end-of-service pay is an **ILOE fine** deduction, in a run or a final
+settlement; its note is the reference of the Ministry's instruction and is required (`422
+lines.N.deduction_items.K.note: required`). Like any deduction it lowers net pay only: neither the gratuity nor the
+pension contribution salary changes. **Not verified:** whether the collection rests on Cabinet Resolution 97/2022 Art. 8
+or Ministerial Resolution 604/2022 Art. 9(4) (secondary sources differ).
 
 ## Loans and advances
 
@@ -193,6 +207,104 @@ It shows pay, so it needs payroll as well as People (a member whose payroll is c
 certificates are listed (`GET …/certificates`: number, date, issued by); the audit log records
 `people.certificate_issued` with the employee id, kind and number. Without an approved settlement: `409
 no_settlement`.
+
+## Payslips and salary certificates
+
+**Salary slips.** Every employee of an approved or paid run has a bilingual salary slip (English and Arabic, PDF),
+made from the run line as booked, so nothing is stored twice: the period and days paid, unpaid leave days, the basic
+salary and each allowance (housing, transport, other, as the employee's pay splits the line while it is unchanged;
+the fixed allowances together otherwise), overtime with its hours, other variable pay, leave encashed and an air
+ticket, gross pay, each deduction with its type and note, the pension share, half-pay sick days, total deductions,
+net pay, the payment date (or the due date) and the WPS agent and account (masked), and the unused leave the run's
+approval counted. A final settlement's slip lists its entitlements instead. The amounts add up to the line's gross,
+deductions and net, and its net is what the WPS file pays.
+
+- **Download:** Pay runs → a run → Salary slips (`GET /payroll/runs/:id/payslips/:employee_id`; a draft has none, `404`).
+- **Email:** **Email the salary slips** sends each employee a link to their own slip, to their work email, else
+  their personal email, else the email they sign in with (`POST /payroll/runs/:id/payslips/send` → `{ sent, skipped }`).
+  The slip is encrypted with a key only the link holds, as document links are ([SALES.md](SALES.md)); the link
+  lasts 90 days. Employees without an address are listed, to be given the PDF. Audited as `payroll.payslips_sent`
+  (the run and how many); an API token needs the `full` scope.
+- **Self-service:** employees linked to their record see their slips of approved and paid runs under My profile
+  and download them (`GET /people/me` → `payslips`, `GET /people/me/payslips/:run_id`); another run, or a draft, is `404`.
+
+**Certificates.** `POST /people/:id/certificates { kind, addressee?, request_id? }` issues a numbered bilingual
+certificate: `experience` (Art. 13(11), [above](#experience-certificate)) or `salary`, for a current employee with pay
+details: their job, joining date and contractual monthly pay (basic, each allowance, total), "To whom it may concern"
+or addressed to a bank, an embassy or a landlord (`409 employee_left` after the last day: an experience certificate
+instead). Numbers run per company and kind (`SAL-0001`…). Employees ask for either in self-service (`POST
+/people/me/certificates { kind, addressee? }`, one open request of a kind: `409 already_requested`); HR sees the
+requests on the person (the employees list and the bell count them), issues them (`request_id`, `409 not_requested`
+once answered) or refuses them with a reason the employee sees (`POST /people/:id/certificates/:cert/reject { note? }`).
+The employee downloads an issued certificate as it was printed (`GET /people/me/certificates/:id`). Audited as
+`people.certificate_requested`, `people.certificate_issued` and `people.certificate_rejected`. Certificates are always
+in English and Arabic together (no language choice).
+
+## Leave salary and air tickets
+
+**Leave salary provision** (IAS 19.13–16, accumulating paid absences): when a regular run is approved, each line keeps
+the unused annual leave Attendance counts at the month end ([ATTENDANCE.md](ATTENDANCE.md#leave); leave approved for a
+later month is still unused then), less what the run encashes, and its value at a day's basic salary (default: what is owed for it at the end of the service, Decree-Law
+33/2021 Art. 29(9)) or full salary (**WPS settings → Leave salary provision valued at**). The approval re-measures
+2330 Leave salary provision to that value against 6330 Leave salary, as the gratuity provision is. A company that keeps
+no leave in Attendance has no leave provision. Example: basic AED 6,000 and 10 unused days at the month end: 2330 =
+2,000; 5 days taken the next month: re-measured to the new balance.
+
+**Leave encashment.** By agreement, unused leave is paid in cash during the service at the wage of the time (Executive
+Regulation, Cabinet Resolution No. 1 of 2022, Art. 19(1)): a draft line's **Leave encashed (days)** pays days × (basic
++ fixed allowances) / 30 with the run (`lines[].leave_encashment_days`). More than Attendance's balance is refused
+(`422 …leave_encashment_days: exceeds_leave_balance`), when the line is saved and again at approval (leave booked in
+between lowers the balance). Once the run is approved, the days leave the balance
+(Attendance shows them as `encashed`, the runs are their history) and the payment comes out of 2330.
+
+**Air tickets.** A contractual ticket (`air_ticket: { amount, every_months }` on the employee) accrues its monthly
+share (pro rata for part months) into 2340 Air ticket provision against 6340 Air tickets at each approval; a ticket
+paid with a run (`lines[].air_ticket`) comes out of 2340. A ticket of 2,400 every 12 months accrues 200 a month; paying
+it in the twelfth month clears 2340. The Labour Law itself owes only the ticket home at the end (Art. 13(12)).
+
+**Final settlement.** The unused leave and the ticket home come out of 2330 and 2340 where an approval measured them;
+the difference is the settlement's cost (or release) in 6330 and 6340. Employees whose provisions no approval measured
+(runs approved before these provisions, or no Attendance) settle as before: leave in 6300, the ticket in 6400.
+
+Encashed leave and tickets are part of gross pay and the WPS file's variable pay. On the cash basis there are no
+provisions: what is paid is the cost (6330, 6340) when paid. **Gratuity and provisions** (`GET /payroll/gratuity`)
+lists each employee's `leave_days`, `leave_provision` and `ticket_provision` with totals equal to 2330 and 2340.
+
+## Part-time and temporary work
+
+The employee's **contracted hours a week** (`hours_per_week`) against the company's full-time week (**WPS settings →
+Full-time hours a week**, default 48, the Labour Law's maximum, Art. 17(1)) give the share of a part-time worker:
+- end-of-service gratuity: that share of the full-time gratuity (Executive Regulation Art. 30(1)): 20 of 40 hours,
+  3 years, basic 8,000: 8,400, half of 16,800;
+- annual leave: that share of the 30 days, part of a day counted as a day, never below five days a year (Art. 18):
+  15 days a year at 20 of 40 hours ([ATTENDANCE.md](ATTENDANCE.md#leave)).
+
+A **temporary contract of less than a year** (People: contract type temporary, contract end under a year after the
+joining date) earns no end-of-service gratuity (Art. 30(2)): neither the entitlement nor the provision. Each run line
+keeps the share and the temporary flag it was made with, so a later change moves no booked month. **Not modelled:**
+a worker who moved between full and part time: the share of their hours as they are now applies to their whole
+service (the provision is re-measured in the month the hours change).
+
+## End-of-service savings schemes
+
+An employee's **end-of-service scheme** (`eos: { scheme, from, basic? }`) replaces the gratuity from its start date:
+- `dews`: DIFC Employee Workplace Savings (DIFC Employment Law No. 2 of 2019, Art. 66), from 1 February 2020 at the
+  earliest; the gratuity for the service before is frozen in service and valued on the last basic wage;
+- `savings`: the alternative end-of-service scheme (Cabinet Resolution No. 96 of 2023); the gratuity for the service
+  before is valued on the basic wage at enrolment (`basic`, required when the employee joined earlier; Art. 5(3)).
+
+Each month in the scheme the run line carries the contribution: 5.83% of the basic salary for the days in the scheme
+during the first five years of service and 8.33% after, the service counted from the joining day (Art. 6). Approval
+books it Dr 6310 / Cr 2320 End-of-service scheme contributions payable; paying the scheme from the bank clears 2320
+(on the cash basis that payment is the cost). The gratuity provision stops growing from the first run with a
+contribution. **Gratuity and provisions** shows the frozen entitlement and the scheme's contributions so far
+(`scheme_contributions`); the final settlement pays only the frozen gratuity (the scheme pays the rest). The run's
+contributions download as CSV (`GET /payroll/runs/:id/scheme-contributions`: scheme, employee, labour card, period,
+rate, basic, contribution). Example (DIFC): joined 1 January 2018, DEWS from 1 February 2020: the gratuity counts the
+service to 31 January 2020 on the final basic; contributions are 5.83% until December 2022 and 8.33% from January 2023.
+
+**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365), its 50% basic floor and its cap; a month in
+which the fifth year of service ends pays 5.83% for the whole month.
 
 ## WPS payday and the 85% rule
 
@@ -331,7 +443,8 @@ the last basic wage, so after a pay cut the provision falls: the excess is relea
 **Not verified:** the official law text could not be retrieved (uaelegislation.gov.ae returned 403).
 The rules above match several secondary sources that quote the article. Other points:
 - The sources disagree on which sub-clause carries the two-year cap.
-- Gratuity for part-time workers and for employees in the optional savings scheme is not modelled.
+- Part-time work and the savings schemes: see [Part-time and temporary work](#part-time-and-temporary-work) and
+  [End-of-service savings schemes](#end-of-service-savings-schemes).
 
 ## Ledger postings
 
@@ -347,6 +460,10 @@ The rules above match several secondary sources that quote the article. Other po
 | Loan or advance paid (its date) | 1460 Employee advances and loans | the cash or bank account |
 | Loan instalment (month end) | (in 6300 gross) | 1460 Employee advances and loans |
 | Final settlement (last working day) | 2300 provision held, 6310 the rest of the gratuity, 6300 leave, notice and salary, 6400 ticket | 2200 net, 1460 loans, 6300 other deductions |
+| Leave salary provision rises (month end) | 6330 Leave salary | 2330 Leave salary provision |
+| Air ticket accrual (month end) | 6340 Air tickets | 2340 Air ticket provision |
+| Leave encashed, ticket paid (month end) | 2330, 2340 (or 6330, 6340 where not provided) | (in 2200 net) |
+| Savings-scheme contributions (month end) | 6310 End-of-service gratuity | 2320 End-of-service scheme contributions payable |
 | Salary returned by the bank (its date) | the bank account | 2200 Salaries payable (owed again) |
 | Returned salary paid again (its date) | 2200 Salaries payable | the bank account |
 
@@ -354,9 +471,10 @@ These are the accrual-basis postings. On the cash basis a paid run books only 63
 against the payment account on the payment date; unpaid runs and the gratuity provision post nothing.
 Employer costs stay at the month end on both bases, as payroll does not record their payment. Pension
 contributions are a cost (6305) when a bank line pays 2310; a returned salary reduces 6300 until paid again.
-1460, 2310 and 6305 are [accounts reserved for a role](LEDGER.md#accounts-reserved-for-a-role): where the company's
+1460, 2310, 2320, 2330, 2340, 6305, 6330 and 6340 are [accounts reserved for a role](LEDGER.md#accounts-reserved-for-a-role): where the company's
 own account already held one of these codes, payroll books to the role account on the code the chart shows next to
-it (a run with pensions or instalments, or a loan, is refused with `409 no_free_code` when none of the ten is free).
+it (a run with pensions, instalments, scheme contributions or leave and ticket provisions, or a loan, is refused with
+`409 no_free_code` when none of the ten is free).
 
 Deductions reduce the salary cost. Payroll postings are monthly totals, never per employee. They are in
 the books (ledger reports, statements, Corporate Tax, the FAF, management packs) of owners and admins
@@ -390,10 +508,20 @@ All routes require Owner or Admin.
 | POST | `/api/companies/:cid/payroll/settlements` | `{ employee_id, last_day, reason, notice_days?, notice_by_worker?, leave_days?, ticket?, salary_days?, deductions?: [{ kind, amount, note? }] }` → `201` draft run with `settlement`; `409 settlement_exists` |
 | GET | `/api/companies/:cid/payroll/runs/:id/statement` | the settlement statement PDF (`409 not_settlement`) |
 | GET | `/api/companies/:cid/payroll/wps-compliance?year=YYYY` | `{ months: [{ month, due_on, employees, run_id, status, paid_on, late_days, overdue_days, under_85, under_85_lawful }], settlements: [...] }` |
-| GET, POST | `/api/companies/:cid/people/:id/certificates` | POST `{ kind: "experience" }` → PDF; GET → `[{ id, kind, number, issued_at, issued_by }]`; Payroll and People access; `409 no_settlement` |
+| GET, POST | `/api/companies/:cid/people/:id/certificates` | POST `{ kind: experience \| salary, addressee?, request_id? }` → PDF; GET → `[{ id, kind, status: requested \| issued \| rejected, number, addressee, note, requested_at, issued_at, issued_by, downloadable }]`; Payroll and People access; `409 no_settlement`, `409 employee_left`, `409 not_requested` |
+| POST | `/api/companies/:cid/people/:id/certificates/:cert/reject` | `{ note? }`: refuses an employee's request (`409 not_requested`) |
+| GET | `/api/companies/:cid/payroll/runs/:id/payslips/:employee_id` | the salary slip PDF (approved or paid runs; `404` for a draft) |
+| POST | `/api/companies/:cid/payroll/runs/:id/payslips/send` | emails each employee an encrypted link to their slip → `{ sent, skipped: [{ employee_id, name }] }`; `409 not_approved`, `409 email_disabled`, `429` after 10 sends an hour; tokens need `full` |
+| GET | `/api/companies/:cid/payroll/runs/:id/scheme-contributions` | CSV of the run's savings-scheme contributions |
 
 Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`, `under_85_lawful`, the
-`pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line` and `returns`. Employees carry `pension:
+`pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line` and `returns`; their lines `leave_encashment {
+days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
+from, rate, salary, amount }`, `hours_ratio` and `temporary`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
+and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
+{ amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and
+`leave_salary_basis` (`basic` or `gross`); the gratuity report `hours_ratio`, `temporary`, `scheme`,
+`scheme_contributions`, `leave_days`, `leave_provision`, `ticket_provision` and their totals. Employees carry `pension:
 { scheme: gpssa | adpf | gcc, registered_on, number?, country?, employee_rate?, employer_rate?, government_rate?,
 salary?, components?, gratuity? }`. Payroll settings carry `minimum_wage_basis` (`basic` or `gross`).
 

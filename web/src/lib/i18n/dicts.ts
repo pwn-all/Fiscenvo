@@ -65,6 +65,7 @@ import * as lots from './modules/lots.ts';
 import * as people from './modules/people.ts';
 import * as files from './modules/files.ts';
 import * as customize from './modules/customize.ts';
+import * as hrextras from './modules/hrextras.ts';
 
 export const en = {
 	...coreEn,
@@ -130,6 +131,7 @@ export const en = {
 	...people.en,
 	...files.en,
 	...customize.en,
+	...hrextras.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -200,4 +202,5 @@ export const ar: Record<Key, string> = {
 	...people.ar,
 	...files.ar,
 	...customize.ar,
+	...hrextras.ar,
 };

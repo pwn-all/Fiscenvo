@@ -299,9 +299,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - final settlement (gratuity, unused leave, notice pay, the ticket home, loans) with its own WPS file and a
     settlement statement for the employee's signature, and the experience certificate;
   - a WPS payday calendar with the 85% rule and reminders, and WPS transfers and returned salaries matched on the
-    bank statement.
+    bank statement;
+  - bilingual salary slips (downloaded, emailed as encrypted links, in employee self-service) and salary
+    certificates that employees ask for;
+  - provisions for leave salary and air tickets, and unused leave paid in cash during the service;
+  - gratuity and annual leave of part-time workers in proportion to their contracted hours, and DIFC DEWS or the
+    alternative end-of-service savings scheme instead of gratuity;
+  - categories and fines of the Involuntary Loss of Employment insurance (ILOE).
 - **Time and attendance** ([details](docs/ATTENDANCE.md)):
   - work schedules and a calendar of UAE public holidays, days off, short days and Ramadan hours;
+  - Islamic public holidays suggested for any year from the Umm al-Qura calendar, with their Hijri dates;
   - one-tap clocking for staff, with corrections and leave approved by a manager;
   - leave balances and overtime (night, rest day, public holiday) under the UAE Labour Law;
   - approved monthly timesheets that suggest overtime and unpaid days to the payroll run, with CSV and
@@ -311,6 +318,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - UAE documents (passport, residence visa, Emirates ID, work permit, insurance) with expiry reminders in
     the bell and by email;
   - employee self-service, onboarding and offboarding checklists and assigned assets;
+  - the employees without an unemployment insurance (ILOE) policy, and an Emiratisation tracker (MoHRE targets, the
+    Emiratis who count and the contribution for those missing);
   - job positions, a public careers page with a sealed apply form, an applicant pipeline with interviews,
     hiring into a profile, and automatic deletion of rejected applicants (UAE PDPL).
 - **Incoming supplier e-invoices** ([details](docs/INBOUND.md)):

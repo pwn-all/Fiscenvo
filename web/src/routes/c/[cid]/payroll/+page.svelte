@@ -29,7 +29,7 @@
 		{ id: 'runs', label: t('prl.tab_runs') },
 		{ id: 'employees', label: t('prl.tab_employees') },
 		{ id: 'loans', label: t('loan.tab') },
-		{ id: 'gratuity', label: t('prl.tab_gratuity') },
+		{ id: 'gratuity', label: t('hx.tab_provisions') },
 		{ id: 'wps', label: t('wps.tab') },
 		{ id: 'settings', label: t('prl.tab_settings') }
 	]);
@@ -65,7 +65,7 @@
 	let run = $state<Run | null>(null);
 	let runOpen = $state(false);
 	let busy = $state('');
-	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[] }>>({});
+	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
 	let openItems = $state<string | null>(null);
 	let loanLabels = $state<Record<string, string>>({});
 	// Approval refused for UAE nationals below the minimum wage: who, and the approver's reason to go ahead.
@@ -103,7 +103,8 @@
 			const rest = Number(l.deductions) - typed.reduce((s, d) => s + Number(d.amount), 0) - Number(l.pension?.employee ?? 0) - Number(l.attendance?.deductions ?? 0);
 			return rest > 0.004 ? [...typed, { kind: 'other' as const, amount: rest.toFixed(2), note: '' }] : typed.map((d) => ({ ...d }));
 		};
-		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l) }]));
+		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l), encash: l.leave_encashment?.days ?? '', ticket: Number(l.air_ticket ?? 0) ? l.air_ticket! : '' }]));
+		skipped = [];
 		lineErrors = {};
 		belowMinimum = [];
 		overrideReason = '';
@@ -136,11 +137,16 @@
 		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(l.pension?.employee ?? 0) + Number(l.attendance?.deductions ?? 0);
 	}
 	function preview(l: Run['lines'][number]) {
-		const ed = edits[l.employee_id] ?? { variable: '0', leave_days: 0, items: [] };
+		const ed = edits[l.employee_id] ?? { variable: '0', leave_days: 0, items: [], encash: '', ticket: '' };
 		const [y, m] = l.start.split('-').map(Number);
 		const monthDays = new Date(Date.UTC(y!, m!, 0)).getUTCDate();
 		const fixed = l.paid_fixed != null ? Number(l.paid_fixed) : Math.round((Number(l.fixed) * Math.max(0, l.days - Number(ed.leave_days || 0))) / monthDays * 100) / 100;
-		return fixed + Number(ed.variable || 0) - deductionsOf(l);
+		return fixed + Number(ed.variable || 0) + extrasOf(l) - deductionsOf(l);
+	}
+	/** Encashed leave at the wage (basic and fixed allowances / 30) and a ticket, paid with the line. */
+	function extrasOf(l: Run['lines'][number]) {
+		const ed = edits[l.employee_id];
+		return ed ? Math.round(((Number(l.fixed) * Number(ed.encash || 0)) / 30) * 100) / 100 + Number(ed.ticket || 0) : 0;
 	}
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
 	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
@@ -153,7 +159,7 @@
 		try {
 			const lines = run.lines.map((l) => {
 				const ed = edits[l.employee_id]!;
-				return { employee_id: l.employee_id, variable: ed.variable, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount) };
+				return { employee_id: l.employee_id, variable: ed.variable, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
 			});
 			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, { lines }));
 			toast(t('prl.saved'));
@@ -216,6 +222,23 @@
 	}
 	const nameOf = (id: string) => run?.lines.find((l) => l.employee_id === id)?.name ?? '';
 
+	// Payslips (docs/PAYROLL.md "Payslips"): downloaded here, or emailed to each employee as an encrypted link.
+	let skipped = $state<{ employee_id: string; name: string }[]>([]);
+	async function sendPayslips() {
+		if (!run || !(await ask({ title: t('hx.send_title'), body: t('hx.send_body'), confirm: t('hx.send') }))) return;
+		busy = 'send';
+		try {
+			const r = await post<{ sent: number; skipped: { employee_id: string; name: string }[] }>(`${base}/payroll/runs/${run.id}/payslips/send`, {});
+			skipped = r.skipped;
+			toast(t('hx.sent', { n: r.sent }));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+	const hasScheme = $derived(!!run?.lines.some((l) => l.scheme));
+
 	// Approved attendance timesheets: added to a line (or taken back out) on the admin's click, never silently.
 	async function applyAttendance(ids: string[], remove = false) {
 		if (!run) return;
@@ -265,14 +288,21 @@
 		other_allowances: '0',
 		custom_fields: {}
 	});
-	let emp = $state<EmployeeInput & { id?: string }>(blank());
+	let emp = $state<EmployeeInput & { id?: string; iloe?: Employee['iloe'] }>(blank());
 	let empOpen = $state(false);
 	let empErrors = $state<Record<string, string>>({});
+	// A contractual air ticket, kept as two plain fields while editing.
+	let ticket = $state({ amount: '', every: '12' });
 
 	function editEmployee(e: Employee | null) {
-		emp = e ? { ...e, custom_fields: { ...e.custom_fields }, pension: e.pension ? { ...e.pension, components: e.pension.components && [...e.pension.components] } : null } : blank();
+		emp = e ? { ...e, custom_fields: { ...e.custom_fields }, pension: e.pension ? { ...e.pension, components: e.pension.components && [...e.pension.components] } : null, eos: e.eos ? { ...e.eos } : null } : blank();
+		ticket = { amount: e?.air_ticket?.amount ?? '', every: String(e?.air_ticket?.every_months ?? 12) };
 		empErrors = {};
 		empOpen = true;
+	}
+	function setScheme(v: string) {
+		// Only the savings scheme keeps the basic salary at enrolment (DEWS values the gratuity on the last one).
+		emp.eos = v ? { scheme: v as 'dews' | 'savings', from: emp.eos?.from ?? (v === 'dews' ? '2020-02-01' : today()), basic: v === 'savings' ? (emp.eos?.basic ?? null) : null } : null;
 	}
 
 	async function saveEmployee(ev: SubmitEvent) {
@@ -280,8 +310,11 @@
 		busy = 'emp';
 		empErrors = {};
 		try {
-			const { id, ...body } = emp as EmployeeInput & { id?: string; fixed_monthly?: string };
+			const { id, ...body } = emp as EmployeeInput & { id?: string; fixed_monthly?: string; iloe?: unknown };
 			delete (body as { fixed_monthly?: string }).fixed_monthly;
+			delete body.iloe;
+			body.air_ticket = ticket.amount.trim() ? { amount: ticket.amount.trim(), every_months: Number(ticket.every) || 12 } : null;
+			body.hours_per_week = body.hours_per_week || null;
 			const saved = id ? await put<Employee>(`${base}/employees/${id}`, body) : await post<Employee>(`${base}/employees`, body);
 			const list = employees ?? [];
 			const i = list.findIndex((x) => x.id === saved.id);
@@ -504,6 +537,7 @@
 		{:else if tab === 'gratuity'}
 			<div class="stack">
 				<p class="small muted">{t('prl.gratuity_intro')}</p>
+				<p class="small muted">{t('hx.provisions_intro')}</p>
 				<form
 					class="card row new-run"
 					onsubmit={(e) => {
@@ -521,23 +555,29 @@
 						<p class="empty">{t('prl.gratuity_empty')}</p>
 					{:else}
 						<div class="table-wrap">
-							<table class="table">
+							<table class="table provisions">
 								<thead>
-									<tr><th>{t('prl.employee')}</th><th class="num">{t('prl.years')}</th><th class="num">{t('prl.f_basic')}</th><th class="num">{t('prl.entitlement')}</th><th class="num">{t('prl.provision')}</th></tr>
+									<tr><th>{t('prl.employee')}</th><th class="num">{t('prl.years')}</th><th class="num">{t('prl.f_basic')}</th><th class="num">{t('prl.entitlement')}</th><th class="num">{t('prl.provision')}</th><th class="num">{t('hx.leave_provision')}</th><th class="num">{t('hx.ticket_provision')}</th></tr>
 								</thead>
 								<tbody>
 									{#each gratuity.employees as g (g.employee_id)}
 										<tr>
-											<td><span class="strong">{g.name}</span><br /><span class="small muted">{date(g.joining_date)}{#if g.end_date} – {date(g.end_date)}{/if}</span></td>
+											<td>
+												<span class="strong">{g.name}</span><br /><span class="small muted">{date(g.joining_date)}{#if g.end_date} – {date(g.end_date)}{/if}</span>
+												{#if g.scheme}<br /><span class="small muted">{t(g.scheme === 'dews' ? 'hx.scheme_dews' : 'hx.scheme_savings')}: {money(g.scheme_contributions)}</span>{/if}
+												{#if g.hours_ratio || g.temporary}<br /><span class="small muted">{g.temporary ? t('hx.temporary') : t('hx.part_time', { pct: Math.round(Number(g.hours_ratio) * 100) })}</span>{/if}
+											</td>
 											<td class="num">{g.years}</td>
 											<td class="num">{money(g.basic)}</td>
 											<td class="num">{#if g.settlement_id}<span class="badge ok">{t('stl.settled')}</span>{:else if g.national || g.pension}<span class="badge">{t('prl.national')}</span>{:else}{money(g.entitlement)}{/if}</td>
 											<td class="num">{money(g.provision)}</td>
+											<td class="num">{money(g.leave_provision)}{#if g.leave_days}<br /><span class="small muted">{t('hx.days', { n: g.leave_days })}</span>{/if}</td>
+											<td class="num">{money(g.ticket_provision)}</td>
 										</tr>
 									{/each}
 								</tbody>
 								<tfoot>
-									<tr><th colspan="3">{t('prl.total')}</th><th class="num">{money(gratuity.total_entitlement)}</th><th class="num">{money(gratuity.total_provision)}</th></tr>
+									<tr><th colspan="3">{t('prl.total')}</th><th class="num">{money(gratuity.total_entitlement)}</th><th class="num">{money(gratuity.total_provision)}</th><th class="num">{money(gratuity.total_leave_provision)}</th><th class="num">{money(gratuity.total_ticket_provision)}</th></tr>
 								</tfoot>
 							</table>
 						</div>
@@ -556,6 +596,20 @@
 						<Field id="prl-acct" label={t('prl.f_payment_account')} bind:value={settings.payment_account} optional inputmode="numeric" dir="ltr" hint={t('prl.f_payment_account_hint')} error={setErrors.payment_account} />
 					</div>
 					<p class="small muted">{t('prl.sif_hint')}</p>
+					<div class="grid c2">
+						<Field id="prl-fulltime" label={t('hx.full_time')} bind:value={settings.full_time_hours} optional inputmode="decimal" dir="ltr" hint={t('hx.full_time_hint')} error={setErrors.full_time_hours} />
+						<Picker
+							id="prl-leavebasis"
+							label={t('hx.leave_basis')}
+							value={settings.leave_salary_basis ?? 'basic'}
+							options={[
+								{ value: 'basic', label: t('prl.minimum_basic') },
+								{ value: 'gross', label: t('prl.minimum_gross') }
+							]}
+							onchange={(v) => settings && (settings.leave_salary_basis = v as 'basic' | 'gross')}
+							hint={t('hx.leave_basis_hint')}
+						/>
+					</div>
 					<Picker
 						id="prl-minwage"
 						label={t('prl.minimum_basis')}
@@ -655,7 +709,7 @@
 								{#if editable}
 									<td class="num"><input class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} /></td>
 									<td class="num">{amt(l.fixed)}</td>
-									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} /></td>
+									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if extrasOf(l)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(l))}</span>{/if}</td>
 									<td class="num">
 										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{amt(deductionsOf(l))}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
 									</td>
@@ -664,7 +718,7 @@
 								{:else}
 									<td class="num">{l.leave_days}</td>
 									<td class="num">{amt(l.fixed_paid)}</td>
-									<td class="num">{amt(l.variable)}</td>
+									<td class="num">{amt(l.variable)}{#if l.leave_encashment || Number(l.air_ticket ?? 0)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras')}>+{amt(Number(l.leave_encashment?.amount ?? 0) + Number(l.air_ticket ?? 0))}</span>{/if}</td>
 									<td class="num">{amt(l.deductions)}</td>
 									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
 									<td class="num strong">{amt(l.net)}</td>
@@ -675,6 +729,10 @@
 									<td colspan={hasPension ? 8 : 7}>
 										<div class="stack tight">
 											<DeductionRows bind:items={ed.items} kinds={DEDUCTION_KINDS} loans={loanLabels} idp="ded-{i}" errors={lineErrors} prefix="lines.{i}.deduction_items." />
+											<div class="grid c2 extras">
+												<Field id="enc-{i}" label={t('hx.encash_days')} bind:value={ed.encash} optional inputmode="decimal" dir="ltr" hint={t('hx.encash_hint')} error={lineErrors[`lines.${i}.leave_encashment_days`]} />
+												<Field id="tkt-{i}" label={t('hx.ticket_paid')} bind:value={ed.ticket} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_paid_hint')} error={lineErrors[`lines.${i}.air_ticket`]} />
+											</div>
 											{#if l.pension}<p class="small muted">{t('pen.line', { scheme: l.pension.scheme, employee: amt(l.pension.employee), employer: amt(l.pension.employer), government: amt(l.pension.government) })}</p>{/if}
 											{#if lineErrors[`lines.${i}.deductions`]}<p class="err small" role="alert">{tc('v', lineErrors[`lines.${i}.deductions`])}</p>{/if}
 										</div>
@@ -761,10 +819,27 @@
 					<div class="row wrap">
 						<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>
 						{#if hasPension}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/pension`, `pension-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('pen.csv')}</button>{/if}
+						{#if hasScheme}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/scheme-contributions`, `eos-scheme-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('hx.scheme_csv')}</button>{/if}
 					</div>
 					<p class="small muted">{t('prl.sif_hint')}</p>
 					{#if hasPension}<p class="small muted">{t('pen.csv_hint', { employee: amt(run.totals.pension_employee ?? '0'), employer: amt(run.totals.pension_employer ?? '0'), government: amt(run.totals.pension_government ?? '0') })}</p>{/if}
 				</div>
+				<section class="stack tight" aria-labelledby="prl-slips">
+					<div class="row between wrap">
+						<span id="prl-slips" class="section-title">{t('hx.payslips')}</span>
+						<button class="btn sm" onclick={sendPayslips} disabled={!!busy}><Icon name="send" size={16} />{t('hx.send')}</button>
+					</div>
+					<ul class="list slips">
+						{#each run.lines as l (l.employee_id)}
+							<li class="row between">
+								<span class="stack tight"><span>{l.name}</span><span class="small muted">{t('prl.net')}: {money(l.net)}</span></span>
+								<button class="btn sm ghost" onclick={() => downloadFile(`/payroll/runs/${run!.id}/payslips/${l.employee_id}`, `payslip-${run!.month}-${l.person_id}.pdf`)} aria-label="{t('hx.payslip')} · {l.name}"><Icon name="download" size={16} />{t('hx.payslip')}</button>
+							</li>
+						{/each}
+					</ul>
+					{#if skipped.length}<div class="alert warn" role="status">{t('hx.skipped', { names: skipped.map((x) => x.name).join(', ') })}</div>{/if}
+					<p class="small muted">{t('hx.send_hint')}</p>
+				</section>
 				{#if run.status === 'approved'}
 					<div class="row paid">
 						<div class="grow"><Field id="prl-paid" label={t('pay.date')} type="date" bind:value={paidOn} /></div>
@@ -804,6 +879,29 @@
 			<Field id="emp-iban" label={t('prl.f_iban')} bind:value={emp.iban} dir="ltr" error={empErrors.iban} />
 		</div>
 		<PensionFields bind:pension={emp.pension} nationality={emp.nationality} errors={empErrors} />
+		<span class="section-title">{t('hx.section_terms')}</span>
+		<div class="grid c2">
+			<Field id="emp-hours" label={t('hx.hours')} bind:value={emp.hours_per_week} optional inputmode="decimal" dir="ltr" hint={t('hx.hours_hint')} error={empErrors.hours_per_week} />
+			<Picker
+				id="emp-scheme"
+				label={t('hx.scheme')}
+				value={emp.eos?.scheme ?? ''}
+				options={[
+					{ value: '', label: t('hx.scheme_none') },
+					{ value: 'dews', label: t('hx.scheme_dews') },
+					{ value: 'savings', label: t('hx.scheme_savings') }
+				]}
+				onchange={setScheme}
+				hint={t('hx.scheme_hint')}
+			/>
+			{#if emp.eos}
+				<Field id="emp-scheme-from" label={t('hx.scheme_from')} type="date" bind:value={emp.eos.from} error={empErrors['eos.from']} />
+				{#if emp.eos.scheme === 'savings'}<Field id="emp-scheme-basic" label={t('hx.scheme_basic')} bind:value={emp.eos.basic} inputmode="decimal" dir="ltr" hint={t('hx.scheme_basic_hint')} error={empErrors['eos.basic']} />{/if}
+			{/if}
+			<Field id="emp-ticket" label={t('hx.ticket')} bind:value={ticket.amount} optional inputmode="decimal" dir="ltr" hint={t('hx.ticket_hint')} error={empErrors['air_ticket.amount']} />
+			{#if ticket.amount.trim()}<Field id="emp-ticket-every" label={t('hx.ticket_every')} type="number" min="1" max="60" bind:value={ticket.every} error={empErrors['air_ticket.every_months']} />{/if}
+		</div>
+		{#if emp.iloe}<p class="small muted">{t('hx.iloe_category', { category: emp.iloe.category, premium: money(emp.iloe.monthly_premium) })}</p>{/if}
 		<Field id="emp-notes" label={t('prl.f_notes')} type="textarea" bind:value={emp.notes} optional error={empErrors.notes} />
 		<CustomFields {cid} record="employee" bind:values={emp.custom_fields} errors={empErrors} fresh={!emp.id} idp="emp-cf" />
 		<div class="row between">
@@ -877,6 +975,21 @@
 	.ded-row td {
 		background: var(--surface-2);
 		white-space: normal;
+	}
+	.extras {
+		margin-block-start: var(--s1);
+	}
+	/* The editor row sits on the input colour: its fields take the card's. */
+	.ded-row :global(:is(input, select, textarea)) {
+		background-color: var(--surface);
+	}
+	/* On a phone the table scrolls sideways: the names keep a readable width. */
+	.provisions td:first-child {
+		min-width: 13rem;
+	}
+	.slips li {
+		align-items: center;
+		padding-block: 4px;
 	}
 	/* On a phone the run table scrolls sideways: the editor stays in view. */
 	.ded-row .stack {

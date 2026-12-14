@@ -1179,7 +1179,7 @@ test('attendance clock: one tap per state, the running total, typed punches in U
 	assert.equal(shiftMonth('2026-01', -1), '2025-12');
 });
 
-import { byStage, expiryTone, reminderDays, stageId, type Applicant } from './people.ts';
+import { byStage, expiryTone, reminderDays, stageId, withoutIloe, type Applicant } from './people.ts';
 
 test('people: document urgency, reminder days, stage ids and the pipeline columns', () => {
 	assert.deepEqual([expiryTone(-1), expiryTone(0), expiryTone(60), expiryTone(61), expiryTone(null)], ['danger', 'warn', 'warn', 'ok', '']);
@@ -1192,6 +1192,14 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	const a = (id: string, stage: string, status: Applicant['status'] = 'active') => ({ id, stage, status }) as Applicant;
 	const cols = byStage([a('1', 'new'), a('2', 'offer'), a('3', 'gone'), a('4', 'new', 'hired')], [{ id: 'new', name: 'New' }, { id: 'offer', name: 'Offer' }]);
 	assert.deepEqual([...cols.entries()].map(([k, v]) => [k, v.map((x) => x.id)]), [['new', ['1', '3']], ['offer', ['2']]]);
+	// Unemployment insurance: current employees without a current policy (an upload waiting for HR is not one yet).
+	const staff = [{ id: 'a' }, { id: 'b' }, { id: 'c', end_date: '2026-01-31' }, { id: 'd' }];
+	const docs = [
+		{ employee_id: 'a', kind: 'iloe', status: 'current' },
+		{ employee_id: 'b', kind: 'iloe', status: 'pending' },
+		{ employee_id: 'd', kind: 'passport', status: 'current' }
+	];
+	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
 import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';

@@ -28,10 +28,12 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions payable, 4150 Interest
-income, 6305 Employer pension contributions, 6320 Staff benefits and 7150 Interest expense (`ledger::ROLE_ACCOUNTS`)
-are kept for a role: supplier advances and the `employee_benefits` category ([PURCHASING.md](PURCHASING.md)),
-pensions and employee loans ([PAYROLL.md](PAYROLL.md)), and interest, where journals and bank lines book it and
+1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions payable, 2320 End-of-service
+scheme contributions payable, 2330 Leave salary provision, 2340 Air ticket provision, 4150 Interest income, 6305
+Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340 Air tickets and 7150 Interest expense
+(`ledger::ROLE_ACCOUNTS`) are kept for a role: supplier advances and the `employee_benefits` category
+([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans
+([PAYROLL.md](PAYROLL.md)), and interest, where journals and bank lines book it and
 Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
@@ -42,7 +44,8 @@ their codes under the same lock as `POST /ledger/accounts`, so a company's role 
 check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
 to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
-pensions or instalments, a staff-benefits line without an account of its own).
+pensions, instalments, savings-scheme contributions, leave or ticket provisions, a staff-benefits line without an
+account of its own).
 
 **Adding a default account** is one row in `ROLE_ACCOUNTS` (reserved code, name, type) and nothing else: its code at
 least ten from every other row's (the unit test `role_codes_stay_apart` checks it), so its ten codes are its own and

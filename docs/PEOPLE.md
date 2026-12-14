@@ -80,6 +80,7 @@ issued. Payroll still requires it for the WPS file.
 | Notice period | 30 to 90 days (Art. 43(1)). |
 | Last working day | The payroll end date. Once it is set, the employee's document reminders stop (see below). |
 | Login | A member of the company, linked to one employee at most (`user_id: taken`). |
+| Skilled job | Whether the job is skilled as MoHRE classifies the work permit's occupation (`skilled`): the [Emiratisation](#emiratisation) targets of companies of 50 or more count these. |
 
 **Org chart.** `GET /people/org-chart` returns the current employees as a tree under their managers. Someone
 whose manager left or is unknown appears at the top.
@@ -95,9 +96,13 @@ Each document has:
 - an optional sealed file: PDF, PNG, JPEG or WebP, up to 5 MB, recognised by its content. A PDF with active
   content is refused as on the careers form (`file: active_content`): HR opens these files in the browser.
 
-The kinds are passport, residence visa, Emirates ID, work permit / labour card, health insurance, driving
-licence and other. When a document becomes current, it replaces the current one of the same kind, which is
-kept as history (`replaced`). Kind `other` never replaces anything.
+The kinds are passport, residence visa, Emirates ID, work permit / labour card, health insurance, unemployment
+insurance (ILOE), driving licence and other. When a document becomes current, it replaces the current one of the same
+kind, which is kept as history (`replaced`): a renewed ILOE policy replaces the old one. Kind `other` never replaces
+anything. People → Documents lists the current employees without a current ILOE policy (every employee must hold one,
+Federal Decree-Law No. 13 of 2022, except investors, domestic workers, workers on temporary contracts, those under 18
+and retirees receiving a pension); Payroll shows each employee's ILOE category and fines
+([PAYROLL.md](PAYROLL.md#unemployment-insurance-iloe)).
 
 ### Why these documents are mandatory
 
@@ -137,9 +142,11 @@ and 7.
     Contract reminders work the same way.
   - Each round is audited (`people.expiry_reminder`, with the count). Without a mail server, or nobody to
     tell, no stage is spent: the reminder goes out once mail is set up (the bell shows the documents meanwhile).
-- **Bell.** `GET /notifications?notices=true` returns `hr_documents: {expiring, pending}` to owners and to
-  admins who reach People. `expiring` counts current documents within the largest stage, or expired.
-  `pending` counts uploads waiting for HR.
+- **Bell.** `GET /notifications?notices=true` returns `hr_documents: {expiring, pending, certificates,
+  emiratisation}` to owners and to admins who reach People. `expiring` counts current documents within the largest
+  stage, or expired. `pending` counts uploads waiting for HR, `certificates` the certificates employees asked for. In
+  May and November, before MoHRE's deadlines, `emiratisation` counts the Emiratis short of the target (for those who
+  reach payroll too; 0 otherwise).
 - **Leavers.** Once a last working day is set, in People or in Payroll, the employee's documents stop reminding
   and leave the bell and the report (`reminded = 0`), uploads waiting for HR included. Clearing the date turns
   the reminders back on.
@@ -160,8 +167,14 @@ member gets **My profile** (`/c/:cid/profile`; the Employee role sees only it an
 - they upload a renewed document with its file (`POST /people/me/documents`, 30 an hour). It waits as
   **pending** until HR accepts it, which makes it current and replaces the old one, or refuses it with a
   reason the employee sees;
-- they never reach another employee, the People lists, HR's document routes or any pay. Requests for another
-  record answer `404`, and every other route answers `403`.
+- they download their own salary slips of approved and paid runs (`payslips` in `GET /people/me`, `GET
+  /people/me/payslips/:run_id`; [PAYROLL.md](PAYROLL.md#payslips-and-salary-certificates));
+- they ask for a salary or an experience certificate, addressed to a bank, an embassy or "to whom it may concern"
+  (`POST /people/me/certificates {kind, addressee?}`, one open request of a kind), see HR's answer (`certificates` in
+  `GET /people/me`: pending, issued with its number, or refused with HR's reason) and download what was issued
+  (`GET /people/me/certificates/:id`);
+- they never reach another employee, the People lists, HR's document routes or anyone else's pay. Requests for
+  another record answer `404`, and every other route answers `403`.
 
 ## Onboarding, offboarding and assets
 
@@ -169,7 +182,7 @@ Each profile has two light checklists, onboarding and offboarding, of free-text 
 **Add the usual UAE steps** inserts the common ones in the user's language:
 
 - onboarding: offer letter and MOHRE contract, work permit and visa, Emirates ID, health insurance, salary
-  account and WPS details, laptop and access;
+  account and WPS details, laptop and access, unemployment insurance (ILOE) subscription;
 - offboarding: resignation or termination letter and notice, assets returned, access removed, work permit
   and visa cancelled, insurance cancelled, final settlement.
 
@@ -183,8 +196,38 @@ The **experience certificate** of Decree-Law 33/2021 Art. 13(11) is issued once 
 and end dates, total service, job title, last wage and the reason the contract ended, in neutral words. It shows
 the wage, so it needs payroll access as well: [PAYROLL.md](PAYROLL.md#experience-certificate).
 
+**Certificates.** The person's **Certificates** tab (for those who reach payroll: certificates show pay) lists what
+was issued and what the employee asked for, issues a salary certificate (or an experience certificate after the final
+settlement) with an optional addressee, and issues or refuses the employee's requests:
+[PAYROLL.md](PAYROLL.md#payslips-and-salary-certificates).
+
 **Assets** list what was given and when it was returned: laptop, phone, car, SIM card, access card or other,
 with a description and a serial or plate number.
+
+## Emiratisation
+
+`GET /people/emiratisation?as_of=` (People and Payroll: it counts nationals by their wage) works out MoHRE's targets
+for the current employees at that date (default today), shown as a card on People → Employees:
+
+- **Companies of 50 or more employees:** Emiratis in 2% of their skilled jobs by 31 December 2022, one point more each
+  half-year (30 June, 31 December), 10% by 31 December 2026, kept after (no later target was announced). The target
+  is the skilled jobs × the rate of the next deadline, a fraction counted as one more person: 40 skilled jobs at 10%
+  is 4.
+- **Companies of 20 to 49 employees in one of the 14 sectors MoHRE listed:** one Emirati in 2024, two from 2025.
+- An Emirati **counts** when employed at that date, registered with the GPSSA or the ADPF ([PAYROLL.md](PAYROLL.md#pensions)),
+  paid at least the minimum wage for nationals (AED 6,000 by their last approved run, compared as the payroll
+  setting says: [PAYROLL.md](PAYROLL.md#minimum-wage-for-uae-nationals)) and, in the larger band, in a skilled job.
+  Those who do not count are listed with the reason (`no_pension`, `below_minimum_wage`, `not_skilled`).
+- **Settings** (People → Reminders → Emiratisation): the size band when the employees here are not all the work
+  permits MoHRE counts (default: from the current employees), whether the company is in a listed sector, and the
+  yearly contribution per Emirati missing (default AED 120,000, MoHRE's 2026 figure). The answer gives `shortfall` and
+  `fine` (shortfall × contribution).
+- Leavers and future joiners are left out. The bell reminds in May and November.
+
+Example: 60 employees, 40 in skilled jobs, two Emiratis of whom one is paid AED 5,500: one counts, 4 are due by
+31 December 2026, 3 are missing. **Not verified** against the resolutions' text (secondary sources): the half-year
+steps, the rounding up, the 2026 contribution and the list of sectors; MoHRE's own count from the work permits is the
+one that matters.
 
 ## Recruitment
 
@@ -299,15 +342,19 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `GET`, `POST /people` | Profiles, without pay. Create one: `name`, `nationality`, `joining_date` required; HR fields as above; `user_id` links a login; `custom_fields` (employee fields, required ones enforced). |
 | `GET`, `PUT`, `DELETE /people/:id` | A profile with its `documents`; `DELETE` as Payroll's (refused with payroll history). |
 | `GET /people/org-chart` | `{roots: [{id, name, designation, department, reports: […]}]}` |
-| `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}]}` |
+| `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}], emiratisation: {band: large \| small \| null, listed_sector, fine}}` |
+| `GET /people/emiratisation?as_of=` | `{as_of, employees, skilled, band, applies, deadline, rate, target, emiratis, counted, not_counted: [{employee_id, name, reason}], shortfall, fine_per_emirati, fine}`; needs the payroll area too. |
 | `POST /people/:id/documents` | Add a current document: `kind`, `number`, `issued_on`, `expires_on`, `note`, `file` (data URL), `filename`. |
-| `GET`, `POST /people/:id/certificates` | `POST {kind: "experience"}`: the numbered experience certificate (PDF; `409 no_settlement` before an approved final settlement); `GET`: those issued (`number`, `issued_at`, `issued_by`). Needs the payroll area too. Audited as `people.certificate_issued`. |
+| `GET`, `POST /people/:id/certificates` | `POST {kind: experience \| salary, addressee?, request_id?}`: a numbered certificate (PDF; `409 no_settlement` before an approved final settlement, `409 employee_left` for a leaver's salary certificate, `409 not_requested` for a request already answered); `GET`: issued and requested ones (`status`, `number`, `addressee`, `note`, `issued_at`, `issued_by`). Needs the payroll area too. Audited as `people.certificate_issued`. |
+| `POST /people/:id/certificates/:cert/reject` | `{note?}`: refuses an employee's request (`people.certificate_rejected`). |
 | `GET /people/documents` | Current and pending documents of current employees, with `employee_name` and `days_left`, soonest first. |
 | `PUT`, `DELETE /people/documents/:doc` | Edit (a new expiry date restarts the reminders) or delete. |
 | `GET /people/documents/:doc/file` | The file. |
 | `POST /people/documents/:doc/approve`, `/reject` | Decide an employee's upload; `reject` takes `{note}`. `409 not_pending` once decided. |
 | `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields` and `payroll_ready`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
 | `POST /people/me/documents`, `GET /people/me/documents/:doc/file` | Upload a renewed document (`pending`, file required); read own files. |
+| `GET /people/me/payslips/:run_id` | Own salary slip (PDF) of an approved or paid run; `404` otherwise. `GET /people/me` lists them (`payslips`). |
+| `POST /people/me/certificates`, `GET /people/me/certificates/:id` | Ask for a certificate (`{kind, addressee?}`, `409 already_requested`; 10 an hour); download an issued one. `GET /people/me` lists them (`certificates`). |
 | `GET`, `POST /recruitment/jobs`, `PUT`, `DELETE /recruitment/jobs/:id` | Positions: `title`, `status`, `department`, `location`, `contract_type`, `description`. |
 | `GET`, `POST`, `DELETE /recruitment/careers` | The careers page: `{enabled, active, url, refreshed_at}`; `POST` publishes; `DELETE` takes it offline. |
 | `GET`, `POST /recruitment/applicants` | The pipeline (opens sealed applications first); add one by hand (`cv` optional). |

@@ -1,0 +1,272 @@
+//! What a worker earns besides the monthly pay and the Labour Law gratuity (docs/PAYROLL.md):
+//! - the leave-salary provision: unused annual leave at the month end × a day's wage, re-measured when each regular run
+//!   is approved (IAS 19.13–16: accumulating paid absences); leave encashed during the service is paid out of it
+//!   (Executive Regulation of the Labour Law, Cabinet Resolution No. 1 of 2022, Art. 19(1));
+//! - the air-ticket provision: a contractual ticket accrued monthly and paid out of it;
+//! - savings schemes that replace gratuity from a date: DIFC's DEWS (DIFC Employment Law No. 2 of 2019, Art. 66) and the
+//!   voluntary alternative end-of-service scheme (Cabinet Resolution No. 96 of 2023): monthly contributions instead of
+//!   the provision, gratuity for the service before them frozen;
+//! - part-time work: gratuity and annual leave pro rata to the contracted hours (Executive Regulation Arts. 18, 30).
+//!
+//! Every figure a posting needs is kept on the run line when the run is created or approved, so a later change of the
+//! employee or the settings never moves a booked month.
+use std::collections::{HashMap, HashSet};
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use time::Date;
+use uuid::Uuid;
+
+use super::{EmployeeData, RunLine};
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::CompanyCtx;
+use crate::error::AppResult;
+use crate::validate::{self as v, Errors};
+
+/// `dews`: DIFC Employee Workplace Savings; `savings`: the alternative end-of-service scheme of Cabinet Resolution
+/// No. 96 of 2023.
+pub const SCHEMES: &[&str] = &["dews", "savings"];
+
+/// A savings scheme that replaces gratuity from `from`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Eos {
+    pub scheme: String,
+    /// The first day the scheme covers: gratuity counts the service before it (DEWS: 1 February 2020 at the earliest).
+    pub from: String,
+    /// The savings scheme values the gratuity of the service before it on the basic wage at enrolment (Cabinet
+    /// Resolution 96/2023 Art. 5(3)); DEWS on the last basic wage (DIFC Employment Law Art. 66), so none is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic: Option<Decimal>,
+}
+
+impl Eos {
+    pub(super) fn check(&self, joining: Option<Date>, e: &mut Errors) {
+        if !SCHEMES.contains(&self.scheme.as_str()) {
+            e.add("eos.scheme", "invalid");
+        }
+        match v::parse_date(&self.from) {
+            None => e.add("eos.from", if self.from.is_empty() { "required" } else { "invalid_date" }),
+            Some(f) if self.scheme == "savings" && self.basic.is_none() && joining.is_some_and(|j| j < f) => {
+                e.add("eos.basic", "required")
+            }
+            _ => {}
+        }
+        if let Some(b) = self.basic {
+            e.decimal("eos.basic", b, Decimal::new(1, 2), Decimal::from(10_000_000), 2);
+        }
+    }
+
+    pub fn from(&self) -> Date {
+        v::parse_date(&self.from).expect("validated scheme")
+    }
+}
+
+/// A contractual air ticket: `amount` every `every_months` months (the Labour Law owes only the ticket home at the
+/// end of the service, Art. 13(12)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct AirTicket {
+    pub amount: Decimal,
+    pub every_months: u32,
+}
+
+impl AirTicket {
+    pub(super) fn check(&self, e: &mut Errors) {
+        e.decimal("air_ticket.amount", self.amount, Decimal::new(1, 2), Decimal::from(1_000_000), 2);
+        if !(1..=60).contains(&self.every_months) {
+            e.add("air_ticket.every_months", "out_of_range");
+        }
+    }
+
+    /// What `days` of a month of `month_days` accrue.
+    pub fn accrual(&self, days: u32, month_days: u32) -> Decimal {
+        round2(self.amount * Decimal::from(days) / Decimal::from(self.every_months * month_days))
+    }
+}
+
+/// Leave encashed with a run: the days, at the wage of the time (basic and fixed allowances / 30, Art. 19(1)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Encashment {
+    pub days: Decimal,
+    pub amount: Decimal,
+}
+
+/// A run line's savings-scheme contribution, with what the gratuity before the scheme is frozen at.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Contribution {
+    pub scheme: String,
+    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic: Option<Decimal>,
+    /// 5.83% or 8.33%, of the basic wage of the line's days in the scheme (`salary`).
+    pub rate: Decimal,
+    pub salary: Decimal,
+    pub amount: Decimal,
+}
+
+/// What a regular run's approval measured: the unused annual leave at the month end (Attendance's balance; none when
+/// the company keeps no leave there) and the leave-salary provision it makes, and the month's air-ticket accrual.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Provision {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave_days: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave: Option<Decimal>,
+    pub ticket: Decimal,
+}
+
+/// A part-time worker's contracted hours as a share of the full-time week (`None`: full time).
+// shortcut: the share of the hours as they are now applies to the whole service (gratuity and leave); keep the hours
+// by period once workers move between full and part time.
+pub fn ratio(hours: Option<Decimal>, full_time: Decimal) -> Option<Decimal> {
+    hours.filter(|h| *h < full_time).map(|h| (h / full_time).round_dp(6))
+}
+
+/// The savings-scheme contribution for the days `start`..`end` of a month (DIFC Employment Law Art. 66; Cabinet
+/// Resolution 96/2023 Art. 6): 5.83% of the basic wage for the first five years of service and 8.33% after, the
+/// service counted from the joining day (Art. 6(2)). Pro rata to the days in the scheme, like pension contributions.
+// shortcut: the rate is read on the month's first day in the scheme, so the month the fifth year ends in pays 5.83%;
+// split the month if a scheme needs the day.
+pub fn contribution(e: &EmployeeData, start: Date, end: Date) -> Option<Contribution> {
+    let s = e.eos.as_ref()?;
+    let from = s.from().max(start);
+    let days = u32::try_from((end - from).whole_days() + 1).ok().filter(|d| *d > 0)?;
+    let month_days = u32::from(super::month_bounds(start).1.day());
+    let five = crate::sales::add_months(v::parse_date(&e.joining_date)?, 60)?;
+    let rate = if from >= five { Decimal::new(833, 2) } else { Decimal::new(583, 2) };
+    let salary = round2(e.basic * Decimal::from(days) / Decimal::from(month_days));
+    Some(Contribution {
+        scheme: s.scheme.clone(),
+        from: s.from.clone(),
+        basic: s.basic,
+        rate,
+        salary,
+        amount: round2(salary * rate / Decimal::ONE_HUNDRED),
+    })
+}
+
+/// What a run needs of each employee beyond the payroll record: the full-time week and who works a temporary contract
+/// of less than a year (People's contract type and end).
+pub(crate) struct Terms {
+    pub full_time: Decimal,
+    pub temporary: HashSet<Uuid>,
+}
+
+impl Default for Terms {
+    fn default() -> Self {
+        Self { full_time: Decimal::from(48), temporary: HashSet::new() }
+    }
+}
+
+impl Terms {
+    pub(super) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        let full_time = super::load_settings(st, ctx).await?.full_time();
+        Ok(Self { full_time, temporary: crate::people::short_temporary(st, ctx).await? })
+    }
+
+    pub(super) fn ratio(&self, e: &EmployeeData) -> Option<Decimal> {
+        ratio(e.hours_per_week, self.full_time)
+    }
+}
+
+/// What the leave-salary (2330) and air-ticket (2340) provisions hold per employee, run after run. An employee is in
+/// a map once an approval measured that provision for them: before that, and for companies that never do, encashed
+/// leave and tickets are costs as they are paid.
+#[derive(Default)]
+pub(super) struct Held {
+    pub leave: HashMap<Uuid, Decimal>,
+    pub days: HashMap<Uuid, Decimal>,
+    pub ticket: HashMap<Uuid, Decimal>,
+}
+
+/// What a run line's extras book to: [leave from 2330, leave as a cost, ticket from 2340, ticket as a cost].
+pub(super) type Paid = [Decimal; 4];
+
+impl Held {
+    /// Encashed leave and a ticket paid with a line: out of the provisions the employee has, else costs.
+    pub fn pay(&mut self, l: &RunLine) -> Paid {
+        let encashed = l.leave_encashment.as_ref().map_or(Decimal::ZERO, |x| x.amount);
+        let measured = l.provision.as_ref();
+        let mut out = [Decimal::ZERO; 4];
+        if self.leave.contains_key(&l.employee_id) || measured.is_some_and(|p| p.leave.is_some()) {
+            *self.leave.entry(l.employee_id).or_default() -= encashed;
+            out[0] = encashed;
+        } else {
+            out[1] = encashed;
+        }
+        if self.ticket.contains_key(&l.employee_id) || measured.is_some_and(|p| !p.ticket.is_zero()) {
+            *self.ticket.entry(l.employee_id).or_default() -= l.air_ticket;
+            out[2] = l.air_ticket;
+        } else {
+            out[3] = l.air_ticket;
+        }
+        out
+    }
+
+    /// The month end: the leave provision becomes what the approval measured, the ticket accrual is added. Returns
+    /// the changes of 2330 and 2340.
+    pub fn measure(&mut self, l: &RunLine) -> (Decimal, Decimal) {
+        let Some(p) = &l.provision else { return (Decimal::ZERO, Decimal::ZERO) };
+        let mut leave = Decimal::ZERO;
+        if let Some(target) = p.leave {
+            leave = target - self.leave.insert(l.employee_id, target).unwrap_or_default();
+            self.days.insert(l.employee_id, p.leave_days.unwrap_or_default());
+        }
+        if !p.ticket.is_zero() {
+            *self.ticket.entry(l.employee_id).or_default() += p.ticket;
+        }
+        (leave, p.ticket)
+    }
+
+    /// A final settlement pays the unused leave and the ticket: what each provision holds for the employee, which is
+    /// then 0 (`None` where no approval measured it: the settlement books as before provisions).
+    pub fn settle(&mut self, employee: Uuid) -> (Option<Decimal>, Option<Decimal>) {
+        self.days.remove(&employee);
+        (self.leave.get_mut(&employee).map(std::mem::take), self.ticket.get_mut(&employee).map(std::mem::take))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn scheme_contributions_follow_the_service() {
+        let mut e = EmployeeData {
+            joining_date: "2018-01-01".into(),
+            basic: d("12000"),
+            eos: Some(Eos { scheme: "dews".into(), from: "2020-02-01".into(), basic: None }),
+            ..Default::default()
+        };
+        // Before the scheme: none; the month the fifth year ends: 5.83%; the month after: 8.33%.
+        assert_eq!(contribution(&e, date!(2020 - 01 - 01), date!(2020 - 01 - 31)), None);
+        let dec = contribution(&e, date!(2022 - 12 - 01), date!(2022 - 12 - 31)).unwrap();
+        assert_eq!((dec.rate, dec.amount), (d("5.83"), d("699.60")));
+        let jan = contribution(&e, date!(2023 - 01 - 01), date!(2023 - 01 - 31)).unwrap();
+        assert_eq!((jan.rate, jan.amount), (d("8.33"), d("999.60")));
+        // A joiner's half month: half the basic wage.
+        e.joining_date = "2026-11-16".into();
+        let half = contribution(&e, date!(2026 - 11 - 16), date!(2026 - 11 - 30)).unwrap();
+        assert_eq!((half.salary, half.amount), (d("6000.00"), d("349.80")));
+    }
+
+    #[test]
+    fn part_time_ratio_and_ticket_accrual() {
+        assert_eq!(ratio(Some(d("20")), d("40")), Some(d("0.5")));
+        assert_eq!(ratio(Some(d("40")), d("40")), None, "full time");
+        assert_eq!(ratio(None, d("48")), None);
+        let t = AirTicket { amount: d("2400"), every_months: 12 };
+        assert_eq!((t.accrual(30, 30), t.accrual(15, 30)), (d("200.00"), d("100.00")));
+    }
+}
