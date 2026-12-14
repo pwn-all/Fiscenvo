@@ -44,6 +44,9 @@ pub mod acct {
     pub const MARKETPLACE: &str = "1160";
     pub const INVENTORY: &str = "1200";
     pub const VAT_INPUT: &str = "1300";
+    /// Input VAT a bill recovered and took back while unpaid (Executive Regulation Art. 54(2), Decree-Law Art. 64(2)):
+    /// recovered again when paid (`input_vat_postings`).
+    pub const VAT_SUSPENDED: &str = "1310";
     pub const PREPAID: &str = "1400";
     /// Money paid to suppliers ahead of their bills (`expenses` category `supplier_advance`).
     pub const SUPPLIER_ADVANCES: &str = "1450";
@@ -176,6 +179,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
 /// here (not in `DEFAULT_ACCOUNTS`), its code at least ten from every other row's (`role_codes_stay_apart`): the ten
 /// codes a role may take are its own, so adding a row never moves another role's account.
 pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
+    (acct::VAT_SUSPENDED, "Input VAT suspended", AccountType::Asset),
     (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
     (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
     (acct::PENSION_PAYABLE, "Pension contributions payable", AccountType::Liability),
@@ -423,10 +427,14 @@ pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::E
         wanted.push((None, d.account.clone(), d.category.as_str()));
     }
     let role = |category: &str| Some(expense_account(category)).filter(|c| ROLE_ACCOUNTS.iter().any(|r| r.0 == *c));
-    if wanted.iter().all(|(_, a, c)| a.is_none() && role(c).is_none()) {
+    if d.due_date.is_none() && wanted.iter().all(|(_, a, c)| a.is_none() && role(c).is_none()) {
         return Ok(());
     }
     let s = settings(st, ctx).await?;
+    // A bill unpaid six months after its due date moves input VAT to the company's 1310 (`input_vat_postings`).
+    if d.due_date.is_some() {
+        role_code_for(&s.accounts, acct::VAT_SUSPENDED)?;
+    }
     let chart = full_chart(st, ctx, &s).await?;
     let mut e = Errors::default();
     for (i, account, category) in &wanted {
@@ -1082,6 +1090,39 @@ fn cash_bill(
     out
 }
 
+/// The source of `input_vat_postings`: entries of the period they are dated in, like the partial exemption's, not of
+/// the purchase's own return (`filings::vat_accounts`).
+pub const INPUT_VAT: &str = "input_vat";
+
+/// A bill's input VAT changes after its tax point (`StoredExpense::input_vat_changes`), accrual basis only: VAT taken
+/// back while unpaid moves from 1300 to the company's `suspended` account (1310) and back when paid; VAT the cash limit
+/// takes or gives back moves between its cost (its first line's account) and 1300. On the cash basis the books hold a
+/// bill's input VAT only as it is paid, so these book nothing there (the return lists them as entered).
+pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
+    let d = &e.data;
+    // A capital purchase's too: the register keeps the cost of its tax point (`expense_asset`), so 1500 stays equal to
+    // it and a disposal clears it.
+    let cost = d.parts().first().map_or_else(|| d.cost_account(), |p| p.cost_account());
+    let reference = d.document_number.clone().unwrap_or_default();
+    e.input_vat_changes()
+        .into_iter()
+        .map(|c| {
+            let memo = match c.reason {
+                "unpaid" => "Input VAT taken back: unpaid six months after the due date",
+                "bad_debt" => "Input VAT taken back: the supplier wrote the bill off",
+                "paid" => "Input VAT recovered again: bill paid",
+                _ => "Input VAT and the cash payment limit",
+            };
+            let lines = vec![
+                signed(suspended, c.suspended),
+                signed(&cost, -c.cost),
+                signed(acct::VAT_INPUT, c.cost - c.suspended),
+            ];
+            entry(c.date, INPUT_VAT, e.id, &reference, &format!("{memo}: {}", d.supplier_name), lines)
+        })
+        .collect()
+}
+
 /// Corporate Tax tags of an expense, for the P&L tax summary.
 #[derive(Clone, Debug)]
 pub struct ExpenseTax {
@@ -1735,8 +1776,16 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
 /// Every posting on `basis`, sorted by date.
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
-    out.extend(src.expenses.iter().flat_map(|e| expense_postings(e, basis)));
-    out.extend(src.reversed.iter().flat_map(|e| with_reversal(expense_postings(e, basis))));
+    let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
+    let with_vat = |e: &StoredExpense| {
+        let mut p = expense_postings(e, basis);
+        if basis == Basis::Accrual {
+            p.extend(input_vat_postings(e, &suspended));
+        }
+        p
+    };
+    out.extend(src.expenses.iter().flat_map(with_vat));
+    out.extend(src.reversed.iter().flat_map(|e| with_reversal(with_vat(e))));
     let register = assets(&src.assets, &src.expenses);
     out.extend(register.iter().flat_map(|a| asset_postings(a, basis)));
     let reversed = reversed_assets(&src.assets, &src.reversed);
@@ -3303,6 +3352,7 @@ mod tests {
             gtin: None,
             project_id: None,
             asset_id: None,
+            would_be_taxable: false,
             purchase_price: None,
             order_line: None,
             deposit_id: None,

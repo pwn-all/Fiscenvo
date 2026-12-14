@@ -86,6 +86,10 @@ pub struct Receipt {
     /// Category `employee_benefits`: the exception that lets the company recover its VAT (`expenses::EmployeeBenefit`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub employee_benefit: Option<expenses::EmployeeBenefit>,
+    /// The employee paid the merchant in cash (banknotes, coins or any means a licensed financial institution cannot
+    /// verify): it counts for the cash limit of input tax (`expenses::CASH_LIMIT`; MD 256/2026).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paid_in_cash: bool,
 }
 
 impl Default for Receipt {
@@ -106,6 +110,7 @@ impl Default for Receipt {
             project_id: None,
             notes: None,
             employee_benefit: None,
+            paid_in_cash: false,
         }
     }
 }
@@ -230,6 +235,7 @@ impl Receipt {
             recoverable_percent: if self.recoverable(registered) { Decimal::ONE_HUNDRED } else { Decimal::ZERO },
             notes: Some(format!("Expense claim {number} by {claimant}")),
             payment_method: Some("employee".into()),
+            paid_in_cash: self.paid_in_cash,
             project_id: self.project_id,
             employee_benefit: self.employee_benefit.clone().filter(|_| self.category == "employee_benefits"),
             ..Default::default()

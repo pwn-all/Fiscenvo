@@ -117,6 +117,14 @@ reduces input tax in the period it is received (Art. 63(2)), whether the earlier
 takes no `vat_date`. Purchases without `received_on` keep their date: no figure moves. A purchase paid when
 bought is paid on its tax point unless `paid_at` says otherwise.
 
+What a bill recovers changes later ([TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments)): its input tax is
+taken back in the return holding the first day after six months past its due date while it is unpaid (Executive
+Regulation Art. 54(2)), or from the day of its supplier's bad-debt notice (Decree-Law Art. 64(2); *Record the
+supplier's bad-debt notice* under the bill's payments), and recovered again as it is paid. A supply of more than AED
+100,000 (without VAT) paid, or to be paid, in cash from 1 January 2027 recovers none ([Cash
+payments](TAX-FILING.md#cash-payments)): payment method *Cash*, a bill's payments in cash, or *How will it be paid?*
+(`intended_payment_method`) *Cash* on a bill. The bill's payments list these changes with their days (`input_vat_changes`).
+
 ## Bills and payments
 
 A purchase is either **paid when bought** (cash, card, an employee or a marketplace paid it; or by bank on its

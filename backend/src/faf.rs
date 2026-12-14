@@ -719,7 +719,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         json!({ "listed": round2(rc_vat), "return": round2(return_rc), "ok": round2(rc_vat) == round2(return_rc) });
     let ids = snap.invoices.iter().map(|s| s.id).chain(snap.expenses.iter().map(|e| e.id)).collect();
     let corrections: Vec<filings::Correction> = snap.corrections.iter().map(|(_, c)| c.clone()).collect();
-    let entered = filings::entered(&snap.figures, &corrections);
+    let entered = filings::entered(&snap.figures, &corrections, ledger::settings(st, ctx).await?.basis);
     let vat_accounts = filings::vat_accounts((&accrual, &postings), (from, to), &ids, &snap.figures, entered);
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();

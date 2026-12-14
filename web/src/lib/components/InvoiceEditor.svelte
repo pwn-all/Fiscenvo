@@ -325,6 +325,7 @@
 	}
 
 	function onCategory(line: Line) {
+		if (line.tax_category !== 'O') line.would_be_taxable = undefined;
 		if (line.tax_category !== 'E') line.exemption_code = undefined;
 		else line.exemption_code ??= 'DL8.46.1';
 		if (line.tax_category !== 'AE') {
@@ -755,6 +756,12 @@
 									</select>
 								</div>
 							{/if}
+							{#if line.tax_category === 'O' && !selfBilled}
+								<div class="field full stack tight">
+									<label class="check"><input type="checkbox" bind:checked={line.would_be_taxable} /><span>{t('line.would_be_taxable')}</span></label>
+									<span class="hint">{t('line.would_be_taxable_hint')}</span>
+								</div>
+							{/if}
 							{#if line.tax_category === 'AE'}
 								<div class="field wide">
 									<label for="l{i}-rc">{t('line.rc_goods_type')}</label>
@@ -974,10 +981,11 @@
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 	.line-grid .desc,
-	.line-grid .wide {
+	.line-grid .wide,
+	.line-grid .full {
 		grid-column: 1 / -1;
 	}
-	.line-grid label {
+	.line-grid label:not(.check) {
 		font-size: 0.75rem;
 		color: var(--muted);
 		font-weight: 550;

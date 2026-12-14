@@ -742,7 +742,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let supplier = post!(
         "suppliers",
         json!({ "name": format!("{m} Gulf Paper"), "trn": "100222333444003", "email": "ap@gulfpaper.ae",
-                "iban": "AE58 0260 0010 1533 3439 201", "bic": "ebiLAEAD",
+                "iban": "AE58 0260 0010 1533 3439 201", "bic": "ebiLAEAD", "einvoicing_since": "2027-07-01",
                 "address": { "street": format!("{m} Al Quoz"), "city": "Dubai", "emirate": "DXB", "country": "AE" },
                 "offices": [{ "label": format!("{m} Jebel Ali"), "address": { "street": "JAFZA", "city": "Dubai", "emirate": "DXB", "country": "AE" } }],
                 "licence": { "number": "CN-1", "activities": format!("{m} paper") },
@@ -762,7 +762,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         "expenses",
         json!({ "date": "2026-11-20", "supplier_name": format!("{m} DEWA"), "document_number": "DW-1",
                 "description": format!("{m} electricity"), "category": "utilities", "currency": "AED", "net_amount": "1000",
-                "vat_amount": "50", "treatment": "standard", "due_date": "2026-12-20" })
+                "vat_amount": "50", "treatment": "standard", "due_date": "2026-12-20", "intended_payment_method": "cheque" })
     );
     let exp = id_of(&expense);
     ids.insert("expenses/".into(), exp.clone());
@@ -772,6 +772,8 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "date": "2026-11-25", "amount": "100", "reference": format!("{m} cheque 17") })
     );
     ids.insert("expenses/{id}/payments/".into(), paid_bill["payments"][0]["id"].as_str().unwrap().to_string());
+    // The supplier wrote the rest off (B040, Decree-Law Art. 64(2)).
+    post!(format!("expenses/{exp}/bad-debt-notice"), json!({ "date": "2027-06-01", "amount": "100" }));
     let po = post!(
         "purchase-orders",
         json!({ "supplier": { "name": format!("{m} Gulf Office Supplies LLC"), "trn": "100222333444003", "email": "po@gulf.ae" },

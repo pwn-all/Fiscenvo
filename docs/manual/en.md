@@ -1022,6 +1022,26 @@ from the document's date or from the end of its month. A bill to pay later is th
 invoice on the customer's (else the company's). Details:
 [SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
 
+**Bills left unpaid.** A bill still unpaid six months after its due date gives back its input VAT in the VAT return
+holding the first day after those six months, and recovers it in the return of the day it is paid (Executive
+Regulation Art. 54(2)). When a supplier tells you it wrote a bill off as a bad debt, open the bill and, under
+**Payments → Input VAT**, choose **Record the supplier's bad-debt notice** with the notice's date and the amount
+written off: its input VAT is taken back in that return and recovered when you pay (Decree-Law Art. 64(2)). The
+bill lists each change with its day. Fiscenvo does all of this from the bill's due date and payments, so keep them
+up to date ([TAX-FILING.md](../TAX-FILING.md#unpaid-bills-and-cash-payments)).
+
+**Cash payments.** From 1 January 2027 a supply of more than AED 100,000 (without VAT) paid, or to be paid, in cash
+recovers no input VAT, and cash supplies are limited to AED 1,000,000 in twelve months (Ministerial Decision
+256/2026). Choose **Cash** as the payment method, **How will it be paid? → Cash** on a bill you will pay in cash, or
+**Paid in cash** on an employee's receipt; the purchase then says when its VAT is not recoverable. **Tax → Cash
+payments** lists the purchases of any dates with how each was paid (bank lines, payment batches, cash), the twelve
+months' cash total against AED 1,000,000, and downloads as CSV, XLSX or PDF for the FTA
+([TAX-FILING.md](../TAX-FILING.md#cash-payments)).
+
+**Suppliers on e-invoicing.** On a supplier's page, **Sends e-invoices from** is the day it issues e-invoices. The VAT
+return then lists its purchases typed in instead of converted from the e-invoice received: input VAT needs the
+e-invoice ([TAX-FILING.md](../TAX-FILING.md#evidence-of-input-tax)).
+
 ### 5.9 Credit cards
 
 Under **Bank**, add an account and choose **Credit card**. A card is a liability: what you buy on it is owed
@@ -1104,7 +1124,8 @@ credit note takes its invoice's emirate. The emirate is fixed when the invoice i
 You can enter adjustments while the return is **Open** or **In review**:
 
 - boxes 1a to 1g: negative amounts only (for example bad debt relief);
-- boxes 9 and 10: any sign.
+- boxes 9 and 10: any sign. Fiscenvo adds what unpaid bills and cash payments change on top of yours (5.8), and
+  shows it under the box.
 
 Totals are always calculated. Write the reason in **Notes for the team**.
 
@@ -1168,6 +1189,10 @@ Fiscenvo checks the period's data and lists what it finds:
 | Income booked by manual journals | Each journal crediting an income account in the period is listed: a standard-rated sale needs a tax invoice. |
 | Box 6 differs from customs | Check your imports against the customs declarations and enter the difference in box 7. |
 | Corrections that need a voluntary disclosure, or found late | See **Corrections of earlier returns** (6.3). |
+| Bills whose input VAT this return takes back or recovers | Information: unpaid six months after their due date, written off by the supplier, paid later or paid in cash above the limit (5.8). The amounts are in box 9's and 10's adjustment columns and in **Unpaid bills and cash payments**. |
+| Input VAT not recovered: paid in cash above AED 100,000 | Check how the purchase was paid; if it was paid by bank, record that payment (5.8). |
+| Cash supplies of 12 months above AED 1,000,000, paid partly in cash, or cash purchases that look split | Ask your adviser: the law does not say how these count, so Fiscenvo recovers the VAT and warns. Above AED 1,000,000 the return can be approved only once **Cash supplies over AED 1,000,000 in 12 months reviewed** is confirmed in the team checklist, with the adviser's decision as the note. |
+| Input VAT without the tax invoice on file, typed in instead of the e-invoice received, or a reverse charge or import without its documents | Attach the supplier's invoice (and the customs declaration number for imports), or convert the e-invoice received. |
 
 ### 6.5 Review and approval
 
@@ -1254,6 +1279,11 @@ services), only the VAT on costs for your taxable supplies is recoverable.
    the calculation in the **Partial exemption** card.
 4. In the first return of each tax year, Fiscenvo recalculates the past year as a whole and puts the difference in
    **box 9, adjustment column**. Your own box 9 adjustment is added to it.
+
+From tax years starting after 1 October 2027 the percentage divides taxable supplies by all supplies. A sale made
+outside the UAE that would be taxable if made here counts as taxable: on its **Out of scope** invoice line, tick
+**Supply made outside the UAE that would be taxable here** (Decree-Law Art. 54(1)(b)). Other out-of-scope sales count
+for nothing.
 
 **Tax years that end early.** Your tax year follows your VAT periods. If you deregister, join or leave a tax group,
 transfer your business, or the FTA sets another year end, open the same settings, go to the step **Tax years** and

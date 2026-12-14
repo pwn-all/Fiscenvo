@@ -239,6 +239,8 @@ export type Line = {
 	project_id?: string | null;
 	/** The fixed asset this line sells: its net is the disposal's proceeds (docs/LEDGER.md "Selling a fixed asset"). */
 	asset_id?: string | null;
+	/** An out-of-scope line for a supply made abroad that would be taxable in the UAE (recovery percentage from 2028). */
+	would_be_taxable?: boolean;
 	/** Profit margin scheme: what one unit cost to buy. */
 	purchase_price?: string;
 	/** The sales order line (or standalone delivery note line) this line bills: goods billed this way left stock with their delivery note. */
@@ -649,8 +651,20 @@ export type ExpenseInput = {
 	/** The supplier's office it was dealt with (its label; empty: the registered address); the server copies the
 	 * address from the supplier's profile. */
 	supplier_office?: { label: string; address?: Address } | null;
+	/** A bill's intended means of payment: "cash" counts what it owes for the cash limit of input VAT (MD 256/2026). */
+	intended_payment_method?: 'bank_transfer' | 'cheque' | 'cash' | 'card' | null;
+	/** Paid by an employee in cash (payment method "employee"). */
+	paid_in_cash?: boolean;
 };
+/** A change of a bill's input VAT after its tax point, in box 9 or 10's adjustment column of the return of `date`
+ * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */
+export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash'; box9: string; box10: string };
 export type Expense = ExpenseInput & {
+	/** The cash limit took its input VAT at its tax point (Executive Regulation Art. 54(3)). */
+	cash_blocked?: boolean;
+	input_vat_changes?: InputVatChange[];
+	/** A supplier's notice that it wrote the bill off as a bad debt (Decree-Law Art. 64(2)). */
+	bad_debt_notice?: { date: string; amount: string } | null;
 	payments?: BillPayment[];
 	/** A bill's (or an advance's) amount still open, in its currency. */
 	open_balance?: string;
@@ -768,7 +782,8 @@ export type FilingSummary = {
 export type FilingNotice = { code: string; date: string };
 export type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise?: FilingSummary[]; notices: FilingNotice[] };
 
-export type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string };
+/** `reason`: an item a data check adds (the adviser's decision), confirmed with the reason as its note. */
+export type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string; reason?: boolean };
 export type AiFinding = { severity: 'info' | 'warning' | 'error'; title: string; detail: string };
 export const VAT_BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14'] as const;
 export type VatBoxId = (typeof VAT_BOXES)[number];
@@ -823,6 +838,9 @@ export type Filing = {
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 		/** Partial exemption: only for a company that apportions input tax. */
 		recovery?: VatRecovery;
+		/** Bills whose input VAT changed after their tax point on a day of the period (in boxes 9 and 10's adjustment
+		 * columns), and the input VAT the cash limit took from the period's purchases. */
+		input_vat?: { box9: string; box10: string; changes: (InputVatChange & { expense_id: string })[]; cash_blocked_vat: string };
 		/** Box 6 shows customs' figure: the imports recorded here, and box 7 proposed as the difference. */
 		recorded_6?: BoxFigure;
 		box7_proposed?: BoxFigure;

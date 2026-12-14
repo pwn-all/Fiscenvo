@@ -28,11 +28,12 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions payable, 4150 Interest
-income, 6305 Employer pension contributions, 6320 Staff benefits and 7150 Interest expense (`ledger::ROLE_ACCOUNTS`)
-are kept for a role: supplier advances and the `employee_benefits` category ([PURCHASING.md](PURCHASING.md)),
-pensions and employee loans ([PAYROLL.md](PAYROLL.md)), and interest, where journals and bank lines book it and
-Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions
+payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits and 7150 Interest expense
+(`ledger::ROLE_ACCOUNTS`) are kept for a role: input VAT of bills unpaid six months after their due date or written off
+by their supplier ([below](#input-vat-of-unpaid-bills)), supplier advances and the `employee_benefits` category
+([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)), and interest, where journals
+and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
 that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
@@ -42,7 +43,20 @@ their codes under the same lock as `POST /ledger/accounts`, so a company's role 
 check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
 to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
-pensions or instalments, a staff-benefits line without an account of its own).
+pensions or instalments, a staff-benefits line without an account of its own, a bill to pay later or a supplier's
+bad-debt notice).
+
+### Input VAT of unpaid bills
+
+A bill whose input VAT changes after its tax point (`StoredExpense::input_vat_changes`, [TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments))
+books each change on its day, accrual basis, source `input_vat`: VAT taken back while the bill is unpaid six months
+after its due date, or after the supplier's write-off notice, moves from 1300 to 1310 Input VAT suspended (the company's
+code of it), and back as the bill is paid; VAT the cash limit takes from a supply after its tax point, or gives back to
+it, moves between 1300 and the purchase's cost (its first line's account; for a capital purchase its expense account,
+since the fixed asset register keeps the cost of the tax point and 1500 stays equal to it). The entries are derived from
+the bill's payments every time, like all others: recording, changing or removing a payment or a notice moves them, and
+is refused when one dated in a closed period would change (`409 period_locked`). On the cash basis a bill's input VAT
+reaches 1300 only as it is paid, so nothing is booked there and the return lists the changes as entered.
 
 **Adding a default account** is one row in `ROLE_ACCOUNTS` (reserved code, name, type) and nothing else: its code at
 least ten from every other row's (the unit test `role_codes_stay_apart` checks it), so its ten codes are its own and

@@ -225,6 +225,15 @@ due on its supplier's terms, else on its date; an invoice is due on its customer
 (Settings → payment terms), also when a recurring schedule sets no days of its own. End of month + 30 days on 10
 January is 2 March. Documents keep the due dates they were saved with.
 
+### E-invoicing
+
+**Sends e-invoices from** (`einvoicing_since`): the day the supplier issues its tax invoices as e-invoices (VAT
+Decree-Law Art. 65(5)). The VAT return lists purchases from it dated from that day that came in no other way (typed
+in, not converted from a received e-invoice nor booked by a self-billed invoice): input tax needs the tax invoice in
+e-invoice form once one is required (Art. 55(1)(c); check `expense_without_einvoice`, [TAX-FILING.md](TAX-FILING.md#evidence-of-input-tax)).
+Left empty, the first of the supplier's e-invoices converted here tells, else 1 July 2027, when every business is on
+the system. A date later than that silences a supplier the Minister excludes.
+
 ### A batch, step by step
 
 1. **Account**: the bank account to pay from (not a credit card; it needs its IBAN, and its BIC if the bank
@@ -325,7 +334,7 @@ or name to a profile with them: admin):
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
-| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month } }` | `201` profile, or `200` the existing profile of that supplier. `422 payment_terms.days: out_of_range` (over 365) |
+| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month }, einvoicing_since? }` | `201` profile, or `200` the existing profile of that supplier. `422 payment_terms.days: out_of_range` (over 365), `einvoicing_since: invalid_date` |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |

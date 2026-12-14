@@ -1100,6 +1100,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(areasOf(`${c}/projects/x`), ['projects', 'sales', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
+	assert.deepEqual(areasOf(`${c}/reports/cash`), ['tax', 'purchases']);
 	assert.deepEqual(areasOf(`${c}/suppliers/x`), ['purchases']);
 	assert.deepEqual(areasOf(`${c}/supplier-payments/x`), ['purchases', 'bank'], 'batches pay from a bank account');
 	assert.deepEqual(areasOf(`${c}/settings`), []);

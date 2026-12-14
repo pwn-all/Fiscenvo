@@ -26,6 +26,8 @@ export type Supplier = {
 	expected_annual_aed?: string | null;
 	/** In the list: its checks and what its purchases need (`verification::states`). */
 	verification?: VerificationState;
+	/** The day it issues tax invoices as e-invoices; absent: its first e-invoice received tells, else 1 July 2027. */
+	einvoicing_since?: string | null;
 	updated_at?: string;
 };
 

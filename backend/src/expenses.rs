@@ -103,6 +103,36 @@ pub const MONEY_METHODS: [&str; 4] = ["bank_transfer", "cheque", "cash", "card"]
 /// Payment methods that settle a purchase when it is made (not a bill to pay later).
 const PAID_WHEN_BOUGHT: [&str; 5] = ["cash", "card", "credit_card", "employee", "marketplace"];
 const FILE_MAX: usize = 5 * 1024 * 1024;
+/// Executive Regulation Art. 54(3) (added by Cabinet Decision 149/2026), Ministerial Decision 256/2026 Art. 3(1): no
+/// input tax on a supply whose value is above this when its consideration is paid, or intended to be paid, in cash.
+/// The value is the consideration less the tax (Decree-Law Art. 34(1)): AED 100,000.00 is recovered, 100,000.01 not.
+pub const CASH_LIMIT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+/// MD 256/2026 Art. 3(2): the supplies paid, or intended to be paid, in cash in any 12 consecutive months.
+pub const CASH_LIMIT_YEAR: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
+
+/// MD 256/2026 Art. 5: the cash limit applies to supplies dated (date of supply) from this day.
+pub fn cash_rule_from() -> Date {
+    Date::from_calendar_date(2027, time::Month::January, 1).expect("valid date")
+}
+
+/// `d` plus `n` calendar months (`n` may be negative), on the month's last day when it is shorter (31 August plus six
+/// months is 28 or 29 February).
+pub fn add_months(d: Date, n: i32) -> Date {
+    let index = d.year() * 12 + d.month() as i32 - 1 + n;
+    let month = time::Month::try_from((index.rem_euclid(12) + 1) as u8).expect("1..=12");
+    let year = index.div_euclid(12);
+    Date::from_calendar_date(year, month, d.day().min(month.length(year))).expect("valid date")
+}
+
+/// The day whose VAT return reduces the input tax of a bill still unpaid six months after its agreed payment date
+/// `due` (Executive Regulation Art. 54(2)): "the VAT Return of the tax period following the expiry of the six-month
+/// period" (FTA public clarification VATP017). Read as the period holding the first day after the six months, as the
+/// FTA's examples do: due 31 January, the six months end on 31 July and the reduction is in the return holding 1 August
+/// (Q3 for calendar quarters), not in the first period that starts after the expiry (Q4). It is the earlier reading,
+/// and the two differ only when the six months end inside a period.
+pub fn unpaid_reduced_on(due: Date) -> Date {
+    add_months(due, 6).next_day().expect("valid date")
+}
 
 /// One line of a purchase document (docs/PURCHASING.md "Lines"): its own amounts, VAT treatment, account and
 /// Corporate Tax tag. Negative amounts deduct (an advance invoiced earlier) while the document stays positive.
@@ -249,6 +279,43 @@ impl BillPayment {
             }),
         }
     }
+
+    /// Money paid in cash (MD 256/2026 Art. 4(1)): by the method cash or out of the cash account.
+    fn in_cash(&self) -> bool {
+        self.method == "cash" || self.ledger_account() == Some(crate::ledger::acct::CASH)
+    }
+}
+
+/// A supplier's notice that it wrote off what a bill still owes as a bad debt (Decree-Law Art. 64(1)(d)): the input
+/// tax on it is reduced in the return of `date` and recovered again as the bill is paid (Art. 64(2)-(3)).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BadDebtNotice {
+    pub date: String,
+    /// The consideration written off, VAT included, in the bill's currency.
+    pub amount: Decimal,
+}
+
+/// A change of the input tax a bill recovers after its tax point (`StoredExpense::input_vat_changes`), reported in the
+/// adjustment column of box 9 or 10 of the return holding `date`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct InputVatChange {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    /// "unpaid": six months after the due date (Executive Regulation Art. 54(2)); "bad_debt": the supplier's write-off
+    /// notice (Decree-Law Art. 64(2)); "paid": paid afterwards, recovered again; "cash": paid in cash above the limit
+    /// after the tax point, or paid another way when the cash limit had taken it (Art. 54(3)).
+    pub reason: &'static str,
+    /// Input tax added (negative: taken back) in boxes 9 and 10.
+    pub box9: Decimal,
+    pub box10: Decimal,
+    /// What moves into 1310 Input VAT suspended (negative: back out of it) and out of the purchase's cost into 1300
+    /// (negative: into its cost): `box9 + box10 = cost - suspended`.
+    pub suspended: Decimal,
+    pub cost: Decimal,
+}
+
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -361,6 +428,20 @@ pub struct ExpenseData {
     /// `verification::put_supply_check` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supply_check: Option<crate::verification::SupplyCheck>,
+    /// A bill's intended means of payment (`MONEY_METHODS`): "cash" counts what is still owed as paid in cash for the
+    /// cash limit (`CASH_LIMIT`; MD 256/2026 Art. 3: "paid, or intended to be paid, in cash").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intended_payment_method: Option<String>,
+    /// Paid by an employee (`payment_method` "employee", an expense claim) in cash: banknotes, coins or any means a
+    /// licensed financial institution cannot verify (MD 256/2026 Art. 4(1)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paid_in_cash: bool,
+    /// The supplier's bad-debt notice (set by the server only, `record_notice`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bad_debt_notice: Option<BadDebtNotice>,
+    /// A line as `parts` splits a document: the document's cash limit is in its recoverable share already.
+    #[serde(skip)]
+    pub(crate) part: bool,
 }
 
 impl Default for ExpenseData {
@@ -413,6 +494,10 @@ impl Default for ExpenseData {
             payments: None,
             supplier_office: None,
             supply_check: None,
+            intended_payment_method: None,
+            paid_in_cash: false,
+            bad_debt_notice: None,
+            part: false,
         }
     }
 }
@@ -449,12 +534,24 @@ impl ExpenseData {
     }
 
     /// The purchase line by line, each as a one-line purchase: the header with the line's amounts, tax, account and
-    /// tags. VAT boxes, the ledger, Corporate Tax and the FAF read these. Without lines, the purchase itself.
+    /// tags. VAT boxes, the ledger, Corporate Tax and the FAF read these. Without lines, the purchase itself. A document
+    /// the cash limit takes (`cash_blocked`) recovers nothing on any line.
     pub fn parts(&self) -> Vec<ExpenseData> {
-        if self.lines.is_empty() {
-            return vec![self.clone()];
+        let mut parts = self.split();
+        if self.cash_blocked() {
+            for p in &mut parts {
+                p.recoverable_percent = Decimal::ZERO;
+            }
         }
-        let head = ExpenseData { lines: Vec::new(), payments: None, ..self.clone() };
+        parts
+    }
+
+    /// `parts` before the cash limit.
+    fn split(&self) -> Vec<ExpenseData> {
+        if self.lines.is_empty() {
+            return vec![ExpenseData { part: true, ..self.clone() }];
+        }
+        let head = ExpenseData { lines: Vec::new(), payments: None, part: true, ..self.clone() };
         self.lines
             .iter()
             .map(|l| ExpenseData {
@@ -482,11 +579,93 @@ impl ExpenseData {
             return self.parts().iter().map(ExpenseData::claimable_vat_aed).sum();
         }
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+        let percent = if self.cash_blocked() { Decimal::ZERO } else { self.recoverable_percent };
         if self.claims_vat() {
-            round2(sign * round2(self.vat_amount * self.fx()) * self.recoverable_percent / Decimal::ONE_HUNDRED)
+            round2(sign * round2(self.vat_amount * self.fx()) * percent / Decimal::ONE_HUNDRED)
         } else {
             round2(Decimal::ZERO)
         }
+    }
+
+    /// The VAT-exclusive value of the document in AED (Decree-Law Art. 34(1): the consideration less the tax).
+    fn value_aed(&self) -> Decimal {
+        let fx = self.fx();
+        if self.lines.is_empty() {
+            round2(self.net_amount * fx)
+        } else {
+            self.lines.iter().map(|l| round2(l.net_amount * fx)).sum()
+        }
+    }
+
+    /// The share of the consideration paid, or intended to be paid, in cash (MD 256/2026 Art. 3-4) by the end of `day`
+    /// (`None`: whatever is recorded): a purchase paid when bought in cash, or by an employee in cash, is cash
+    /// throughout; a bill, its payments in cash and, when it is to be paid in cash, what is still owed.
+    fn cash_share(&self, day: Option<Date>) -> Decimal {
+        if self.due_date.is_none() {
+            let cash = match self.payment_method.as_deref() {
+                Some("cash") => true,
+                Some("employee") => self.paid_in_cash,
+                _ => false,
+            };
+            return if cash { Decimal::ONE } else { Decimal::ZERO };
+        }
+        let by = |p: &&BillPayment| day.is_none_or(|d| v::parse_date(&p.date).is_some_and(|x| x <= d));
+        let intended = self.intended_payment_method.as_deref() == Some("cash");
+        // Most bills have nothing in cash: `parts` asks this of every document, so skip adding up what it asks.
+        if !intended && !self.paid().iter().filter(by).any(BillPayment::in_cash) {
+            return Decimal::ZERO;
+        }
+        let total = self.gross();
+        if total <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        let paid: Decimal = self.paid().iter().filter(by).map(|p| p.amount).sum();
+        let cash: Decimal = self.paid().iter().filter(by).filter(|p| p.in_cash()).map(|p| p.amount).sum();
+        let open = if intended { (total - paid).max(Decimal::ZERO) } else { Decimal::ZERO };
+        ((cash + open) / total).min(Decimal::ONE)
+    }
+
+    /// The part of the supply's value paid, or intended to be paid, in cash by the end of `day` (`None`: whatever is
+    /// recorded), in AED: the whole value, or for a supply paid partly in cash, its share (value × cash paid ÷ the
+    /// consideration; the app's reading pending FTA guidance). Zero for a supply dated before the rule (MD 256/2026
+    /// Art. 5) and for a supplier credit note.
+    // shortcut: a credit note never takes the limit; one for a supply the limit took recovers nothing only when its
+    // recoverable share is set to 0 by hand.
+    pub fn cash_value_aed(&self, day: Option<Date>) -> Decimal {
+        if self.credit_note || v::parse_date(&self.date).is_none_or(|d| d < cash_rule_from()) {
+            return Decimal::ZERO;
+        }
+        round2(self.value_aed() * self.cash_share(day))
+    }
+
+    /// The cash limit takes the input tax of this supply (Executive Regulation Art. 54(3); MD 256/2026 Art. 3(1)): its
+    /// value paid, or to be paid, in cash as at its tax point is above `CASH_LIMIT`. Later payments change it in the
+    /// return of their day (`StoredExpense::input_vat_changes`), never the tax point's.
+    pub fn cash_blocked(&self) -> bool {
+        !self.part && self.tax_point().is_some_and(|tp| self.cash_value_aed(Some(tp)) > CASH_LIMIT)
+    }
+
+    /// Some line claims input tax, the cash limit aside.
+    pub fn claims_input_tax(&self) -> bool {
+        self.split().iter().any(|p| !p.claimable_vat_aed().is_zero())
+    }
+
+    /// The input tax the cash limit took at the tax point: what it would recover without it.
+    pub fn cash_blocked_vat(&self) -> Decimal {
+        if !self.cash_blocked() {
+            return Decimal::ZERO;
+        }
+        self.split().iter().map(ExpenseData::claimable_vat_aed).sum()
+    }
+
+    /// Paid partly in cash, the value above `CASH_LIMIT` and the part paid in cash not: the app recovers the input tax
+    /// (the cash share counts), and the adviser decides (`cash_part_paid`).
+    pub fn cash_part_paid(&self) -> bool {
+        let cash = self.cash_value_aed(None);
+        cash > Decimal::ZERO
+            && cash <= CASH_LIMIT
+            && self.value_aed() > CASH_LIMIT
+            && !self.claimable_vat_aed().is_zero()
     }
 
     /// The document's totals: its lines' added up, each line rounded in AED as the VAT return reports it.
@@ -527,7 +706,7 @@ impl ExpenseData {
     /// What the document asks to be paid, in its currency (positive on a credit note too): `totals().total_aed`
     /// before conversion.
     pub fn gross(&self) -> Decimal {
-        self.parts()
+        self.split()
             .iter()
             .map(|p| {
                 let vat = if p.self_assessed() || !p.claims_vat() { Decimal::ZERO } else { p.vat_amount };
@@ -614,6 +793,8 @@ impl ExpenseData {
         }
         if self.due_date.is_some() {
             self.paid_at = None;
+        } else {
+            self.intended_payment_method = None; // paid when bought: `payment_method` says how
         }
     }
 
@@ -630,6 +811,7 @@ impl ExpenseData {
         if !self.credit_note && !self.debit_note {
             self.original_document = None;
         }
+        self.paid_in_cash &= self.payment_method.as_deref() == Some("employee");
         let point = self.tax_point();
         let days = self.service_period().map(|(s, e)| (e - s).whole_days() + 1);
         // A single line is the header itself: stored as every one-line purchase is.
@@ -680,6 +862,7 @@ impl ExpenseData {
             &mut self.received_on,
             &mut self.vat_date,
             &mut self.due_date,
+            &mut self.intended_payment_method,
         ] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
         }
@@ -696,16 +879,18 @@ impl ExpenseData {
     /// The purchase as posted, which "corrections by adjusting entries only" keeps (docs/LEDGER.md "Corrections by
     /// adjusting entries"): everything but what never reaches the books or the VAT return (notes, project, custom
     /// fields, the Corporate Tax tags), the payment (paid date, method and bank account: the settlement, which bank
-    /// matching and payment batches record as well) and the link to a supplier profile.
+    /// matching and payment batches record as well, but whether the cash limit takes its input tax stays) and the link
+    /// to a supplier profile.
     pub fn posted(&self) -> Value {
         let mut d = ExpenseData { custom_fields: Default::default(), ..self.clone() };
         (d.notes, d.project_id, d.deductibility, d.private_percent, d.connected_person) =
             (None, None, None, Decimal::ZERO, false);
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
         (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
-        // A bill's due date and payments are its settlement too; the benefit record is a tag (its share posts). The
-        // supplier's office and the supply's checks are evidence.
-        (d.due_date, d.payments, d.employee_benefit) = (None, None, None);
+        // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
+        // the benefit record is a tag (its share posts). The supplier's office and the supply's checks are evidence.
+        (d.due_date, d.payments, d.employee_benefit, d.bad_debt_notice) = (None, None, None, None);
+        (d.intended_payment_method, d.paid_in_cash) = (None, false);
         (d.supplier_office, d.supply_check) = (None, None);
         // "1000" and "1000.00" are the same amount.
         for x in [&mut d.net_amount, &mut d.vat_amount, &mut d.recoverable_percent] {
@@ -718,7 +903,10 @@ impl ExpenseData {
             }
         }
         d.exchange_rate = d.exchange_rate.map(|r| r.normalize());
-        serde_json::to_value(d).expect("expense serialises")
+        let mut posted = serde_json::to_value(d).expect("expense serialises");
+        // How it is paid is settlement, except where the cash limit then takes its input tax on its tax point.
+        posted["cash_blocked"] = json!(self.cash_blocked());
+        posted
     }
 
     /// The day a purchase paid when bought was paid: `paid_at`, else the day it entered the books (its date, or the
@@ -821,6 +1009,9 @@ impl ExpenseData {
         if self.payment_method.as_deref().is_some_and(|m| !PAYMENT_METHODS.contains(&m)) {
             e.add("payment_method", "invalid");
         }
+        if self.intended_payment_method.as_deref().is_some_and(|m| !MONEY_METHODS.contains(&m)) {
+            e.add("intended_payment_method", "invalid");
+        }
         e.decimal("private_percent", self.private_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
         let days = |d: Date, x: Date| (x - d).whole_days();
         let received = match (self.received_on.as_deref().map(v::parse_date), date) {
@@ -915,6 +1106,58 @@ impl ExpenseData {
     }
 }
 
+/// Supplies paid, or to be paid, in cash: `(date of supply, supplier, value paid in cash in AED)` of `all`.
+fn cash_supplies(all: &[StoredExpense]) -> Vec<(Date, &ExpenseData, Decimal)> {
+    all.iter()
+        .filter_map(|e| Some((v::parse_date(&e.data.date)?, &e.data, e.data.cash_value_aed(None))))
+        .filter(|(_, _, cash)| *cash > Decimal::ZERO)
+        .collect()
+}
+
+/// MD 256/2026 Art. 3(2): of `of`, the supplies with input tax whose cash value takes the cash supplies of `all` in the
+/// 12 consecutive months ending on their date (from the day after the same date a year before, the supply itself
+/// included) above `CASH_LIMIT_YEAR`. A blocking warning naming them, never a silent disallowance: the decision says
+/// neither how the months are counted nor which supplies lose recovery (the app's reading pending FTA guidance).
+pub fn cash_over_year(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> {
+    let cash = cash_supplies(all);
+    of.iter()
+        .filter(|e| e.data.cash_value_aed(None) > Decimal::ZERO && e.data.claims_input_tax())
+        .filter(|e| {
+            let Some(day) = v::parse_date(&e.data.date) else { return false };
+            let from = add_months(day, -12);
+            cash.iter().filter(|(d, _, _)| from < *d && *d <= day).map(|x| x.2).sum::<Decimal>() > CASH_LIMIT_YEAR
+        })
+        .map(|e| e.id)
+        .collect()
+}
+
+/// MD 256/2026 Art. 4(2) bans splitting a supply, its consideration, invoices or payments to stay under the limit: of
+/// `of`, the supplies under `CASH_LIMIT` paid in cash that, with the same supplier's other cash supplies of `all` dated
+/// 30 days either side, add up to more than it (`cash_split_suspected`, a warning).
+pub fn cash_split(all: &[StoredExpense], of: &[StoredExpense]) -> Vec<Uuid> {
+    let cash = cash_supplies(all);
+    of.iter()
+        .filter(|e| e.data.claims_input_tax())
+        .filter(|e| {
+            let d = &e.data;
+            let (Some(day), mine) = (v::parse_date(&d.date), d.cash_value_aed(None)) else { return false };
+            let same = |o: &ExpenseData| match (d.supplier_id, o.supplier_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => crate::suppliers::same(
+                    d.supplier_trn.as_deref(),
+                    &d.supplier_name,
+                    o.supplier_trn.as_deref(),
+                    &o.supplier_name,
+                ),
+            };
+            let near: Vec<Decimal> =
+                cash.iter().filter(|(x, o, _)| (*x - day).whole_days().abs() <= 30 && same(o)).map(|c| c.2).collect();
+            mine > Decimal::ZERO && mine <= CASH_LIMIT && near.len() >= 2 && near.iter().sum::<Decimal>() > CASH_LIMIT
+        })
+        .map(|e| e.id)
+        .collect()
+}
+
 /// Lines of one purchase at most.
 pub const MAX_LINES: usize = 200;
 
@@ -1004,6 +1247,89 @@ impl StoredExpense {
         }
         self.data.paid().iter().filter_map(|p| v::parse_date(&p.date)).max()
     }
+
+    /// How the input tax a bill recovered at its tax point changes later, each change in the return of its day (docs/
+    /// TAX-FILING.md "Unpaid bills and cash payments"). Derived from the bill's payments, due date and notice every
+    /// time, never stored, so working a return out again never repeats one:
+    /// - still unpaid six months after the due date, the input tax on the unpaid share is taken back on the first day
+    ///   after them (Executive Regulation Art. 54(2), `unpaid_reduced_on`);
+    /// - a supplier's write-off notice takes back the input tax on what it wrote off from its day (Decree-Law Art.
+    ///   64(2)-(3)), never twice with the above;
+    /// - what is paid later is recovered again on the day it is paid (VATP017; FTA VAT Returns User Guide, box 9);
+    /// - a payment in cash that takes the value paid in cash above `CASH_LIMIT`, or a payment another way that brings
+    ///   it back under, takes the input tax back or recovers it on its day (Art. 54(3)).
+    ///
+    /// Each happens on the tax point at the earliest.
+    // shortcut: only input tax the bill recovers itself (box 9 and 10) is followed; residual input tax (partial
+    // exemption) is recovered at its period's percentage and is not taken back. Add it with that percentage when a
+    // company with exempt supplies needs it.
+    pub fn input_vat_changes(&self) -> Vec<InputVatChange> {
+        let d = &self.data;
+        // A reversed bill keeps its changes: the reversal undoes them on their own days (`ledger::derive`).
+        if self.approval.is_some() || self.imported.is_some() || !self.is_bill() || d.credit_note {
+            return Vec::new();
+        }
+        let Some(tp) = d.tax_point() else { return Vec::new() };
+        let (mut v9, mut v10) = (Decimal::ZERO, Decimal::ZERO);
+        for p in d.split() {
+            let vat = p.totals().recoverable_vat_aed;
+            match (p.treatment.as_str(), p.customs.as_str()) {
+                ("standard", _) | ("import_goods", "paid_at_customs") => v9 += vat,
+                ("reverse_charge", _) | ("import_goods", "reverse_charge") => v10 += vat,
+                _ => {}
+            }
+        }
+        let payable = self.payable_amount();
+        if (v9.is_zero() && v10.is_zero()) || payable <= Decimal::ZERO {
+            return Vec::new();
+        }
+        let dated = |p: &BillPayment| v::parse_date(&p.date);
+        let unpaid = |t: Date| {
+            let paid: Decimal = d.paid().iter().filter(|p| dated(p).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
+            (payable - paid).max(Decimal::ZERO)
+        };
+        let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
+        let notice = d.bad_debt_notice.as_ref().and_then(|n| Some((v::parse_date(&n.date)?, n.amount)));
+        // The share of the input tax taken back on `t`, and whether the cash limit takes it then.
+        let unpaid_share = |t: Date| {
+            let six = if reduced_on.is_some_and(|r| t >= r) { unpaid(t) } else { Decimal::ZERO };
+            let written_off = notice.filter(|(on, _)| t >= *on).map_or(Decimal::ZERO, |(_, a)| a.min(unpaid(t)));
+            six.max(written_off) / payable
+        };
+        let recovers = |t: Date| if d.cash_value_aed(Some(t)) > CASH_LIMIT { Decimal::ZERO } else { Decimal::ONE };
+        let at_tax_point = recovers(tp);
+        let days: std::collections::BTreeSet<Date> = [Some(tp), reduced_on, notice.map(|n| n.0)]
+            .into_iter()
+            .flatten()
+            .chain(d.paid().iter().filter_map(dated))
+            .map(|t| t.max(tp))
+            .collect();
+        // What 1310 holds and what moved from the cost to 1300, by box: changes are their differences, so the rounding
+        // of each state never adds up to a cent left over.
+        let (mut held, mut moved) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
+        let mut out = Vec::new();
+        for t in days {
+            let (k, f) = (recovers(t), unpaid_share(t));
+            let now_held = (round2(v9 * k * f), round2(v10 * k * f));
+            let now_moved = (v9 * (k - at_tax_point), v10 * (k - at_tax_point));
+            let (box9, box10) =
+                (now_moved.0 - moved.0 - (now_held.0 - held.0), now_moved.1 - moved.1 - (now_held.1 - held.1));
+            let suspended = now_held.0 + now_held.1 - held.0 - held.1;
+            let cost = now_moved.0 + now_moved.1 - moved.0 - moved.1;
+            (held, moved) = (now_held, now_moved);
+            if suspended.is_zero() && cost.is_zero() {
+                continue;
+            }
+            let reason = match () {
+                _ if !cost.is_zero() => "cash",
+                _ if suspended < Decimal::ZERO => "paid",
+                _ if notice.is_some_and(|(on, _)| on.max(tp) == t) => "bad_debt",
+                _ => "unpaid",
+            };
+            out.push(InputVatChange { date: t, reason, box9, box10, suspended, cost });
+        }
+        out
+    }
 }
 
 /// `SELECT` list of a stored expense, with the day its company moved to recorded bill payments (`upgrade`).
@@ -1049,6 +1375,28 @@ pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResul
         return Ok(Vec::new());
     }
     load(&st.db, ctx, None, None, false, Some(ids)).await
+}
+
+/// `load_range` up to `to` for rules that look back over older purchases (`filings::vat_inputs`): one that cannot be
+/// read (a wrong key, damaged data) does not stop them; its id is returned beside the others.
+pub async fn load_readable(st: &AppState, ctx: &CompanyCtx, to: Date) -> AppResult<(Vec<StoredExpense>, Vec<Uuid>)> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NULL AND date <= $2 \
+         ORDER BY date DESC, created_at DESC"
+    )))
+    .bind(ctx.id)
+    .bind(to)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut read, mut unreadable) = (Vec::new(), Vec::new());
+    for r in &rows {
+        match decode(ctx, r) {
+            Ok(e) if e.data.reversal.is_none() => read.push(e),
+            Ok(_) => {}
+            Err(_) => unreadable.push(r.get("id")),
+        }
+    }
+    Ok((read, unreadable))
 }
 
 /// Reversed purchases: their entries and the reversal stay in the books (`ledger::derive`).
@@ -1195,6 +1543,9 @@ fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
     o.insert("attachment_type".into(), json!(e.attachment_type));
     o.insert("totals".into(), json!(e.data.totals()));
     o.insert("tax_point".into(), json!(e.data.tax_point().map(|d| d.to_string())));
+    // The cash limit took its input tax at the tax point; later changes of what it recovers (`input_vat_changes`).
+    o.insert("cash_blocked".into(), json!(e.data.cash_blocked()));
+    o.insert("input_vat_changes".into(), json!(e.input_vat_changes()));
     if e.is_bill() {
         // A bill's paid date is the payment that settled it, and the account it left from.
         let settled = e.settled_on();
@@ -1228,6 +1579,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/{id}/payments", post(add_payment))
         .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
         .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
+        .route("/api/companies/{cid}/expenses/{id}/bad-debt-notice", post(record_notice).delete(remove_notice))
         .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
         .route("/api/companies/{cid}/expenses/{id}/attachments", get(list_versions))
         .route("/api/companies/{cid}/expenses/{id}/attachments/{version}", get(get_version))
@@ -1326,7 +1678,8 @@ pub(crate) async fn insert_row(
         data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
     }
     data.plan_as_bill(crate::invoices::today());
-    data.payments = Some(Vec::new()); // recorded afterwards only (`change_payments`), never taken from a body
+    // Recorded afterwards only (`change_payments`, `record_notice`), never taken from a body.
+    (data.payments, data.bad_debt_notice) = (Some(Vec::new()), None);
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let r = sqlx::query(
@@ -1405,8 +1758,9 @@ pub async fn update(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
-    // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them.
-    data.payments = e.data.payments.clone();
+    // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them, and a
+    // supplier's bad-debt notice.
+    (data.payments, data.bad_debt_notice) = (e.data.payments.clone(), e.data.bad_debt_notice.clone());
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }
@@ -1553,7 +1907,7 @@ pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<D
         .into_iter()
         .flat_map(|b| crate::ledger::expense_postings(&e, b))
         .map(|p| p.date);
-    posted.chain(data.tax_point()).collect()
+    posted.chain(e.input_vat_changes().into_iter().map(|c| c.date)).chain(data.tax_point()).collect()
 }
 
 /// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).
@@ -1636,13 +1990,15 @@ pub(crate) async fn plan_bill(
     Ok(())
 }
 
-/// The dates of the ledger entries (either basis) that differ between two versions of a purchase.
+/// The dates of the ledger entries (either basis) and VAT return adjustments that differ between two versions of a
+/// purchase.
 pub(crate) fn changed_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Date> {
     let entries = |e: &StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
         [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
             .into_iter()
             .flat_map(|b| crate::ledger::expense_postings(e, b))
             .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
+            .chain(e.input_vat_changes().into_iter().map(|c| (c.date, "input_vat", format!("{c:?}"))))
             .collect()
     };
     entries(old).symmetric_difference(&entries(new)).map(|e| e.0).collect()
@@ -1687,11 +2043,27 @@ pub(crate) async fn change_payments(
     undo: bool,
     f: impl FnOnce(&StoredExpense, &mut Vec<BillPayment>) -> AppResult<()>,
 ) -> AppResult<(StoredExpense, StoredExpense)> {
+    change_settlement(st, tx, ctx, id, undo, |before, d| {
+        let mut list = d.payments.take().unwrap_or_default();
+        f(before, &mut list)?;
+        d.payments = Some(list);
+        Ok(())
+    })
+    .await
+}
+
+/// `change_payments` for anything of a bill's settlement: `f` edits its data (payments, a supplier's notice).
+async fn change_settlement(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    undo: bool,
+    f: impl FnOnce(&StoredExpense, &mut ExpenseData) -> AppResult<()>,
+) -> AppResult<(StoredExpense, StoredExpense)> {
     let before = load_locked(&mut *tx, ctx, id, undo).await?;
     let mut after = before.clone();
-    let mut list = after.data.payments.take().unwrap_or_default();
-    f(&before, &mut list)?;
-    after.data.payments = Some(list);
+    f(&before, &mut after.data)?;
     if after.open_balance() < Decimal::ZERO {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }
@@ -1949,6 +2321,80 @@ async fn apply_credit(
     tx.commit().await?;
     ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
         .await;
+    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NoticeIn {
+    date: String,
+    /// The consideration the supplier wrote off, VAT included, in the bill's currency.
+    amount: Decimal,
+}
+
+/// Records a supplier's notice that it wrote off what bill `id` still owes as a bad debt (Decree-Law Art. 64(1)(d)):
+/// the input tax on that amount is taken back in the return of the notice's day, and recovered again as the bill is
+/// paid (Art. 64(2)-(3); `StoredExpense::input_vat_changes`). docs/API.md "Bill payments".
+async fn record_notice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<NoticeIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    let date = v::parse_date(&req.date);
+    if date.is_none() {
+        e.add("date", if req.date.is_empty() { "required" } else { "invalid_date" });
+    }
+    e.decimal("amount", req.amount, Decimal::new(1, 2), Decimal::from(1_000_000_000), 2);
+    e.finish()?;
+    let date = date.expect("validated");
+    let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+    crate::ledger::role_code_for(&custom, crate::ledger::acct::VAT_SUSPENDED)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, after) = change_settlement(&st, &mut tx, &ctx, id, false, |b, d| {
+        ensure_payable(b)?;
+        if d.credit_note || b.imported.is_some() || d.category == "supplier_advance" {
+            return Err(AppError::conflict("not_applicable", "Only a bill recorded here takes a bad-debt notice"));
+        }
+        // Art. 64(1)(c): the supplier writes off more than six months after the date of supply; the input tax was
+        // claimed first (64(2)(b)).
+        let supplied = v::parse_date(&d.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+        if date <= add_months(supplied, 6) {
+            return Err(AppError::field("date", "too_early"));
+        }
+        if d.tax_point().is_some_and(|tp| date < tp) {
+            return Err(AppError::field("date", "out_of_range"));
+        }
+        let paid: Decimal =
+            d.paid().iter().filter(|p| v::parse_date(&p.date).is_some_and(|x| x <= date)).map(|p| p.amount).sum();
+        if req.amount > b.payable_amount() - paid {
+            return Err(AppError::field("amount", "amount_exceeds_due"));
+        }
+        d.bad_debt_notice = Some(BadDebtNotice { date: date.to_string(), amount: req.amount });
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.bad_debt_notice_recorded", json!({ "expense_id": id })).await;
+    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+}
+
+/// Removes a supplier's bad-debt notice recorded by mistake; its day must still be open.
+async fn remove_notice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, after) = change_settlement(&st, &mut tx, &ctx, id, false, |_, d| {
+        d.bad_debt_notice.take().map(|_| ()).ok_or_else(AppError::not_found)
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await;
     Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
 }
 
@@ -3066,6 +3512,237 @@ mod tests {
         assert_eq!(lines[1]["recoverable_percent"], "0", "a staff benefit is blocked by default");
         let one = json!({ "lines": [{ "description": "Paper", "net_amount": "10", "vat_amount": "0.5", "treatment": "standard", "category": "office" }] });
         assert!(sanitize(&one)["suggestion"].get("lines").is_none(), "one line is the purchase itself");
+    }
+
+    fn day(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+
+    /// A bill of `net` + 5% VAT dated 10 January 2027, due `due`, with `payments` as `(date, amount, method)`.
+    fn unpaid_bill(net: &str, due: &str, payments: &[(&str, &str, &str)]) -> StoredExpense {
+        let now = time::OffsetDateTime::now_utc();
+        let data = ExpenseData {
+            date: "2027-01-10".into(),
+            supplier_name: "Gulf Supplies".into(),
+            description: "Bill".into(),
+            net_amount: d(net),
+            vat_amount: round2(d(net) * d("0.05")),
+            due_date: Some(due.into()),
+            payments: Some(
+                payments
+                    .iter()
+                    .map(|(on, amount, method)| BillPayment {
+                        id: Uuid::now_v7(),
+                        date: (*on).into(),
+                        amount: d(amount),
+                        method: (*method).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        StoredExpense {
+            id: Uuid::now_v7(),
+            data,
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn changes(e: &StoredExpense) -> Vec<(String, &'static str, Decimal)> {
+        e.input_vat_changes().into_iter().map(|c| (c.date.to_string(), c.reason, c.box9)).collect()
+    }
+
+    /// B040: "the tax period following the expiry" (VATP017) is the one holding the first day after the six months.
+    #[test]
+    fn six_months_after_the_due_date() {
+        assert_eq!(add_months(day("2026-12-31"), 6), day("2027-06-30"), "the shorter month's last day");
+        assert_eq!(add_months(day("2027-08-31"), 6), day("2028-02-29"));
+        assert_eq!(add_months(day("2027-03-15"), -12), day("2026-03-15"));
+        assert_eq!(unpaid_reduced_on(day("2026-12-31")), day("2027-07-01"));
+        // Mid-period expiry pins the reading: due 31 January, the six months end on 31 July, and the return holding
+        // 1 August (Q3 2027 for calendar quarters) takes the reduction, not Q4.
+        let reduced = unpaid_reduced_on(day("2027-01-31"));
+        assert_eq!(reduced, day("2027-08-01"));
+        let quarters = crate::filings::Settings {
+            vat_months: 3,
+            vat_anchor: day("2027-01-01"),
+            ct_year_end_month: 12,
+            reminders: false,
+            ct_first: None,
+            tourist_refunds: false,
+            holidays: Default::default(),
+        };
+        assert_eq!(crate::filings::vat_period(&quarters, reduced).start, day("2027-07-01"));
+    }
+
+    /// B040 (Executive Regulation Art. 54(2); VATP017; Decree-Law Art. 64(2)-(3)): input tax on what a bill still owes
+    /// six months after its due date is taken back the day after, and recovered again as it is paid.
+    #[test]
+    fn unpaid_bills_give_back_their_input_tax() {
+        // Due 31 December 2026, unpaid when the six months end on 30 June 2027: -50 on 1 July, +50 when paid.
+        let late = unpaid_bill("1000", "2026-12-31", &[("2027-11-15", "1050", "bank_transfer")]);
+        assert_eq!(
+            changes(&late),
+            [("2027-07-01".into(), "unpaid", d("-50.00")), ("2027-11-15".into(), "paid", d("50.00"))]
+        );
+        // Paid on the last day of the six months: nothing.
+        assert!(changes(&unpaid_bill("1000", "2026-12-31", &[("2027-06-30", "1050", "cash")])).is_empty());
+        // Paid the first day after: taken back and recovered the same day, so nothing either.
+        assert!(changes(&unpaid_bill("1000", "2026-12-31", &[("2027-07-01", "1050", "cheque")])).is_empty());
+        // Half paid before: only the unpaid half; the later payment restores exactly that half.
+        let half = unpaid_bill(
+            "1000",
+            "2027-01-31",
+            &[("2027-03-01", "525", "bank_transfer"), ("2027-10-02", "525", "cheque")],
+        );
+        assert_eq!(
+            changes(&half),
+            [("2027-08-01".into(), "unpaid", d("-25.00")), ("2027-10-02".into(), "paid", d("25.00"))]
+        );
+        // Thirds round on the running state: the pieces add up to the whole and back to nothing.
+        let thirds =
+            unpaid_bill("100", "2027-01-31", &[("2027-09-01", "35", "cheque"), ("2027-09-02", "35", "cheque")]);
+        let c = thirds.input_vat_changes();
+        assert_eq!(c.iter().map(|c| c.box9).collect::<Vec<_>>(), [d("-5.00"), d("1.67"), d("1.66")]);
+        assert_eq!(c.iter().map(|c| c.suspended + c.box9).sum::<Decimal>(), Decimal::ZERO, "1300 against 1310");
+        // A supplier's write-off notice: -VAT on the notice's day, +VAT when paid, never twice with the six months.
+        let mut noticed = unpaid_bill("1000", "2027-02-09", &[("2027-11-20", "1050", "bank_transfer")]);
+        noticed.data.bad_debt_notice = Some(BadDebtNotice { date: "2027-07-15".into(), amount: d("1050") });
+        assert_eq!(
+            changes(&noticed),
+            [("2027-07-15".into(), "bad_debt", d("-50.00")), ("2027-11-20".into(), "paid", d("50.00"))]
+        );
+        // Recomputing gives the same changes; a purchase paid when bought has none.
+        assert_eq!(noticed.input_vat_changes(), noticed.input_vat_changes());
+        let mut bought = unpaid_bill("1000", "2027-01-31", &[]);
+        (bought.data.due_date, bought.data.payment_method) = (None, Some("card".into()));
+        assert!(bought.input_vat_changes().is_empty());
+        // A tax invoice received after the six months: recovered and taken back in the same return.
+        let mut received = unpaid_bill("1000", "2027-01-31", &[]);
+        received.data.received_on = Some("2027-09-10".into());
+        assert_eq!(changes(&received), [("2027-09-10".into(), "unpaid", d("-50.00"))]);
+    }
+
+    /// B041 (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-5): the VAT-exclusive value of a supply dated from 1
+    /// January 2027 paid, or to be paid, in cash above AED 100,000.00 recovers no input tax.
+    #[test]
+    fn the_cash_limit() {
+        let cash = |date: &str, net: &str| ExpenseData {
+            date: date.into(),
+            net_amount: d(net),
+            vat_amount: round2(d(net) * d("0.05")),
+            payment_method: Some("cash".into()),
+            payments: Some(Vec::new()),
+            ..Default::default()
+        };
+        let recovered = |e: &ExpenseData| e.totals().recoverable_vat_aed;
+        assert_eq!(recovered(&cash("2027-01-01", "100000.00")), d("5000.00"));
+        assert_eq!(recovered(&cash("2027-01-01", "100000.01")), d("0.00"));
+        assert_eq!(cash("2027-01-01", "100000.01").cash_blocked_vat(), d("5000.00"));
+        assert_eq!(recovered(&cash("2026-12-31", "150000")), d("7500.00"), "before the decision applies");
+        let card = ExpenseData { payment_method: Some("card".into()), ..cash("2027-01-01", "500000") };
+        assert_eq!(recovered(&card), d("25000.00"));
+        // How it is paid is settlement, unless the cash limit then takes the input tax: "adjusting entries only" keeps
+        // that (`posted`).
+        let transfer = ExpenseData { payment_method: Some("bank_transfer".into()), ..card.clone() };
+        assert_eq!(card.posted(), transfer.posted());
+        assert_ne!(card.posted(), cash("2027-01-01", "500000").posted());
+        // An employee's cash, and a bill to be paid in cash; the cost takes the VAT.
+        let claim =
+            ExpenseData { payment_method: Some("employee".into()), paid_in_cash: true, ..cash("2027-02-01", "120000") };
+        assert!(claim.cash_blocked());
+        let mut to_pay = unpaid_bill("120000", "2027-02-28", &[]).data;
+        assert!(!to_pay.cash_blocked());
+        to_pay.intended_payment_method = Some("cash".into());
+        assert!(to_pay.cash_blocked());
+        assert_eq!(
+            crate::ledger::expense_cost(&StoredExpense { data: to_pay.clone(), ..unpaid_bill("1", "2027-02-28", &[]) }),
+            d("126000.00")
+        );
+        // Lines: the document's value counts, and every line loses its recovery.
+        let mut lined = bill(vec![line("standard", "60000", "3000"), line("reverse_charge", "50000", "2500")]);
+        (lined.payment_method, lined.payments) = (Some("cash".into()), Some(Vec::new()));
+        assert!(lined.parts().iter().all(|p| p.recoverable_percent.is_zero()));
+        assert_eq!((lined.totals().recoverable_vat_aed, lined.cash_blocked_vat()), (d("0.00"), d("5500.00")));
+        // Part paid in cash: value × cash paid ÷ the consideration. 150,000 + VAT, 105,000 of 157,500 in cash is
+        // 100,000.00 of value: recovered, and the adviser is asked; a cent more is not.
+        let part = |cash_paid: &str, bank: &str| {
+            unpaid_bill(
+                "150000",
+                "2027-02-28",
+                &[("2027-01-10", cash_paid, "cash"), ("2027-01-10", bank, "bank_transfer")],
+            )
+            .data
+        };
+        assert_eq!(part("105000", "52500").cash_value_aed(None), d("100000.00"));
+        assert!(!part("105000", "52500").cash_blocked() && part("105000", "52500").cash_part_paid());
+        assert!(part("105000.02", "52499.98").cash_blocked());
+    }
+
+    /// B041: a bill to be paid in cash and paid by bank after its period gets its input tax back on the day it is paid;
+    /// one paid in cash after its tax point gives it back then.
+    #[test]
+    fn payments_after_the_tax_point_move_the_cash_limit() {
+        let mut intended = unpaid_bill("200000", "2027-02-28", &[("2027-04-10", "210000", "bank_transfer")]);
+        intended.data.intended_payment_method = Some("cash".into());
+        assert!(intended.data.cash_blocked(), "at its tax point it was to be paid in cash");
+        let c = intended.input_vat_changes();
+        assert_eq!((c.len(), c[0].reason, c[0].box9, c[0].cost), (1, "cash", d("10000.00"), d("10000.00")));
+        let in_cash = unpaid_bill("200000", "2027-02-28", &[("2027-05-02", "210000", "cash")]);
+        assert_eq!(changes(&in_cash), [("2027-05-02".into(), "cash", d("-10000.00"))]);
+        // A capital purchase's change goes to its expense account: the register keeps its tax point's cost, so 1500
+        // stays equal to it.
+        let mut van = in_cash.clone();
+        (van.data.capitalize, van.data.useful_life_months, van.data.category) = (true, Some(60), "vehicles".into());
+        let entry = crate::ledger::input_vat_postings(&van, crate::ledger::acct::VAT_SUSPENDED);
+        let accounts: Vec<&str> = entry[0].lines.iter().map(|l| l.account.as_str()).collect();
+        assert!(accounts.contains(&crate::ledger::acct::VEHICLES), "{accounts:?}");
+        assert!(!accounts.contains(&crate::ledger::acct::FIXED_ASSETS), "{accounts:?}");
+        // Unpaid six months after the due date while the cash limit holds it: nothing more to take back.
+        assert!(
+            changes(&{
+                let mut e = unpaid_bill("200000", "2027-02-28", &[]);
+                e.data.intended_payment_method = Some("cash".into());
+                e
+            })
+            .is_empty()
+        );
+    }
+
+    fn cash_purchase(date: &str, net: &str, supplier: &str) -> StoredExpense {
+        let mut e = unpaid_bill(net, "2027-12-31", &[]);
+        (e.data.date, e.data.due_date, e.data.payment_method) = (date.into(), None, Some("cash".into()));
+        e.data.supplier_name = supplier.into();
+        e
+    }
+
+    /// B041: AED 1,000,000 of cash supplies in 12 consecutive months names the supplies that cross it; two cash
+    /// purchases from one supplier close together above AED 100,000 look split (MD 256/2026 Art. 3(2), 4(2)).
+    #[test]
+    fn cash_over_twelve_months_and_split_supplies() {
+        let all: Vec<StoredExpense> =
+            (1..=11).map(|m| cash_purchase(&format!("2027-{m:02}-01"), "99000", "A")).collect();
+        assert_eq!(cash_over_year(&all, &all), vec![all[10].id], "the eleventh reaches 1,089,000");
+        // Once older purchases leave the window, recovery resumes.
+        let mut later = all.clone();
+        later.push(cash_purchase("2028-02-02", "99000", "A"));
+        assert!(cash_over_year(&later, &later[11..]).is_empty(), "9 × 99,000 + 99,000 is 990,000");
+        let pair = [cash_purchase("2027-03-01", "600000", "B"), cash_purchase("2027-06-01", "400000.01", "C")];
+        assert_eq!(cash_over_year(&pair, &pair), vec![pair[1].id], "the supply that crosses");
+        let split = [cash_purchase("2027-03-01", "60000", "D"), cash_purchase("2027-03-11", "60000", "D")];
+        assert_eq!(cash_split(&split, &split), vec![split[0].id, split[1].id]);
+        let apart = [cash_purchase("2027-03-01", "60000", "D"), cash_purchase("2027-04-01", "60000", "D")];
+        assert!(cash_split(&apart, &apart).is_empty(), "31 days apart");
+        let others = [cash_purchase("2027-03-01", "60000", "D"), cash_purchase("2027-03-02", "60000", "E")];
+        assert!(cash_split(&others, &others).is_empty(), "two suppliers");
     }
 
     #[test]

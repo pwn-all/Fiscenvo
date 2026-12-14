@@ -88,7 +88,9 @@
 		| 'vat_date'
 		| 'due_date'
 		| 'pay_later'
-		| 'supplier_office';
+		| 'supplier_office'
+		| 'intended_payment_method'
+		| 'paid_in_cash';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -133,6 +135,8 @@
 		vat_date: expense?.vat_date ?? '',
 		account: expense?.account ?? '',
 		payment_method: expense?.payment_method ?? '',
+		intended_payment_method: expense?.intended_payment_method ?? '',
+		paid_in_cash: expense?.paid_in_cash ?? false,
 		deductibility: expense?.deductibility ?? '',
 		private_percent: expense?.private_percent ?? '0',
 		connected_person: expense?.connected_person ?? false,
@@ -192,6 +196,7 @@
 	});
 	const accountOptions = $derived([{ value: '', label: t('bill.account_default') }, ...accounts]);
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
+	const BILL_METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
 	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -443,6 +448,8 @@
 			vat_date: more.vat_later && more.doc !== 'credit_note' ? more.vat_date : undefined,
 			due_date: more.bill ? more.due_date || undefined : undefined,
 			pay_later: more.bill,
+			intended_payment_method: more.bill ? ((more.intended_payment_method || null) as ExpenseInput['intended_payment_method']) : undefined,
+			paid_in_cash: more.payment_method === 'employee' && more.paid_in_cash,
 			notes: opt(x.notes),
 			service_start: more.period && !more.capitalize && !release ? more.service_start : undefined,
 			service_end: more.period && !more.capitalize && !release ? more.service_end : undefined,
@@ -515,6 +522,13 @@
 	const imported = $derived(x.treatment === 'import_goods');
 	const release = $derived(imported && x.customs !== 'suspended' && more.customs_release);
 	const claimsVat = $derived(['standard', 'reverse_charge'].includes(x.treatment) || (imported && x.customs !== 'suspended'));
+	// Executive Regulation Art. 54(3), MD 256/2026: a supply from 1 January 2027 paid, or to be paid, in cash above AED
+	// 100,000 (the value without VAT) recovers no input VAT. The server decides; this only warns while typing.
+	const inCash = $derived(
+		more.bill ? more.intended_payment_method === 'cash' : more.payment_method === 'cash' || (more.payment_method === 'employee' && more.paid_in_cash)
+	);
+	const valueAed = $derived(Number(split ? lineNet : decimalInput(x.net_amount)) * (x.currency === 'AED' ? 1 : Number(x.exchange_rate) || 0));
+	const cashOver = $derived(inCash && x.date >= '2027-01-01' && valueAed > 100000 && more.doc !== 'credit_note');
 	const showAttribution = $derived(claimsVat && (exemptSupplies || x.attribution !== 'taxable'));
 	const attributions = $derived(EXPENSE_ATTRIBUTIONS.map((a) => ({ value: a, label: t(`vr.attr.${a}`), hint: t(`vr.attr.${a}_hint`) })));
 	const customsOptions = $derived(IMPORT_CUSTOMS.map((c) => ({ value: c, label: t(`vr.customs.${c}`), hint: t(`vr.customs.${c}_hint`) })));
@@ -715,7 +729,7 @@
 		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
 		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
-		{:else if recoverable}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
+		{:else if recoverable && !cashOver && !expense?.cash_blocked}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
 
 		<div class="stack tight">
 			<div class="grid c2">
@@ -731,6 +745,19 @@
 					<span class="hint">{t('bill.pay_later_hint')}</span>
 				</div>
 			</div>
+			{#if more.bill}
+				<Field
+					id="ex-intended"
+					label={t('cash.intended')}
+					bind:value={more.intended_payment_method}
+					options={[{ value: '', label: t('cash.intended_unset') }, ...BILL_METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))]}
+					hint={t('cash.intended_hint')}
+					error={errors.intended_payment_method}
+				/>
+			{:else if more.payment_method === 'employee'}
+				<label class="check"><input type="checkbox" bind:checked={more.paid_in_cash} /><span>{t('cash.paid_in_cash')}</span></label>
+			{/if}
+			{#if cashOver || expense?.cash_blocked}<p class="alert warn small" role="status">{t('cash.blocked')}</p>{/if}
 			{#if !more.capitalize && !release}
 				<label class="check"><input type="checkbox" bind:checked={more.period} disabled={frozen} /><span>{t('lg.exp.period')}</span></label>
 				{#if more.period}

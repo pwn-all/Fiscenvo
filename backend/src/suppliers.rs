@@ -65,6 +65,11 @@ pub struct SupplierData {
     /// (Art. 3(4), 6(2) "expected to exceed"; `verification::Tier`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_annual_aed: Option<Decimal>,
+    /// The day it issues its tax invoices as e-invoices (Decree-Law Art. 65(5)): purchases from it dated from then that
+    /// came in no other way are listed by the VAT return check `expense_without_einvoice`. `None`: the first of its
+    /// e-invoices converted here tells, else 1 July 2027 (docs/TAX-FILING.md "Evidence of input tax").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub einvoicing_since: Option<String>,
 }
 
 /// An office of a supplier, and the copy a purchase keeps of the address it was dealt with
@@ -126,6 +131,7 @@ impl SupplierData {
         compact(&mut self.iban);
         compact(&mut self.bic);
         self.email = self.email.take().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+        self.einvoicing_since = self.einvoicing_since.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
         self.country =
             if self.country.trim().is_empty() { "AE".into() } else { self.country.trim().to_ascii_uppercase() };
         if let Some(a) = &mut self.address {
@@ -185,6 +191,7 @@ impl SupplierData {
         if let Some(x) = self.expected_annual_aed {
             e.decimal("expected_annual_aed", x, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
         }
+        e.opt("einvoicing_since", &self.einvoicing_since, |d| v::parse_date(d).is_some(), "invalid_date");
         e.finish()
     }
 

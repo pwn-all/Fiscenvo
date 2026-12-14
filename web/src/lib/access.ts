@@ -48,7 +48,7 @@ const PAGES: Record<string, Area> = {
 export function areaOf(path: string): Area | null {
 	const [, c, , seg = '', sub] = path.split('/');
 	if (c !== 'c') return null;
-	if (seg === 'reports' && sub === 'vat') return 'tax';
+	if (seg === 'reports' && (sub === 'vat' || sub === 'cash')) return 'tax';
 	return Object.hasOwn(PAGES, seg) ? PAGES[seg]! : null;
 }
 
@@ -69,7 +69,9 @@ const ALSO: Record<string, Area[]> = {
 export function areasOf(path: string): Area[] {
 	const own = areaOf(path);
 	const [, , , seg = '', sub] = path.split('/');
-	return own ? [own, ...(ALSO[sub ? `${seg}/` : seg] ?? [])] : [];
+	// The cash payments report lists purchases (`access::route_scope` "reports/cash-purchases").
+	const also: Area[] = seg === 'reports' && sub === 'cash' ? ['purchases'] : (ALSO[sub ? `${seg}/` : seg] ?? []);
+	return own ? [own, ...also] : [];
 }
 
 /** Whether a member sees every area, as whole-company copies need (`access::route_scope`): payroll, people and

@@ -14,6 +14,7 @@ pub mod bankfeeds;
 pub mod budgets;
 pub mod calc;
 pub mod calls;
+pub mod cash_purchases;
 pub mod claims;
 pub mod codelists;
 pub mod company;
@@ -343,6 +344,7 @@ pub fn app(state: AppState) -> Router {
         .merge(customers::routes())
         .merge(invoices::routes())
         .merge(expenses::routes())
+        .merge(cash_purchases::routes())
         .merge(filings::routes())
         .merge(return_file::routes())
         .merge(recovery::routes())

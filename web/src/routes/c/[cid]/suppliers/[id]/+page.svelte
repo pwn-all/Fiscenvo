@@ -48,7 +48,8 @@
 		offices: [] as Office[],
 		licence: blankLicence(),
 		representative: blankRep(),
-		expected: ''
+		expected: '',
+		einvoicing_since: ''
 	});
 	// The registered address takes the profile's country.
 	$effect(() => {
@@ -78,7 +79,8 @@
 				offices: (s.offices ?? []).map((o) => ({ label: o.label, address: { ...o.address } })),
 				licence: { ...blankLicence(), ...(s.licence ?? {}) },
 				representative: { ...blankRep(), ...(s.representative ?? {}) },
-				expected: s.expected_annual_aed ?? ''
+				expected: s.expected_annual_aed ?? '',
+				einvoicing_since: s.einvoicing_since ?? ''
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -111,7 +113,8 @@
 				offices: $state.snapshot(form.offices),
 				licence: blank(l.number) ? { number: l.number.trim(), authority: blank(l.authority), activities: blank(l.activities), expiry: blank(l.expiry) } : null,
 				representative: blank(r.name) || blank(r.id_number) ? { name: r.name.trim(), id_type: r.id_type, id_number: r.id_number.trim(), id_expiry: blank(r.id_expiry) } : null,
-				expected_annual_aed: blank(decimalInput(form.expected))
+				expected_annual_aed: blank(decimalInput(form.expected)),
+				einvoicing_since: form.einvoicing_since || null
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -166,6 +169,7 @@
 					<Field id="sup-bic" label={t('sup.bic')} bind:value={form.bic} optional dir="ltr" error={errors.bic} readonly={!write} />
 				</div>
 				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
+				<Field id="sup-einv" label={t('sup.einvoicing_since')} type="date" bind:value={form.einvoicing_since} optional hint={t('sup.einvoicing_since_hint')} error={errors.einvoicing_since} readonly={!write} />
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
 
 				<fieldset class="stack tight section" disabled={!write}>
