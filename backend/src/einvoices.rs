@@ -183,7 +183,9 @@ fn sendable(s: &Stored) -> AppResult<()> {
 fn reporting_only(s: &Stored) -> bool {
     let buyer = s.doc.customer.as_ref().map(|c| &c.data);
     s.kind != "self_billed"
-        && buyer.and_then(|b| pint_ae::buyer_endpoint(&s.doc, b)).is_some_and(|e| e.starts_with("99000000"))
+        && buyer
+            .and_then(|b| pint_ae::buyer_endpoint(&s.doc, b))
+            .is_some_and(|(scheme, v)| scheme == pint_ae::EAS_UAE_TIN && v.starts_with("99000000"))
 }
 
 /// The answer was given by the provider and environment the company uses now (a document sent through another
