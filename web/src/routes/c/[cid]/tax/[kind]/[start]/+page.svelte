@@ -18,7 +18,6 @@
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
-	import { sumAmounts } from '#lib/calc.ts';
 	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
