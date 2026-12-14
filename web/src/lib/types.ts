@@ -841,7 +841,9 @@ export type ExtractResult = { suggestion: Partial<ExpenseInput>; confidence: 'hi
 
 export type TaxSettings = {
 	configured: boolean;
-	vat_period_months: 1 | 3;
+	vat_period_months: 1 | 3 | 12;
+	vat_first_period_end?: string | null; // an FTA-assigned first period's last day
+	vat_final_period_end?: string | null; // the last day of VAT registration
 	vat_first_period_start: string;
 	ct_year_end_month: number;
 	reminders: boolean;
@@ -859,6 +861,7 @@ export type PublicHoliday = { day: string; name: string; holiday: boolean; own: 
 export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
 /** Input tax apportionment settings (`/tax-settings/recovery`). */
 export type VatRecoverySettings = {
+	ecommerce?: { exceeded_on: string; taxable: string; qualifying: boolean }[];
 	exempt_supplies: boolean;
 	special: { kind: 'specified' | 'alternative'; reference: string; percent: string; from: string; until?: string | null } | null;
 	year_ends: { date: string; reason: VatYearEndReason }[];
@@ -1080,6 +1083,7 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
+	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;
 	period_start: string;
 	period_end: string;
@@ -1110,6 +1114,8 @@ export type Filing = {
 	deferred_input_tax?: string | null;
 	released_input_tax?: string | null;
 	vat?: {
+		group_trn?: string;
+		emirate_split?: { box: string; amount: string; vat: string; adjustment: string }[];
 		emirate: string;
 		boxes: VatBox[];
 		payable: string;

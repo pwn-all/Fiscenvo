@@ -12,6 +12,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import GroupTax from '#lib/components/GroupTax.svelte';
 
 	type Kind = 'pl' | 'bs' | 'tb';
 	let groups = $state<Group[] | null>(null);
@@ -195,6 +196,7 @@
 		</div>
 
 		{#if data}
+			{#key data.group.id + data.to}<GroupTax {data} owner={data.columns.every(m => eligible.some(c => c.id === m.id && c.role === "owner"))} />{/key}
 			{#if data.no_trn.length}
 				<div class="alert warn">{t('grp.no_trn', { names: data.columns.filter((c) => data.no_trn.includes(c.id)).map((c) => c.name).join(', ') })}</div>
 			{/if}

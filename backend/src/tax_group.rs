@@ -345,7 +345,11 @@ async fn put_tax_group(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let mut g = load_group(&st, &auth, id).await?;
-    let loaded = members(&st, &auth, &g.companies).await?;
+    let loaded = if g.companies.iter().any(|id| *id != tg.parent && !tg.ownership.contains_key(id)) {
+        members(&st, &auth, &g.companies).await?
+    } else {
+        Vec::new()
+    };
     if let Some(parent) = loaded.iter().find(|m| m.id == tg.parent) {
         let pname = parent.ctx.profile(&st.db).await?.legal_name;
         for m in &loaded {

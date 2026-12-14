@@ -107,7 +107,7 @@ async fn mixed_company_recovers_residual_input_tax_at_the_period_percentage() {
     let rec = format!("{base}/tax-settings/recovery");
     assert_eq!(
         b.ok("GET", &rec, None).await,
-        json!({ "exempt_supplies": false, "special": null, "year_ends": [], "actual_use": [] })
+        json!({ "exempt_supplies": false, "special": null, "year_ends": [], "actual_use": [], "ecommerce": [] })
     );
     b.ok("PUT", &rec, Some(json!({ "exempt_supplies": true }))).await;
 

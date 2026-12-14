@@ -33,6 +33,9 @@
 			items = null;
 			load();
 			if (isAdmin()) loadInbox();
+			// A link to one received document (the group page's intercompany purchase drafts).
+			const wanted = page.url.searchParams.get('open');
+			if (wanted) openItem(wanted);
 		});
 	});
 

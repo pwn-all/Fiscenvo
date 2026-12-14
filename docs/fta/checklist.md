@@ -514,10 +514,11 @@ the numbers used elsewhere stay valid.
     FTA-approved percentage (Art. 55(13)-(18)); the capital assets scheme (Art. 57-58: W, X, Q per asset over 5
     or 10 tax years, changes of use, disposal) in box 9's adjustment column; and the ledger entries (7260).
     Capital assets that go with a business or into or out of a tax group follow Art. 58(13). Left: the
-    actual-use percentage is measured by the user with an FTA special method (the outputs method is computed);
-    for a VAT tax group only the members' side of such a transfer is modelled: the group's own return is not
-    prepared by Fiscenvo, so the group's years are entered by hand in box 9's adjustment
-    ([TAX-FILING.md](../TAX-FILING.md#capital-assets-scheme)).
+    actual-use percentage is measured by the user with an FTA special method (the outputs method is computed).
+    *Closed 14 December 2026:* a VAT tax group registered on a consolidation group gets one return from its
+    representative member, pooled from every member's books without the supplies between them, with partial
+    exemption over the group and joining and leaving ending the members' tax years
+    ([TAX-FILING.md](../TAX-FILING.md#vat-groups)).
 17. *Closed 12 December 2026:* imports under suspension or VAT deferment (test case 1, item 11).
     Imported goods are recorded as declared in the return (the reverse charge that replaced the 2017
     "deferment scheme", boxes 6 and 10), paid at customs (box 9), or under a customs suspension or in a

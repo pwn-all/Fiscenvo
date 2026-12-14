@@ -179,7 +179,8 @@ async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResu
     // By the dates of the return filed: the tax calendar may have changed since (monthly to quarterly).
     let filed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start <= $2 \
-         AND $2 <= period_end AND status IN ('filed', 'submitted'))",
+         AND $2 <= period_end AND status IN ('filed', 'submitted')) \
+         OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start <= $2 AND $2 <= period_end)",
     )
     .bind(ctx.id)
     .bind(supplied)

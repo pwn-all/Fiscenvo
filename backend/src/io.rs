@@ -132,6 +132,8 @@ async fn export_backup(
         "generator": crate::version::product(),
         "company": { "profile": profile, "tax_settings": tax.map(|t| json!({
             "vat_period_months": t.vat_months, "vat_first_period_start": t.vat_anchor.to_string(),
+            "vat_first_period_end": t.vat_first_end.map(|d| d.to_string()),
+            "vat_final_period_end": t.vat_final.map(|d| d.to_string()),
             "ct_year_end_month": t.ct_year_end_month, "reminders": t.reminders,
         })) },
         "customers": customers, "invoices": invoices, "expenses": expenses,
@@ -1263,15 +1265,24 @@ async fn import_backup(
         // Tax calendar: only when this company has none yet.
         let t = &b["company"]["tax_settings"];
         if filings::settings(&st.db, ctx.id).await?.is_none() && t.is_object() {
-            let anchor = t["vat_first_period_start"].as_str().and_then(v::parse_date).filter(|d| d.day() == 1);
-            let months = t["vat_period_months"].as_i64().filter(|m| [1, 3].contains(m));
+            let anchor = t["vat_first_period_start"].as_str().and_then(v::parse_date);
+            let first = t["vat_first_period_end"]
+                .as_str()
+                .and_then(v::parse_date)
+                .filter(|d| Some(*d) >= anchor && d.next_day().is_some_and(|n| n.day() == 1));
+            let last =
+                t["vat_final_period_end"].as_str().and_then(v::parse_date).filter(|d| Some(*d) >= first.or(anchor));
+            let anchor = anchor.filter(|d| d.day() == 1 || first.is_some());
+            let months = t["vat_period_months"].as_i64().filter(|m| [1, 3, 12].contains(m));
             let ct = t["ct_year_end_month"].as_i64().filter(|m| (1..=12).contains(m));
             if let (Some(a), Some(m), Some(c)) = (anchor, months, ct) {
-                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4 WHERE id = $1")
+                sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6 WHERE id = $1")
                     .bind(ctx.id)
                     .bind(m as i32)
                     .bind(a)
                     .bind(c as i32)
+                    .bind(first)
+                    .bind(last)
                     .execute(&st.db)
                     .await?;
             }

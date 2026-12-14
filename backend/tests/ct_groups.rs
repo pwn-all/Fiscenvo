@@ -38,7 +38,7 @@ async fn customer(b: &mut Browser, cid: &str, name: &str, trn: &str) -> String {
     b.ok(
         "POST",
         &format!("/api/companies/{cid}/customers"),
-        Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": trn,
+        Some(json!({ "kind": "business", "name": name, "legal_name": name, "trn": trn, "legal_id":"2", "legal_id_type":"TL", "legal_id_authority":"DET",
                      "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
     )
     .await["id"]
@@ -410,6 +410,10 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     let c = company(&mut omar, "Desert Rose LLC", "100888777600003").await;
     invite(&mut ceo, &b, &mut omar, &omar_email, "admin").await;
     let og = omar.ok("POST", "/api/groups", Some(json!({ "name": "Rose", "companies": [c, b] }))).await;
+    assert_eq!(
+        omar.call("GET", &format!("/api/groups/{}/vat-group", og["id"].as_str().unwrap()), None).await.0,
+        StatusCode::FORBIDDEN
+    );
     let (status, err) = omar
         .call(
             "PUT",
@@ -421,6 +425,16 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         (status, err["fields"]["companies.1"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("owner_required"))
     );
+    let members = ceo.ok("GET", &format!("/api/companies/{b}/members"), None).await;
+    let omar_id = members["members"].as_array().unwrap().iter().find(|m| m["name"] == "Omar").unwrap()["user_id"]
+        .as_str()
+        .unwrap();
+    let member = format!("/api/companies/{b}/members/{omar_id}");
+    let pair = format!("/api/groups/{}/intercompany", og["id"].as_str().unwrap());
+    ceo.ok("PUT", &format!("{member}/access"), Some(json!({"access":{"purchases":"none"}}))).await;
+    assert_eq!(omar.call("GET", &format!("{pair}?as_of=2026-03-31"), None).await.0, StatusCode::FORBIDDEN);
+    ceo.ok("PUT", &format!("{member}/role"), Some(json!({"role":"viewer","password":PW}))).await;
+    assert_eq!(omar.call("POST", &format!("{pair}/{c}/mirror"), None).await.0, StatusCode::FORBIDDEN);
     let (status, _) = omar.call("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "another user's group does not exist for him");
     assert_eq!(
@@ -449,4 +463,284 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     for action in ["tax_group.updated", "tax_group.computed", "tax_group.removed"] {
         assert!(audit.iter().any(|a| a == action), "{action}");
     }
+}
+
+#[tokio::test]
+async fn representative_files_outside_supplies_and_locks_both_members() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut b = Browser::new(&app);
+    let run = uuid::Uuid::now_v7();
+    b.register("Owner", &format!("vat-{run}@falcon.ae"), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let base = format!("/api/companies/{a}");
+    let other = format!("/api/companies/{c}");
+    let inside = customer(&mut b, &a, "Falcon East LLC", "100765432100003").await;
+    let outside = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    let direct = customer(&mut b, &a, "External LLC", "100999888700003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let group = format!("/api/groups/{}", g["id"].as_str().unwrap());
+    let sale = sell(&mut b, &a, &inside, "2026-03-10", &[("S", "100")]).await;
+    let mirror = format!("{group}/intercompany/{sale}/mirror");
+    let draft = b.ok("POST", &mirror, None).await;
+    assert_eq!(draft["parsed"]["tax"], "5.00");
+    assert_eq!(draft["number"], b.ok("GET", &format!("{base}/invoices/{sale}"), None).await["number"]);
+    let (status, error) = b.call("POST", &mirror, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "already_mirrored");
+    let match_list = b.ok("GET", &format!("{group}/intercompany?as_of=2026-03-31"), None).await;
+    assert_eq!(match_list["documents"][0]["draft"], draft["id"]);
+    assert_eq!(match_list["balances"][0]["receivable"], "105.00");
+    let registration = json!({"trn":"100444444400003","representative":a,"members":[
+        {"company":a,"joined":"2026-04-01"},{"company":c,"joined":"2026-04-01","left":"2026-06-30"}]});
+    b.ok("PUT", &format!("{group}/vat-group"), Some(registration)).await;
+    assert_eq!(b.call("DELETE", &group, None).await.0, StatusCode::CONFLICT);
+    let internal = sell(&mut b, &a, &inside, "2026-04-10", &[("S", "800")]).await;
+    let doc = b.ok("GET", &format!("{base}/invoices/{internal}"), None).await;
+    assert_eq!(doc["intra_group"], true);
+    assert_eq!(doc["einvoice_excluded"], "tax_group");
+    assert_eq!(
+        doc["totals"]["tax_total_aed"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap(),
+        rust_decimal::Decimal::ZERO
+    );
+    let external = sell(&mut b, &c, &outside, "2026-05-01", &[("S", "200")]).await;
+    let xml = b.ok("GET", &format!("{other}/invoices/{external}/xml"), None).await;
+    let xml = xml.as_str().unwrap();
+    assert!(xml.contains("100444444400003") && xml.contains("1007654321"));
+    spend(&mut b, &c, "2026-05-01", "25", "External LLC", Some("100999888700003")).await;
+    sell(&mut b, &a, &direct, "2026-05-02", &[("S", "100")]).await;
+    sell(&mut b, &c, &outside, "2026-07-01", &[("S", "600")]).await;
+    let mut internal_bill = json!({"date":"2026-04-10","supplier_name":"Falcon Trading LLC","supplier_country":"AE","supplier_trn":"100123456700003","document_number":doc["number"],
+        "description":"Supply","category":"professional_fees","currency":"AED","net_amount":"800","vat_amount":"0","treatment":"zero","recoverable_percent":"100"});
+    let expenses = format!("{other}/expenses");
+    assert_eq!(b.call("POST", &expenses, Some(internal_bill.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    internal_bill["treatment"] = json!("out_of_scope");
+    let purchase = b.ok("POST", &expenses, Some(internal_bill)).await;
+    assert_eq!(purchase["intra_group"], true);
+    let vat = format!("{base}/filings/vat/2026-04-01");
+    assert_eq!(b.call("POST", &format!("{other}/filings/vat/2026-04-01/approve"), None).await.0, StatusCode::CONFLICT);
+    let r = b.ok("GET", &vat, None).await;
+    assert_eq!(r["vat"]["group_trn"], "100444444400003");
+    assert_eq!(r["vat"]["boxes"][1]["amount"], "300.00");
+    assert_eq!(r["vat"]["documents"]["invoices"], 2);
+    assert_eq!(r["vat"]["documents"]["expenses"], 1);
+    let (status, err) = b.call("GET", &format!("{base}/faf?from=2026-04-01&to=2026-07-31"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_membership_changed")));
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
+    assert_eq!(faf["summary"]["supplies"]["lines"], 2);
+    for id in ["M1-1100", "M2-1100", "100444444400003"] {
+        assert!(faf["content"].as_str().unwrap().contains(id))
+    }
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{vat}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{vat}/approve"), None).await;
+    b.ok("POST", &format!("{vat}/mark-filed"), Some(json!({"reference":"VAT-G","filed_at":"2026-07-15"}))).await;
+    assert!(
+        fiscenvo::filings::is_locked(&db, c.parse().unwrap(), Some(time::macros::date!(2026 - 06 - 30))).await.unwrap()
+    );
+    assert_eq!(b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await["vat"]["documents"]["invoices"], 0);
+    // The member's periods in the group are the representative's: no reminders for them (plaintext, like the calendar).
+    let window = |id: &str| {
+        sqlx::query_as::<_, (Option<time::Date>, Option<time::Date>)>(
+            "SELECT vat_group_from, vat_group_until FROM companies WHERE id = $1",
+        )
+        .bind(uuid::Uuid::parse_str(id).unwrap())
+    };
+    let (from, until) = window(&c).fetch_one(&db).await.unwrap();
+    assert_eq!((from, until), (Some(time::macros::date!(2026 - 04 - 01)), Some(time::macros::date!(2026 - 06 - 30))));
+    assert_eq!(window(&a).fetch_one(&db).await.unwrap(), (None, None));
+}
+
+async fn refused(b: &mut Browser, path: &str, body: Value) -> Value {
+    let (status, err) = b.call("PUT", path, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    err["fields"].clone()
+}
+
+#[tokio::test]
+async fn vat_group_registration_is_checked() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    let run = uuid::Uuid::now_v7();
+    b.register("Owner", &format!("vgr-{run}@falcon.ae"), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let path = format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap());
+    let body = |trn: &str, joined: &str, left: Option<&str>| json!({"trn":trn,"representative":a,"members":[{"company":a,"joined":"2026-04-01"},{"company":c,"joined":joined,"left":left}]});
+    let at = |field: &str| format!("members.{c}.{field}");
+    let f = refused(&mut b, &path, body("123", "2026-04-01", None)).await;
+    assert_eq!(f["trn"], "invalid_trn");
+    let only = json!({"trn":"100444444400003","representative":a,"members":[{"company":a,"joined":"2026-04-01"}]});
+    assert_eq!(refused(&mut b, &path, only).await["members"], "vat_group_members");
+    assert_eq!(
+        refused(&mut b, &path, body("100444444400003", "2026-04-02", None)).await[at("joined")],
+        "not_period_start"
+    );
+    let f = refused(&mut b, &path, body("100444444400003", "2026-04-01", Some("2026-05-31"))).await;
+    assert_eq!(f[at("left")], "not_period_end");
+    // The group TRN is not a member's own: its TIN would be the group's (MoF E-invoicing Guidelines §2).
+    assert_eq!(refused(&mut b, &path, body("100765432100003", "2026-04-01", None)).await[at("tin")], "vat_group_tin");
+    let monthly = json!({ "vat_period_months": 1, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("/api/companies/{c}/tax-settings"), Some(monthly)).await;
+    assert_eq!(
+        refused(&mut b, &path, body("100444444400003", "2026-04-01", None)).await[at("calendar")],
+        "period_mismatch"
+    );
+    let quarterly = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("/api/companies/{c}/tax-settings"), Some(quarterly.clone())).await;
+    b.ok("PUT", &path, Some(body("100444444400003", "2026-04-01", None))).await;
+    let stored = b.ok("GET", &path, None).await;
+    assert_eq!(
+        (stored["members"][1]["trn"].as_str(), stored["group_id"].as_str()),
+        (Some("100765432100003"), g["id"].as_str())
+    );
+    // The member keeps its own TRN on its profile: its TIN is its own, not taken for the group's.
+    let ready = b.ok("GET", &format!("/api/companies/{c}/einvoicing/readiness"), None).await;
+    assert!(ready["checklist"].as_array().unwrap().iter().any(|i| i["item"] == "tin" && i["done"] == true), "{ready}");
+    let (status, err) = b.call("PUT", &path, Some(body("100444444400003", "2026-07-01", None))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_history")));
+    b.ok("PUT", &path, Some(body("100444444400003", "2026-04-01", Some("2026-09-30")))).await;
+    let (status, _) = b.call("PUT", &path, Some(body("100444444400003", "2026-04-01", Some("2026-12-31")))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a last day stays");
+    // The member's registration data and calendar stay while it is registered.
+    let mut profile = b.ok("GET", &format!("/api/companies/{c}"), None).await["profile"].clone();
+    assert_eq!(profile["vat_group"], true);
+    profile["vat_group"] = json!(false);
+    let f = refused(&mut b, &format!("/api/companies/{c}"), json!({ "profile": profile })).await;
+    assert_eq!(f["profile.trn"], "vat_group_history");
+    let shifted = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-02-01", "ct_year_end_month": 12 });
+    let f = refused(&mut b, &format!("/api/companies/{c}/tax-settings"), shifted).await;
+    assert_eq!(f["vat_first_period_start"], "vat_group_history");
+    b.ok("PUT", &format!("/api/companies/{c}/tax-settings"), Some(quarterly)).await;
+    // Only an owner of every member opens the group's return; a member's own return is the representative's.
+    let (status, err) = b.call("GET", &format!("/api/companies/{c}/filings/vat/2026-04-01"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_representative")));
+    assert_eq!(b.ok("GET", &format!("/api/companies/{c}/filings/vat/2026-10-01"), None).await["status"], "open");
+    let mut clerk = Browser::new(&app);
+    let email = format!("clerk-{run}@falcon.ae");
+    clerk.register("Clerk", &email, PW).await;
+    invite(&mut b, &a, &mut clerk, &email, "accountant").await;
+    let (status, err) = clerk.call("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("vat_group_owner")));
+    // A company without a VAT calendar cannot join.
+    let bare = json!({ "profile": { "legal_name": "Falcon West LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100555666700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } } });
+    let d = b.ok("POST", "/api/companies", Some(bare)).await["company"]["id"].as_str().unwrap().to_string();
+    let e = company(&mut b, "Falcon North LLC", "100777888900003").await;
+    let g2 = b.ok("POST", "/api/groups", Some(json!({"name":"West","companies":[d,e]}))).await;
+    let west = json!({"trn":"100444555600003","representative":e,"members":[{"company":d,"joined":"2026-04-01"},{"company":e,"joined":"2026-04-01"}]});
+    let f = refused(&mut b, &format!("/api/groups/{}/vat-group", g2["id"].as_str().unwrap()), west).await;
+    assert_eq!(f[format!("members.{d}.calendar")], "no_calendar");
+}
+
+#[tokio::test]
+async fn assigned_calendar_and_emirate_split() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("shop-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let base = format!("/api/companies/{a}");
+    let customer = customer(&mut b, &a, "External LLC", "100999888700003").await;
+    let mut cal = json!({"vat_period_months":3,"vat_first_period_start":"2026-03-15","vat_first_period_end":"2026-05-20","vat_final_period_end":"2026-09-10","ct_year_end_month":12});
+    let f = refused(&mut b, &format!("{base}/tax-settings"), cal.clone()).await;
+    assert_eq!(f["vat_first_period_end"], "not_month_end");
+    cal["vat_first_period_end"] = json!("2026-05-31");
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    // Registered 15 March, quarterly as assigned: no gap, no overlap, nothing before registration or after the last day.
+    for (a, e) in [("2026-03-15", "2026-05-31"), ("2026-06-01", "2026-08-31"), ("2026-09-01", "2026-09-10")] {
+        assert_eq!(b.ok("GET", &format!("{base}/filings/vat/{a}"), None).await["period_end"], e);
+    }
+    for outside in ["2026-01-01", "2026-03-01", "2026-09-11", "2026-10-01"] {
+        assert_eq!(b.call("GET", &format!("{base}/filings/vat/{outside}"), None).await.0, StatusCode::NOT_FOUND);
+    }
+    let body = json!({"customer_id":customer,"kind":"invoice","issue_date":"2026-04-01","transaction_flags":"00000010","currency":"AED","payment_means":"30",
+        "delivery":{"address":{"street":"Street","city":"Sharjah","country":"AE","emirate":"SHJ"}},"lines":[{"item_type":"S","description":"Digital service","quantity":"1","unit_code":"C62","unit_price":"100","tax_category":"S"}]});
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(body.clone())).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    // An e-commerce sale without a UAE delivery emirate (delivered abroad) stays in the establishment's emirate, listed.
+    let mut plain = body.clone();
+    plain["delivery"] = json!({"address":{"street":"Way 3301","city":"Muscat","country":"OM","region":"Muscat"}});
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(plain)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let vat = format!("{base}/filings/vat/2026-03-15");
+    // Outside a window box 1 follows the establishment (Dubai, 1b).
+    let r = b.ok("GET", &vat, None).await;
+    assert_eq!((r["vat"]["boxes"][1]["amount"].as_str(), r["vat"]["emirate_split"].is_null()), (Some("200.00"), true));
+    let recovery = format!("{base}/tax-settings/recovery");
+    let year = |taxable: &str, qualifying: bool| json!({"ecommerce":[{"exceeded_on":"2025-12-10","taxable":taxable,"qualifying":qualifying}]});
+    // Exactly AED 100,000,000.00 is not above the threshold (Art. 72(4)); unconfirmed years change nothing.
+    assert_eq!(refused(&mut b, &recovery, year("100000000.00", true)).await["ecommerce.taxable"], "out_of_range");
+    b.ok("PUT", &recovery, Some(year("100000000.00", false))).await;
+    assert!(b.ok("GET", &vat, None).await["vat"]["emirate_split"].is_null());
+    b.ok("PUT", &recovery, Some(year("100000000.01", true))).await;
+    let f = refused(&mut b, &vat, json!({"adjustments":{"1c_online":"0.25"}})).await;
+    assert_eq!(f["adjustments.1c_online"], "out_of_range");
+    let r = b.ok("PUT", &vat, Some(json!({"adjustments":{"1c_online":"-1.25","1c":"-0.25"}}))).await;
+    // Within the window the Sharjah delivery moves to 1c; each box is its e-commerce row plus the other supplies' row.
+    let rows = r["vat"]["emirate_split"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|x| x["box"] == id).unwrap().clone();
+    assert_eq!(
+        (r["vat"]["boxes"][1]["amount"].as_str(), r["vat"]["boxes"][2]["amount"].as_str()),
+        (Some("100.00"), Some("100.00"))
+    );
+    assert_eq!(
+        (row("1c_online")["vat"].as_str(), row("1c_online")["adjustment"].as_str()),
+        (Some("5.00"), Some("-1.25"))
+    );
+    assert_eq!(
+        (row("1c_other")["amount"].as_str(), row("1c_other")["adjustment"].as_str()),
+        (Some("0.00"), Some("-0.25"))
+    );
+    assert_eq!(r["vat"]["boxes"][2]["adjustment"], "-1.50");
+    assert_eq!(row("1b_online")["amount"], "100.00");
+    let missing = r["checks"].as_array().unwrap().iter().find(|c| c["code"] == "delivery_emirate_missing").unwrap();
+    assert_eq!(missing["refs"], json!([id]));
+}
+
+#[tokio::test]
+async fn group_apportions_residual_input_tax_over_all_members() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vgp-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon Homes LLC", "100765432100003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let registration = json!({"trn":"100444444400003","representative":a,"members":[
+        {"company":a,"joined":"2026-04-01"},{"company":c,"joined":"2026-04-01"}]});
+    b.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(registration)).await;
+    // The representative's partial exemption settings apply to the whole group (one taxable person).
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let buy = |date: &str, net: &str, vat: &str, attribution: &str| {
+        json!({ "date": date, "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100999888700003",
+            "supplier_country": "AE", "description": "Purchase", "category": "office", "currency": "AED",
+            "net_amount": net, "vat_amount": vat, "treatment": "standard", "recoverable_percent": "100",
+            "attribution": attribution })
+    };
+    b.ok("POST", &format!("/api/companies/{a}/expenses"), Some(buy("2026-04-10", "2000", "100", "taxable"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-04-11", "6000", "300", "exempt"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2026-05-02", "4000", "200", "residual"))).await;
+    let f = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
+    let r = &f["vat"]["recovery"];
+    // 100 / (100 + 300) = 25% over both members, of the member's 200 residual = 50.
+    let d = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap().normalize().to_string();
+    assert_eq!([&r["percent"], &r["input_tax"]["residual"], &r["recoverable"]].map(d), ["25", "200", "50"], "{r}");
+    let box9 = f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+    assert_eq!(d(&box9["vat"]), "150", "100 + 25% of 200");
 }

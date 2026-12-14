@@ -598,3 +598,55 @@ async fn trading_company_month() {
     let moved = |code: &str| valued.get(code) - given.get(code);
     assert_eq!((moved("5100"), moved("1200")), (dec("28"), dec("-28")));
 }
+
+#[tokio::test]
+async fn intercompany_margin_follows_the_billed_receipt_until_resale() {
+    let a = "100123456700003";
+    let b = "100765432100003";
+    let Some(mut co) = Co::start("Owner", profile("Seller LLC", "", a)).await else { return };
+    let u = &mut co.owner;
+    let buyer = id(&u.post("/api/companies", json!({"profile":profile("Buyer LLC","",b)})).await["company"]);
+    let group = id(&u.post("/api/groups", json!({"name":"Trading","companies":[co.cid,buyer]})).await);
+    let seller = co.base;
+    let buyer = format!("/api/companies/{buyer}");
+    let contact = |name: &str, trn: &str| {
+        json!({"kind":"business","name":name,"legal_name":name,"trn":trn,
+        "address":{"street":"Street","city":"Dubai","country":"AE","emirate":"DXB"}})
+    };
+    let inside = id(&u.post(&format!("{seller}/customers"), contact("Buyer LLC", b)).await);
+    let outside = id(&u.post(&format!("{buyer}/customers"), contact("Client LLC", "100999888700003")).await);
+    let product = json!({"name":"Scanner","sku":"SCAN","item_type":"G","unit_code":"H87","hs_code":"847130","price":"100","track_stock":true});
+    let a_item = id(&u.post(&format!("{seller}/items"), product.clone()).await);
+    let b_item = id(&u.post(&format!("{buyer}/items"), product).await);
+    u.post(
+        &format!("{seller}/items/{a_item}/movements"),
+        json!({"date":"2026-03-01","kind":"opening","quantity":"1","unit_cost":"80"}),
+    )
+    .await;
+    let sale = |who: &str, item: &str, date: &str| {
+        json!({"customer_id":who,"issue_date":date,"kind":"invoice","currency":"AED","payment_means":"30",
+        "lines":[{"item_id":item,"description":"Scanner","item_type":"G","unit_code":"H87","hs_code":"847130","quantity":"1","unit_price":"100","tax_category":"S"}]})
+    };
+    let invoice = id(&u.post(&format!("{seller}/invoices"), sale(&inside, &a_item, "2026-03-02")).await);
+    let issued = u.post(&format!("{seller}/invoices/{invoice}/issue"), json!({})).await;
+    let bill=id(&u.post(&format!("{buyer}/expenses"),json!({"date":"2026-03-02","supplier_trn":a,"supplier_country":"AE","supplier_name":"Seller LLC",
+        "document_number":issued["number"],"description":"Scanner","category":"cost_of_sales","currency":"AED","net_amount":"100","vat_amount":"5",
+        "treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"})).await);
+    u.post(
+        &format!("{buyer}/items/{b_item}/movements"),
+        json!({"date":"2026-03-02","kind":"receipt","quantity":"1","unit_cost":"100","expense_id":bill}),
+    )
+    .await;
+    let pl = |from: &str, to: &str| format!("/api/groups/{group}/report?kind=pl&from={from}&to={to}");
+    let profit =
+        |p: &Value| d(&p["totals"].as_array().unwrap().iter().find(|r| r["key"] == "net_profit").unwrap()["total"]);
+    let before = u.get(&pl("2026-03-01", "2026-03-31")).await;
+    assert_eq!(before["mismatches"], json!([]));
+    assert_eq!(profit(&before), dec("0"));
+    check_books(u, &buyer, "2026-03-31", "held", Expect::default()).await;
+    let resale = id(&u.post(&format!("{buyer}/invoices"), sale(&outside, &b_item, "2026-04-01")).await);
+    u.post(&format!("{buyer}/invoices/{resale}/issue"), json!({})).await;
+    assert_eq!(profit(&u.get(&pl("2026-04-01", "2026-04-30")).await), dec("20"));
+    assert_eq!(profit(&u.get(&pl("2026-03-01", "2026-04-30")).await), dec("20"));
+    check_books(u, &buyer, "2026-04-30", "sold", Expect::default()).await;
+}

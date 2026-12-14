@@ -14,7 +14,7 @@ Each module documents its own endpoints and behaviour:
 | Stock valuation and replenishment | [ITEMS.md](ITEMS.md) covers `POST /items/:id/movements` (value, supplier declaration) and `GET /stock/reorder` (demand and dates) |
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
-| Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
+| Group consolidation (account-level `/api/groups`), intercompany reconciliation and purchase drafts | [CONSOLIDATION.md](CONSOLIDATION.md) (`GET /api/groups/:id/intercompany?as_of=`, `POST /api/groups/:id/intercompany/:invoice_id/mirror`); VAT groups: [below](#vat-groups) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions }` and the adjustment `interest_specific`, and show `ct.interest` and `ct.loss_continuity: {holds, register}`: what Art. 39 continuity was taken as, and whether the shareholder register decided it while `loss_continuity` is unanswered) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory: locations and bins, transfers, stock counts, reorder points, stock valuation, batches and serials, expiry, kits and assembly, landed costs, per-location costing | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/options`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`, `/stock/lots`, `/stock/lots/trace`, `/stock/fefo`, `/stock/lookup`, `/stock/expiry`, `/stock/assemblies`, `/stock/assemblies/:id/cancel`, `/stock/landed-costs`, `/stock/landed-costs/expenses`, `/stock/landed-costs/:id/cancel`, `/stock/receipts`) |
@@ -1372,8 +1372,13 @@ Stored **unencrypted** (dates only) so reminders can be scheduled without anyone
 ```ts
 type TaxSettings = {
   configured: boolean;            // false until saved once
-  vat_period_months: 1 | 3;       // from the FTA VAT registration certificate
-  vat_first_period_start: string; // first day of any VAT period (fixes the FTA "stagger"), e.g. "2026-02-01"
+  vat_period_months: 1 | 3 | 12;  // from the FTA VAT registration certificate (12: annual, Executive Regulation Art. 62(2))
+  vat_first_period_start: string; // first day of any VAT period (fixes the FTA "stagger"), e.g. "2026-02-01"; with
+                                  // vat_first_period_end the registration day (any day; else the 1st of a month)
+  vat_first_period_end?: string | null; // an FTA-assigned first period's last day, a month end (422 not_month_end,
+                                  // out_of_range before the first day; required for a first day not on the 1st)
+  vat_final_period_end?: string | null; // last day of registration: the final period ends that day
+                                  // (PUT: these two left out, unchanged; "" clears)
   ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
   reminders: boolean;             // email reminders to owners, admins and accountants
   tourist_refund_scheme: boolean; // in the Tax Refunds for Tourists Scheme: box 2 takes the refunds (PUT: left out, unchanged)
@@ -1385,7 +1390,11 @@ type TaxSettings = {
 };
 ```
 
-`GET /api/companies/:cid/tax-settings`, `PUT` (admin+) with the same shape minus `configured`.
+`GET /api/companies/:cid/tax-settings`, `PUT` (admin+) with the same shape minus `configured`. A change of the
+period length, the first day or the first period's end once a VAT period is filed or the books are closed, or one that
+would cut a saved return's period, answers `422 vat_first_period_start: period_locked`; for a VAT group member
+`vat_group_history` ([TAX-FILING.md → Tax calendar](TAX-FILING.md#tax-calendar)). A VAT period outside the
+registration (before an assigned first day, after the last day) is `404`.
 
 Official holidays for deadlines ([TAX-FILING.md → Tax calendar](TAX-FILING.md#tax-calendar)):
 `GET /api/companies/:cid/tax-settings/holidays?year=YYYY` (this year by default) answers `{year, holidays: [{day, name,
@@ -1403,7 +1412,11 @@ reference: string; percent: string /* whole number 0..100 */; from: string /* th
 | null }; year_ends: { date: string /* last day of a VAT period */; reason: "deregistration" | "tax_group_joined" |
 "tax_group_left" | "business_transfer" | "fta" }[]; actual_use: { year_end: string /* last day of a tax year */;
 method: "outputs" | "transaction_count" | "floorspace" | "sectoral"; percent?: string | null /* whole number; empty
-with "outputs": taxable over all supplies of the year */ }[] }`. `422` field errors on `special.*`,
+with "outputs": taxable over all supplies of the year */ }[]; ecommerce: { exceeded_on: string /* the day the
+threshold was passed, 2022 on, one per calendar year */; taxable: string /* that year's taxable e-commerce supplies,
+AED */; qualifying: boolean /* the Qualifying Registrant confirmation */ }[] }` (`ecommerce`: TAX-FILING.md
+"E-commerce supplies by emirate"; `422 ecommerce.taxable: out_of_range` when confirmed at AED 100,000,000.00 or less,
+`ecommerce.exceeded_on: invalid_date` for a second entry of the same year). `422` field errors on `special.*`,
 `year_ends.N.date` (`invalid_date`, `not_period_end`, `duplicate`), `year_ends.N.reason`, `actual_use.N.year_end`
 (`invalid_date`, `not_year_end`, `duplicate`), `actual_use.N.method`, `actual_use.N.percent` (`required`,
 `out_of_range`, `invalid_decimal`), `year_ends` / `actual_use: too_many` (more than 50); `special.from`, `year_ends`
@@ -1417,6 +1430,42 @@ Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
 `docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
 *Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`.
+
+## VAT groups
+
+Account-level, like consolidation, and only in a browser session (API tokens: `403`); see
+[TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups).
+
+- `GET /api/groups/:id/vat-group` (an owner of every member; `403` otherwise, `404` for another user's group):
+  `VatGroup | null`.
+- `PUT /api/groups/:id/vat-group` with `VatGroup` (an owner of every member): records the registration in every member,
+  or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
+  consolidation group's companies, or fewer than two), `representative: invalid`, and per member
+  `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
+  `not_period_end`, `required` once the representative left, `deregistered`, `period_locked`), `.tin`
+  (`vat_group_tin`: not VAT registered, no TIN of its own, the group TRN's or another member's), `.calendar`
+  (`no_calendar`, `period_mismatch`); `409 vat_group_history` (another registration, TRN, representative or first
+  day; a last day already set), `409 company_changed` (a member changed meanwhile). Audited `vat_group.updated`
+  (`group_id`) in every member.
+- The consolidation group's companies cannot change, nor the group be deleted, once a member holds its registration
+  (`409 vat_group_history`).
+
+```ts
+type VatGroup = {
+  representative: string;          // a member company
+  trn: string;                     // the group's TRN
+  members: { company: string; joined: string; left?: string | null; trn?: string /* GET: its TRN on registering */ }[];
+  group_id: string;                // GET: the consolidation group
+};
+```
+
+The group's VAT returns and audit file are the representative's (`/api/companies/:rep/filings/vat/:start`, `/faf`):
+`403 vat_group_owner` without an owner of every member signed in; a member's own return for a period in the group is
+`409 vat_representative`; `409 vat_group_changed` when the members' copies differ; FAF dates across a day a member
+joined or left `409 vat_group_membership_changed`. Filing the group's return closes the period in every member
+(audited `vat_group.filed` there, with the representative and the period). Invoices of a member carry the group TRN;
+one to another member is out of scope (`intra_group: true`, `einvoice_excluded: "tax_group"`), and a purchase from one
+must be out of scope (`422 treatment: out_of_scope`; expenses answer `intra_group: true`).
 
 ## Filings (VAT, Corporate Tax and Excise Tax returns)
 
@@ -1532,6 +1581,13 @@ type Filing = {
     // Present only when there is one.
     input_vat?: { box9: string; box10: string; cash_blocked_vat: string;
                   changes: { expense_id: string; date: string; reason: string; box9: string; box10: string }[] };
+    // Within an e-commerce reporting window (TAX-FILING.md "E-commerce supplies by emirate"): each emirate's two rows,
+    // the box being their sum; adjustments are entered as "1c_online" (≤ 0) and "1c" (the other supplies' row).
+    emirate_split?: { box: string /* "1c_online" | "1c_other" … */; label: string; amount: string; vat: string;
+                      adjustment: string }[];
+    ecommerce?: { exceeded_on: string; taxable: string; qualifying: boolean }[]; // the windows that apply
+    group_trn?: string;                // a VAT group's return (representative): the group TRN, also in the export
+    members?: string[];                //   and its member companies
   };
   ct?: {
     revenue: string; expenses: string; non_recoverable_vat: string; accounting_profit: string;
@@ -1546,9 +1602,20 @@ type Filing = {
     payable: string;                   // box 8; negative: excess carried forward (carried_forward)
     carried_forward: string | null; excise_trn: string | null;
     declarations: { imports: ExciseLine[]; production: ExciseLine[]; releases: ExciseLine[];
-                    deductible: ExciseLine[]; zone_movements: ZoneMovement[] };
+                    deductible: ExciseLine[]; zone_movements: ZoneMovement[];
+                    stockpile?: object[] };  // EX203D lines: item, date, on_hand, acquired, sold, average_stock,
+                                       //   previous_duty, unit_duty, excluded, reason, audited, quantity, value, tax
+    stockpile_categories?: { category: string; value: string; tax: string }[]; // EX203D totals, in box 5
   };
+  stockpile?: Stockpile[];             // excise: the EX203D rows entered (PUT them with the return)
 };
+// Excise ER Art. 11 (EXCISE.md "EX203D"): the item (stock-tracked excise goods), the day the tax rose (in the period),
+// the tax already paid per unit (0 up to the new unit tax), units excluded (0 up to those held) and why (required with
+// exclusions or without audited records); box 5 then takes the schedule, and a manual box 5 with one is
+// `422 adjustments.5: duplicate`. 422 stockpile.item_id: invalid, stockpile.date: invalid_date, stockpile: duplicate |
+// too_long (200 rows).
+type Stockpile = { item_id: string; date: string; previous_duty: string; excluded?: string; reason?: string;
+                   audited?: boolean };
 ```
 
 Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks)): `drafts_in_period`,
@@ -1558,7 +1625,8 @@ through a live provider), `einvoice_not_reported` (sent, but the provider has no
 tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
 `bank_income`, `expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
 `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
-`correction_later_than_required`, `input_tax_deferred`, `input_tax_released`; excise: `excise_credit_notes`,
+`correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
+e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
 Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`.
 

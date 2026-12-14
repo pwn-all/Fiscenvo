@@ -159,6 +159,14 @@ async fn budgets_and_group_consolidation() {
         .await;
     let gid = group["id"].as_str().unwrap().to_string();
     let pl = ceo.ok("GET", &format!("/api/groups/{gid}/report?kind=pl&from=2026-01-01&to=2026-12-31"), None).await;
+    let at = |day: &str| format!("/api/groups/{gid}/intercompany?as_of=2026-03-{day}");
+    let r = ceo.ok("GET", &at("19"), None).await;
+    assert_eq!(r["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(r["balances"][0]["receivable"], "10500.00");
+    let r = ceo.ok("GET", &at("20"), None).await;
+    let docs = r["documents"].as_array().unwrap();
+    assert!(docs.iter().any(|d| d["purchase"].is_string() && d["sale"].is_null()));
+    assert!(docs.iter().any(|d| d["sale"].is_string() && d["purchase"].is_null()));
     let rev = &section(&pl, "revenue")["subtotal"];
     assert_eq!(rev["amounts"], json!(["15000.00", "0"]), "{pl}");
     assert_eq!((rev["elimination"].as_str(), rev["total"].as_str()), (Some("-10000.00"), Some("5000.00")));

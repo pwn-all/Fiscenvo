@@ -66,12 +66,43 @@ fn supplies_basis_after() -> Date {
 pub struct Settings {
     /// The company makes exempt supplies too: the purchase form asks what each purchase is used for.
     pub exempt_supplies: bool,
+    pub ecommerce: Vec<Ecommerce>,
+    #[serde(skip)]
+    pub membership: Vec<YearEnd>,
     /// An FTA approval to recover residual input tax at another percentage.
     pub special: Option<Special>,
     /// Tax years that end early (Art. 55(4)-(5), 58(13)).
     pub year_ends: Vec<YearEnd>,
     /// The actual use measured for a tax year (Art. 55(11)).
     pub actual_use: Vec<ActualUse>,
+}
+
+/// Recorded questionnaire answers, one per calendar year (ER Art. 72).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ecommerce {
+    pub exceeded_on: String,
+    pub taxable: Decimal,
+    pub qualifying: bool,
+}
+
+impl Ecommerce {
+    pub fn applies(&self, cal: &Calendar, date: Date) -> bool {
+        let Some(d) = v::parse_date(&self.exceeded_on) else { return false };
+        if !self.qualifying || self.taxable <= Decimal::from(100_000_000) || d.year() < 2022 {
+            return false;
+        }
+        let (target, months) = if d.year() == 2022 { (2023 * 12 + 6, 18) } else { ((d.year() + 1) * 12, 24) };
+        let mut start = filings::first_of(target);
+        if cal.vat_first_end.is_some() {
+            start = start.max(cal.vat_anchor)
+        }
+        let p = filings::vat_period(cal, start);
+        if p.start < start {
+            start = p.end.next_day().unwrap_or(start)
+        }
+        let end = filings::first_of(start.year() * 12 + start.month() as i32 - 1 + months);
+        date >= start && date < end.replace_day(start.day()).unwrap_or(end)
+    }
 }
 
 /// Why a tax year ends early: Art. 55(4)(a)-(c), 58(13) and 55(5).
@@ -137,6 +168,19 @@ impl Settings {
         let mut e = Errors::default();
         if self.year_ends.len() > 50 || self.actual_use.len() > 50 {
             e.add(if self.year_ends.len() > 50 { "year_ends" } else { "actual_use" }, "too_many");
+        }
+        let mut years = BTreeSet::new();
+        if self.ecommerce.len() > 50 {
+            e.add("ecommerce", "too_many")
+        }
+        for x in &self.ecommerce {
+            if v::parse_date(&x.exceeded_on).is_none_or(|d| d.year() < 2022 || !years.insert(d.year())) {
+                e.add("ecommerce.exceeded_on", "invalid_date")
+            }
+            e.decimal("ecommerce.taxable", x.taxable, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+            if x.qualifying && x.taxable <= Decimal::from(100_000_000) {
+                e.add("ecommerce.taxable", "out_of_range")
+            }
         }
         let mut seen = BTreeSet::new();
         for (i, y) in self.year_ends.iter().enumerate() {
@@ -212,14 +256,14 @@ impl Settings {
         // A year end moves the tax years after it; one changed by deregistration reports in its own, final, period.
         for (s, o) in both {
             for d in s.year_ends.iter().filter(|y| !o.year_ends.contains(y)).filter_map(|y| v::parse_date(&y.date)) {
-                out.push((filings::vat_period(cal, reported_on(s, d)).start, "year_ends"));
+                out.push((filings::vat_period(cal, reported_on(s, cal, d)).start, "year_ends"));
             }
         }
         for (s, o) in both {
             for d in
                 s.actual_use.iter().filter(|a| !o.actual_use.contains(a)).filter_map(|a| v::parse_date(&a.year_end))
             {
-                out.push((filings::vat_period(cal, reported_on(s, d)).start, "actual_use"));
+                out.push((filings::vat_period(cal, reported_on(s, cal, d)).start, "actual_use"));
             }
         }
         out.into_iter().min()
@@ -251,15 +295,30 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
         .bind(ctx.id)
         .fetch_one(&st.db)
         .await?;
-    data.map_or_else(|| Ok(Settings::default()), |d| open_doc(&ctx.dek, "vat_recovery", ctx.id, &d))
+    let mut s = match data {
+        Some(d) => open_doc(&ctx.dek, "vat_recovery", ctx.id, &d)?,
+        None => Settings::default(),
+    };
+    if let Some(group) = crate::vat_group::load(st, ctx).await? {
+        s.membership = group.boundaries(ctx.id)
+    }
+    Ok(s)
 }
 
-pub const ROTATED: &[Rotated] = &[Rotated {
-    column: "companies.vat_recovery_enc",
-    aad: "vat_recovery",
-    select: "SELECT id, vat_recovery_enc AS data FROM companies WHERE id = $1 AND vat_recovery_enc IS NOT NULL",
-    update: "UPDATE companies SET vat_recovery_enc = $2 WHERE id = $1",
-}];
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "companies.vat_group_enc",
+        aad: "vat_group",
+        select: "SELECT id, vat_group_enc AS data FROM companies WHERE id = $1 AND vat_group_enc IS NOT NULL",
+        update: "UPDATE companies SET vat_group_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "companies.vat_recovery_enc",
+        aad: "vat_recovery",
+        select: "SELECT id, vat_recovery_enc AS data FROM companies WHERE id = $1 AND vat_recovery_enc IS NOT NULL",
+        update: "UPDATE companies SET vat_recovery_enc = $2 WHERE id = $1",
+    },
+];
 
 pub fn routes() -> Router<AppState> {
     // Under tax-settings: the Tax area, and PUT needs an API token's full scope like the calendar.
@@ -281,8 +340,9 @@ async fn put_settings(
     if cal.is_none() && !(s.year_ends.is_empty() && s.actual_use.is_empty()) {
         return Err(AppError::conflict("not_configured", "Set up the tax calendar first"));
     }
-    s.validate(cal.as_ref())?;
     let before = load(&st, &ctx).await?;
+    s.membership = before.membership.clone();
+    s.validate(cal.as_ref())?;
     // Filed periods and closed books keep the figures they were filed with.
     if let (Some((changed, field)), Some(locked)) =
         (s.first_change(&before, cal.as_ref()), filings::locked_until(&st.db, ctx.id).await?)
@@ -328,15 +388,21 @@ pub fn whole_percent(part: Decimal, whole: Decimal) -> Option<Decimal> {
 /// The VAT tax year holding `d` (Art. 55(1)-(3)): the calendar year for monthly periods; for quarterly ones the year
 /// ending with the quarter that ends in January, February or March. A year end of Art. 55(4)-(5) or 58(13) cuts it:
 /// the year ends that day and the next one starts the day after.
-// shortcut: a first tax year that starts on registration is taken as a whole year (the Art. 55(12) threshold is not
-// reduced for it); record an "fta" year end if the FTA set a different one.
 pub fn tax_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
-    let end_month =
-        if cal.vat_months == 1 { 12 } else { (u8::from(filings::vat_period(cal, d).end.month()) as i32 - 1) % 3 + 1 };
+    let end_month = match cal.vat_months {
+        1 => 12,
+        12 => cal.vat_first_end.map_or_else(|| (cal.vat_anchor.month() as i32 + 10) % 12 + 1, |e| e.month() as i32),
+        _ => cal
+            .vat_first_end
+            .map_or_else(|| (cal.vat_anchor.month() as i32 + 1) % 3 + 1, |e| (e.month() as i32 - 1) % 3 + 1),
+    };
     let index = d.year() * 12 + u8::from(d.month()) as i32 - 1;
     let end_index = index + (end_month - 1 - index).rem_euclid(12);
     let (mut start, mut end) = (filings::first_of(end_index - 11), filings::last_of(end_index));
-    for cut in s.year_ends.iter().filter_map(|y| v::parse_date(&y.date)) {
+    if cal.vat_first_end.is_some() && d >= cal.vat_anchor {
+        start = start.max(cal.vat_anchor)
+    }
+    for cut in s.year_ends.iter().chain(&s.membership).filter_map(|y| v::parse_date(&y.date)).chain(cal.vat_final) {
         if start <= cut && cut < d {
             start = cut.next_day().unwrap_or(cut);
         } else if d <= cut && cut < end {
@@ -349,13 +415,21 @@ pub fn tax_year(s: &Settings, cal: &Calendar, d: Date) -> (Date, Date) {
 /// The day the adjustments of the tax year ending `year_end` are reported and booked on: the first day of the next tax
 /// year, whose first VAT period carries them (Art. 55(9), 58(16)); after deregistration there is no next year, so the
 /// year's last day, in the final return.
-fn reported_on(s: &Settings, year_end: Date) -> Date {
-    if s.deregistered_on(year_end) { year_end } else { year_end.next_day().unwrap_or(year_end) }
+fn reported_on(s: &Settings, cal: &Calendar, year_end: Date) -> Date {
+    if cal.vat_final == Some(year_end) || s.deregistered_on(year_end) {
+        year_end
+    } else {
+        year_end.next_day().unwrap_or(year_end)
+    }
 }
 
-/// Whole months from `start` to `end`, both included (tax years are made of whole VAT periods).
-fn months(start: Date, end: Date) -> i32 {
-    (end.year() - start.year()) * 12 + u8::from(end.month()) as i32 - u8::from(start.month()) as i32 + 1
+/// Art. 55(12): count whole months and the fraction of each partial calendar month.
+fn threshold(start: Date, end: Date) -> Decimal {
+    let count = (end.year() - start.year()) * 12 + end.month() as i32 - start.month() as i32 + 1;
+    let missed = Decimal::from(start.day() - 1) / Decimal::from(start.month().length(start.year()));
+    let left =
+        Decimal::from(end.month().length(end.year()) - end.day()) / Decimal::from(end.month().length(end.year()));
+    round2(ACTUAL_USE_THRESHOLD * (Decimal::from(count) - missed - left).min(Decimal::from(12)) / Decimal::from(12))
 }
 
 /// Input tax of a range, by what it is used for.
@@ -768,7 +842,7 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
     let (mut it, mut sup, mut recovered) = (InputTax::default(), Supplies::default(), Decimal::ZERO);
     for p in periods(cal, year_start, year_end) {
         // An interval ending with a transfer partway through a period counts only up to it (Art. 58(13)).
-        let a = period(s, cal, docs, p.start, p.end.min(year_end));
+        let a = period(s, cal, docs, p.start.max(year_start), p.end.min(year_end));
         if a.method == "alternative" {
             continue;
         }
@@ -784,8 +858,7 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
             whole_percent(x.taxable, x.total)
         });
         let actual = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
-        let threshold =
-            round2(ACTUAL_USE_THRESHOLD * Decimal::from(months(year_start, year_end).min(12)) / Decimal::from(12));
+        let threshold = threshold(year_start, year_end);
         let difference = actual - recoverable;
         ActualUseFigures {
             method: a.method.clone(),
@@ -828,7 +901,7 @@ fn year_reported_in(s: &Settings, cal: &Calendar, start: Date, end: Date) -> Opt
         .into_iter()
         .flatten()
         .map(|d| tax_year(s, cal, d))
-        .find(|y| (start..=end).contains(&reported_on(s, y.1)))
+        .find(|y| (start..=end).contains(&reported_on(s, cal, y.1)))
 }
 
 /// The percentage residual input tax is finally recovered at for the tax year `y`: an approved alternative method's,
@@ -950,7 +1023,7 @@ pub fn capital_adjustments(
                 (Some((how, d)), _) => rows.push((how, d, true, false)),
                 _ if !held(y.0) => {}
                 (None, Some(t)) => rows.push((used.as_str(), t.max(returned_on), false, false)),
-                (None, None) => rows.push((used.as_str(), reported_on(s, y.1).max(returned_on), false, false)),
+                (None, None) => rows.push((used.as_str(), reported_on(s, cal, y.1).max(returned_on), false, false)),
             }
             for (how, on, after_disposal, reversal) in rows {
                 if !wanted(on) {
@@ -1062,9 +1135,9 @@ pub(crate) fn postings_net_of_assets(
         }
         years.insert(tax_year(s, cal, start));
     }
-    for y in years.into_iter().filter(|y| reported_on(s, y.1) <= today) {
+    for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today) {
         let Some(w) = annual(s, cal, docs, y) else { continue };
-        let on = reported_on(s, y.1);
+        let on = reported_on(s, cal, y.1);
         if !w.adjustment.is_zero() {
             out.push(entry(on, format!("Input VAT annual adjustment, tax year to {}", y.1), -w.adjustment));
         }
@@ -1099,6 +1172,8 @@ mod tests {
         Calendar {
             vat_months: months,
             vat_anchor: day(anchor),
+            vat_first_end: None,
+            vat_final: None,
             ct_year_end_month: 12,
             reminders: false,
             ct_first: None,
@@ -1120,6 +1195,53 @@ mod tests {
         assert_eq!(whole_percent(d("-5"), d("10")), Some(d("0")), "never below 0");
     }
 
+    #[test]
+    fn assigned_periods_and_ecommerce_windows() {
+        let annual = cal(12, "2026-04-01");
+        assert_eq!(filings::vat_period(&annual, day("2026-12-01")).end, day("2027-03-31"));
+        // Art. 55(2): with 12-month periods the tax year is the period.
+        assert_eq!(tax_year(&Settings::default(), &annual, day("2026-12-01")), (day("2026-04-01"), day("2027-03-31")));
+        let cid = Uuid::nil();
+        let g = crate::vat_group::Group {
+            representative: cid,
+            trn: "100444444400003".into(),
+            group_id: cid,
+            members: vec![crate::vat_group::Member {
+                company: cid,
+                joined: "2027-04-01".into(),
+                left: Some("2027-09-30".into()),
+                trn: None,
+            }],
+        };
+        let s = Settings { membership: g.boundaries(cid), ..Default::default() };
+        assert_eq!(tax_year(&s, &cal(1, "2027-01-01"), day("2027-05-01")), (day("2027-04-01"), day("2027-09-30")));
+        let mut c = cal(3, "2027-03-15");
+        c.vat_first_end = Some(day("2027-05-31"));
+        c.vat_final = Some(day("2027-09-10"));
+        for (on, a, b) in [
+            ("2027-05-31", "2027-03-15", "2027-05-31"),
+            ("2027-06-01", "2027-06-01", "2027-08-31"),
+            ("2027-09-01", "2027-09-01", "2027-09-10"),
+        ] {
+            let p = filings::vat_period(&c, day(on));
+            assert_eq!((p.start, p.end), (day(a), day(b)));
+        }
+        let mut c = cal(1, "2027-07-01");
+        c.vat_first_end = Some(day("2027-07-31"));
+        let (a, b) = tax_year(&Settings::default(), &c, day("2027-09-15"));
+        assert_eq!(threshold(a, b), d("125000"));
+        assert_eq!(threshold(day("2027-01-16"), day("2027-01-31")), d("10752.69"));
+        let c = cal(3, "2026-02-01");
+        let mut q = Ecommerce { exceeded_on: "2026-12-31".into(), taxable: d("100000000"), qualifying: true };
+        assert!(!q.applies(&c, day("2027-02-01")));
+        q.taxable += d("0.01");
+        for (on, yes) in [("2027-01-31", false), ("2027-02-01", true), ("2029-01-31", true), ("2029-02-01", false)] {
+            assert_eq!(q.applies(&c, day(on)), yes)
+        }
+        q.exceeded_on = "2022-10-10".into();
+        assert!(q.applies(&c, day("2023-08-01")));
+        assert!(!q.applies(&c, day("2025-02-01")));
+    }
     #[test]
     fn tax_years_follow_the_stagger() {
         // Quarters Feb-Apr, May-Jul, Aug-Oct, Nov-Jan: the year ends on 31 January.
@@ -1553,6 +1675,18 @@ mod tests {
         let w = annual(&s, &cal, &docs, tax_year(&s, &cal, day("2026-03-10"))).unwrap();
         let a = w.actual_use.unwrap();
         assert_eq!((w.year_end.as_str(), a.threshold, a.adjustment), ("2026-06-30", d("125000.00"), d("250000.00")));
+        for (base, expected) in [("12500000", "0"), ("12500001", "125000.01")] {
+            let costs = [
+                expense("2026-03-10", "4", "taxable"),
+                expense("2026-03-10", "96", "exempt"),
+                expense("2026-03-10", base, "residual"),
+            ];
+            let docs = docs_of(&[], &costs, &[]);
+            assert_eq!(
+                annual(&s, &cal, &docs, tax_year(&s, &cal, day("2026-03-10"))).unwrap().actual_use.unwrap().adjustment,
+                d(expected)
+            );
+        }
         let full = Settings {
             year_ends: vec![],
             actual_use: vec![ActualUse { year_end: "2026-12-31".into(), ..s.actual_use[0].clone() }],
@@ -1615,7 +1749,7 @@ mod tests {
             year_reported_in(&s, &q, day("2026-07-01"), day("2026-09-30")),
             Some((day("2026-04-01"), day("2026-09-30")))
         );
-        assert_eq!(reported_on(&s, day("2026-09-30")), day("2026-09-30"));
+        assert_eq!(reported_on(&s, &q, day("2026-09-30")), day("2026-09-30"));
         // A year end that is not a VAT period end, or an actual use that is not for a tax year, is refused.
         let bad = Settings {
             year_ends: vec![YearEnd { date: "2026-08-31".into(), reason: "fta".into() }],

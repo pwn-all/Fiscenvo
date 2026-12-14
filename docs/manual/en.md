@@ -157,8 +157,10 @@ Before you prepare returns, open **Settings → Tax & filing** and enter:
 
 | Setting | Where to find it |
 | ------- | ---------------- |
-| VAT period (monthly or quarterly) | Your VAT registration certificate |
+| VAT period (monthly, quarterly or annual) | Your VAT registration certificate |
 | First day of any VAT period | Your VAT registration certificate. It fixes your FTA "stagger". |
+| Assigned first VAT period: last day | Only if the FTA gave you a first period that starts on your registration day: then enter that day as the first day above, and the last day of that first period here. |
+| Last day of VAT registration | Only when you deregister: your final VAT period ends that day. |
 | Financial year end month | Your Corporate Tax registration (most companies: December) |
 | Email reminders | On by default. Sent to owners, admins and accountants. |
 | We refund VAT to tourists under the Tax Refunds for Tourists Scheme | Tick it only if you are registered with the scheme's operator: box 2 of your returns then takes the refunds. |
@@ -1696,6 +1698,37 @@ you when.
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
 that needs them stays out of box 9 until they are complete, and comes back in the first open return due after that.
 A filed return never changes.
+
+### 6.15 VAT groups, e-commerce by emirate and stockpiling
+
+**A VAT group** files one VAT return for all its member companies, through the representative member.
+
+1. Open **Consolidation** and pick (or create) a group that holds exactly the companies of the VAT group. You must be
+   an owner of every one of them.
+2. Open **VAT group**, choose the representative member and enter the group TRN from the certificate.
+3. For each member enter its first day in the group (and, when it leaves, its last day), as the FTA approved them.
+   Each member needs its tax calendar and its own TIN in its company profile.
+4. From then on, invoices carry the group TRN. Sales to another member have no VAT and are not sent as e-invoices
+   until the end of 2028; record purchases from another member as out of scope.
+5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
+   period in every member.
+
+On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
+lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox
+to review and convert. When the buyer's stock receipt is linked to that purchase, the group report keeps the
+seller's margin out of profit until the goods are resold outside the group.
+
+**E-commerce above AED 100 million.** If your taxable e-commerce supplies passed AED 100 million in a calendar year,
+open **Settings → Tax & filing → Input VAT recovery** and, in the first step, add that year: the date it was passed,
+the amount and the Qualifying Registrant confirmation. For the next two years your e-commerce invoices are reported
+in the emirate of the delivery address, and each emirate's box shows e-commerce and other supplies separately. Check
+**E-commerce invoices without a UAE delivery emirate** before you approve.
+
+**Stockpiling (EX203D) and sugar reports.** When an excise rate rises, open that month's excise return, add each
+product you held under **Stockpiling (EX203D)** with the excise tax already paid per unit, any units to exclude and
+whether your stock records are audited, and save: box 5 is worked out. For a sweetened drink with less than 8 g of
+sugar, upload the laboratory report to Files and pick it on the product with the day the FTA accepted it; until then
+the highest rate applies.
 
 ## 7. Corporate Tax
 

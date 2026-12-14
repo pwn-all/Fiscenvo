@@ -9,6 +9,7 @@
 	import { emptyItem, hsDigits, type Item, type ItemData, type Tracking } from '#lib/items.ts';
 	import type { Supplier } from '#lib/purchasing.ts';
 	import type { Locations } from '#lib/inventory.ts';
+	import type { FileItem } from '#lib/files.ts';
 	import { CONTENT_CATEGORIES, EXCISE_CATEGORIES, STAMP_CATEGORIES, type ExciseItem, type ExciseProfile } from '#lib/excise.ts';
 	import Picker from './Picker.svelte';
 	import Field from './Field.svelte';
@@ -67,6 +68,7 @@
 	let safety = $state(String(item?.safety_days ?? ''));
 	let suppliers = $state<Supplier[]>([]);
 	let excise = $state<ExciseProfile | null>(null);
+	let reports = $state<FileItem[]>([]);
 	let catalogue = $state<Item[]>([]);
 	// svelte-ignore state_referenced_locally
 	let isExcise = $state(!!d.excise);
@@ -100,6 +102,14 @@
 	const dec = (v: string | null | undefined) => (!v?.trim() ? null : isDecimal(v, 4) ? null : 'invalid_decimal');
 	const showExcise = $derived(d.item_type !== 'S' && (!!excise?.registered || !!item?.excise));
 	const drink = $derived(x.category === 'sweetened' || x.category === 'carbonated');
+	// A lower sugar band needs the FTA-accepted laboratory report, kept in Files (CD 197/2025 Art. 13(4)).
+	$effect(() => {
+		if (isExcise && drink)
+			get<FileItem[]>(`/api/companies/${cid}/files?all=true`).then(
+				(list) => (reports = list),
+				() => {}
+			);
+	});
 	const categoryOpts = EXCISE_CATEGORIES.map((c) => ({ value: c, label: tc('ex.cat', c), hint: tc('ex.cath', c) }));
 	function pickCategory(c: string) {
 		x.category = c as ExciseItem['category'];
@@ -188,6 +198,7 @@
 							content: CONTENT_CATEGORIES.includes(x.category) ? (opt(x.content ?? undefined) ?? null) : null,
 							volume_l: drink ? (opt(x.volume_l ?? undefined) ?? null) : null,
 							sugar_g: drink ? (opt(x.sugar_g ?? undefined) ?? null) : null,
+							lab_report: drink ? x.lab_report : null,
 							stamps: x.stamps
 						}
 					: null
@@ -329,9 +340,28 @@
 						{/if}
 						{#if drink}
 							<Field id="it-ex-vol" label={t('ex.volume_l')} bind:value={x.volume_l} inputmode="decimal" dir="ltr" placeholder="0.33" hint={t('ex.volume_hint')} error={errors['excise.volume_l']} />
-							<Field id="it-ex-sugar" label={t('ex.sugar_g')} bind:value={x.sugar_g} optional inputmode="decimal" dir="ltr" hint={t('ex.sugar_hint')} error={errors['excise.sugar_g']} />
+							<Field id="it-ex-sugar" label={t('ex.sugar_g')} bind:value={x.sugar_g} optional inputmode="decimal" dir="ltr" hint={t('vg.sugar')} error={errors['excise.sugar_g']} />
 						{/if}
 					</div>
+					{#if drink}
+						<Picker
+							id="it-lab"
+							label={t('vg.lab')}
+							value={x.lab_report?.file_id ?? ''}
+							options={[{ value: '', label: t('common.none') }, ...reports.map((r) => ({ value: r.id, label: r.name }))]}
+							onchange={(id) => {
+								const r = reports.find((r) => r.id === id);
+								x.lab_report = r ? { file_id: id, version_id: r.version_id, accepted_on: '', accredited: false } : null;
+							}}
+							error={errors['excise.lab_report']}
+						/>
+						{#if x.lab_report}
+							<div class="grid c2">
+								<Field id="it-accepted" type="date" label={t('vg.accepted')} bind:value={x.lab_report.accepted_on} />
+							</div>
+							<label class="check"><input type="checkbox" bind:checked={x.lab_report.accredited} /><span>{t('vg.accredited')}</span></label>
+						{/if}
+					{/if}
 					<label class="check">
 						<input type="checkbox" bind:checked={x.stamps} />
 						<span class="stack tiny"><span>{t('ex.stamps')}</span><span class="hint">{t('ex.stamps_hint')}</span></span>

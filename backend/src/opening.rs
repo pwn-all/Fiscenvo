@@ -186,7 +186,8 @@ async fn refused(st: &AppState, ctx: &CompanyCtx, cutover: Date) -> AppResult<()
         return Err(AppError::conflict("period_locked", "The books are closed over this cut-over"));
     }
     let filed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed' AND period_start <= $2)",
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed' AND period_start <= $2) \
+         OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start <= $2)",
     )
     .bind(ctx.id)
     .bind(cutover)

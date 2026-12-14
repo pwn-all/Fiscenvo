@@ -1178,3 +1178,75 @@ async fn deductions_consume_original_duty_across_sugar_change() {
     ceo.ok("PUT",&format!("{url}/export-evidence"),Some(json!({"kind":"direct","exported_on":"2026-01-09","customs_declaration":"101-1","transport_document":"AWB 176-1"}))).await;
     assert_eq!(boxed(&ceo.ok("GET", &jan, None).await, "7").1, d("1038.14"));
 }
+
+#[tokio::test]
+async fn stockpile_and_accepted_sugar_evidence() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Beverages LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT",&format!("{base}/excise/settings"),Some(json!({"registered":true,"trn":"100234567800003","registered_from":"2025-12-01","activities":["importer"],"export_evidence":true}))).await;
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let evidence =
+        ceo.ok("POST", &format!("{base}/files"), Some(json!({"filename":"declaration.png","file":PNG}))).await;
+    let drink = json!({"category":"sweetened","retail_price":"3","volume_l":"1","sugar_g":"4"});
+    let juice = item(&mut ceo, &base, "Juice", "JU", drink.clone()).await;
+    for day in ["2026-01-30", "2026-01-31"] {
+        movement(
+            &mut ceo,
+            &base,
+            &juice,
+            json!({"kind":"receipt","quantity":"10","unit_cost":"1","date":day,"excise":"production"}),
+        )
+        .await;
+    }
+    let jan = format!("{base}/filings/excise/2026-01-01");
+    assert_eq!(boxed(&ceo.ok("GET", &jan, None).await, "2").1, d("21.80"));
+    let path = format!("{base}/items/{juice}");
+    let mut body = json!({"name":"Juice","sku":"JU","item_type":"G","unit_code":"H87","price":"30","track_stock":true,"excise":drink});
+    body["excise"]["lab_report"] = json!({"file_id":uuid::Uuid::nil(),"version_id":evidence["version_id"],"accepted_on":"2026-01-31","accredited":true});
+    assert_eq!(ceo.call("PUT", &path, Some(body.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    body["excise"]["lab_report"]["file_id"] = evidence["id"].clone();
+    ceo.ok("PUT", &path, Some(body)).await;
+    assert_eq!(
+        ceo.call("DELETE", &format!("{base}/files/{}", evidence["id"].as_str().unwrap()), None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(boxed(&ceo.ok("GET", &jan, None).await, "2").1, d("10.90"));
+    let energy = item(&mut ceo, &base, "Energy", "E1", json!({"category":"energy","retail_price":"10"})).await;
+    let cola =
+        item(&mut ceo, &base, "Cola", "C1", json!({"category":"sweetened","retail_price":"3","volume_l":"1"})).await;
+    for id in [&energy, &cola] {
+        movement(&mut ceo, &base, id, json!({"kind":"receipt","quantity":"20","unit_cost":"2","date":"2025-12-31"}))
+            .await;
+    }
+    let mut req = json!({"stockpile":[{"date":"2026-01-01","item_id":energy,"previous_duty":"4","excluded":"2","reason":"Exempt","audited":true},
+        {"date":"2026-01-01","item_id":cola,"previous_duty":"1","excluded":"0","reason":"","audited":true}]});
+    let r = ceo.ok("PUT", &jan, Some(req.clone())).await;
+    assert_eq!(boxed(&r, "5"), (d("240"), d("19.80")));
+    let categories = &r["excise"]["stockpile_categories"];
+    assert_eq!(num(&categories[0]["tax"]) + num(&categories[1]["tax"]), boxed(&r, "5").1);
+    let lines = &r["excise"]["declarations"]["stockpile"];
+    assert_eq!(num(&lines[0]["acquired"]), d("20"));
+    assert_eq!(num(&lines[0]["tax"]), d("18"));
+    assert_eq!(num(&lines[1]["tax"]), d("1.80"));
+    req["stockpile"][0]["reason"] = json!("");
+    assert_eq!(ceo.call("PUT", &jan, Some(req)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}

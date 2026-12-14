@@ -121,7 +121,7 @@ of the EX200 return.
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
-| Stockpiling | Entered on the return | Due | 5 |
+| Stockpiling | EX203D schedule or manual totals | Due | 5 |
 | Other deductible tax: a rate fall (Law Art. 16(1)(c)), tax paid in error, the 2026 sugar transition (FTA Decision No. 11 of 2025) | Entered on the return | Deductible | 7 |
 
 Notes:
@@ -186,10 +186,41 @@ retail sales price) and the excise tax:
 | 2 | Excise Tax due on the production of excise goods |
 | 3 | Release from a designated zone, not requiring customs clearance |
 | 4 | Release from a designated zone, requiring customs clearance |
-| 5 | Stockpiling (entered: value and tax) |
+| 5 | Stockpiling from EX203D or manual totals |
 | 6 | Total due (1 to 5) |
 | 7 | Deductible Excise Tax (derived, plus or minus what you enter; never below zero) |
 | 8 | Payable (6 − 7). Below zero, the excess is carried forward (Law Art. 20). |
+
+**Stockpiling (EX203D).** When a tax rate rises, or goods become excise goods, the goods a business holds beyond its
+usual stock are taxed on the difference (Executive Regulation Art. 11, as amended by Cabinet Decision 108/2023). On
+the return of that month, **Stockpiling (EX203D)** takes each affected item (stock-tracked excise goods) with the day
+the tax rose, the tax already paid per unit and any units to exclude, and works out from its stock history outside
+designated zones:
+
+- the units held on that day and acquired before it (Art. 11(2)(a), (c));
+- the average monthly stock: the stock at the end of each of the 12 months before that day, over 12 (Art. 11(2)(b));
+- the units sold in those 12 months; when the stock is above two months of average sales (sales over 6), the
+  excess is the stock above two months of sales instead (Art. 11(3)); without audited stock records, the whole stock
+  (Art. 11(4)-(5));
+- the excess units times the designated retail price (value) and times the new unit tax less the tax already paid
+  (tax), totalled by category into box 5.
+
+Exclusions (stock whose tax was paid, exempted, returned or deferred, or not for sale in the UAE: Art. 11(1)) need
+a reason, and so does a schedule without audited records. Example (test `stockpile_and_accepted_sugar_evidence`):
+20 cans of an energy drink (AED 10, tax AED 5 a can) received the day before, 2 excluded, AED 4 paid: 18 units, value
+AED 180, tax AED 18; with 20 litres of a sweetened drink without a laboratory report (AED 1.09 a litre, AED 1 paid):
+AED 1.80; box 5 AED 240.00 and AED 19.80. A schedule replaces box 5 entered by hand (both: `422 adjustments.5:
+duplicate`); delete its rows to enter an outside computation instead.
+
+**Sugar evidence.** A sweetened drink is taxed below the highest band only with a laboratory report the FTA accepted
+(Cabinet Decision 197/2025 Art. 13(4); FTA Decision 11/2025 Art. 1: a report of an accredited laboratory): upload it
+to Files, pick it on the item, confirm the laboratory is accredited and enter the day the FTA accepted it. From
+1 January 2026 a recorded sugar value below 8 g counts from that day; before it, and without a report, the drink is
+taxed at AED 1.09 a litre. A report accepted later reclassifies the item's open movements from that day, never a filed
+excise return or closed books (`409 excise_filed`); the file cannot be deleted while an item relies on it
+(`409 file_in_use`). Periods filed or closed before this rule keep the values they were filed with. The deduction of
+Art. 2 of FTA Decision 11/2025 for drinks taxed in the highest band covered tax periods up to 30 June 2026 only, so
+no schedule is built for it.
 
 On EmaraTax, boxes 1 to 5 and 7 are filled from the declarations the company submits during the month.
 The return page lists them so they can be declared and checked:
@@ -329,6 +360,9 @@ type ExciseItem = { category: 'cigarettes' | 'tobacco' | 'e_liquid' | 'e_device'
   content?: string;            // cigarettes, grams or ml per unit (minimum excise price)
   volume_l?: string;           // ready-to-drink litres per unit (sweetened and carbonated drinks: required)
   sugar_g?: string;            // g of sugar and other sweeteners per 100 ml; empty: the highest band
+  lab_report?: { file_id: string; version_id: string; // the FTA-accepted laboratory report, a file and its version
+    accepted_on: string; accredited: boolean } | null; //   (422 excise.lab_report: invalid: not in Files, not
+                               //   accredited, no date or no sugar value); a lower band applies from accepted_on
   stamps: boolean };           // needs digital tax stamps
 // ItemData.excise?: ExciseItem (track_stock required); Location.designated_zone?: string (≤ 20),
 // Location.zone_customs: boolean; MovementData.excise?: 'import' | 'production' (receipts) |

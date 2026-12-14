@@ -968,7 +968,10 @@ group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its 
 group representative's (MoF Mandatory Fields v1.1 §2; Guidelines §13.2). The TIN then defaults from the
 Corporate Tax TRN, never from the VAT TRN, and saving the profile without either is refused (`422 tin:
 required`). The seller's second tax identifier that PINT AE allows for group members (IBT-032, optional) is not
-written.
+written. Once the group is registered on **Consolidation** ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)),
+a member's documents carry the registration's group TRN from its first day in the group whatever TRN its profile
+holds, so the profile may keep the member's own TRN (consolidation then tells the members apart), and a sale to
+another member is excluded as `tax_group` and issued out of scope without the customer being marked.
 
 ## Changes of registered data
 

@@ -175,6 +175,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Partial exemption** for companies with exempt supplies: each purchase says what it is used for, the VAT return
   computes the recovery percentage per period and the yearly correction (Executive Regulation Art. 55), and an
   FTA-approved percentage can replace it ([details](docs/TAX-FILING.md#partial-exemption)).
+- **VAT groups and special periods**: the representative company of the VAT group prepares a single VAT return and a
+  single FTA Audit File from the books of all its member companies. Sales between the member companies are outside the
+  scope of VAT and stay out of e-invoicing until 2028. VAT periods assigned by the FTA (first, final and annual) are
+  supported, and a shorter tax year gets a proportional actual-use threshold. E-commerce supplies above AED 100
+  million are reported per emirate of receipt ([details](docs/TAX-FILING.md#vat-groups)).
 - **Receipt scanning on the device.** A photo of a receipt fills the expense form: supplier, TRN, date, number,
   net amount, VAT, category and VAT treatment, with 5% and net + VAT = total checks.
   - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.
@@ -345,8 +350,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   is accepted, goods are delivered, a batch or an employee's visa is about to expire, leave is requested, a deal
   moves… and the conditions hold, then email, notify, create a task, set a field or
   call a webhook", with a run log, a dry run and loop and flood guards ([details](docs/CUSTOMIZATION.md)).
-- **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with
-  the trade between them eliminated by TRN ([details](docs/CONSOLIDATION.md)).
+- **Group consolidation** of your companies: profit and loss, balance sheet and trial balance with the trade between
+  them eliminated by TRN. Intercompany balances and documents are reconciled; a sale to another member can become a
+  draft purchase in that member's inbox; and the margin on stock sold between members is deferred until the goods are
+  resold outside the group ([details](docs/CONSOLIDATION.md)).
 - **Bank** ([details](docs/BANK.md)):
   - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
     deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
@@ -532,12 +539,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **One-file download for Windows, macOS and Linux**: Fiscenvo on your own computer with its own
   PostgreSQL, on this computer only unless you open it to your network (https with the install's own
   certificate) or to the internet behind your https tunnel ([download and run](#download-and-run)).
-- **UAE Excise Tax** for importers, producers, stockpilers and designated-zone warehouse keepers: excise
-  goods with the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended
-  designated zones, imports, production, releases and deductions read from stock, the monthly EX200 return
-  with its EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule,
-  and the Excise FAF with the FTA's transfer references, the stock held at registration, foreign-currency
-  purchases and a read-back check ([details](docs/EXCISE.md)).
+- **UAE Excise Tax** for importers, producers, stockpilers and designated-zone warehouse keepers: excise goods with
+  the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended designated zones,
+  imports, production, releases and deductions read from stock, the monthly EX200 return with its
+  EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule, and the Excise FAF
+  with the FTA's transfer references, the stock held at registration, foreign-currency purchases and a read-back
+  check. Box 5 is filled from an EX203D stockpiling schedule worked out from the stock history. A drink is taxed at a
+  lower sugar band only with a laboratory report accepted by the FTA, kept in Files ([details](docs/EXCISE.md)).
 
 **Payments**
 

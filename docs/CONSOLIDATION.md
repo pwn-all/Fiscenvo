@@ -52,11 +52,29 @@ removed.
 
 - VAT, which is owed to or reclaimed from the FTA, not between members.
 - Cash and bank movements.
-- Stock and fixed assets. Unrealised profit in stock or assets bought from another member is not
-  eliminated. This is a shortcut. The seller's cost of goods sold (and excise) on an intercompany sale
-  is removed with the sale, which is right while the buyer still holds the goods; once the buyer has
-  used or resold them, the group's cost of those goods is understated until stock is tracked across
-  members.
+- Fixed assets, and stock bought from another member without a receipt linked to the purchase (below).
+
+**Unrealised profit on stock (accrual basis).** Goods one member sells to another stay inside the group until the
+buyer sells them on. When the buyer receives them into stock with a receipt linked to its purchase of the seller's
+invoice (same document number, and receipts covering the purchase's whole net amount), the report puts the seller's
+cost of sales back and takes the margin still held in the buyer's stock out of inventory and profit. Each sale or
+delivery by the buyer outside the group releases its weighted-average share of that margin. Example (scenario test
+`intercompany_margin_follows_the_billed_receipt_until_resale`): goods costing AED 80 sold to the other member for
+AED 100 carry at AED 80 in the group's stock and no profit; when the buyer resells them outside the group, the group's
+profit includes the AED 20 in that period. Not traced: a purchase only partly received into stock, returns, and goods
+sold on to a third member (their margin stays deferred).
+
+**Intercompany reconciliation.** On the group page, **Intercompany reconciliation** (as at the report's end date)
+shows, for each seller and buyer, the receivable in the seller's books on its intercompany sales (payments included)
+against the payable in the buyer's books on its purchases from the seller, and every intercompany document with
+the side that recorded it, matched by document number and kind (invoice or credit note). For a sale the buyer has
+not recorded and that was not sent as an e-invoice, **Create purchase draft** puts it into the buyer's purchases
+inbox, as a received e-invoice with the seller's number, lines and VAT, to review and convert there; a second
+request, or one for a document the buyer already holds, is refused (`409 already_mirrored`), and the provider's
+copy arriving later with the same invoice UUID joins the draft instead of adding one. It needs the accountant role
+(and access to accounting, sales and purchases) in every company, and write access to purchases in the buyer.
+Members that share a VAT group TRN on their profiles cannot be told apart: keep each member's own TRN on its
+profile ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)).
 
 **When the two sides differ.**
 
@@ -84,6 +102,8 @@ Account-level routes (no company in the path).
 | PUT | `/api/groups/:id` | `GroupIn` | `Group` |
 | DELETE | `/api/groups/:id` | – | `204` |
 | GET | `/api/groups/:id/report?kind=pl\|bs\|tb&from=&to=&basis=` | – | `GroupReport` |
+| GET | `/api/groups/:id/intercompany?as_of=YYYY-MM-DD` | – | `Intercompany` |
+| POST | `/api/groups/:id/intercompany/:invoice_id/mirror` | – | the buyer's inbox document (as `GET /inbound/:id`) |
 
 A group can also be a Corporate Tax **Tax Group** (`tax_group`, set with `PUT /api/groups/:id/tax-group`
 by an owner of every member; see [CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)). Editing the group
@@ -108,6 +128,23 @@ type GroupReport = {
 };
 ```
 
+```ts
+type Intercompany = {                 // seller and buyer: indexes into the group's companies
+  balances: { seller: number; buyer: number; receivable: string; payable: string; difference: string }[];
+  documents: { seller: number; buyer: number; number: string; credit: boolean; sale?: string; sales_aed?: string;
+               sent?: boolean; draft?: string /* the buyer's inbox document */; purchase?: string;
+               purchases_aed?: string }[];
+};
+```
+
+`intercompany` and `mirror` need the accountant role and read access to accounting, sales and purchases in every
+company (`403`), `mirror` write access to purchases in the buyer; `422 as_of: invalid_date`; `mirror`: `404` (no such
+issued sale, or no member with the customer's TRN), `422 invoice: invalid` (not issued, sent as an e-invoice, or billed
+as an agent), `422 buyer: ambiguous` (two members with that TRN), `409 already_mirrored`, `409 inbox_busy`. Audited
+`intercompany.mirrored` in the seller (invoice and buyer ids) and `inbound.uploaded` in the buyer. A group that holds
+a VAT group's registration cannot change its companies or be deleted (`409 vat_group_history`; see
+[API.md → VAT groups](API.md#vat-groups)).
+
 Errors (422 `fields`):
 
 - `companies: two_to_twenty`;
@@ -118,8 +155,8 @@ The web app exports each report as CSV.
 
 ## Limits
 
-- **TRN only.** Matching uses the TRN, not names or e-invoice identifiers. Members in one VAT group
-  share a TRN, so their trade is attributed to the first other member with that TRN.
+- **TRN only.** Matching uses the TRN, not names or e-invoice identifiers. Members whose profiles carry their VAT
+  group's TRN share it, so their trade is attributed to the first other member with that TRN.
 - **Full consolidation only.** There are no minority interests, equity method or ownership
   percentages: every member counts 100%.
 - **Share capital and investments in subsidiaries are not eliminated.** If the parent records its

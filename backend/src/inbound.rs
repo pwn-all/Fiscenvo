@@ -668,6 +668,8 @@ pub fn expense_from(
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 struct InboundDoc {
+    #[serde(default)]
+    intercompany: Option<(Uuid, Uuid)>,
     filename: Option<String>,
     xml: String,
     parsed: Option<Parsed>,
@@ -887,8 +889,50 @@ pub(crate) async fn insert_from_mailbox(
     Ok(id)
 }
 
+pub(crate) async fn mirror(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    seller: Uuid,
+    sale: &crate::invoices::Stored,
+) -> AppResult<Value> {
+    let number = sale.number.as_deref().ok_or_else(AppError::not_found)?;
+    let xml = crate::pint_ae::to_xml(number, &sale.doc)?;
+    if xml.len() > XML_MAX {
+        return Err(AppError::field("xml", "too_large"));
+    }
+    let mut doc = InboundDoc::new(xml, Some(format!("intercompany-{}.xml", sale.id)));
+    doc.intercompany = Some((seller, sale.id));
+    let p = doc.parsed.as_ref().ok_or_else(|| AppError::field("invoice", "invalid"))?;
+    let (all, expenses) = with_duplicates(st, ctx).await?;
+    if expenses.iter().any(|e| {
+        same_document(p, e.data.supplier_trn.as_deref(), &e.data.supplier_name, e.data.document_number.as_deref())
+    }) || all.iter().any(|x| {
+        x.status != "dismissed"
+            && x.doc.parsed.as_ref().is_some_and(|q| {
+                same_document(p, q.supplier.trn.as_deref(), &q.supplier.name, Some(&q.number))
+                    || p.uuid.is_some() && p.uuid == q.uuid
+            })
+    }) {
+        return Err(AppError::conflict("already_mirrored", "This purchase is already in the buyer's records"));
+    }
+    let us = Us::load(st, ctx).await?;
+    let draft = store_doc(st, ctx, doc).await?;
+    Ok(draft.detail(None, &us))
+}
+
+pub(crate) async fn mirrored(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid)>> {
+    Ok(load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|x| x.status == "ready")
+        .filter_map(|x| x.doc.intercompany.map(|(_, id)| (id, x.id)))
+        .collect())
+}
+
 async fn store(st: &AppState, ctx: &CompanyCtx, xml: String, filename: Option<String>) -> AppResult<Stored> {
-    let doc = InboundDoc::new(xml, filename);
+    store_doc(st, ctx, InboundDoc::new(xml, filename)).await
+}
+async fn store_doc(st: &AppState, ctx: &CompanyCtx, doc: InboundDoc) -> AppResult<Stored> {
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let received_at: time::OffsetDateTime = sqlx::query_scalar(

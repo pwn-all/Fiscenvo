@@ -90,7 +90,7 @@ fn text(v: &Value) -> String {
 }
 
 fn boxes(doc: &Value) -> impl Iterator<Item = &Value> {
-    doc["figures"]["boxes"].as_array().into_iter().flatten()
+    ["boxes", "emirate_split"].into_iter().flat_map(|key| doc["figures"][key].as_array().into_iter().flatten())
 }
 
 /// The export document (`filings::export_json`) with its seal over the compact JSON of the rest.
