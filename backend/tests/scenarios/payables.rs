@@ -159,7 +159,9 @@ async fn supplier_month_with_lines_and_part_payments() {
         let e = u.get(&p(&format!("expenses/{}", id(bill)))).await;
         assert_eq!(d(&e["open_balance"]), Decimal::ZERO, "{e}");
     }
-    let t = check_books(u, &base, "2026-12-14", "all paid", Expect::default()).await;
+    // Applying the advance books on the day it is applied (`apply-credit`: today), so read the books from then on.
+    let as_of = fiscenvo::invoices::today().max(time::macros::date!(2026 - 12 - 14)).to_string();
+    let t = check_books(u, &base, &as_of, "all paid", Expect::default()).await;
     assert_eq!((t.get("2000"), t.get("1450")), (Decimal::ZERO, Decimal::ZERO), "nothing owed, the advance used up");
     assert_eq!(t.get("1010"), -(dec("3000") + dec("2000") + dec("11450") + dec("3000") + dec("2250")));
     // December books no VAT: payments move money only.
