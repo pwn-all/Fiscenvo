@@ -3,6 +3,7 @@
 // deferral of unverified input VAT, the tax archive, the period-close checklist and the configuration's readiness.
 // `ar` must cover every key of `en`.
 export const en = {
+	'cl.chk.stripe_balance': 'Stripe balance at period end',
 	'tx.tab_account': 'FTA account',
 	'tx.tab_disclosures': 'Disclosures',
 	'tx.tab_archive': 'Archive',
@@ -228,6 +229,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'cl.chk.stripe_balance': 'رصيد Stripe في نهاية الفترة',
 	'tx.tab_account': 'حساب الهيئة',
 	'tx.tab_disclosures': 'الإفصاحات',
 	'tx.tab_archive': 'الأرشيف',

@@ -820,6 +820,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                     }
                     let mut tx = ctx.begin(&st.db).await?;
                     let doc = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+                    crate::review::consider_in(&mut tx, ctx, "invoice", doc, Some("import")).await?;
                     s.steps[i].id = Some(doc);
                     save(&mut tx, ctx, id, s, "importing").await?;
                     tx.commit().await?;

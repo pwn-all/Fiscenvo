@@ -828,6 +828,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 invoices::sales_fields(st, ctx, None, &mut invoice).await?;
                 let self_billed = invoice.kind == "self_billed";
                 let (inv, customer) = invoices::insert_draft(st, ctx, invoice).await?;
+                crate::review::consider(st, ctx, "invoice", inv.id, Some("agent")).await?;
                 let t = inv.doc.totals();
                 let what = if self_billed { "self-billed invoice from" } else { "invoice for" };
                 let summary = format!("Draft {what} {}: {} {}", customer.data.name, inv.doc.input.currency, t.tax_inclusive);

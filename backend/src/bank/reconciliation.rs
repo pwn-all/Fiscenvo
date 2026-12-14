@@ -66,12 +66,21 @@ struct Item {
 /// `409 reconciliation_locked` when a signed-off reconciliation of the account covers `date` (B078): its lines stay as
 /// they were signed off until an owner reopens it.
 pub(super) async fn ensure_open(st: &AppState, ctx: &CompanyCtx, account: Uuid, date: Date) -> AppResult<()> {
+    ensure_open_in(&mut *st.db.acquire().await?, ctx, account, date).await
+}
+
+pub(super) async fn ensure_open_in(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    account: Uuid,
+    date: Date,
+) -> AppResult<()> {
     let until: Option<Date> = sqlx::query_scalar(
         "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
     )
     .bind(ctx.id)
     .bind(account)
-    .fetch_one(&st.db)
+    .fetch_one(db)
     .await?;
     if until.is_some_and(|u| date <= u) {
         return Err(AppError::conflict(
@@ -229,11 +238,9 @@ async fn save(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let date = as_at(&q)?;
-    let mut s = compute(&st, &ctx, id, date, q.statement_balance).await?;
-    if !s.difference.is_zero() {
-        return Err(AppError::field("statement_balance", "difference"));
-    }
-    let mut tx = ctx.begin(&st.db).await?;
+    // As at books close, exclude writers (including imports) while the ledger's pooled
+    // readers derive the statement and until its lock is visible.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
     // One sign-off at a time per account, each after the last.
     sqlx::query("SELECT 1 FROM bank_accounts WHERE id = $1 AND company_id = $2 FOR UPDATE")
         .bind(id)
@@ -249,6 +256,10 @@ async fn save(
     .await?;
     if last.is_some_and(|l| date <= l) {
         return Err(AppError::field("date", "not_after_last"));
+    }
+    let mut s = compute(&st, &ctx, id, date, q.statement_balance).await?;
+    if !s.difference.is_zero() {
+        return Err(AppError::field("statement_balance", "difference"));
     }
     (s.by, s.at) = (Some(ctx.auth.name.clone()), Some(crate::rfc3339(time::OffsetDateTime::now_utc())));
     let rid = Uuid::now_v7();

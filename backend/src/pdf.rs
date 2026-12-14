@@ -1850,6 +1850,11 @@ impl Voucher {
 /// A voucher on A4: the company, its title and number, the party, the amount in figures and in words (English and
 /// Arabic), how it was paid, the documents it settles with the balance left, and lines to sign.
 pub fn voucher(v: &Voucher) -> Result<Vec<u8>, String> {
+    let (l, title) = voucher_layout(v);
+    finish(&l, &title)
+}
+
+fn voucher_layout(v: &Voucher) -> (Layout, String) {
     let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
     let s = &v.seller;
     let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
@@ -1974,7 +1979,7 @@ pub fn voucher(v: &Voucher) -> Result<Vec<u8>, String> {
         footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
         page.extend(footer.pages.pop().unwrap_or_default());
     }
-    finish(&l, &format!("{title_en} {}", v.number))
+    (l, format!("{title_en} {}", v.number))
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,6 +2340,28 @@ mod tests {
                 balance: Decimal::from(78750),
             }],
         };
+        for (kind, en, ar) in [("receipt", "Receipt Voucher", "سند قبض"), ("payment", "Payment Voucher", "سند صرف")]
+        {
+            let mut v = v.clone();
+            v.kind = kind.into();
+            let (layout, _) = voucher_layout(&v);
+            let lines = layout
+                .pages
+                .iter()
+                .flatten()
+                .filter_map(|op| match op {
+                    Op::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (words, arabic) = crate::words::amount_words(v.amount, &v.currency);
+            for text in
+                [en, ar, "RV-00001", "000101", "INV-00001", "AED 26,250.00", "105,000.00", "78,750.00", &words, &arabic]
+            {
+                assert!(lines.contains(text), "{text}: {lines}");
+            }
+        }
         let pdf = voucher(&v).unwrap();
         assert!(pdf.starts_with(b"%PDF"));
         assert_eq!(v.filename(), "RV-00001.pdf");

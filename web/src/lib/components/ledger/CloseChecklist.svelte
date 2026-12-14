@@ -7,6 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, today } from '#lib/format.ts';
 	import type { CloseChecklist, CloseTask } from '#lib/types.ts';
+	import ProviderBalance from '../ProviderBalance.svelte';
 	import Field from '../Field.svelte';
 	import Icon from '../Icon.svelte';
 
@@ -104,7 +105,7 @@
 					<li class="list-item row between check">
 						<span class="row tight-gap grow">
 							<span class="mark" class:ok={x.ok} class:bad={!x.ok && x.blocking} aria-hidden="true"><Icon name={x.ok ? 'check' : 'alert'} size={16} /></span>
-							<span>{tc('cl.chk', x.key)}</span>
+							<span class="stack tight">{tc('cl.chk', x.key)}{#if x.comparison}<ProviderBalance balance={x.comparison} />{/if}</span>
 						</span>
 						{#if !x.ok}<span class="badge {x.blocking ? 'danger' : 'warn'}">{x.count}</span><a class="btn sm" href={x.href}>{t('cl.view')}</a>{/if}
 					</li>

@@ -536,16 +536,29 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     let rule = json!({ "name": "Welcome", "object": "file", "event": "created",
                        "actions": [{ "kind": "notify", "members": [me_id], "text": "{name} arrived" }] });
     owner.ok("POST", &format!("/api/companies/{from}/automation-rules"), Some(rule)).await;
+    owner.ok("POST", &format!("/api/companies/{from}/report-packs"), Some(json!({
+        "name":"Weekly","standard":["vat_summary"],"period":"last_month","schedule":{"every":"week","weekday":1},"members":[me_id],"formats":["xlsx"]
+    }))).await;
     let copied = owner
         .ok(
             "POST",
             "/api/practice/template-copy",
-            Some(json!({ "from": from, "to": to, "parts": ["accounts", "fields", "folders", "rules"] })),
+            Some(json!({ "from": from, "to": to, "parts": ["accounts", "fields", "folders", "rules", "packs"] })),
         )
         .await;
-    assert_eq!(copied["copied"].as_array().unwrap().len(), 4);
+    assert_eq!(copied["copied"].as_array().unwrap().len(), 5);
+    owner
+        .ok(
+            "POST",
+            "/api/practice/template-copy",
+            Some(json!({"from":from,"to":to,"parts":["folders","rules","packs"]})),
+        )
+        .await;
+    let packs = owner.ok("GET", &format!("/api/companies/{to}/report-packs"), None).await;
+    assert_eq!(packs.as_array().unwrap().len(), 1);
     let rules = owner.ok("GET", &format!("/api/companies/{to}/automation-rules"), None).await;
     let rules = rules.as_array().cloned().unwrap_or_else(|| rules["rules"].as_array().unwrap().clone());
+    assert_eq!(rules.len(), 1);
     let welcome = rules.iter().find(|r| r["name"] == "Welcome").expect("the rule is copied");
     assert_eq!(welcome["active"], false, "a copied rule arrives switched off: {welcome}");
     let chart = owner.ok("GET", &format!("/api/companies/{to}/ledger/accounts"), None).await;
@@ -562,6 +575,7 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     let fields = owner.ok("GET", &format!("/api/companies/{to}/custom-fields"), None).await;
     assert!(fields["fields"].as_array().unwrap().iter().any(|f| f["key"] == "tier"));
     let folders = owner.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
+    assert_eq!(folders.as_array().unwrap().len(), 1);
     let board_folder = folders.as_array().unwrap().iter().find(|f| f["name"] == "Board").unwrap();
     assert!(
         board_folder["members"].as_array().unwrap().is_empty(),
@@ -727,7 +741,37 @@ async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
     assert_eq!(res.status(), StatusCode::CREATED);
     let made: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let id = made["id"].as_str().unwrap();
+    let customer=owner.ok("POST",&format!("{base}/customers"),Some(json!({"name":"Buyer","kind":"individual","address":{"street":"Online","country":"AE","city":"Dubai","emirate":"DXB"}}))).await;
+    let acc = owner.ok("POST", &format!("{base}/bank/accounts"), Some(json!({"name":"Bank"}))).await;
+    let path = format!("bank/accounts/{}/entries", acc["id"].as_str().unwrap());
+    for (route, body) in [
+        (
+            "invoices",
+            json!({"kind":"invoice","customer_id":customer["id"],"issue_date":"2026-12-01","currency":"AED","payment_means":"30","transaction_flags":"00000000","lines":[{"description":"Work","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"1000","tax_category":"S"}]}),
+        ),
+        (
+            "ledger/journals",
+            json!({"date":"2026-12-01","memo":"Opening","lines":[{"account":"1010","debit":"1"},{"account":"3000","credit":"1"}]}),
+        ),
+        (&path, json!({"date":"2026-12-01","amount":"-1","description":"Fee"})),
+    ] {
+        let req = Request::post(format!("{base}/{route}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", common::random_ip())
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.status().is_success(), "{route}: {}", res.status());
+    }
     let queue = owner.ok("GET", &format!("{base}/review"), None).await;
+    for kind in ["invoice", "journal", "bank_transaction"] {
+        assert_eq!(
+            queue.as_array().unwrap().iter().filter(|x| x["kind"] == kind && x["flagged_by"] == "token").count(),
+            1,
+            "{kind}"
+        );
+    }
     let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
     assert_eq!(item["flagged_by"], "token");
     let marked = owner

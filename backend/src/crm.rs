@@ -1291,7 +1291,7 @@ pub async fn timeline_json(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> A
     out.extend(contracts::timeline_events(st, ctx, customer).await?);
     // What went to the customer beyond the documents: statements, reminder letters, WhatsApp sends.
     let sends = sqlx::query(
-        "SELECT id, doc_kind, doc_id, data, created_at FROM sales_emails WHERE company_id = $1 AND customer_id = $2 \
+        "SELECT id, doc_kind, doc_id, data, created_at, wa_status FROM sales_emails WHERE company_id = $1 AND customer_id = $2 \
          ORDER BY created_at DESC LIMIT 200",
     )
     .bind(ctx.id)
@@ -1312,8 +1312,9 @@ pub async fn timeline_json(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> A
             "delivery_note" => Some("deliveries"),
             _ => None,
         };
-        out.push(json!({ "type": format!("sent_{}", log.origin), "at": rfc3339(r.get("created_at")), "title": log.subject,
-                         "id": doc, "doc_kind": kind, "ok": log.ok, "link": page.map(|p| format!("/c/{}/{p}/{doc}", ctx.id)) }));
+        let delivery: Option<String> = r.get("wa_status");
+        out.push(json!({ "delivery": delivery, "type": format!("sent_{}", log.origin), "at": rfc3339(r.get("created_at")), "title": log.subject,
+                         "id": doc, "doc_kind": kind, "ok": log.ok && delivery.as_deref()!=Some("failed"), "link": page.map(|p| format!("/c/{}/{p}/{doc}", ctx.id)) }));
     }
     // Dates and timestamps sort together: "2026-12-01" < "2026-12-01T10:00:00Z".
     out.sort_by(|a, b| b["at"].as_str().unwrap_or_default().cmp(a["at"].as_str().unwrap_or_default()));

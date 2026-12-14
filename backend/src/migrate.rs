@@ -2504,6 +2504,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
         .await?;
     }
     for (id, j) in &p.journals {
+        crate::review::consider_in(&mut tx, ctx, "journal", *id, Some("import")).await?;
         sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(id)
             .bind(ctx.id)
@@ -2521,6 +2522,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
             .await?;
     }
     for (id, kind, number, doc) in &p.invoices {
+        crate::review::consider_in(&mut tx, ctx, "invoice", *id, Some("import")).await?;
         sqlx::query(
             "INSERT INTO invoices (id, company_id, kind, status, number, data, imported_cutover) VALUES ($1, $2, $3, 'issued', $4, $5, $6)",
         )

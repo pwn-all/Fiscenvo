@@ -431,6 +431,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     let profile = ctx.profile(&st.db).await?;
     io::insert_customers(&st, &ctx, &p.customers, &mut tx).await?;
     for (id, kind, number, doc) in &p.invoices {
+        crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
         let inserted = sqlx::query(
             "INSERT INTO invoices (id, company_id, kind, status, number, data, imported_cutover) VALUES ($1, $2, $3, 'issued', $4, $5, $6)",
         )

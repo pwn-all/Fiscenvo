@@ -2,6 +2,12 @@
 // payment provider clearing accounts ("Payment providers"), payment rates and exchange revaluation (docs/FX-RATES.md).
 // `ar` must cover every key of `en`.
 export const en = {
+	'mny.cmp_provider': 'Stripe: {amount}',
+	'mny.cmp_book': 'Books: {amount}',
+	'mny.cmp_difference': 'Difference: {amount}',
+	'mny.no_balance': 'No Stripe balance for this date. Check Balance read access and sync.',
+	'mny.payouts': 'Payouts CSV',
+	'mny.payout_hint': 'Only settlements the provider reported are included, each from the day after its settlement date. Import this CSV into this clearing account and match the payout to the bank deposit.',
 	'mny.into': 'Received into',
 	'mny.into_refund': 'Paid from',
 	'mny.into_default': 'By payment method',
@@ -65,6 +71,12 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'mny.cmp_provider': 'Stripe: {amount}',
+	'mny.cmp_book': 'الدفاتر: {amount}',
+	'mny.cmp_difference': 'الفرق: {amount}',
+	'mny.no_balance': 'لا يوجد رصيد في Stripe لهذا التاريخ. تحقق من حق الوصول للقراءة والمزامنة لـ «الرصيد».',
+	'mny.payouts': 'ملف CSV للدفعات المحوّلة',
+	'mny.payout_hint': 'يتم تضمين التسويات التي أبلغ عنها المزود فقط، كل منها اعتبارًا من اليوم التالي لتاريخ التسوية. قم باستيراد ملف CSV هذا إلى حساب المقاصة هذا وقم بمطابقة الدفعة المحوّلة مع الإيداع المصرفي.',
 	'mny.into': 'تم استلامه في',
 	'mny.into_refund': 'مدفوع من',
 	'mny.into_default': 'حسب طريقة الدفع',

@@ -267,6 +267,9 @@ async fn template_copy(State(st): State<AppState>, auth: Auth, Input(req): Input
     to.require(Role::Admin)?;
     from.need(crate::access::Area::Settings, false)?;
     to.need(crate::access::Area::Settings, true)?;
+    if from.id == to.id {
+        return Err(AppError::field("to", "invalid"));
+    }
     let mut copied = Vec::new();
     for part in &req.parts {
         match part.as_str() {
@@ -310,6 +313,13 @@ async fn copy_fields(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRe
     Ok(())
 }
 
+// Stable per source row and destination, including parent and report references. The unique index
+// arbitrates concurrent copies and DO NOTHING preserves edits made at the destination.
+fn copy_id(to: &CompanyCtx, id: Uuid) -> Uuid {
+    let digest = crate::crypto::sha256(format!("practice:{}:{id}", to.id).as_bytes());
+    uuid::Builder::from_custom_bytes(digest[..16].try_into().unwrap()).into_uuid()
+}
+
 async fn copy_rules(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppResult<()> {
     let rows = sqlx::query("SELECT id, object, event, data FROM automation_rules WHERE company_id = $1")
         .bind(from.id)
@@ -321,10 +331,10 @@ async fn copy_rules(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         data["active"] = json!(false);
         // shortcut: a copied rule keeps filters that name the template company's own records. It arrives switched
         // off: its emails, webhooks and assignees were the template's, so an admin of the target turns it on.
-        let nid = Uuid::now_v7();
+        let nid = copy_id(to, id);
         sqlx::query(
             "INSERT INTO automation_rules (id, company_id, created_by, object, event, active, data) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
         )
         .bind(nid)
         .bind(to.id)
@@ -346,7 +356,8 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         .await?;
     let mut map: std::collections::HashMap<Uuid, Uuid> = std::collections::HashMap::new();
     for r in &rows {
-        map.insert(r.get("id"), Uuid::now_v7());
+        let id = r.get("id");
+        map.insert(id, copy_id(to, id));
     }
     let mut tx = to.begin(&st.db).await?;
     for r in &rows {
@@ -356,7 +367,7 @@ async fn copy_folders(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppR
         data.members.clear();
         let nid = map[&id];
         let parent: Option<Uuid> = r.get("parent_id");
-        sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO file_folders (id, company_id, parent_id, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
             .bind(nid)
             .bind(to.id)
             .bind(parent.and_then(|p| map.get(&p).copied()))
@@ -377,14 +388,16 @@ async fn copy_packs(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
     for r in &reports {
         let id: Uuid = r.get("id");
         let data: Value = open_doc(&from.dek, "custom_reports", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-        let nid = Uuid::now_v7();
+        let nid = copy_id(to, id);
         map.insert(id, nid);
-        sqlx::query("INSERT INTO custom_reports (id, company_id, data) VALUES ($1, $2, $3)")
-            .bind(nid)
-            .bind(to.id)
-            .bind(seal_doc(&to.dek, "custom_reports", nid, &data))
-            .execute(&st.db)
-            .await?;
+        sqlx::query(
+            "INSERT INTO custom_reports (id, company_id, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(nid)
+        .bind(to.id)
+        .bind(seal_doc(&to.dek, "custom_reports", nid, &data))
+        .execute(&st.db)
+        .await?;
     }
     let packs = sqlx::query("SELECT id, next_run, data FROM report_packs WHERE company_id = $1")
         .bind(from.id)
@@ -397,8 +410,8 @@ async fn copy_packs(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppRes
         data.reports = data.reports.iter().filter_map(|id| map.get(id).copied()).collect();
         data.members.clear();
         data.emails.clear();
-        let nid = Uuid::now_v7();
-        sqlx::query("INSERT INTO report_packs (id, company_id, next_run, data) VALUES ($1, $2, $3, $4)")
+        let nid = copy_id(to, id);
+        sqlx::query("INSERT INTO report_packs (id, company_id, next_run, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING")
             .bind(nid)
             .bind(to.id)
             .bind(r.get::<Date, _>("next_run"))

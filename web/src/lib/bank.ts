@@ -1,5 +1,7 @@
 // Types of the bank API (/api/companies/:cid/bank/…).
+export type ProviderBalance = { date: string | null; currency: string; provider?: string; book?: string; difference?: string; ok: boolean };
 export type BankAccount = {
+	comparison?: ProviderBalance;
 	id: string;
 	name: string;
 	/** `card`: a credit card, a liability (ledger 2020–2049; docs/BANK.md "Credit cards"); `clearing`: a payment

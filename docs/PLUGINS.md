@@ -344,6 +344,16 @@ All exports take and return JSON.
 | `on_webhook` | `{ webhook, headers, body }` (the body as text) | ignored |
 | `ai_tool` | `{ tool, input }` | any JSON: the assistant receives it as untrusted data under the plugin's name |
 
+### Clearing account payouts
+
+A paid `payment_status` may include `payout: { date, currency, net, reference? }` as in the
+[Mamo charge fields](https://docs.mamopay.com/reference/charge-object). Provide the settlement day
+(ISO date on or after payment), payment currency and net after fees (positive, at most gross, up to two
+decimals). An optional batch reference uses 1–100 printable ASCII characters without spaces. Bank exports
+charges, fees and a transfer per batch and day, grouping by day alone without a reference; a settlement's fee and
+payout rows wait until the day after its date (its batch may still grow on the day). Only data available when
+recording payment is included. For later reports or unsupported plugins use a provider statement.
+
 ### Refunds to the original payment
 
 A credit note for an invoice paid online can give the money back to where it came from (the card, the

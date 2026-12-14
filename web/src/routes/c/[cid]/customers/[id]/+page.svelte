@@ -275,7 +275,7 @@
 										</div>
 									{/if}
 								{:else if e.type.startsWith('sent_')}
-									<span class="small muted">{e.title ?? ''}{#if e.ok === false} <span class="badge danger">{t('mail.failed')}</span>{/if}</span>
+									<span class="small muted">{e.title ?? ''}{#if e.delivery} <span class="badge" class:danger={e.delivery === 'failed'}>{t(`rcv.wa_${e.delivery}`)}</span>{:else if e.ok === false} <span class="badge danger">{t('mail.failed')}</span>{/if}</span>
 								{:else if e.amount}
 									<span class="small muted row between">
 										<span class="num">{money(e.amount, e.currency ?? 'AED')}</span>

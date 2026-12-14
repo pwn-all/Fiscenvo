@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { today } from '#lib/format.ts';
 	import { post, put } from '#lib/api.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
@@ -29,9 +30,13 @@
 		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address }, custom_fields: { ...rest.custom_fields }, cdd: { ...rest.cdd } });
 	};
 	// Credit and reminders: the limit as typed, the pause as two fields.
+	let optIn = $state(untrack(() => customer?.whatsapp_consent?.phone ?? ''));
+	let consentDate = $state(untrack(() => customer?.whatsapp_consent?.date ?? today()));
+	let language = $state<'en' | 'ar'>(untrack(() => customer?.whatsapp_consent?.language ?? 'en'));
 	let limit = $state(untrack(() => customer?.credit_limit ?? ''));
 	let pause = $state(untrack(() => ({ on: !!customer?.dunning_pause, until: customer?.dunning_pause?.until ?? '', reason: customer?.dunning_pause?.reason ?? '' })));
 	let c = $state<CustomerInput>(initial());
+	const number = $derived(c.phone?.trim() ? normalizePhone(c.phone) : '');
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -126,7 +131,8 @@
 			foreign_tax_id: opt(c.foreign_tax_id),
 			ship_to: (c.ship_to ?? []).map(shipTo),
 			email: opt(c.email),
-			phone: c.phone?.trim() ? normalizePhone(c.phone) : undefined,
+			phone: number || undefined,
+			whatsapp_consent: number && optIn === number ? { phone: number, date: consentDate, language } : undefined,
 			address: normalizeAddress(c.address),
 			notes: opt(c.notes),
 			self_billing_agreed: opt(c.self_billing_agreed),
@@ -239,6 +245,18 @@
 			<Field id="cu-email" label={t('f.email')} type="email" bind:value={c.email} optional dir="ltr" error={errors.email} />
 			<Field id="cu-phone" label={t('f.phone')} type="tel" bind:value={c.phone} optional dir="ltr" error={errors.phone} />
 		</div>
+		{#if number}
+			<label class="check">
+				<input type="checkbox" checked={optIn === number} onchange={(e) => { optIn = e.currentTarget.checked ? number : ''; consentDate = today(); }} />
+				<span>{t('rcv.wa_consent')}</span>
+			</label>
+			{#if optIn === number}
+				<div class="grid c2">
+					<Field id="cu-wa-date" label={t('rcv.wa_date')} type="date" bind:value={consentDate} error={errors.whatsapp_consent} />
+					<Field id="cu-wa-lang" label={t('rcv.wa_language')} bind:value={language} options={[{ value: 'en', label: t('rcv.wa_en') }, { value: 'ar', label: t('rcv.wa_ar') }]} />
+				</div>
+			{/if}
+		{/if}
 		<Field id="cu-notes" label={t('cust.notes')} type="textarea" bind:value={c.notes} optional rows={2} />
 	</fieldset>
 

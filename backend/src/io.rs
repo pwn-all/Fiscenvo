@@ -674,6 +674,7 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             applied_with: None,
             by: None,
             cheque: None,
+            reverse_settlement: false,
             cleared: None,
             voucher: None,
             ..p.clone()
@@ -1118,6 +1119,7 @@ async fn import_backup(
                         account: Some(d.account),
                         deposit: None,
                         cheque: None,
+                        reverse_settlement: false,
                         voucher: None,
                         ..p
                     }),
@@ -1232,6 +1234,7 @@ async fn import_backup(
         let mut tx = ctx.begin(&st.db).await?;
         insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
         for (id, kind, status, number, doc) in &new_invoices {
+            crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
             sqlx::query(
                 "INSERT INTO invoices (id, company_id, kind, status, number, data) VALUES ($1, $2, $3, $4, $5, $6)",
             )

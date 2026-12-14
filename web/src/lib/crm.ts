@@ -48,6 +48,7 @@ export type Task = {
 };
 
 export type TimelineEvent = {
+	delivery?: 'accepted' | 'held' | 'sent' | 'delivered' | 'read' | 'failed' | null;
 	type: string;
 	at: string;
 	id: string;

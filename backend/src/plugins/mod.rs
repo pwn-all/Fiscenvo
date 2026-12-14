@@ -1098,13 +1098,13 @@ pub async fn payment_status(
     install: &str,
     reference: &str,
     currency: &str,
-) -> AppResult<(String, Option<(String, rust_decimal::Decimal, String, bool)>)> {
+) -> AppResult<(String, Option<(String, rust_decimal::Decimal, String, bool)>, Value)> {
     let i = provider(st, ctx, install, "payments.provider").await?;
     // Read-only: the payment it reports is recorded by `payments::sync_one`, after its checks.
     let input = json!({ "reference": reference });
     let out = runtime::call(st, ctx, &i, "payment_status", &input, Trigger::View, None).await?;
     let status = out.value["status"].as_str().unwrap_or_default().to_string();
-    Ok((status, runtime::paid(&out.value, currency)?))
+    Ok((status, runtime::paid(&out.value, currency)?, out.value["payout"].clone()))
 }
 
 /// `payment_capture` of an authorised payment, asked by `payments::sync_one` only once it passed the

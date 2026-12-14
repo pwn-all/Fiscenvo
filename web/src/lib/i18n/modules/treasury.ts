@@ -164,6 +164,7 @@ export const en = {
 	'tr.part.release': 'Margin released',
 	'tr.part.charge': 'Bank charge',
 	'tr.part.invocation': 'Guarantee paid out',
+	'tr.part.settlement': 'Margin used at settlement',
 	// Bank facilities (B082-B084)
 	'tr.f_title': 'Bank facilities',
 	'tr.f_sub': 'Loans, letters of credit, guarantees and the credit lines they use: schedules, interest accrued, margins and what expires next.',
@@ -496,6 +497,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'tr.part.release': 'الهامش المُفرج عنه',
 	'tr.part.charge': 'الرسوم المصرفية',
 	'tr.part.invocation': 'الضمان المدفوع',
+	'tr.part.settlement': 'الهامش المستخدم عند التسوية',
 	'tr.f_title': 'التسهيلات المصرفية',
 	'tr.f_sub': 'القروض وخطابات الاعتماد والضمانات وخطوط الائتمان التي تستخدمها: الجداول الزمنية، والفوائد المستحقة، والهوامش، وما سيصل إلى تاريخ الاستحقاق قريبًا.',
 	'tr.f_report': 'تقرير الالتزامات',

@@ -119,5 +119,7 @@ line takes it back.
   revalued).
 - Charges are not capitalised into landed costs; a credit's charges stay bank charges.
 - A credit's documents name a bill entered by hand (from the purchase order); the drawing does not create it.
-- A margin the bank applies to a settlement (written off to 1190 by Find and match) is not known to the credit: its
-  `margin_held` still counts it, and no release of it should be matched.
+- To spend an LC margin, match a smaller AED bank debit to one bill for the full amount and credit the
+  difference to Margin deposits (normally 1190). The bill must identify one LC through its documents by that
+  date. The settlement reduces `margin_held` and cannot exceed it. Undo restores the margin. Review older
+  matches manually as the app does not infer a facility retrospectively.

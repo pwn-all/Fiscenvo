@@ -257,6 +257,9 @@ pub struct BillPayment {
     /// bank when the bank pays the cheque (`cleared`); recorded and changed only by the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cheque: Option<Uuid>,
+    /// On new returns only. Keep earlier settlements as posted, including their exchange rounding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reverse_settlement: bool,
     /// When and from which bank account the bank paid the cheque: by a statement line, or marked by hand (`line` nil).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared: Option<crate::invoices::Deposit>,
@@ -278,6 +281,7 @@ impl Default for BillPayment {
             by: None,
             rate: None,
             cheque: None,
+            reverse_settlement: false,
             cleared: None,
             voucher: None,
         }
@@ -2560,6 +2564,7 @@ async fn apply_credit(
         // `ledger::applied_bill_fx`); an advance leaves its account at its own rate.
         rate: (c.fx() != b.fx()).then(|| c.fx()),
         cheque: None,
+        reverse_settlement: false,
         cleared: None,
         voucher: None,
     };

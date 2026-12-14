@@ -41,6 +41,7 @@ const FOLDER_BYTES: usize = 100 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct LinkData {
+    pub sales: bool,
     /// Who it is for (a signer, the person asked for a document).
     pub name: Option<String>,
     pub email: Option<String>,
@@ -231,6 +232,49 @@ fn sent(item: Uuid, name: &str, mime: &str, size: usize) -> Value {
 /// The name a download gets: the version's file name, else the file's.
 fn download_name(f: &FileData, v: &VersionData) -> String {
     if v.filename.is_empty() { f.name.clone() } else { v.filename.clone() }
+}
+
+/// A short-lived snapshot, not a document folder. Only members with sales access
+/// can see these links in Files, even if they can manage the root folder.
+pub(crate) async fn sales_pdfs(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    company: &str,
+    pdfs: Vec<(String, Vec<u8>)>,
+) -> AppResult<String> {
+    let mut items = Vec::new();
+    let mut files = Vec::new();
+    for (name, bytes) in pdfs {
+        let item = Uuid::new_v4();
+        files.push(sent(item, &name, "application/pdf", bytes.len()));
+        items.push((item, bytes));
+    }
+    let page = json!({"v":1,"kind":"share","company":company,"name":company,"folder":items.len()>1,
+        "files":files,"created_at":rfc3339(OffsetDateTime::now_utc())});
+    let data = LinkData {
+        sales: true,
+        title: Some("WhatsApp".into()),
+        requested_by: ctx.auth.name.clone(),
+        ..Default::default()
+    };
+    let link = create(
+        st,
+        ctx,
+        NewLink {
+            kind: "share",
+            file_id: None,
+            folder_id: None,
+            recipient_id: None,
+            due_date: None,
+            days: 7,
+            password: None,
+            data,
+            page,
+            items,
+        },
+    )
+    .await?;
+    link["url"].as_str().map(str::to_owned).ok_or_else(AppError::not_found)
 }
 
 async fn share_file(
@@ -565,6 +609,9 @@ fn for_me(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> bool {
 /// Whether this member sees a link: that of a file or a folder they see, or a request into a folder they see
 /// (or addressed to them); one linked to an employee or an applicant only through People, like the file.
 fn visible(ctx: &CompanyCtx, tree: &Tree, r: &sqlx::postgres::PgRow, d: &LinkData) -> bool {
+    if d.sales && ctx.need(Area::Sales, false).is_err() {
+        return false;
+    }
     match r.get::<Option<Uuid>, _>("file_id") {
         Some(file) => {
             let shown = r

@@ -56,6 +56,19 @@ pub fn area_of(kind: &str) -> Option<Area> {
 /// Flags `record` when it was written by a token, by `via` (agent, import, rule), or by a member below
 /// accountant. An accountant at the keyboard is not flagged. A second flag on the same record is a no-op.
 pub async fn consider(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid, via: Option<&str>) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    consider_in(&mut tx, ctx, kind, record, via).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn consider_in(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    record: Uuid,
+    via: Option<&str>,
+) -> AppResult<()> {
     let why = if let Some(via) = via {
         via.to_string()
     } else if ctx.auth.token.is_some() {
@@ -77,11 +90,11 @@ pub async fn consider(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid,
     .bind(kind)
     .bind(record)
     .bind(seal_doc(&ctx.dek, "review_items", record, &data))
-    .execute(&st.db)
+    .execute(&mut *db)
     .await?
     .rows_affected();
     if inserted == 1 {
-        ctx.audit(&st.db, "review.flagged", json!({ "kind": kind, "record_id": record })).await;
+        ctx.audit_tx(db, "review.flagged", json!({ "kind": kind, "record_id": record })).await?;
     }
     Ok(())
 }

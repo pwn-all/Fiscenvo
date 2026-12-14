@@ -45,6 +45,9 @@ pub struct CustomerData {
     pub ship_to: Vec<crate::invoices::Delivery>,
     pub email: Option<String>,
     pub phone: Option<String>,
+    /// Recorded opt-in for this exact number and language. Never use an invoice's frozen contact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whatsapp_consent: Option<Box<WhatsappConsent>>,
     pub address: Address,
     pub notes: Option<String>,
     /// Date of the written agreement with this contact, as our supplier, that we raise the tax invoices for its
@@ -257,6 +260,13 @@ impl PaymentTerms {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WhatsappConsent {
+    pub phone: String,
+    pub date: String,
+    pub language: String,
+}
+
 impl CustomerData {
     pub fn legal_name(&self) -> &str {
         self.legal_name.as_deref().unwrap_or(&self.name)
@@ -341,6 +351,14 @@ impl CustomerData {
         }
         e.opt("email", &self.email, v::is_email, "invalid_email");
         e.opt("phone", &self.phone, v::is_phone, "invalid_phone");
+        if let Some(c) = &self.whatsapp_consent
+            && (Some(&c.phone) != self.phone.as_ref()
+                || !v::is_phone(&c.phone)
+                || !matches!(c.language.as_str(), "en" | "ar")
+                || v::parse_date(&c.date).is_none_or(|d| d > crate::invoices::today()))
+        {
+            e.add("whatsapp_consent", "invalid");
+        }
         e.opt_text("notes", &self.notes, 2000);
         e.opt("self_billing_agreed", &self.self_billing_agreed, |d| v::parse_date(d).is_some(), "invalid_date");
         let agreed = self.self_billing_agreed.as_deref().and_then(v::parse_date);

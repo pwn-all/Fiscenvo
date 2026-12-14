@@ -582,7 +582,7 @@ async fn bots_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                 json!({ "id": id, "usable": true, "username": v["username"], "webhook_url": url })
             }
             Ok(Some((_, _, v))) => json!({ "id": id, "usable": true, "phone_number_id": v["phone_id"],
-                                            "number": v["number"], "verify_token": v["verify_token"], "webhook_url": url }),
+                                            "number": v["number"], "templates": v["templates"], "verify_token": v["verify_token"], "webhook_url": url }),
             // Wrapped under another MESSENGER_KEY (or none is set now): it must be entered again.
             _ => json!({ "id": id, "usable": false }),
         };
@@ -605,6 +605,7 @@ struct BotIn {
     phone_number_id: String,
     access_token: Option<String>,
     app_secret: Option<String>,
+    templates: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The platform refusing credentials, as a field error (the platform's text goes to the log only);
@@ -712,7 +713,22 @@ async fn put_bot(
             api: m.whatsapp_api.clone(),
         };
         wa.number = whatsapp_number(&st, &wa).await.map_err(|e| rejected(e, "access_token"))?;
-        serde_json::to_value(&wa)
+        let mut config = json!(wa);
+        if let Some(mut names) = req.templates {
+            names.retain(|_, name| !name.is_empty());
+            for (field, name) in &names {
+                if !matches!(field.as_str(), "reminder_en" | "reminder_ar" | "statement_en" | "statement_ar")
+                    || name.len() > 512
+                    || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(AppError::field("templates", "invalid"));
+                }
+            }
+            config["templates"] = json!(names);
+        } else if let Some(old) = same {
+            config["templates"] = old["templates"].clone();
+        }
+        Ok(config)
     }
     .map_err(|e| AppError::internal(format!("bot settings: {e}")))?;
     let wrapped = crypto::encrypt(&bot_key(key, id), &bot_aad(id), doc.to_string().as_bytes());
@@ -1529,6 +1545,82 @@ pub async fn register_webhook(st: AppState) {
 // WhatsApp (Meta Cloud API)
 // ---------------------------------------------------------------------------
 
+pub(crate) struct Template {
+    wa: WhatsApp,
+    pub phone: String,
+    name: String,
+    language: String,
+}
+
+/// Sales messages use only the company's own number. Enabling chat access or
+/// configuring an operator bot never enables outbound customer messages.
+pub(crate) async fn template(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    c: &crate::customers::Customer,
+    kind: &str,
+) -> AppResult<Option<Template>> {
+    let Some(consent) = &c.data.whatsapp_consent else { return Ok(None) };
+    if Some(&consent.phone) != c.data.phone.as_ref()
+        || !crate::validate::is_phone(&consent.phone)
+        || crate::validate::parse_date(&consent.date).is_none_or(|d| d > crate::invoices::today())
+    {
+        return Ok(None);
+    }
+    let Some(bot) = company_bot(st, ctx.id, "whatsapp").await? else { return Ok(None) };
+    let Some((_, _, value)) = own_bot(st, bot).await? else { return Ok(None) };
+    let language = consent.language.clone();
+    let Some(name) = value["templates"][format!("{kind}_{language}")].as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    let mut wa: WhatsApp = serde_json::from_value(value).map_err(|_| AppError::not_found())?;
+    wa.api = st.cfg.messengers.whatsapp_api.clone();
+    Ok(Some(Template { wa, phone: consent.phone.clone(), name, language }))
+}
+
+impl Template {
+    pub async fn send(
+        &self,
+        st: &AppState,
+        ctx: &CompanyCtx,
+        customer: Uuid,
+        log: Uuid,
+        company: &str,
+        pdfs: Vec<(String, Vec<u8>)>,
+    ) -> AppResult<()> {
+        // Recheck after rendering. Never send to the old number after a withdrawal or edit.
+        let current = crate::customers::load(&st.db, ctx, customer).await?;
+        if !current.data.whatsapp_consent.is_some_and(|c| c.phone == self.phone && c.language == self.language)
+            || current.data.phone.as_ref() != Some(&self.phone)
+        {
+            return Err(AppError::field("whatsapp_consent", "required"));
+        }
+        let link = crate::files::links::sales_pdfs(st, ctx, company, pdfs).await?;
+        let body = json!({"messaging_product":"whatsapp","to": &self.phone[1..], "type":"template",
+            "template":{"name":self.name,"language":{"code":self.language},
+            "components":[{"type":"body","parameters":[{"type":"text","text":link}]}]}});
+        let url = format!("{}/{}/messages", self.wa.api, self.wa.phone_id);
+        let response = wa_call(st, &self.wa, Method::POST, &url, Some(body)).await?;
+        let message = &response["messages"][0];
+        let id = message["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::internal("Missing WhatsApp message ID"))?;
+        let status = match message["message_status"].as_str() {
+            Some("held_for_quality_assessment") => "held",
+            _ => "accepted",
+        };
+        sqlx::query("UPDATE sales_emails SET wa_hash=$3, wa_status=$4 WHERE company_id=$1 AND id=$2")
+            .bind(ctx.id)
+            .bind(log)
+            .bind(crypto::sha256(id.as_bytes()).as_slice())
+            .bind(status)
+            .execute(&st.db)
+            .await?;
+        Ok(())
+    }
+}
+
 /// WhatsApp shows *single asterisks* as bold.
 fn whatsapp_text(text: &str) -> String {
     shorten(text).replace("**", "*")
@@ -1544,10 +1636,8 @@ async fn wa_call(st: &AppState, wa: &WhatsApp, method: Method, url: &str, body: 
     let status = res.status();
     let v: Value = res.json().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(AppError::internal(format!(
-            "whatsapp error {status}: {}",
-            v["error"]["message"].as_str().unwrap_or("failed")
-        )));
+        // An upstream error can echo the private PDF link.
+        return Err(AppError::internal(format!("whatsapp error {status}")));
     }
     Ok(v)
 }
@@ -1678,6 +1768,39 @@ async fn whatsapp_in(
     }
     let Ok(v) = serde_json::from_slice::<Value>(&body) else { return StatusCode::BAD_REQUEST };
     // The app's signature covers every business number of the Meta app: only ours is answered.
+    if let Some(bot) = ch.bot {
+        for value in v["entry"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|e| e["changes"].as_array().into_iter().flatten())
+            .map(|c| &c["value"])
+            .filter(|v| v["metadata"]["phone_number_id"].as_str() == Some(wa.phone_id.as_str()))
+        {
+            for s in value["statuses"].as_array().into_iter().flatten() {
+                let (Some(id), Some(status @ ("sent" | "failed" | "delivered" | "read"))) =
+                    (s["id"].as_str(), s["status"].as_str())
+                else {
+                    continue;
+                };
+                // Webhooks can be retried and arrive out of order.
+                if sqlx::query(
+                    "UPDATE sales_emails e SET wa_status=$3 FROM messenger_bots b
+                    WHERE b.id=$1 AND b.company_id=e.company_id AND e.wa_hash=$2 AND
+                    (e.wa_status IN ('accepted','held','sent') OR (e.wa_status='delivered' AND $3='read'))",
+                )
+                .bind(bot)
+                .bind(crypto::sha256(id.as_bytes()).as_slice())
+                .bind(status)
+                .execute(&st.db)
+                .await
+                .is_err()
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+            }
+        }
+    }
     let messages: Vec<Value> = v["entry"]
         .as_array()
         .into_iter()

@@ -1609,6 +1609,13 @@ async fn bank_reconciliation_statements_are_signed_off() {
     );
     let saved = ceo.ok("POST", &save, Some(json!({ "date": "2026-12-10", "statement_balance": "9975" }))).await;
     assert_eq!((saved["status"].as_str(), saved["by"].as_str()), (Some("locked"), Some("Aisha")));
+    // A mixed import is refused as a whole. A retry of an existing line remains harmless.
+    let import = format!("{bank}/accounts/{acc}/import");
+    let csv = |rows: &str| json!({"content": format!("Date;Description;Reference;Debit;Credit\n{rows}")});
+    let (status, err) =
+        ceo.call("POST", &import, Some(csv("10/12/2026;Late;L1;0.01;\n11/12/2026;Next;L2;0.01;\n"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_locked")));
+    assert_eq!(ceo.ok("POST", &import, Some(csv("11/12/2026;Next;L2;0.01;\n"))).await["imported"], 1);
     // It covers its own date, not the day after.
     let entries = format!("{bank}/accounts/{acc}/entries");
     let (status, err) = ceo

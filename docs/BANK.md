@@ -358,7 +358,17 @@ provider (`stripe`, `pos` for card payments at the till, `plugin:<install>`): a 
   `stripe_fx_fee`, `tax_fee`); refunds (reconciled with the refund recorded on the credit note), disputes, adjustments
   and payouts are lines as they are. Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts, so its
   fees are an imported service. Another provider's settlement report is imported as a statement of the clearing
-  account (CSV), its fee lines turned into purchases with a rule or by hand.
+  account (CSV). Use **Payouts CSV** for plugins that report settlement details (see [PLUGINS.md](PLUGINS.md)):
+  a settlement's fee and payout rows appear from the day after its date, once its batch is complete.
+  For local standard-rated fees on plugin and terminal imports the exact description `Provider fee` books the fee
+  against the account name as supplier. Check the supplier and supporting invoice. Use a rule or enter other fees manually.
+- **Disputes.** A Stripe dispute debits other expenses (7900) against clearing. A win reverses that entry.
+  The customer payment stays recorded. Fee refunds are supplier credits. Review other adjustments manually.
+- **Balance.** Give the Stripe connection Balance read access. A sync stores available plus pending for the account
+  currency, replacing that Dubai day's earlier reading. Compare it with the ledger through that date in Bank.
+  A sync books Stripe's transactions up to an hour before it, so sync at least an hour after the last transaction
+  of the period's last day. The close checklist flags a difference or missing reading for that exact date for review.
+  A missed historical reading cannot be reconstructed from today's balance; readings are kept for about 13 months.
 - **Fees' VAT** (`fee_vat`): `reverse_charge` for a provider abroad that holds the company's TRN and charges no VAT
   (Stripe's UAE terms): the company accounts for 5% (boxes 3 and 10, Federal Decree-Law No. 8 of 2017 Art. 48);
   `standard` for one charging 5%, recovered only with its tax invoice (`fee_tax_invoice`, Art. 55(1)(a)).
@@ -507,6 +517,9 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | POST | `/bank/cheque-books/:id/void` | `{ number, reason }` | book |
 | GET | `/bank/cheque-books/:id/calibration` | – | PDF |
 
+Sign-off calculates the reconciliation under the company write lock. A new line on or before that date rejects
+the whole import or feed batch (`409 reconciliation_locked`). Ask an owner to reopen before retrying.
+
 ## Limits
 
 - Reconciliation statements tie dirham accounts to the ledger; a foreign-currency account has no statement yet (its
@@ -519,7 +532,5 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
   is available through the API and the assistant.
 - Set suggestions of recorded payments cover all payments in hand of a deposit's 30 days, or one day of a provider's;
   any other combination is linked through the API.
-- A Stripe dispute is a line of the clearing account the accountant books by hand (the invoice's payment stays
-  recorded). Payment plugins have no payout export yet: their settlement reports are imported as statements.
 - Rules match plain text and amounts, not regular expressions; contacts set by a rule are suppliers of purchases.
 - Bank feeds (direct connections to UAE banks) are not available; statements are imported as files.

@@ -2305,7 +2305,12 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
             input.issue_date_reason = None; // why one document kept another date
             input.due_date = Some(due_from(date).to_string());
-            invoices::insert_draft_in(ctx, &mut tx, input).await.map(|id| (id, None, false))
+            async {
+                let id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
+                crate::review::consider_in(&mut tx, ctx, "invoice", id, Some("rule")).await?;
+                Ok((id, None, false))
+            }
+            .await
         }
     };
     let (doc, bill, pending) = match made {
@@ -2459,7 +2464,9 @@ async fn run_journal(
         }),
         false => None,
     };
-    crate::ledger::insert_journal_in(st, ctx, tx, &j, reversal.as_ref()).await
+    let run = crate::ledger::insert_journal_in(st, ctx, tx, &j, reversal.as_ref()).await?;
+    crate::review::consider_in(tx, ctx, "journal", run.0, Some("rule")).await?;
+    Ok(run)
 }
 
 /// Tells the owners and admins that a recurring invoice was held back by its customer's credit limit or hold (its
@@ -2797,16 +2804,22 @@ fn letter(
 async fn remind(
     st: &AppState,
     ctx: &CompanyCtx,
-    mailer: &crate::mail::Mailer,
+    mailer: Option<&crate::mail::Mailer>,
     c: &Customer,
     email: &str,
+    template: Option<crate::messengers::Template>,
     list: &[(&Stored, &Level)],
     new: &[(&Stored, &Level)],
     general: Option<&str>,
 ) -> AppResult<Option<bool>> {
     let today = invoices::today();
     let level = new.iter().map(|x| x.1).max_by_key(|l| l.days).expect("something new");
-    let pending = EmailLog { to: vec![email.to_string()], origin: "dunning".into(), at: now(), ..Default::default() };
+    let pending = EmailLog {
+        to: vec![email.to_string()],
+        origin: if template.is_some() { "whatsapp" } else { "dunning" }.into(),
+        at: now(),
+        ..Default::default()
+    };
     let Some(letter_id) =
         insert_log(st, ctx, "customer", c.id, Some(c.id), Some(&format!("dunning:{today}")), &pending).await?
     else {
@@ -2837,6 +2850,11 @@ async fn remind(
     let built: AppResult<()> = async {
         for (s, _) in shown.iter().take(20) {
             let doc = load_doc(st, ctx, DocKind::Invoice, s.id).await?;
+            if template.is_some() {
+                company = doc.seller.display_name().to_owned();
+                attachments.push((doc.print.filename(), "application/pdf".into(), render_pdf(doc.print).await?));
+                continue;
+            }
             let link = ensure_share(st, ctx, &doc).await?;
             let due = s.doc.input.due_date.clone().unwrap_or_default();
             let days = v::parse_date(&due).map_or(0, |d| (today - d).whole_days());
@@ -2870,6 +2888,13 @@ async fn remind(
     let lead = |m: &Option<String>| [general, m.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
     let sent = match built {
         Err(e) => Err(describe(&e)),
+        Ok(()) if let Some(t) = template => {
+            let pdfs = attachments.iter_mut().map(|(name, _, bytes)| (name.clone(), std::mem::take(bytes))).collect();
+            t.send(st, ctx, c.id, letter_id, &company, pdfs)
+                .await
+                .map(|_| "Payment reminder".into())
+                .map_err(|_| "WhatsApp delivery failed".to_owned())
+        }
         Ok(()) => {
             let (subject, body) = letter(
                 &company,
@@ -2888,7 +2913,7 @@ async fn remind(
                 body,
                 attachments: attachments.clone(),
             };
-            mailer.send_full(&out).await.map(|_| out.subject)
+            mailer.ok_or_else(email_off)?.send_full(&out).await.map(|_| out.subject)
         }
     };
     if let Err(e) = &sent {
@@ -2923,10 +2948,10 @@ async fn remind(
 /// listing every invoice that reached a level. Paused customers and invoices get nothing.
 async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) -> AppResult<Value> {
     let levels = settings.levels();
-    if !settings.enabled || levels.is_empty() || !crate::smtp::enabled(st, ctx.id).await? {
+    if !settings.enabled || levels.is_empty() {
         return Ok(json!({ "sent": 0, "failed": 0 }));
     }
-    let Some(mailer) = crate::smtp::mailer(st, ctx).await? else { return Ok(json!({ "sent": 0, "failed": 0 })) };
+    let mailer = crate::smtp::mailer(st, ctx).await?;
     let today = invoices::today();
     let all = invoices::load_all(st, ctx).await?;
     let mut by: BTreeMap<Uuid, Vec<(&Stored, &Level)>> = BTreeMap::new();
@@ -2963,13 +2988,18 @@ async fn run_reminders(st: &AppState, ctx: &CompanyCtx, settings: &Reminders) ->
             continue;
         }
         let frozen = list.iter().find_map(|(s, _)| s.doc.customer.as_ref().and_then(|c| c.data.email.clone()));
-        let Some(email) = c.data.email.clone().or(frozen) else { continue };
+        let template = crate::messengers::template(st, ctx, c, "reminder").await?;
+        let Some(email) =
+            template.as_ref().map(|t| t.phone.clone()).or_else(|| mailer.as_ref().and(c.data.email.clone().or(frozen)))
+        else {
+            continue;
+        };
         let new: Vec<(&Stored, &Level)> =
             list.iter().copied().filter(|(s, l)| !done.contains(&(s.id, stage(l.days)))).collect();
         if new.is_empty() {
             continue;
         }
-        match remind(st, ctx, &mailer, c, &email, &list, &new, settings.message.as_deref()).await? {
+        match remind(st, ctx, mailer.as_deref(), c, &email, template, &list, &new, settings.message.as_deref()).await? {
             Some(true) => sent += 1,
             Some(false) => failed += 1,
             None => {}

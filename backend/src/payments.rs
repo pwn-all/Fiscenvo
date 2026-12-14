@@ -150,11 +150,20 @@ pub struct PaymentSettings {
     pub balance_cursor: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_read_at: Option<String>,
+    /// Latest observation per Dubai day, tied to the account and its own currency.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub balances: std::collections::BTreeMap<String, (Uuid, String, Decimal)>,
 }
 
 impl Default for PaymentSettings {
     fn default() -> Self {
-        Self { provider: "none".into(), secret_key: None, balance_cursor: None, balance_read_at: None }
+        Self {
+            provider: "none".into(),
+            secret_key: None,
+            balance_cursor: None,
+            balance_read_at: None,
+            balances: Default::default(),
+        }
     }
 }
 
@@ -641,12 +650,17 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     for (provider, link_id) in links {
         if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
-                Ok((status, paid)) => {
+                Ok((status, paid, settlement)) => {
                     closed |= link.on_demand
                         && status != "pending"
                         && paid.is_none()
                         && (&provider, &link_id) == (&link.provider, &link.link_id);
                     found.extend(paid.map(|(reference, amount, date, authorized)| Receipt {
+                        payout: if authorized {
+                            None
+                        } else {
+                            payout(&settlement, &s.doc.input.currency, amount, &date)
+                        },
                         provider: provider.clone(),
                         link: link_id.clone(),
                         reference,
@@ -703,6 +717,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
                     amount,
                     date,
                     authorized: false,
+                    payout: None,
                 }))
             }
             Err(e) if link.active && (&provider, &link_id) == (&link.provider, &link.link_id) => {
@@ -754,7 +769,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             s.imported.is_none_or(|c| d > c) && issued.is_none_or(|i| d >= i) && d <= invoices::today()
         })
     };
-    for Receipt { provider, link, reference, mut amount, mut date, authorized } in found {
+    for Receipt { provider, link, reference, mut amount, mut date, authorized, payout } in found {
         let provider = canonical_provider(&provider);
         let plugin = provider.starts_with("plugin:");
         if reference.is_empty()
@@ -813,11 +828,13 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             reference: Some(reference),
             online: true,
             provider: Some(provider),
+            payout: payout.map(Box::new),
             applied_with: None,
             account,
             rate: None,
             deposit: None,
             cheque: None,
+            reverse_settlement: false,
             voucher: None,
         });
         added.push(id);
@@ -882,6 +899,32 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     Ok(added.len())
 }
 
+/// Optional settlement information for exporting a clearing statement. It is
+/// never authority to move money or charge VAT on the difference.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Payout {
+    pub date: String,
+    pub net: Decimal,
+    pub reference: Option<String>,
+}
+
+pub(crate) fn payout(v: &Value, currency: &str, gross: Decimal, paid: &str) -> Option<Payout> {
+    let p: Payout = serde_json::from_value(v.clone()).ok()?;
+    if v["currency"].as_str()?.eq_ignore_ascii_case(currency)
+        && crate::validate::parse_date(&p.date)? >= crate::validate::parse_date(paid)?
+        && p.net > Decimal::ZERO
+        && p.net <= gross
+        && p.net.normalize().scale() <= 2
+        && p.reference
+            .as_ref()
+            .is_none_or(|r| !r.is_empty() && r.len() <= 100 && r.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 /// A payment found at a provider: the provider and link it came through, its reference, amount and date,
 /// and whether it waits for a capture (an on-demand plugin's authorised payment).
 struct Receipt {
@@ -891,6 +934,7 @@ struct Receipt {
     amount: Decimal,
     date: String,
     authorized: bool,
+    payout: Option<Payout>,
 }
 
 /// One spelling per provider: plugin install ids as parsed UUIDs (links stored before this used the
@@ -1371,6 +1415,8 @@ async fn store_refund(
                 rate: None,
                 deposit: None,
                 cheque: None,
+                payout: None,
+                reverse_settlement: false,
                 voucher: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
@@ -1404,6 +1450,21 @@ async fn store_refund(
 // ---------------------------------------------------------------------------
 // Stripe balance: the statement of the Stripe clearing account (B062)
 // ---------------------------------------------------------------------------
+
+/// Stripe Balance is available plus pending, already net of fees. The source_types
+/// breakdown repeats those totals. Do not combine currencies or invent a zero for missing data.
+pub(crate) fn stripe_total(v: &Value, currency: &str) -> Option<Decimal> {
+    let mut total = None;
+    for key in ["available", "pending"] {
+        for row in v[key].as_array()? {
+            if row["currency"].as_str()?.eq_ignore_ascii_case(currency) {
+                let x = Decimal::new(row["amount"].as_i64()?, stripe_scale(currency));
+                total = Some(total.unwrap_or(Decimal::ZERO).checked_add(x)?);
+            }
+        }
+    }
+    total
+}
 
 /// How long opening the app waits before reading Stripe's balance transactions again (`automate`).
 const BALANCE_EVERY: time::Duration = time::Duration::minutes(10);
@@ -1449,6 +1510,14 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
             "charge" | "payment" => "Stripe charge".to_string(),
             "refund" | "payment_refund" => "Stripe refund".to_string(),
             "payout" => "Stripe payout".to_string(),
+            "dispute" | "dispute_reversal" => "Stripe dispute".into(),
+            "adjustment"
+                if source["object"] == "dispute"
+                    || source_id.starts_with("dp_")
+                    || matches!(x["reporting_category"].as_str(), Some("dispute" | "dispute_reversal")) =>
+            {
+                "Stripe dispute".into()
+            }
             // Stripe's fees billed on their own (Billing, Radar, conversion, Stripe Tax) are booked as a charge's fee.
             "stripe_fee" | "stripe_fx_fee" | "tax_fee" => format!("Stripe fee {kind}"),
             other => format!("Stripe {}", other.replace('_', " ")),
@@ -1470,7 +1539,7 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
         return Ok(json!({ "skipped": "role" }));
     }
     let settings = load_settings(st, ctx).await?;
-    let (Ok(key), Some((account, _, since))) =
+    let (Ok(key), Some((account, currency, since))) =
         (require_stripe(&settings), crate::bank::clearing_account(st, ctx, "stripe").await?)
     else {
         return Ok(json!({ "skipped": "not_configured" }));
@@ -1523,19 +1592,36 @@ pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppRe
         let last = from.min(now - 3600).max(start);
         let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines).await?;
         // Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts (stripe.com/ae/legal/ssa, s. 12).
-        let fees = crate::bank::book_fees(st, ctx, account, "Stripe fee", ("Stripe", "IE")).await?;
-        let mut tx = ctx.begin(&st.db).await?;
+        let fees = crate::bank::book_fees(st, ctx, account, None, ("Stripe", "IE")).await?;
+        let disputes = crate::bank::book_disputes(st, ctx, account).await?;
+        // Older restricted keys may only grant balance_transactions. Keep importing.
+        let observed = stripe(st, &key, reqwest::Method::GET, "/v1/balance", &[], None)
+            .await
+            .ok()
+            .and_then(|v| stripe_total(&v, &currency));
+        let at = OffsetDateTime::now_utc();
+        let mut tx = ctx.begin_exclusive(&st.db).await?;
         // Read again under the row's lock: a key saved meanwhile (`put_settings`) is kept, only the cursor moves.
-        sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
         let mut current = load_settings(st, ctx).await?;
-        (current.balance_cursor, current.balance_read_at) = (Some(last), Some(rfc3339(OffsetDateTime::now_utc())));
+        if !crate::crypto::ct_eq(require_stripe(&current)?.as_bytes(), key.as_bytes()) {
+            return Err(AppError::conflict("conflict", "Stripe key changed during sync"));
+        }
+        if let Some(value) = observed {
+            current.balances.insert(at.to_offset(offset!(+4)).date().to_string(), (account, currency, value));
+            // shortcut: about 13 months of daily readings ride along with the settings; an older period's close shows
+            // no reading. Keep month ends apart if closes that late become common.
+            while current.balances.len() > 400 {
+                current.balances.pop_first();
+            }
+        }
+        (current.balance_cursor, current.balance_read_at) = (Some(last), Some(rfc3339(at)));
         sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
             .bind(ctx.id)
             .bind(seal_doc(&ctx.dek, "companies-payments", ctx.id, &current))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok::<_, AppError>(json!({ "imported": imported, "duplicates": duplicates, "skipped": skipped, "fees": fees }))
+        Ok::<_, AppError>(json!({ "imported": imported, "duplicates": duplicates, "skipped": skipped, "fees": fees, "disputes": disputes, "balance":observed }))
     }
     .await;
     lease.release().await;
@@ -1820,6 +1906,23 @@ async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str,
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    #[test]
+    fn settlement_bounds_and_balance_currencies() {
+        let v = json!({"available":[{"currency":"usd","amount":900},{"currency":"aed","amount":-1}],"pending":[{"currency":"aed","amount":2}]});
+        assert_eq!(stripe_total(&v, "AED"), Some(Decimal::new(1, 2)));
+        assert_eq!(stripe_total(&v, "EUR"), None);
+        for (net, day, valid) in [
+            ("1", "2026-12-01", true),
+            ("1.01", "2026-12-01", false),
+            ("0.001", "2026-12-01", false),
+            ("0.01", "2026-11-30", false),
+            ("0.01", "2026-12-01", true),
+        ] {
+            let v = json!({"currency":"AED","date":day,"net":net});
+            assert_eq!(payout(&v, "AED", Decimal::ONE, "2026-12-01").is_some(), valid);
+        }
+    }
 
     #[test]
     fn amounts_in_minor_units() {

@@ -245,6 +245,11 @@ async fn fuzz_api_imports() {
             format!("{base}/bank/accounts/{account}/preview"),
             json!({ "content": CSV, "format": "csv", "mapping": mapping }),
         ),
+        (
+            "provider payout",
+            format!("{base}/bank/accounts/{account}/preview"),
+            json!({"content":"Date,Description,Reference,Amount\n2026-12-01,Provider payout,B1,-10.01\n2026-12-01,Provider fee,B2,-0.01"}),
+        ),
         ("bank mt940", format!("{base}/bank/accounts/{account}/preview"), json!({ "content": MT940 })),
         (
             "bank camt",

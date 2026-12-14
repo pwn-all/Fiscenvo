@@ -412,6 +412,8 @@ pub struct Payment {
     /// The online provider that reported it (`stripe` or `plugin:<install id>`): with `reference` the
     /// receipt's identity. None on manual payments and on online ones recorded before it was kept.
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payout: Option<Box<crate::payments::Payout>>,
     /// Credit applied between an invoice and a credit note: the other document's id. The same entry
     /// (same id) sits on both documents and no money moves. On a credit note, entries without it are
     /// refunds paid back to the customer.
@@ -435,6 +437,9 @@ pub struct Payment {
     /// payment or a return reverses it on its own day). Recorded and changed only by the register.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cheque: Option<Uuid>,
+    /// On new returns only. Keep earlier settlements as posted, including their exchange rounding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reverse_settlement: bool,
     /// Its receipt voucher number (a refund's payment voucher number), given once when first printed (B087).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher: Option<String>,
@@ -1908,8 +1913,9 @@ pub async fn insert_draft_in(
         .bind(ctx.id)
         .bind(&doc.input.kind)
         .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
-        .execute(db)
+        .execute(&mut *db)
         .await?;
+    crate::review::consider_in(db, ctx, "invoice", id, None).await?;
     Ok(id)
 }
 
@@ -1946,6 +1952,7 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
     .bind(seal_doc(&ctx.dek, "invoices", id, &doc))
     .fetch_one(&mut *tx)
     .await?;
+    crate::review::consider_in(&mut tx, ctx, "invoice", id, None).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": id, "kind": doc.input.kind })).await;
     if doc.input.kind != "self_billed" {
@@ -2705,7 +2712,7 @@ pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &
     .bind(&s.number)
     .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
     .bind(&s.doc.einvoice.status)
-    .fetch_one(tx)
+    .fetch_one(&mut *tx)
     .await;
     match r {
         Ok(r) => (s.created_at, s.updated_at) = (r.get("created_at"), r.get("updated_at")),
@@ -2714,6 +2721,7 @@ pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &
         }
         Err(e) => return Err(e.into()),
     }
+    crate::review::consider_in(tx, ctx, "invoice", s.id, Some("import")).await?;
     Ok(())
 }
 
@@ -2806,6 +2814,7 @@ async fn book_self_billed(
             by: None,
             rate: None,
             cheque: None,
+            reverse_settlement: false,
             cleared: None,
             voucher: None,
         };
@@ -2906,6 +2915,7 @@ async fn note_draft(
     .bind(seal_doc(&ctx.dek, "invoices", new_id, &doc))
     .fetch_one(&mut *tx)
     .await?;
+    crate::review::consider_in(&mut tx, ctx, "invoice", new_id, None).await?;
     tx.commit().await?;
     let note = if debit { "debit_note" } else { "credit_note" };
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": note, "from": id })).await;
@@ -3110,6 +3120,8 @@ pub async fn record_payment_replacing(
         rate: rate.filter(|r| *r != s.doc.fx() || req.reconciled),
         deposit: None,
         cheque: None,
+        payout: None,
+        reverse_settlement: false,
         voucher: None,
     });
     if replaced.is_some() {
@@ -3238,6 +3250,8 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         rate: (inv_rate != cn_rate).then_some(rate),
         deposit: None,
         cheque: None,
+        payout: None,
+        reverse_settlement: false,
         voucher: None,
     };
     let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
