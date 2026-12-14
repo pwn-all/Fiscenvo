@@ -1205,14 +1205,22 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
     }
 }
 
-/// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)): on the accounts
-/// kept for the interest roles (`ledger::ROLE_ACCOUNTS` 4150 and 7150, at the company's codes of them) and on the
-/// accounts the profile names as interest.
-pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
+/// Whether an account holds interest (Art. 30(2)): kept for an interest role (`ledger::ROLE_ACCOUNTS` 4150, 7150 and
+/// 7160, at the company's codes of them), named in the profile (`tagged`), or of sub-type interest income or finance
+/// cost (B114; docs/LEDGER.md "Account sub-types").
+pub fn is_interest(a: &ledger::Account, tagged: &[String]) -> bool {
     use ledger::acct::{INTEREST_EXPENSE, INTEREST_INCOME};
+    matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE | "7160"))
+        || tagged.contains(&a.code)
+        || matches!(a.subtype, "interest" | "finance_cost")
+}
+
+/// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)), on the accounts
+/// `is_interest` names.
+pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
     pl.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(expense, income), l| {
         let a = books.account(&l.code);
-        if !(matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE | "7160")) || tagged.contains(&l.code)) {
+        if !is_interest(&a, tagged) {
             return (expense, income);
         }
         match a.kind {

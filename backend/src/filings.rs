@@ -1947,6 +1947,33 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if let Some((_, by)) = exemption_deadline(&profile, f.period.end, &s.holidays) {
         check(&mut checks, "ct_exemption_apply_by", "info", vec![by.to_string()]);
     }
+    // Audited financial statements (CT Law Art. 54(2); MD 84/2025 Art. 2, before 2025 MD 82/2023): a person outside a
+    // Tax Group with revenue above AED 50m, and every Qualifying Free Zone Person whatever its revenue; a Tax Group's
+    // aggregated statements are its own return's (`tax_group`).
+    let audit = crate::ct_schedule::audit_required(input.accrual.revenue, profile.qualifying_free_zone);
+    if r.taxable_person && f.data.ct.audited != Some(true) {
+        check(&mut checks, "ct_audit_required", "warning", audit.clone());
+    }
+    // The return as EmaraTax shows it (B117): the accounting schedule on the return's basis and the tax summary.
+    let emaratax = if r.taxable_person {
+        let basis = ledger_basis(r.basis);
+        let own;
+        let on_basis = if profile.qualifying_free_zone {
+            postings(r.basis)
+        } else {
+            own = books.postings(basis);
+            &own
+        };
+        let employees = crate::ct_schedule::employees(st, ctx, f.period.start, f.period.end).await?;
+        let period = (f.period.start, f.period.end);
+        let mut sched =
+            crate::ct_schedule::schedule(&books, on_basis, period, basis, &profile.interest_accounts, employees);
+        sched["audit"] = json!({ "required": audit, "audited": f.data.ct.audited, "opinion": f.data.ct.audit_opinion,
+                                 "auditor": f.data.ct.auditor });
+        Some((sched, crate::ct_schedule::summary(&r, ab)))
+    } else {
+        None
+    };
 
     let mut figures = json!({
         "taxable_person": r.taxable_person,
@@ -2043,6 +2070,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     if documentation.is_some() {
         figures["tp_documentation"] = json!(documentation);
+    }
+    if let Some((schedule, summary)) = emaratax {
+        figures["accounting_schedule"] = schedule;
+        figures["tax_summary"] = json!(summary);
     }
     Ok((figures, checks))
 }
@@ -2705,6 +2736,11 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     if !ctx.payroll_totals {
         for row in shown.pointer_mut("/qfzp_schedule/emirates").and_then(Value::as_array_mut).into_iter().flatten() {
             row["salaries"] = Value::Null;
+        }
+        // So is the salaries line of the return as EmaraTax shows it (B117).
+        let lines = shown.pointer_mut("/accounting_schedule/profit_or_loss").and_then(Value::as_array_mut);
+        for l in lines.into_iter().flatten().filter(|l| l["key"] == "salaries") {
+            (l["amount"], l["aed"]) = (Value::Null, Value::Null);
         }
     }
     let vat_accounts = match f.kind.as_str() {
@@ -4695,9 +4731,28 @@ async fn export(
             _ => file("application/json", "json", rf::json(&key, doc).into_bytes()),
         });
     }
+    // The return in EmaraTax's layout (B117): the accounting schedule and the tax summary, sealed.
+    if let Some(format @ ("xlsx" | "pdf")) = q.format.as_deref() {
+        let (header, rows) = crate::ct_schedule::table(&doc["figures"]);
+        let (t, text) = (&doc["taxpayer"], |v: &Value| v.as_str().unwrap_or_default().to_string());
+        let mut notes = vec![
+            format!(
+                "{} · TRN {}",
+                text(&t["legal_name"]),
+                text(if t["ct_trn"].is_string() { &t["ct_trn"] } else { &t["trn"] })
+            ),
+            format!("Tax Period {} – {} · due {} · {}", p.start, p.end, p.due, text(&doc["status"])),
+            format!("{} · {}", text(&doc["generator"]), text(&doc["generated_at"])),
+        ];
+        notes.extend(rf::heads(&doc).into_iter().map(|(k, v)| format!("{k} {v}")));
+        return rf::table(&key, format, &name, "Corporate Tax return", notes, header, rows).await;
+    }
     if q.format.as_deref() == Some("csv") {
         let mut out = "item,value_aed\n".to_string();
         for (k, v) in doc["figures"].as_object().into_iter().flatten() {
+            if ["accounting_schedule", "tax_summary"].contains(&k.as_str()) {
+                continue; // below, line by line
+            }
             if let Some(obj) = v.as_object() {
                 for (k2, v2) in obj {
                     out += &format!("{},{}\n", csv_cell(&json!(format!("{k}.{k2}"))), csv_cell(v2));
@@ -4705,6 +4760,12 @@ async fn export(
             } else {
                 out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(v));
             }
+        }
+        let (_, rows) = crate::ct_schedule::table(&doc["figures"]);
+        for r in rows {
+            let item =
+                if r[1].is_empty() { format!("{}: {}", r[0], r[2]) } else { format!("{} {}: {}", r[0], r[1], r[2]) };
+            out += &format!("{},{}\n", csv_cell(&json!(item)), csv_cell(&json!(r[3])));
         }
         for (k, v) in rf::heads(&doc) {
             out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(&json!(v)));

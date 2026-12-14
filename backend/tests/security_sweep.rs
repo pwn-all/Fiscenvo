@@ -460,6 +460,8 @@ const FIXED: &[(&str, &str)] = &[
     ("screening/hits/", "00000000-0000-0000-0000-000000000000"),
     // A retention release or write-off of an invoice (B151): none on the seeded invoice, so any id is not found.
     ("invoices/{id}/retention/", "00000000-0000-0000-0000-000000000000"),
+    // An account's sub-type (B114): the bank account every chart has.
+    ("ledger/accounts/", "1010"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -560,6 +562,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/write-offs/",
     "items/",
     "price-lists/",
+    "ledger/accounts/",
     "ledger/leases/",
     "ledger/fixed-assets/",
     "ledger/fx-revaluations/",
@@ -2154,6 +2157,9 @@ async fn query_parameters() {
         "q=%27%20OR%201%3D1--&search=%22%3B%20DROP%20TABLE%20x%3B--&sort=;drop&order=1;--&status=%00&kind=..%2F..%2Fetc&format=..%2F..%2Fetc%2Fpasswd",
         "q=%00&account=%E2%80%AE&customer=%F0%9F%98%80&number=%c0%ae%c0%ae&notices=maybe&lang=zz&currency=XXXX",
         &format!("q={}&payouts=%27%20OR%201%3D1--", "a".repeat(20_000)),
+        // Financial statements (B113): columns over three centuries, twelve periods of three centuries back.
+        "kind=balance_sheet&columns=month&from=1900-01-01&to=2199-12-31&count=%00",
+        "kind=cash_flow&compare=previous_period&count=12&from=1900-01-02&to=2199-12-31",
     ];
     let mut fails = Failures::default();
     let mut n = 0;

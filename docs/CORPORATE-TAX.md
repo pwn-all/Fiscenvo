@@ -162,6 +162,62 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - Relief that would save tax.
    - A lost loss pool.
 
+## The return as EmaraTax shows it
+
+Each Tax Period's return (`GET /filings/ct/:start`) carries the Corporate Tax return as EmaraTax lays it out
+(`ct_schedule.rs`; B117; FTA CT return user manual pp. 43-57; CTGTXR1 §6, §9-11), every amount beside the **whole
+dirhams** EmaraTax shows and you type in (a filed return shows even the tax line so: 9% × (taxable income − 375,000)
+= x.24 as x; half a dirham is shown away from zero, EmaraTax's own rule for .5 is not confirmed):
+
+- **`ct.accounting_schedule`**, on the return's basis:
+  - the statement of profit or loss: operating revenue, expenditure incurred in deriving it (cost of sales), gross
+    profit; salaries, wages and related charges, depreciation and amortisation, fines and penalties, donations, client
+    entertainment, other expenses and their total; dividends received and other non-operating revenue; interest income
+    and expenditure, gains and losses on disposals of assets, foreign exchange gains and losses, each with its net; the
+    net profit, which is the return's accounting income (profit before Corporate Tax). A line is read from each posting
+    line once: an asset's disposal, its invoice's other income and a partial retirement's loss are disposals; then
+    interest (the [interest accounts](#interest) and the [sub-types](LEDGER.md#account-sub-types) interest income and
+    finance cost), exchange differences (sub-type `fx`, gains and losses per account), the revenue lines and cost of
+    sales; the operating costs by the purchase's tag (fines, donations, client entertainment; 7370 Tax penalties are fines
+    whatever booked them), by sub-type (salaries, depreciation, also each asset class's depreciation account), else
+    other expenses. Disposals at a gain and at a loss in one period show as their net (a known shortcut). The
+    salaries line is a payroll total: a member without payroll totals sees it blank, also in an approved return's
+    snapshot and its files (as the Free Zone schedule's salaries per emirate);
+  - other comprehensive income: nil (the app books none), so total comprehensive income is the net profit;
+  - the statement of financial position at the period's end by sub-type: current assets, property, plant and
+    equipment, intangible, financial and other non-current assets, current and non-current liabilities, share
+    capital, retained earnings (with the earnings not closed to it), other equity, each total;
+  - on the **cash basis** the statement of profit or loss only (CTGTXR1 §6.1);
+  - the average number of employees in the period, to one decimal: the days each employee (People) was employed in
+    it over its days; EBITDA (net profit before interest, depreciation and amortisation, an accounting figure, not the
+    interest limitation's);
+  - `audit`: why audited statements are required and the return's answers ([below](#audited-financial-statements)).
+- **`ct.tax_summary`**, lines 1-26: accounting income (1); the realisation basis (6), UAE dividends (8, the
+  `exempt_income` adjustment) and participations (9) taken out; non-deductible expenditure (14: the add-backs not named
+  elsewhere, 50% of client entertainment, fines, donations, private use and the others); interest (15: Art. 31's
+  add-back and the limitation's adjustment); related parties and connected persons (16: the excess over market value
+  and transfer pricing, upward less approved downward); other adjustments (18: other add-backs, errors of earlier
+  periods, other deductions); taxable income before losses (19), losses used (20), received from another company of
+  the group (21), pre-grouping losses (22), taxable income (23), the tax (24), tax credits (25), tax payable (26).
+  Lines 1-18 add up to 19 and 19-22 to 23 to the fils. A loss period shows 19 and 23 negative, as EmaraTax does; under
+  Small Business Relief line 23 is nil. Lines the app does not compute (2-5, 7, 10-13, 17) are nil.
+
+The return's files carry both: the JSON whole, the CSV line by line, and **XLSX** and **PDF** files in this layout
+(`GET /filings/ct/:start/export?format=xlsx|pdf`), each sealed like every return file
+([TAX-FILING.md](TAX-FILING.md#return-files)). A Tax Group's report carries the same for the group
+([below](#tax-groups)). An approved or filed return keeps its snapshot: a return approved before this layout existed
+shows it from the live books.
+
+### Audited financial statements
+
+Audited financial statements are required (CT Law Art. 54(2); Ministerial Decision 84/2025 Art. 2 for Tax Periods from
+1 January 2025, MD 82/2023 before) of a person outside a Tax Group whose revenue exceeds AED 50 million in the period
+and of every Qualifying Free Zone Person whatever its revenue; a Tax Group prepares audited special-purpose aggregated
+statements (MD 84/2025 Art. 2(2); FTA Decision 7/2025 Art. 2(2)), before 2025 above AED 50 million. While the return
+does not say the statements were audited (`ct.audited`), the check **`ct_audit_required`** (warning) names why
+(`revenue_above_50m`, `qualifying_free_zone_person`). The return's audit answers (`ct.audited`, `ct.audit_opinion`,
+`ct.auditor`) go into the schedule.
+
 ## Interest
 
 The return asks for interest expenditure and income (section 9.2; CTGTXR1 §9.2). Fiscenvo reads them from the
@@ -368,6 +424,14 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
 6. Revenue for the thresholds is the members' aggregate, intra-group sales included (our cautious
    reading of "aggregated Revenue", CTGTGR1 §8.4.1). Small Business Relief is not applied on the group
    page; it says when the relief may be available.
+7. **The group's return as EmaraTax shows it** (`schedule`, `tax_summary`, `audit` of the report): the aggregated
+   accounting schedule of FTA Decision 7/2025 Art. 3, the members' statements line by line from their pre-tax profits
+   (Art. 3(4)(f)) with the income, costs and balances of their documents with each other taken out as the
+   consolidation eliminates them (Art. 3(4)(a)); investments and the equity they mirror stay (Art. 3(3)(d)). What a
+   document booked differently by two members leaves unbalanced is a current asset (`intercompany_difference`). The
+   average employees are the members' sum; a group return marked filed keeps its schedule as filed. The tax summary is
+   the group's; its add-backs are one sum, line 14 (the group computation holds them so). Audited aggregated statements are required of every Tax Group from 2025 (above
+   AED 50 million before); the answer is the Parent's return's (`ct.audited`).
 
 Worked example (unit test `tax_group::one_band_and_intercompany_removed`): the Parent earns 600k of
 which 100k from the Subsidiary, which books that 100k as a cost and earns 300k. The group is taxed on
@@ -547,7 +611,8 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, pre_grouping_losses: { <id>: AED } }` |
-| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[] }` or the file |
+| GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited } }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
@@ -582,7 +647,8 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // fte?, supervised }; People: work_locations?: { from, emirate, free_zone }[].
 ```
 
-The CT return (`GET /filings/ct/:start`) now also carries `ct.transfer_pricing` (the schedule, with what was
+The CT return (`GET /filings/ct/:start`) now also carries `ct.accounting_schedule` and `ct.tax_summary` (a taxable
+person's; [The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)), `ct.transfer_pricing` (the schedule, with what was
 recorded per row and `upward`, `downward`, `downward_pending`, `related_total_market`), `ct.qfzp` (the split, the de
 minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip_revenue`, `ip_qualifying`,
 `ip_assets`), `ct.interest` (`{ expense, income, net, excluded }`), and when they apply `ct.interest_cap` (Schedule 19),
@@ -591,7 +657,7 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct_participation_not_exempt`, `ct_participation_clawback`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
 `ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_qfzp_ip_assets_missing`, `ct_qfzp_ip_records`,
 `ct_qfzp_aup_due`, and
-`ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
+`ct_audit_required`, `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
 `ct_connected_unflagged`, `ct_qfzp_unclassified`, `ct_qfzp_de_minimis_breached`, `ct_qfzp_status_lost`,
 `ct_qfzp_conditions_unanswered`, `ct_exempt_person`, `ct_exemption_pending` (information) and
 `ct_exemption_mid_period`.
@@ -626,7 +692,9 @@ for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_
 - That financial years before June 2023 do not count for the "every earlier period" relief test is our
   reading of the defined term "Tax Period".
 - EmaraTax shows every amount of the CT return in whole dirhams, the tax line too (a filed return shows 9% x
-  (taxable income − 375,000) = x.24 as a whole dirham); which way it rounds .5 was not confirmed.
+  (taxable income − 375,000) = x.24 as a whole dirham); which way it rounds .5 was not confirmed. The return's
+  whole-dirham figures ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) take .5 away from zero
+  until it is.
 - Some decisions were read only through FTA guide footnotes: MD 82, 115, 120 and 134 of 2023, and
   Cabinet Decision 49 of 2023.
 - The transfer pricing thresholds (AED 40m, 4m, 500k) are in the FTA returns guide only; the FTA

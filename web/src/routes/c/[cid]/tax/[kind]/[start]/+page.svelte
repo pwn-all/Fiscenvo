@@ -10,6 +10,7 @@
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
+	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
 	import VatRecoveryCard from '#lib/components/VatRecoveryCard.svelte';
@@ -528,6 +529,15 @@
 
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
+				{#if f.ct.accounting_schedule && f.ct.tax_summary}
+					{@const a = f.ct.accounting_schedule.audit}
+					<CtEmaraTax
+						schedule={f.ct.accounting_schedule}
+						summary={f.ct.tax_summary}
+						audit={{ required: !!a?.required.length, reasons: a?.required, audited: a?.audited, opinion: a?.opinion, auditor: a?.auditor }}
+						onexport={(format) => exportAs(format)}
+					/>
+				{/if}
 				{#if f.ct.qfzp}
 					<QfzpSection {cid} {start} q={f.ct.qfzp} schedule={f.ct.qfzp_schedule} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:inputs={ctIn} onanswer={save} />
 				{/if}
@@ -656,13 +666,11 @@
 					{/if}
 					<button class="btn ghost" onclick={() => exportAs('json')}><Icon name="download" size={18} />{t('fw.export_json')}</button>
 					<button class="btn ghost" onclick={() => exportAs('csv')}><Icon name="download" size={18} />{t('fw.export_csv')}</button>
-					{#if kind !== 'ct'}
-						<button class="btn ghost" onclick={() => exportAs('xlsx')}><Icon name="download" size={18} />XLSX</button>
-					{/if}
+					<button class="btn ghost" onclick={() => exportAs('xlsx')}><Icon name="download" size={18} />XLSX</button>
 					{#if kind === 'vat'}
 						<button class="btn ghost" onclick={() => exportAs('xml')}><Icon name="download" size={18} />XML</button>
 					{/if}
-					{#if kind === 'excise'}
+					{#if kind === 'excise' || kind === 'ct'}
 						<button class="btn ghost" onclick={() => exportAs('pdf')}><Icon name="download" size={18} />PDF</button>
 					{/if}
 				</div>

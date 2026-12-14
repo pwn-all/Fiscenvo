@@ -1966,6 +1966,32 @@ senior manager. Each save is a change on a date: the earlier register stays as h
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
 company wholly owned by government). Register rows cannot be deleted for five years.
 
+### 7.2 Financial statements
+
+**Accounting → Reports** shows the financial statements a Corporate Tax return starts from (Ministerial Decision
+114/2023): **Profit and loss**, the **Balance sheet** classified current and non-current, **Cash flows** (indirect
+method) and **Changes in equity**, with the trial balance and the general ledger. Under **Columns** choose one period,
+by month, by quarter or by financial year, or the period beside the previous period or the previous year (up to twelve
+of them) with the change and its percentage. Click an account's amount to open its general ledger for those dates.
+**PDF**, **XLSX** and **CSV** download what you see.
+
+The profit and loss follows IFRS for SMEs, with finance costs on their own line. If you tick **Full IFRS** under
+**Accounting → Settings**, financial years from 1 January 2027 follow IFRS 18: operating profit, income from
+investments, profit before financing and income taxes, then finance costs. Where an account appears (current or not,
+cash, finance costs, interest income, salaries and the other lines of the Corporate Tax return) is its classification
+under **Accounting → Accounts**, column **In the statements**: the app sets it from the account's code; check the
+accounts you added yourself, and a loan repaid over more than a year (non-current borrowings).
+
+### 7.3 The return as EmaraTax shows it
+
+Each Corporate Tax return shows the card **The return as EmaraTax shows it**: the accounting schedule (statement of
+profit or loss, other comprehensive income and statement of financial position; on the cash basis the profit or loss
+only), the average number of employees from People, EBITDA, your audit answers, and the tax summary, lines 1 to 26.
+Every amount is shown exactly and in **whole dirhams**, as you type it into EmaraTax. **XLSX** and **PDF** download
+the same, sealed like the other return files. If the return needs audited financial statements (revenue above AED 50
+million, a Qualifying Free Zone Person, or a Tax Group) and you have not answered that they were audited, the return
+says so. A Tax Group's page shows the group's aggregated schedule, with the trade between its members taken out.
+
 ---
 
 ## 8. The FTA Audit File (FAF)

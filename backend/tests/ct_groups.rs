@@ -374,6 +374,29 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     assert_eq!(res["zero_rate_band"], "375000.00", "one band for the group");
     assert_eq!(r["conditions"], json!([]));
     assert_eq!(r["mismatches"], json!([]));
+    // The aggregated schedule (B117; FTA Decision 7/2025 Art. 3): the members' lines less their trade with each other;
+    // its tax summary adds up; audited aggregated statements are required of every Tax Group from 2025.
+    let dec = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    let line = |v: &Value, key: &str| dec(&v.as_array().unwrap().iter().find(|l| l["key"] == key).unwrap()["amount"]);
+    let mut members = Vec::new();
+    for id in [&a, &b] {
+        let f = ceo.ok("GET", &format!("/api/companies/{id}/filings/ct/2026-01-01"), None).await;
+        members.push(f["ct"]["accounting_schedule"]["profit_or_loss"].clone());
+    }
+    let (group, both) = (&r["schedule"]["profit_or_loss"], |k: &str| line(&members[0], k) + line(&members[1], k));
+    let hundred = rust_decimal::Decimal::from(100_000);
+    assert_eq!(line(group, "operating_revenue"), both("operating_revenue") - hundred, "{group}");
+    assert_eq!(line(group, "other_expenses"), both("other_expenses") - hundred, "B's bill from A");
+    assert_eq!(line(group, "net_profit"), dec(&r["result"]["accounting_income"]));
+    let fp = &r["schedule"]["financial_position"];
+    assert_eq!(line(fp, "total_assets"), line(fp, "total_equity_and_liabilities"), "{fp}");
+    assert_eq!(r["audit"], json!({ "required": true, "audited": null }));
+    let sum = r["tax_summary"].as_array().unwrap();
+    let total: rust_decimal::Decimal = sum[..18].iter().map(|l| dec(&l["amount"])).sum();
+    assert_eq!(
+        (total, dec(&sum[18]["amount"])),
+        (dec(&res["income_before_losses"]), dec(&res["income_before_losses"]))
+    );
     // Members' own computations stay available.
     let own = ceo.ok("GET", &format!("/api/companies/{b}/filings/ct/2026-01-01"), None).await;
     assert_eq!(own["ct"]["income_before_losses"], "200000.00");
@@ -960,10 +983,14 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
         "{}",
         r26["result"]
     );
-    // A cost booked into 2025 afterwards changes neither the filed 2025 nor the pool 2026 starts from.
+    // A cost booked into 2025 afterwards changes neither the filed 2025 (its schedule as filed, B117) nor the pool 2026
+    // starts from.
+    let schedule = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["schedule"].clone();
+    assert!(schedule["profit_or_loss"].is_array(), "{schedule}");
     spend(&mut ceo, &pco, "2025-06-01", "50000", "Late bill", None).await;
     let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(r25["result"]["loss_created"], "1000000.00");
+    assert_eq!(r25["schedule"], schedule, "the schedule as filed");
     assert_eq!(used(&ceo.ok("GET", &report, None).await), "1000000.00");
     // Taken back, 2025 is computed from the books again and its larger loss reaches 2026.
     let (status, _) = ceo.call("DELETE", &format!("{filed}?start=2025-01-01"), None).await;

@@ -1313,6 +1313,25 @@ export type CtFigures = {
 	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
 	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */
 	tp_documentation?: 'revenue' | 'mne_group';
+	/** The return as EmaraTax shows it (docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): a taxable person's. */
+	accounting_schedule?: CtSchedule;
+	tax_summary?: CtSummaryLine[];
+};
+/** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
+ * approved return, a payroll total, for a member without payroll totals). */
+export type CtLine = { key: string; amount: string | null; aed: string | null };
+export type CtSummaryLine = CtLine & { line: number };
+/** The accounting schedule; on the cash basis without other comprehensive income and financial position. `audit`:
+ * why audited statements are required (none: not required), and the return's answers. */
+export type CtSchedule = {
+	basis: CtBasis;
+	profit_or_loss: CtLine[];
+	comprehensive_income: CtLine[] | null;
+	financial_position: CtLine[] | null;
+	employees: string;
+	ebitda: CtLine;
+	intercompany_difference?: string;
+	audit?: { required: string[]; audited?: boolean | null; opinion?: string | null; auditor?: string | null };
 };
 /** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
 export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;

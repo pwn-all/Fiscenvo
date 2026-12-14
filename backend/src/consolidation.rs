@@ -223,7 +223,7 @@ pub struct Mismatch {
     pub difference: Decimal,
 }
 
-fn eliminated(code: &str, kind: AccountType) -> bool {
+pub(crate) fn eliminated(code: &str, kind: AccountType) -> bool {
     matches!(kind, AccountType::Income | AccountType::Expense) || INTERCOMPANY_BALANCES.contains(&code)
 }
 

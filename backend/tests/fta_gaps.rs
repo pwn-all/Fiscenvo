@@ -772,6 +772,9 @@ async fn excise_and_corporate_tax_files_are_sealed() {
         ("pdf", format!("{ex}/export?format=pdf")),
         ("json", format!("{ct}/export")),
         ("csv", format!("{ct}/export?format=csv")),
+        // The return as EmaraTax shows it (B117).
+        ("xlsx", format!("{ct}/export?format=xlsx")),
+        ("pdf", format!("{ct}/export?format=pdf")),
         ("csv", format!("{ct}/transfer-pricing?format=csv")),
         ("xlsx", format!("{ct}/transfer-pricing?format=xlsx")),
         ("pdf", format!("{ct}/transfer-pricing?format=pdf")),
