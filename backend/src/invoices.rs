@@ -1614,6 +1614,10 @@ async fn read(
     if let Some(r) = refunds {
         out["online_refunds"] = json!(r);
     }
+    // A draft sent for approval: waiting, or rejected with the reason (docs/PURCHASING.md "Approvals").
+    if !s.issued() {
+        out["approval"] = crate::approvals::state_of(&st, &ctx, "invoice", id).await?;
+    }
     Ok(Json(out))
 }
 
@@ -1787,13 +1791,20 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Issues a draft, or submits it for approval when the company's rules say so (`202`, the draft with its `approval`;
+/// no number is used until it is approved: docs/PURCHASING.md "Approvals").
 pub async fn issue(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<(StatusCode, Json<Value>)> {
+    if let Some(draft) = crate::approvals::gate_invoice(&st, &ctx, id).await? {
+        let mut out = draft.to_json(None);
+        out["approval"] = crate::approvals::state_of(&st, &ctx, "invoice", id).await?;
+        return Ok((StatusCode::ACCEPTED, Json(out)));
+    }
     // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
-    Ok(Json(Box::pin(issue_one(&st, &ctx, id)).await?.to_json(None)))
+    Ok((StatusCode::OK, Json(Box::pin(issue_one(&st, &ctx, id)).await?.to_json(None))))
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.

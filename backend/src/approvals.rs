@@ -1,0 +1,635 @@
+//! Approvals of sales invoices, credit notes, purchase orders and manual journals before they are issued, sent or
+//! posted, and of bills that their purchase order's matching held from payment (docs/PURCHASING.md "Approvals").
+//! Expenses keep their own (`purchasing.rs`).
+//!
+//! A request is a row of `approval_requests`: `pending` until an admin or the owner other than the maker decides. The
+//! rule per kind is the expenses' (`purchasing::needs_approval`): accountants always, admins above the kind's
+//! threshold, the owner never. An invoice waiting for approval is an unnumbered draft (its number comes when the
+//! approval issues it); a pending journal does not post (`unposted`); an order waits before it is emailed or marked
+//! sent; a held bill stays out of payment batches (`held`). AI tools never decide: there is no tool for it.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, State};
+use axum::{Json, Router, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::access::{Area, Scope};
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::purchasing::{self, ApprovalSettings, Variance, grouped};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, invoices, mail, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "approval_requests.data",
+    aad: "approval_requests",
+    select: "SELECT id, data FROM approval_requests WHERE company_id = $1",
+    update: "UPDATE approval_requests SET data = $2 WHERE id = $1",
+}];
+
+/// What a request holds (sealed): what was submitted and the decision.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Submitted {
+    /// What the queue shows: the customer, the supplier, the memo.
+    pub label: String,
+    pub amount_aed: Decimal,
+    /// The record's `updated_at` when it was submitted: a record changed since is submitted again.
+    pub version: String,
+    /// A held bill: its purchase order, and where the bill differs from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variances: Vec<Variance>,
+    pub decision: Option<Decision>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Decision {
+    pub status: String,
+    pub by: Uuid,
+    pub by_name: String,
+    pub at: String,
+    pub comment: Option<String>,
+}
+
+pub struct Request {
+    pub id: Uuid,
+    pub kind: String,
+    pub record_id: Uuid,
+    pub status: String,
+    pub submitted_by: Option<Uuid>,
+    pub doc: Submitted,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl Request {
+    pub fn summary(&self) -> Value {
+        json!({
+            "id": self.id, "kind": self.kind, "record_id": self.record_id, "status": self.status,
+            "label": self.doc.label, "amount_aed": self.doc.amount_aed, "parent_id": self.doc.parent,
+            "variances": self.doc.variances, "decision": self.doc.decision,
+            "created_at": rfc3339(self.created_at), "updated_at": rfc3339(self.updated_at),
+        })
+    }
+}
+
+/// The area whose members see and decide a kind's requests.
+fn area(kind: &str) -> Area {
+    match kind {
+        "invoice" | "credit_note" => Area::Sales,
+        "journal" => Area::Accounting,
+        _ => Area::Purchases,
+    }
+}
+
+fn sees(ctx: &CompanyCtx, kind: &str) -> bool {
+    Scope::In(area(kind), &[]).allows_member(ctx.role, &ctx.limits, false)
+}
+
+const COLUMNS: &str = "r.id, r.kind, r.record_id, r.status, r.submitted_by, r.data, r.created_at, r.updated_at";
+
+fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Request> {
+    let id: Uuid = r.get("id");
+    Ok(Request {
+        id,
+        kind: r.get("kind"),
+        record_id: r.get("record_id"),
+        status: r.get("status"),
+        submitted_by: r.get("submitted_by"),
+        doc: open_doc(&ctx.dek, "approval_requests", id, &r.get::<Vec<u8>, _>("data"))?,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+/// Whether this member's document of `kind` for `amount_aed` waits for approval.
+pub async fn needed(st: &AppState, ctx: &CompanyCtx, kind: &str, amount_aed: Decimal) -> AppResult<bool> {
+    if ctx.role == Role::Owner {
+        return Ok(false);
+    }
+    let s = purchasing::settings(st, ctx).await?;
+    Ok(s.rule(kind).is_some_and(|r| purchasing::needs_approval(r, ctx.role, amount_aed)))
+}
+
+/// Submits `record` for approval in the caller's transaction; a request still pending takes the new version.
+pub async fn submit(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    record: Uuid,
+    doc: &Submitted,
+) -> AppResult<Uuid> {
+    let open: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM approval_requests WHERE company_id = $1 AND kind = $2 AND record_id = $3 AND status = 'pending' \
+         FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(record)
+    .fetch_optional(&mut *db)
+    .await?;
+    let id = open.unwrap_or_else(Uuid::now_v7);
+    let sealed = seal_doc(&ctx.dek, "approval_requests", id, doc);
+    let done = if open.is_some() {
+        sqlx::query(
+            "UPDATE approval_requests SET data = $3, submitted_by = $4, \
+             updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE id = $1 AND company_id = $2",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(sealed)
+        .bind(ctx.auth.user_id)
+        .execute(&mut *db)
+        .await
+    } else {
+        sqlx::query(
+            "INSERT INTO approval_requests (id, company_id, kind, record_id, submitted_by, data) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(kind)
+        .bind(record)
+        .bind(ctx.auth.user_id)
+        .bind(sealed)
+        .execute(&mut *db)
+        .await
+    };
+    done.map_err(|e| match e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            AppError::conflict("conflict", "It was submitted for approval meanwhile; reload it")
+        }
+        e => e.into(),
+    })?;
+    ctx.audit_tx(db, "approval.submitted", json!({ "request_id": id, "kind": kind, "record_id": record })).await?;
+    Ok(id)
+}
+
+/// The latest request of each record of these kinds.
+pub async fn latest(st: &AppState, ctx: &CompanyCtx, kinds: &[&str]) -> AppResult<HashMap<Uuid, Request>> {
+    let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT ON (r.record_id) {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.kind = ANY($2) \
+         ORDER BY r.record_id, r.created_at DESC"
+    )))
+    .bind(ctx.id)
+    .bind(&kinds)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter().map(|r| decode(ctx, r).map(|x| (x.record_id, x))).collect()
+}
+
+/// The latest request of one record, for its page (`null`: none).
+pub async fn state_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid) -> AppResult<Value> {
+    let kinds: &[&str] = if kind == "invoice" { &["invoice", "credit_note"] } else { &[kind] };
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.record_id = $2 AND r.kind = ANY($3) \
+         ORDER BY r.created_at DESC LIMIT 1"
+    )))
+    .bind(ctx.id)
+    .bind(record)
+    .bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+    .fetch_optional(&st.db)
+    .await?;
+    Ok(row.map(|r| decode(ctx, &r)).transpose()?.map(|r| r.summary()).unwrap_or(Value::Null))
+}
+
+/// Records of `kind` whose latest decision is not an approval: pending or rejected (`HAVING`: none approved).
+async fn undecided(db: &sqlx::PgPool, company: Uuid, kind: &str) -> AppResult<HashSet<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT record_id FROM approval_requests WHERE company_id = $1 AND kind = $2 \
+         GROUP BY record_id HAVING NOT bool_or(status = 'approved')",
+    )
+    .bind(company)
+    .bind(kind)
+    .fetch_all(db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Bills held from payment batches: their matching exception is not approved (pending, or rejected: disputed).
+pub async fn held(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> {
+    undecided(db, company, "bill").await
+}
+
+/// Journals that do not post: waiting for approval, or rejected.
+pub async fn unposted(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uuid>> {
+    undecided(db, company, "journal").await
+}
+
+// ---------------------------------------------------------------------------
+// Gates: where a member's action becomes a request
+// ---------------------------------------------------------------------------
+
+/// Issuing a sales invoice or credit note: `Some(draft)` when it now waits for approval instead (no number is used).
+pub async fn gate_invoice(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<invoices::Stored>> {
+    let s = invoices::load_any(st, ctx, id, true).await?;
+    if s.issued() || s.kind == "self_billed" {
+        return Ok(None); // issuing reports what is wrong with it
+    }
+    let kind = if s.doc.input.credit() { "credit_note" } else { "invoice" };
+    let amount = s.doc.totals().tax_inclusive_aed;
+    if !needed(st, ctx, kind, amount).await? {
+        return Ok(None);
+    }
+    let customer = match s.doc.input.customer_id {
+        Some(c) => crate::customers::load(&st.db, ctx, c).await.map(|c| c.data.name).unwrap_or_default(),
+        None => String::new(),
+    };
+    let doc = Submitted { label: customer, amount_aed: amount, version: rfc3339(s.updated_at), ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    submit(&mut tx, ctx, kind, id, &doc).await?;
+    tx.commit().await?;
+    notify_submitted(st, ctx, kind, &doc.label, amount).await;
+    crate::rules::emit(st, ctx.id, "invoice", id, "submitted", &[], &[]).await;
+    Ok(Some(s))
+}
+
+/// Emailing a purchase order or marking it sent: `true` when it waits for approval instead. An order approved as it
+/// is now goes out.
+pub async fn gate_po(st: &AppState, ctx: &CompanyCtx, po: &purchasing::Po) -> AppResult<bool> {
+    let amount = po.doc.totals().total_aed;
+    if po.status != "draft" || !needed(st, ctx, "purchase_order", amount).await? {
+        return Ok(false);
+    }
+    let version = rfc3339(po.updated_at);
+    let latest = latest_of(st, ctx, "purchase_order", po.id).await?;
+    if latest.is_some_and(|r| r.status == "approved" && r.doc.version == version) {
+        return Ok(false);
+    }
+    let label = format!("{} · {}", po.number, po.doc.input.supplier.name);
+    let doc = Submitted { label, amount_aed: amount, version, ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    submit(&mut tx, ctx, "purchase_order", po.id, &doc).await?;
+    tx.commit().await?;
+    notify_submitted(st, ctx, "purchase_order", &doc.label, amount).await;
+    crate::rules::emit(st, ctx.id, "purchase_order", po.id, "submitted", &[], &[]).await;
+    Ok(true)
+}
+
+async fn latest_of(st: &AppState, ctx: &CompanyCtx, kind: &str, record: Uuid) -> AppResult<Option<Request>> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM approval_requests r WHERE r.company_id = $1 AND r.kind = $2 AND r.record_id = $3 \
+         ORDER BY r.created_at DESC LIMIT 1"
+    )))
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(record)
+    .fetch_optional(&st.db)
+    .await?;
+    row.map(|r| decode(ctx, &r)).transpose()
+}
+
+// ---------------------------------------------------------------------------
+// Deciding
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DecisionIn {
+    pub comment: Option<String>,
+    /// `updated_at` of the request as the approver reviewed it: one submitted again since is refused.
+    pub updated_at: Option<String>,
+}
+
+fn kind_text(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "invoice" => ("invoice", "فاتورة"),
+        "credit_note" => ("credit note", "إشعار دائن"),
+        "purchase_order" => ("purchase order", "أمر شراء"),
+        "journal" => ("journal entry", "قيد يومية"),
+        _ => ("bill that differs from its purchase order", "فاتورة مورد تختلف عن أمر الشراء"),
+    }
+}
+
+/// Approves or rejects the open request of `record` (one of `kinds`). One decision at a time per record (a lease):
+/// approving an invoice issues it, which takes a while.
+async fn decide(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kinds: &[&str],
+    record: Uuid,
+    parent: Option<Uuid>,
+    approve: bool,
+    req: DecisionIn,
+) -> AppResult<Value> {
+    ctx.require(Role::Admin)?;
+    let lease = crate::try_lock(&st.db, &format!("approval:{record}"))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "Someone is deciding on this right now"))?;
+    let out = decide_locked(st, ctx, kinds, record, parent, approve, req).await;
+    lease.release().await;
+    out
+}
+
+async fn decide_locked(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kinds: &[&str],
+    record: Uuid,
+    parent: Option<Uuid>,
+    approve: bool,
+    req: DecisionIn,
+) -> AppResult<Value> {
+    let not_pending = || AppError::conflict("not_pending", "This is not waiting for approval");
+    let mut r = None;
+    for k in kinds {
+        r = r.or(latest_of(st, ctx, k, record).await?);
+    }
+    let mut r = r.ok_or_else(not_pending)?;
+    // A held bill that was rejected stays held (disputed) and can still be approved later.
+    if !(r.status == "pending" || (approve && r.kind == "bill" && r.status == "rejected")) {
+        return Err(not_pending());
+    }
+    if r.doc.parent != parent {
+        return Err(AppError::not_found());
+    }
+    if ctx.role != Role::Owner && r.submitted_by == Some(ctx.auth.user_id) {
+        return Err(AppError::conflict("own_document", "Another admin or the owner must decide on your own document"));
+    }
+    let comment = req.comment.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    let mut e = Errors::default();
+    if approve {
+        e.opt_text("comment", &comment, 500);
+    } else {
+        e.text("comment", comment.as_deref().unwrap_or(""), 1, 500);
+    }
+    e.finish()?;
+    let reviewed = v::version(&req.updated_at)?.unwrap_or(r.updated_at);
+    let changed = || AppError::conflict("changed", "It was changed since it was submitted; reload it");
+    if reviewed != r.updated_at {
+        return Err(changed());
+    }
+    match r.kind.as_str() {
+        "invoice" | "credit_note" => {
+            let s = invoices::load_any(st, ctx, record, true).await?;
+            if s.issued() {
+                return Err(AppError::conflict("conflict", "Already issued"));
+            }
+            if rfc3339(s.updated_at) != r.doc.version {
+                return Err(changed());
+            }
+            if approve {
+                Box::pin(invoices::issue_one(st, ctx, record)).await?;
+            }
+        }
+        "purchase_order" => {
+            let po = purchasing::load(st, ctx, record).await?;
+            if po.status != "draft" || rfc3339(po.updated_at) != r.doc.version {
+                return Err(changed());
+            }
+        }
+        "journal" if approve => {
+            let dates = crate::ledger::journal_dates(st, ctx, record).await?;
+            crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+        }
+        _ => {}
+    }
+    let status = if approve { "approved" } else { "rejected" };
+    r.doc.decision = Some(Decision {
+        status: status.into(),
+        by: ctx.auth.user_id,
+        by_name: ctx.auth.name.clone(),
+        at: rfc3339(OffsetDateTime::now_utc()),
+        comment: comment.clone(),
+    });
+    // `begin` checks again that the books were not closed meanwhile: an approved journal posts.
+    let mut tx = ctx.begin(&st.db).await?;
+    let updated: Option<OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE approval_requests SET status = $3, data = $4, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
+    )
+    .bind(r.id)
+    .bind(ctx.id)
+    .bind(status)
+    .bind(seal_doc(&ctx.dek, "approval_requests", r.id, &r.doc))
+    .bind(&r.status)
+    .bind(reviewed)
+    .fetch_optional(&mut *tx)
+    .await?;
+    r.updated_at = updated.ok_or_else(changed)?;
+    let details = json!({ "request_id": r.id, "kind": r.kind, "record_id": record });
+    ctx.audit_tx(&mut tx, if approve { "approval.approved" } else { "approval.rejected" }, details).await?;
+    tx.commit().await?;
+    r.status = status.into();
+    if approve && matches!(r.kind.as_str(), "purchase_order") {
+        crate::rules::emit(st, ctx.id, "purchase_order", record, "approved", &[], &[]).await;
+    }
+    notify_decided(st, ctx, &r, approve, comment.as_deref()).await;
+    Ok(r.summary())
+}
+
+// ---------------------------------------------------------------------------
+// Notices
+// ---------------------------------------------------------------------------
+
+fn link(st: &AppState, ctx: &CompanyCtx) -> String {
+    format!("{}/c/{}/approvals", st.cfg.public_url, ctx.id)
+}
+
+/// Emails the owner and admins (not the submitter) about a new request, in the background.
+pub async fn notify_submitted(st: &AppState, ctx: &CompanyCtx, kind: &str, label: &str, amount_aed: Decimal) {
+    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 AND m.role IN ('owner', 'admin') AND m.user_id <> $2",
+    )
+    .bind(ctx.id)
+    .bind(ctx.auth.user_id)
+    .fetch_all(&st.db)
+    .await;
+    let Ok(to) = rows else { return };
+    if to.is_empty() {
+        return;
+    }
+    let (en, ar) = kind_text(kind);
+    let (who, total, link) = (&ctx.auth.name, grouped(amount_aed), link(st, ctx));
+    let subject = format!("To approve: {en} · {label} · AED {total} / بانتظار الموافقة");
+    let body = format!(
+        "{who} sent this for approval: {en} · {label} · AED {total}.\nReview it here:\n{link}\n\n\
+         أرسل {who} للموافقة: {ar} · {label} · {total} درهم.\nراجعه هنا:\n{link}{footer}",
+        footer = mail::FOOTER,
+    );
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
+}
+
+async fn notify_decided(st: &AppState, ctx: &CompanyCtx, r: &Request, approved: bool, comment: Option<&str>) {
+    let Some(uid) = r.submitted_by.filter(|u| *u != ctx.auth.user_id) else { return };
+    let Ok(Some(email)) =
+        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1").bind(uid).fetch_optional(&st.db).await
+    else {
+        return;
+    };
+    let (en, ar) = kind_text(&r.kind);
+    let (who, label, total) = (&ctx.auth.name, &r.doc.label, grouped(r.doc.amount_aed));
+    let why = comment.map(|c| format!("\n“{c}”\n")).unwrap_or_default();
+    let (subject, en_text, ar_text) = if approved {
+        (
+            format!("Approved: {en} · {label} · AED {total} / تمت الموافقة"),
+            format!("{who} approved your {en} · {label} · AED {total}."),
+            format!("وافق {who} على: {ar} · {label} · {total} درهم."),
+        )
+    } else {
+        (
+            format!("Rejected: {en} · {label} · AED {total} / تم الرفض"),
+            format!("{who} rejected your {en} · {label} · AED {total}."),
+            format!("رفض {who}: {ar} · {label} · {total} درهم."),
+        )
+    };
+    let link = link(st, ctx);
+    let body = format!("{en_text}{why}\n{link}\n\n{ar_text}\n{link}{}", mail::FOOTER);
+    mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), vec![email], subject, body);
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+/// Pending requests of the kinds this member sees (and the rejected ones of the last 30 days), whose record is
+/// still there to act on: a draft invoice or order, a journal, a bill.
+pub async fn queue(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS}, u.name AS submitted_by_name FROM approval_requests r LEFT JOIN users u ON u.id = r.submitted_by \
+         WHERE r.company_id = $1 AND (r.status = 'pending' OR (r.status = 'rejected' AND r.updated_at > now() - interval '30 days')) \
+         AND CASE r.kind \
+           WHEN 'purchase_order' THEN EXISTS (SELECT 1 FROM purchase_orders p WHERE p.id = r.record_id AND p.status = 'draft') \
+           WHEN 'journal' THEN EXISTS (SELECT 1 FROM journals j WHERE j.id = r.record_id) \
+           WHEN 'bill' THEN EXISTS (SELECT 1 FROM expenses e WHERE e.id = r.record_id AND e.deleted_at IS NULL) \
+           ELSE EXISTS (SELECT 1 FROM invoices i WHERE i.id = r.record_id AND i.status = 'draft' AND i.deleted_at IS NULL) \
+         END \
+         ORDER BY r.status DESC, r.created_at"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let r = decode(ctx, row)?;
+        if !sees(ctx, &r.kind) {
+            continue;
+        }
+        let mut j = r.summary();
+        j["submitted_by_name"] = json!(row.get::<Option<String>, _>("submitted_by_name"));
+        j["can_decide"] =
+            json!(ctx.role >= Role::Admin && (ctx.role == Role::Owner || r.submitted_by != Some(ctx.auth.user_id)));
+        j["mine"] = json!(r.submitted_by == Some(ctx.auth.user_id));
+        out.push(j);
+    }
+    Ok(out)
+}
+
+/// Pending requests this member can decide (the navigation badge).
+pub async fn to_decide(st: &AppState, ctx: &CompanyCtx) -> AppResult<i64> {
+    if ctx.role < Role::Admin {
+        return Ok(0);
+    }
+    Ok(queue(st, ctx).await?.iter().filter(|r| r["status"] == "pending" && r["can_decide"] == true).count() as i64)
+}
+
+async fn get_queue(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?;
+    Ok(Json(json!({ "settings": purchasing::settings(&st, &ctx).await?, "requests": queue(&st, &ctx).await? })))
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(s): Input<ApprovalSettings>,
+) -> AppResult<Json<ApprovalSettings>> {
+    Ok(Json(purchasing::save_settings(&st, &ctx, s).await?))
+}
+
+async fn invoice_approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["invoice", "credit_note"], id, None, true, req).await?))
+}
+
+async fn invoice_reject(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["invoice", "credit_note"], id, None, false, req).await?))
+}
+
+async fn po_approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["purchase_order"], id, None, true, req).await?))
+}
+
+async fn po_reject(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["purchase_order"], id, None, false, req).await?))
+}
+
+async fn journal_approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["journal"], id, None, true, req).await?))
+}
+
+async fn journal_reject(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["journal"], id, None, false, req).await?))
+}
+
+async fn bill_approve(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, po, bill)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["bill"], bill, Some(po), true, req).await?))
+}
+
+async fn bill_reject(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, po, bill)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(decide(&st, &ctx, &["bill"], bill, Some(po), false, req).await?))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/approvals", get(get_queue))
+        .route("/api/companies/{cid}/approvals/settings", put(put_settings))
+        .route("/api/companies/{cid}/invoices/{id}/approve", post(invoice_approve))
+        .route("/api/companies/{cid}/invoices/{id}/reject", post(invoice_reject))
+        .route("/api/companies/{cid}/purchase-orders/{id}/approve", post(po_approve))
+        .route("/api/companies/{cid}/purchase-orders/{id}/reject", post(po_reject))
+        .route("/api/companies/{cid}/purchase-orders/{id}/bills/{bill}/approve", post(bill_approve))
+        .route("/api/companies/{cid}/purchase-orders/{id}/bills/{bill}/reject", post(bill_reject))
+        .route("/api/companies/{cid}/ledger/journals/{id}/approve", post(journal_approve))
+        .route("/api/companies/{cid}/ledger/journals/{id}/reject", post(journal_reject))
+}

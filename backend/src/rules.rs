@@ -39,12 +39,15 @@ use crate::{AppState, orders, rfc3339};
 pub const EVENTS: &[(&str, &[&str])] = &[
     ("customer", &["created", "updated", "field_changed", "daily", "weekly"]),
     ("item", &["created", "updated", "field_changed", "below_reorder", "batch_expiring", "daily", "weekly"]),
-    ("invoice", &["created", "updated", "field_changed", "issued", "paid", "overdue", "daily", "weekly"]),
+    ("invoice", &["created", "updated", "field_changed", "submitted", "issued", "paid", "overdue", "daily", "weekly"]),
     ("quote", &["created", "updated", "field_changed", "accepted", "converted", "daily", "weekly"]),
     ("sales_order", &["created", "updated", "field_changed", "confirmed", "daily", "weekly"]),
     ("delivery_note", &["created", "updated", "field_changed", "delivered", "invoice_due", "daily", "weekly"]),
     ("expense", &["created", "updated", "field_changed", "submitted", "approved", "daily", "weekly"]),
-    ("purchase_order", &["created", "updated", "field_changed", "sent", "acknowledged", "daily", "weekly"]),
+    (
+        "purchase_order",
+        &["created", "updated", "field_changed", "submitted", "approved", "sent", "acknowledged", "daily", "weekly"],
+    ),
     ("supplier", &["created", "updated", "field_changed", "daily", "weekly"]),
     ("payment_batch", &["approved", "sent"]),
     ("project", &["created", "updated", "field_changed", "daily", "weekly"]),

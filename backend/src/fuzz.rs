@@ -1982,6 +1982,39 @@ mod mail {
         });
     }
 
+    const BILL: &str = "From: Gulf Paper <billing@gulfpaper.ae>\r\nSubject: Invoice GP-1\r\nMessage-ID: <b1@gulfpaper.ae>\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n\
+        --b1\r\nContent-Type: application/pdf; name=\"GP-1.pdf\"\r\nContent-Disposition: attachment; filename=\"GP-1.pdf\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjcKJSVFT0YK\r\n--b1\r\nContent-Type: application/xml; name=\"GP-1.xml\"\r\n\
+        Content-Disposition: attachment; filename=\"../../GP-1.xml\"\r\n\r\n<?xml version=\"1.0\"?><Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\"/>\r\n--b1--\r\n";
+
+    /// B091: a message of the mailbox for bills, its attachments sorted by content (and a PDF's active content looked
+    /// for): names stay base names, every kind is one the inbox takes or none.
+    #[test]
+    fn fuzz_bills_mail() {
+        let mut corpus = nasty_texts();
+        corpus.push(
+            format!(
+                "Content-Type: multipart/mixed; boundary=\"a\"\r\n\r\n{}",
+                "--a\r\nContent-Disposition: attachment\r\n\r\nx\r\n".repeat(20_000)
+            )
+            .into_bytes(),
+        );
+        fuzz("bills mail", seeds(&[BILL, REPLY]), DICT, corpus, 2000, |b| {
+            let Some(mail) = crate::bills_mailbox::parse_mail(b) else { return };
+            assert!(mail.from.chars().count() <= 320, "{:?}", mail.from);
+            for (name, kind, bytes) in &mail.parts {
+                assert!(!name.contains('/') && !name.contains('\\') && name.chars().count() <= 200, "{name:?}");
+                assert!(kind.is_none_or(|k| {
+                    ["application/pdf", "image/png", "image/jpeg", "image/webp", "application/xml"].contains(&k)
+                }));
+                if *kind == Some("application/pdf") {
+                    let _ = crate::recruit::pdf_active(bytes);
+                }
+            }
+        });
+    }
+
     /// A transcript of a well-behaved IMAP server for one fetch.
     fn transcript(message: &[u8]) -> Vec<u8> {
         let mut t = b"* OK IMAP4rev1 ready\r\nA001 OK LOGIN done\r\n* 3 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\nA002 OK [READ-WRITE] SELECT\r\n\

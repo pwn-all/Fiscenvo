@@ -1,0 +1,110 @@
+//! Scenario: a trading company buys 100 units of a stock item on one purchase order and is billed in three parts as
+//! the goods arrive (B089), one bill at a price within the tolerance, one for more than arrived (held from payment, still
+//! in the books); a manual journal waits for approval (B092). After each phase both trial balances balance, stock equals
+//! 1200, open bills plus receipts not billed yet equal 2000, and the VAT return's box 9 equals 1300.
+
+use rust_decimal::Decimal;
+use serde_json::json;
+
+use crate::support::*;
+
+#[tokio::test]
+async fn order_billed_in_parts_with_matching_and_approvals() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let mut sara = co.member("Sara Ali", "admin", None).await;
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    u.put(
+        &p("approvals/settings"),
+        json!({ "journals": { "enabled": true }, "matching": { "bill_on": "received", "quantity_tolerance_pct": "0", "price_tolerance_pct": "2" } }),
+    )
+    .await;
+    let item = id(&u
+        .post(&p("items"), json!({ "name": "Router AX3000", "item_type": "G", "unit_code": "H87", "price": "25", "track_stock": true }))
+        .await);
+    let po = id(&u
+        .post(
+            &p("purchase-orders"),
+            json!({ "supplier": { "name": "Gulf Networks LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01", "currency": "AED",
+                    "lines": [{ "item_id": item, "description": "Router AX3000", "quantity": "100", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] }),
+        )
+        .await);
+    let po = p(&format!("purchase-orders/{po}"));
+    u.post(&format!("{po}/mark-sent"), json!({})).await;
+    let receive = |q: &str, on: &str| json!({ "date": on, "lines": [{ "line": 0, "quantity": q }] });
+
+    // Phase 1: 40 arrive (owed to the supplier until billed), then their bill.
+    u.post(&format!("{po}/receive"), receive("40", "2026-11-03")).await;
+    check_books(u, &base, "2026-11-03", "40 received", Expect { unbilled: dec("400"), ..Default::default() }).await;
+    u.post(&format!("{po}/bill"), json!({ "date": "2026-11-04", "document_number": "GN-1" })).await;
+    check_books(u, &base, "2026-11-04", "40 billed", Expect::default()).await;
+
+    // Phase 2: 35 more, billed 1% above the order's price (within the 2% tolerance: matched); the difference is a cost.
+    u.post(&format!("{po}/receive"), receive("35", "2026-11-10")).await;
+    let b2 = u
+        .post(&format!("{po}/bill"), json!({ "date": "2026-11-11", "document_number": "GN-2", "lines": [{ "line": 0, "quantity": "35", "unit_price": "10.10" }] }))
+        .await;
+    assert_eq!(b2["purchase_order"]["bills"][1]["variances"], json!([]));
+    let t = check_books(u, &base, "2026-11-11", "75 billed", Expect::default()).await;
+    assert_eq!(
+        (t.get("1200"), t.get("5000")),
+        (dec("750"), dec("3.50")),
+        "stock at the order's price, 3.50 above it a cost"
+    );
+
+    // Phase 3: 25 arrive, the supplier bills 30: held from payment, but in the books like any bill.
+    u.post(&format!("{po}/receive"), receive("25", "2026-11-17")).await;
+    let b3 = u
+        .post(
+            &format!("{po}/bill"),
+            json!({ "date": "2026-11-18", "document_number": "GN-3", "lines": [{ "line": 0, "quantity": "30" }] }),
+        )
+        .await;
+    assert_eq!(
+        (b3["purchase_order"]["status"].as_str(), b3["purchase_order"]["bills"][2]["hold"].as_str()),
+        (Some("billed"), Some("pending"))
+    );
+    let t = check_books(u, &base, "2026-11-30", "100 received, 105 billed", Expect::default()).await;
+    assert_eq!((t.get("1200"), t.get("2000")), (dec("1000"), dec("-1106.18")));
+    let held = b3["expense"]["id"].as_str().unwrap().to_string();
+    let decided = sara
+        .post(&format!("{po}/bills/{held}/reject"), json!({ "comment": "5 units not delivered: credit note asked" }))
+        .await;
+    assert_eq!(decided["status"], "rejected", "rejected keeps it held (disputed)");
+
+    // A manual journal waits for an admin: not in the books until approved.
+    let before = tb(u, &base, "2026-11-30").await;
+    let mut omar = co.member("Omar Saleh", "accountant", None).await;
+    let j = omar
+        .call(
+            "POST",
+            &format!("{base}/ledger/journals"),
+            Some(json!({ "date": "2026-11-30", "memo": "Freight accrual",
+            "lines": [{ "account": "5000", "debit": "120" }, { "account": "2500", "credit": "120" }] })),
+        )
+        .await;
+    assert_eq!(j.0, axum::http::StatusCode::ACCEPTED);
+    let u = &mut co.owner;
+    let t = check_books(u, &base, "2026-11-30", "journal pending", Expect::default()).await;
+    assert_eq!((t.get("5000"), t.get("2500")), (before.get("5000"), before.get("2500")));
+    let jid = j.1["id"].as_str().unwrap().to_string();
+    sara.post(&format!("{base}/ledger/journals/{jid}/approve"), json!({})).await;
+    let t = check_books(u, &base, "2026-11-30", "journal approved", Expect::default()).await;
+    assert_eq!(t.get("2500"), dec("-120"));
+
+    // The VAT return: the three bills' input tax, as booked in 1300.
+    let filing = u.get(&format!("{base}/filings/vat/2026-11-01")).await;
+    let (_, vat9, _) = vat_box(&filing, "9");
+    assert_eq!((vat9, t.get("1300")), (dec("52.68"), dec("52.68")), "20.00 + 17.68 + 15.00");
+    assert_eq!(t.get("1300") + t.get("2100"), vat9 - Decimal::ZERO);
+}

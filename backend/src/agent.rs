@@ -946,7 +946,15 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let path = Path((ctx.id, inv.id));
                 match name {
                     "issue_invoice" => {
-                        let v = invoices::issue(State(st.clone()), ctx.clone(), path).await?.0;
+                        let (status, v) = invoices::issue(State(st.clone()), ctx.clone(), path).await?;
+                        if status == axum::http::StatusCode::ACCEPTED {
+                            // The company's rules send it for approval: a person decides, never the assistant.
+                            return Ok((
+                                json!({ "submitted_for_approval": true, "approval": v.0["approval"] }),
+                                action(true, "Sent for approval".into(), link),
+                            ));
+                        }
+                        let v = v.0;
                         let number = v["number"].as_str().unwrap_or_default().to_string();
                         Ok((
                             json!({ "issued": { "number": number, "total": v["totals"]["tax_inclusive"] } }),

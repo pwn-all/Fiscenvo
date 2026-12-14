@@ -744,7 +744,13 @@ transfer when it arrives in your bank.
 
 Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
 program calls the automation); missed dates are caught up then, and no date is ever billed twice.
-Deleting a schedule keeps the invoices it created.
+Deleting a schedule keeps the invoices it created. When invoices need approval (5.4), an invoice a schedule
+issues on its own waits for it too.
+
+The **Bills** and **Journals** tabs of the same page repeat supplier bills (5.5) and journal entries: a journal
+schedule posts its entry on each date (a monthly accrual: start on a month's last day) and, with **Reverse it on the
+1st of the next month**, reverses it then. A date in a filed VAT period or in closed books is not posted: the schedule
+pauses and says why.
 
 A draft can be edited or moved to the trash. An issued invoice or credit note can never be edited or
 deleted, by anyone: every correction is a new document (section 9.3).
@@ -997,6 +1003,19 @@ reason. Until an expense is approved, it stays out of the VAT return, the books,
 FAF. An approved expense that is edited by someone who needs approval goes back to pending. An expense
 dated in a filed VAT period cannot be approved.
 
+**Other documents.** On the **Documents** tab of **Purchases → Approvals**, an admin also switches approvals on for
+sales invoices, credit notes, purchase orders and manual journals, each with its own amount (the same rule: accountants
+always, admins above the amount, the owner never). Then:
+
+- **Issue** on an invoice or credit note sends it for approval: it stays an unnumbered draft until an admin approves
+  it, and the approval issues it with the next number;
+- an order waits before it can be emailed or marked sent; once approved, send it as usual (editing it needs a new
+  approval);
+- a journal waits and is not in the books until approved.
+
+The **Documents** tab lists what waits, with **Approve** and **Reject** (a reason is required), and the bills held by
+their order's matching (5.5).
+
 ### 5.5 Purchase orders
 
 1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered
@@ -1007,7 +1026,27 @@ dated in a filed VAT period cannot be approved.
    foreign supplier is booked as reverse charge.
 
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
-Billed orders are final.
+
+**Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
+received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
+does not cover it). The order is **Partly billed** until every line is billed, and still takes deliveries. When the
+rest will not come, **Close order**. Billed orders are final.
+
+**Matching.** Each bill is checked line by line. On the Documents tab of **Purchases → Approvals** an admin chooses
+whether a bill may cover what was ordered (two-way) or only what was received (three-way), and how far above the
+quantity and the order's price it may go (percent). A bill beyond that is booked as usual but **held**: it cannot be
+put in a payment batch until an admin (not the one who recorded it) releases it on the Documents tab. The order's
+**Bills** card shows each bill, what differed and who decided.
+
+**Recurring bills.** **Purchases → Recurring bills** repeats rent, subscriptions and utilities: one bill a period,
+covering it, due on the supplier's terms. Each one waits as an **expected bill** (out of the books) until you open it
+under **Expenses** and **Record the supplier's invoice**, or until the supplier's e-invoice arrives and you convert it
+in its place (5.6). Tick **Book each bill as it is made** for bills that need no invoice to wait for.
+
+**Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where
+suppliers send bills. Each time a member opens the app, PDFs and photos go to the document inbox and e-invoice XML to
+the incoming e-invoices (marked **Email copy**), with the sender. You can accept mail only from listed senders. A PDF
+with active content is refused.
 
 ### 5.6 Incoming e-invoices
 
@@ -1019,7 +1058,8 @@ scope or reverse charge), so a mixed invoice reports each part in its own VAT bo
 app adds the VAT you account for. The expense keeps the supplier's date and the day you received it, which
 decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
 **Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
-purchase order, Fiscenvo offers to bill that order.
+purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
+Fiscenvo offers to book it in its place.
 
 ### 5.7 Imported goods and customs
 

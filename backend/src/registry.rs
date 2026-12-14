@@ -291,6 +291,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::rules::ROTATED,
     crate::einvoices::ROTATED,
     crate::mandate::ROTATED,
+    crate::approvals::ROTATED,
+    crate::bills_mailbox::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -342,6 +344,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "einvoices": crate::einvoices::automate(st, ctx).await?,
         // E-invoices the provider received for the company, when Settings → E-invoicing asks for them.
         "einvoices_in": crate::inbound::automate(st, ctx).await?,
+        // Bills emailed to the company's mailbox for bills: into the document inbox and the incoming e-invoices.
+        "bills_mailbox": crate::bills_mailbox::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
         // Stripe's balance transactions: the statement of its clearing account (docs/BANK.md "Payment providers").
@@ -440,6 +444,9 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::rules::routes())
         .merge(crate::einvoices::routes())
         .merge(crate::mandate::routes())
+        .merge(crate::approvals::routes())
+        .merge(sales::schedule_routes())
+        .merge(crate::bills_mailbox::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

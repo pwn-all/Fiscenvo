@@ -147,6 +147,7 @@
 				documents,
 				link('/purchases', 'nav.incoming', 'inbox'),
 				link('/purchase-orders', 'nav.purchase_orders', 'cart'),
+				link('/recurring?kind=bill', 'wf.rec.title_bills', 'repeat'),
 				link('/suppliers', 'sup.nav', 'building'),
 				link('/supplier-payments', 'spay.nav', 'send'),
 				claims,

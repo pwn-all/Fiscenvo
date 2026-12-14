@@ -1815,6 +1815,9 @@ pub struct JournalData {
     pub lines: Vec<JournalLine>,
     /// The journal this one reverses (journals are never deleted, only reversed).
     pub reverses: Option<Uuid>,
+    /// Made with `reverses` by a recurring journal (an accrual reversed on the 1st, B090): it posts with that one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reversal: bool,
 }
 
 impl JournalData {
@@ -1870,7 +1873,8 @@ pub struct Journal {
     pub created_at: time::OffsetDateTime,
 }
 
-async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
+/// Every journal, posted or not (`posted_journals`).
+async fn all_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
     let rows = sqlx::query("SELECT id, data, created_at FROM journals WHERE company_id = $1 ORDER BY created_at")
         .bind(ctx.id)
         .fetch_all(&st.db)
@@ -1885,6 +1889,30 @@ async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal
             })
         })
         .collect()
+}
+
+/// The journals in the books: not those waiting for approval or rejected (`approvals::unposted`), nor the automatic
+/// reversal of one of them (a recurring accrual's), which posts with it.
+async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal>> {
+    let unposted = crate::approvals::unposted(&st.db, ctx.id).await?;
+    let mut all = all_journals(st, ctx).await?;
+    if !unposted.is_empty() {
+        all.retain(|j| !unposted.contains(&j.id) && !j.data.reverses.is_some_and(|r| unposted.contains(&r)));
+    }
+    Ok(all)
+}
+
+/// The days a journal posts on: its own and its automatic reversal's (approving it posts both).
+pub(crate) async fn journal_dates(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<Date>> {
+    let all = all_journals(st, ctx).await?;
+    if !all.iter().any(|j| j.id == id) {
+        return Err(AppError::not_found());
+    }
+    Ok(all
+        .iter()
+        .filter(|j| j.id == id || (j.data.reverses == Some(id) && j.data.auto_reversal))
+        .filter_map(|j| v::parse_date(&j.data.date))
+        .collect())
 }
 
 /// Manual journals (a member's, the assistant's or MCP's) dated in `[from, to]` that credit an income account: income
@@ -1919,22 +1947,66 @@ fn journal_posting(j: &Journal) -> Option<Posting> {
     })
 }
 
-async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> AppResult<Uuid> {
-    // A filed period is closed: corrections are dated in an open one (docs/LEDGER.md "Amendments").
-    if let Some(d) = v::parse_date(&data.date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
-    }
-    let id = Uuid::now_v7();
+/// Inserts a journal (with its automatic reversal, a recurring accrual's). `(id, true)`: it waits for approval
+/// (`approvals`) and does not post until approved.
+pub(crate) async fn insert_journal(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &JournalData,
+    reversal: Option<&JournalData>,
+) -> AppResult<(Uuid, bool)> {
     let mut tx = ctx.begin(&st.db).await?;
+    let (id, pending) = insert_journal_in(st, ctx, &mut tx, data, reversal).await?;
+    tx.commit().await?;
+    if pending {
+        let amount: Decimal = data.lines.iter().map(|l| l.debit).sum();
+        crate::approvals::notify_submitted(st, ctx, "journal", &data.memo, amount).await;
+    }
+    Ok((id, pending))
+}
+
+/// `insert_journal` in the caller's transaction (a recurring journal's run claims its date in it); the caller emails
+/// the approvers once committed.
+pub(crate) async fn insert_journal_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    data: &JournalData,
+    reversal: Option<&JournalData>,
+) -> AppResult<(Uuid, bool)> {
+    // A filed period is closed: corrections are dated in an open one (docs/LEDGER.md "Amendments").
+    crate::filings::ensure_unlocked_all(
+        &st.db,
+        ctx.id,
+        [Some(data), reversal].into_iter().flatten().filter_map(|j| v::parse_date(&j.date)),
+    )
+    .await?;
+    let amount: Decimal = data.lines.iter().map(|l| l.debit).sum();
+    let pending = crate::approvals::needed(st, ctx, "journal", amount).await?;
+    let id = Uuid::now_v7();
     sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "journals", id, data))
         .execute(&mut *tx)
         .await?;
-    ctx.audit_tx(&mut tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
-    tx.commit().await?;
-    Ok(id)
+    ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
+    if let Some(r) = reversal {
+        let rid = Uuid::now_v7();
+        let r = JournalData { reverses: Some(id), auto_reversal: true, ..r.clone() };
+        sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
+            .bind(rid)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "journals", rid, &r))
+            .execute(&mut *tx)
+            .await?;
+        ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": rid, "date": r.date })).await?;
+    }
+    if pending {
+        let doc = crate::approvals::Submitted { label: data.memo.clone(), amount_aed: amount, ..Default::default() };
+        crate::approvals::submit(tx, ctx, "journal", id, &doc).await?;
+    }
+    Ok((id, pending))
 }
 
 // ---------------------------------------------------------------------------
@@ -2979,15 +3051,27 @@ fn journal_json(j: &Journal) -> Value {
     out
 }
 
+/// Every journal, newest first, with its approval when it had one (`approval`: pending, approved, rejected; one
+/// pending or rejected is not in the books).
 async fn list_journals(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let mut all = load_journals(&st, &ctx).await?;
+    let mut all = all_journals(&st, &ctx).await?;
     all.sort_by(|a, b| b.data.date.cmp(&a.data.date).then(b.created_at.cmp(&a.created_at)));
+    let unposted = crate::approvals::unposted(&st.db, ctx.id).await?;
     let reversed: Vec<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
+    let requests = crate::approvals::latest(&st, &ctx, &["journal"]).await?;
     Ok(Json(
         all.iter()
             .map(|j| {
                 let mut out = journal_json(j);
                 out["reversed"] = json!(reversed.contains(&j.id));
+                let own = requests
+                    .get(&j.id)
+                    .or_else(|| j.data.reverses.filter(|_| j.data.auto_reversal).and_then(|r| requests.get(&r)));
+                out["approval"] = json!(own.map(|r| r.summary()));
+                out["posted"] = json!(
+                    !unposted.contains(&j.id)
+                        && !j.data.reverses.is_some_and(|r| unposted.contains(&r) && j.data.auto_reversal)
+                );
                 out
             })
             .collect(),
@@ -3000,11 +3084,12 @@ async fn create_journal(
     Input(mut data): Input<JournalData>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    data.reverses = None;
+    (data.reverses, data.auto_reversal) = (None, false);
     data.validate(&Chart::load(&st, &ctx).await?)?;
     data.refuse_vat_accounts()?;
-    let id = insert_journal(&st, &ctx, &data).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
+    let (id, pending) = insert_journal(&st, &ctx, &data, None).await?;
+    let status = if pending { StatusCode::ACCEPTED } else { StatusCode::CREATED };
+    Ok((status, Json(json!({ "id": id, "approval": if pending { Some("pending") } else { None } }))).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -3026,13 +3111,24 @@ async fn reverse_journal(
         .ok_or_else(|| AppError::conflict("already_reversed", "This journal is being reversed right now"))?;
     let done = reverse_locked(&st, &ctx, id, body).await;
     lease.release().await;
-    Ok((StatusCode::CREATED, Json(json!({ "id": done? }))).into_response())
+    let (rid, pending) = done?;
+    let status = if pending { StatusCode::ACCEPTED } else { StatusCode::CREATED };
+    Ok((status, Json(json!({ "id": rid, "approval": if pending { Some("pending") } else { None } }))).into_response())
 }
 
-async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: ReverseIn) -> AppResult<Uuid> {
-    let all = load_journals(st, ctx).await?;
+async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: ReverseIn) -> AppResult<(Uuid, bool)> {
+    // Posted journals only; a reversal waiting for approval counts (it is not made twice), a rejected one does not.
+    let requests = crate::approvals::latest(st, ctx, &["journal"]).await?;
+    let state = |j: Uuid| requests.get(&j).map(|r| r.status.as_str());
+    let all = all_journals(st, ctx).await?;
     let j = all.iter().find(|j| j.id == id).ok_or_else(AppError::not_found)?;
-    if all.iter().any(|x| x.data.reverses == Some(id)) || j.data.reverses.is_some() {
+    if matches!(state(id), Some("pending" | "rejected")) {
+        return Err(AppError::conflict(
+            "not_posted",
+            "This journal is not in the books: it waits for approval or was rejected",
+        ));
+    }
+    if all.iter().any(|x| x.data.reverses == Some(id) && state(x.id) != Some("rejected")) || j.data.reverses.is_some() {
         return Err(AppError::conflict("already_reversed", "This journal is already reversed"));
     }
     let data = JournalData {
@@ -3046,9 +3142,10 @@ async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: Reverse
             .map(|l| JournalLine { account: l.account.clone(), debit: l.credit, credit: l.debit })
             .collect(),
         reverses: Some(id),
+        auto_reversal: false,
     };
     data.validate(&Chart::load(st, ctx).await?)?;
-    insert_journal(st, ctx, &data).await
+    insert_journal(st, ctx, &data, None).await
 }
 
 fn asset_json(a: &Asset, today: Date) -> Value {
@@ -3574,6 +3671,23 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "create_recurring_journal",
+        description: "Schedule a journal entry that repeats (a monthly accrual, an allocation): each run posts it dated on the run (no VAT accounts 1300/2100); reverse=true reverses each on the first day of the next month. It waits for approval when the company's rules say so. Runs are made when the app is opened.",
+        access: Access::Write,
+        min_role: Role::Accountant,
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "memo": { "type": "string" }, "reference": { "type": "string" },
+                "lines": { "type": "array", "items": { "type": "object", "properties": {
+                    "account": { "type": "string" }, "debit": { "type": "string" }, "credit": { "type": "string" } },
+                    "required": ["account"] } },
+                "frequency": { "type": "string", "enum": ["weekly", "monthly", "quarterly", "yearly"] },
+                "start_date": { "type": "string", "description": "first entry YYYY-MM-DD, e.g. a month's last day" },
+                "end_date": { "type": "string" }, "reverse": { "type": "boolean" } },
+                "required": ["memo", "lines", "frequency", "start_date"] })
+        },
+    },
+    Tool {
         name: "list_fixed_assets",
         description: "Fixed asset register: cost, monthly depreciation, accumulated depreciation and net book value of each asset.",
         access: Access::Read,
@@ -3648,6 +3762,46 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 gl.lines = gl.lines.split_off(gl.lines.len().saturating_sub(200)); // the latest 200 are enough for a chat
                 Ok((json!(gl), None))
             }
+            "create_recurring_journal" => {
+                let journal = JournalData {
+                    memo: text(input, "memo").unwrap_or_default(),
+                    reference: text(input, "reference"),
+                    lines: input["lines"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|l| JournalLine {
+                            account: text(l, "account").unwrap_or_default(),
+                            debit: dec(&l["debit"]),
+                            credit: dec(&l["credit"]),
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let data = crate::sales::RecurringData {
+                    frequency: text(input, "frequency").unwrap_or_else(|| "monthly".into()),
+                    start_date: text(input, "start_date").unwrap_or_default(),
+                    end_date: text(input, "end_date"),
+                    reverse: input["reverse"] == true || input["reverse"] == "true",
+                    journal: Some(journal),
+                    ..Default::default()
+                };
+                let r = crate::sales::insert_kind(st, ctx, data, "journal").await?;
+                let summary = format!(
+                    "Recurring journal {}: next {}",
+                    r["name"].as_str().unwrap_or(""),
+                    r["next_run"].as_str().unwrap_or("-")
+                );
+                Ok((
+                    json!({ "created": { "id": r["id"], "next_run": r["next_run"], "upcoming": r["upcoming"] } }),
+                    Some(ChatAction {
+                        tool: name.into(),
+                        ok: true,
+                        summary,
+                        link: Some(format!("/c/{}/recurring?kind=journal", ctx.id)),
+                    }),
+                ))
+            }
             "create_journal_entry" => {
                 let data = JournalData {
                     date: text(input, "date").unwrap_or_default(),
@@ -3664,14 +3818,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         })
                         .collect(),
                     reverses: None,
+                    auto_reversal: false,
                 };
                 data.validate(&Chart::load(st, ctx).await?)?;
                 data.refuse_vat_accounts()?;
                 let total: Decimal = data.lines.iter().map(|l| l.debit).sum();
-                let id = insert_journal(st, ctx, &data).await?;
-                let summary = format!("Journal entry {}: {} (AED {total})", data.date, data.memo);
+                let (id, pending) = insert_journal(st, ctx, &data, None).await?;
+                let summary = if pending {
+                    format!("Journal entry {}: {} (AED {total}) sent for approval", data.date, data.memo)
+                } else {
+                    format!("Journal entry {}: {} (AED {total})", data.date, data.memo)
+                };
                 Ok((
-                    json!({ "journal_id": id, "posted": true }),
+                    json!({ "journal_id": id, "posted": !pending, "submitted_for_approval": pending }),
                     Some(ChatAction { tool: name.into(), ok: true, summary, link }),
                 ))
             }

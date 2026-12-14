@@ -940,7 +940,7 @@ async fn import_expenses(
             continue;
         }
         // The same approval rule as an expense entered by hand.
-        let pending = purchasing::needs_approval(&rules, ctx.role, d.totals().total_aed);
+        let pending = purchasing::needs_approval(&rules.expenses, ctx.role, d.totals().total_aed);
         valid.push((d, date, pending.then(|| "pending".to_string())));
     }
     if let Some(mut tx) = tx.filter(|_| !valid.is_empty()) {

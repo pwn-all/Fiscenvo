@@ -535,6 +535,7 @@ pub const KEYS: &[&str] = &[
     "ledger/fixed-assets/",
     "ledger/fx-revaluations/",
     "ledger/journals/",
+    "ledger/recurring-journals/",
     "lookup/lei/",
     "members/",
     "messengers/bots/",
@@ -562,10 +563,12 @@ pub const KEYS: &[&str] = &[
     "pos/sessions/",
     "projects/",
     "purchase-orders/",
+    "purchase-orders/{id}/bills/",
     "quotes/",
     "recruitment/applicants/",
     "recruitment/jobs/",
     "recurring/",
+    "recurring-bills/",
     "report-packs/",
     "reports/vat-registers/",
     "sales-orders/",
@@ -793,6 +796,24 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                             "unit_price": "10", "tax_category": "S" }] })
     );
     ids.insert("purchase-orders/".into(), id_of(&po));
+    // Billed for more than was ordered: a bill held by the order's matching (B089).
+    b.ok("POST", &url(&format!("purchase-orders/{}/mark-sent", id_of(&po))), None).await;
+    let billed = post!(
+        format!("purchase-orders/{}/bill", id_of(&po)),
+        json!({ "date": "2026-12-03", "document_number": format!("{m}-PB1"), "lines": [{ "line": 0, "quantity": "11" }] })
+    );
+    ids.insert("purchase-orders/{id}/bills/".into(), billed["expense"]["id"].as_str().unwrap().to_string());
+    // Recurring bills and journals (B090).
+    let bill = json!({ "supplier_name": format!("{m} Marina Towers"), "description": format!("{m} office rent"), "category": "rent",
+                       "currency": "AED", "net_amount": "10000", "vat_amount": "500", "treatment": "standard" });
+    let rb = post!("recurring-bills", json!({ "frequency": "monthly", "start_date": "2027-01-01", "bill": bill }));
+    ids.insert("recurring-bills/".into(), id_of(&rb));
+    let rj = post!(
+        "ledger/recurring-journals",
+        json!({ "frequency": "monthly", "start_date": "2027-01-31", "reverse": true, "journal": { "memo": format!("{m} accrual"),
+                "lines": [{ "account": "6100", "debit": "100", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "100" }] } })
+    );
+    ids.insert("ledger/recurring-journals/".into(), id_of(&rj));
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
     let pdf = format!(
         "data:application/pdf;base64,{}",

@@ -184,8 +184,9 @@ pub struct BatchRef {
     pub payee: Option<Uuid>,
 }
 
-/// A purchase as a bill to pay, with its payment state: `unpaid`, `scheduled` (in a batch not sent yet),
-/// `in_progress` (sent to the bank, not reconciled yet) or `paid`.
+/// A purchase as a bill to pay, with its payment state: `unpaid`, `on_hold` (unpaid, held by its purchase order's
+/// matching until approved: `approvals::held`), `scheduled` (in a batch not sent yet), `in_progress` (sent to the bank,
+/// not reconciled yet) or `paid`.
 pub struct BillRow {
     pub e: StoredExpense,
     pub state: &'static str,
@@ -201,7 +202,7 @@ impl BillRow {
             "id": self.e.id, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
             "number": d.document_number, "date": d.date, "due_date": self.due, "currency": d.currency,
             "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| self.e.settled_on().map(|p| p.to_string())).flatten(),
-            "overdue": self.state == "unpaid" && self.due.as_deref().and_then(v::parse_date).is_some_and(|d| d < invoices::today()),
+            "overdue": matches!(self.state, "unpaid" | "on_hold") && self.due.as_deref().and_then(v::parse_date).is_some_and(|d| d < invoices::today()),
             "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status })),
         })
     }
@@ -211,6 +212,7 @@ impl BillRow {
 /// newest first.
 pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
     let items = live_items(st, ctx).await?;
+    let held = crate::approvals::held(&st.db, ctx.id).await?;
     Ok(expenses::load_range(st, ctx, None, None)
         .await?
         .into_iter()
@@ -230,6 +232,7 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                 Some("paid") => "paid",
                 Some("sent") => "in_progress",
                 Some(_) => "scheduled",
+                None if due.is_some() && held.contains(&e.id) => "on_hold",
                 None if due.is_some() => "unpaid",
                 None => "paid",
             };
@@ -929,7 +932,9 @@ async fn due_bills(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<
     let profiles = suppliers::load_all(&st, &ctx).await?;
     let rows: Vec<Value> = rows
         .iter()
-        .filter(|b| b.e.data.currency == a.currency && matches!(b.state, "unpaid" | "scheduled" | "in_progress"))
+        .filter(|b| {
+            b.e.data.currency == a.currency && matches!(b.state, "unpaid" | "on_hold" | "scheduled" | "in_progress")
+        })
         .filter(|b| due_by.is_none_or(|by| b.due.as_deref().and_then(v::parse_date).is_none_or(|d| d <= by)))
         .map(|b| {
             let p = profile_of(&profiles, &b.e);
@@ -1000,6 +1005,8 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             ("unpaid", None) => Some("no_iban"),
             ("unpaid", Some(_)) => None,
             ("scheduled" | "in_progress", _) => Some("in_batch"),
+            // Its purchase order's matching found a difference: an admin approves it first.
+            ("on_hold", _) => Some("on_hold"),
             _ => Some("not_payable"),
         };
         if let Some(code) = code {
@@ -1528,7 +1535,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let list: Vec<Value> = bills(st, ctx)
                     .await?
                     .iter()
-                    .filter(|b| matches!(b.state, "unpaid" | "scheduled" | "in_progress"))
+                    .filter(|b| matches!(b.state, "unpaid" | "on_hold" | "scheduled" | "in_progress"))
                     .filter(|b| s("currency").is_none_or(|c| c.eq_ignore_ascii_case(&b.e.data.currency)))
                     .filter(|b| by.is_none_or(|by| b.due.as_deref().and_then(v::parse_date).is_none_or(|d| d <= by)))
                     .take(200)

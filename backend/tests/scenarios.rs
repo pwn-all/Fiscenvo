@@ -22,6 +22,8 @@ mod hr;
 mod online_payments;
 #[path = "scenarios/payables.rs"]
 mod payables;
+#[path = "scenarios/purchasing.rs"]
+mod purchasing;
 #[path = "scenarios/retail.rs"]
 mod retail;
 #[path = "scenarios/roles.rs"]

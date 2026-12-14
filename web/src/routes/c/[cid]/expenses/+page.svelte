@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { sumAmounts } from '#lib/calc.ts';
@@ -59,9 +59,33 @@
 		});
 	});
 
+	// An expected bill confirmed by the supplier's invoice (`POST /expenses/:id/confirm`).
+	let confirmForm = $state({ number: '', date: '', received_on: '' });
+	let confirmErrs = $state<Record<string, string>>({});
+	async function confirmExpected(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!editing) return;
+		confirmErrs = {};
+		try {
+			const e = await post<Expense>(`/api/companies/${cid}/expenses/${editing.id}/confirm`, {
+				document_number: confirmForm.number,
+				date: confirmForm.date || undefined,
+				received_on: confirmForm.received_on || undefined,
+				updated_at: editing.updated_at
+			});
+			toast(t('wf.confirmed_toast'));
+			saved(e);
+		} catch (err) {
+			confirmErrs = fieldErrors(err);
+			toastError(err);
+		}
+	}
+
 	function edit(e: Expense | null) {
 		editing = e;
 		correcting = false;
+		confirmForm = { number: '', date: e?.date ?? '', received_on: '' };
+		confirmErrs = {};
 		open = true;
 		get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
 	}
@@ -191,8 +215,9 @@
 									<span class="badge">{tc('cat', e.category)}</span>
 									<span class="badge info">{tc('treat', e.treatment)}</span>
 									{#if e.lines?.length}<span class="badge">{t('bill.lines_count', { n: e.lines.length })}</span>{/if}
-									{#if e.approval}<span class="badge {e.approval === 'pending' ? 'warn' : 'danger'}">{tc('aprs', e.approval)}</span>{/if}
-									{#if e.due_date && Number(e.open_balance ?? 0) > 0}
+									{#if e.approval}<span class="badge {e.approval === 'pending' ? 'warn' : e.approval === 'expected' ? 'info' : 'danger'}">{tc('aprs', e.approval)}</span>{/if}
+									<!-- An expected bill is owed once the supplier's invoice confirms it. -->
+									{#if e.due_date && Number(e.open_balance ?? 0) > 0 && e.approval !== 'expected'}
 										<span class="badge {e.overdue ? 'danger' : 'warn'}">{e.overdue ? t('pay.overdue') : t('bill.badge_due', { date: date(e.due_date) })} · {t('bill.badge_open', { amount: money(e.open_balance, e.currency) })}</span>
 									{/if}
 									{#if e.reversal}<span class="badge">{t('exp.reversed_badge')}</span>{/if}
@@ -232,6 +257,19 @@
 			</div>
 			<PluginActions {cid} context="expense" recordId={editing.id} />
 		</div>
+	{/if}
+	{#if editing?.approval === 'expected' && canWrite()}
+		<!-- A recurring bill made before the supplier's invoice (B090): the invoice confirms it. -->
+		<form class="card stack tight expected" onsubmit={confirmExpected} novalidate>
+			<strong>{t('wf.expected')}</strong>
+			<span class="small muted">{t('wf.expected_hint')}</span>
+			<div class="grid c3">
+				<Field id="xp-number" label={t('wf.confirm_number')} bind:value={confirmForm.number} dir="ltr" error={confirmErrs.document_number} />
+				<Field id="xp-date" label={t('wf.confirm_date')} type="date" bind:value={confirmForm.date} error={confirmErrs.date} />
+				<Field id="xp-received" label={t('wf.confirm_received')} type="date" bind:value={confirmForm.received_on} optional error={confirmErrs.received_on} />
+			</div>
+			<div class="row end"><button class="btn primary" type="submit"><Icon name="check" size={18} />{t('wf.confirm')}</button></div>
+		</form>
 	{/if}
 	{#key [editing, correcting]}
 		<ExpenseForm
@@ -281,5 +319,9 @@
 	.amounts {
 		align-items: flex-end;
 		text-align: end;
+	}
+	.expected {
+		margin-block-end: var(--s2);
+		border-inline-start: 3px solid var(--info, var(--accent));
 	}
 </style>

@@ -484,3 +484,60 @@ pub async fn wait_blocked(db: &sqlx::PgPool, n: i64, needle: &str) {
     }
     panic!("{n} sessions never blocked on {needle:?}");
 }
+
+/// Raw messages of a fake IMAP mailbox; a message's UID is its position + 1.
+pub type Mails = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// A minimal IMAP server on loopback (LOGIN checked, SELECT, UID SEARCH, UID FETCH, LOGOUT), for mailboxes the app
+/// reads (`allow_insecure_smtp` and `allow_private_smtp` in the config).
+pub async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mails: Mails = Arc::default();
+    let store = mails.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let store = store.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"* OK fake IMAP ready\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (tag, cmd) = line.split_once(' ').unwrap_or((&line, ""));
+                    let upper = cmd.to_ascii_uppercase();
+                    let mut out = Vec::<u8>::new();
+                    if upper.starts_with("LOGIN") {
+                        let ok = cmd.contains(&format!("\"{user}\"")) && cmd.contains(&format!("\"{pass}\""));
+                        out.extend(format!("{tag} {}\r\n", if ok { "OK LOGIN done" } else { "NO bad login" }).bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let n = store.lock().unwrap().len();
+                        out.extend(
+                            format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK SELECT done\r\n").bytes(),
+                        );
+                    } else if upper.starts_with("UID SEARCH") {
+                        let from: usize = cmd.rsplit(' ').next().unwrap().trim_end_matches(":*").parse().unwrap();
+                        let n = store.lock().unwrap().len();
+                        let uids: Vec<String> =
+                            if n == 0 { vec![] } else { (from.min(n)..=n).map(|u| u.to_string()).collect() };
+                        out.extend(format!("* SEARCH {}\r\n{tag} OK SEARCH done\r\n", uids.join(" ")).bytes());
+                    } else if upper.starts_with("UID FETCH") {
+                        let uid: usize = cmd.split(' ').nth(2).unwrap().parse().unwrap();
+                        let raw = store.lock().unwrap()[uid - 1].clone();
+                        out.extend(format!("* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len()).bytes());
+                        out.extend(raw);
+                        out.extend(format!(")\r\n{tag} OK FETCH done\r\n").bytes());
+                    } else if upper.starts_with("LOGOUT") {
+                        let _ = w.write_all(format!("* BYE\r\n{tag} OK LOGOUT done\r\n").as_bytes()).await;
+                        return;
+                    } else {
+                        out.extend(format!("{tag} BAD unknown\r\n").bytes());
+                    }
+                    w.write_all(&out).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, mails)
+}

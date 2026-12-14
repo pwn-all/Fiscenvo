@@ -151,6 +151,8 @@ type RuleDef = {
 | `delivered` | delivery_note | marked delivered (the goods left stock) |
 | `invoice_due` | delivery_note | delivered goods not yet invoiced whose VAT invoice deadline (Decree-Law Art. 67(1): 14 days, a consumer's the same day) is `days` or fewer away, or passed; once per note |
 | `submitted`, `approved` | expense | waiting for approval (new or resubmitted); approved |
+| `submitted` | invoice | an invoice or credit note sent for approval instead of being issued (its approval issues it: `issued`) |
+| `submitted`, `approved` | purchase_order | waiting for approval before it is emailed or marked sent; approved |
 | `sent` | purchase_order | emailed or marked sent |
 | `acknowledged` | purchase_order | the supplier accepted it on the supplier portal (written into the order by the next member request) |
 | `approved`, `sent` | payment_batch | approved (by the second member, or when made below the owner's amount); marked sent to the bank |

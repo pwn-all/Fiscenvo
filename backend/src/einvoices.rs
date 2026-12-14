@@ -722,6 +722,13 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
             "Only an issued invoice not re-issued yet can be credited and re-issued",
         ));
     }
+    // Its credit note is issued at once: where this member's credit notes wait for approval, they go that way instead.
+    if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
+        return Err(AppError::conflict(
+            "approval_required",
+            "Credit notes need approval: create the credit note and issue it for approval, or ask an admin",
+        ));
+    }
     // The copy first: were it refused after the credit note, a retry would credit the invoice a second time.
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);

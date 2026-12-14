@@ -295,6 +295,13 @@ async fn locations_transfers_counts_reorder_and_valuation() {
     let sug = ceo.ok("GET", &format!("{stock}/reorder"), None).await["suggestions"].clone();
     assert_eq!((sug[0]["on_order"].as_str(), sug[0]["quantity"].as_str()), (Some("40"), Some("0")), "already ordered");
     ceo.ok("POST", &format!("{po_url}/mark-sent"), None).await;
+    // Two arrive and are billed: the rest of the partly billed order is still on order (B089).
+    let two = json!({ "date": "2026-11-20", "lines": [{ "line": 0, "quantity": "2" }] });
+    ceo.ok("POST", &format!("{po_url}/receive"), Some(two)).await;
+    let billed = ceo.ok("POST", &format!("{po_url}/bill"), Some(json!({ "date": "2026-11-20" }))).await;
+    assert_eq!(billed["purchase_order"]["status"], "partially_billed");
+    let sug = ceo.ok("GET", &format!("{stock}/reorder"), None).await["suggestions"].clone();
+    assert_eq!((sug[0]["on_hand"].as_str(), sug[0]["on_order"].as_str()), (Some("25"), Some("38")), "{sug}");
     ceo.ok("POST", &format!("{po_url}/receive"), Some(json!({ "date": "2026-11-20" }))).await;
     let item = ceo.ok("GET", &item_url, None).await;
     assert_eq!(item["stock"]["locations"][&shop], "63", "received where the order said");

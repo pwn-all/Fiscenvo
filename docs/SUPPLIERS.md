@@ -158,7 +158,8 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
   date), payment in progress (in a batch sent to the bank) or paid (with the date);
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
-- **Send invoice** on an open order (sent, partly or fully received, not billed): a PDF or a PINT AE XML
+- **Send invoice** on an open order (sent, partly or fully received, or partly billed: the invoice for the rest; not
+  billed in full): a PDF or a PINT AE XML
   invoice, at most 5 MB (XML 2 MB).
 
 On the supplier's profile (owners, admins and accountants): create the link (30 or 90 days, 1 year or until

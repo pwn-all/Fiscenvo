@@ -171,8 +171,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - Open-source OCR (Tesseract.js) runs in the browser, plus Chrome's built-in AI when it is available.
   - Nothing is uploaded and no API key is needed; it works offline after the first use.
   - Cloud AI (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek) is optional.
-- **Purchase orders** emailed to suppliers, partial receipts into stock, and one-click billing into a
-  purchase. Supplier e-invoices are matched to open orders ([details](docs/PURCHASING.md)).
+- **Purchase orders** emailed to suppliers, partial receipts into stock, and several bills per order, each checked
+  line by line against what was ordered or received and the order's prices (two- or three-way matching with
+  tolerances); a bill beyond them is held from payment until an admin releases it. Supplier e-invoices are matched
+  to open orders line by line ([details](docs/PURCHASING.md)).
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
   and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for
   approval ([details](docs/SUPPLIERS.md)).
@@ -180,8 +182,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
   bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
-- **Expense approvals** (optional): accountants' expenses, and admins' above a threshold, wait for an admin
-  or the owner. Until approved they stay out of the VAT return, the books and Corporate Tax.
+- **Approvals** (optional): expenses, sales invoices, credit notes, purchase orders and manual journals wait for an
+  admin or the owner other than the maker (accountants always, admins above an amount set per kind). An invoice
+  gets its number when approved, a journal posts when approved, and until approved an expense stays out of the VAT
+  return, the books and Corporate Tax ([details](docs/PURCHASING.md#approvals)).
+- **Recurring bills and journals**: rent, subscriptions and accruals made each period; a bill waits as an expected
+  bill, out of the books, until the supplier's invoice or e-invoice replaces it; a journal can be reversed on the
+  1st of the next month ([details](docs/PURCHASING.md#recurring-bills)).
+- **Bills by email**: a mailbox for bills whose PDFs land in the document inbox and whose e-invoice XML lands among
+  the incoming e-invoices, with the sender, an allow-list of senders, and PDFs with active content refused
+  ([details](docs/PURCHASING.md#bills-by-email)).
 - **Employee expense claims**: staff photograph out-of-pocket receipts on their phone and submit a claim;
   an admin or the owner approves or rejects it. Input VAT is recovered only with a valid tax invoice, and
   the claim is reimbursed by a matched bank payment or with the payroll, outside the WPS file

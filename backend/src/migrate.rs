@@ -2070,6 +2070,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 },
                 lines: part,
                 reverses: None,
+                auto_reversal: false,
             };
             if let Err(e) = j.validate(&validator) {
                 blocking.push(format!("opening journal: {e:?}"));

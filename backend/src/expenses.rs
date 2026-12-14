@@ -1443,10 +1443,10 @@ async fn load(
     Ok(decoded.into_iter().filter(|e| all || e.data.reversal.is_none()).collect())
 }
 
-/// Expenses waiting for approval or rejected, newest first (the approval queue).
+/// Expenses waiting for approval or rejected, newest first (the approval queue; not expected bills).
 pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IN ('pending', 'rejected') \
          ORDER BY date DESC, created_at DESC LIMIT 500"
     )))
     .bind(ctx.id)
@@ -1581,6 +1581,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/extract", post(extract))
         .route("/api/companies/{cid}/expenses/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/expenses/{id}/reverse", post(reverse))
+        .route("/api/companies/{cid}/expenses/{id}/confirm", post(confirm))
         .route("/api/companies/{cid}/expenses/{id}/payments", post(add_payment))
         .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
         .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
@@ -1720,7 +1721,7 @@ pub async fn inserted(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) {
     ctx.audit(&st.db, "expense.created", json!({ "expense_id": e.id, "approval": e.approval })).await;
     let event = json!({ "object": "expense", "id": e.id, "status": e.approval.as_deref().unwrap_or("recorded") });
     crate::webhooks::emit(st, ctx.id, "expense.created", event).await;
-    if e.approval.is_some() {
+    if e.approval.as_deref() == Some("pending") {
         purchasing::notify_submitted(st, ctx, e).await;
     }
 }
@@ -1831,7 +1832,9 @@ pub async fn update(
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
     // Nor one kept as posted: what approvers decide on did not change.
-    let resubmit = !claimed && !frozen && purchasing::approval_needed(&st, &ctx, &data).await?;
+    // An expected bill stays expected until it is confirmed (`confirm`).
+    let expected = e.approval.as_deref() == Some("expected");
+    let resubmit = !claimed && !frozen && !expected && purchasing::approval_needed(&st, &ctx, &data).await?;
     let approval = if resubmit { Some("pending".to_string()) } else { e.approval.clone() };
     let mut tx = ctx.begin(&st.db).await?;
     // Also a kept link: a bill reopened (unpaid again) must not keep, or race the delete of, a profile.
@@ -1880,6 +1883,116 @@ pub async fn update(
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
 fn changed() -> AppError {
     AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it")
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConfirmIn {
+    /// The supplier's invoice number (required: the tax invoice is what lets the input tax be recovered).
+    document_number: Option<String>,
+    /// The supplier's date, when it is not the expected one.
+    date: Option<String>,
+    received_on: Option<String>,
+    /// `updated_at` of the version the member confirmed.
+    updated_at: Option<String>,
+    allow_duplicate: bool,
+}
+
+/// An expected bill (a recurring bill made before the supplier's invoice, B090) confirmed by the supplier's invoice: it
+/// gets the invoice's number (and date) and is booked, or waits for approval when the member's purchases need it. An
+/// e-invoice of the supplier replaces it instead (`inbound` convert `replaces`).
+async fn confirm(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ConfirmIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = load_one(&st, &ctx, id).await?;
+    if e.approval.as_deref() != Some("expected") {
+        return Err(AppError::conflict("not_expected", "This purchase is not an expected bill"));
+    }
+    let version = v::version(&req.updated_at)?.unwrap_or(e.updated_at);
+    let mut data = e.data.clone();
+    data.document_number = req.document_number.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if data.document_number.is_none() {
+        return Err(AppError::field("document_number", "required"));
+    }
+    if let Some(d) = req.date.filter(|d| !d.is_empty()) {
+        data.date = d;
+    }
+    data.received_on = req.received_on.filter(|d| !d.is_empty());
+    data.normalize();
+    data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    let date = data.validate()?;
+    ensure_open(&st, &ctx, &data, None).await?;
+    crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+    let approval = purchasing::approval_needed(&st, &ctx, &data).await?.then(|| "pending".to_string());
+    let mut tx = ctx.begin(&st.db).await?;
+    if !req.allow_duplicate {
+        ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
+    }
+    crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    let updated: Option<time::OffsetDateTime> = sqlx::query_scalar(
+        "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 AND approval = 'expected' AND updated_at = $7 AND deleted_at IS NULL \
+         RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(date)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(&approval)
+    .bind(ctx.auth.user_id)
+    .bind(version)
+    .fetch_optional(&mut *tx)
+    .await?;
+    e.updated_at = updated
+        .ok_or_else(|| AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"))?;
+    tx.commit().await?;
+    (e.data, e.approval, e.submitted_by) = (data, approval, Some(ctx.auth.user_id));
+    ctx.audit(&st.db, "expense.confirmed", json!({ "expense_id": id, "approval": e.approval })).await;
+    if e.approval.is_some() {
+        purchasing::notify_submitted(&st, &ctx, &e).await;
+    }
+    Ok(Json(to_json_for(&st, &ctx, &e).await?))
+}
+
+/// The expected bill a supplier invoice most likely is (same supplier: TRN, else name; same currency; net within 1%,
+/// at least 1.00), for the incoming e-invoice to replace.
+pub async fn expected_for(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    trn: Option<&str>,
+    name: &str,
+    currency: &str,
+    net: Decimal,
+) -> AppResult<Option<Value>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'expected' \
+         ORDER BY date LIMIT 200"
+    )))
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
+    let mut best: Option<(Decimal, StoredExpense)> = None;
+    for r in &rows {
+        let e = decode(ctx, r)?;
+        let same = match (trn, e.data.supplier_trn.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => v::fold(&e.data.supplier_name) == v::fold(name),
+        };
+        let gap = (e.data.net_amount - net).abs();
+        if same && e.data.currency == currency && gap <= tolerance && best.as_ref().is_none_or(|(g, _)| gap < *g) {
+            best = Some((gap, e));
+        }
+    }
+    Ok(best.map(|(_, e)| {
+        json!({ "id": e.id, "date": e.data.date, "description": e.data.description, "net_amount": e.data.net_amount,
+                "currency": e.data.currency, "service_start": e.data.service_start, "service_end": e.data.service_end })
+    }))
 }
 
 /// `409 period_locked` unless every date `data` posts on is open: its date and, on either basis, its payment and

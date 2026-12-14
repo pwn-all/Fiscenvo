@@ -18,10 +18,10 @@ use crate::error::{AppError, AppResult};
 use crate::registry::Rotated;
 use crate::{AppState, rfc3339};
 
-/// Kinds `track` reads itself: the kind (the record's table), the AAD prefix of its sealed rows and the SQL
+/// Kinds `track` reads itself: the kind (the record's table, or a kind of record in it), the AAD prefix of its sealed rows and the SQL
 /// that locks and reads the stored version for `$1` = record id, `$2` = company id. Company-wide settings
 /// use the company id as record id.
-const TRACKED: [(&str, &str, &str); 17] = [
+const TRACKED: [(&str, &str, &str); 19] = [
     ("expenses", "expenses", "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("invoices", "invoices", "SELECT data FROM invoices WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("customers", "customers", "SELECT data FROM customers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
@@ -69,6 +69,13 @@ const TRACKED: [(&str, &str, &str); 17] = [
         "SELECT data FROM payment_batch_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
     ),
     ("recurring", "recurring", "SELECT data FROM recurring WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    // Recurring bills and journals: the same table, each kind under its own area (`access::kind_area`).
+    ("recurring_bills", "recurring", "SELECT data FROM recurring WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    (
+        "recurring_journals",
+        "recurring",
+        "SELECT data FROM recurring WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
     (
         "purchase_orders",
         "purchase_orders",
@@ -78,7 +85,7 @@ const TRACKED: [(&str, &str, &str); 17] = [
 
 /// Every kind with a history (the API answers only these): the tracked ones plus those whose callers
 /// pass both versions to `record`.
-pub const KINDS: [&str; 19] = [
+pub const KINDS: [&str; 21] = [
     "expenses",
     "invoices",
     "customers",
@@ -98,6 +105,8 @@ pub const KINDS: [&str; 19] = [
     "payment_batch_settings",
     "recurring",
     "purchase_orders",
+    "recurring_bills",
+    "recurring_journals",
 ];
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -354,6 +363,8 @@ mod tests {
 
     #[test]
     fn every_tracked_kind_is_listed() {
-        assert!(TRACKED.iter().all(|(k, _, sql)| KINDS.contains(k) && sql.contains(&format!("FROM {k} "))));
+        // A kind is its record's table, or a kind of record in one (`recurring_bills` in `recurring`).
+        let table = |k: &'static str| if k.starts_with("recurring_") { "recurring" } else { k };
+        assert!(TRACKED.iter().all(|(k, _, sql)| KINDS.contains(k) && sql.contains(&format!("FROM {} ", table(k)))));
     }
 }

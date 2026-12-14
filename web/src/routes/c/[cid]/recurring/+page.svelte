@@ -8,8 +8,13 @@
 	import type { RecurringSummary, SalesSettings } from '#lib/sales.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import RecurringSchedules from '#lib/components/RecurringSchedules.svelte';
 
 	const cid = $derived(page.params.cid!);
+	// Invoices (Sales), bills (Purchases) and journals (Accounting) repeat alike (B090).
+	type Kind = 'invoice' | 'bill' | 'journal';
+	const asked = page.url.searchParams.get('kind');
+	let kind = $state<Kind>(asked === 'bill' || asked === 'journal' ? asked : 'invoice');
 	let items = $state<RecurringSummary[] | null>(null);
 	let settings = $state<SalesSettings | null>(null);
 	let rem = $state({ enabled: false, offsets: '', message: '' });
@@ -29,6 +34,7 @@
 
 	$effect(() => {
 		const id = cid;
+		if (kind !== 'invoice') return;
 		untrack(() => {
 			items = null;
 			load(id);
@@ -86,11 +92,11 @@
 <div class="page">
 	<div class="page-head">
 		<div class="stack tight">
-			<a href="/c/{cid}/quotes" class="small">← {t('sq.title')}</a>
-			<h1>{t('rec.title')}</h1>
-			<p class="muted small">{t('rec.intro')}</p>
+			{#if kind === 'invoice'}<a href="/c/{cid}/quotes" class="small">← {t('sq.title')}</a>{/if}
+			<h1>{kind === 'invoice' ? t('rec.title') : kind === 'bill' ? t('wf.rec.title_bills') : t('wf.rec.title_journals')}</h1>
+			{#if kind === 'invoice'}<p class="muted small">{t('rec.intro')}</p>{/if}
 		</div>
-		{#if canWrite()}
+		{#if canWrite() && kind === 'invoice'}
 			<div class="row">
 				<button class="btn" onclick={runNow} disabled={!!busy}><Icon name="refresh" size={18} />{t('rec.run_now')}</button>
 				<a class="btn primary" href="/c/{cid}/recurring/new"><Icon name="plus" size={18} />{t('rec.new')}</a>
@@ -98,6 +104,15 @@
 		{/if}
 	</div>
 
+	<div class="tabs" role="tablist">
+		{#each ['invoice', 'bill', 'journal'] as const as k (k)}
+			<button role="tab" aria-selected={kind === k} onclick={() => (kind = k)}>{t(k === 'invoice' ? 'wf.rec.invoices' : k === 'bill' ? 'wf.rec.bills' : 'wf.rec.journals')}</button>
+		{/each}
+	</div>
+
+	{#if kind !== 'invoice'}
+		{#key kind}<RecurringSchedules {cid} {kind} />{/key}
+	{:else}
 	<div class="stack loose">
 		<section class="card flush" aria-live="polite">
 			{#if error}
@@ -160,4 +175,11 @@
 			</section>
 		{/if}
 	</div>
+	{/if}
 </div>
+
+<style>
+	.tabs {
+		margin-block-end: var(--s2);
+	}
+</style>

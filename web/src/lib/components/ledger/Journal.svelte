@@ -77,14 +77,14 @@
 		busy = true;
 		errors = {};
 		try {
-			await post(`${base}/journals`, {
+			const r = await post<{ id: string; approval?: string | null }>(`${base}/journals`, {
 				date: form.date,
 				memo: form.memo,
 				reference: form.reference || undefined,
 				lines: form.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0' }))
 			});
 			open = false;
-			toast(t('lg.journal_saved'));
+			toast(r.approval === 'pending' ? t('wf.journal_submitted') : t('lg.journal_saved'));
 			await loadJournals();
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -122,7 +122,10 @@
 			<button role="tab" aria-selected={view === 'manual'} onclick={() => (view = 'manual')}>{t('lg.journal.manual')}</button>
 			<button role="tab" aria-selected={view === 'all'} onclick={() => (view = 'all')}>{t('lg.journal.all')}</button>
 		</div>
-		{#if canWrite()}<button class="btn primary" onclick={newEntry}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
+		<div class="row">
+			<a class="btn ghost" href="/c/{cid}/recurring?kind=journal"><Icon name="repeat" size={18} />{t('wf.rec.title_journals')}</a>
+			{#if canWrite()}<button class="btn primary" onclick={newEntry}><Icon name="plus" size={18} />{t('lg.journal.new')}</button>{/if}
+		</div>
 	</div>
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
@@ -144,8 +147,11 @@
 							<div class="row">
 								{#if j.reverses}<span class="badge info">{t('lg.reversal')}</span>{/if}
 								{#if j.reversed}<span class="badge">{t('lg.reversed')}</span>{/if}
+								{#if j.posted === false}
+									<a class="badge {j.approval?.status === 'rejected' ? 'danger' : 'warn'}" href="/c/{cid}/approvals?tab=documents">{j.approval?.status === 'rejected' ? t('wf.journal_rejected') : t('wf.journal_pending')}</a>
+								{/if}
 								<span class="strong num">{money(total(j))}</span>
-								{#if canWrite() && !j.reversed && !j.reverses}
+								{#if canWrite() && !j.reversed && !j.reverses && j.posted !== false}
 									<button class="btn sm ghost" onclick={() => reverse(j)}>{t('lg.reverse')}</button>
 									<button class="btn sm ghost" onclick={() => reverse(j, true)}>{t('lg.reenter')}</button>
 								{/if}

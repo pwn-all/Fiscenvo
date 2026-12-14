@@ -291,6 +291,9 @@
 										</span>
 										{#if b.batch}
 											<span class="small"><span class="badge {tone(b.state)}">{t('spay.in_batch', { number: b.batch.number })}</span></span>
+										{:else if b.state === 'on_hold'}
+											<!-- Held by its purchase order's matching until an admin releases it (docs/PURCHASING.md). -->
+											<span class="small"><span class="badge {tone(b.state)}">{tc('spay.st', b.state)}</span> <a href="/c/{cid}/approvals?tab=documents">{t('wf.review')}</a></span>
 										{:else if !b.iban}
 											<span class="small">
 												<span class="badge warn">{t('spay.bill_no_iban')}</span>

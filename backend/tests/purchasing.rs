@@ -4,7 +4,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use common::{Browser, Inbox, fake_imap, fake_smtp, test_config, verify_email, wait_mail};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -152,7 +152,8 @@ async fn purchase_orders_and_approvals() {
         (Some("8000.00"), Some("400.00"), Some("cost_of_sales"))
     );
     assert_eq!((expense["document_number"].as_str(), expense["approval"].as_str()), (Some("INV-77"), None));
-    assert_eq!(billed["purchase_order"]["status"], "billed");
+    // Only 4 of the 10 laptops arrived: the order stays open for the rest (several bills, B089).
+    assert_eq!(billed["purchase_order"]["status"], "partially_billed");
     assert_eq!(billed["purchase_order"]["expense_id"], expense["id"]);
     assert_eq!(ceo.call("POST", &format!("{po_url}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
     // A bill to pay later, due on the supplier's terms (none: on its date), owed until a payment is recorded.
@@ -513,4 +514,767 @@ async fn billing_an_order_keeps_lines_and_checks_duplicates() {
     outcomes.sort();
     assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
     assert_eq!(count(&mut ceo).await, before + 1, "exactly one more purchase");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 10: several bills per order and their matching (B089), approvals (B092), recurring bills and journals (B090)
+// ---------------------------------------------------------------------------------------------------------------
+
+const PW: &str = "correct horse battery staple";
+
+/// The app with a fake mail server, or `None` without `DATABASE_URL_TEST`.
+async fn start() -> Option<(axum::Router, Inbox, sqlx::PgPool)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    Some((app(AppState::new(db.clone(), cfg)), inbox, db))
+}
+
+/// An owner and a VAT-registered company with quarterly returns from 2026: the owner's browser, the company's API base.
+async fn company(app: &axum::Router, inbox: &Inbox, tag: &str) -> (Browser, String, String) {
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("{tag}-{run}@falcon.ae");
+    let mut ceo = Browser::new(app);
+    ceo.register("Aisha", &email, PW).await;
+    verify_email(&mut ceo, inbox, &email).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "email": "billing@falcon.ae",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    (ceo, base, run)
+}
+
+async fn member(app: &axum::Router, ceo: &mut Browser, base: &str, inbox: &Inbox, who: (&str, &str, &str)) -> Browser {
+    let (name, role, run) = who;
+    let email = format!("{}-{run}@falcon.ae", name.to_lowercase());
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut b = Browser::new(app);
+    b.register(name, &email, PW).await;
+    verify_email(&mut b, inbox, &email).await;
+    b.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    b
+}
+
+fn find<'a>(list: &'a Value, key: &str, value: &str) -> Option<&'a Value> {
+    list.as_array().unwrap().iter().find(|x| x[key] == value)
+}
+
+/// B089: an order billed in parts, line by line, matched against what arrived and its prices; a bill beyond the
+/// tolerances is held out of payment batches until an admin other than the one who recorded it approves it, and the
+/// decision stays on the order.
+#[tokio::test]
+async fn three_way_matching() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "match").await;
+    let mut sara = member(&app, &mut ceo, &base, &inbox, ("Sara", "admin", &run)).await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let settings = format!("{base}/approvals/settings");
+    let rules =
+        json!({ "matching": { "bill_on": "received", "quantity_tolerance_pct": "0", "price_tolerance_pct": "2" } });
+    assert_eq!(omar.call("PUT", &settings, Some(rules.clone())).await.0, StatusCode::FORBIDDEN);
+    let (status, err) = ceo.call("PUT", &settings, Some(json!({ "matching": { "bill_on": "invoiced" } }))).await;
+    assert_eq!(
+        (status, err["fields"]["matching.bill_on"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    ceo.ok("PUT", &settings, Some(rules)).await;
+
+    let pos = format!("{base}/purchase-orders");
+    let order = |lines: Value| {
+        json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+                "currency": "AED", "lines": lines })
+    };
+    let paper = json!([{ "description": "A4 paper, box", "quantity": "100", "unit_code": "C62", "unit_price": "10", "tax_category": "S" }]);
+    let open = async |b: &mut Browser, lines: &Value| {
+        let po = b.ok("POST", &pos, Some(order(lines.clone()))).await;
+        let url = format!("{pos}/{}", po["id"].as_str().unwrap());
+        b.ok("POST", &format!("{url}/mark-sent"), None).await;
+        url
+    };
+    let receive = async |b: &mut Browser, url: &str, q: &str| {
+        let body = json!({ "date": "2026-11-05", "lines": [{ "line": 0, "quantity": q }] });
+        b.ok("POST", &format!("{url}/receive"), Some(body)).await
+    };
+
+    // (1) 100 ordered, 60 arrived, a bill for 60: matched, the order partly billed.
+    let po1 = open(&mut omar, &paper).await;
+    receive(&mut omar, &po1, "60").await;
+    let b1 =
+        omar.ok("POST", &format!("{po1}/bill"), Some(json!({ "date": "2026-11-06", "document_number": "GP-1" }))).await;
+    let o = &b1["purchase_order"];
+    assert_eq!(
+        (b1["expense"]["net_amount"].as_str(), o["status"].as_str()),
+        (Some("600.00"), Some("partially_billed"))
+    );
+    assert_eq!((o["lines"][0]["billed"].as_str(), &o["bills"][0]["variances"]), (Some("60"), &json!([])));
+    // Nothing more arrived: nothing more to bill (no unit is billed twice).
+    let (status, err) = omar.call("POST", &format!("{po1}/bill"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_bill")));
+    // (2) A second bill for 50: more than arrived (110 of 60): held.
+    let body = json!({ "date": "2026-11-07", "document_number": "GP-2", "lines": [{ "line": 0, "quantity": "50" }] });
+    let b2 = omar.ok("POST", &format!("{po1}/bill"), Some(body)).await;
+    let held = b2["expense"]["id"].as_str().unwrap().to_string();
+    let v = &b2["purchase_order"]["bills"][1];
+    assert_eq!(
+        (
+            v["variances"][0]["kind"].as_str(),
+            v["variances"][0]["expected"].as_str(),
+            v["variances"][0]["actual"].as_str()
+        ),
+        (Some("quantity"), Some("60"), Some("110"))
+    );
+    assert_eq!(v["hold"], "pending", "{v}");
+    // Not offered for payment.
+    let acc = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let supplier =
+        json!({ "name": "Gulf Paper Trading LLC", "trn": "100222333444003", "iban": "AE110300000000555666777" });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
+    let due = format!("{base}/payment-batches/bills?account_id={}", acc["id"].as_str().unwrap());
+    let row = ceo.ok("GET", &due, None).await;
+    let row = find(&row["bills"], "id", &held).unwrap();
+    assert_eq!((row["state"].as_str(), row["ready"].as_bool()), (Some("on_hold"), Some(false)));
+    let batch = json!({ "account_id": acc["id"], "expense_ids": [held] });
+    let (status, err) = ceo.call("POST", &format!("{base}/payment-batches"), Some(batch.clone())).await;
+    assert_eq!((status, err["fields"]["expense_ids.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("on_hold")));
+
+    // (3) 3% above the order's price with a 2% tolerance: held; exactly 2% matches. Its maker (an admin) cannot
+    // release it.
+    let po2 = open(&mut sara, &paper).await;
+    receive(&mut sara, &po2, "20").await;
+    let priced = |n: &str, p: &str| json!({ "date": "2026-11-08", "document_number": n, "lines": [{ "line": 0, "quantity": "10", "unit_price": p }] });
+    let b3 = sara.ok("POST", &format!("{po2}/bill"), Some(priced("GP-3", "10.30"))).await;
+    let v = &b3["purchase_order"]["bills"][0]["variances"];
+    assert_eq!(
+        (v.as_array().unwrap().len(), v[0]["kind"].as_str(), v[0]["actual"].as_str()),
+        (1, Some("price"), Some("103.00"))
+    );
+    let bill3 = b3["expense"]["id"].as_str().unwrap();
+    let (status, err) = sara.call("POST", &format!("{po2}/bills/{bill3}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_document")));
+    let b4 = sara.ok("POST", &format!("{po2}/bill"), Some(priced("GP-4", "10.20"))).await;
+    assert_eq!(b4["purchase_order"]["bills"][1]["variances"], json!([]), "2% is within the tolerance");
+
+    // (4) Approving the exception releases it for payment; the decision stays traceable.
+    let queue = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let req = find(&queue["requests"], "record_id", &held).expect("queued").clone();
+    assert_eq!((req["kind"].as_str(), req["can_decide"].as_bool()), (Some("bill"), Some(true)));
+    assert_eq!(req["variances"][0]["kind"], "quantity");
+    let approve = format!("{po1}/bills/{held}/approve");
+    assert_eq!(omar.call("POST", &approve, Some(json!({}))).await.0, StatusCode::FORBIDDEN, "accountants never decide");
+    let (status, err) = sara.call("POST", &format!("{po2}/bills/{held}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "not that order's bill");
+    let decided = sara
+        .ok(
+            "POST",
+            &approve,
+            Some(json!({ "comment": "50 more came with the next delivery", "updated_at": req["updated_at"] })),
+        )
+        .await;
+    assert_eq!(decided["status"], "approved");
+    let row = ceo.ok("GET", &due, None).await;
+    assert_eq!(find(&row["bills"], "id", &held).unwrap()["state"], "unpaid");
+    ceo.ok("POST", &format!("{base}/payment-batches"), Some(batch)).await;
+    let o = ceo.ok("GET", &po1, None).await;
+    assert_eq!(o["bills"][1]["hold"], "approved");
+    assert_eq!(o["bills"][1]["hold_request"]["decision"]["comment"], "50 more came with the next delivery");
+    assert_eq!(o["bills"][1]["hold_request"]["decision"]["by_name"], "Sara");
+    // A short delivery: the partly billed order is closed.
+    let closed = omar.ok("POST", &format!("{po2}/close"), None).await;
+    assert_eq!(closed["status"], "billed");
+    assert_eq!(omar.call("POST", &format!("{po2}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+
+    // A 100-unit order of a stock item billed 40, 35 and 25 as the goods arrive: each bill clears its own receipt,
+    // so cost of sales nets to zero and stock and payables are right at every step.
+    let item = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Toner", "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": true })),
+        )
+        .await;
+    let toner = json!([{ "item_id": item["id"], "description": "Toner", "quantity": "100", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }]);
+    let po3 = open(&mut ceo, &toner).await;
+    let l = format!("{base}/ledger/reports");
+    for (i, q) in ["40", "35", "25"].iter().enumerate() {
+        receive(&mut ceo, &po3, q).await;
+        let b = ceo
+            .ok(
+                "POST",
+                &format!("{po3}/bill"),
+                Some(json!({ "date": "2026-11-20", "document_number": format!("TN-{i}") })),
+            )
+            .await;
+        assert_eq!(b["expense"]["net_amount"], format!("{}.00", q.parse::<u32>().unwrap() * 10));
+        assert!(b["purchase_order"]["bills"][i]["variances"].as_array().unwrap().is_empty());
+    }
+    let o = ceo.ok("GET", &po3, None).await;
+    assert_eq!((o["status"].as_str(), o["lines"][0]["billed"].as_str()), (Some("billed"), Some("100")));
+    assert_eq!(ceo.call("POST", &format!("{po3}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+    assert_eq!(num(&pl["cost_of_sales"]), Decimal::ZERO, "stock is not a cost until sold: {pl}");
+    let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-11-30"), None).await;
+    assert_eq!(amount(&bs["assets"], "1200"), Decimal::from(1000));
+    let tb = ceo.ok("GET", &format!("{l}/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+
+    // A supplier e-invoice for 100 units against 80 received: 20 units over even though its total is the order's,
+    // found line by line (the e-invoice's line names the order line, BT-132).
+    let po4 = open(&mut omar, &paper).await;
+    receive(&mut omar, &po4, "80").await;
+    let xml = include_str!("fixtures/supplier-invoice.xml")
+        .replace("100123456700003", "100222333444003")
+        .replace("GP-2026-0412", "GP-E-1")
+        .replace(
+            "<cbc:ID>1</cbc:ID>",
+            "<cbc:ID>1</cbc:ID><cac:OrderLineReference><cbc:LineID>1</cbc:LineID></cac:OrderLineReference>",
+        );
+    let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let po4_id = po4.rsplit('/').next().unwrap();
+    let conv = omar
+        .ok(
+            "POST",
+            &format!("{base}/inbound/{}/convert", up["id"].as_str().unwrap()),
+            Some(json!({ "purchase_order_id": po4_id })),
+        )
+        .await;
+    assert_eq!(conv["expense"]["net_amount"], "1000.00", "the invoice is booked as the supplier issued it");
+    let o = ceo.ok("GET", &po4, None).await;
+    let v = &o["bills"][0]["variances"];
+    assert_eq!(
+        (v.as_array().unwrap().len(), v[0]["expected"].as_str(), v[0]["actual"].as_str()),
+        (1, Some("80"), Some("100"))
+    );
+    assert_eq!((o["bills"][0]["hold"].as_str(), o["lines"][0]["billed"].as_str()), (Some("pending"), Some("100")));
+
+    // A supplier credit note bills no order, even one whose amount it matches: none is suggested, naming one is refused.
+    let po5 = open(&mut omar, &paper).await;
+    let cn = include_str!("fixtures/supplier-invoice.xml")
+        .replace("100123456700003", "100222333444003")
+        .replace("GP-2026-0412", "GP-CN-1")
+        .replace("xsd:Invoice-2", "xsd:CreditNote-2")
+        .replace("<Invoice ", "<CreditNote ")
+        .replace("</Invoice>", "</CreditNote>")
+        .replace("cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode", "cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode")
+        .replace("cac:InvoiceLine", "cac:CreditNoteLine")
+        .replace("cbc:InvoicedQuantity", "cbc:CreditedQuantity");
+    let up = omar.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": cn }))).await;
+    let cn_url = format!("{base}/inbound/{}", up["id"].as_str().unwrap());
+    let detail = omar.ok("GET", &cn_url, None).await;
+    assert_eq!((detail["kind"].as_str(), &detail["purchase_order"]), (Some("credit_note"), &Value::Null), "{detail}");
+    let named = json!({ "purchase_order_id": po5.rsplit('/').next().unwrap() });
+    let (status, err) = omar.call("POST", &format!("{cn_url}/convert"), Some(named)).await;
+    assert_eq!(
+        (status, err["fields"]["purchase_order_id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    assert_eq!(ceo.ok("GET", &po5, None).await["status"], "sent", "not billed by it");
+}
+
+fn tb_amount(tb: &Value, code: &str) -> Decimal {
+    find(&tb["rows"], "code", code).map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
+}
+
+/// B092: invoices, credit notes, purchase orders and manual journals wait for an admin or the owner other than the
+/// maker (as expenses do: accountants always, admins above the kind's threshold, the owner never); an invoice gets its
+/// number when approved, a journal posts when approved, an order goes out once approved; nobody approves their own;
+/// a version changed after it was submitted is not approved; no assistant tool approves.
+#[tokio::test]
+async fn document_approvals() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "docapr").await;
+    let mut sara = member(&app, &mut ceo, &base, &inbox, ("Sara", "admin", &run)).await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let rules = json!({
+        "invoices": { "enabled": true, "threshold_aed": "50000" }, "credit_notes": { "enabled": true },
+        "purchase_orders": { "enabled": true, "threshold_aed": "10000" }, "journals": { "enabled": true }
+    });
+    let saved = ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
+    assert_eq!((saved["invoices"]["threshold_aed"].as_str(), saved["enabled"].as_bool()), (Some("50000"), Some(false)));
+    // The expense route changes only the expenses' rule.
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": false }))).await;
+    let s = ceo.ok("GET", &format!("{base}/approvals"), None).await["settings"].clone();
+    assert_eq!(s["journals"]["enabled"], true);
+
+    let customer = ceo
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC",
+             "trn": "100999888777003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await;
+    let invoices = format!("{base}/invoices");
+    let draft = async |b: &mut Browser, price: &str| {
+        let inv = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] });
+        b.ok("POST", &invoices, Some(inv)).await["id"].as_str().unwrap().to_string()
+    };
+    // (1) An accountant issuing 60,000 (above 50,000): 202, waiting, no number used.
+    let big = draft(&mut omar, "57142.86").await;
+    let (status, out) = omar.call("POST", &format!("{invoices}/{big}/issue"), None).await;
+    assert_eq!(
+        (status, out["number"].clone(), out["status"].as_str()),
+        (StatusCode::ACCEPTED, Value::Null, Some("draft"))
+    );
+    assert_eq!(
+        (out["approval"]["status"].as_str(), out["approval"]["amount_aed"].as_str()),
+        (Some("pending"), Some("60000.00"))
+    );
+    wait_mail(&inbox, "Omar sent this for approval: invoice · Oasis Retail LLC · AED 60,000.00").await;
+    let queue = sara.ok("GET", &format!("{base}/approvals"), None).await;
+    let req = find(&queue["requests"], "record_id", &big).expect("queued").clone();
+    assert_eq!(
+        (req["kind"].as_str(), req["submitted_by_name"].as_str(), req["can_decide"].as_bool()),
+        (Some("invoice"), Some("Omar"), Some(true))
+    );
+    assert_eq!(
+        sara.ok("GET", &format!("{base}/expense-approvals/count"), None).await["pending"],
+        1,
+        "the badge counts it"
+    );
+    assert_eq!(omar.call("POST", &format!("{invoices}/{big}/approve"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // (2) An admin's approval issues it with the next number of the series.
+    sara.ok("POST", &format!("{invoices}/{big}/approve"), Some(json!({ "updated_at": req["updated_at"] }))).await;
+    let issued = ceo.ok("GET", &format!("{invoices}/{big}"), None).await;
+    assert_eq!(issued["status"], "issued");
+    let first = issued["number"].as_str().unwrap().to_string();
+    wait_mail(&inbox, "Sara approved your invoice · Oasis Retail LLC").await;
+    // (3) An admin above the threshold waits too, and cannot approve her own: the owner does.
+    let hers = draft(&mut sara, "57142.86").await;
+    assert_eq!(sara.call("POST", &format!("{invoices}/{hers}/issue"), None).await.0, StatusCode::ACCEPTED);
+    let (status, err) = sara.call("POST", &format!("{invoices}/{hers}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_document")));
+    ceo.ok("POST", &format!("{invoices}/{hers}/approve"), Some(json!({}))).await;
+    // Below the threshold an admin issues at once: numbers stay gapless.
+    let small = draft(&mut sara, "100").await;
+    let (status, small_out) = sara.call("POST", &format!("{invoices}/{small}/issue"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let seq = |n: &str| n.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().unwrap();
+    let second = ceo.ok("GET", &format!("{invoices}/{hers}"), None).await["number"].as_str().unwrap().to_string();
+    assert_eq!((seq(&second), seq(small_out["number"].as_str().unwrap())), (seq(&first) + 1, seq(&first) + 2));
+    // Rejecting needs a reason; the draft stays unnumbered and shows why.
+    let other = draft(&mut omar, "57142.86").await;
+    omar.ok("POST", &format!("{invoices}/{other}/issue"), None).await;
+    let (status, err) = ceo.call("POST", &format!("{invoices}/{other}/reject"), Some(json!({}))).await;
+    assert_eq!((status, err["fields"]["comment"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    ceo.ok("POST", &format!("{invoices}/{other}/reject"), Some(json!({ "comment": "Wrong customer" }))).await;
+    wait_mail(&inbox, "rejected your invoice · Oasis Retail LLC").await;
+    // Changed after it was submitted: the old version is not approved; issuing again submits the new one.
+    let edited = draft(&mut omar, "57142.86").await;
+    omar.ok("POST", &format!("{invoices}/{edited}/issue"), None).await;
+    let mut body = omar.ok("GET", &format!("{invoices}/{edited}"), None).await;
+    body["lines"][0]["unit_price"] = json!("60000");
+    omar.ok("PUT", &format!("{invoices}/{edited}"), Some(body)).await;
+    let (status, err) = ceo.call("POST", &format!("{invoices}/{edited}/approve"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed")));
+    assert_eq!(omar.call("POST", &format!("{invoices}/{edited}/issue"), None).await.0, StatusCode::ACCEPTED);
+    ceo.ok("POST", &format!("{invoices}/{edited}/approve"), Some(json!({}))).await;
+    assert_eq!(ceo.ok("GET", &format!("{invoices}/{edited}"), None).await["totals"]["tax_inclusive"], "63000.00");
+    // A credit note waits too (any amount, no threshold).
+    let cn = ceo.ok("POST", &format!("{invoices}/{big}/credit-note"), Some(json!({}))).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    let (status, _) = omar.call("POST", &format!("{invoices}/{cn_id}/issue"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let state = ceo.ok("GET", &format!("{invoices}/{cn_id}"), None).await;
+    assert_eq!((state["status"].as_str(), state["approval"]["kind"].as_str()), (Some("draft"), Some("credit_note")));
+    // Crediting and re-issuing an invoice issues its credit note at once: refused while credit notes wait.
+    let (status, err) = omar.call("POST", &format!("{invoices}/{big}/reissue"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("approval_required")), "{err}");
+
+    // (4) A pending journal is not in the trial balance; approved, it is.
+    let journal = json!({ "date": "2026-12-01", "memo": "Accrued rent December", "lines": [
+        { "account": "6100", "debit": "5000", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "5000" } ] });
+    let (status, j) = omar.call("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    assert_eq!((status, j["approval"].as_str()), (StatusCode::ACCEPTED, Some("pending")));
+    let jid = j["id"].as_str().unwrap().to_string();
+    let tb = format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31");
+    assert_eq!(tb_amount(&ceo.ok("GET", &tb, None).await, "6100"), Decimal::ZERO, "not posted while pending");
+    let listed = ceo.ok("GET", &format!("{base}/ledger/journals"), None).await;
+    let row = find(&listed, "id", &jid).unwrap();
+    assert_eq!((row["posted"].as_bool(), row["approval"]["status"].as_str()), (Some(false), Some("pending")));
+    let (status, err) = omar.call("POST", &format!("{base}/ledger/journals/{jid}/reverse"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_posted")));
+    sara.ok("POST", &format!("{base}/ledger/journals/{jid}/approve"), Some(json!({}))).await;
+    assert_eq!(tb_amount(&ceo.ok("GET", &tb, None).await, "6100"), Decimal::from(5000));
+    // The owner's journal posts at once.
+    let (status, _) = ceo
+        .call("POST", &format!("{base}/ledger/journals"), Some(json!({ "date": "2026-12-02", "memo": "Owner fix", "lines": [
+            { "account": "6100", "debit": "1", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "1" } ] })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Purchase orders above 10,000 wait before they go out.
+    let pos = format!("{base}/purchase-orders");
+    let po = omar
+        .ok("POST", &pos, Some(json!({ "supplier": { "name": "Steel Co", "email": "orders@steel.example" }, "issue_date": "2026-12-01",
+             "currency": "AED", "lines": [{ "description": "Beams", "quantity": "10", "unit_code": "C62", "unit_price": "2000", "tax_category": "S" }] })))
+        .await;
+    let po_url = format!("{pos}/{}", po["id"].as_str().unwrap());
+    let (status, out) = omar.call("POST", &format!("{po_url}/mark-sent"), None).await;
+    assert_eq!(
+        (status, out["status"].as_str(), out["approval"]["status"].as_str()),
+        (StatusCode::ACCEPTED, Some("draft"), Some("pending"))
+    );
+    let (status, _) = omar.call("POST", &format!("{po_url}/email"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "emailing waits too");
+    sara.ok("POST", &format!("{po_url}/approve"), Some(json!({ "comment": "Budgeted" }))).await;
+    let sent = omar.ok("POST", &format!("{po_url}/mark-sent"), None).await;
+    assert_eq!(sent["status"], "sent");
+
+    // (5) No assistant or MCP tool decides on these approvals: tools named for them only list the queue.
+    for name in fiscenvo::registry::tools().map(|t| t.name).filter(|n| n.contains("approv") || n.contains("reject")) {
+        let ours =
+            ["invoice", "credit", "order", "journal", "bill", "expense", "document"].iter().any(|k| name.contains(k));
+        assert!(!ours || name.starts_with("list_"), "{name} decides an approval");
+    }
+}
+
+/// The first day of the month `back` months before this one (UAE time), and the last day of that month.
+fn month(back: i32) -> (time::Date, time::Date) {
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let n = today.year() * 12 + i32::from(u8::from(today.month())) - 1 - back;
+    let m = time::Month::try_from((n.rem_euclid(12) + 1) as u8).unwrap();
+    let first = time::Date::from_calendar_date(n.div_euclid(12), m, 1).unwrap();
+    (first, first.replace_day(time::util::days_in_month(m, first.year())).unwrap())
+}
+
+/// B090: recurring bills and journals. A monthly bill from three months back catches up with exactly three bills, each
+/// covering its month, made once even by two runs at the same moment; expected bills stay out of the books until the
+/// supplier's invoice confirms one or its e-invoice replaces one; a journal accrual is reversed on the 1st; a run into
+/// closed books pauses its schedule with the reason, and closing the books makes no second copy of a month.
+#[tokio::test]
+async fn recurring_bills_and_journals() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "recur").await;
+    let bills = format!("{base}/recurring-bills");
+    let (start, _) = month(2);
+    let rent = json!({ "frequency": "monthly", "interval": 1, "start_date": start.to_string(),
+        "bill": { "supplier_name": "Gulf Paper Trading LLC", "supplier_trn": "100222333444003", "description": "Paper subscription",
+                  "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" } });
+    let (status, err) =
+        ceo.call("POST", &bills, Some(json!({ "frequency": "monthly", "start_date": start.to_string() }))).await;
+    assert_eq!((status, err["fields"]["bill"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let mut bad = rent.clone();
+    bad["bill"]["net_amount"] = json!("-5");
+    let (status, err) = ceo.call("POST", &bills, Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(err["fields"].as_object().unwrap().keys().all(|k| k.starts_with("bill.")), "{err}");
+    let s = ceo.ok("POST", &bills, Some(rent)).await;
+    let sid = s["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (s["kind"].as_str(), s["name"].as_str(), s["next_run"].as_str()),
+        (Some("bill"), Some("Gulf Paper Trading LLC"), Some(start.to_string().as_str()))
+    );
+    assert!(
+        ceo.ok("GET", &format!("{base}/recurring"), None)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != sid.as_str()),
+        "invoices list their own"
+    );
+    assert_eq!(ceo.call("GET", &format!("{base}/recurring/{sid}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // Two runs at the same moment: one bill a month, three months caught up.
+    let run = format!("{base}/automation/run");
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &run, None), tab.call("POST", &run, None));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{} / {}", a.1, b.1);
+    ceo.ok("POST", &run, None).await;
+    let detail = ceo.ok("GET", &format!("{bills}/{sid}"), None).await;
+    let history = detail["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3, "{detail}");
+    assert!(history.iter().all(|h| h["status"] == "expected"), "{detail}");
+    let mine = |list: &Value| -> Vec<Value> {
+        let mut v: Vec<Value> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["supplier_name"] == "Gulf Paper Trading LLC")
+            .cloned()
+            .collect();
+        v.sort_by_key(|e| e["date"].as_str().unwrap().to_string());
+        v
+    };
+    let expected = mine(&ceo.ok("GET", &format!("{base}/expenses"), None).await);
+    assert_eq!(expected.len(), 3);
+    for (i, e) in expected.iter().enumerate() {
+        let (first, last) = month(2 - i as i32);
+        assert_eq!((e["approval"].as_str(), e["date"].as_str()), (Some("expected"), Some(first.to_string().as_str())));
+        assert_eq!(
+            (e["service_start"].as_str(), e["service_end"].as_str()),
+            (Some(first.to_string().as_str()), Some(last.to_string().as_str())),
+            "its month"
+        );
+    }
+    // Out of the books: no cost, no input VAT, nothing owed.
+    let tb = format!("{base}/ledger/reports/trial-balance?as_of={}", month(0).1);
+    let books = ceo.ok("GET", &tb, None).await;
+    assert_eq!(
+        (tb_amount(&books, "7000"), tb_amount(&books, "1300"), tb_amount(&books, "2000")),
+        (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO),
+        "{books}"
+    );
+
+    // The supplier's invoice confirms the oldest: booked, with its number.
+    let oldest = expected[0]["id"].as_str().unwrap().to_string();
+    let confirm = format!("{base}/expenses/{oldest}/confirm");
+    let (status, err) = ceo.call("POST", &confirm, Some(json!({}))).await;
+    assert_eq!(
+        (status, err["fields"]["document_number"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let booked = ceo.ok("POST", &confirm, Some(json!({ "document_number": "GP-R-0" }))).await;
+    assert_eq!((booked["approval"].clone(), booked["document_number"].as_str()), (Value::Null, Some("GP-R-0")));
+    assert_eq!(ceo.call("POST", &confirm, Some(json!({ "document_number": "GP-R-0" }))).await.0, StatusCode::CONFLICT);
+    let books = ceo.ok("GET", &tb, None).await;
+    assert_eq!((tb_amount(&books, "1300"), tb_amount(&books, "2000")), (Decimal::from(50), Decimal::from(-1050)));
+
+    // Its e-invoice replaces the next expected bill: one cost, one VAT, and the schedule's history follows.
+    let xml = include_str!("fixtures/supplier-invoice.xml")
+        .replace("100123456700003", "100222333444003")
+        .replace("GP-2026-0412", "GP-R-1");
+    let up = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let inbound = format!("{base}/inbound/{}", up["id"].as_str().unwrap());
+    let detail = ceo.ok("GET", &inbound, None).await;
+    let replaced = detail["expected_bill"]["id"].as_str().expect("an expected bill is suggested").to_string();
+    assert_eq!(replaced, expected[1]["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &format!("{inbound}/convert"), Some(json!({ "replaces": oldest }))).await;
+    assert_eq!(
+        (status, err["fields"]["replaces"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "a booked one is no expected bill"
+    );
+    let conv = ceo.ok("POST", &format!("{inbound}/convert"), Some(json!({ "replaces": replaced }))).await;
+    let new_id = conv["expense"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ceo.call("GET", &format!("{base}/expenses/{replaced}"), None).await.0, StatusCode::NOT_FOUND);
+    let left = mine(&ceo.ok("GET", &format!("{base}/expenses"), None).await);
+    assert_eq!(left.iter().filter(|e| e["approval"] == "expected").count(), 1);
+    let books = ceo.ok("GET", &tb, None).await;
+    assert_eq!(tb_amount(&books, "1300"), Decimal::from(100), "the VAT of two bills, not three");
+    let detail = ceo.ok("GET", &format!("{bills}/{sid}"), None).await;
+    assert!(
+        detail["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["document_id"] == new_id.as_str() && h["status"] == "booked"),
+        "{detail}"
+    );
+
+    // A monthly accrual on the last day, reversed on the 1st (up to last month's end: the same runs on any day).
+    let journals = format!("{base}/ledger/recurring-journals");
+    let accrual = |start: time::Date| {
+        json!({ "frequency": "monthly", "start_date": start.to_string(), "end_date": month(1).1.to_string(), "reverse": true,
+                "journal": { "memo": "Accrued rent",
+                "lines": [{ "account": "6100", "debit": "3000", "credit": "0" }, { "account": "2500", "debit": "0", "credit": "3000" }] } })
+    };
+    let mut vat = accrual(month(2).1);
+    vat["journal"]["lines"][1]["account"] = json!("1300");
+    let (status, err) = ceo.call("POST", &journals, Some(vat)).await;
+    assert_eq!(
+        (status, err["fields"]["journal.lines.1.account"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("vat_account"))
+    );
+    let j = ceo.ok("POST", &journals, Some(accrual(month(2).1))).await;
+    let jid = j["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &run, None).await;
+    let detail = ceo.ok("GET", &format!("{journals}/{jid}"), None).await;
+    assert_eq!(detail["history"].as_array().unwrap().len(), 2, "two month ends passed: {detail}");
+    let listed = ceo.ok("GET", &format!("{base}/ledger/journals"), None).await;
+    let reversals: Vec<&Value> = listed.as_array().unwrap().iter().filter(|x| x["auto_reversal"] == true).collect();
+    let mut on: Vec<&str> = reversals.iter().map(|x| x["date"].as_str().unwrap()).collect();
+    on.sort();
+    assert_eq!(on, [month(1).0.to_string(), month(0).0.to_string()], "reversed on the 1st");
+    let end = |d: time::Date| format!("{base}/ledger/reports/trial-balance?as_of={d}");
+    assert_eq!(tb_amount(&ceo.ok("GET", &end(month(2).1), None).await, "2500"), Decimal::from(-3000), "accrued");
+    let last = ceo.ok("GET", &end(month(1).1), None).await;
+    assert_eq!(tb_amount(&last, "2500"), Decimal::from(-3000), "last month's, the earlier one reversed");
+    let now = ceo.ok("GET", &end(month(0).1), None).await;
+    assert_eq!(tb_amount(&now, "2500"), Decimal::ZERO, "reversed on this month's 1st");
+
+    // Its edits are kept in the history of recurring journals (the accounting area's), not the invoices'.
+    let mut edit = accrual(month(2).1);
+    edit["journal"]["memo"] = json!("Accrued office rent");
+    ceo.ok("PUT", &format!("{journals}/{jid}"), Some(edit)).await;
+    let changes = ceo.ok("GET", &format!("{base}/history/recurring_journals/{jid}"), None).await;
+    assert_eq!(changes.as_array().unwrap().len(), 1, "{changes}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/history/recurring/{jid}"), None).await, json!([]));
+
+    // The books closed: nothing more for a closed month; a schedule whose run falls in them pauses with the reason and
+    // skips that date, so once resumed it goes on with the next month.
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": month(2).1.to_string() })))
+        .await;
+    let late = ceo.ok("POST", &journals, Some(accrual(month(2).1))).await;
+    let late_id = late["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &run, None).await;
+    let paused = ceo.ok("GET", &format!("{journals}/{late_id}"), None).await;
+    assert_eq!((paused["paused"].as_bool(), paused["history"].as_array().unwrap().len()), (Some(true), 0), "{paused}");
+    assert!(paused["last_error"].as_str().unwrap().starts_with(&month(2).1.to_string()), "{paused}");
+    assert_eq!(paused["next_run"].as_str(), Some(month(1).1.to_string().as_str()), "the closed month is skipped");
+    let again = ceo.ok("GET", &format!("{journals}/{jid}"), None).await;
+    assert_eq!(again["history"].as_array().unwrap().len(), 2, "no second copy of a closed month");
+    ceo.ok("POST", &format!("{journals}/{late_id}/pause"), Some(json!({ "paused": false }))).await;
+    ceo.ok("POST", &run, None).await;
+    let resumed = ceo.ok("GET", &format!("{journals}/{late_id}"), None).await;
+    let made: Vec<&str> =
+        resumed["history"].as_array().unwrap().iter().map(|h| h["run_date"].as_str().unwrap()).collect();
+    assert_eq!(made, [month(1).1.to_string()], "the next month still comes: {resumed}");
+    assert_eq!(ceo.ok("GET", &format!("{bills}/{sid}"), None).await["history"].as_array().unwrap().len(), 3);
+}
+
+/// A raw email from `from` with these attachments (`name`, MIME type, bytes), base64-encoded parts.
+fn email(from: &str, id: &str, files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let mut m = format!(
+        "From: Supplier <{from}>\r\nTo: bills@falcon.ae\r\nSubject: Invoice\r\nMessage-ID: <{id}>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nPlease find our invoice.\r\n"
+    );
+    for (name, mime, bytes) in files {
+        m += &format!(
+            "--XX\r\nContent-Type: {mime}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(bytes)
+        );
+    }
+    m += "--XX--\r\n";
+    m.into_bytes()
+}
+
+/// B091: a mailbox for bills. A message with a PDF and a PINT AE XML gives one inbox document and one incoming
+/// e-invoice, marked as a copy received by email, with the sender recorded; the same message again adds nothing; a
+/// PDF with JavaScript is refused and reported; with an allow-list, other senders are ignored. Owners and admins set
+/// it in a browser session; its sign-in is sealed.
+#[tokio::test]
+async fn bills_by_email() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let (imap_port, mails) = fake_imap("bills@falcon.ae", "imap-bills-123").await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    (cfg.allow_private_smtp, cfg.allow_insecure_smtp) = (true, true);
+    let app = app(AppState::new(db.clone(), cfg));
+    let (mut ceo, base, run) = company(&app, &inbox, "billmail").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let settings = format!("{base}/smtp/bills-mailbox");
+    let mailbox = json!({ "host": "127.0.0.1", "port": imap_port, "username": "bills@falcon.ae",
+                          "password": "imap-bills-123", "folder": "INBOX", "senders": [] });
+    assert_eq!(omar.call("PUT", &settings, Some(mailbox.clone())).await.0, StatusCode::FORBIDDEN);
+    let mut bad = mailbox.clone();
+    bad["senders"] = json!(["not an address"]);
+    let (status, err) = ceo.call("PUT", &settings, Some(bad)).await;
+    assert_eq!((status, err["fields"]["senders.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let saved = ceo.ok("PUT", &settings, Some(mailbox.clone())).await;
+    assert_eq!((saved["has_password"].as_bool(), saved.get("password")), (Some(true), None));
+    assert_eq!(ceo.ok("POST", &format!("{settings}/test"), None).await["ok"], true);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT bills_imap_enc FROM companies WHERE id = $1::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("imap-bills-123"), "sealed");
+
+    // (1) One PDF and one PINT AE XML: one inbox document, one incoming e-invoice, the sender with both.
+    let pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n".to_vec();
+    let xml = include_str!("fixtures/supplier-invoice.xml").replace("GP-2026-0412", "GP-MAIL-1");
+    mails.lock().unwrap().push(email(
+        "billing@gulfpaper.ae",
+        "m1@gulfpaper.ae",
+        &[("GP-MAIL-1.pdf", "application/pdf", &pdf), ("GP-MAIL-1.xml", "application/xml", xml.as_bytes())],
+    ));
+    let fetch = format!("{base}/inbound/mailbox/fetch");
+    let r = omar.ok("POST", &fetch, None).await;
+    assert_eq!(
+        (r["messages"].as_u64(), r["documents"].as_u64(), r["einvoices"].as_u64()),
+        (Some(1), Some(1), Some(1)),
+        "{r}"
+    );
+    let docs = ceo.ok("GET", &format!("{base}/documents"), None).await;
+    let doc = find(&docs, "filename", "GP-MAIL-1.pdf").expect("in the document inbox");
+    assert_eq!(doc["uploaded_by"], "Email: billing@gulfpaper.ae");
+    let incoming = ceo.ok("GET", &format!("{base}/inbound"), None).await;
+    let e = find(&incoming, "number", "GP-MAIL-1").expect("an incoming e-invoice");
+    assert_eq!(
+        (e["source"].as_str(), e["sender"].as_str(), e["status"].as_str()),
+        (Some("email"), Some("billing@gulfpaper.ae"), Some("ready"))
+    );
+
+    // (2) The same message again (forwarded twice, or the mailbox's UIDs reset): nothing new.
+    let again = mails.lock().unwrap()[0].clone();
+    mails.lock().unwrap().push(again);
+    sqlx::query("UPDATE bills_mailbox_state SET last_uid = 0 WHERE company_id = $1::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let r = omar.ok("POST", &fetch, None).await;
+    assert_eq!((r["documents"].as_u64(), r["einvoices"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/inbound"), None).await.as_array().unwrap().len(), 1);
+
+    // (3) A PDF with JavaScript: refused and reported (the run, the audit trail, the settings page).
+    let js =
+        b"%PDF-1.7\n1 0 obj << /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >> endobj\n%%EOF\n"
+            .to_vec();
+    mails.lock().unwrap().push(email(
+        "billing@gulfpaper.ae",
+        "m2@gulfpaper.ae",
+        &[("evil.pdf", "application/pdf", &js)],
+    ));
+    let r = omar.ok("POST", &fetch, None).await;
+    assert_eq!((r["documents"].as_u64(), r["refused"][0].as_str()), (Some(0), Some("active_content")), "{r}");
+    let state = ceo.ok("GET", &settings, None).await["state"].clone();
+    assert_eq!(state["last_result"]["refused"][0], "active_content");
+    let audit = ceo.ok("GET", &format!("{base}/audit"), None).await;
+    assert!(audit.to_string().contains("bills_mailbox.refused"), "reported in the audit trail");
+
+    // (4) With an allow-list, other senders are ignored.
+    let mut listed = mailbox;
+    listed["password"] = json!(null); // kept for the same server and login
+    listed["senders"] = json!(["@gulfpaper.ae"]);
+    ceo.ok("PUT", &settings, Some(listed)).await;
+    mails.lock().unwrap().push(email("someone@spam.example", "m3@spam.example", &[("x.pdf", "application/pdf", &pdf)]));
+    mails.lock().unwrap().push(email("ap@gulfpaper.ae", "m4@gulfpaper.ae", &[("GP-2.pdf", "application/pdf", &pdf)]));
+    let r = omar.ok("POST", &fetch, None).await;
+    assert_eq!((r["ignored"].as_u64(), r["documents"].as_u64()), (Some(1), Some(1)), "{r}");
+    let docs = ceo.ok("GET", &format!("{base}/documents"), None).await;
+    assert!(find(&docs, "filename", "x.pdf").is_none() && find(&docs, "filename", "GP-2.pdf").is_some());
+    // At most 10 attachments of one message are taken; the rest are counted as ignored.
+    let names: Vec<String> = (1..=12).map(|i| format!("scan-{i}.pdf")).collect();
+    let many: Vec<(&str, &str, &[u8])> =
+        names.iter().map(|n| (n.as_str(), "application/pdf", pdf.as_slice())).collect();
+    mails.lock().unwrap().push(email("ap@gulfpaper.ae", "m5@gulfpaper.ae", &many));
+    let r = omar.ok("POST", &fetch, None).await;
+    assert_eq!((r["documents"].as_u64(), r["ignored"].as_u64()), (Some(10), Some(2)), "{r}");
+    // The automation run reads it too, and finds nothing new.
+    let auto = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(auto["bills_mailbox"]["messages"], 0, "{auto}");
 }
