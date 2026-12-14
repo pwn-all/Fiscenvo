@@ -246,7 +246,7 @@
 					{#if is('draft')}
 						<button class="btn" onclick={() => act('sent', () => post<PurchaseOrder>(`${base}/mark-sent`), 'po.saved')} disabled={!!busy}>{t('po.mark_sent')}</button>
 					{/if}
-					{#if is('sent', 'partially_received') || (is('partially_billed') && po.lines.some((_, i) => outstanding(i) > 0))}
+					{#if po.can_receive}
 						<button class="btn" onclick={openReceive} disabled={!!busy}><Icon name="box" size={18} />{t('po.receive')}</button>
 					{/if}
 					{#if is('sent', 'partially_received', 'received', 'partially_billed')}

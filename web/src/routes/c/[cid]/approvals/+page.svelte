@@ -19,6 +19,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import { overCredit } from '#lib/overcredit.ts';
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}`);
@@ -124,7 +125,10 @@
 	async function approveDoc(r: ApprovalRequest) {
 		busy = r.id;
 		try {
-			await post(decideUrl(cid, r, 'approve'), { updated_at: r.updated_at });
+			// Approving issues an invoice: past its customer's credit the approver may go ahead with a reason.
+			const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('wf.approve') };
+			const done = await overCredit((reason) => post(decideUrl(cid, r, 'approve'), { updated_at: r.updated_at, credit_override_reason: reason }), isAdmin(), prompt);
+			if (!done) return;
 			toast(t('wf.approved_toast'));
 			await load();
 		} catch (e) {
@@ -213,6 +217,7 @@
 			</div>
 			<span class="small muted">{date(r.created_at.slice(0, 10))}{#if r.submitted_by_name}{' · '}{t('apr.by', { name: r.submitted_by_name })}{/if}</span>
 			{#each r.variances ?? [] as v, i (i)}<span class="small warn-text">{variance(v)}</span>{/each}
+			{#if r.credit_override_reason}<span class="small warn-text">{t('wf.credit_override', { reason: r.credit_override_reason })}</span>{/if}
 			{#if r.status === 'rejected' && r.decision?.comment}<span class="small">“{r.decision.comment}” — {r.decision.by_name}</span>{/if}
 		</div>
 		{#if r.can_decide && (r.status === 'pending' || r.kind === 'bill')}

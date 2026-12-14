@@ -255,6 +255,7 @@ async fn inbound_e_invoices() {
 #[derive(Default)]
 struct Received {
     acube: Vec<(String, String)>,
+    downloads: usize,
     flick: Vec<(String, String)>,
     bridge: Vec<(String, String)>,
     asked: Vec<String>,
@@ -289,6 +290,7 @@ fn providers(fake: Shared) -> axum::Router {
             get(move |Path(id): Path<String>| {
                 let fake = f2.clone();
                 async move {
+                    fake.lock().unwrap().downloads += 1;
                     let xml = fake.lock().unwrap().acube.iter().find(|(i, _)| *i == id).map(|(_, x)| x.clone());
                     match xml {
                         Some(x) => ([("content-type", "application/xml")], x).into_response(),
@@ -433,10 +435,13 @@ async fn received_from_the_provider_and_checked_before_booking() {
     // The same document (its UUID) under another reference is not stored twice.
     fake.lock().unwrap().acube.push(("ac-in-3".into(), a.clone()));
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    assert_eq!(fake.lock().unwrap().downloads, 3);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
     assert_eq!(count(&rows, "asp"), 2, "{rows}");
     assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
 
+    assert_eq!(fake.lock().unwrap().downloads, 3, "the alias is known too");
     // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
     let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
     fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];

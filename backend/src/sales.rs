@@ -2362,7 +2362,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     let mut issued = false;
     if data.auto_issue {
         // The company's approval rules apply to a run as to the member it runs for: the draft then waits.
-        let mut attempt = match crate::approvals::gate_invoice(st, ctx, inv).await {
+        let mut attempt = match crate::approvals::gate_invoice(st, ctx, inv, None).await {
             Ok(Some(_)) => Ok(false),
             Ok(None) => invoices::issue_one(st, ctx, inv).await.map(|_| true),
             Err(e) => Err(e),

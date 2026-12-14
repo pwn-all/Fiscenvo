@@ -22,7 +22,7 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 
 | Source | One row per | Notes |
 | --- | --- | --- |
-| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`; credit notes count negative; AED at the document's rate; net (AED) and VAT (AED) as the ledger posts them: on a margin-scheme sale the VAT on its margins and the rest of the price, on a disclosed agent's invoice none (the principal's sale, so net + VAT is less than the total there) |
+| `invoices` | invoice or credit note (drafts included) | status `draft`, `unpaid`, `partial`, `paid`, `overdue`, `written_off` (zero balance with an unrecovered write-off, also available in the status filter); credit notes count negative; AED at the document's rate; net (AED) and VAT (AED) as the ledger posts them: on a margin-scheme sale the VAT on its margins and the rest of the price, on a disclosed agent's invoice none (the principal's sale, so net + VAT is less than the total there) |
 | `expenses` | booked expense | expenses waiting for approval or rejected stay out, as in the books; supplier credit notes count negative |
 | `payments` | payment received on an issued invoice | applied credit notes are not payments |
 | `customers` | customer | issued invoices, revenue (net of VAT and credit notes, as posted: nothing from an agent's invoices) and balance due (open invoices less open credit notes, so negative when the customer is in credit); no dates |

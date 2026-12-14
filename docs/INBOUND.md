@@ -22,8 +22,9 @@ company key, so nothing is fetched while nobody opens the app (as for sending: [
 Transmission](E-INVOICING.md#transmission)).
 
 - Each document is stored once, by the provider's reference (`inbound_invoices.asp_ref`, unique per company).
-  One whose UUID (BTAE-07) is here already (uploaded, or delivered to the inbox) is not stored again: that copy
-  takes the reference.
+  A new reference for the same UUID (BTAE-07) and sender endpoint joins the existing copy, including an
+  upload or inbox delivery. If either identifier is missing, the XML must match byte for byte. Later fetches skip
+  all known references before downloading XML.
 - Where the provider gives a feed position (Flick, the bridge), it is kept (`companies.einvoice_inbound_cursor`,
   plaintext: a provider token) and acknowledged on the next fetch, after what it gave was stored. Another
   provider, URL or account starts from the beginning; documents already here are skipped. A position the

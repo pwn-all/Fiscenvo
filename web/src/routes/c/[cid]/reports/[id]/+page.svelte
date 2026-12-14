@@ -335,7 +335,7 @@
 					{/if}
 					{#each FILTERS.filter(([, field]) => has(field)) as [name, field] (name)}
 						<fieldset class="stack tight">
-							<legend class="label">{tc('rb.filter', name)}</legend>
+							{#if name !== 'currency'}<legend class="label">{tc('rb.filter', name)}</legend>{/if}
 							{#if name === 'customer' || name === 'account'}
 								{#if def.filters[name].length}
 									<div class="chips">

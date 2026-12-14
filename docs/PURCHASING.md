@@ -12,7 +12,8 @@ the order is billed (turned into a purchase).
   - An order is partly billed while some of it is billed and billed once every line is billed in full; a partly billed
     order still receives goods and takes more bills. **Close** (`POST …/close`) ends a partly billed order whose rest
     will not come (a short delivery): it becomes billed.
-  - Billed orders are final.
+  - When the supplier bills every line before delivery, **Receive** stays available until every quantity arrives.
+    Outstanding units still count as on order. A closed short delivery stays closed. Neither can be billed again.
 - **Numbering:** `PO-00001`, per company. Numbers are never reused.
 - **Supplier:** name, TRN, email, country and address are kept on the order. The form suggests suppliers
   from earlier orders and purchases; a supplier's profile (bank details, portal link) lives under Purchases →
@@ -90,7 +91,7 @@ keeps it held (a disputed bill: the supplier sends a credit note) and it can sti
 stays on the order (`bills[].hold`, `bills[].hold_request.decision`). A payment recorded by hand or matched from the
 bank is a person's decision and is not held.
 
-Orders billed before several bills (one bill, billed and final) read as before: their lines show what that bill
+Orders from before multiple bills were supported read as before: their lines show what that bill
 covered. Limitation: a bill deleted or reversed later does not give its quantities back to the order.
 
 ## Approvals
@@ -106,7 +107,11 @@ refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
   until an admin approves it, and the approval issues it with the next number of its series (gapless). A rejected
   draft shows why; issuing it again submits it again. Credit and re-issue (`POST /invoices/:id/reissue`), whose credit
   note is issued at once, is refused while the member's credit notes wait (`409 approval_required`). Till receipts
-  (point of sale) and marketplace settlement invoices are issued by their own flows and do not wait.
+  (point of sale) and marketplace settlement invoices issue immediately because they record completed sales.
+  Approving checks the customer's credit again ([STATEMENTS.md](STATEMENTS.md#credit-control)): past its limit or
+  on hold, the approver gives the reason to go ahead (`credit_override_reason` on `…/approve`; the app asks for it),
+  else the reason an owner or admin gave when submitting (`POST …/issue` with `credit_override_reason`: kept, sealed,
+  with the request and shown in the queue; submitting again replaces it) is used.
 - **Purchase orders:** emailing or marking sent answers `202` with the order and its `approval`; once approved as it
   is (an edit needs a new approval), it can be emailed or marked sent.
 - **Manual journals** (and their reversals, recurring journals): a journal that waits (`202 { id, approval: "pending"
@@ -174,7 +179,7 @@ only while a member's request holds the company key.
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
-| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding |
+| POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity }], location_id? }`; empty lines = everything outstanding. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | A partly billed order whose rest will not come: billed |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at? }`: releases a bill held by matching |
@@ -341,7 +346,7 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | PUT | `/api/companies/:cid/expense-approvals/settings` | admin | `{ enabled, threshold_aed? }` (the expenses' rule only) |
 | GET | `/api/companies/:cid/approvals` | viewer | `{ settings, requests }`: pending requests of the kinds whose area the member sees, and those rejected in the last 30 days (`kind`, `record_id`, `parent_id`, `label`, `amount_aed`, `variances`, `submitted_by_name`, `can_decide`, `decision`) |
 | PUT | `/api/companies/:cid/approvals/settings` | admin | `{ enabled, threshold_aed?, invoices, credit_notes, purchase_orders, journals: { enabled, threshold_aed? }, matching: { bill_on, quantity_tolerance_pct, price_tolerance_pct } }` |
-| POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | A sales invoice or credit note waiting for approval: approving issues it |
+| POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | `{ comment?, updated_at?, credit_override_reason? }`: a sales invoice or credit note waiting for approval: approving issues it (`409 credit_limit_exceeded \| credit_hold` without a reason, as issuing) |
 | POST | `/api/companies/:cid/ledger/journals/:id/approve`, `…/reject` | admin | A manual journal waiting for approval: approving posts it |
 | GET / POST | `/api/companies/:cid/recurring-bills` | viewer / accountant | Schedules; `{ name?, frequency, interval, start_date, end_date?, max_runs?, book, bill: ExpenseInput }` |
 | GET / PUT / DELETE | `/api/companies/:cid/recurring-bills/:id` | viewer / accountant | With `upcoming` dates and `history` (`run_date`, `document_id`, `status`: expected, pending, booked, rejected, deleted) |

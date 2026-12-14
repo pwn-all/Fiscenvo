@@ -1435,11 +1435,11 @@ pub fn suggestions(
 }
 
 /// Units still to arrive per (item, location) on purchase orders that still take goods (drafts too; a partly billed
-/// order still receives the rest), not those received in full, billed in full, closed or cancelled.
+/// or fully billed order still receives the rest), excluding closed and cancelled orders.
 async fn on_order(st: &AppState, ctx: &CompanyCtx, main: Uuid) -> AppResult<HashMap<(Uuid, Uuid), Decimal>> {
     let mut out: HashMap<(Uuid, Uuid), Decimal> = HashMap::new();
     for po in purchasing::load_all(st, ctx).await? {
-        if po.status != "draft" && !purchasing::allowed(&po.status, "receive") {
+        if po.status != "draft" && !po.can_receive() {
             continue;
         }
         let location = po.doc.input.location_id.unwrap_or(main);

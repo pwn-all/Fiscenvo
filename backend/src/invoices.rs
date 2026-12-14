@@ -2038,13 +2038,13 @@ pub async fn issue(
     Path((_, id)): Path<(Uuid, Uuid)>,
     crate::validate::InputOr(req): crate::validate::InputOr<IssueIn>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    if let Some(draft) = crate::approvals::gate_invoice(&st, &ctx, id).await? {
+    let reason = req.credit_override_reason.as_deref();
+    if let Some(draft) = crate::approvals::gate_invoice(&st, &ctx, id, reason).await? {
         let mut out = draft.to_json(None);
         out["approval"] = crate::approvals::state_of(&st, &ctx, "invoice", id).await?;
         return Ok((StatusCode::ACCEPTED, Json(out)));
     }
     // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
-    let reason = req.credit_override_reason.as_deref();
     Ok((StatusCode::OK, Json(Box::pin(issue_with(&st, &ctx, id, None, reason)).await?.to_json(None))))
 }
 
@@ -2258,7 +2258,7 @@ pub async fn issue_with(
     crate::vat_records::tax_free_check(st, ctx, &s).await?;
     // Without the buyer's declarations and a verified registration the supply is standard rated (Decree-Law Art.
     // 48(4); VATP047): refused, unless the company chose to be warned in its VAT return instead.
-    let unmet = rc_unmet(&s.doc, crate::filings::tax_date(&s));
+    let unmet = rc_unmet(&s.doc, crate::filings::tax_date(&s), None);
     if !unmet.is_empty() && crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse" {
         let mut e = Errors::default();
         for (field, code) in unmet {
@@ -2529,19 +2529,23 @@ async fn embed(st: &AppState, ctx: &CompanyCtx, input: &InvoiceInput) -> AppResu
 /// charge"), as field errors: the buyer's written declarations received on or before the date of supply (metal scrap:
 /// those of this supply, VATP047) and its registration verified by then with the FTA's tool (Cabinet Decisions
 /// 127/2024 and 153/2025 Art. 2(3)). A note changes no supply: nothing.
-pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>) -> Vec<(String, &'static str)> {
+pub fn rc_unmet(doc: &InvoiceDoc, date: Option<Date>, current: Option<&Customer>) -> Vec<(String, &'static str)> {
     let reverse = || doc.input.lines.iter().enumerate().filter(|(_, l)| l.tax_category == "AE");
     let (Some(date), false) = (date, doc.input.credit() || reverse().next().is_none()) else { return Vec::new() };
-    let buyer = doc.customer.as_ref().map(|c| &c.data);
+    // Later entries can supply missing evidence only for the same registered buyer.
+    let buyer = doc.customer.as_ref();
+    let current =
+        current.filter(|c| buyer.is_some_and(|b| b.id == c.id && b.data.trn.is_some() && b.data.trn == c.data.trn));
+    let evidence = || buyer.into_iter().chain(current).map(|c| &c.data);
     let by = |d: Option<&str>| d.and_then(v::parse_date).is_some_and(|d| d <= date);
     let mut out: Vec<(String, &'static str)> = reverse()
         .filter(|(_, l)| match l.rc_goods_type.as_deref().unwrap_or_default() {
             RC_SCRAP => !by(doc.input.rc_declared_on.as_deref()),
-            goods => !buyer.is_some_and(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
+            goods => !evidence().any(|b| b.rc_declarations.iter().any(|d| d.covers(goods, date))),
         })
         .map(|(i, _)| (format!("lines.{i}.tax_category"), "rc_conditions_unmet"))
         .collect();
-    if !by(buyer.and_then(|b| b.trn_verified_on.as_deref())) {
+    if !evidence().any(|b| by(b.trn_verified_on.as_deref())) {
         out.push(("customer.trn_verified_on".into(), "required"));
     }
     out

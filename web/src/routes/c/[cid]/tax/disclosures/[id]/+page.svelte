@@ -99,7 +99,10 @@
 			submitOpen = false;
 		} catch (e) {
 			errors = fieldErrors(e);
-			if (!Object.keys(errors).length) toastError(e);
+			if (!Object.keys(errors).length) {
+				if (what === 'submit') errors.submit = errorText(e);
+				else toastError(e);
+			}
 		} finally {
 			busy = '';
 		}
@@ -241,7 +244,7 @@
 					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={save} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
 				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => (submitOpen = true)}>{t('vd.submit')}</button>{/if}
+				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }}>{t('vd.submit')}</button>{/if}
 			</div>
 		</div>
 	{/if}
@@ -249,6 +252,7 @@
 
 <Modal bind:open={submitOpen} title={t('vd.submit_title')}>
 	<div class="stack">
+		{#if errors.submit}<div class="alert danger" role="alert">{errors.submit}</div>{/if}
 		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} error={errors.reference} />
 		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
 		<div class="row end">

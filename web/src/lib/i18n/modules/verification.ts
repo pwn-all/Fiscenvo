@@ -122,7 +122,9 @@ export const en = {
 	'vp.adopted_on': 'Adopted on',
 	'vp.adopted_was': 'Adopted: {date}',
 	'vf.not_enough': 'Checked, but its supplies also need a bank confirmation',
-	'vf.badge_enhanced_needed': 'Bank confirmation needed'
+	'vf.badge_enhanced_needed': 'Bank confirmation needed',
+	'notice.supplier_check_expiring': 'The supplier check for {title} expires on {date}.',
+	'notice_cta.supplier_check_expiring': 'Review supplier'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -246,5 +248,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'vp.adopted_on': 'تم اعتماده في',
 	'vp.adopted_was': 'تاريخ الاعتماد: {date}',
 	'vf.not_enough': 'تم التحقق منه، لكن توريداته تحتاج أيضًا إلى تأكيد مصرفي',
-	'vf.badge_enhanced_needed': 'يلزم تقديم تأكيد مصرفي'
+	'vf.badge_enhanced_needed': 'يلزم تقديم تأكيد مصرفي',
+	'notice.supplier_check_expiring': 'تنتهي صلاحية التحقق من المورد {title} في {date}.',
+	'notice_cta.supplier_check_expiring': 'مراجعة المورد'
 };

@@ -135,11 +135,23 @@ async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored
 
 /// Boxes of `kind`'s return that submitted disclosures of the return starting `start` corrected: a later return may
 /// not correct them again (`filings::update`).
-pub async fn disclosed_boxes(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, String)>> {
-    Ok(load_all(st, ctx)
-        .await?
+pub async fn disclosed_boxes(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+) -> AppResult<Vec<(Date, String)>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM disclosures WHERE company_id = $1 AND kind = $2 AND status = 'submitted'"
+    )))
+    .bind(ctx.id)
+    .bind(kind)
+    .fetch_all(tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| decode(ctx, r))
+        .collect::<AppResult<Vec<_>>>()?
         .into_iter()
-        .filter(|d| d.kind == kind && d.status == "submitted")
         .flat_map(|d| d.data.rows.into_iter().map(move |r| (d.period_start, r.box_id)))
         .collect())
 }
@@ -695,7 +707,8 @@ async fn submit(
         (Some(after), Some(req.reference.trim().to_string()), Some(ctx.auth.name.clone()));
     (d.status, d.submitted_on) = ("submitted".into(), Some(on));
     let h = filings::holidays(&st.db, ctx.id).await?;
-    let mut tx = ctx.begin(&st.db).await?;
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    filings::ensure_uncorrected(&mut tx, &ctx, &d).await?;
     save(&mut tx, &ctx, &d, "approved").await?;
     let mut entry = crate::tax_account::NewEntry::payment(&d.kind, Some(d.period_start), Some(d.id), difference, on);
     (entry.entry, entry.due_on, entry.origin_end) =

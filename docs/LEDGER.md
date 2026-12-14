@@ -101,6 +101,9 @@ the Q4 movement of 2100 agree, and the return's reconciliation with the books sh
 of supply is never after the issue date (`422 supply_date: out_of_range`), and a credit or debit note has none: it is
 booked on its own date. Issuing is refused (`409 period_locked`) when the date of supply is in a closed period.
 
+For a fixed asset billed in the next quarter the register also uses the supply day. The gain or loss and output
+VAT appear in the earlier quarter only. Both quarters reconcile to the FAF.
+
 The rule is recorded on each document when it is issued (`booked_on_supply`); documents issued before it keep their
 entry on the issue date (with their revenue moved to an earlier date of supply through 1150 Accrued income, and a fixed
 asset's income on its date of supply, `asset_income_on_supply`), so closed books never move. The cash basis is

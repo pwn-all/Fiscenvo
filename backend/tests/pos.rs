@@ -151,6 +151,13 @@ async fn till_sells_refunds_and_closes_through_the_books() {
     ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
     assert_eq!(till.ok("GET", &pos, None).await["can_refund"], true);
 
+    // A completed till sale issues even when every sales draft requires approval.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/approvals/settings"),
+        Some(json!({"invoices":{"enabled":true}, "credit_notes":{"enabled":true}})),
+    )
+    .await;
     // --- Sale 1, walk-in (B2C): 2 × 40 − 5% = 76 + mug 20 → 96 + 4.80 VAT; 10 zero-rated: 110.80 -------
     let lines = json!([
         { "item_id": beans, "quantity": "2", "discount_percent": "5" },

@@ -43,6 +43,9 @@ pub struct Submitted {
     pub amount_aed: Decimal,
     /// The record's `updated_at` when it was submitted: a record changed since is submitted again.
     pub version: String,
+    /// An invoice's reason to go past its customer's credit, given by an owner or admin when submitting it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_override_reason: Option<String>,
     /// A held bill: its purchase order, and where the bill differs from it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Uuid>,
@@ -77,6 +80,7 @@ impl Request {
             "id": self.id, "kind": self.kind, "record_id": self.record_id, "status": self.status,
             "label": self.doc.label, "amount_aed": self.doc.amount_aed, "parent_id": self.doc.parent,
             "variances": self.doc.variances, "decision": self.doc.decision,
+            "credit_override_reason": self.doc.credit_override_reason,
             "created_at": rfc3339(self.created_at), "updated_at": rfc3339(self.updated_at),
         })
     }
@@ -231,7 +235,12 @@ pub async fn unposted(db: &sqlx::PgPool, company: Uuid) -> AppResult<HashSet<Uui
 // ---------------------------------------------------------------------------
 
 /// Issuing a sales invoice or credit note: `Some(draft)` when it now waits for approval instead (no number is used).
-pub async fn gate_invoice(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<invoices::Stored>> {
+pub async fn gate_invoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    reason: Option<&str>,
+) -> AppResult<Option<invoices::Stored>> {
     let s = invoices::load_any(st, ctx, id, true).await?;
     if s.issued() || s.kind == "self_billed" {
         return Ok(None); // issuing reports what is wrong with it
@@ -245,7 +254,17 @@ pub async fn gate_invoice(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
         Some(c) => crate::customers::load(&st.db, ctx, c).await.map(|c| c.data.name).unwrap_or_default(),
         None => String::new(),
     };
-    let doc = Submitted { label: customer, amount_aed: amount, version: rfc3339(s.updated_at), ..Default::default() };
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    if let Some(r) = reason {
+        crate::statements::validate_override(ctx, r)?;
+    }
+    let doc = Submitted {
+        label: customer,
+        credit_override_reason: reason.map(str::to_owned),
+        amount_aed: amount,
+        version: rfc3339(s.updated_at),
+        ..Default::default()
+    };
     let mut tx = ctx.begin(&st.db).await?;
     submit(&mut tx, ctx, kind, id, &doc).await?;
     tx.commit().await?;
@@ -299,6 +318,9 @@ pub struct DecisionIn {
     pub comment: Option<String>,
     /// `updated_at` of the request as the approver reviewed it: one submitted again since is refused.
     pub updated_at: Option<String>,
+    /// Approving an invoice past its customer's credit: the approver's reason (`statements::credit_check`), else the
+    /// one kept with the request.
+    pub credit_override_reason: Option<String>,
 }
 
 fn kind_text(kind: &str) -> (&'static str, &'static str) {
@@ -379,7 +401,9 @@ async fn decide_locked(
                 return Err(changed());
             }
             if approve {
-                Box::pin(invoices::issue_one(st, ctx, record)).await?;
+                let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
+                let reason = given.or(r.doc.credit_override_reason.as_deref());
+                Box::pin(invoices::issue_with(st, ctx, record, None, reason)).await?;
             }
         }
         "purchase_order" => {

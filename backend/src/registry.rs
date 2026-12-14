@@ -378,6 +378,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "portal": crate::portal::automate(st, ctx).await?,
         // Suppliers' answers and invoices, then their pages as the steps above left the books.
         "supplier_portal": crate::supplier_portal::automate(st, ctx).await?,
+        "supplier_check_reminders": crate::verification::remind(st, ctx).await?,
         // Automation rules act on the records as the steps above left them (invoices issued, payments synced).
         "rules": crate::rules::automate(st, ctx).await?,
         // VAT registration thresholds and the Exempt Person application: one email each (docs/TAX-FILING.md).

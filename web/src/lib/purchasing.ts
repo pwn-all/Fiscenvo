@@ -53,6 +53,8 @@ export type ApprovalRequest = {
 	label: string;
 	amount_aed: string;
 	variances?: Variance[];
+	/** An invoice's credit override reason given when it was submitted: approving uses it if needed. */
+	credit_override_reason?: string | null;
 	decision?: { status: string; by_name: string; at: string; comment: string | null } | null;
 	submitted_by_name?: string | null;
 	can_decide?: boolean;
@@ -72,6 +74,7 @@ export type PoBill = {
 	hold_request?: ApprovalRequest | null;
 };
 export type PurchaseOrder = PoInput & {
+	can_receive: boolean;
 	id: string;
 	number: string;
 	status: PoStatus;

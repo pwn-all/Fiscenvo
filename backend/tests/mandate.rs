@@ -199,6 +199,59 @@ async fn the_phase_follows_the_revenue_of_the_last_financial_year() {
 }
 
 #[tokio::test]
+async fn july_return_does_not_prime_the_revenue_cache() {
+    let Some((_db, mut b)) = setup("julyphase").await else { return };
+    let base = company(&mut b, "Falcon", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    // If July had read the books for the phase, June would reuse that zero for ten minutes.
+    b.ok("GET", &format!("{base}/filings/vat/2027-07-01"), None).await;
+    issue(&mut b, &base, draft(&buyer, "2025-12-31", None, service("50000000"))).await;
+    let mut june = draft(&buyer, "2027-06-30", None, service("100"));
+    june["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    let issued = issue(&mut b, &base, june).await;
+    assert!(issued["einvoice_due"].is_string());
+}
+
+#[tokio::test]
+async fn vat_phase_uses_only_the_revenue_it_needs() {
+    let Some((db, mut b)) = setup("vatphase").await else { return };
+    let base = company(&mut b, "Falcon", 12).await;
+    let buyer = customer(&mut b, &base, "Oasis", json!({})).await;
+    let old = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({
+                "date":"2025-03-20","supplier_name":"Gulf", "supplier_trn":"100765432100003", "description":"Paper",
+                "category":"office","currency":"AED","net_amount":"2000","vat_amount":"100","treatment":"standard"
+            })),
+        )
+        .await;
+    let june = issue(&mut b, &base, draft(&buyer, "2027-06-30", None, service("100"))).await;
+    let mut july = draft(&buyer, "2027-07-01", None, service("100"));
+    july["issue_date_reason"] = json!("Paper invoice issued during an outage");
+    let july = issue(&mut b, &base, july).await;
+    sqlx::query("UPDATE expenses SET data = decode('00','hex') WHERE id = $1::uuid")
+        .bind(old["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2027-07-01"), None).await;
+    assert_eq!(refs(&q3, "einvoice_not_sent"), json!([july["id"]]));
+    let q2 = format!("{base}/filings/vat/2027-04-01");
+    assert_eq!(refs(&b.ok("GET", &q2, None).await, "einvoice_not_sent"), json!([]), "cached standard phase");
+    for (amount, expected) in [("50000000.00", json!([june["id"]])), ("49999999.99", json!([]))] {
+        b.ok(
+            "PUT",
+            &format!("{base}/einvoicing/profile"),
+            Some(json!({"revenue_aed":amount,"revenue_year_end":"2025-12-31"})),
+        )
+        .await;
+        assert_eq!(refs(&b.ok("GET", &q2, None).await, "einvoice_not_sent"), expected);
+    }
+}
+
+#[tokio::test]
 async fn a_fixed_asset_sold_is_no_revenue() {
     let Some((_db, mut ceo)) = setup("asset").await else { return };
     let c = company(&mut ceo, "Desert Movers LLC", 12).await;

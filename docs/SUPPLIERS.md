@@ -128,6 +128,11 @@ shows *Checked* (amber in its last 30 days), *Bank confirmation needed* (a stand
 the earlier answers in the check's history; checks are never deleted and outlive a deleted profile (with the name and
 TRN as checked).
 
+Owners and admins with Purchases access see a bell notice when a supplier's last complete check (the one its page
+shows; a newer check replaces an older one) is in its last 30 days, through its last valid day (Art. 5(1)). The first
+automation run in that window emails them once per check (English and Arabic) when the instance sends email; a
+corrected check is reminded of again. The notice opens the supplier. Deleted suppliers are left out.
+
 **The supply checks** (Art. 4) are on the purchase (the purchase → **Checks before input tax**; accountants and
 above; never posted, so a purchase of a filed period takes them too, kept in its history): the commercial reasons,
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell

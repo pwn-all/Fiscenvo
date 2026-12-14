@@ -706,6 +706,7 @@ async fn three_way_matching() {
     // A short delivery: the partly billed order is closed.
     let closed = omar.ok("POST", &format!("{po2}/close"), None).await;
     assert_eq!(closed["status"], "billed");
+    assert_eq!(closed["can_receive"], false);
     assert_eq!(omar.call("POST", &format!("{po2}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
 
     // A 100-unit order of a stock item billed 40, 35 and 25 as the goods arrive: each bill clears its own receipt,
@@ -739,6 +740,27 @@ async fn three_way_matching() {
     assert_eq!(num(&pl["cost_of_sales"]), Decimal::ZERO, "stock is not a cost until sold: {pl}");
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-11-30"), None).await;
     assert_eq!(amount(&bs["assets"], "1200"), Decimal::from(1000));
+    let tb = ceo.ok("GET", &format!("{l}/trial-balance?as_of=2026-11-30"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+
+    let prepaid = open(&mut omar, &toner).await;
+    let bill =
+        omar.ok("POST", &format!("{prepaid}/bill"), Some(json!({"date":"2026-11-02", "document_number":"GP-0"}))).await;
+    assert_eq!(bill["purchase_order"]["status"], "billed");
+    assert_eq!(bill["purchase_order"]["can_receive"], true);
+    assert_eq!(receive(&mut omar, &prepaid, "99.9999").await["can_receive"], true);
+    let done = receive(&mut omar, &prepaid, "0.0001").await;
+    assert_eq!(done["can_receive"], false);
+    assert_eq!(done["status"], "billed");
+    for action in ["bill", "receive"] {
+        assert_eq!(omar.call("POST", &format!("{prepaid}/{action}"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    }
+
+    let after = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-11-30"), None).await;
+    assert_eq!(amount(&after["assets"], "1200"), Decimal::from(2000));
+    // Billed ahead, then received: the bill's cost moves into stock as the goods arrive.
+    let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-11-01&to=2026-11-30"), None).await;
+    assert_eq!(num(&pl["cost_of_sales"]), Decimal::ZERO, "{pl}");
     let tb = ceo.ok("GET", &format!("{l}/trial-balance?as_of=2026-11-30"), None).await;
     assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
 
@@ -863,10 +885,30 @@ async fn document_approvals() {
     wait_mail(&inbox, "Sara approved your invoice · Oasis Retail LLC").await;
     // (3) An admin above the threshold waits too, and cannot approve her own: the owner does.
     let hers = draft(&mut sara, "57142.86").await;
-    assert_eq!(sara.call("POST", &format!("{invoices}/{hers}/issue"), None).await.0, StatusCode::ACCEPTED);
+    let customer_path = format!("{base}/customers/{}", customer["id"].as_str().unwrap());
+    let mut buyer = ceo.ok("GET", &customer_path, None).await;
+    buyer["credit_hold"] = json!(true);
+    ceo.ok("PUT", &customer_path, Some(buyer)).await;
+    let policy = format!("{base}/sales/settings");
+    ceo.ok("PUT", &policy, Some(json!({"credit":{"mode":"block"}}))).await;
+    let reason = json!({"credit_override_reason":"Bank guarantee received"});
+    let issue = format!("{invoices}/{hers}/issue");
+    assert_eq!(omar.call("POST", &issue, Some(reason.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        sara.call("POST", &issue, Some(json!({"credit_override_reason":"no"}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(sara.call("POST", &issue, Some(reason)).await.0, StatusCode::ACCEPTED);
+    // The approver sees the reason that approving uses.
+    let queue = ceo.ok("GET", &format!("{base}/approvals"), None).await;
+    let req = find(&queue["requests"], "record_id", &hers).expect("queued").clone();
+    assert_eq!(req["credit_override_reason"], "Bank guarantee received");
     let (status, err) = sara.call("POST", &format!("{invoices}/{hers}/approve"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("own_document")));
     ceo.ok("POST", &format!("{invoices}/{hers}/approve"), Some(json!({}))).await;
+    let issued = ceo.ok("GET", &format!("{invoices}/{hers}"), None).await;
+    assert_eq!(issued["credit_check"]["reason"], "Bank guarantee received");
+    ceo.ok("PUT", &policy, Some(json!({"credit":{"mode":"off"}}))).await;
     // Below the threshold an admin issues at once: numbers stay gapless.
     let small = draft(&mut sara, "100").await;
     let (status, small_out) = sara.call("POST", &format!("{invoices}/{small}/issue"), None).await;
@@ -874,6 +916,24 @@ async fn document_approvals() {
     let seq = |n: &str| n.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().unwrap();
     let second = ceo.ok("GET", &format!("{invoices}/{hers}"), None).await["number"].as_str().unwrap().to_string();
     assert_eq!((seq(&second), seq(small_out["number"].as_str().unwrap())), (seq(&first) + 1, seq(&first) + 2));
+    // An accountant's submission gives no reason: approving past the credit asks the approver for one.
+    ceo.ok("PUT", &policy, Some(json!({"credit":{"mode":"block"}}))).await;
+    let his = draft(&mut omar, "100").await;
+    assert_eq!(omar.call("POST", &format!("{invoices}/{his}/issue"), None).await.0, StatusCode::ACCEPTED);
+    let approve = format!("{invoices}/{his}/approve");
+    let (status, err) = ceo.call("POST", &approve, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_hold")));
+    ceo.ok("POST", &approve, Some(json!({ "credit_override_reason": "Paid in advance" }))).await;
+    let issued = ceo.ok("GET", &format!("{invoices}/{his}"), None).await;
+    assert_eq!(
+        (
+            issued["status"].as_str(),
+            issued["credit_check"]["outcome"].as_str(),
+            issued["credit_check"]["reason"].as_str()
+        ),
+        (Some("issued"), Some("overridden"), Some("Paid in advance"))
+    );
+    ceo.ok("PUT", &policy, Some(json!({"credit":{"mode":"off"}}))).await;
     // Rejecting needs a reason; the draft stays unnumbered and shows why.
     let other = draft(&mut omar, "57142.86").await;
     omar.ok("POST", &format!("{invoices}/{other}/issue"), None).await;

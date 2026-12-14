@@ -479,6 +479,7 @@ struct Inputs {
     /// Issued invoices with standard-rated VAT still unpaid more than six months after their supply by the period's
     /// end: their VAT can be relieved once written off and the customer told (`bad_debt_candidates`).
     bad_debt_candidates: Vec<Uuid>,
+    rc_unmet: Vec<String>,
 }
 
 /// What the check `expense_without_einvoice` reads (Decree-Law Art. 55(1)(c), 65(5)).
@@ -557,6 +558,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         unreadable: Vec::new(),
         bad_debts,
         bad_debt_candidates,
+        rc_unmet: Vec::new(),
     })
 }
 
@@ -714,12 +716,21 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
         .into_iter()
         .filter(|s| s.issued() && s.imported.is_none() && in_period(s))
         .collect();
-    // MD 244/2025 Art. 5: before 2027 only voluntary adoption matters. Do not read unrelated years of books.
-    inp.live_from = if p.end.year() < 2027 {
-        crate::mandate::decide(&crate::mandate::load(st, ctx).await?, None).live_from.unwrap_or(Date::MAX)
-    } else {
-        einvoicing_golive(st, ctx).await?
-    };
+    let mut buyers = None;
+    for s in &inp.invoices {
+        let date = tax_date(s);
+        if invoices::rc_unmet(&s.doc, date, None).is_empty() {
+            continue;
+        }
+        if buyers.is_none() {
+            buyers = Some(crate::customers::load_all(&st.db, ctx).await?);
+        }
+        let current = buyers.iter().flatten().find(|c| Some(c.id) == s.doc.input.customer_id);
+        if !invoices::rc_unmet(&s.doc, date, current).is_empty() {
+            inp.rc_unmet.push(s.id.to_string());
+        }
+    }
+    inp.live_from = einvoicing_golive(st, ctx, p.start, p.end).await?;
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
@@ -786,7 +797,7 @@ pub(crate) struct VatSnapshot {
 
 pub(crate) async fn vat_snapshot(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<VatSnapshot> {
     let mut inp = Box::pin(vat_inputs(st, ctx, &Period { start, end, due: end })).await?;
-    let stored = stored_returns(st, ctx, "vat", start, end).await?;
+    let stored = stored_returns(&st.db, ctx, "vat", start, end).await?;
     let mut corrections: Vec<(Date, Correction)> =
         stored.iter().flat_map(|(to, data)| data.corrections.iter().map(|c| (*to, c.clone()))).collect();
     // Voluntary disclosures submitted in the dates: their rows are reported on their submission day (B095).
@@ -819,7 +830,7 @@ pub(crate) async fn corrections_of(
     start: Date,
     end: Date,
 ) -> AppResult<Vec<(Date, Correction)>> {
-    let stored = stored_returns(st, ctx, kind, start, end).await?;
+    let stored = stored_returns(&st.db, ctx, kind, start, end).await?;
     Ok(stored.into_iter().flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).collect())
 }
 
@@ -852,9 +863,29 @@ pub(crate) async fn filed_figures(
     Ok((a.figures, Period { start, end, due }))
 }
 
-/// The `kind` returns whose periods lie in `[start, end]`, with the last day of each.
-async fn stored_returns(
-    st: &AppState,
+/// A submitted disclosure must not repeat a correction carried by a later return, even a draft.
+pub(crate) async fn ensure_uncorrected(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    disclosure: &crate::disclosures::Stored,
+) -> AppResult<()> {
+    let start = disclosure.period_start;
+    for (_, data) in
+        stored_returns(tx, ctx, &disclosure.kind, start.next_day().expect("period start"), Date::MAX).await?
+    {
+        if data.corrections.iter().any(|c| {
+            v::parse_date(&c.period) == Some(start) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id)
+        }) || data.ct_errors.iter().any(|c| v::parse_date(&c.period) == Some(start))
+        {
+            return Err(AppError::conflict("already_corrected", "A later return already includes this correction"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns wholly in the range, with the last day of each.
+async fn stored_returns<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
     ctx: &CompanyCtx,
     kind: &str,
     start: Date,
@@ -868,7 +899,7 @@ async fn stored_returns(
     .bind(start)
     .bind(end)
     .bind(kind)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     let mut out = Vec::new();
     for r in rows {
@@ -1225,16 +1256,7 @@ fn vat_figures(
     }
     // Issued without the buyer's declarations or a verified registration (warned only, or before the check existed):
     // the supply is standard rated, its VAT due in box 1 (VATP047).
-    check(
-        &mut checks,
-        "domestic_reverse_charge_conditions",
-        "error",
-        inp.invoices
-            .iter()
-            .filter(|s| !invoices::rc_unmet(&s.doc, tax_date(s)).is_empty())
-            .map(|s| s.id.to_string())
-            .collect(),
-    );
+    check(&mut checks, "domestic_reverse_charge_conditions", "error", inp.rc_unmet.clone());
     check(&mut checks, "bad_debt_candidates", "info", inp.bad_debt_candidates.iter().map(Uuid::to_string).collect());
     // Exports whose goods were not shown to have left by their deadline: taxed at 5% as a supply in the State
     // (Executive Regulation Art. 30(9)), unless a debit note charges it already.
@@ -2629,9 +2651,10 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 /// profile's voluntary start, else the day its phase becomes mandatory (MD 244/2025 Art. 5 as amended by MD 66/2026:
 /// Revenue of AED 50M or more in the most recent Accounting Period 1 Jan 2027, less 1 Jul 2027, a Government Entity
 /// 1 Oct 2027). `Date::MAX` for a company not subject to it (only consumers as customers, Art. 5(2)).
-pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx) -> AppResult<Date> {
-    match crate::mandate::scope(st, ctx).await {
-        Ok((_, s)) => Ok(s.live_from.unwrap_or(Date::MAX)),
+pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx, start: Date, end: Date) -> AppResult<Date> {
+    let profile = crate::mandate::load(st, ctx).await?;
+    match crate::mandate::live_for(st, ctx, &profile, start, end).await {
+        Ok(live) => Ok(live),
         // The phase reads the whole books: a record that cannot be read must not stop a VAT return (which lists it,
         // `expense_unreadable`). Assume the earliest phase meanwhile: e-invoicing checks warn rather than go silent.
         Err(e) => {
@@ -3150,21 +3173,12 @@ async fn update(
     if corrections.len() > 50 {
         e.add("corrections", "too_long");
     }
-    // Boxes a submitted voluntary disclosure corrected already (B095): not again in a later return.
-    let disclosed = if corrections.is_empty() && req.ct_errors.as_ref().is_none_or(Vec::is_empty) {
-        Vec::new()
-    } else {
-        crate::disclosures::disclosed_boxes(&st, &ctx, &kind).await?
-    };
     let boxes: &[&str] = if kind == "excise" { &EXCISE_CORRECTION_BOXES } else { &CORRECTION_BOXES };
     for (i, c) in corrections.iter().enumerate() {
         let field = |name: &str| format!("corrections.{i}.{name}");
         match v::parse_date(&c.period) {
             None => e.add(field("period"), "invalid_date"),
             Some(d) if d >= f.period.start => e.add(field("period"), "out_of_range"), // an earlier return only
-            Some(d) if disclosed.iter().any(|(p, b)| *p == d && *b == c.box_id) => {
-                e.add(field("box"), "already_disclosed")
-            }
             Some(_) => {}
         }
         if !boxes.contains(&c.box_id.as_str()) {
@@ -3230,7 +3244,6 @@ async fn update(
             (Some(d), Some(cal)) if d >= f.period.start || ct_period(cal, d).start != d => {
                 e.add(field("period"), "out_of_range")
             }
-            (Some(d), _) if disclosed.iter().any(|(p, _)| *p == d) => e.add(field("period"), "already_disclosed"),
             _ => {}
         }
         e.decimal(&field("increase"), x.increase, Decimal::new(1, 2), max, 2);
@@ -3263,7 +3276,25 @@ async fn update(
     if let Some(ct) = req.ct {
         f.data.ct = ct;
     }
-    save(&st, &ctx, &f).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Disclosure submission takes the exclusive company lock and checks the reverse direction.
+    if !f.data.corrections.is_empty() || !f.data.ct_errors.is_empty() {
+        let disclosed = crate::disclosures::disclosed_boxes(&mut tx, &ctx, &kind).await?;
+        let mut errors = Errors::default();
+        for (i, c) in f.data.corrections.iter().enumerate() {
+            if disclosed.iter().any(|(p, b)| Some(*p) == v::parse_date(&c.period) && *b == c.box_id) {
+                errors.add(format!("corrections.{i}.box"), "already_disclosed");
+            }
+        }
+        for (i, c) in f.data.ct_errors.iter().enumerate() {
+            if disclosed.iter().any(|(p, _)| Some(*p) == v::parse_date(&c.period)) {
+                errors.add(format!("ct_errors.{i}.period"), "already_disclosed");
+            }
+        }
+        errors.finish()?;
+    }
+    save_in(&mut tx, &ctx, &f).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "filing.updated", json!({ "kind": kind, "period_start": start })).await;
     Ok(Json(render(&st, &ctx, &f).await?))
 }

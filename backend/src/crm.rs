@@ -1200,6 +1200,8 @@ async fn notifications(
             list.extend(crate::payroll::notices(&st, &ctx).await?);
             // Loans maturing, letters of credit and guarantees expiring (bank facilities).
             list.extend(crate::facilities::notices(&st, &ctx).await?);
+            // Supplier checks ending within 30 days (FTA Decision 13/2026 Art. 5(1)).
+            list.extend(crate::verification::notices(&st, &ctx).await?);
         }
         body["notices"] = notices;
         let inventory = staff && ctx.reaches(Area::Inventory, false);

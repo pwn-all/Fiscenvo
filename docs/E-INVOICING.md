@@ -77,7 +77,9 @@ key). It decides when the checks, deadlines and notices of this page start:
   date.* A company whose books here do not hold that year (it moved here later) enters the Revenue from its
   financial statements, the year end and the source (audited statements, other documents the FTA accepts).
   The figure from the books is shown only to members with the accounting area; the phase and dates to everyone
-  who opens the page.
+  who opens the page. VAT checks need Revenue only for periods overlapping January through June 2027
+  (MD 244/2025 Art. 5 as amended by MD 66/2026). Entered Revenue takes precedence. Otherwise checks
+  reuse the books figure for up to ten minutes. Opening the phase profile refreshes it.
 - **Voluntary adoption or the Pilot Programme** from a date (1 July 2026 or later): checks and deadlines
   start then, penalties only from the mandatory date.
 - **Getting ready**: the day the ASP was appointed (the reminder to appoint one stops), the day of
@@ -868,8 +870,15 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
   automation run asks again, more rarely as the document ages (a quarter of its age, from 10 minutes up to 12
   hours), for 30 days after the provider took it. An answer that says nothing new writes nothing: no new
   version, no amendment. Documents submitted before this release are checked once they are refreshed or changed.
-  Providers' webhooks are not taken in: without the company key they could only be read at the next automation
-  run, which asks the provider anyway (and A-Cube sends no event for tax reporting).
+  Providers' webhooks are not taken in: these checks are the source of status. A-Cube's UAE event destinations
+  authenticate with a shared token only ([Securing webhooks](https://docs.acubeapi.com/documentation/gov-ae/webhooks/security);
+  its Ed25519 [HTTP signatures](https://docs.acubeapi.com/documentation/common/http-signature) are not documented for
+  the UAE service), and tax reporting sends no event. Flick signs its UAE webhooks (`X-Flick-Signature`, an
+  HMAC-SHA256 of the body under a secret shown once; delivered at least once, the event `id` deduplicates:
+  [API reference](https://developer.flick.network/api-references/regional/uae/reference), *Webhooks*). Either way the
+  server holds no company key: an event could reach the sealed invoice only at the next automation run, which asks
+  the provider anyway. Applying it at once would need a background grant like the Stripe pay page's, which is the
+  owner's decision and is not built.
 - **Several at once.** Invoices → filter *E-invoices to send* → **Send n e-invoices** (`POST
   /einvoices/submit`): not sent yet, queued, or validated only in a sandbox or test service.
 - **Alerts.** A refusal (*rejected*, *failed*) in the live environment emails the owners and admins
