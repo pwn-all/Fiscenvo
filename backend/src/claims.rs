@@ -1046,9 +1046,10 @@ async fn settle(
             let eid: Uuid = e.get("id");
             let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", eid, e.get::<Vec<u8>, _>("data").as_slice())?;
             data.paid_at = paid.map(|p| p.date.clone());
+            let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", eid, &data).await?;
             sqlx::query("UPDATE expenses SET data = $2, updated_at = now() WHERE id = $1")
                 .bind(eid)
-                .bind(seal_doc(&ctx.dek, "expenses", eid, &data))
+                .bind(sealed)
                 .execute(&mut *conn)
                 .await?;
         }

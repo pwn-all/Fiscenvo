@@ -100,6 +100,24 @@ not hold it.
 Any member linked to an employee record (any role) clocks in and out and sees only their own time: the
 `attendance/me` routes find the record from the member, never from the request (`employees.user_id`).
 
+**Members for a time, and auditors** (B161; FTA Requirements Document 3.1: auditors retrieve the records; 3.2.1 and
+3.2.3: documentation and audit trails for internal and government auditors). An invitation may carry an end date
+(`valid_until`, the last UAE day; up to five years ahead), copied to the membership. The first request after it
+finds the membership ended (`403 membership_expired`) and ends it as a revocation does: the membership row, the
+member's tokens' grants to the company and their employee link go, and hourly housekeeping does the same for
+memberships no request touched (`team::expire`, audited as `member.expired`). The server holds no company key, so
+the key rotates at the next owner's or admin's visit (`companies.rotate_requested`, `POST /automation/run` answers
+`{rotated: true}`), as after a replaced server key. An **auditor** is an accountant invited with `auditor: true`
+(an end date is required): every area their role reaches is capped at view whatever is stored for them
+(`access::read_only`, so no tool of the assistant, MCP or a plugin writes either), every request that writes is
+refused before its handler (`403 auditor_read_only`; the read-only POSTs `access::reads_only` lists, such as
+checking a return file, pass), they read the audit trail, its export, the amendments and the integrity check
+without the admin role (`CompanyCtx::require_audit_reader`), and each read is in the company's audit log
+(`auditor.read` with the path; the app's own polling of badge counts, the bell, plugin widgets and the company's
+name is left out). Payroll and HR stay closed, as for every accountant, unless an owner grants payroll totals. A
+new role makes an auditor an ordinary member of that role; making a member owner clears their end date, so a company
+never loses its last owner to a date.
+
 **How the employee role is enforced.** The employee restriction is **access control on the server,
 not cryptography**.
 
@@ -250,6 +268,22 @@ A session must pass **all** of these checks on every request:
    network (`SESSION_IP_BINDING`: `strict` = same IP, `subnet` = same /24 or /48, `off`) recorded at login.
 5. **Lifetime:** absolute TTL (`SESSION_TTL_HOURS`, default 12) and idle timeout
    (`SESSION_IDLE_MINUTES`, default 60).
+6. **Device-bound sessions** (B163; W3C Device Bound Session Credentials, Chrome 146 on Windows first): the
+   response that makes a session full (a sign-in with a second factor, a passkey sign-in, a first factor
+   enrolled) carries `Secure-Session-Registration: (ES256);path="/api/auth/dbsc/register";challenge=…;
+   authorization=…`. A browser that supports it registers a key kept in the device's TPM with a `dbsc+jwt` proof
+   (ES256, the public key as `jwk`, `jti` = the challenge, the single-use authorization token of the same header;
+   the user agent and network must match the session's binding; one registration per session). From then on every
+   request of that session also needs the bound cookie `__Host-einv_bound` (`Path=/; Secure; HttpOnly;
+   SameSite=Strict; Max-Age=600`), else `401 dbsc_refresh_required`. The browser renews it at
+   `/api/auth/dbsc/refresh`: `403` with `Secure-Session-Challenge` first, then a proof of that challenge signed with
+   the registered key (no `jwk`) for a new cookie; the previous value keeps working for 60 s, for requests already
+   on their way. Challenges are single use and live 5 minutes (`dbsc_challenges`, purged hourly), refreshes are
+   rate-limited per session, a proof from another key revokes the session like a bad signature
+   (`session.revoked_suspicious`, reason `dbsc`), and a session that signed out answers `{continue: false}`. The
+   bound cookie is an extra credential beside `__Host-einv_sid`, which alone carries the session key the server
+   never stores. Malware that copies the browser profile takes both cookies but not the TPM key. Browsers without
+   DBSC, and local http mode, work as before.
 
 A binding mismatch or an invalid signature **revokes the session immediately** and writes an audit
 event, so a thief also locks themselves out. A request without any device headers (for example an
@@ -325,11 +359,15 @@ data or keys.
   current password is proven, and the user's X25519 secret and TOTP secret are re-encrypted under the new
   KEK, so company keys sealed to the user stay readable; other sessions end, and the flag clears in the
   same `UPDATE`. A reset or a recovery clears it as well (the user chose a new password).
-- **Length and guessability** (NIST SP 800-63B §3.1.1.2: a minimum length, no composition rules, a
+- **Length and guessability** (NIST SP 800-63B rev. 4 §3.1.1.2: a minimum length, no composition rules, a
   blocklist instead): 12 to 256 characters, and not `too_common`: fewer than five different characters,
-  part of a keyboard, alphabet or digit sequence, one of the most used base words (`password`,
-  `qwerty`, `welcome`, …, and the product's name) with only digits or symbols around it, letters
-  written as digits included ("P@ssw0rd2026!"), or containing the name part of the account's email.
+  part of a keyboard, alphabet or digit sequence, a password of the breach corpus (B160: the 100,000 passwords
+  the UK NCSC found most often in the Have I Been Pwned data, as a sorted list of 32,000 entries the check can
+  match in `backend/assets/passwords/`, about 270 KB in the program, checked offline by binary search), one of the
+  most used base words or a breached word of four letters or more (`password`, `qwerty`, `welcome`, `summer`,
+  `emirates`, …, and the product's name) with only digits or symbols around it, letters written as digits
+  included ("P@ssw0rd2026!", "Summer2024!!"), or containing the name part of the account's email. The same rules
+  apply to the password of a full backup's zip parts.
   Checked on registration, change, reset and recovery (`auth::password_rules`, unit tested); the web
   app shows a strength meter as a hint.
 - **History.** A new password may not be the current one or one of the four before it
@@ -353,6 +391,16 @@ data or keys.
 - **Uploads:** logos are limited to 512 KiB, the type is sniffed from magic bytes (PNG/JPEG/WebP only;
   SVG is refused), and they are encrypted like any other data. The client re-encodes images through a
   canvas, which also strips metadata.
+- **Files from outside: malware scan** (B164). When the operator sets `CLAMD_URL` (a ClamAV daemon,
+  `tcp://host:3310` or `unix:/run/clamav/clamd.ctl`), every file that arrives from outside is scanned before
+  anything of it is stored (`files::scan`, the clamd `INSTREAM` command): CVs of the careers form and those HR
+  adds, invoices from supplier portals, employees' own documents, attachments of the mailbox for bills, and files
+  sent through request links (encrypted in the sender's browser, so scanned when a member's visit opens them). A
+  hit refuses the file (`422 …: malware`, the mailbox's `refused: ["malware"]`, an upload link's
+  `file.request_upload_refused`) and logs the signature's name only. A scanner that does not answer within 30 s
+  refuses uploads (`503 scanner_unavailable`) unless `CLAMD_FAIL_OPEN=true` takes them unscanned (logged). It is
+  the hosting's service, so it is set by the operator, not in a company's Settings: a company admin could otherwise
+  point the server at internal hosts. The active-content check of PDFs stays on either way.
 - **Resource limits on what others send.** An MCP request carries at most 20 JSON-RPC messages. A
   response from an endpoint an admin configured is read up to a cap (an e-invoicing provider 1 MiB, the
   bank bridge 16 MiB); one IMAP command of the outreach mailbox collects at most 8 MiB, and UIDs above
@@ -372,7 +420,25 @@ data or keys.
 - **The service worker never caches `/api`**: no business data is persisted in the browser.
 - **Audit log:** logins, failed logins, suspicious-session revocations, company/profile changes,
   invitations, joins, revocations, re-grants, key rotations, recovery, issued documents, payments and
-  e-invoice submissions. Each entry records the actor, IP and time; owners and admins can read it.
+  e-invoice submissions. Each entry records the actor, IP and time; owners, admins and auditors can read it.
+- **Integrity chain** (B159; FTA Requirements Document 3.2.4 minimum requirements 4 and 7, 3.2.3; checklist 2.26).
+  A company's audit log entries, and every write of its posted documents (issued invoices and credit notes,
+  journals, purchases, filed returns: `posting_chain`, an entry with the SHA-256 of the record's plaintext exactly
+  as sealed, written by the application in the transaction of the write), are linked when their transaction
+  commits: `hash = SHA-256(previous hash ‖ the entry's columns)`, under a per-company advisory lock taken by a
+  deferred trigger (migration 0210), so the lock is the last one a transaction takes and concurrent writers make
+  one chain in commit order. `GET /integrity` (owners, admins, auditors) recomputes every link and every hash
+  from the rows, opens every posted record with the company key and compares it with its last entry, and names
+  the first break: an entry deleted (`missing`), edited (`edited`) or linked elsewhere (`relinked`), a record
+  deleted, changed or put back from an older copy (`missing`, `changed`, `unreadable` after a key rotation). Key
+  rotation re-encrypts the same plaintext, so it keeps matching; draft invoices are not records of the chain, every
+  version of a purchase is, and one purged from the trash (it never reached the books) leaves an entry without
+  content saying so. Whoever can write the database could delete the latest entries of a chain or rebuild it from
+  scratch, which the chain alone cannot show: its heads therefore go out with every sealed return file
+  (`integrity` in the JSON, rows in CSV, notes in XLSX, `<Integrity>` in XML), the FAF summary and the backup
+  manifest, and the check finds a head again (`?audit=<seq>:<hash>&postings=<seq>:<hash>`). The chains start
+  with migration 0210 (earlier rows stay unlinked); records brought in by an import or a restore join when they
+  are next written.
 - **Amendment history:** the audit log names records only, so each change to a recorded entry or to tax
   master data also keeps the previous and the new version in `revisions`, sealed with the company key
   like the record itself and re-encrypted on key rotation; the user, time and record id are plaintext,
@@ -825,6 +891,7 @@ its default), and a failure prints the input and reproduces from the fixed seed.
 | Files we write from stored text: ISO 20022 pain.001 (well-formed, every name round-trips, one transfer per account), bank CSV, XLSX | `fuzz_pain001`, `fuzz_xlsx_writer` | 1,500 / 500 |
 | Outreach replies (MIME) and the IMAP client against a hostile server | `fuzz_outreach_mail`, `fuzz_outreach_imap` | 2,000 / 1,500 |
 | Central bank exchange-rate pages (CBUAE, ECB) | `fuzz_fx_feeds` | 3,000 |
+| Device-bound session proofs (`dbsc+jwt`), and return files and `.seal` texts checked by the server and offline | `fuzz_dbsc_proofs`, `fuzz_return_file_seals` | 3,000 / 2,000 |
 | Import endpoints with hostile JSON (bank preview, payroll register, marketplace preview, CRM dry run, Tally upload, inbound upload): only `2xx`/`4xx` | `fuzz_api_imports` (`backend/tests/fuzz_api.rs`, needs `DATABASE_URL_TEST`) | 60 per endpoint |
 | Web: CSV, XLSX and zip reading (zip bombs capped at 64 MB, encrypted entries skipped), XML attacks, HTML-as-xls tables, CRM files, receipt OCR text, import value normalisers, `safeUrl` | `fuzz_csv_parser`, `fuzz_xlsx_reader`, `fuzz_zip_archive_tricks`, `fuzz_xml_attacks`, `fuzz_html_table_reader`, `fuzz_crm_read_file`, `fuzz_receipt_parser`, `fuzz_import_values`, `fuzz_safe_url` (`web/src/lib/selfcheck.test.ts`) | 300 to 5,000 |
 
@@ -858,7 +925,10 @@ What the tests established and the code now enforces:
   child and not the server. At most two children run at once: a request with a PDF from outside to check waits
   for its turn before any blocking work starts (so waiting never holds a thread of the blocking pool), at most
   30 s, then gets `409 busy`; one with only images or our own PDFs does not wait. Our own
-  invoices in a bundle skip both checks. On Windows (the desktop build) only the timeout applies.
+  invoices in a bundle skip both checks. On Windows (the desktop build) the child puts itself in a Job Object
+  of its own with the same limits (1 GiB of memory for the process, 20 s of user CPU time;
+  `pdf::windows_limits`): an allocation past the cap fails and ends the child, never the server, and a child
+  that cannot set the job up refuses the file without reading it (B165).
 - **XML attribute cap.** The count of attributes per element skips comments, CDATA and processing
   instructions, so a quote in one (`<!-- Seller's copy -->`) cannot hide an attribute flood from it.
 - **Amounts at the edge of `Decimal`.** Bank statements and Tally exports read amounts beyond 10^13 as
@@ -890,5 +960,6 @@ own decompression).
 
 - Metadata listed under [Non-goals](#non-goals-read-this-before-deploying) is plaintext in the
   database; protect it with disk encryption of the database volume and backups.
-- Device Bound Session Credentials (DBSC) can replace the custom request signatures once broadly supported.
+- Device Bound Session Credentials (DBSC) are used where the browser supports them (Chrome on Windows first);
+  the custom request signatures stay for every browser.
 - A self-hosted operator can modify the server. Choose an operator you trust, or host it yourself.

@@ -53,12 +53,36 @@ Tax pack (JSON, CSV, and the transfer pricing schedule as CSV, XLSX or PDF):
 | XML | the last element, `<Signature>` | the document without that element, which holds the seal only (no attribute or child) |
 | PDF | a last comment line after `%%EOF`, `%fiscenvo-seal …` | every byte before that line; nothing may follow it (an update appended to a PDF is a change) |
 
-The seal is `hmac-sha256:<key id>:<hex>`: an HMAC-SHA256 of the content (with the domain
-`fiscenvo/vat-return/v1` and the format) under a key only the server holds. The key is made at the first
-export and kept in the server's database (`server_keys`, migration 0091): it is never sent to a browser and
-is not in company backups. Whoever can write to that database can change the filed figures themselves, so
-the key adds no new party to trust; on a self-hosted or local install the operator holds it. The key id
-tells a file of another server apart from a changed one.
+The seal is `hmac-sha256:<key id>:<hex>;ed25519:<public key id>:<signature>`. The first part is an HMAC-SHA256 of
+the content (with the domain `fiscenvo/vat-return/v1` and the format) under a key only the server holds. The key is
+made at the first export and kept in the server's database (`server_keys`, migration 0091): it is never sent to a
+browser and is not in company backups. Whoever can write to that database can change the filed figures themselves,
+so the key adds no new party to trust; on a self-hosted or local install the operator holds it. The key id tells a
+file of another server apart from a changed one.
+
+The second part (B162) is an **Ed25519 signature** of the same content under this installation's own key
+(`server_keys.seal_ed25519`, made at the first export like the HMAC key), whose public half anyone may have:
+*Settings → Preferences → Signing key for return files* and the public `GET /api/seal-key` (`{algorithm, key_id,
+public_key}`, base64). With it a file is checked **offline**, without access to the server, by the program itself:
+
+```sh
+fiscenvo verify-seal --key <public key> VAT201-2026-10-01-2026-12-31.xlsx
+fiscenvo verify-seal --key <public key> 100123456700003_FAF_2026-10-01_2026-12-31.csv 100123456700003_FAF_2026-10-01_2026-12-31.csv.seal
+```
+
+It prints `{format, status, key_id}` (`status` as the check below says it) and exits 0 only for an unchanged file.
+Every format above, the audit trail and amendments exports and an FTA Audit File with its `.seal` verify this way.
+What a signature proves depends on whose key it is: a file signed by the vendor's hosted service, whose public key
+the vendor publishes, comes from that service unchanged; a file of a self-hosted install proves only that nothing
+changed since it was exported there (its operator holds the key, and a modified build signs as well). Files sealed
+before the signature existed (the HMAC alone) still check on their server and read as unsigned offline.
+
+Every return file also carries the heads of the company's **integrity chains** at the time it was made
+([SECURITY-MODEL.md](SECURITY-MODEL.md#other-controls) "Integrity chain"): `integrity` in the JSON (`{audit,
+postings}`, each `{seq, hash}`), the rows `audit_chain` and `postings_chain` (`<seq>:<hash>`) in the CSV, lines of the
+XLSX header, `<Integrity><Chain name="…">` in the XML and notes of the Excise tables. *Team → Integrity of the
+records → Check against a file* (or `GET /integrity?audit=…&postings=…`) finds them again: a chain rebuilt after
+the file was made no longer holds them.
 
 **Check a return file.** *Tax → Check a return file* (`POST /filings/check-file`) reads any of these files and
 answers *unchanged* (exactly as this server exported it), *changed* (a figure, the TRN, the period or the
@@ -917,7 +941,20 @@ stateDiagram-v2
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,
-  and does not run on a filed return.
+  and does not run on a filed return. A large period is sampled (B168): at most 300 sales documents and 300
+  purchases, those the automatic checks flagged first whatever their amount, then the largest by net amount. The
+  review states its **coverage** (`ai_review.coverage`: per kind `total`, `reviewed`, `flagged`, `left_out` and
+  the net value left out), the model is told it sees a sample, and the return page says "The AI saw 300 of 812
+  purchases…". The return's figures, its checks and the export always use every document.
+- **A filing plugin's answer is confirmed, never applied on its own** (B167). Opening a return submitted through a
+  filing plugin asks the plugin (`filing_status`) and shows its answer (`integrator_answer: {status, reference,
+  message}`) without writing anything: a plugin's `filed` (at *Submit* too) leaves the return `submitted` until an
+  owner or admin confirms it with *Confirm filed*, which is *Mark as filed* with the plugin's reference filled in,
+  with its checks (`409 changed_since_approval` when the books changed after approval). The submission keeps the
+  SHA-256 of the approved figures it sent next to the plugin's reference (`filing.figures_sha256`), and the
+  confirmation refuses `409 filing_changed` when the approved figures are no longer those. A `rejected` answer is
+  shown too: reopen the return to correct it. An HTTP integrator's answer, from the bridge the admin set up, is
+  applied as before.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
   ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a [voluntary
   disclosure](#voluntary-disclosures) prepared here. Filed returns cannot be reopened.

@@ -177,14 +177,32 @@ impl Scope {
 /// refused to a restricted member (a test checks that every company route in the source is listed).
 pub fn route_allowed(limits: &Limits, method: &Method, path: &str) -> bool {
     let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
-    let write = !matches!(*method, Method::GET | Method::HEAD) && !read_post(tail);
+    let write = !reads_only(method, path);
     limits.is_empty() || route_scope(write, tail).is_some_and(|s| s.allows(limits, write))
 }
 
+/// Whether a company request only reads: a GET or HEAD, or a POST that reads (`read_post`).
+pub fn reads_only(method: &Method, path: &str) -> bool {
+    let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
+    matches!(*method, Method::GET | Method::HEAD) || read_post(tail)
+}
+
 /// POSTs that only read: a view of the route's areas is enough. The prefix `custom-reports` is not one of
-/// them (saving a report is a write), nor the justification's AI draft (it calls the AI provider).
+/// them (saving a report is a write), nor the justification's AI draft (it calls the AI provider). Checking a return
+/// file stores nothing.
 fn read_post(tail: &str) -> bool {
-    matches!(tail, "custom-reports/preview" | "justification" | "justification/pdf" | "justification/zip")
+    matches!(
+        tail,
+        "custom-reports/preview" | "justification" | "justification/pdf" | "justification/zip" | "filings/check-file"
+    )
+}
+
+/// An auditor's access (B161): a view at most of every area, whatever is stored for them.
+pub fn read_only(limits: &mut Limits) {
+    for a in Area::ALL {
+        let l = level(limits, a).min(Level::View);
+        limits.insert(a, l);
+    }
 }
 
 /// The scope of a company route; `tail` is the path after `/api/companies/{cid}/`.
@@ -231,7 +249,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["custom-reports" | "report-packs", ..] => Some(Scope::In(Reports, &Area::ALL)),
         ["dashboard"] => Some(Scope::In(Reports, &[Sales, Purchases])),
         ["faf", ..] => Some(Scope::In(Tax, &[Sales, Purchases, Accounting])),
-        ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key", ..] => one(Team),
+        // The integrity check walks the audit log and the posting chain; it shows identifiers, never records (B159).
+        ["members" | "invitations" | "audit" | "rotate-key" | "recovery-key" | "integrity", ..] => one(Team),
         ["customers", _, "timeline"] => Some(Scope::In(Crm, &[Sales])),
         ["items", _, "movements"] => Some(Scope::In(Inventory, &[Sales])),
         // A project shows its invoices, expenses and the profit figures made of them; billing it can add

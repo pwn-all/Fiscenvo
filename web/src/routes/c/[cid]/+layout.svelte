@@ -441,7 +441,8 @@
 		{/if}
 	</main>
 
-	{#if status === 'ready' && !isEmployee() && !cashier}{#key cid}<Assistant {cid} />{/key}{/if}
+	<!-- An auditor changes nothing, so starts no chat either (B161). -->
+	{#if status === 'ready' && !isEmployee() && !cashier && !app.company?.auditor}{#key cid}<Assistant {cid} />{/key}{/if}
 
 	<nav class="tabbar no-print" aria-label={t('nav.menu')}>
 		{#each tabs as item (item.href)}

@@ -4700,9 +4700,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({}));
     }
     // One run per company at a time, across tabs and instances: a line is never matched twice.
-    let Some(_lock) = crate::try_lock(&st.db, &format!("automate:bank:{}", ctx.id)).await? else {
-        return Ok(json!({ "skipped": "busy" }));
-    };
+    let key = format!("automate:bank:{}", ctx.id);
+    crate::with_lease(&st.db, &key, automate_held(st, ctx)).await?.unwrap_or_else(|| Ok(json!({ "skipped": "busy" })))
+}
+
+async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut open = load_txs(st, ctx, None, Some("unmatched")).await?;
     let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
     if open.is_empty() {

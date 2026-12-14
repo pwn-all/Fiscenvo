@@ -14,7 +14,7 @@ use std::io::Cursor;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::patch, routing::post};
 use ciborium::Value as Cbor;
 use p256::ecdsa::signature::Verifier;
@@ -349,11 +349,7 @@ struct RegisterIn {
     prf: Option<String>,
 }
 
-async fn register(
-    State(st): State<AppState>,
-    auth: Auth,
-    Input(req): Input<RegisterIn>,
-) -> AppResult<(StatusCode, Json<Value>)> {
+async fn register(State(st): State<AppState>, auth: Auth, Input(req): Input<RegisterIn>) -> AppResult<Response> {
     st.guard.hit(&format!("passkey-register:{}", auth.user_id), 10, 3600).await?;
     let mut e = Errors::default();
     let name = req.name.trim();
@@ -429,8 +425,9 @@ async fn register(
     tx.commit().await?;
     audit(&st.db, None, Some(auth.user_id), "user.passkey_added", json!({ "passkey_id": id, "name": name }), &auth.ip)
         .await;
-    crate::auth::enrolled_factor(&st, &auth).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": id, "name": name }))))
+    let registration = crate::auth::enrolled_factor(&st, &auth).await?;
+    let res = (StatusCode::CREATED, Json(json!({ "id": id, "name": name }))).into_response();
+    Ok(crate::auth::with_registration(res, registration))
 }
 
 pub async fn count(st: &AppState, user: Uuid) -> AppResult<i64> {

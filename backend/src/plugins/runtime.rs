@@ -298,10 +298,19 @@ pub async fn call(
     trigger: Trigger,
     lease: Option<crate::Lease>,
 ) -> AppResult<Outcome> {
-    if !install.runnable(st) {
-        return Err(AppError::conflict("plugin_disabled", "This plugin is switched off"));
-    }
-    let c = compiled(st, &install.hash).await?;
+    let ready = match install.runnable(st) {
+        true => compiled(st, &install.hash).await,
+        false => Err(AppError::conflict("plugin_disabled", "This plugin is switched off")),
+    };
+    let c = match ready {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(lease) = lease {
+                lease.release().await;
+            }
+            return Err(e);
+        }
+    };
     let host = Arc::new(Host {
         st: st.clone(),
         ctx: ctx.clone(),

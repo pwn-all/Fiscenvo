@@ -75,6 +75,7 @@ their purpose:
 | `LOG_FORMAT`, `RUST_LOG` | Process logging. |
 | `FTA_VENDOR_REGISTRATION`, `FTA_VENDOR_NAME` | The number the FTA gives the software vendor at certification and the vendor's company name, written into every VAT return file ([TAX-FILING.md](TAX-FILING.md#return-files)); the vendor's, the same for every company. Empty until certification. |
 | `SMTP_URL`, `MAIL_FROM` | The instance mailer for sign-in, verification and security mail; companies already set their own server in Settings → Email. |
+| `CLAMD_URL`, `CLAMD_FAIL_OPEN` | The hosting's malware scanner (a ClamAV daemon, `tcp://host:3310` or `unix:/run/clamav/clamd.ctl`) for every file from outside, and whether files are taken unscanned while it does not answer (default: refused, `503 scanner_unavailable`); a company-set address would let any admin point the server at internal hosts ([SECURITY-MODEL.md](SECURITY-MODEL.md#other-controls)). |
 
 ## First setup
 

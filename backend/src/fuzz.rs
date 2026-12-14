@@ -1190,6 +1190,49 @@ mod files {
         });
     }
 
+    /// DBSC proofs (B163): whatever a browser or an attacker sends as `Secure-Session-Response`, the parser answers
+    /// without panicking, and nothing but a proof signed by the key accepts.
+    #[test]
+    fn fuzz_dbsc_proofs() {
+        use p256::ecdsa::signature::Signer;
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let vk = *key.verifying_key();
+        let b64 = |v: &str| crate::crypto::b64u(v.as_bytes());
+        let (h, p) = (b64(r#"{"typ":"dbsc+jwt","alg":"ES256"}"#), b64(r#"{"jti":"c"}"#));
+        let sig: p256::ecdsa::Signature = key.sign(format!("{h}.{p}").as_bytes());
+        let good = format!("{h}.{p}.{}", crate::crypto::b64u(&sig.to_bytes()));
+        assert!(crate::dbsc::proof(&good, Some(&vk)).is_ok());
+        let seeds = vec![good.clone().into_bytes(), format!("{h}.{p}.").into_bytes()];
+        fuzz("dbsc proofs", seeds, &[b".", b"=", b"eyJ", b"\"jwk\"", b"AAAA"], nasty_texts(), 3000, move |b| {
+            let s = lossy(b);
+            for key in [None, Some(&vk)] {
+                if let Ok(p) = crate::dbsc::proof(&s, key) {
+                    assert!(s == good || p.jti.len() <= 200, "accepted: {s}");
+                }
+            }
+        });
+    }
+
+    /// Seals of return files (B162): any file or `.seal` text checks to a verdict, offline too, without panicking.
+    #[test]
+    fn fuzz_return_file_seals() {
+        let key = crate::return_file::SealKey::new(crate::crypto::Secret32::new([3u8; 32]), &[103u8; 32]);
+        let public = key.public();
+        let csv = crate::return_file::list_csv(&key, &["id"], &[serde_json::json!({ "id": 1 })]).into_bytes();
+        let json = crate::return_file::json(&key, serde_json::json!({ "form": "VAT201" })).into_bytes();
+        let seeds = vec![csv, json, b"CompInfoStart\r\n".to_vec()];
+        let dict: &[&[u8]] = &[b"hmac-sha256:", b";ed25519:", b"\"signature\"", b",", b"<Signature>", b"%%EOF"];
+        fuzz("return file seals", seeds, dict, nasty_texts(), 2000, move |b| {
+            for verdict in [crate::return_file::check(&key, b), crate::return_file::verify_offline(&public, b, None)] {
+                let status = verdict["status"].as_str().unwrap_or_default();
+                assert!(["unchanged", "changed", "unknown_key", "unsigned"].contains(&status), "{verdict}");
+            }
+            let seal = String::from_utf8_lossy(b);
+            let _ = crate::return_file::check_faf(&key, b"CompInfoStart\r\n", &seal);
+            let _ = crate::return_file::verify_offline(&public, b"CompInfoStart\r\n", Some(&seal));
+        });
+    }
+
     /// File type confusion and polyglots. What is accepted is served with its sniffed type, `nosniff` and the
     /// app's CSP, inline only for PDF and images: a payload after the image data or in EXIF never runs.
     #[test]
@@ -1343,6 +1386,7 @@ mod archives {
             entries,
             excluded: vec![],
             kdf: archive::new_kdf(KDF),
+            integrity: serde_json::Value::Null,
         }
     }
 

@@ -1250,6 +1250,11 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
         crate::revisions::track(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
+        // An issued document is posted: each version of it goes into the posting chain (B159).
+        let sealed = match s.issued() {
+            true => crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?,
+            false => seal_doc(&ctx.dek, "invoices", s.id, &s.doc),
+        };
         // greatest(…): the revision always moves, even if the clock repeats a value. The e-invoice status and its
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
@@ -1259,7 +1264,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         )
         .bind(s.id)
         .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
+        .bind(sealed)
         .bind(s.updated_at)
         .bind(s.issued().then_some(&s.doc.einvoice.status))
         .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
@@ -2415,6 +2420,7 @@ pub async fn issue_with(
         _ => None,
     };
     s.doc.expense_id = booked.as_ref().map(|e| e.id);
+    let sealed = crate::chain::seal(&mut tx, ctx, "invoices", id, &s.doc).await?;
     // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten, and a
     // draft moved to the trash meanwhile (which keeps `updated_at`) is not issued out of sight of every list.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
@@ -2426,7 +2432,7 @@ pub async fn issue_with(
     .bind(id)
     .bind(ctx.id)
     .bind(&number)
-    .bind(seal_doc(&ctx.dek, "invoices", id, &s.doc))
+    .bind(sealed)
     .bind(s.updated_at)
     .bind(&s.doc.einvoice.status)
     .bind(due_unsent(&s.doc))
@@ -2738,6 +2744,7 @@ pub async fn received_sale(
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, number, data, einvoice_status) \
          VALUES ($1, $2, $3, 'issued', $4, $5, $6) RETURNING created_at, updated_at",
@@ -2746,7 +2753,7 @@ pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &
     .bind(ctx.id)
     .bind(&s.kind)
     .bind(&s.number)
-    .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
+    .bind(sealed)
     .bind(&s.doc.einvoice.status)
     .fetch_one(&mut *tx)
     .await;

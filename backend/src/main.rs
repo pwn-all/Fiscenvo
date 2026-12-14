@@ -12,6 +12,11 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == fiscenvo::pdf::PROBE_ARG) {
         fiscenvo::pdf::probe_child();
     }
+    // A return file checked offline with the installation's public key (docs/TAX-FILING.md "Return files").
+    if std::env::args_os().nth(1).is_some_and(|a| a == "verify-seal") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(fiscenvo::return_file::verify_cli(&args));
+    }
     run();
 }
 

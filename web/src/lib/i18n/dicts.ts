@@ -81,6 +81,7 @@ import * as workflows from './modules/workflows.ts';
 import * as compliance from './modules/compliance.ts';
 import * as vatgroup from './modules/vatgroup.ts';
 import * as ctextras from './modules/ctextras.ts';
+import * as integrity from './modules/integrity.ts';
 
 export const en = {
 	...coreEn,
@@ -162,6 +163,7 @@ export const en = {
 	...compliance.en,
 	...vatgroup.en,
 	...ctextras.en,
+	...integrity.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -248,4 +250,5 @@ export const ar: Record<Key, string> = {
 	...compliance.ar,
 	...vatgroup.ar,
 	...ctextras.ar,
+	...integrity.ar,
 };

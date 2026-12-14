@@ -747,3 +747,125 @@ async fn iloe_and_emiratisation() {
         assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("area_restricted")));
     }
 }
+
+/// A ClamAV daemon for tests: reads one INSTREAM and answers FOUND when the file holds the EICAR test string.
+async fn fake_clamd() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = scanned.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut command = [0u8; 10];
+                s.read_exact(&mut command).await.unwrap();
+                assert_eq!(&command, b"zINSTREAM\0");
+                let mut file = Vec::new();
+                loop {
+                    let len = s.read_u32().await.unwrap() as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; len];
+                    s.read_exact(&mut chunk).await.unwrap();
+                    file.extend_from_slice(&chunk);
+                }
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let eicar = b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE";
+                let found = file.windows(eicar.len()).any(|w| w == eicar);
+                let reply: &[u8] = if found { b"stream: Eicar-Test-Signature FOUND\0" } else { b"stream: OK\0" };
+                let _ = s.write_all(reply).await;
+            });
+        }
+    });
+    (format!("tcp://{addr}"), scanned)
+}
+
+/// B164: with a scanner set up, the careers form refuses a CV carrying the EICAR test signature with a clear error and
+/// stores nothing, takes a normal PDF, and an employee's own upload is scanned the same way. A scanner that does not
+/// answer refuses uploads, unless the operator chose to take them unscanned.
+#[tokio::test]
+async fn uploads_from_outside_are_scanned_for_malware() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (clamd, scanned) = fake_clamd().await;
+    let mut cfg = test_config(url.clone());
+    cfg.clamd = Some(clamd);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("scan-{run}@people.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p = |t: &str| format!("/api/companies/{cid}/{t}");
+    let job = ceo.ok("POST", &p("recruitment/jobs"), Some(json!({ "title": "Accountant", "status": "open" }))).await;
+    let careers = ceo.ok("POST", &p("recruitment/careers"), None).await;
+    let link = careers["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let apply = format!("/api/careers/{link}/apply");
+    let form = |cv: String, who: &str| {
+        json!({ "job_id": id(&job), "name": who, "email": format!("{who}-{run}@example.ae"), "cv": cv, "cv_name": "cv.pdf",
+                "consent": true })
+    };
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM applicants WHERE company_id = $1::uuid")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let eicar = br"%X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    let mut visitor = Browser::new(&app);
+    let (status, err) = visitor.call("POST", &apply, Some(form(pdf(eicar), "mariam"))).await;
+    assert_eq!((status, field(&err, "cv").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("malware")), "{err}");
+    assert_eq!(count().await, 0, "nothing of it is stored");
+    assert_eq!(visitor.call("POST", &apply, Some(form(pdf(b"Mariam's CV"), "mariam"))).await.0, StatusCode::ACCEPTED);
+    assert_eq!(count().await, 1, "a normal PDF still saves");
+    assert_eq!(scanned.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // An employee's own document: refused the same way.
+    let email = format!("ravi-scan-{run}@people.ae");
+    let invite = ceo.ok("POST", &p("invitations"), Some(json!({ "email": email, "role": "employee" }))).await;
+    let mut ravi = Browser::new(&app);
+    ravi.register("Ravi", &email, PW).await;
+    ravi.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let uid = ceo.ok("GET", &p("members"), None).await["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Ravi")
+        .unwrap()["user_id"]
+        .clone();
+    let person = json!({ "name": "Ravi Kumar", "nationality": "IN", "joining_date": "2026-01-01", "user_id": uid });
+    ceo.ok("POST", &p("people"), Some(person)).await;
+    let doc = |file: String| json!({ "kind": "passport", "expires_on": "2030-01-01", "file": file });
+    let (status, err) = ravi.call("POST", &p("people/me/documents"), Some(doc(pdf(eicar)))).await;
+    assert_eq!((status, field(&err, "file").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("malware")), "{err}");
+    ravi.ok("POST", &p("people/me/documents"), Some(doc(pdf(b"passport")))).await;
+
+    // The scanner does not answer: refused by default, taken unscanned when the operator says so.
+    let mut down = test_config(url.clone());
+    down.clamd = Some("tcp://127.0.0.1:9".into());
+    let closed = app_with(&db, down.clone());
+    let mut v2 = Browser::new(&closed);
+    let (status, err) = v2.call("POST", &apply, Some(form(pdf(b"Omar's CV"), "omar"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("scanner_unavailable")));
+    down.clamd_fail_open = true;
+    let open = app_with(&db, down);
+    let mut v3 = Browser::new(&open);
+    assert_eq!(v3.call("POST", &apply, Some(form(pdf(b"Omar's CV"), "omar"))).await.0, StatusCode::ACCEPTED);
+}
+
+fn app_with(db: &sqlx::PgPool, cfg: fiscenvo::config::Config) -> axum::Router {
+    app(AppState::new(db.clone(), cfg))
+}

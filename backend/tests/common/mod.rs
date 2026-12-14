@@ -71,6 +71,8 @@ pub fn test_config(url: String) -> Config {
         fx: fiscenvo::fx::FxConfig { url: Some("http://127.0.0.1:9".into()), ..Default::default() },
         fta_registration: None,
         fta_vendor_name: None,
+        clamd: None,
+        clamd_fail_open: false,
     }
 }
 

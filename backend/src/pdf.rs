@@ -1488,7 +1488,6 @@ pub fn set_probe_program(path: impl Into<std::path::PathBuf>) {
 /// program again, with `PROBE_ARG`) under limits: a file that overflows the stack (a cyclic or very deep page
 /// tree), fills the memory or loops stops the child instead of the server. Parsing is deterministic and the
 /// child's stack the smaller, so what passes there passes here. A failure, a signal or the timeout refuses.
-// shortcut: on Windows only the timeout applies (no rlimit); add a Job Object if the desktop build needs a cap.
 fn probe(pdf: &[u8], _slot: &ProbeSlot) -> bool {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
@@ -1526,9 +1525,15 @@ fn probe(pdf: &[u8], _slot: &ProbeSlot) -> bool {
 pub fn probe_child() -> ! {
     use std::io::{Read, Write};
     #[cfg(unix)]
-    for (resource, limit) in [(libc::RLIMIT_AS, 1 << 30), (libc::RLIMIT_CPU, 20)] {
+    for (resource, limit) in
+        [(libc::RLIMIT_AS, PROBE_MEMORY as libc::rlim_t), (libc::RLIMIT_CPU, PROBE_CPU_SECONDS as libc::rlim_t)]
+    {
         // SAFETY: setrlimit only reads the struct passed to it.
         unsafe { libc::setrlimit(resource, &libc::rlimit { rlim_cur: limit, rlim_max: limit }) };
+    }
+    #[cfg(windows)]
+    if !windows_limits() {
+        std::process::exit(1); // unlimited, the file is not read here: refused
     }
     let mut pdf = Vec::new();
     let ok = std::io::stdin().read_to_end(&mut pdf).is_ok()
@@ -1543,6 +1548,40 @@ pub fn probe_child() -> ! {
         let _ = std::io::stdout().write_all(PROBE_OK);
     }
     std::process::exit(i32::from(!ok));
+}
+
+/// The probe child's memory: what a PDF the reader gets through may take.
+const PROBE_MEMORY: usize = 1 << 30;
+/// The probe child's CPU time, in seconds.
+const PROBE_CPU_SECONDS: u64 = 20;
+
+/// The Unix limits on Windows (B165): this process in a Job Object of its own that caps its memory at `PROBE_MEMORY`
+/// (an allocation past it fails, and the reader's process ends) and its CPU time at `PROBE_CPU_SECONDS`. False when
+/// the job cannot be set up.
+#[cfg(windows)]
+fn windows_limits() -> bool {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_PROCESS_TIME,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
+    info.BasicLimitInformation.PerProcessUserTimeLimit = PROBE_CPU_SECONDS as i64 * 10_000_000; // in 100 ns
+    info.ProcessMemoryLimit = PROBE_MEMORY;
+    // SAFETY: Win32 calls with a struct of the documented layout (windows-sys) and its size; the job's handle stays open
+    // (and its limits with it) until this short-lived process exits.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        !job.is_null()
+            && SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
+    }
 }
 
 /// Every page of a PDF into `doc`, as embedded pages; false when the reader cannot read it.

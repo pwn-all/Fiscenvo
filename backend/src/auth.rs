@@ -106,6 +106,7 @@ impl Guard {
     pub async fn purge(&self) {
         let _ = sqlx::query("DELETE FROM rate_limits WHERE expires_at < now()").execute(&self.db).await;
         let _ = sqlx::query("DELETE FROM seen_signatures WHERE expires_at < now()").execute(&self.db).await;
+        let _ = sqlx::query("DELETE FROM dbsc_challenges WHERE expires_at < now()").execute(&self.db).await;
     }
 }
 
@@ -200,7 +201,7 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, cfg: &Config) ->
     forwarded.or(peer.map(|p| p.ip())).map(|ip| ip.to_canonical().to_string()).unwrap_or_else(|| "127.0.0.1".into())
 }
 
-fn ip_matches(binding: IpBinding, a: &str, b: &str) -> bool {
+pub(crate) fn ip_matches(binding: IpBinding, a: &str, b: &str) -> bool {
     let (Ok(a), Ok(b)) = (a.parse::<IpAddr>(), b.parse::<IpAddr>()) else { return binding == IpBinding::Off };
     match (binding, a, b) {
         (IpBinding::Off, ..) => true,
@@ -216,7 +217,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 /// The User-Agent as sessions store and compare it (at most 512 characters).
-fn user_agent(headers: &HeaderMap) -> String {
+pub(crate) fn user_agent(headers: &HeaderMap) -> String {
     header_str(headers, "user-agent").chars().take(512).collect()
 }
 
@@ -264,7 +265,7 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
     })
 }
 
-async fn revoke_session(st: &AppState, id_hash: &[u8], user: Uuid, ip: &str, reason: &str) {
+pub(crate) async fn revoke_session(st: &AppState, id_hash: &[u8], user: Uuid, ip: &str, reason: &str) {
     let _ = sqlx::query("DELETE FROM sessions WHERE id_hash = $1").bind(id_hash).execute(&st.db).await;
     audit(&st.db, None, Some(user), "session.revoked_suspicious", json!({ "reason": reason }), ip).await;
 }
@@ -284,7 +285,8 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
 
     let row = sqlx::query(
         "SELECT s.user_id, s.secret_enc, s.device_key, s.fingerprint, s.user_agent, s.ip, s.last_seen_at, \
-                s.expires_at, s.mfa, u.email, u.name, u.public_key, u.password_change_required \
+                s.expires_at, s.mfa, u.email, u.name, u.public_key, u.password_change_required, \
+                s.dbsc_key IS NOT NULL AS dbsc, s.dbsc_cookie, s.dbsc_until, s.dbsc_cookie_prev, s.dbsc_prev_until \
          FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -320,6 +322,10 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
     if let Some(reason) = reason {
         revoke_session(st, &id_hash, user_id, &ip, reason).await;
         return Err(AppError::unauthorized("session_binding_mismatch"));
+    }
+    // A session Chrome bound to the device's key (DBSC, B163): its short-lived cookie too, which only that key renews.
+    if row.get::<bool, _>("dbsc") && !crate::dbsc::bound(&parts.headers, &row, now) {
+        return Err(AppError::unauthorized("dbsc_refresh_required"));
     }
 
     // Proof of possession of the device key.
@@ -472,8 +478,18 @@ const COMMON: [&str; 16] = [
     "fiscenvo",
 ];
 
-/// Repeated or sequential characters, a common word with only digits or symbols around it (letters
-/// written as digits do not help: "P@ssw0rd2024!"), or the name part of the account's email.
+/// The passwords found most often in breach corpuses (NIST SP 800-63B rev. 4 §3.1.1.2): whole passwords of 12
+/// characters or more and base words, lowercase and sorted (`assets/passwords/README.md`).
+static BREACHED: std::sync::LazyLock<Vec<&str>> =
+    std::sync::LazyLock::new(|| include_str!("../assets/passwords/common.txt").lines().collect());
+
+fn breached(word: &str) -> bool {
+    BREACHED.binary_search(&word).is_ok()
+}
+
+/// Repeated or sequential characters, a password of a breach corpus, a common or breached word with only digits or
+/// symbols around it (letters written as digits do not help: "P@ssw0rd2024!", "Summer2024!!"), or the name part of the
+/// account's email.
 fn weak_password(password: &str, email: &str) -> bool {
     let p = password.to_lowercase();
     let distinct = p.chars().collect::<std::collections::HashSet<_>>().len();
@@ -492,7 +508,14 @@ fn weak_password(password: &str, email: &str) -> bool {
         })
         .collect();
     let name = email.split('@').next().unwrap_or_default().to_lowercase();
-    distinct < 5 || sequence || COMMON.contains(&base.as_str()) || (name.chars().count() >= 4 && p.contains(&name))
+    // A base of three letters or fewer is left to the other checks: refusing every password around "cat" would refuse
+    // strong ones too.
+    let listed = breached(&p) || (base.chars().count() >= 4 && breached(&base));
+    distinct < 5
+        || sequence
+        || listed
+        || COMMON.contains(&base.as_str())
+        || (name.chars().count() >= 4 && p.contains(&name))
 }
 
 /// A new password may not repeat the current one or the previous `PASSWORD_HISTORY - 1` (FTA Tax
@@ -562,6 +585,12 @@ where
     }
 }
 
+/// A new session's cookie, and for a full one the invitation to bind it to the device (`dbsc::registration`).
+pub(crate) struct NewSession {
+    cookie: HeaderValue,
+    registration: Option<HeaderValue>,
+}
+
 pub(crate) async fn create_session(
     st: &AppState,
     user: Uuid,
@@ -570,7 +599,7 @@ pub(crate) async fn create_session(
     fingerprint: &str,
     meta: &ReqMeta,
     mfa: bool,
-) -> AppResult<HeaderValue> {
+) -> AppResult<NewSession> {
     let sid: [u8; 32] = crypto::random_bytes();
     let skey = crypto::random_key();
     let id_hash = crypto::sha256(&sid);
@@ -590,12 +619,21 @@ pub(crate) async fn create_session(
     .execute(&st.db)
     .await?;
     let value = zeroize::Zeroizing::new(crypto::b64u(&[sid.as_slice(), skey.as_slice()].concat()));
-    Ok(session_cookie(&st.cfg, &value, st.cfg.session_ttl_secs))
+    let registration = if mfa { crate::dbsc::registration(st, &id_hash).await? } else { None };
+    Ok(NewSession { cookie: session_cookie(&st.cfg, &value, st.cfg.session_ttl_secs), registration })
 }
 
-pub(crate) fn with_cookie(status: StatusCode, cookie: HeaderValue, body: impl Serialize) -> Response {
+pub(crate) fn with_cookie(status: StatusCode, session: NewSession, body: impl Serialize) -> Response {
     let mut res = (status, Json(body)).into_response();
-    res.headers_mut().insert(header::SET_COOKIE, cookie);
+    res.headers_mut().insert(header::SET_COOKIE, session.cookie);
+    with_registration(res, session.registration)
+}
+
+/// The DBSC registration header on a response, when there is one.
+pub(crate) fn with_registration(mut res: Response, registration: Option<HeaderValue>) -> Response {
+    if let Some(r) = registration {
+        res.headers_mut().insert("secure-session-registration", r);
+    }
     res
 }
 
@@ -1179,7 +1217,7 @@ async fn totp_enable(
     auth: Auth,
     meta: ReqMeta,
     Input(req): Input<TotpIn>,
-) -> AppResult<StatusCode> {
+) -> AppResult<Response> {
     st.guard.hit(&format!("totp:{}", auth.user_id), 10, 900).await?;
     may_enrol(&st.db, &auth).await?;
     let secret = data_encoding::BASE32_NOPAD
@@ -1213,8 +1251,8 @@ async fn totp_enable(
         .await?;
     tx.commit().await?;
     audit(&st.db, None, Some(user.id), "user.totp_enabled", json!({}), &meta.ip).await;
-    enrolled_factor(&st, &auth).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let registration = enrolled_factor(&st, &auth).await?;
+    Ok(with_registration(StatusCode::NO_CONTENT.into_response(), registration))
 }
 
 async fn totp_disable(
@@ -1296,12 +1334,14 @@ pub(crate) async fn may_enrol(db: impl sqlx::PgExecutor<'_>, auth: &Auth) -> App
     Ok(())
 }
 
-/// The session that just enrolled a first factor becomes a full one.
-pub(crate) async fn enrolled_factor(st: &AppState, auth: &Auth) -> AppResult<()> {
-    if !auth.mfa && auth.token.is_none() {
-        sqlx::query("UPDATE sessions SET mfa = true WHERE id_hash = $1").bind(&auth.id_hash).execute(&st.db).await?;
+/// The session that just enrolled a first factor becomes a full one, which Chrome may then bind to the device (the
+/// DBSC registration header for the response).
+pub(crate) async fn enrolled_factor(st: &AppState, auth: &Auth) -> AppResult<Option<HeaderValue>> {
+    if auth.mfa || auth.token.is_some() {
+        return Ok(None);
     }
-    Ok(())
+    sqlx::query("UPDATE sessions SET mfa = true WHERE id_hash = $1").bind(&auth.id_hash).execute(&st.db).await?;
+    crate::dbsc::registration(st, &auth.id_hash).await
 }
 
 /// The second proof for recovery and for enrolling a first factor on an account that holds company
@@ -1406,6 +1446,37 @@ mod tests {
         let mut e = Errors::default();
         password_rules(&mut e, "password", "Password2024!", "a@b.ae");
         assert!(e.finish().is_err());
+    }
+
+    /// B160: the breach corpus is checked whole and as base words; a strong passphrase still passes, fast.
+    #[test]
+    fn breached_passwords_are_refused() {
+        let weak = |p: &str| weak_password(p, "aisha.k@falcon.ae");
+        assert!(BREACHED.windows(2).all(|w| w[0] < w[1]), "sorted and unique, for the binary search");
+        // 50 entries sampled across the list: whole when long enough, else as the base of a longer password.
+        let step = BREACHED.len() / 50;
+        for word in BREACHED.iter().step_by(step).take(50) {
+            let candidate = if word.chars().count() >= 12 { word.to_string() } else { format!("{word}2024!!1990") };
+            assert!(weak(&candidate), "{candidate} is in the breach list");
+            let mut e = Errors::default();
+            password_rules(&mut e, "password", &candidate, "x@falcon.ae");
+            assert!(e.finish().is_err(), "{candidate} is refused as too common");
+        }
+        // The examples the 16-word list let through, and a breached whole password in capitals.
+        for p in ["Summer2024!!", "Emirates@2024", "Liverpool1892!", "QWERTYUIOP1234", "Mohammed12345678"] {
+            assert!(weak(p), "{p} is a breached word with digits or symbols around it");
+        }
+        for p in ["violet-anchor-quarry-58", "Tr0ub4dor&3xyz", "2024!!ab#$%^&*99"] {
+            assert!(!weak(p), "{p} is fine");
+        }
+        let random = crate::crypto::b64u(&crate::crypto::random_bytes::<15>());
+        assert!(!weak(&random[..20]), "a random 20-character password passes: {random}");
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(weak("violet-anchor-quarry-58"));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000), "under 1 ms a check");
+        assert!(include_str!("../assets/passwords/common.txt").len() < 1 << 20, "the binary grows by under 1 MB");
     }
 
     #[test]

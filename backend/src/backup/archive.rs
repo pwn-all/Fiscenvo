@@ -77,6 +77,10 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
     pub excluded: Vec<Excluded>,
     pub kdf: Kdf,
+    /// The heads of the company's integrity chains when exported (B159, `chain::heads`): the chains themselves stay on
+    /// the server, so a later check there finds these again.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub integrity: serde_json::Value,
 }
 
 /// Why a set of uploaded parts cannot be restored: a code for the UI and a detail (a part number or an
@@ -364,6 +368,7 @@ mod tests {
             entries,
             excluded: vec![],
             kdf: new_kdf(KDF),
+            integrity: serde_json::Value::Null,
         }
     }
 

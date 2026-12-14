@@ -252,7 +252,8 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
     let r = sqlx::query(
         "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, c.filed_seq, k.sealed_dek \
          FROM memberships m JOIN companies c ON c.id = m.company_id \
-         JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 WHERE m.company_id = $1 AND m.user_id = $2",
+         JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 WHERE m.company_id = $1 AND m.user_id = $2 \
+         AND NOT m.auditor AND (m.valid_until IS NULL OR m.valid_until > now())",
     )
     .bind(company)
     .bind(session.user_id)
@@ -284,6 +285,8 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
         payroll_totals: false,
         books_closed_until: r.get("books_closed_until"),
         filed_seq: r.get("filed_seq"),
+        // An auditor's grant (they make none) or an ended membership opens nothing: the query above.
+        auditor: false,
     })
 }
 

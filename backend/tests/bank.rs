@@ -145,8 +145,16 @@ async fn bank_import_and_reconciliation() {
     assert_eq!(paid["payments"].as_array().unwrap().len(), 1, "exactly one payment recorded");
     assert_eq!(paid["payments"][0]["method"], "30");
     assert!(paid["payments"][0]["reference"].as_str().unwrap().starts_with("R1 · "), "the bank reference and the line");
+    // The automation's lease is released before the answer (B166): a second import at once runs its automation too.
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM job_leases WHERE key = $1")
+        .bind(format!("automate:bank:{cid}"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(held, 0, "the automation lease outlived the import");
     let again = ceo.ok("POST", &format!("{bank}/accounts/{acc_id}/import"), Some(import(None, CSV))).await;
     assert_eq!((again["imported"].as_u64(), again["duplicates"].as_u64()), (Some(0), Some(5)));
+    assert!(again["automation"]["skipped"].is_null(), "{again}");
     let mapped = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
     assert_eq!(mapped["accounts"][0]["has_mapping"], true, "the CSV mapping is remembered");
 

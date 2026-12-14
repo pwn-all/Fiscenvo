@@ -162,7 +162,11 @@ functions and modules?"**
   reports, settings, team): full, view only
   or no access. Access is only narrowed below the role, with one explicit grant: an owner or admin can
   give an accountant or a viewer the payroll totals in their books (never employees, pay or runs, which
-  stay owner and admin only). Owners are never restricted and only an owner restricts an admin. The server checks the role and the area on every request, including
+  stay owner and admin only). Owners are never restricted and only an owner restricts an admin. An external or
+  FTA auditor is invited as an **auditor**: an accountant who reads every area and the audit trail, its export and
+  the integrity check, and changes nothing (every write refused, every read in the audit log), for a time: a
+  membership may end on a date, after which it is gone and the company key rotates as on a revocation (test
+  `auditors_read_only_until_their_end_date`). The server checks the role and the area on every request, including
   API tokens (which also have their own read, write and full scopes), AI connectors and the assistant's
   tools; exports and reports that span areas need every area they show. Each change is in the audit log.
 - **Where:** Team → Access (the grid of areas and levels); manual [§3](../manual/en.md#3-roles-and-access)
@@ -185,7 +189,7 @@ functions and modules?"**
 | ------------------ | ------ | --- |
 | "Password change upon initial logon" | **Yes** | Nobody sets a password for someone else: invitations carry no password and users choose their own when they register, so the first password is already the user's own. A reset link also lets the user choose. In addition, an owner or admin can require a change at the next sign-in (**Team → Require password change**, audited); until then only the change and sign-out work (test `password_change_at_next_sign_in`). |
 | "Minimum password length" | Yes | 12 characters (at most 256), on registration, change, reset and recovery. |
-| "Password complexity (e.g. alphanumeric)" | Yes, as a blocklist | Following NIST SP 800-63B, there are no character-class rules; instead the server refuses common passwords (a common word with digits or symbols, letters written as digits included), repeated or sequential characters, and passwords containing the email's name. |
+| "Password complexity (e.g. alphanumeric)" | Yes, as a blocklist | Following NIST SP 800-63B rev. 4 §3.1.1.2, there are no character-class rules; instead the server refuses passwords of previous breach corpuses (the 100,000 passwords found most often in the Have I Been Pwned data, as published by the UK NCSC, checked offline: whole, and as the base word of a longer password, such as "Summer2024!!" or "Emirates@2024"), common words with digits or symbols around them (letters written as digits included), repeated or sequential characters, and passwords containing the email's name. The same rules apply to the password of a full backup (test `breached_passwords_are_refused`). |
 | "Password history" | Yes | The current password and the four before it cannot be reused, on change, reset and recovery. Only Argon2id verifiers are kept. |
 | "Any other features (please specify)" | Yes | Mandatory second factor (authenticator or passkey); Argon2id password hashing; sign-in rate limits per network and per account; sessions bound to a non-extractable device key; idle and absolute session expiry; email alerts on new devices, password changes and repeated failures; changing the password signs out other sessions. |
 
@@ -366,8 +370,14 @@ ensure the integrity and readability of electronic records after an extended per
 corrupted backup files)?"**
 
 - **Answer: Yes.** Every business record is sealed with authenticated encryption (XChaCha20-Poly1305),
-  so a changed or corrupted record is detected when it is read; database backups are checked by the
-  backup tool and restored in a drill every quarter; nothing that reached the books is purged, and a FAF
+  so a changed or corrupted record is detected when it is read. The audit trail and every posted document
+  (issued invoices and credit notes, journals, purchases, filed returns) are linked by SHA-256 hash chains, so a
+  row deleted, edited or put back from an older copy directly in the database is detected too: **Team → Integrity
+  of the records** recomputes the chains, compares each record with its last entry and names the first break, and
+  the chains' heads go into every sealed return file, the FAF summary and the backup manifest, where a later check
+  finds them again ([SECURITY-MODEL.md → Other controls](../SECURITY-MODEL.md#other-controls), "Integrity chain";
+  tests `an_untouched_company_verifies_and_tampering_is_named`, `concurrent_writers_make_one_chain`). Database
+  backups are checked by the backup tool and restored in a drill every quarter; nothing that reached the books is purged, and a FAF
   can be produced for any past period (up to five years per file). The in-app full backup carries a
   manifest with the SHA-256 of every file in it and an HMAC keyed by the backup password, in every part;
   each entry is also authenticated by the zip encryption (AES-256, AE-2). A restore checks all of it first
@@ -392,7 +402,12 @@ vendor (e.g., source codes are not provided to users)?"**
   the release workflow's flag reports itself as a community build in the app, the FAF and every export; the
   flag is a label anyone building the code could set, so the proof is the program's SHA-256, shown in
   Settings → Preferences → About, which matches the signed release's checksums only for the release itself
-  ([Gap 12](#gaps)).
+  ([Gap 12](#gaps)). For outputs, every return file, audit trail export and FAF seal also carries an Ed25519
+  signature of the installation that made it, which anyone checks offline with its public key (Settings →
+  Preferences → Signing key for return files; `fiscenvo verify-seal`): files of the vendor's hosted service,
+  whose key the vendor publishes, are thereby told apart from those of any other install, a modified build
+  included; a self-hosted install's signature proves only that the file is unchanged since export
+  ([TAX-FILING.md → Return files](../TAX-FILING.md#return-files)).
 - **Where:** Settings → Preferences → About (Screen 19); manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product);
   [RELEASES.md](../RELEASES.md); Evidence `build.json`; `backend/src/version.rs`.
 
@@ -422,10 +437,10 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | 3.2.4 (1) Reliability of processed data | Yes | 2.15–2.20 |
 | (2) Industry-standard password security | Yes | 2.13, 2.14 |
 | (3) Correct errors in transactions | Yes | Credit and debit notes, reversals, return adjustments |
-| (4) Integrity of the information | Yes | Authenticated encryption per record, immutable issued documents |
+| (4) Integrity of the information | Yes | Authenticated encryption per record, immutable issued documents, SHA-256 chains over the audit trail and the posted documents with the heads in sealed files (2.26) |
 | (5) Prevent concurrent file update | Yes | 2.20 |
 | (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
-| (7) Audit trail: date, person, previous and current entry | Yes | 2.24 |
+| (7) Audit trail: date, person, previous and current entry | Yes | 2.24; chained, so a deleted or edited entry is detected (2.26); readable by auditors without other powers (2.12) |
 | (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; inbox documents that became purchases, a purchase's earlier files and the audit log are never purged |
 | (9) Data archival and backup | Yes | 2.25, 2.26: complete in-app backup and restore, checked by SHA-256 and HMAC |
 | (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
@@ -452,8 +467,9 @@ the numbers used elsewhere stay valid.
 1. **VAT return file (test cases 2–4; RD 3.1, section 5).** Exported as JSON, CSV, `.xlsx` and `.xml` in
    EmaraTax VAT 201 order with the taxpayer's TRN, the period, the software name and version, and the vendor's
    name and FTA registration number once `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` are set. Every VAT,
-   Excise and Corporate Tax return file is sealed (HMAC-SHA256, server-held key); **Tax → Check a return file**
-   detects a file changed after export ([TAX-FILING.md](../TAX-FILING.md#return-files)). Left: not encrypted
+   Excise and Corporate Tax return file is sealed (HMAC-SHA256, server-held key, and an Ed25519 signature of the
+   installation that anyone checks offline with its public key, `fiscenvo verify-seal`); **Tax → Check a return
+   file** detects a file changed after export ([TAX-FILING.md](../TAX-FILING.md#return-files)). Left: not encrypted
    (the FTA has not published the scheme or credential format); the registration number is assigned only at
    certification. The RD's return layout (Appendix 8) is the 2017 ITAS form; Fiscenvo follows the current
    EmaraTax VAT 201 numbering, where boxes 2 and 7 mean other things than on the 2017 form.

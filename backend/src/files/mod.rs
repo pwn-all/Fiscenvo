@@ -10,6 +10,7 @@
 //! neither cheap nor safe.
 
 pub mod links;
+pub mod scan;
 
 use std::collections::HashMap;
 

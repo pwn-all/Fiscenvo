@@ -179,6 +179,8 @@ export type Company = {
 	access?: Partial<Record<Area, Level>>;
 	/** This member clocks in as one of the company's employees (docs/ATTENDANCE.md). */
 	clocks?: boolean;
+	/** This member is an auditor: they read, the audit log included, and change nothing. */
+	auditor?: boolean;
 };
 
 export type Customer = {
@@ -613,8 +615,32 @@ export type Member = {
 	access: Partial<Record<Area, Level>> | null;
 	/** An owner or admin asked them to change their password at the next sign-in. */
 	password_change_required?: boolean;
+	/** The membership ends then (none: until revoked). */
+	valid_until?: string | null;
+	/** An accountant who only reads, the audit log included. */
+	auditor?: boolean;
 };
-export type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
+export type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string; valid_until?: string | null; auditor?: boolean };
+/** What one kind of document the AI review saw: those the checks flagged first, then the largest (`left_out_net_aed`: not shown). */
+export type AiCoverageSide = { total: number; reviewed: number; flagged: number; left_out: number; left_out_net_aed: string };
+export type AiCoverage = { selection: string; sales: AiCoverageSide; purchases: AiCoverageSide };
+/** `GET /integrity`: the audit log's and the posted documents' chains walked, with the first break. */
+export type ChainHead = { seq: number; hash: string };
+export type ChainBreak = { seq: number; reason: 'missing' | 'edited' | 'relinked' };
+export type Integrity = {
+	ok: boolean;
+	checked_at: string;
+	audit: { entries: number; head: ChainHead | null; break: ChainBreak | null };
+	postings: {
+		entries: number;
+		head: ChainHead | null;
+		break: ChainBreak | null;
+		records: number;
+		changed_count: number;
+		changed: { seq: number; kind: string; record: string; reason: 'missing' | 'changed' | 'unreadable' }[];
+	};
+	anchors: { audit?: { seq: number; matches: boolean }; postings?: { seq: number; matches: boolean } };
+};
 export type AuditEntry = { id: string | number; at: string; actor: string; action: string; ip: string; details: unknown };
 
 export type Dashboard = {
@@ -1116,12 +1142,14 @@ export type Filing = {
 	/** VAT: the books' VAT accounts against boxes 12 and 13. */
 	vat_accounts?: { output: VatAccountsSide; input: VatAccountsSide; ok: boolean; basis: 'accrual' | 'cash' } | null;
 	notes?: string;
-	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
+	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[]; coverage?: AiCoverage };
 	approved?: { by: string; at: string };
 	changed_since_approval: boolean;
 	/** VAT, live: input tax of purchases not verified as FTA Decision 13/2026 asks (check `input_tax_supplier_unverified`). */
 	unverified_input_tax?: string | null;
-	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: 'manual' | 'integrator'; message?: string };
+	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: string; message?: string; figures_sha256?: string };
+	/** A return submitted through a filing plugin: what the plugin reports, shown until an owner or admin confirms it. */
+	integrator_answer?: { status: 'filed' | 'rejected'; reference: string | null; message: string | null };
 	/** CT: errors of earlier Tax Periods corrected in this return (fields 9.5.1-9.5.4). */
 	ct_errors?: { period: string; increase: string; description: string }[];
 	/** A filed Corporate Tax return while the books are open to its period's end: the day to close them to. */

@@ -1236,7 +1236,7 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
         return done().await;
     }
     // One turn per link at a time, across instances: a busy link leaves this delivery for the next round.
-    let _lease = match find(st, ch, &chat).await? {
+    let lease = match find(st, ch, &chat).await? {
         Some(link) => match crate::try_lock(&st.db, &format!("msg-link:{}", link.id)).await? {
             Some(lease) => Some(lease),
             None => {
@@ -1257,6 +1257,9 @@ async fn process_one(st: &AppState, platform: &str, update: &str) -> AppResult<O
         ("telegram", Some(tg), _) => telegram_update(st, &tg, ch, &payload).await,
         (_, _, Some(wa)) => whatsapp_message(st, &wa, ch, &payload).await,
         _ => {}
+    }
+    if let Some(lease) = lease {
+        lease.release().await;
     }
     done().await
 }
@@ -1319,7 +1322,7 @@ pub async fn revoke_stale_links(st: &AppState) -> AppResult<u64> {
     Ok(tokens.len() as u64)
 }
 
-/// Rotates the company key once after `revoke_stale_links` (or `outreach::revoke_stale`) asked for it,
+/// Rotates the company key once after `revoke_stale_links` (or `outreach::revoke_stale`, `team::expire`) asked for it,
 /// when an owner or admin opens the company (only a member holds the key). `true` when rotated: the
 /// caller's key is now old.
 pub async fn rotate_if_requested(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
@@ -1337,7 +1340,8 @@ pub async fn rotate_if_requested(st: &AppState, ctx: &CompanyCtx) -> AppResult<b
     let version = crate::team::rotate(&mut tx, ctx).await?;
     sqlx::query("UPDATE companies SET rotate_requested = false WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "company.key_rotated", json!({ "key_version": version, "reason": "server_key_replaced" })).await;
+    // Asked for when a server key was replaced (links, assistant or plugin grants revoked) or a membership ended (B161).
+    ctx.audit(&st.db, "company.key_rotated", json!({ "key_version": version, "reason": "requested" })).await;
     Ok(true)
 }
 

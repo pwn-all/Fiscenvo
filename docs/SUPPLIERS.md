@@ -200,7 +200,8 @@ revoked), email it (bilingual, to the profile's email), copy, update or revoke i
 - What the supplier **sends** cannot be encrypted with the link key by the server (it does not hold it). Each
   link therefore has its own X25519 key pair: the server checks the file (a PDF by its signature and without
   active content, refused like a careers CV since the inbox opens it in the browser: `recruit::pdf_active`; XML
-  must parse as a UBL invoice or credit note; anything else is refused and never stored) and seals it at once to the link's
+  must parse as a UBL invoice or credit note; a file the operator's malware scanner flags is refused, `file: malware`;
+  anything else is refused and never stored) and seals it at once to the link's
   public key (`crypto::seal`, AAD `supplier-upload:{company}:{id}`); a note is sealed the same way. The secret
   key is sealed with the company key (`supplier_portals.upload_secret_enc`, re-encrypted by key rotation), so
   only a member's request opens them, re-encrypts them with the company key in the inbox and drops the sealed

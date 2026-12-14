@@ -940,10 +940,16 @@ async fn receive(
             let name = super::base_name(head["name"].as_str()?);
             super::check_file(p[cut + 1..].to_vec(), &name).ok().map(|(bytes, mime)| (name, bytes, mime))
         });
-        // An outsider's PDF with scripts or attachments is refused like on the careers and supplier portals.
-        let Some((name, bytes, mime)) = parsed.filter(|(name, bytes, mime)| {
+        // An outsider's PDF with scripts or attachments, or a file the malware scanner flags, is refused like on the
+        // careers and supplier portals (the file was encrypted in the sender's browser: it is checked only now).
+        let parsed = parsed.filter(|(name, bytes, mime)| {
             !name.is_empty() && !(*mime == "application/pdf" && crate::recruit::pdf_active(bytes))
-        }) else {
+        });
+        let clean = match &parsed {
+            Some((_, bytes, _)) => super::scan::malware(st, bytes).await?.is_none(),
+            None => false,
+        };
+        let Some((name, bytes, mime)) = parsed.filter(|_| clean) else {
             tx.commit().await?;
             ctx.audit(&st.db, "file.request_upload_refused", json!({ "link_id": id })).await;
             continue;

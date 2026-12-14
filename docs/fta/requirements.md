@@ -210,7 +210,7 @@ answer covers it.
 | 4 | Businesses "should be able to generate the FAF" | Yes | As 3.1 | 2.3 |
 | 5 | "generate a VAT return file as per the FTA format" to fill in the return on the portal | Partly | EmaraTax VAT 201 order (section 1.1); EmaraTax takes no vendor file | table, Gap 1 |
 | 5 | "generate the VAT return file in both excel (.xlsx) and .xml formats" | Yes | `return_file.rs` `xlsx_file`, `xml`; unit tests `every_format_round_trips_and_shows_a_change`, `xml_is_well_formed_with_the_boxes` | table |
-| 5 | Credentials: vendor's TRN; vendor's company name; TAS name; TAS version; taxpayer's TRN | Partly | `FTA_VENDOR_REGISTRATION` (empty until certification) and `FTA_VENDOR_NAME` written once set (`filings.rs` `export_json`); TAS name, version and the taxpayer's TRN always written | Gap 1 |
+| 5 | Credentials: vendor's TRN; vendor's company name; TAS name; TAS version; taxpayer's TRN | Partly | `FTA_VENDOR_REGISTRATION` (empty until certification) and `FTA_VENDOR_NAME` written once set (`filings.rs` `export_json`); TAS name, version and the taxpayer's TRN always written; every file also signed with the installation's Ed25519 key, checked offline with its public key (`return_file.rs` `verify_offline`, test `files_verify_offline_with_the_public_key`) | Gap 1 |
 | 5 | Option 1, step 1: "generate the encrypted VAT return file" | No | No FTA scheme is published | Gap 1 |
 | 5 | Option 1, steps 3–10; option 2, steps 4–9 | N/A | The FTA's systems | – |
 | 5 | Option 2: "TAS will call the ITAS API to upload this file" | No | No public API; "not an immediate need" (p. 13) | Gap 2 |

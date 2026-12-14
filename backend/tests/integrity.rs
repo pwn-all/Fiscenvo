@@ -1,0 +1,268 @@
+//! The integrity chains (B159; docs/SECURITY-MODEL.md "Integrity chain"): an untouched company verifies; an audit entry
+//! deleted or edited, an issued invoice deleted or put back from an older copy, and a journal's ciphertext from before a
+//! key rotation are each named by the first entry they break; heads from a sealed return file are found again; 50
+//! writers at once still make one chain. Also the public sealing key (B162).
+//! `DATABASE_URL_TEST=postgres://… cargo test --test integrity`.
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const PW: &str = "correct horse battery staple";
+
+struct World {
+    app: axum::Router,
+    db: sqlx::PgPool,
+    run: String,
+}
+
+/// `connections`: the pool's size; a request that posts holds one in its transaction and takes another beside it.
+async fn world_of(connections: u32) -> Option<World> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::postgres::PgPoolOptions::new().max_connections(connections).connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    Some(World { app, db, run })
+}
+
+async fn world() -> Option<World> {
+    world_of(10).await
+}
+
+/// An owner and a company with an issued invoice, a posted journal and a booked purchase: `(owner, base, cid, invoice)`.
+async fn company(w: &World, tag: &str) -> (Browser, String, Uuid, String) {
+    let mut ceo = Browser::new(&w.app);
+    ceo.register("Aisha", &format!("{tag}-{}@chain.ae", w.run), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": "1000", "tax_category": "S" }] }),
+            ),
+        )
+        .await;
+    let invoice = draft["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{invoice}/issue"), None).await;
+    let journal = json!({ "date": "2026-12-02", "memo": "Accrual", "lines": [{ "account": "6100", "debit": "500" }, { "account": "2000", "credit": "500" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let bill = json!({ "date": "2026-12-03", "supplier_name": "DEWA", "document_number": "DEWA-1", "description": "Electricity",
+                       "category": "utilities", "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
+    ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    (ceo, base, cid.parse().unwrap(), invoice)
+}
+
+async fn check(ceo: &mut Browser, base: &str, query: &str) -> Value {
+    ceo.ok("GET", &format!("{base}/integrity{query}"), None).await
+}
+
+/// The last entry of `record` in the posting chain.
+async fn last_entry(db: &sqlx::PgPool, cid: Uuid, record: &str) -> i64 {
+    sqlx::query_scalar("SELECT max(seq) FROM posting_chain WHERE company_id = $1 AND record = $2")
+        .bind(cid)
+        .bind(record)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_untouched_company_verifies_and_tampering_is_named() {
+    let Some(w) = world().await else { return };
+
+    // Untouched: both chains whole, every posted record as its last entry says.
+    let (mut ceo, base, cid, invoice) = company(&w, "whole").await;
+    let ok = check(&mut ceo, &base, "").await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert!(ok["audit"]["entries"].as_i64().unwrap() >= 4, "{ok}");
+    assert!(ok["postings"]["records"].as_i64().unwrap() >= 3, "an invoice, a journal, a purchase: {ok}");
+    assert_eq!((&ok["audit"]["break"], &ok["postings"]["break"]), (&Value::Null, &Value::Null));
+    // A version of the invoice written later (a payment recorded) is a new entry, and still verifies.
+    let before = last_entry(&w.db, cid, &invoice).await;
+    let pay = json!({ "date": "2026-12-05", "amount": "500", "method": "30" });
+    ceo.ok("POST", &format!("{base}/invoices/{invoice}/payments"), Some(pay)).await;
+    assert!(last_entry(&w.db, cid, &invoice).await > before);
+    assert_eq!(check(&mut ceo, &base, "").await["ok"], true);
+    // The heads in a sealed return file are found again; a head the chain does not hold is reported.
+    let settings = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-12-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let (status, file) = ceo.call("GET", &format!("{base}/filings/vat/2026-12-01/export?format=json"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let head = |chain: &str| {
+        format!("{}:{}", file["integrity"][chain]["seq"], file["integrity"][chain]["hash"].as_str().unwrap())
+    };
+    let anchored = check(&mut ceo, &base, &format!("?audit={}&postings={}", head("audit"), head("postings"))).await;
+    assert_eq!((anchored["ok"].clone(), anchored["anchors"]["audit"]["matches"].clone()), (json!(true), json!(true)));
+    let forged = format!("{}:{}", file["integrity"]["postings"]["seq"], "00".repeat(32));
+    let off = check(&mut ceo, &base, &format!("?postings={forged}")).await;
+    assert_eq!((off["ok"].clone(), off["anchors"]["postings"]["matches"].clone()), (json!(false), json!(false)));
+    assert_eq!(ceo.call("GET", &format!("{base}/integrity?audit=x"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // An audit entry deleted.
+    let (mut ceo, base, cid, _) = company(&w, "audit-del").await;
+    sqlx::query("DELETE FROM audit_log WHERE company_id = $1 AND seq = 3").bind(cid).execute(&w.db).await.unwrap();
+    let r = check(&mut ceo, &base, "").await;
+    assert_eq!(
+        (r["ok"].clone(), r["audit"]["break"].clone()),
+        (json!(false), json!({ "seq": 3, "reason": "missing" }))
+    );
+
+    // An audit entry's details edited.
+    let (mut ceo, base, cid, _) = company(&w, "audit-edit").await;
+    sqlx::query("UPDATE audit_log SET details = '{\"edited\": true}' WHERE company_id = $1 AND seq = 2")
+        .bind(cid)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let r = check(&mut ceo, &base, "").await;
+    assert_eq!(r["audit"]["break"], json!({ "seq": 2, "reason": "edited" }));
+
+    // An issued invoice deleted from the database; then one put back from an older copy.
+    let (mut ceo, base, cid, invoice) = company(&w, "inv-del").await;
+    let seq = last_entry(&w.db, cid, &invoice).await;
+    sqlx::query("DELETE FROM invoices WHERE id = $1::uuid").bind(&invoice).execute(&w.db).await.unwrap();
+    let r = check(&mut ceo, &base, "").await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(
+        r["postings"]["changed"][0],
+        json!({ "seq": seq, "kind": "invoices", "record": invoice, "reason": "missing" })
+    );
+    let (mut ceo, base, cid, invoice) = company(&w, "inv-old").await;
+    let older: Vec<u8> = sqlx::query_scalar("SELECT data FROM invoices WHERE id = $1::uuid")
+        .bind(&invoice)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{invoice}/payments"),
+        Some(json!({ "date": "2026-12-05", "amount": "500", "method": "30" })),
+    )
+    .await;
+    let seq = last_entry(&w.db, cid, &invoice).await;
+    sqlx::query("UPDATE invoices SET data = $2 WHERE id = $1::uuid")
+        .bind(&invoice)
+        .bind(&older)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let r = check(&mut ceo, &base, "").await;
+    assert_eq!(
+        r["postings"]["changed"][0],
+        json!({ "seq": seq, "kind": "invoices", "record": invoice, "reason": "changed" })
+    );
+
+    // A journal's ciphertext from before a key rotation put back: the plaintext is the same, but it no longer opens.
+    let (mut ceo, base, cid, _) = company(&w, "journal-old").await;
+    let (journal, older): (Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT id, data FROM journals WHERE company_id = $1").bind(cid).fetch_one(&w.db).await.unwrap();
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    assert_eq!(check(&mut ceo, &base, "").await["ok"], true, "rotation re-encrypts the same plaintext");
+    sqlx::query("UPDATE journals SET data = $2 WHERE id = $1").bind(journal).bind(&older).execute(&w.db).await.unwrap();
+    let r = check(&mut ceo, &base, "").await;
+    let seq = last_entry(&w.db, cid, &journal.to_string()).await;
+    assert_eq!(
+        r["postings"]["changed"][0],
+        json!({ "seq": seq, "kind": "journals", "record": journal.to_string(), "reason": "unreadable" })
+    );
+    // The check is audited, and closed to an accountant.
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'integrity.checked'")
+            .bind(cid)
+            .fetch_one(&w.db)
+            .await
+            .unwrap();
+    assert!(audited >= 2);
+}
+
+/// 50 writers at once: one chain, each sequence number once, in commit order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_make_one_chain() {
+    // Room for every writer at once: what is tested is the chain, not the pool.
+    let Some(w) = world_of(30).await else { return };
+    let (mut ceo, base, cid, _) = company(&w, "race").await;
+    let mut tasks = Vec::new();
+    for i in 0..50 {
+        let db = w.db.clone();
+        tasks.push(tokio::spawn(async move {
+            fiscenvo::audit(&db, Some(cid), None, "test.concurrent", json!({ "n": i }), "127.0.0.1").await;
+        }));
+    }
+    for i in 0..10 {
+        let (mut b, base) = (ceo.clone(), base.clone());
+        tasks.push(tokio::spawn(async move {
+            let j = json!({ "date": "2026-12-04", "memo": format!("Race {i}"), "lines": [{ "account": "6100", "debit": "1" }, { "account": "2000", "credit": "1" }] });
+            b.ok("POST", &format!("{base}/ledger/journals"), Some(j)).await;
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    for table in ["audit_log", "posting_chain"] {
+        let (n, distinct, max): (i64, i64, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*), count(DISTINCT seq), max(seq) FROM {table} WHERE company_id = $1"
+        )))
+        .bind(cid)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+        assert_eq!((distinct, max), (n, Some(n)), "{table}: every entry linked once, 1..{n}");
+    }
+    let r = check(&mut ceo, &base, "").await;
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// B162: the installation's public key, for checking files offline, is public; it checks an exported return file.
+#[tokio::test]
+async fn the_sealing_key_is_public_and_checks_exports() {
+    let Some(w) = world().await else { return };
+    let (mut ceo, base, _, _) = company(&w, "seal").await;
+    let mut anyone = Browser::new(&w.app);
+    let (status, key) = anyone.send(anyone.request("GET", "/api/seal-key", "", false)).await;
+    assert_eq!((status, key["algorithm"].as_str()), (StatusCode::OK, Some("ed25519")));
+    let public: [u8; 32] =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, key["public_key"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let public = ed25519_dalek::VerifyingKey::from_bytes(&public).unwrap();
+    assert_eq!(key["key_id"], fiscenvo::return_file::public_key_id(&public));
+    let settings = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-12-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    for format in ["json", "csv", "xml", "xlsx"] {
+        let req = ceo.request("GET", &format!("{base}/filings/vat/2026-12-01/export?format={format}"), "", true);
+        let res = tower::ServiceExt::oneshot(w.app.clone(), req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(res.into_body()).await.unwrap().to_bytes();
+        let out = fiscenvo::return_file::verify_offline(&public, &bytes, None);
+        assert_eq!(out["status"], "unchanged", "{format}: {out}");
+    }
+}

@@ -203,12 +203,13 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | Status | `error` codes |
 | ------ | ------------- |
 | 400 | `bad_request` (also a JSON body with a NUL character, `\u0000`, in any text) |
-| 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
-| 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `password_change_required` (an owner or admin asked this user for a new password: only `GET /api/me`, `POST /api/auth/logout` and `POST /api/auth/password` answer, before and instead of the second-factor setup, until it is changed), `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
+| 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature`, `dbsc_refresh_required` (a device-bound session without its fresh bound cookie: the browser renews it) |
+| 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `password_change_required` (an owner or admin asked this user for a new password: only `GET /api/me`, `POST /api/auth/logout` and `POST /api/auth/password` answer, before and instead of the second-factor setup, until it is changed), `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host), `auditor_read_only` (an auditor's write), `membership_expired` (the membership's end date passed: it is gone now) |
 | 404 | `not_found` |
 | 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `bill_has_payments` / `payment_linked` / `not_a_bill` / `in_payment_batch` (bill payments, [Expenses](#expenses-purchases-input-vat)), `period_locked` (the date is in a filed VAT period or in closed books), `asset_disposed` (an invoice line sells a fixed asset already sold or disposed of), `sold_on_invoice` (an asset an invoice sold is not reversed, deleted or un-capitalised; credit the sale first), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
+| 503 | `scanner_unavailable` (the operator's malware scanner did not answer; the file was not taken, try again) |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
 
 ## Session security (client obligations)
@@ -241,7 +242,7 @@ bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revok
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | POST | `/api/auth/register` | `{name, email, password, device_key, fingerprint}` | `201 {user}` + cookie |
-| POST | `/api/auth/login` | `{email, password, totp?, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 totp_required` / `passkey_required` / `email_code_required` |
+| POST | `/api/auth/login` | `{email, password, totp?, email_code?, device_key, fingerprint}` | `200 {user}` + cookie (with a second factor, over https: also `Secure-Session-Registration`, docs/SECURITY-MODEL.md "Session protection"), or `401 totp_required` / `passkey_required` / `email_code_required` |
 | POST | `/api/auth/recover` | `{email, recovery_key, new_password, email_code?, device_key, fingerprint}` | `200 {user}` + cookie, or `401 email_code_required` |
 | POST | `/api/auth/logout` | – | `204` |
 | GET | `/api/me` | – | `{user, companies: [CompanyRef]}` (`companies` is empty while `user.mfa` is false) |
@@ -251,9 +252,12 @@ bound network (`SESSION_IP_BINDING=strict|subnet|off`). A binding mismatch revok
 | POST | `/api/auth/totp/setup` | – | `{secret, otpauth_url, qr_svg}` (nothing stored yet) |
 | POST | `/api/auth/totp/enable` | `{secret, code, password}` | `204`; a session without a second factor becomes a full one |
 | POST | `/api/auth/totp/disable` | `{code, password}` | `204`, or `422 last_factor` when no passkey is left |
+| POST | `/api/auth/dbsc/register` | header `Secure-Session-Response: <dbsc+jwt>` | Device Bound Session Credentials (B163; no cookie or device signature needed, the browser calls it): `200 {session_identifier, refresh_url, scope, credentials: [{type: "cookie", name: "__Host-einv_bound", attributes}]}` + the bound cookie; `401 bad_proof` (wrong, used or expired challenge or authorization token, bad signature), `401 session_binding_mismatch`, `409 already_registered` |
+| POST | `/api/auth/dbsc/refresh` | header `Sec-Secure-Session-Id`, then also `Secure-Session-Response` | Without a proof `403` with `Secure-Session-Challenge: "<challenge>";id="<session>"`; with the proof of it `200` (instructions as above) + a new bound cookie; `401 stale_challenge`; a proof from another key (or a `jwk` in it) ends the session: `403 {session_identifier, continue: false}`; a signed-out session `200 {session_identifier, continue: false}` |
 
 Passwords must be 12–256 characters and not easy to guess (`422 too_common`: repeated or sequential
-characters, a common word with only digits or symbols around it, or the name part of the account's email).
+characters, a password of the breach corpus, a common or breached word with only digits or symbols around it, or
+the name part of the account's email).
 A change, reset or recovery may not reuse the current password or one of the four before it
 (`422 new_password: password_reused`). A reset link is spent only when the new password is accepted.
 Design: docs/SECURITY-MODEL.md, "Passwords".
@@ -1031,9 +1035,9 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/members` | – | `{members: [Member], invitations: [Invitation]}` |
-| POST | `/api/companies/:cid/invitations` | `{email, role}` | `201 {invitation, token}` |
+| POST | `/api/companies/:cid/invitations` | `{email, role, valid_until?, auditor?}` | `201 {invitation, token}`. `valid_until`: the membership's last day (UAE time, `YYYY-MM-DD`, today to five years ahead; `422 valid_until: invalid_date \| out_of_range`); the membership then ends as a revocation does (B161). `auditor: true`: an accountant who only reads (`role` must be `accountant`, `422 role: invalid`; `valid_until` required) |
 | DELETE | `/api/companies/:cid/invitations/:id` | – | `204` |
-| POST | `/api/invitations/preview` | `{token}` | `{company_name, email, role, invited_by, expires_at}` (no auth) |
+| POST | `/api/invitations/preview` | `{token}` | `{company_name, email, role, invited_by, expires_at, valid_until, auditor}` (no auth) |
 | POST | `/api/invitations/accept` | `{token}` | `{company_id}` (signed; the user's email must match) |
 | PUT | `/api/companies/:cid/members/:uid/role` | `{role, password}` | `{user_id, role}` (owner only, browser session; `403` for an admin, a token, or a self-promotion; `409 last_owner` when the only owner steps down). Keeps the member's area restrictions that still lower the new role (none for an owner). Does not rotate the key. Audited `member.role_changed` and emailed to the owners |
 | DELETE | `/api/companies/:cid/members/:uid` | – | `204` (revokes access **and rotates the company key**) |
@@ -1043,19 +1047,40 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "totals" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction and the payroll totals grant (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level (`totals` only for an accountant's or a viewer's payroll); `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
 | POST | `/api/companies/:cid/rotate-key` | – | `{key_version}` |
 | POST | `/api/companies/:cid/recovery-key` | `{password}` | `{recovery_key}` (old one stops working) |
-| GET | `/api/companies/:cid/audit?from&to&user_id&action&record&before&limit` | – | `[{id, at, actor, action, ip, details}]` newest first: `limit` entries (default 100, at most 500) older than `before` (the last `id` of the page before: keyset paging, each entry once). `from`/`to`: days in UAE time, both included; `action`: an action, or every action of a kind when it ends with a dot (`invoice.`); `record`: entries naming that id. Admins only. `422 from \| to: invalid_date`, `to: out_of_range`, `user_id \| record \| before \| action: invalid`, `limit: out_of_range` |
-| GET | `/api/companies/:cid/audit/export?from&to&user_id&action&record&format=csv\|json` | – | The entries the filters select, oldest first, as a file sealed like the return files (`audit-log-<from>-<to>.csv`: `id, at, actor, action, ip, details` then the seal row; `.json`: `{list: "audit_log", company, trn, from, to, generator, generated_at, rows, signature}`); `POST /filings/check-file` verifies it. At most 100,000 entries (`409 too_many`). Admins only; audited `audit.exported` |
-| GET | `/api/companies/:cid/audit/amendments?from&to&user_id&kind&record&before&limit[&format=csv\|json]` | – | The amendments of the period across records (`revisions`), newest first: `[{id, at, kind, record_id, user_id, user, via, changes: [{field, old, new}]}]`, paged by `before` (an amendment `id`); only the kinds of record the member's access reaches. With `format`, a sealed file of every amendment selected, one row per changed field (`at, kind, record_id, user, via, field, old, new`), audited `audit.amendments_exported`. Admins only; `422 kind: invalid` |
+| GET | `/api/companies/:cid/audit?from&to&user_id&action&record&before&limit` | – | `[{id, at, actor, action, ip, details}]` newest first: `limit` entries (default 100, at most 500) older than `before` (the last `id` of the page before: keyset paging, each entry once). `from`/`to`: days in UAE time, both included; `action`: an action, or every action of a kind when it ends with a dot (`invoice.`); `record`: entries naming that id. Owners, admins and auditors. `422 from \| to: invalid_date`, `to: out_of_range`, `user_id \| record \| before \| action: invalid`, `limit: out_of_range` |
+| GET | `/api/companies/:cid/audit/export?from&to&user_id&action&record&format=csv\|json` | – | The entries the filters select, oldest first, as a file sealed like the return files (`audit-log-<from>-<to>.csv`: `id, at, actor, action, ip, details` then the seal row; `.json`: `{list: "audit_log", company, trn, from, to, generator, generated_at, rows, signature}`); `POST /filings/check-file` verifies it. At most 100,000 entries (`409 too_many`). Owners, admins and auditors; audited `audit.exported` |
+| GET | `/api/companies/:cid/audit/amendments?from&to&user_id&kind&record&before&limit[&format=csv\|json]` | – | The amendments of the period across records (`revisions`), newest first: `[{id, at, kind, record_id, user_id, user, via, changes: [{field, old, new}]}]`, paged by `before` (an amendment `id`); only the kinds of record the member's access reaches. With `format`, a sealed file of every amendment selected, one row per changed field (`at, kind, record_id, user, via, field, old, new`), audited `audit.amendments_exported`. Owners, admins and auditors; `422 kind: invalid` |
+| GET | `/api/companies/:cid/integrity[?audit=<seq>:<hash>&postings=<seq>:<hash>]` | – | `Integrity` (B159): both chains walked and every posted record compared with its last entry; the heads given (from a sealed return file, the FAF summary or a backup manifest) looked up. Owners, admins and auditors; `422 audit \| postings: invalid`; audited `integrity.checked {ok}` |
 
 ```ts
 type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
                 access: Partial<Record<Area, 'view' | 'none' | 'totals'>> | null; // restrictions and grant; {} for none
-                password_change_required: boolean };                              // asked for a new password, not changed yet
+                password_change_required: boolean;                                // asked for a new password, not changed yet
+                valid_until: string | null;                                       // the membership ends then (RFC 3339)
+                auditor: boolean };                                               // an accountant who only reads
 type MemberAccess = { user_id: string; role: Role; editable: boolean;
                       defaults: Record<Area, Level>;                    // what the role reaches
                       access: Partial<Record<Area, 'view' | 'none' | 'totals'>> }; // stored restrictions and grant
-type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string };
+type Invitation = { id: string; email: string; role: Role; invited_by: string; expires_at: string;
+                    valid_until: string | null; auditor: boolean };
+type ChainHead = { seq: number; hash: string };                                        // hex SHA-256
+type Integrity = {
+  ok: boolean; checked_at: string;
+  audit: { entries: number; head: ChainHead | null; break: { seq: number; reason: "missing" | "edited" | "relinked" } | null };
+  postings: { entries: number; head: ChainHead | null; break: { seq: number; reason: "missing" | "edited" | "relinked" } | null;
+              records: number; changed_count: number;                                   // records unlike their last entry
+              changed: { seq: number; kind: "invoices" | "journals" | "expenses" | "filings"; record: string;
+                         reason: "missing" | "changed" | "unreadable" }[] };            // the first 20, in chain order
+  anchors: { audit?: { seq: number; matches: boolean }; postings?: { seq: number; matches: boolean } };
+};
 ```
+
+A membership with `valid_until` ends at the first request after it (`403 membership_expired`) or at the hourly
+housekeeping: the membership, its tokens' grants to the company and its employee link go, audited `member.expired`,
+and the company key rotates at the next owner's or admin's `POST /automation/run` (`{rotated: true}`). An auditor's
+writes answer `403 auditor_read_only` before any handler (the read-only POSTs such as `/filings/check-file` pass),
+and each of their reads is audited `auditor.read {path}`. `GET /api/companies/:cid` says `auditor: true` for them
+(docs/SECURITY-MODEL.md "Roles").
 
 The invite link is `{origin}/invite#{token}`. The token sits in the URL fragment so it never
 reaches server logs or `Referer` headers. Invitations expire after 7 days and are invalidated by
@@ -1120,6 +1145,10 @@ company's for documents without one).
 ## Misc
 
 `GET /api/health` → `{ "ok": true, "version": "x.y.z", "build": {…}, … }` (no auth; `build` below).
+
+`GET /api/seal-key` → `{ algorithm: "ed25519", key_id, public_key }` (no auth; `public_key` base64): the public half
+of the key that signs this installation's return files, audit trail exports and FAF seals, for checking them offline
+with `fiscenvo verify-seal --key <public_key> <file> [<file>.seal]` (docs/TAX-FILING.md "Return files").
 
 ---
 
@@ -1435,7 +1464,8 @@ Filing integrator (encrypted; api_key write-only), `GET/PUT /api/companies/:cid/
 `{ provider: "manual" | "http" | "plugin:<install id>", endpoint_url?, api_key?, has_api_key }`.
 `manual` = export and file on EmaraTax yourself. `http` = bridge to an FTA-approved tax integrator (see
 `docs/TAX-FILING.md`). `plugin:<install id>` = a filing plugin granted `tax.file` ([PLUGINS.md](PLUGINS.md)):
-*Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`.
+*Submit* calls its `filing_submit`; opening a `submitted` return asks its `filing_status`. A plugin's answer is
+shown (`integrator_answer`) and applied only when an owner or admin confirms it (`mark-filed`).
 
 ## VAT groups
 
@@ -1543,8 +1573,13 @@ type Filing = {
                                        // excise: "5_value", "5" (stockpiling) ≥ 0 and "7" (other deductible; may be
                                        //   negative while box 7 stays ≥ 0, else 422 adjustments.7: out_of_range)
   notes?: string;
-  ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
+  ai_review?: { provider: string; model: string; at: string; findings: AiFinding[];
+               // what the AI saw (B168): at most 300 of each kind, flagged by the checks first, then the largest
+               coverage?: { selection: "flagged_then_largest"; sales: AiCoverage; purchases: AiCoverage } };
+               // AiCoverage = { total, reviewed, flagged, left_out: number; left_out_net_aed: string }
   approved?: { by: string; at: string };
+  integrator_answer?: { status: "filed" | "rejected"; reference: string | null; message: string | null };
+                                       // a submitted return of a filing plugin: its answer, shown and not applied
   changed_since_approval: boolean;     // live figures differ from the approved snapshot
   unverified_input_tax?: string | null; // VAT, live: input tax at risk under FTA Decision 13/2026 (check
                                        //   input_tax_supplier_unverified); not a figure, so recording a check after
@@ -1557,7 +1592,8 @@ type Filing = {
     ok: boolean;                       // nothing unexplained
     basis: "accrual" | "cash";
   } | null;
-  filing?: { reference?: string; filed_at?: string; paid_at?: string; via: "manual" | "integrator"; message?: string };
+  filing?: { reference?: string; filed_at?: string; paid_at?: string; via: string; // "manual", "integrator", "plugin:<id>"
+             message?: string; figures_sha256?: string }; // SHA-256 of the approved figures sent to an integrator, then filed
   vat?: {
     emirate: string;                   // box 1x used for standard-rated sales
     boxes: VatBox[];                   // EmaraTax VAT 201 layout, AED, adjustments applied
@@ -1645,19 +1681,19 @@ still owing is `due`, then `overdue`), and the overview a `registration` block:
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
-| GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`) |
+| GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`); for a return submitted through a filing plugin, the plugin's answer as `integrator_answer`. Writes nothing |
 | PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?, ct_errors?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9, 10 (any sign), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today), `.box: already_disclosed` (a submitted voluntary disclosure corrected that box of that period); Excise `corrections` take boxes 1-5 and 7 (value and tax); Corporate Tax `ct_errors` (left out: unchanged): `[{period, increase, description}]`, at most 20, `422 ct_errors.N.period: invalid_date \| out_of_range` (an earlier Tax Period's first day) `\| already_disclosed`, `.increase` (0.01 and up), `.description: required \| too_long`; on another kind `corrections` (Corporate Tax), `ct_errors`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `ct_errors`, `prefilled`, `box7` |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item; an item with `reason` needs the note (`422 note: required`) |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
 | POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `excise_correction_needs_voluntary_disclosure` or `ct_correction_needs_voluntary_disclosure` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
-| POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
-| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`) |
+| POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http` or a filing plugin) → `submitted`/`filed` (a plugin's `filed` stays `submitted` until confirmed with `mark-filed`), keeping `filing.figures_sha256`; `manual` → `409` |
+| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`); `409 filing_changed` when the approved figures are not those an integrator was sent (`filing.figures_sha256`). Confirms a filing plugin's `filed` answer |
 | POST | `…/:kind/:start/archive` | – | admin+ | a filed VAT or Excise return's audit file, seal, return files and audit trail kept again in Files → Tax archive (versions); answers the archive (`409 not_filed`) |
 | GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before anything was archived and for a member the folder is closed to (owners and admins only: it holds the audit trail) |
 | GET | `/api/companies/:cid/filings/vat/:start/refund-documents?format=csv\|xlsx\|pdf&limit=` | – | accountant+ (Tax and Purchases) | the period's purchases with the most input tax (20 by default, at most 200), sealed: support for a refund application (VAT311) |
-| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version) and `xml` (the same content as `<VATReturn form="VAT201">`); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line. Every file of every kind is sealed (JSON `signature`, a last CSV row `"signature"`, a last XLSX row `Signature`, a last XML element `<Signature>`, a last PDF comment line `%fiscenvo-seal`: `hmac-sha256:<key id>:<hex>` over the file's content, [TAX-FILING.md](TAX-FILING.md#return-files)); the VAT CSV ends with the return's details (`form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) before the seal. With `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` set, every VAT file and every JSON export carries them (`vendor_name`, `vendor_fta_registration`) |
+| GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version) and `xml` (the same content as `<VATReturn form="VAT201">`); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line. Every file of every kind is sealed (JSON `signature`, a last CSV row `"signature"`, a last XLSX row `Signature`, a last XML element `<Signature>`, a last PDF comment line `%fiscenvo-seal`: `hmac-sha256:<key id>:<hex>;ed25519:<public key id>:<signature>` over the file's content, the signature checked offline with `GET /api/seal-key`'s key, [TAX-FILING.md](TAX-FILING.md#return-files)); every file also carries the integrity chains' heads (`integrity`, `audit_chain`, `postings_chain`); the VAT CSV ends with the return's details (`form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) before the seal. With `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` set, every VAT file and every JSON export carries them (`vendor_name`, `vendor_fta_registration`) |
 | POST | `/api/companies/:cid/filings/check-file` | `{file, seal?}` (data URL, at most 6 MB decoded; `seal`: the text of an FTA Audit File's `.seal` file, at most 1,000 characters) | all | `{format: "json" \| "csv" \| "xlsx" \| "xml" \| "pdf" \| "faf", status: "unchanged" \| "changed" \| "unknown_key" \| "unsigned"}`: whether a return file (VAT, Excise, the Corporate Tax pack and its transfer pricing schedule) is still exactly as this server exported it (`unknown_key`: sealed by another server; `unsigned`: no seal found). With a `seal` the file is checked as the FTA Audit File it seals ([FAF.md](FAF.md#seal)), whatever its first bytes (one saved again with other line ends reads as `changed`); without it, `{format: "faf", status: "unsigned"}`. Nothing is stored. `422 file: invalid \| too_large`, `seal: too_long` |
 
 Every change is written only over the filing as the request read it: a request that raced another

@@ -606,6 +606,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   who changed what and when, with the values before and after, encrypted like the record. The same history covers supplier profiles (bank details included, with an email to the owners and admins when they change), employees' pay, bank rules, approval thresholds, recurring invoices and purchase orders. A filed VAT
   period is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
   corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).
+- **Tamper-evident records**: the audit trail and every posted document (issued invoices and credit notes, journals, purchases, filed returns) are linked by SHA-256 hash chains. **Integrity of the records** names the first entry deleted, edited or put back from an older copy outside the app, and the chains' last entries go into every sealed return file, the FAF summary and the backup, where a later check finds them again ([details](docs/SECURITY-MODEL.md#other-controls)).
+- **Auditors for a time**: invite your external auditor or an FTA auditor who reads every area, the audit trail and the integrity check and changes nothing, each read in the audit trail; any membership can end on a date, after which the company key is replaced ([details](docs/SECURITY-MODEL.md#roles)).
+- **Signed return files**: every return file, audit trail export and FAF seal also carries an Ed25519 signature that anyone checks offline with the installation's public key (`fiscenvo verify-seal`); a filing plugin's "filed" waits for an owner's confirmation, and the AI tax review says how many documents it saw ([details](docs/TAX-FILING.md#return-files)).
 - A purchase whose supplier and document number are already recorded is refused unless confirmed, and an
   edit of an expense, customer or item that someone else changed meanwhile is refused instead of overwriting it.
 - Passwords of at least 12 characters; common and sequential ones are refused, and none of the last five can be reused.
@@ -764,6 +767,9 @@ The full design is in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). In short
   - sessions are bound to the fingerprint, `User-Agent` and network;
   - signatures cannot be replayed;
   - a mismatch burns the session immediately.
+- **Device-bound sessions (DBSC)** where the browser supports them (Chrome on Windows first): the session is also bound to a key in the computer's TPM, so copied browser files do not carry it elsewhere.
+- **Breached passwords refused**: the 100,000 passwords most found in breach data are checked offline, whole and as the word inside a longer password.
+- **Optional malware scan** (ClamAV, set by the operator) of every file from outside: CVs, supplier portal invoices, request links, employees' documents and bills by email.
 - **More:** TOTP codes usable once; rate limiting and timing-safe login; a strict CSP with
   hashed bootstrap; HSTS; SSRF-safe outgoing requests; `no-store` API responses; an audit trail.
 - **Monitoring:** security events go to the audit log, to JSON logs for a SIEM and, for sign-ins from a new
@@ -921,8 +927,8 @@ The end-to-end test drives the real API with signed requests through the whole l
 - [x] Supplier portal, supplier payments by ISO 20022 pain.001 or CSV file, credit card accounts, WooCommerce
 - [x] Custom fields and automation rules (no scripting language)
 - [x] Self-billed credit notes, sealed VAT return files (also XML) with an in-app check, the capital assets scheme and the actual-use adjustment, corrections by adjusting entries only, a required password change
+- [x] DBSC device-bound sessions, tamper-evident chains over the audit trail and posted documents, return files signed with Ed25519 and checked offline, auditors for a time
 - [ ] Direct EmaraTax filing once the FTA publishes an integrator API
-- [ ] DBSC device-bound sessions
 - [ ] An independent security audit
 
 ## Contributing

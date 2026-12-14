@@ -438,6 +438,13 @@ async fn moving_from_other_apps() {
     let (status, err) =
         ceo.call("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": { "a-eq": "3000" } }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    // The refused import released its lease before answering (B166): the import right after is not `busy`.
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM job_leases WHERE key = $1")
+        .bind(format!("migrate:{cid}"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(held, 0, "the refused import left its lease behind");
     close(None).execute(&db).await.unwrap();
     // Two imports at once: one lands, the other is refused.
     let path = format!("{base}/migrate/{id}/import");
