@@ -64,11 +64,11 @@
 					<tr><th>{t('lg.assets.name')}</th><th class="num">{t('vr.cas_w')}</th><th class="num">X</th><th class="num">Q</th><th class="num">{t('vr.cas_adjustment')}</th></tr>
 				</thead>
 				<tbody>
-					{#each r.capital_assets as c (c.asset_id + c.year)}
+					{#each r.capital_assets as c (c.asset_id + c.year + (c.after_disposal ? 'd' : '') + (c.reversal ? 'r' : ''))}
 						<tr>
 							<td>
 								{c.name}
-								<span class="hint block">{c.after_disposal ? t('vr.cas_after_disposal', { year: c.year, n: c.intervals }) : t('vr.cas_year', { year: c.year, n: c.intervals, from: date(c.year_start), to: date(c.year_end) })}</span>
+								<span class="hint block">{c.reversal ? t('vr.cas_reversal', { year: c.year, n: c.intervals }) : c.after_disposal ? t('vr.cas_after_disposal', { year: c.year, n: c.intervals }) : t('vr.cas_year', { year: c.year, n: c.intervals, from: date(c.year_start), to: date(c.year_end) })}</span>
 							</td>
 							<td class="num">{money(c.input_tax)}</td>
 							<td class="num">{Number(c.initial_percent)}%</td>

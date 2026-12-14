@@ -4,7 +4,8 @@ import type { Key } from '#lib/i18n/index.svelte.ts';
 
 export type Basis = 'accrual' | 'cash';
 export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense';
-export type Account = { code: string; name: string; type: AccountType; custom: boolean; balance?: string };
+/** `role`: kept for a role of the backend's ROLE_ACCOUNTS (interest income or expense), on its code or the next free one. */
+export type Account = { code: string; name: string; type: AccountType; custom: boolean; role?: string; balance?: string };
 export type LedgerSettings = {
 	basis: Basis;
 	accounts: Account[];
@@ -121,8 +122,8 @@ export type CapitalScheme = {
 };
 
 /** Account name in the current language: default accounts are translated, custom ones kept. */
-export function accountName(a: { code: string; name: string }): string {
-	const key = `lg.acct.${a.code}` as Key;
+export function accountName(a: { code: string; name: string; role?: string }): string {
+	const key = (a.role ? `lg.role.${a.role}` : `lg.acct.${a.code}`) as Key;
 	const s = t(key);
 	return s === key ? a.name : s;
 }

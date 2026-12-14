@@ -612,6 +612,10 @@ pub struct TransferInput {
     pub to_location_id: Uuid,
     pub lines: Vec<TransferLine>,
     pub notes: Option<String>,
+    /// The FTA's reference for a movement in or out of a designated zone (its transfer or licence reference): the
+    /// Excise FAF's TransferID (FTA Requirements Document, Appendix 2 and 6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fta_reference: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -629,6 +633,7 @@ pub struct TransferDoc {
 impl TransferInput {
     fn checked(mut self, locations: &[Location], catalogue: &[Item]) -> AppResult<Self> {
         self.notes = self.notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        self.fta_reference = self.fta_reference.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let mut e = Errors::default();
         let active = |id: Uuid| locations.iter().any(|l| l.id == id && !l.data.archived);
         if !active(self.from_location_id) {
@@ -673,6 +678,7 @@ impl TransferInput {
             }
         }
         e.opt_text("notes", &self.notes, 1000);
+        e.opt_text("fta_reference", &self.fta_reference, 50);
         e.finish()?;
         Ok(self)
     }
@@ -758,12 +764,27 @@ async fn put_transfer(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut t: Stored<TransferDoc> = load_one(&st, &ctx, TRANSFERS, id).await?;
-    if t.status != "draft" {
-        return Err(not_allowed(&t.status));
+    let status = t.status.clone();
+    if status == "sent" || status == "received" {
+        // The FTA's reference often comes after the goods moved: it alone can still be entered.
+        // shortcut: `save` checks the status, not the version: a receive read just before this commits writes over the
+        // reference; give `save` the row's updated_at if that race shows up.
+        let reference = input.fta_reference.clone().map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        let rest = |i: TransferInput| serde_json::to_value(TransferInput { fta_reference: None, ..i }).ok();
+        if rest(input) != rest(t.doc.input.clone()) {
+            return Err(not_allowed(&status));
+        }
+        let mut e = Errors::default();
+        e.opt_text("fta_reference", &reference, 50);
+        e.finish()?;
+        t.doc.input.fta_reference = reference;
+    } else if status != "draft" {
+        return Err(not_allowed(&status));
+    } else {
+        t.doc.input = input.checked(&load_locations(&st, &ctx).await?, &items::load_items(&st, &ctx).await?)?;
     }
-    t.doc.input = input.checked(&load_locations(&st, &ctx).await?, &items::load_items(&st, &ctx).await?)?;
     let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, TRANSFERS, &t, "draft").await?;
+    save(&mut tx, &ctx, TRANSFERS, &t, &status).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock_transfer.updated", json!({ "transfer_id": id })).await;
     Ok(Json(t.to_json()))
@@ -1805,6 +1826,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     to_location_id: find_location(st, ctx, &s("to").unwrap_or_default()).await?,
                     lines,
                     notes: s("notes"),
+                    fta_reference: None,
                 };
                 let t = create_transfer(st, ctx, input).await?;
                 let card = ChatAction {

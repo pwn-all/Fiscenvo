@@ -83,6 +83,8 @@ pub struct AddBacks {
     pub connected_excess: Decimal,
     /// Costs of earning exempt income.
     pub exempt_income_costs: Decimal,
+    /// Interest on loans from Related Parties that is not deductible (Art. 31; return field 9.2.6), entered by the user.
+    pub interest_specific: Decimal,
     /// Other add-backs entered by the user.
     pub other: Decimal,
 }
@@ -106,6 +108,7 @@ impl AddBacks {
             + self.private_use
             + self.connected_excess
             + self.exempt_income_costs
+            + self.interest_specific
             + self.other
     }
 }
@@ -123,7 +126,11 @@ pub struct BasisFigures {
     pub exempt_income: Decimal,
     /// Other deductions entered by the user.
     pub other_deductions: Decimal,
-    /// Net interest expenditure and EBITDA, for the interest limitation warning.
+    /// Interest expenditure and income in the P&L (return field 9.2.1; [`interest`]).
+    pub interest_expense: Decimal,
+    pub interest_income: Decimal,
+    /// Net interest expenditure (Art. 30(2)): the expenditure, less what another rule disallows (the Art. 31 add-back,
+    /// Art. 30(5)), less the income; negative for net interest income.
     pub net_interest: Decimal,
 }
 
@@ -195,10 +202,16 @@ pub struct Input {
     /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
     pub loss_continuity: bool,
     pub foreign_tax_credit: Decimal,
+    /// A Bank or Insurance Provider: the interest limitation rule does not apply (Art. 30(6)).
+    pub interest_excluded: bool,
     /// Tax Group: members' pre-grouping losses usable this period, already limited to the income
     /// attributable to each member (CT Law Art. 42(3); MD 301/2024 Art. 7). Used before the pool;
     /// what is not used stays with the members, outside the pool.
     pub pre_grouping: Decimal,
+    /// An Exempt Person's approved exemption takes effect on this day (Art. 4(4)); `exemption_pending`: applied for
+    /// (or not yet dated), so the tax is still computed.
+    pub exempt_from: Option<Date>,
+    pub exemption_pending: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -265,6 +278,19 @@ pub fn compute(inp: &Input) -> Result {
         w.push("period_before_ct".into());
         return out;
     }
+    // An Exempt Person owes no Corporate Tax from the start of the Tax Period its exemption takes effect in (Art. 4(4));
+    // until the FTA approves it, the tax is computed as for anyone. A date inside the period is the FTA's own ("any
+    // other date", Art. 4(4)): the app cannot split the period, so it says so.
+    match inp.exempt_from {
+        Some(from) if from <= inp.start => {
+            w.push("exempt_person".into());
+            (out.taxable_income, out.tax, out.payable) = (zero, zero, zero);
+            return out;
+        }
+        Some(from) if from <= inp.end => w.push("exemption_mid_period".into()),
+        _ if inp.exemption_pending => w.push("exemption_pending".into()),
+        _ => {}
+    }
     let len = months(inp.start, inp.end);
     if inp.first_period && !(6..=18).contains(&len) {
         w.push("first_period_length".into());
@@ -297,9 +323,13 @@ pub fn compute(inp: &Input) -> Result {
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
+    // AED 12m, in proportion to the length of a Tax Period of more or less than 12 months (MD 126/2023 Art. 8(1), (3)):
+    // a 12-month period of a leap year keeps the 12m.
     let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
-    let de_minimis = Decimal::from(INTEREST_DE_MINIMIS) * days / Decimal::from(365);
-    if inp.entity == Entity::Juridical && f.net_interest > de_minimis {
+    let de_minimis =
+        Decimal::from(INTEREST_DE_MINIMIS) * if len == 12 { Decimal::ONE } else { days / Decimal::from(365) };
+    // Natural persons, banks and insurers are outside the rule (Art. 30(6)).
+    if inp.entity == Entity::Juridical && !inp.interest_excluded && f.net_interest > de_minimis {
         w.push("interest_limitation_applies".into());
     }
 
@@ -429,6 +459,13 @@ pub struct Profile {
     pub mne_member: bool,
     /// Exempt Person (Art. 4): cannot be a member of a Tax Group (Art. 40(1)(e)).
     pub exempt: bool,
+    /// The exemption's category and approval (Art. 4(1), (3)-(4)); it stops the computation from `effective_from`.
+    pub exemption: Option<Exemption>,
+    /// A Bank or Insurance Provider: outside the interest limitation rule (Art. 30(6)(a), (b)).
+    pub bank_or_insurer: bool,
+    /// Codes of the company's own accounts that hold interest income or expense, besides the accounts kept for those
+    /// roles (`ledger::ROLE_ACCOUNTS`), e.g. a "Loan interest" account brought over from another app.
+    pub interest_accounts: Vec<String>,
     /// Basis used unless a period chooses otherwise.
     pub basis: Basis,
     /// Unused tax losses from before the books in this app.
@@ -449,6 +486,9 @@ impl Default for Profile {
             qualifying_free_zone: false,
             mne_member: false,
             exempt: false,
+            exemption: None,
+            bank_or_insurer: false,
+            interest_accounts: vec![],
             basis: Basis::Accrual,
             opening_losses: vec![],
             history: vec![],
@@ -456,6 +496,23 @@ impl Default for Profile {
             qfzp_rules: vec![],
         }
     }
+}
+
+/// Paragraphs of CT Law Art. 4(1): government entities (a, b), extractive and natural resource businesses (c, d),
+/// Qualifying Public Benefit Entities (e), investment and pension funds and their subsidiaries (f to h), others named
+/// by Cabinet Decision (i). Categories (f) to (i) apply to the FTA (Art. 4(3); FTA Decision 15/2026).
+pub const EXEMPTION_CATEGORIES: [&str; 9] = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+
+/// An Exempt Person's exemption, as the FTA approved it. Dates are `YYYY-MM-DD`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Exemption {
+    pub category: String,
+    pub applied_on: Option<String>,
+    /// The FTA's approval reference.
+    pub approved_ref: Option<String>,
+    /// From when the FTA exempts the person: the start of the Tax Period applied for, or its own date (Art. 4(4)).
+    pub effective_from: Option<String>,
 }
 
 /// Choices made in one period's return.
@@ -468,11 +525,15 @@ pub struct PeriodInputs {
     pub loss_continuity: Option<bool>,
     /// Natural persons: business turnover of the calendar year.
     pub turnover: Option<Decimal>,
+    /// A Qualifying Free Zone Person's answers for this Tax Period (`qfzp::CONDITIONS` → met); one not answered is
+    /// taken as met and reported (`ct_qfzp_conditions_unanswered`), as before the question existed.
+    pub qfzp_conditions: BTreeMap<String, bool>,
 }
 
 /// Manual adjustments a CT return accepts (all positive AED). `qfzp_non_qualifying_income` is a
-/// Qualifying Free Zone Person's own figure for the taxable income of its non-qualifying revenue.
-pub const ADJUSTMENTS: [&str; 7] = [
+/// Qualifying Free Zone Person's own figure for the taxable income taxed at 9% (its excluded revenue's);
+/// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6).
+pub const ADJUSTMENTS: [&str; 8] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
@@ -480,6 +541,7 @@ pub const ADJUSTMENTS: [&str; 7] = [
     "pension_excess",
     "foreign_tax_credit",
     "qfzp_non_qualifying_income",
+    "interest_specific",
 ];
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -522,6 +584,16 @@ async fn put_profile(
     for (i, l) in p.opening_losses.iter().enumerate() {
         e.decimal(&format!("opening_losses.{i}.amount"), l.amount, Decimal::ZERO, max, 2);
     }
+    p.interest_accounts.sort();
+    p.interest_accounts.dedup();
+    if p.interest_accounts.len() > 50 {
+        e.add("interest_accounts", "too_many");
+    }
+    for (i, c) in p.interest_accounts.iter().enumerate() {
+        if c.len() != 4 || !c.bytes().all(|b| b.is_ascii_digit()) || !(c.starts_with('4') || c.as_str() >= "5000") {
+            e.add(format!("interest_accounts.{i}"), "invalid"); // an income (4xxx) or cost (5xxx-9xxx) account
+        }
+    }
     if p.history.len() > 20 {
         e.add("history", "too_many");
     }
@@ -530,6 +602,19 @@ async fn put_profile(
             e.add(format!("history.{i}.end"), "before_start");
         }
         e.decimal(&format!("history.{i}.revenue"), h.revenue, Decimal::ZERO, max, 2);
+    }
+    if let Some(x) = &mut p.exemption {
+        if !EXEMPTION_CATEGORIES.contains(&x.category.as_str()) {
+            e.add("exemption.category", "invalid");
+        }
+        for (field, day) in [("applied_on", &mut x.applied_on), ("effective_from", &mut x.effective_from)] {
+            *day = day.take().filter(|d| !d.trim().is_empty());
+            if day.as_deref().is_some_and(|d| crate::validate::parse_date(d).is_none()) {
+                e.add(format!("exemption.{field}"), "invalid_date");
+            }
+        }
+        x.approved_ref = x.approved_ref.take().map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        e.opt_text("exemption.approved_ref", &x.approved_ref, 50);
     }
     e.finish()?;
     // The tags and classification rules have their own endpoints (and role).
@@ -626,24 +711,48 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
         private_use: tax.private_use,
         connected_excess: manual("connected_excess"),
         exempt_income_costs: Decimal::ZERO,
+        interest_specific: manual("interest_specific"),
         other: manual("other_addbacks"),
     }
 }
 
-/// The period's figures on one basis, from the ledger.
-pub fn basis_figures(pl: &ProfitAndLoss, adj: &BTreeMap<String, Decimal>) -> BasisFigures {
+/// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)): on the accounts
+/// kept for the interest roles (`ledger::ROLE_ACCOUNTS`) and on the accounts the profile names as interest.
+pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
+    pl.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(expense, income), l| {
+        let a = books.account(&l.code);
+        if !(a.role.is_some_and(|r| r.starts_with("interest_")) || tagged.contains(&l.code)) {
+            return (expense, income);
+        }
+        match a.kind {
+            ledger::AccountType::Expense => (expense + l.amount, income),
+            ledger::AccountType::Income => (expense, income + l.amount),
+            _ => (expense, income),
+        }
+    })
+}
+
+/// The period's figures on one basis, from the ledger, with its interest `(expense, income)`.
+pub fn basis_figures(
+    pl: &ProfitAndLoss,
+    adj: &BTreeMap<String, Decimal>,
+    interest: (Decimal, Decimal),
+) -> BasisFigures {
     let revenue = match pl.basis {
         ledger::Basis::Cash => pl.income_cash_basis,
         ledger::Basis::Accrual => pl.income_accrual_basis,
     } + pl.disposal_proceeds;
+    let add_backs = add_backs(&pl.tax, adj);
     BasisFigures {
         revenue,
         accounting_income: pl.profit_before_tax,
-        add_backs: add_backs(&pl.tax, adj),
         // Exempt income only counts when it is part of accounting income.
         exempt_income: adj.get("exempt_income").copied().unwrap_or_default().min(pl.other_income.max(Decimal::ZERO)),
         other_deductions: adj.get("other_deductions").copied().unwrap_or_default(),
-        net_interest: Decimal::ZERO,
+        interest_expense: interest.0,
+        interest_income: interest.1,
+        net_interest: interest.0 - add_backs.interest_specific - interest.1,
+        add_backs,
     }
 }
 
@@ -662,6 +771,9 @@ pub fn period_input(
     prior_periods: Vec<PriorPeriod>,
 ) -> (Input, ProfitAndLoss) {
     let basis = period.basis.unwrap_or(profile.basis);
+    // The details count only while the profile says Exempt Person; without them it is pending.
+    let exemption = profile.exempt.then(|| profile.exemption.clone().unwrap_or_default());
+    let exemption = exemption.as_ref();
     let accrual = books.profit_and_loss(start, end, ledger::Basis::Accrual);
     let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
     let input = Input {
@@ -675,14 +787,17 @@ pub fn period_input(
         turnover: period.turnover,
         basis,
         cash_basis_approved: period.cash_basis_approved,
-        accrual: basis_figures(&accrual, adj),
-        cash: Some(basis_figures(&cash, adj)),
+        accrual: basis_figures(&accrual, adj, interest(books, &accrual, &profile.interest_accounts)),
+        cash: Some(basis_figures(&cash, adj, interest(books, &cash, &profile.interest_accounts))),
         sbr_elected,
         prior_periods,
         losses,
         loss_continuity: period.loss_continuity.unwrap_or(true),
         foreign_tax_credit: adj.get("foreign_tax_credit").copied().unwrap_or_default(),
+        interest_excluded: profile.bank_or_insurer,
         pre_grouping: Decimal::ZERO,
+        exempt_from: exemption.and_then(|x| x.effective_from.as_deref()).and_then(crate::validate::parse_date),
+        exemption_pending: exemption.is_some_and(|x| x.effective_from.is_none()),
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
     (input, shown)
@@ -730,7 +845,10 @@ mod tests {
             losses: vec![],
             loss_continuity: true,
             foreign_tax_credit: Decimal::ZERO,
+            interest_excluded: false,
             pre_grouping: Decimal::ZERO,
+            exempt_from: None,
+            exemption_pending: false,
         }
     }
 
@@ -891,6 +1009,59 @@ mod tests {
         assert!(compute(&first).warnings.is_empty());
         first.start = date(2025, Month::May, 1);
         assert!(compute(&first).warnings.contains(&"first_period_length".to_string()));
+    }
+
+    /// An exemption approved from 1 January 2026 (applied for on 10 February 2027): no tax for 2026 and no relief
+    /// offered; not yet dated, the tax is computed as before; a date inside the period is flagged (Art. 4(4)).
+    #[test]
+    fn exempt_person_from_its_effective_date() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "600000", "2000000");
+        assert!(compute(&i).warnings.contains(&"sbr_available".to_string()));
+        i.exempt_from = Some(date(2026, Month::January, 1));
+        let r = compute(&i);
+        assert_eq!((r.taxable_person, r.tax, r.payable, r.sbr_eligible), (false, d("0.00"), d("0.00"), false));
+        assert_eq!(r.warnings, ["exempt_person"]);
+        // Effective the day after the period starts: the app cannot split the period.
+        i.exempt_from = Some(date(2026, Month::January, 2));
+        let r = compute(&i);
+        assert!(r.taxable_person && r.warnings.contains(&"exemption_mid_period".to_string()));
+        // Effective after the period: as before.
+        i.exempt_from = Some(date(2027, Month::January, 1));
+        assert!(compute(&i).taxable_person);
+        i.exempt_from = None;
+        i.exemption_pending = true;
+        let r = compute(&i);
+        assert_eq!((r.taxable_person, r.tax), (true, d("20250.00")));
+        assert!(r.warnings.contains(&"exemption_pending".to_string()));
+    }
+
+    /// Net interest of exactly AED 12m in a 12-month period passes and one fils more warns, a leap year included (MD
+    /// 126/2023 Art. 8(1), (3)); six months (184 days) allow 12m × 184 / 365 = 6,049,315.068...; natural persons,
+    /// banks and insurers are outside the rule (Art. 30(6)).
+    #[test]
+    fn interest_limitation_at_the_de_minimis() {
+        let warns = |i: &Input| compute(i).warnings.contains(&"interest_limitation_applies".to_string());
+        let with = |start, end, net: &str| {
+            let mut i = input(start, end, "100000", "5000000");
+            i.accrual.net_interest = d(net);
+            i
+        };
+        for y in [2026, 2028] {
+            let (s, e) = year(y);
+            assert!(!warns(&with(s, e, "12000000")) && warns(&with(s, e, "12000000.01")), "{y}");
+        }
+        let mut half = with(date(2026, Month::July, 1), date(2026, Month::December, 31), "6049315.06");
+        half.first_period = true;
+        assert!(!warns(&half));
+        half.accrual.net_interest = d("6049315.07");
+        assert!(warns(&half));
+        let (s, e) = year(2026);
+        let mut np = with(s, e, "20000000");
+        (np.entity, np.turnover) = (Entity::NaturalPerson, Some(d("5000000")));
+        let mut bank = with(s, e, "20000000");
+        bank.interest_excluded = true;
+        assert!(!warns(&np) && !warns(&bank));
     }
 
     #[test]

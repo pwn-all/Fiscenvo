@@ -150,10 +150,11 @@ enum Ty {
 use Ty::{D, L, N, S};
 
 type Fields = &'static [(&'static str, Ty)];
+type Table = (&'static str, &'static str, Fields, Fields, &'static [usize]);
 
 /// Each table: its start and end markers, the body fields, the fields after the end marker, and which
 /// body columns the footer's first totals add up.
-const TABLES: [(&str, &str, Fields, Fields, &[usize]); 4] = [
+const TABLES: [Table; 4] = [
     (
         "CompInfoStart",
         "CompInfoEnd",
@@ -237,6 +238,74 @@ const TABLES: [(&str, &str, Fields, Fields, &[usize]); 4] = [
     ),
 ];
 
+/// The Excise file (RD Appendix 6): the same company information and general ledger, the excise purchase and supply
+/// listings, and the stock file (no totals in its footer).
+const EXCISE_TABLES: [Table; 5] = [
+    TABLES[0],
+    (
+        "PurcDataStart",
+        "PurcDataEnd",
+        &[
+            ("SupplierName", S(100)),
+            ("SupplierTIN/TRN", S(15)),
+            ("InvoiceDate", D),
+            ("InvoiceNo", S(50)),
+            ("PermitNo", S(20)),
+            ("LineNo", L),
+            ("ProductDescription", S(250)),
+            ("PurchaseValueAED", N),
+            ("ExciseTaxValueAED", N),
+            ("TaxCode", S(20)),
+            ("FCYCode", S(3)),
+            ("PurchaseFCY", N),
+            ("ExciseTaxFCY", N),
+        ],
+        &[("PurchaseTotalAED", N), ("ExciseTaxTotalAED", N), ("TransactionCountTotal", L)],
+        &[7, 8],
+    ),
+    (
+        "SuppDataStart",
+        "SuppDataEnd",
+        &[
+            ("CustomerName", S(100)),
+            ("CustomerTIN/TRN", S(15)),
+            ("InvoiceDate", D),
+            ("InvoiceNo", S(50)),
+            ("LineNo", L),
+            ("ProductDescription", S(250)),
+            ("SupplyValueAED", N),
+            ("ExciseTaxValueAED", N),
+            ("TaxCode", S(2)),
+            ("Country", S(50)),
+            ("FCYCode", S(3)),
+            ("SupplyFCY", N),
+            ("ExciseTaxFCY", N),
+        ],
+        &[("SupplyTotalAED", N), ("ExciseTaxTotalAED", N), ("TransactionCountTotal", L)],
+        &[6, 7],
+    ),
+    TABLES[3],
+    (
+        "SFStart",
+        "SFEnd",
+        &[
+            ("WarehouseID", S(20)),
+            ("ProductCode", S(20)),
+            ("ExciseRate", N),
+            ("TransactionType", S(250)),
+            ("MovementDetails", S(250)),
+            ("TransferID", S(50)),
+            ("TransactionDate", D),
+            ("TaxPaymentDate", D),
+            ("StockDutyStatus", S(100)),
+            ("StockAdjustment", S(250)),
+            ("GoodsLocation", S(50)),
+        ],
+        &[],
+        &[],
+    ),
+];
+
 /// The problem with one value, if any.
 fn bad(ty: Ty, v: &str) -> Option<&'static str> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -256,13 +325,22 @@ fn bad(ty: Ty, v: &str) -> Option<&'static str> {
 /// footer totals. This is the output control that tells the user the FAF was not generated correctly
 /// (FTA Certification Guidelines, Appendix 2 "Output Controls"). Each problem names the file line.
 pub fn verify(csv: &str) -> Vec<Value> {
+    verify_tables(csv, &TABLES)
+}
+
+/// `verify` for the Excise file (Appendix 6), its stock file included.
+pub fn verify_excise(csv: &str) -> Vec<Value> {
+    verify_tables(csv, &EXCISE_TABLES)
+}
+
+fn verify_tables(csv: &str, tables: &[Table]) -> Vec<Value> {
     let lines: Vec<&str> = csv.strip_suffix("\r\n").unwrap_or(csv).split("\r\n").collect();
     let mut errors = Vec::new();
     let mut err = |line: usize, field: &str, error: &str| {
         errors.push(json!({ "line": line + 1, "field": field, "error": error }));
     };
     let mut at = 0;
-    for (start, end, body, footer, sums) in TABLES {
+    for &(start, end, body, footer, sums) in tables {
         if lines.get(at) != Some(&start) {
             err(at, start, "missing");
             return errors; // the rest cannot be located
@@ -313,7 +391,7 @@ pub fn verify(csv: &str) -> Vec<Value> {
         at += 1;
     }
     if at != lines.len() {
-        err(at, "GLDataEnd", "field_count"); // rows after the last table
+        err(at, tables.last().map_or("", |t| t.1), "field_count"); // rows after the last table
     }
     errors
 }
@@ -722,6 +800,9 @@ fn excise_code(kind: Option<&str>, zone: bool) -> &'static str {
     }
 }
 
+/// The Stock File row for the stock held when the registration (or a new excise model) took effect.
+const OPENING_AT_REGISTRATION: &str = "Opening stock at registration";
+
 /// The movement types of the Stock File (TransactionType).
 fn stock_type(kind: items::EventKind, tag: Option<&str>, qty: Decimal) -> &'static str {
     use items::EventKind as K;
@@ -783,6 +864,9 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         (p_value, p_tax) = (p_value + value, p_tax + tax);
         imports_tax += tax;
         let zone = b.zone(m.data.location_id.unwrap_or(main)).is_some();
+        // Stock is recorded in AED: a receipt bought in another currency shows it at the purchase's rate.
+        let fcy = expense.filter(|x| x.currency != "AED");
+        let in_fcy = |aed: Decimal| fcy.map_or(Decimal::ZERO, |x| aed / x.fx());
         out += &row(vec![
             text(expense.map_or("", |x| x.supplier_name.as_str()), 100),
             text(expense.and_then(|x| x.supplier_trn.as_deref()).unwrap_or(""), 15),
@@ -794,9 +878,9 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             money(value),
             money(tax),
             excise_code(e.map(|e| e.kind), zone).into(),
-            "XXX".into(), // stock is recorded in AED
-            money(Decimal::ZERO),
-            money(Decimal::ZERO),
+            fcy.map_or_else(|| "XXX".into(), |x| text(&x.currency, 3)),
+            money(in_fcy(value)),
+            money(in_fcy(tax)),
         ]);
     }
     out += &row(vec!["PurcDataEnd".into(), money(p_value), money(p_tax), receipts.len().to_string()]);
@@ -822,6 +906,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         let zone = b.zone(s.doc.input.location_id.unwrap_or(main)).is_some();
         let customer = s.doc.customer.as_ref().map(|c| &c.data);
         let foreign = s.doc.input.currency != "AED";
+        let fx = s.doc.fx();
         for (i, l) in s.doc.input.lines.iter().enumerate() {
             let Some((item, x)) = l.item_id.and_then(|id| b.excise(id)) else { continue };
             let tax = match kind {
@@ -850,7 +935,8 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                 },
                 if foreign { text(&s.doc.input.currency, 3) } else { "XXX".into() },
                 money(if foreign { sign * t.lines[i].net } else { Decimal::ZERO }),
-                money(Decimal::ZERO), // excise is computed in AED
+                // Excise is computed in AED; shown at the document's rate too.
+                money(if foreign { tax / fx } else { Decimal::ZERO }),
             ]);
         }
     }
@@ -867,7 +953,12 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     let catalogue: Vec<items::Item> = b.items.values().cloned().collect();
     let vals = items::valuations_at(st, ctx, &catalogue, Some(to)).await?;
     let tags: HashMap<Uuid, &items::MovementData> = b.movements.iter().map(|m| (m.id, &m.data)).collect();
-    let numbers: HashMap<Uuid, &str> = b.transfers.iter().map(|t| (t.id, t.number.as_str())).collect();
+    // TransferID: the FTA's transfer or licence reference, else our own number (also in MovementDetails).
+    let numbers: HashMap<Uuid, &str> =
+        b.transfers.iter().map(|t| (t.id, t.doc.input.fta_reference.as_deref().unwrap_or(&t.number))).collect();
+    // The stock held when the excise registration took effect, and when the sugar levy model started for drinks
+    // (Appendix 2 "Open stock balances when Excise law implemented"), in the periods holding those days.
+    let registered = b.profile.registered_from.as_deref().and_then(v::parse_date);
     let paid = filings::paid_periods(st, ctx, "excise").await?;
     let paid_on = |d: Date| paid.iter().find(|(s, e, _)| *s <= d && d <= *e).map(|(_, _, p)| *p);
     let mut sorted: Vec<&items::Item> = catalogue.iter().collect();
@@ -888,6 +979,16 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             let status = if zone.is_some() { "Duty suspended" } else { "Duty paid" };
             let place = text([l.label(), l.data.address.clone().unwrap_or_default()].join(" ").trim(), 50);
             let opening = here.iter().rev().find(|a| a.date < from).map_or(Decimal::ZERO, |a| a.location_on_hand);
+            let drink = matches!(x.category.as_str(), "sweetened" | "carbonated");
+            let mut marks: Vec<(Date, &str)> = [
+                registered.map(|d| (d, "excise registration")),
+                drink.then(|| (excise::sugar_model_from(), "sugar levy model (Cabinet Decision 197/2025)")),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|(d, _)| within(*d) && registered.is_some_and(|r| *d >= r))
+            .collect();
+            marks.sort();
             let mut balance = opening;
             let mut line =
                 |kind: &str, details: String, transfer: &str, day: Date, tax_paid: Option<Date>, adjustment: &str| {
@@ -907,7 +1008,15 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     ])
                 };
             out += &line("Opening balance", format!("Quantity {}", opening.normalize()), "", from, None, "");
+            let mark = |d: Date, what: &str, held: Decimal| {
+                (OPENING_AT_REGISTRATION, format!("Quantity {} · {what}", held.normalize()), d)
+            };
+            let mut pending = marks.iter().peekable();
             for a in here.iter().filter(|a| within(a.date)) {
+                while let Some((d, what)) = pending.next_if(|(d, _)| *d <= a.date) {
+                    let (kind, details, day) = mark(*d, what, balance);
+                    out += &line(kind, details, "", day, None, "");
+                }
                 let tag = tags.get(&a.source_id).and_then(|m| m.excise.as_deref());
                 let taxed =
                     events.iter().any(|e| e.source_id == a.source_id && e.item_id == item.id && e.tax > Decimal::ZERO);
@@ -932,6 +1041,10 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                     &adjustment,
                 );
             }
+            for (d, what) in pending {
+                let (kind, details, day) = mark(*d, what, balance);
+                out += &line(kind, details, "", day, None, "");
+            }
             stock_ok &= balance == val.at(l.id);
         }
     }
@@ -947,6 +1060,26 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     if !b.profile.export_evidence {
         warnings.push("exports_not_deducted");
     }
+    // A movement in or out of a designated zone the FTA gave no reference for: TransferID is our own number.
+    let zone_moved = |t: &&crate::inventory::Stored<crate::inventory::TransferDoc>| {
+        let d = &t.doc;
+        let moved =
+            [&d.sent_date, &d.received_date].iter().any(|x| x.as_deref().and_then(v::parse_date).is_some_and(within));
+        moved && (b.zone(d.input.from_location_id).is_some() || b.zone(d.input.to_location_id).is_some())
+    };
+    let unreferenced: Vec<Uuid> = b
+        .transfers
+        .iter()
+        .filter(|t| t.status == "sent" || t.status == "received")
+        .filter(zone_moved)
+        .filter(|t| t.doc.input.fta_reference.is_none())
+        .map(|t| t.id)
+        .collect();
+    if !unreferenced.is_empty() {
+        warnings.push("zone_transfer_reference_missing");
+    }
+    let file_errors = verify_excise(&out);
+    let file_ok = file_errors.is_empty();
     let purchases_ok = round2(imports_tax) == round2(return_imports);
     let supplies_ok = round2(s_tax) == round2(return_supplies);
     let summary = json!({
@@ -957,7 +1090,10 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
                       "return_excise": round2(return_supplies), "ok": supplies_ok },
         "stock": { "lines": sf_count, "ok": stock_ok },
         "ledger": ledger,
-        "ok": purchases_ok && supplies_ok && stock_ok && ledger["ok"] == true,
+        "file": { "ok": file_ok, "problems": file_errors.len(),
+                  "errors": file_errors.into_iter().take(50).collect::<Vec<_>>() },
+        "transfers_without_reference": unreferenced,
+        "ok": purchases_ok && supplies_ok && stock_ok && file_ok && ledger["ok"] == true,
         "warnings": warnings,
     });
     Ok(Built { csv: out, summary })
@@ -1092,6 +1228,45 @@ mod tests {
             [p(12, "TransactionCountTotal", "total_mismatch")]
         );
         assert_eq!(problems(good.replace("SuppDataStart\r\n", "")), [p(7, "SuppDataStart", "missing")]);
+    }
+
+    /// The Excise file is read back too: its listings, the stock file's dates and columns, and the footer totals.
+    #[test]
+    fn verify_reads_the_excise_file_back() {
+        let good = "CompInfoStart\r\nFalcon,,100234567800003,,,,,01-10-2026,31-10-2026,11-12-2026,Fiscenvo 1,FAFv1.0.0\r\n\
+                    CompInfoEnd\r\nPurcDataStart\r\n\
+                    Gulf Imports,,02-10-2026,B1,IMP-1,1,Volt Energy,400.00,500.00,T,USD,108.92,136.15\r\n\
+                    PurcDataEnd,400.00,500.00,1\r\nSuppDataStart\r\nSuppDataEnd,0.00,0.00,0\r\n\
+                    GLDataStart\r\nGLDataEnd,0.00,0.00,0,AED\r\nSFStart\r\n\
+                    DZ-0001,FG20,100.00,Opening stock at registration,Quantity 290,,01-01-2026,31-12-9999,Duty suspended,,JA\r\n\
+                    DZ-0001,FG20,100.00,Transfer out,Quantity -200,DZ-99,06-10-2026,14-11-2026,Duty suspended,,JA\r\nSFEnd\r\n";
+        assert!(verify_excise(good).is_empty(), "{:?}", verify_excise(good));
+        assert!(!verify(good).is_empty(), "not a VAT file");
+        let problems = |csv: String| -> Vec<(u64, String, String)> {
+            verify_excise(&csv)
+                .iter()
+                .map(|e| {
+                    (
+                        e["line"].as_u64().unwrap(),
+                        e["field"].as_str().unwrap().into(),
+                        e["error"].as_str().unwrap().into(),
+                    )
+                })
+                .collect()
+        };
+        let p = |line: u64, field: &str, error: &str| (line, field.to_string(), error.to_string());
+        assert_eq!(
+            problems(good.replace("DZ-99,06-10-2026", "DZ-99,2026-10-06")),
+            [p(13, "TransactionDate", "invalid")]
+        );
+        assert_eq!(problems(good.replace(",DZ-99,", ",")), [p(13, "SFStart", "field_count")], "a missing column");
+        assert_eq!(problems(good.replace("400.00,500.00,T", "400.00,500.0,T")), [p(5, "ExciseTaxValueAED", "invalid")]);
+        assert_eq!(
+            problems(good.replace("PurcDataEnd,400.00,500.00", "PurcDataEnd,400.00,499.99")),
+            [p(6, "ExciseTaxTotalAED", "total_mismatch")]
+        );
+        assert_eq!(problems(good.replace("SFEnd\r\n", "")), [p(14, "SFEnd", "missing")]);
+        assert_eq!(problems(good.replace(",T,USD,", ",T,USDX,")), [p(5, "FCYCode", "too_long")]);
     }
 
     #[test]

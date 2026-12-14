@@ -162,6 +162,24 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::CORPORATE_TAX, "Corporate Tax", AccountType::Expense),
 ];
 
+/// Accounts kept for a role at the code reserved for it: `(role, code, name, type)`. Loans and facilities post their
+/// interest here, and Corporate Tax reads net interest from them (CT Law Art. 30; `corporate_tax::interest`).
+pub const ROLE_ACCOUNTS: [(&str, &str, &str, AccountType); 2] = [
+    ("interest_income", "4150", "Interest income", AccountType::Income),
+    ("interest_expense", "7150", "Interest expense", AccountType::Expense),
+];
+
+/// The code of a role's account: its reserved code, else the next free one of the nine after it when a company's own
+/// account already holds that code (that account keeps its meaning, `chart`). Custom accounts are only ever added, and
+/// never on a code the chart shows, so the answer of a company never changes; `None` when all ten are taken.
+pub fn role_code(s: &LedgerSettings, role: &str) -> Option<String> {
+    let (_, code, _, _) = ROLE_ACCOUNTS.iter().find(|r| r.0 == role)?;
+    let first: u32 = code.parse().ok()?;
+    (first..first + 10)
+        .map(|c| c.to_string())
+        .find(|c| !s.accounts.iter().any(|a| a.code == *c) && !DEFAULT_ACCOUNTS.iter().any(|d| d.0 == c))
+}
+
 /// Ledger account for an expense category (`expenses::CATEGORIES`).
 pub fn expense_account(category: &str) -> &'static str {
     match category {
@@ -270,6 +288,9 @@ pub struct Account {
     #[serde(rename = "type")]
     pub kind: AccountType,
     pub custom: bool,
+    /// The `ROLE_ACCOUNTS` role it is kept for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<&'static str>,
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
@@ -304,16 +325,32 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
             name: name.to_string(),
             kind: *kind,
             custom: false,
+            role: None,
         })
         .chain(s.accounts.iter().map(|a| Account {
             code: a.code.clone(),
             name: a.name.clone(),
             kind: a.kind,
             custom: true,
+            role: None,
+        }))
+        .chain(ROLE_ACCOUNTS.iter().filter_map(|(role, _, name, kind)| {
+            Some(Account {
+                code: role_code(s, role)?,
+                name: name.to_string(),
+                kind: *kind,
+                custom: false,
+                role: Some(role),
+            })
         }))
         .collect();
     all.sort_by(|a, b| a.code.cmp(&b.code));
     all
+}
+
+/// The chart of a company with these accounts of its own (`chart` without the other settings).
+pub fn chart_of(custom: &[CustomAccount]) -> Vec<Account> {
+    chart(&LedgerSettings { accounts: custom.to_vec(), ..Default::default() })
 }
 
 /// The chart with the company's own bank accounts (1011… from the bank module) and credit cards (2020…) in it.
@@ -322,7 +359,7 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
     for (code, name) in crate::bank::ledger_codes(st, ctx).await? {
         if !all.iter().any(|a| a.code == code) {
             // A credit card's code (2020–2049) is a liability.
-            all.push(Account { kind: kind_by_code(&code), code, name, custom: false });
+            all.push(Account { kind: kind_by_code(&code), code, name, custom: false, role: None });
         }
     }
     all.sort_by(|a, b| a.code.cmp(&b.code));
@@ -428,6 +465,7 @@ impl Chart {
             name: code.into(),
             kind: kind_by_code(code),
             custom: false,
+            role: None,
         })
     }
 }
@@ -679,7 +717,25 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 PostLine::debit(acct::DEFERRED_REVENUE, advance),
                 PostLine::credit(acct::VAT_OUTPUT, vat),
             ];
-            doc.push(PostLine::credit(acct::OTHER_INCOME, asset_net));
+            // An asset sold is other income on the date of supply, the day its disposal takes it out of the register
+            // (IAS 16.67-71); in another month than the invoice it waits in accrued income or deferred revenue.
+            let supplied =
+                crate::filings::tax_date(s).filter(|d| s.doc.asset_income_on_supply && !same_month(*d, issue));
+            match supplied.filter(|_| !asset_net.is_zero()) {
+                Some(d) => {
+                    let contra = if d < issue { acct::ACCRUED_INCOME } else { acct::DEFERRED_REVENUE };
+                    doc.push(PostLine::credit(contra, asset_net));
+                    out.push(entry(
+                        d,
+                        "revenue_recognition",
+                        s.id,
+                        &reference,
+                        &format!("Asset sold: {memo}"),
+                        vec![PostLine::debit(contra, asset_net), PostLine::credit(acct::OTHER_INCOME, asset_net)],
+                    ));
+                }
+                None => doc.push(PostLine::credit(acct::OTHER_INCOME, asset_net)),
+            }
             let net = net + advance - asset_net;
             match revenue_schedule(s, issue, net).filter(|_| !agent && !s.doc.input.deposit) {
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
@@ -1059,6 +1115,10 @@ pub struct AssetSale {
     pub credited: Decimal,
     /// A credit note took the whole sale back on this day: the asset is in the register again from then.
     pub returned: Option<String>,
+    /// Under the capital assets scheme: what the sale made the years left count as ("taxable" or "exempt"), kept when
+    /// a credit note takes it back so the years it settled are reversed, not erased (`recovery::CapitalAsset::returned`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1254,6 +1314,10 @@ fn capital(assets: &[Asset], expenses: &[StoredExpense]) -> Vec<crate::recovery:
                     .unwrap_or_default(),
                 attribution: purchase.map(|e| e.data.attribution.clone()),
                 disposed: a.disposed,
+                returned: a
+                    .returned_sale()
+                    .zip(a.sale.as_ref().and_then(|s| s.disposal.clone()))
+                    .map(|((d, r), h)| (d, r, h)),
                 scheme,
             })
         })
@@ -2383,7 +2447,7 @@ async fn accounts(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<R
             .map(|a| {
                 let b = balances.get(&a.code).copied().unwrap_or_default();
                 let natural = if matches!(a.kind, AccountType::Asset | AccountType::Expense) { b } else { -b };
-                json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "balance": natural })
+                json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "role": a.role, "balance": natural })
             })
             .collect::<Vec<_>>()
     )))
@@ -2699,16 +2763,19 @@ pub(crate) async fn sell_assets(
                 if date < before.acquired {
                     return Err(AppError::field("issue_date", "out_of_range"));
                 }
+                // A taxable (5% or 0%) or exempt sale: what the capital assets scheme's remaining years count as.
+                let how =
+                    data.capital_scheme.is_some().then(|| if l.tax_category == "E" { "exempt" } else { "taxable" });
                 data.sale = Some(AssetSale {
                     invoice_id: s.id,
                     date: date.to_string(),
                     proceeds: lt.net_aed,
                     credited: Decimal::ZERO,
                     returned: None,
+                    disposal: how.map(Into::into),
                 });
-                // A taxable (5% or 0%) or exempt sale: what the capital assets scheme's remaining years count as.
                 if let Some(c) = &mut data.capital_scheme {
-                    c.disposal = Some(if l.tax_category == "E" { "exempt" } else { "taxable" }.into());
+                    c.disposal = how.map(Into::into);
                 }
             }
             // A credit or debit note corrects the invoice that sold it.
@@ -2719,7 +2786,8 @@ pub(crate) async fn sell_assets(
                 if sale.credited >= sale.proceeds {
                     sale.returned = Some(date.to_string());
                     if let Some(c) = &mut data.capital_scheme {
-                        c.disposal = None;
+                        // A sale recorded before `sale.disposal` existed has its treatment on the scheme only.
+                        sale.disposal = sale.disposal.take().or(c.disposal.take());
                     }
                 }
             }
@@ -2731,6 +2799,11 @@ pub(crate) async fn sell_assets(
             manual_asset(id, &data)
         };
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(Some(&before), after.as_ref())).await?;
+        // Its capital assets scheme entries (the years a sale settles, their reversal by a credit note) are input tax
+        // of the periods they are reported in: none may move in a closed one.
+        if before.capital_scheme.is_some() {
+            ensure_recovery_unlocked(st, ctx, &expenses, std::slice::from_ref(&before), after.as_slice()).await?;
+        }
         let row_id = row.map_or_else(Uuid::now_v7, |r| r.id);
         let expense_id = if before.source == "expense" { Some(id) } else { None };
         crate::revisions::record(tx, ctx, "fixed_assets", id, row.map(|r| &r.data), &data).await?;
@@ -3410,6 +3483,40 @@ mod tests {
         let tiny: Vec<Decimal> =
             spread(d("0.02"), day("2026-01-01"), day("2026-04-01")).into_iter().map(|x| x.1).collect();
         assert_eq!(tiny, vec![d("0.01"), d("0.01"), d("0.00"), d("0.00")]);
+    }
+
+    /// A van delivered on 28 December 2026 and invoiced on 5 January 2027 for 50,000: its income is 2026's, the year
+    /// its disposal is; issued before this rule, an invoice keeps its income on the issue date (books never move).
+    #[test]
+    fn asset_sale_income_on_the_date_of_supply() {
+        let mut inv = invoice("invoice", "2027-01-05", "50000", None, &[]);
+        inv.doc.input.supply_date = Some("2026-12-28".into());
+        inv.doc.input.lines[0].asset_id = Some(Uuid::now_v7());
+        let ch = chart0();
+        let other =
+            |ps: &[Posting], from: &str, to: &str| pl_of(ps, &ch, day(from), day(to), Basis::Accrual).other_income;
+        let old = invoice_postings(&inv, Basis::Accrual);
+        assert_eq!(
+            (other(&old, "2026-01-01", "2026-12-31"), other(&old, "2027-01-01", "2027-12-31")),
+            (d("0"), d("50000"))
+        );
+        inv.doc.asset_income_on_supply = true;
+        let ps = invoice_postings(&inv, Basis::Accrual);
+        all_balanced(&ps);
+        assert_eq!(
+            (other(&ps, "2026-01-01", "2026-12-31"), other(&ps, "2027-01-01", "2027-12-31")),
+            (d("50000"), d("0"))
+        );
+        let bs = balance_sheet_of(&ps, &ch, day("2027-01-31"), day("2027-01-01"), Basis::Accrual);
+        assert!(!bs.assets.iter().any(|l| l.code == acct::ACCRUED_INCOME && !l.amount.is_zero()), "1150 cleared");
+        // Supplied in the month of the invoice, or no date of supply: one entry, as before; the cash basis waits for
+        // the money.
+        for supply in [Some("2027-01-02"), None] {
+            inv.doc.input.supply_date = supply.map(Into::into);
+            let ps = invoice_postings(&inv, Basis::Accrual);
+            assert_eq!((ps.len(), other(&ps, "2027-01-01", "2027-01-31")), (1, d("50000")), "{supply:?}");
+        }
+        assert!(invoice_postings(&inv, Basis::Cash).is_empty(), "nothing received");
     }
 
     #[test]
@@ -4128,5 +4235,35 @@ mod tests {
         for (code, _, kind) in DEFAULT_ACCOUNTS {
             assert_eq!(kind_by_code(code), *kind, "{code}");
         }
+        for (_, code, _, kind) in ROLE_ACCOUNTS {
+            assert_eq!(kind_by_code(code), kind, "{code}");
+            assert!(!codes.contains(&code), "{code} is kept for its role");
+        }
+    }
+
+    /// A company that already has its own 4150 (migrated "Consultancy income") keeps it as it is; interest income
+    /// moves to the next free code, never onto that account.
+    #[test]
+    fn role_accounts_never_take_a_company_account() {
+        let own =
+            |code: &str, name: &str| CustomAccount { code: code.into(), name: name.into(), kind: kind_by_code(code) };
+        let fresh = LedgerSettings::default();
+        assert_eq!(
+            (role_code(&fresh, "interest_income"), role_code(&fresh, "interest_expense")),
+            (Some("4150".into()), Some("7150".into()))
+        );
+        let mut s = LedgerSettings {
+            accounts: vec![own("4150", "Consultancy income"), own("4200", "Rent received")],
+            ..Default::default()
+        };
+        assert_eq!(role_code(&s, "interest_income").as_deref(), Some("4151"));
+        let chart = chart(&s);
+        let at = |code: &str| chart.iter().find(|a| a.code == code).cloned().unwrap();
+        assert_eq!((at("4150").name.as_str(), at("4150").role), ("Consultancy income", None));
+        assert_eq!((at("4151").name.as_str(), at("4151").role), ("Interest income", Some("interest_income")));
+        assert_eq!(at("7150").role, Some("interest_expense"));
+        s.accounts.extend((1..10).map(|i| own(&format!("415{i}"), "Taken")));
+        assert_eq!(role_code(&s, "interest_income"), None, "all ten taken");
+        assert_eq!(role_code(&s, "unknown"), None);
     }
 }

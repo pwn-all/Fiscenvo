@@ -33,6 +33,8 @@ export type Transfer = {
 	to_location_id: string;
 	lines: TransferLine[];
 	notes?: string | null;
+	/** The FTA's reference for a movement in or out of a designated zone (the Excise FAF's TransferID). */
+	fta_reference?: string | null;
 	sent_date?: string | null;
 	received_date?: string | null;
 	created_by?: string | null;

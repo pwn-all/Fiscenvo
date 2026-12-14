@@ -434,7 +434,7 @@ asset in the return's *Partial exemption* card, also when it is nil (the registe
 
 **Disposal (58(2), (12), (15)).** When the asset is sold or written off before the end (other than with the business,
 below), say how the disposal is taxed (a sale on an invoice sets it from the line: taxable for a standard-rated or
-zero-rated line, exempt for an exempt one; a credit note that takes the whole sale back clears it):
+zero-rated line, exempt for an exempt one):
 the years after the year of disposal count as used for taxable supplies (a taxable sale), exempt supplies (an exempt
 sale) or not in the course of business, and their adjustments go in the return of the period of the disposal. The
 year of disposal itself is adjusted on its own use at its end. On deregistration with a deemed supply of the asset,
@@ -444,6 +444,16 @@ Example (`vat_recovery` test): a commercial building bought for AED 20,000,000 +
 April to March), all recovered (X = 100%), let as housing (exempt) from Year 3: Q = 0, so −100,000 in the return from
 1 April 2026; sold in May 2026 (exempt), Years 5 to 10 count as exempt: −600,000 more in the return for April to June
 2026.
+
+**A sale taken back by a credit note.** A credit note that takes the whole sale back corrects the supply in the period
+it is issued (Decree-Law Art. 61-62); it does not rewrite the sale's return. The years the sale settled stay in that
+return (and in the ledger of its date); their reversal is reported on the credit note's date, one row per year marked
+*reversed* (`reversal: true`), and the years are then adjusted again as they end on the asset's use, never in a
+period before the credit note. In the example, a credit note on 10 August 2026 leaves the April to June 2026 return at
+−700,000 and puts +600,000 in box 9 of July to September 2026. A credit note for part of the price changes nothing,
+and one that would change a scheme entry dated in a closed period is refused (`409 period_locked`). Sales taken back
+before this rule keep what they showed; a sale made before it and taken back after is reversed the same way (its
+treatment is read from the asset's scheme).
 
 **Ledger.** The same day as the return: more input tax debits 1300 and credits 7260, less input tax the reverse
 (source `vat_recovery`).

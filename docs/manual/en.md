@@ -598,11 +598,14 @@ A sale of equipment, a vehicle or a building you used in the business is a suppl
 2. Choose the customer, enter the price without VAT and the VAT category (5%, 0%, or exempt for a residential
    building or bare land), and issue it.
 
-The VAT is in box 1 (or 4, or 5) of the return. The register disposes of the asset on the invoice's date, with the
-price as its proceeds, and books the gain or loss; the price is not counted as sales. A credit note for the whole
-invoice brings the asset back on its date, and its depreciation goes on. In the register itself you record only
-an asset scrapped or written off, with no proceeds. Disposals recorded with a price before this change stay as they
-were.
+The VAT is in box 1 (or 4, or 5) of the return. The register disposes of the asset on the invoice's date of supply,
+with the price as its proceeds, and books the gain or loss on that date (a van delivered in December and invoiced in
+January is December's); the price is not counted as sales. A credit note for the whole invoice brings the asset back
+on its date, and its depreciation goes on. In the register itself you record only an asset scrapped or written off,
+with no proceeds. Disposals recorded with a price before this change stay as they were.
+
+Selling or returning an asset changes the asset register, so it needs full access to **Accounting**: a member
+without it cannot save, issue or credit such an invoice, and the line says so.
 
 ### 4.5 Credit notes
 
@@ -1193,7 +1196,9 @@ when its use changes.
 3. When the asset's use changes (for example a commercial building let as housing from year 3), add a **change of
    use** from that year.
 4. If you sell or dispose of it before the end, say how the sale is taxed: the remaining years count as that use,
-   and their correction goes in the return of the sale.
+   and their correction goes in the return of the sale. If a credit note later takes the whole sale back, that
+   return stays as filed: the correction is reversed in the return of the credit note's period (rows marked
+   *reversed*), and the asset's years are corrected again as they end.
 5. If it goes with a transfer of your business (no VAT on it), record the sale and fill in **Went with the business
    on** instead of the treatment: you correct the year of the transfer in that return, and the buyer the years after.
    The buyer adds the asset by hand with **Received with a business: continues at year** and the seller's VAT on the
@@ -1216,7 +1221,11 @@ sources are in [CORPORATE-TAX.md](../CORPORATE-TAX.md).
 To prepare it:
 
 1. Set the Corporate Tax profile in **Settings → Tax & filing** (residency, Qualifying Free Zone
-   Person, Exempt Person and similar).
+   Person, Exempt Person and similar). For an **Exempt Person**, enter the exemption's category, the day you
+   applied, the FTA's approval reference and the date it takes effect: from that date there is no tax to compute,
+   and the return lists what you must still keep and file. Until the date is entered the tax is computed. Under
+   **Interest**, tick **Bank or insurance provider** if that applies, and add any other account of yours that holds
+   interest (4150 Interest income and 7150 Interest expense always count).
 2. Open **Tax**, then the year under **Corporate Tax**.
 3. Choose the accounting basis for the return: accrual, or cash when revenue on the cash basis is
    AED 3 million or less.
@@ -1236,7 +1245,13 @@ What the computation includes:
   ownership continuity test fails;
 - 0% on the first AED 375,000 and 9% above;
 - for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying or excluded, the
-  de minimis test (5% of revenue or AED 5 million, whichever is lower) and 0% or 9%;
+  de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded revenue is
+  taxed at 0%), the other conditions you answer for the year (adequate substance, audited financial statements, no
+  election, transfer pricing), and the loss of the status for the failing year and the next four: those years are
+  taxed at the normal rates even if they meet the conditions;
+- interest (return section 9.2): interest expenditure and income from the interest accounts, an add-back for
+  interest on related-party loans (Art. 31), and a warning when net interest is above AED 12 million (in
+  proportion for a shorter or longer year), where the 30% of EBITDA limit may apply;
 - **Tax → Related parties**: transactions with related parties and payments to connected persons, and
   whether the transfer pricing disclosure is required; export to CSV, Excel or PDF;
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
@@ -1273,7 +1288,11 @@ admin gets a complete file.
    FTA's format; **Tax → Check a return file**, given both files, tells whether the FAF was changed.
 
 A company registered for excise also has an **Excise Tax** tab in the same card. It produces the
-Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf).
+Excise FAF (Appendix 6 of the FTA document) the same way; see [FAF.md](../FAF.md#excise-tax-faf). The file is
+read back against the FTA layout too, its stock file included. For goods moving in or out of a designated zone,
+enter the FTA's transfer reference on the transfer (also after it was sent): the file shows it as TransferID, and
+warns about zone transfers without one. Excise goods with a minimum price (cigarettes, tobacco, e-liquids) need
+their content per unit (cigarettes, grams or ml) before they can move.
 
 Each download is recorded in the audit log as `faf.exported`, with the period and whether the file
 reconciled. A check without a download is not recorded.

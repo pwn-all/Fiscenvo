@@ -118,14 +118,9 @@ struct TxData {
 /// invoice (Decree-Law Art. 65): issue one and match the line to it.
 pub const INCOME_TREATMENTS: [&str; 3] = ["exempt", "zero", "out_of_scope"];
 
-/// Whether `code` is an income account of the chart (standard or the company's own).
+/// Whether `code` is an income account of the chart (standard, kept for a role, or the company's own).
 fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
-    ledger::DEFAULT_ACCOUNTS
-        .iter()
-        .find(|a| a.0 == code)
-        .map(|a| a.2)
-        .or_else(|| custom.iter().find(|c| c.code == code).map(|c| c.kind))
-        == Some(ledger::AccountType::Income)
+    ledger::chart_of(custom).iter().any(|a| a.code == code && a.kind == ledger::AccountType::Income)
 }
 
 /// Income booked straight from a bank line, in AED as its posting (money in positive), with its VAT treatment.
@@ -458,17 +453,8 @@ pub(crate) async fn ledger_codes(st: &AppState, ctx: &CompanyCtx) -> AppResult<V
 /// Accounts a line can be categorised to: the standard chart plus the company's own accounts (the
 /// generic bank account replaced by the real ones).
 fn ledger_accounts(accounts: &[(Uuid, AccountData)], custom: &[ledger::CustomAccount]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = ledger::DEFAULT_ACCOUNTS
-        .iter()
-        .filter(|(code, ..)| *code != acct::BANK)
-        .map(|(code, name, _)| (code.to_string(), name.to_string()))
-        .collect();
-    let extra: Vec<(String, String)> = custom
-        .iter()
-        .filter(|c| !out.iter().any(|(code, _)| *code == c.code))
-        .map(|c| (c.code.clone(), c.name.clone()))
-        .collect();
-    out.extend(extra);
+    let mut out: Vec<(String, String)> =
+        ledger::chart_of(custom).into_iter().filter(|a| a.code != acct::BANK).map(|a| (a.code, a.name)).collect();
     out.extend(accounts.iter().map(|(_, a)| (a.ledger_code.clone(), a.name.clone())));
     out.sort();
     out

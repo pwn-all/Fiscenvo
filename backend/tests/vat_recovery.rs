@@ -83,7 +83,9 @@ fn n(v: &Value) -> String {
 /// Debit minus credit of an account in the trial balance.
 async fn balance(b: &mut Browser, base: &str, account: &str, as_of: &str) -> Decimal {
     let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
-    assert_eq!(tb["total_debit"], tb["total_credit"], "{as_of}");
+    // As numbers: "60000.00" and "60000" are the same total.
+    let total = |k: &str| dec(tb[k].as_str().unwrap());
+    assert_eq!(total("total_debit"), total("total_credit"), "{as_of}");
     tb["rows"]
         .as_array()
         .unwrap()
@@ -655,6 +657,95 @@ async fn capital_assets_scheme_in_box_9_and_the_ledger() {
         )
         .await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+
+    // Credit notes on the sale after Q2 is closed. Dated in the closed period: refused. Half of it: nothing moves.
+    let sale_path = format!("{base}/invoices/{}", sale["id"].as_str().unwrap());
+    let (status, err) = credit(&mut b, &sale_path, "2026-06-25", "18000000").await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert!(credit(&mut b, &sale_path, "2026-08-05", "9000000").await.0.is_success());
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    let reversals = |f: &Value| {
+        f["vat"]["recovery"]["capital_assets"]
+            .as_array()
+            .map_or(0, |r| r.iter().filter(|c| c["reversal"] == true).count())
+    };
+    assert_eq!((reversals(&q3), vat_box(&q3, "9").2), (0, "0".into()), "a partial credit note takes nothing back");
+    // The rest on 10 August: the building is back. Q2 keeps the six deemed years it settled (and 7260 its 700,000);
+    // Q3 reverses them, +600,000 in box 9 (Art. 58(12), (15); Decree-Law Art. 61-62).
+    assert!(credit(&mut b, &sale_path, "2026-08-10", "9000000").await.0.is_success());
+    let list = b.ok("GET", &format!("{base}/ledger/fixed-assets"), None).await;
+    assert_eq!(
+        (list[0]["sale"]["returned"].as_str(), list[0]["sale"]["disposal"].as_str()),
+        (Some("2026-08-10"), Some("exempt"))
+    );
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "9").2, "-700000");
+    assert_eq!(balance(&mut b, &base, "7260", "2026-06-30").await, dec("700000"));
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!((reversals(&q3), vat_box(&q3, "9").2), (6, "600000".into()), "{}", q3["vat"]["recovery"]);
+    assert_eq!(balance(&mut b, &base, "7260", "2026-08-10").await, dec("100000"));
+    // VAT 201 = ledger = FAF: box 13 is what 1300 gained in Q3, and the audit file's own check passes.
+    let gained =
+        balance(&mut b, &base, "1300", "2026-09-30").await - balance(&mut b, &base, "1300", "2026-06-30").await;
+    assert_eq!((vat_box(&q3, "13").1, gained), ("600000".into(), dec("600000")));
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-07-01&to=2026-09-30"), None).await;
+    assert_eq!(faf["ok"], true, "{faf}");
+}
+
+/// A van with a net book value of 55,000 delivered on 28 December 2026 and invoiced on 5 January 2027 for 50,000: the
+/// loss of 5,000 is 2026's and 2027 shows nothing of the sale (IAS 16.67-71; CT Law Art. 20).
+#[tokio::test]
+async fn asset_sale_income_on_the_date_of_supply() {
+    let Some((mut b, base)) = setup().await else { return };
+    // AED 60,000 over 60 months from July 2026: July to November depreciated by 28 December.
+    let van = json!({ "name": "Delivery van", "acquired": "2026-07-10", "cost": "60000", "useful_life_months": 60,
+                      "paid_from": "1010" });
+    let id = b.ok("POST", &format!("{base}/ledger/fixed-assets"), Some(van)).await["id"].clone();
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": TRN,
+                         "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let inv = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2027-01-05", "supply_date": "2026-12-28",
+                         "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Sale of fixed asset: Delivery van", "item_type": "G", "hs_code": "870421",
+                                     "quantity": "1", "unit_code": "H87", "unit_price": "50000", "tax_category": "S",
+                                     "asset_id": id }] })),
+        )
+        .await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
+    let pl = |from: &str, to: &str| format!("{base}/ledger/reports/profit-and-loss?from={from}&to={to}");
+    let amount = |pl: &Value, code: &str| {
+        pl["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["code"] == code)
+            .map_or(Decimal::ZERO, |l| dec(l["amount"].as_str().unwrap()))
+    };
+    let y26 = b.ok("GET", &pl("2026-01-01", "2026-12-31"), None).await;
+    assert_eq!((amount(&y26, "4100"), amount(&y26, "7900")), (Decimal::ZERO, dec("5000")), "{y26}");
+    let y27 = b.ok("GET", &pl("2027-01-01", "2027-12-31"), None).await;
+    assert_eq!((amount(&y27, "4100"), amount(&y27, "7900")), (Decimal::ZERO, Decimal::ZERO), "{y27}");
+    // Accrued income holds the sale between the delivery and the invoice; the trial balance balances on both dates.
+    assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, dec("50000"));
+    assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
+}
+
+/// Issues a credit note of the invoice at `invoice` dated `date` for one line at `price`.
+async fn credit(b: &mut Browser, invoice: &str, date: &str, price: &str) -> (StatusCode, Value) {
+    let mut d = b.ok("POST", &format!("{invoice}/credit-note"), Some(json!({}))).await;
+    let path = format!("{}/{}", invoice.rsplit_once('/').unwrap().0, d["id"].as_str().unwrap());
+    (d["issue_date"], d["lines"][0]["unit_price"]) = (json!(date), json!(price));
+    b.ok("PUT", &path, Some(d)).await;
+    b.call("POST", &format!("{path}/issue"), None).await
 }
 
 /// Purchases are encrypted: a return reads only the tax years its rules cover (the period, the year before for its

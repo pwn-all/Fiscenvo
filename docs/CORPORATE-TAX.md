@@ -30,6 +30,8 @@ for your accountant to review; it is not tax advice.** See the [disclaimer](../R
 | MD229 | [Ministerial Decision No. 229 of 2025 on Qualifying and Excluded Activities](https://mof.gov.ae/wp-content/uploads/2025/09/EN-Ministerial-Decision-No.-229-of-2025-Regarding-Qualifying-Activities-and-Excluded-Activities.pdf) (replaces MD 265/2023, effective from 1 June 2023) |
 | CTGFZP1 | [FTA guide: Free Zone Persons](https://tax.gov.ae/Datafolder/Files/Guides/CT/Free%20Zone%20Persons%20-%2020%2005%202024%20final%20for%20GCD.pdf) (May 2024; still cites MD 265/2023) |
 | FTAD6 | [FTA Decision No. 6 of 2026](https://tax.gov.ae/Datafolder/Files/Legislation/2026/FTA%20Decision%20No.%206%20of%202026%20on%20Determining%20the%20Additional%20Procedures%20for%20the%20Compliance%20of%20QFZP%20-%20for%20publishing%20-%2007%202026.pdf) (QFZP compliance procedures, Tax Periods from 1 Jan 2026) |
+| MD126 | [Ministerial Decision No. 126 of 2023 on the General Interest Deduction Limitation Rule](https://tax.gov.ae/datafolder/Files/Pdf/2023/Ministerial%20Decision%20No.%20126%20of%202023%20on%20the%20General%20Interest%20Deduction%20Limitation%20Rule%20-%20for%20publishing.pdf) (read 14 December 2026) |
+| FTAD15 | [FTA Decision No. 15 of 2026](https://tax.gov.ae/datafolder/Files/Legislation/2026/FTADecisionNo15Of2026onProvisionsonExemptionFromCorporateTax.pdf) on exemption applications (in force 15 September 2026) |
 | CTGTP1 | [FTA guide: Transfer Pricing](https://tax.gov.ae/Datafolder/Files/Pdf/2023/Transfer%20Pricing%20Guide%20-%20EN%20-%2023%2010%202023.pdf) (Oct 2023) |
 | MD97 | [Ministerial Decision No. 97 of 2023 on TP documentation](https://www.mof.gov.ae/wp-content/uploads/2023/05/Ministerial-Decision-No.-97-of-2023-for-the-Purposes-of-Federal-Decree-Law-No.-47-of-2022.pdf) |
 
@@ -102,7 +104,8 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - The return and payment are due nine months after the period ends (Art. 48). The app moves a
      weekend due date to the next business day; check UAE public holidays yourself.
 2. **Who is taxable.** Natural persons are taxable only when business turnover exceeds AED 1m in a
-   calendar year (Cabinet Decision 49/2023 via CTGTNP1).
+   calendar year (Cabinet Decision 49/2023 via CTGTNP1). An Exempt Person owes nothing from its exemption's
+   effective date ([Exempt Persons](#exempt-persons)).
 3. **Basis.**
    - The accrual basis is the default.
    - The cash basis is accepted only within the AED 3m limit, or with FTA approval.
@@ -124,6 +127,7 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      cost is never added back beyond its amount.
    - Payments to connected persons above market value (Art. 36; you assess the excess).
    - Costs of earning exempt income.
+   - Interest on Related Party loans that Art. 31 disallows (return field 9.2.6): a manual add-back.
    - Exempt income is deducted only when it is included in accounting income.
 6. **Small Business Relief** (Art. 21; MD73 as amended by MD131).
    - Conditions:
@@ -143,11 +147,50 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
 8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. A
    foreign tax credit is limited to the tax.
 9. **Warnings.**
-   - Interest limitation above AED 12m, pro-rated.
+   - Net interest above AED 12m ([Interest](#interest)): the 30% of EBITDA limit may apply.
    - Full IFRS and an audit above AED 50m of revenue.
    - An SBR election that is not available.
    - Relief that would save tax.
    - A lost loss pool.
+
+## Interest
+
+The return asks for interest expenditure and income (section 9.2; CTGTXR1 §9.2). Fiscenvo reads them from the
+P&L of the period, on the basis the return uses:
+
+- **The accounts.** 4150 Interest income and 7150 Interest expense are kept for these roles in every chart
+  ([LEDGER.md](LEDGER.md#chart-of-accounts); on the next free code when a company's own account already holds
+  one), and the CT profile can name other accounts of the company that hold interest (`interest_accounts`, e.g.
+  a "Loan interest" account brought over from another app). Book loan interest, bank charges for borrowing and
+  deposit interest there (journals or bank lines).
+- **Net interest expenditure** (Art. 30(2)) is the expenditure, less interest another rule disallows (the Art. 31
+  add-back, Art. 30(5)), less the income; it is shown in the return (`ct.interest`).
+- **The de minimis** (Art. 30(3); MD126 Art. 8): the limitation does not apply while net interest is at most
+  AED 12,000,000, in proportion (by days over 365) for a Tax Period longer or shorter than 12 months; a 12-month
+  period of a leap year keeps 12m. Exactly 12,000,000.00 passes, 12,000,000.01 warns
+  (`ct_interest_limitation_applies`). Banks and insurance providers (`bank_or_insurer` in the profile) and natural
+  persons are outside the rule (Art. 30(6)).
+- **Tax Groups** add the members' net interest (interest between members nets out), leaving out a member that is
+  a bank or insurer (MD126 Art. 12(5)).
+- **Not computed yet:** EBITDA, the 30% cap and the disallowed interest carried forward for ten periods (Schedule
+  19). Above the de minimis, work the deduction out with your adviser and enter the excess as an add-back.
+
+## Exempt Persons
+
+An Exempt Person (CT Law Art. 4) is ticked in the CT profile, with its exemption: the category (Art. 4(1)(a) to
+(i)), the day it applied, the FTA's approval reference and the date the exemption takes effect (`exemption`).
+
+- **From that date** (the start of the Tax Period applied for, or the FTA's own date, Art. 4(4)) the computation
+  stops: `taxable_person` is false, no tax, no Small Business Relief, and the check `ct_exempt_person`. The return
+  shows what the Exempt Person must still do: keep the records showing the exemption for seven years (Art. 56(2)),
+  answer the FTA's requests for a declaration (Art. 53(5)) and stay registered if the FTA requires it (Art. 51(2)).
+  Failing a condition ends the exemption from the start of that Tax Period (Art. 4(5)): untick the profile.
+- **Before the approval** (no date yet) the tax is computed as for anyone, with the information check
+  `ct_exemption_pending`. A date inside a Tax Period is flagged (`ct_exemption_mid_period`): the app cannot split
+  the period, your adviser does.
+- Categories (f) to (i) apply to the FTA within 90 Business Days after the end of the Tax Period in which the
+  conditions were met (FTAD15 Art. 2-3); the reminder for that deadline is not built yet.
+- An Exempt Person cannot join a Tax Group (Art. 40(1)(e)): unchanged.
 
 ## Tax Groups
 
@@ -245,7 +288,10 @@ For a company whose CT profile says Qualifying Free Zone Person (QFZP). Code: `b
 UI: the QFZP card in the CT return.
 
 - **Rates.** 0% on Qualifying Income, 9% on the rest of taxable income, with **no AED 375,000 band**
-  (Art. 3(2); CD116 Art. 2(1); CTGFZP1 §3.3).
+  (Art. 3(2); CD116 Art. 2(1); CTGFZP1 §3.3). Within the de minimis, other income is Qualifying Income too
+  (CD100 Art. 3(1)(d), "any other income provided that the Qualifying Free Zone Person satisfies the de minimis
+  requirements"): only the excluded revenue (permanent establishments, Free Zone immovable property, IP other than
+  qualifying IP; CD100 Arts. 5-7) is taxed at 9%.
 - **Classification.** Every income posting of the period is classified:
   - classes: *qualifying*; *non-qualifying*; *excluded* (Free Zone immovable property as defined in
     CD100 Art. 4(3)(a), Domestic or Foreign Permanent Establishment, IP other than qualifying IP);
@@ -260,28 +306,41 @@ UI: the QFZP card in the CT return.
   at most the lower of **5% of total revenue** and **AED 5,000,000**. Excluded revenue is left out of
   both sides. Exactly the limit passes; 5% is rounded down to the fils, so one fils more fails.
 - **Tax.** When met, taxable income (after losses) is split in proportion to revenue: the share of
-  non-qualifying, unclassified and excluded revenue is taxed at 9%. Costs are rarely spread evenly,
-  so you can enter your adviser's own figure (*Taxable income of non-qualifying revenue*), which
-  replaces the split. A class that credit notes make negative keeps the share between 0% and 100%; when
+  the excluded revenue is taxed at 9%; non-qualifying and unclassified revenue within the de minimis is
+  Qualifying Income (0%). Costs are rarely spread evenly, so you can enter your adviser's own figure
+  (*Taxable income of excluded revenue*, adjustment `qfzp_non_qualifying_income`), which replaces the split. A class that credit notes make negative keeps the share between 0% and 100%; when
   total revenue is negative, the share is all of the income if the taxed revenue is positive and none
   of it if not, so the split never flips.
 - **Foreign tax credit.** Limited to this tax (Art. 47(2)), not to the tax at the normal rates.
-- **Breach.** The status is lost from the start of that Tax Period and for the next four (Art. 18(2);
-  MD229 Art. 5(2)). The app taxes the period at the normal rates, shows until when, and asks you to
-  update the profile. It does not change the profile itself.
-- **Not checked by the app:** adequate substance, audited financial statements (MD 84/2025), the
-  Qualifying and Excluded Activities themselves (MD229 Art. 2), and FTA Decision 6/2026's
-  agreed-upon procedures report for Designated Zone distribution.
+- **Other conditions.** Each return answers, for its Tax Period, the conditions besides the de minimis
+  (`ct.qfzp_conditions`): adequate substance (Art. 18(1)(a); CD100 Art. 8), audited financial statements (MD229
+  Art. 5(1)(b); MD 84/2025), no election for the normal rates (Art. 18(1)(c), 19) and arm's length prices with
+  transfer pricing documentation (Art. 18(1)(d), 34, 55). Not answered counts as met and is reported
+  (`ct_qfzp_conditions_unanswered`, not asked in a period the status is lost for), as before the question existed.
+- **Loss of status.** Failing the de minimis or a condition loses the status from the start of that Tax
+  Period and for the next four, short periods counted as periods (Art. 18(2); MD229 Art. 5(2)). The return
+  replays the earlier periods (up to 8): a filed or approved return keeps what its approved figures said (a
+  later change of rules or profile cannot restore the status early), the others are worked out again; a failure
+  inside a lost window starts nothing new. The period is then taxed at the normal rates, with the failing period,
+  the reason and the last day (`status_lost_from`, `status_lost_reason`, `status_lost_until`) and the check
+  `ct_qfzp_status_lost`. Example (tested): a short first period July to December 2024 fails the de minimis;
+  2025 meets it and is still taxed at 9% above the band; 2028 is the last period without the status; 2029
+  qualifies again.
+- **Not checked by the app:** the Qualifying and Excluded Activities themselves (MD229 Art. 2), and FTA
+  Decision 6/2026's agreed-upon procedures report for Designated Zone distribution.
 
-Worked examples (unit tests in `qfzp.rs`): with AED 100m of revenue, 5m of non-qualifying revenue
-passes and 5,000,000.01 fails; with 980k qualifying and 20k non-qualifying revenue and 300k taxable
-income, 2% (6k) is taxed at 9% = AED 540 from the first dirham.
+Worked examples (unit tests in `qfzp.rs`, `tests/corporate_tax.rs`): with AED 100m of revenue, 5m of
+non-qualifying revenue passes and 5,000,000.01 fails; with 980k qualifying and 20k non-qualifying revenue and
+300k taxable income, nothing is taxed (the 20k is within the de minimis); with 7m of permanent establishment
+revenue added, 7/8 of the taxable income is taxed at 9% from the first dirham.
+Your adviser should confirm the reading against the FTA's Free Zone Persons guide (CTGFZP1, May 2024), which
+predates MD229.
 
 ## API
 
 | Method | Path | Role | Body / answer |
 | ------ | ---- | ---- | ------------- |
-| GET / PUT | `/api/companies/:cid/ct-profile` | read / admin | `Profile` (`exempt` added; PUT keeps the tags and rules) |
+| GET / PUT | `/api/companies/:cid/ct-profile` | read / admin | `Profile` (`exempt`, `exemption`, `bank_or_insurer`, `interest_accounts`; PUT keeps the tags and rules) |
 | PUT | `/api/companies/:cid/ct-profile/related-parties` | accountant | `{ parties: Party[] }` → `Profile` |
 | PUT | `/api/companies/:cid/ct-profile/qfzp-rules` | accountant | `{ rules: { by: "item"\|"customer"\|"item_type"\|"account", key, class: "qualifying"\|"non_qualifying"\|"excluded" }[] }` → `Profile` |
 | GET | `/api/companies/:cid/filings/ct/:start/classification` | read | `{ revenue: QfzpLine[], related: TpTxn[], tp_manual, status, … }` |
@@ -296,11 +355,25 @@ type Party = { id?: string; name: string; customer_id?: string; trn?: string; ti
 type Manual = { party: string; type: string; income: boolean; amount: string; description?: string };
 ```
 
-The CT return (`GET /filings/ct/:start`) now also carries `ct.transfer_pricing` (the schedule) and
-`ct.qfzp` (the split, the de minimis test and `status_lost_until`), and the checks
+```ts
+type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'; applied_on?: string;
+                   approved_ref?: string /* ≤ 50 */; effective_from?: string };
+// Profile: exemption?: Exemption (counts only with exempt: true); bank_or_insurer: boolean;
+// interest_accounts: string[] (≤ 50 income or cost codes)
+// PeriodInputs (PUT /filings/ct/:start `ct`): qfzp_conditions?: { substance?, audited_accounts?, no_election?,
+// transfer_pricing?: boolean }; adjustments may hold `interest_specific` (Art. 31, return 9.2.6)
+```
+
+The CT return (`GET /filings/ct/:start`) now also carries `ct.transfer_pricing` (the schedule),
+`ct.qfzp` (the split, the de minimis test, `status_lost_from`, `status_lost_reason` and
+`status_lost_until`) and `ct.interest` (`{ expense, income, net, excluded }`), and the checks
 `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
-`ct_connected_unflagged`, `ct_qfzp_unclassified` and `ct_qfzp_de_minimis_breached`.
-Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `tp_manual.<i>.*`;
+`ct_connected_unflagged`, `ct_qfzp_unclassified`, `ct_qfzp_de_minimis_breached`, `ct_qfzp_status_lost`,
+`ct_qfzp_conditions_unanswered`, `ct_exempt_person`, `ct_exemption_pending` (information) and
+`ct_exemption_mid_period`.
+Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `tp_manual.<i>.*`,
+`exemption.category`, `exemption.applied_on`, `exemption.effective_from`, `exemption.approved_ref`,
+`interest_accounts`, `interest_accounts.<i>`, `ct.qfzp_conditions`;
 for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_95`),
 `tax_group.effective_from` (`not_period_start`), `tax_group.effective_to` (`not_period_end`) and
 `companies.<i>` (`owner_required`, `not_resident`, `not_juridical`, `qualifying_free_zone_person`,
@@ -324,7 +397,7 @@ for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_
 - That financial years before June 2023 do not count for the "every earlier period" relief test is our
   reading of the defined term "Tax Period".
 - How EmaraTax rounds the tax line was not confirmed; return inputs are whole dirhams.
-- Some decisions were read only through FTA guide footnotes: MD 82, 115, 120, 126 and 134 of 2023, and
+- Some decisions were read only through FTA guide footnotes: MD 82, 115, 120 and 134 of 2023, and
   Cabinet Decision 49 of 2023.
 - The transfer pricing thresholds (AED 40m, 4m, 500k) are in the FTA returns guide only; the FTA
   Decision announced for them was not found. Whether payments exempt under Art. 36(6) count was not

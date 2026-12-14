@@ -95,7 +95,8 @@
 				basis: next.ct.inputs.basis ?? next.ct.basis_requested,
 				cash_basis_approved: !!next.ct.inputs.cash_basis_approved,
 				loss_continuity: next.ct.inputs.loss_continuity ?? true,
-				turnover: next.ct.inputs.turnover ?? ''
+				turnover: next.ct.inputs.turnover ?? '',
+				qfzp_conditions: { ...(next.ct.inputs.qfzp_conditions ?? {}) }
 			};
 		refund = next.vat?.refund_requested ?? false;
 	}
@@ -237,7 +238,8 @@
 
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
-		code.startsWith('expense_') || code === 'blocked_input_claimed' || code === 'box6_differs_from_customs'
+		code.startsWith('expense_') ||
+		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
 			? `/c/${cid}/expenses?open=${id}`
 			: code === 'bank_income'
 				? `/c/${cid}/bank`
@@ -245,7 +247,9 @@
 					? `/c/${cid}/tax/vat/${id}`
 					: code === 'income_outside_documents'
 						? `/c/${cid}/accounting?tab=journal`
-						: `/c/${cid}/invoices/${id}`;
+						: code === 'excise_content_missing'
+							? `/c/${cid}/items?open=${id}`
+							: `/c/${cid}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -390,7 +394,7 @@
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
 				{#if f.ct.qfzp}
-					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} />
+					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:conditions={ctIn.qfzp_conditions} onanswer={save} />
 				{/if}
 			{/if}
 

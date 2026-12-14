@@ -53,7 +53,7 @@ export const en = {
 	'ex.standard_price': 'FTA standard price (AED)',
 	'ex.standard_price_hint': 'Only when the item is on the FTA’s standard price list.',
 	'ex.content': 'Content per unit',
-	'ex.content_hint': 'Cigarettes, grams of tobacco or ml of liquid in one unit: the minimum excise price from 1 September 2026 (Cabinet Decision No. 137 of 2026).',
+	'ex.content_hint': 'Cigarettes, grams of tobacco or ml of liquid in one unit: required for the minimum excise price (Cabinet Decisions No. 55 of 2019 and No. 137 of 2026).',
 	'ex.volume_l': 'Litres per unit, ready to drink',
 	'ex.volume_hint': 'Concentrates and powders: the volume once prepared as the producer instructs.',
 	'ex.sugar_g': 'Sugar and sweeteners, g per 100 ml',
@@ -151,6 +151,7 @@ export const en = {
 	'cl.excise.figures_reconciled': 'The figures agree with the declarations on EmaraTax',
 	'chk.excise_credit_notes': 'Credit notes of excise goods: a return of released goods changes nothing here; ask the FTA before you deduct',
 	'chk.excise_drafts': 'Draft invoices with excise goods in this month are not counted',
+	'chk.excise_content_missing': 'Excise goods saved without their content (cigarettes, grams or ml): their tax misses the minimum price and new movements are refused until you complete them',
 	'chk.excise_exports_not_deducted': 'Exports of duty-paid goods are not deducted: proof of export is switched off in the excise settings',
 	'chk.excise_stamp_overrides': 'Documents an owner or admin let through without enough digital tax stamps',
 
@@ -194,6 +195,7 @@ export const en = {
 	'faf.reconciles_excise': 'The file reconciles with your excise figures and trial balance.',
 	'faf.warn.excise_trn_missing': 'There is no excise TRN in the excise settings.',
 	'faf.warn.exports_not_deducted': 'Proof of export is switched off: exports show no deduction.',
+	'faf.warn.zone_transfer_reference_missing': 'A transfer in or out of a designated zone has no FTA reference: its TransferID is our own transfer number. Add the reference on the transfer.',
 
 	'cat.tax_stamps': 'Digital tax stamps',
 	'items.mv.excise': 'Excise in cost',
@@ -253,7 +255,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'ex.standard_price': 'السعر القياسي وفقًا لاتفاقية التجارة الحرة (درهم إماراتي)',
 	'ex.standard_price_hint': 'فقط عندما يكون العنصر مدرجًا في قائمة الأسعار القياسية لـ FTA.',
 	'ex.content': 'المحتوى في الوحدة',
-	'ex.content_hint': 'السجائر، أو غرامات التبغ، أو ملليلتر السائل في الوحدة الواحدة: الحد الأدنى لسعر الضريبة الانتقائية اعتبارًا من 1 سبتمبر 2026 (قرار مجلس الوزراء رقم 137 لعام 2026).',
+	'ex.content_hint': 'السجائر، أو غرامات التبغ، أو ملليلتر السائل في الوحدة الواحدة: مطلوب للحد الأدنى لسعر الضريبة الانتقائية (قرارا مجلس الوزراء رقم 55 لعام 2019 ورقم 137 لعام 2026).',
 	'ex.volume_l': 'لتر لكل وحدة، جاهز للشرب',
 	'ex.volume_hint': 'المركزات والمساحيق: الحجم بعد التحضير وفقًا لتعليمات المنتج.',
 	'ex.sugar_g': 'السكر والمحليات، غرام لكل 100 مل',
@@ -351,6 +353,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'cl.excise.figures_reconciled': 'تتوافق الأرقام مع البيانات الواردة في EmaraTax',
 	'chk.excise_credit_notes': 'إشعارات دائنة للسلع الانتقائية: لا يؤثر إرجاع البضائع التي تم الإفراج عنها على هذا الأمر؛ استشر هيئة الضرائب الإماراتية قبل إجراء أي خصم',
 	'chk.excise_drafts': 'لا يتم احتساب مسودات الفواتير التي تتضمن سلعًا انتقائية في هذا الشهر',
+	'chk.excise_content_missing': 'سلع انتقائية محفوظة دون محتواها (السجائر أو الغرامات أو الملليلترات): تفتقد ضريبتها الحد الأدنى للسعر، وتُرفض الحركات الجديدة إلى أن تكملها',
 	'chk.excise_exports_not_deducted': 'لا يتم خصم صادرات البضائع التي تم دفع الرسوم الجمركية عليها: يتم تعطيل إثبات التصدير في إعدادات الضريبة الانتقائية',
 	'chk.excise_stamp_overrides': 'المستندات التي يسمح المالك أو المسؤول بمرورها دون وجود طوابع ضريبية رقمية كافية',
 
@@ -394,6 +397,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'faf.reconciles_excise': 'يتوافق الملف مع أرقام الضريبة الانتقائية والميزان المبدئي.',
 	'faf.warn.excise_trn_missing': 'لا يوجد رقم TRN للضريبة الانتقائية في إعدادات الضريبة الانتقائية.',
 	'faf.warn.exports_not_deducted': 'تم تعطيل «إثبات التصدير»: لا تظهر أي خصومات في عمليات التصدير.',
+	'faf.warn.zone_transfer_reference_missing': 'تحويل إلى منطقة محددة أو منها بلا مرجع من الهيئة: رقم التحويل فيه هو رقمنا الداخلي. أضف المرجع على التحويل.',
 
 	'cat.tax_stamps': 'الطوابع الضريبية الرقمية',
 	'items.mv.excise': 'الضريبة الانتقائية في التكلفة',

@@ -3,7 +3,7 @@
 	// capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
 	import { untrack } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
-	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -208,7 +208,7 @@
 						<Field id="fa-proceeds" label={t('lg.assets.proceeds')} bind:value={f.proceeds} inputmode="decimal" dir="ltr" error={errors.proceeds} hint={t('lg.assets.proceeds_hint')} disabled={frozen && !!editing?.disposed} />
 					</div>
 				{/if}
-				{#if editing && !editing.disposed}<p class="small"><a href="/c/{cid}/invoices/new?asset={editing.id}">{t('lg.assets.sell')}</a></p>{/if}
+				{#if editing && !editing.disposed && level('accounting') === 'full'}<p class="small"><a href="/c/{cid}/invoices/new?asset={editing.id}">{t('lg.assets.sell')}</a></p>{/if}
 			{/if}
 			<label class="check"><input type="checkbox" bind:checked={f.cas} /><span>{t('vr.cas.on')}</span></label>
 			{#if f.cas}

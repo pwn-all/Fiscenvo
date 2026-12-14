@@ -717,6 +717,8 @@ export type VatRecovery = {
 		initial_percent: string;
 		percent: string;
 		after_disposal: boolean;
+		/** That year's deemed adjustment taken back: a credit note returned the asset. */
+		reversal?: boolean;
 		adjustment: string;
 	}[];
 	/** Box 9's computed adjustment: the yearly correction, actual use and capital assets together. */
@@ -749,7 +751,7 @@ export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d'
 /** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. */
 export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9', '10'];
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
-export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
+export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'interest_specific', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
 export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string; found_on?: string };
@@ -801,7 +803,14 @@ export type Filing = {
 };
 
 export type CtBasis = 'accrual' | 'cash';
-export type CtInputs = { basis?: CtBasis | null; cash_basis_approved?: boolean; loss_continuity?: boolean | null; turnover?: string | null };
+export type CtInputs = {
+	basis?: CtBasis | null;
+	cash_basis_approved?: boolean;
+	loss_continuity?: boolean | null;
+	turnover?: string | null;
+	/** A Qualifying Free Zone Person's answers for the period (`QFZP_CONDITIONS` → met). */
+	qfzp_conditions?: Record<string, boolean>;
+};
 export const CT_ADD_BACKS = [
 	'client_entertainment_addback',
 	'fines',
@@ -814,6 +823,7 @@ export const CT_ADD_BACKS = [
 	'private_use',
 	'connected_excess',
 	'pension_excess',
+	'interest_specific',
 	'other'
 ] as const;
 /** Corporate Tax computation for one Tax Period (backend/src/corporate_tax.rs). */
@@ -830,6 +840,8 @@ export type CtFigures = {
 	accounting_profit: string;
 	add_backs: Record<(typeof CT_ADD_BACKS)[number] | 'client_entertainment' | 'staff_entertainment' | 'total', string>;
 	connected_persons_paid: string;
+	/** Return section 9.2: interest expenditure and income from the interest accounts, and the net (Art. 30). */
+	interest?: { expense: string; income: string; net: string; excluded: boolean };
 	exempt_income: string;
 	other_deductions: string;
 	income_before_losses: string;
@@ -849,12 +861,20 @@ export type CtFigures = {
 	/** Present for a Qualifying Free Zone Person. */
 	qfzp?: QfzpResult | null;
 };
+/** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
+export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;
+export type Exemption = { category: string; applied_on?: string | null; approved_ref?: string | null; effective_from?: string | null };
 export type CtProfile = {
 	entity: 'juridical' | 'natural_person';
 	resident: boolean;
 	qualifying_free_zone: boolean;
 	mne_member: boolean;
 	exempt: boolean;
+	exemption?: Exemption | null;
+	/** A bank or insurance provider: outside the interest limitation rule (Art. 30(6)). */
+	bank_or_insurer: boolean;
+	/** Own accounts holding interest, besides 4150 / 7150 (or the codes those roles moved to). */
+	interest_accounts: string[];
 	basis: CtBasis;
 	opening_losses: { origin_end: string; amount: string }[];
 	history: { start: string; end: string; revenue: string }[];

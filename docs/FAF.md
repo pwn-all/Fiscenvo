@@ -270,14 +270,20 @@ Five tables, in this order:
    one row per receipt of excise goods in the period (imports and purchases; production is in the stock
    file), by date. SupplierName, SupplierTIN/TRN and InvoiceNo come from the purchase linked to the
    receipt; PermitNo is the customs declaration recorded on an import; PurchaseValueAED is quantity × unit
-   cost; ExciseTaxValueAED is the excise due on an import (box 1), else `0.00`.
+   cost; ExciseTaxValueAED is the excise due on an import (box 1), else `0.00`. A receipt linked to a purchase
+   in another currency shows that currency (FCYCode) and its value and excise at the purchase's rate
+   (PurchaseFCY, ExciseTaxFCY); other receipts `XXX` and `0.00`.
 3. **Supply listing** (`SuppDataStart` … `SuppDataEnd,SupplyTotalAED,ExciseTaxTotalAED,TransactionCountTotal`):
    every invoice and credit note line of excise goods issued in the period. SupplyValueAED is the line's net
    AED value (credit notes negative). ExciseTaxValueAED is the excise due on a release from a designated
-   zone, or the deduction on an export (negative). Country is filled for exports.
+   zone, or the deduction on an export (negative). Country is filled for exports. A document in another currency
+   shows its value (SupplyFCY) and the excise at its rate (ExciseTaxFCY).
 4. **General ledger**: the same table as in the VAT file, excise postings included (SourceType `Excise`).
 5. **Stock file** (`SFStart` … `SFEnd`): for each excise good and each location that held it, an
-   `Opening balance` row at the start of the period, then every movement in the period.
+   `Opening balance` row at the start of the period, then every movement in the period. A period holding the
+   excise registration date has an `Opening stock at registration` row on that day with the quantity held then
+   (Appendix 2 "Open stock balances when Excise law implemented"); for sweetened drinks also on 1 January 2026,
+   when the sugar levy model (Cabinet Decision No. 197 of 2025) started.
 
    | Field | Value |
    | ----- | ----- |
@@ -286,7 +292,7 @@ Five tables, in this order:
    | ExciseRate | The rate on the movement date: percent for ad valorem goods, AED per litre for sweetened drinks |
    | TransactionType | Opening balance, Import, Production, Purchase, Transfer in/out, Bin move, Sale, Return, Incorporated into other excise goods, Consumed in designated zone, Loss, Destroyed, Stock adjustment (excise goods are never assembled, so assembly rows do not occur) |
    | MovementDetails | Quantity, the location's balance after it, the document reference |
-   | TransferID | The transfer number (`TR-…`) |
+   | TransferID | The FTA's reference recorded on the transfer (`fta_reference`), else our transfer number (`TR-…`, also in MovementDetails) |
    | TransactionDate | The movement date |
    | TaxPaymentDate | For a movement that made excise due: the payment date recorded when its excise return was marked filed; else `31-12-9999` |
    | StockDutyStatus | `Duty suspended` in a designated zone, `Duty paid` elsewhere |
@@ -313,13 +319,16 @@ supply listing's TaxCode is `String[2]`.
 | Supplies | The excise on the listed lines equals the excise due and deducted on invoices in the period |
 | Stock | For every good and location, the opening balance plus the movements equals the stock at the end of the period |
 | Ledger | As in the VAT file |
+| File | The file read back against Appendix 6 (`verify_excise`): markers in order, field counts, data types (stock file dates included) and the listings' footer totals, each problem with its line and field (`file`) |
 
-Warnings: `excise_trn_missing`, `exports_not_deducted` (proof of export is off), `payroll_not_included`.
+Warnings: `excise_trn_missing`, `exports_not_deducted` (proof of export is off), `payroll_not_included`,
+`zone_transfer_reference_missing` (a transfer in or out of a designated zone without the FTA's reference; the
+summary lists them in `transfers_without_reference`; the file still generates).
 `409 excise_not_registered` when the company is not registered for excise.
 
 | Method | Path | Who | Result |
 | ------ | ---- | --- | ------ |
-| GET | `/api/companies/:cid/faf/excise/check?from=&to=` | accountant+ | the summary: `{ from, to, version, tax: "excise", purchases, supplies, stock, ledger, ok, warnings }` |
+| GET | `/api/companies/:cid/faf/excise/check?from=&to=` | accountant+ | the summary: `{ from, to, version, tax: "excise", purchases, supplies, stock, ledger, file, transfers_without_reference, ok, warnings }` |
 | GET | `/api/companies/:cid/faf/excise?from=&to=` | accountant+ | `{ name, content, summary, seal }` ([seal](#seal)), and audits `faf.exported` |
 
 ### Key data elements (Certification Guidelines, test case 7)
@@ -344,11 +353,12 @@ Warnings: `excise_trn_missing`, `exports_not_deducted` (proof of export is off),
 ### Excise open points
 
 1. **Codes `S` and `P`** are ours; the FTA document lists only `T` and `D` by example.
-2. **Foreign currency**: stock is valued in AED, so purchases show `XXX` and `0.00`. The supply listing
-   gives the foreign-currency value of the line; excise is always computed in AED (ExciseTaxFCY `0.00`).
+2. **Foreign currency**: stock is valued in AED. A receipt not linked to its purchase (production, opening
+   stock, a receipt entered alone) shows `XXX` and `0.00`; excise is computed in AED and shown in the foreign
+   currency at the document's rate.
 3. **Opening stock "when the Excise law was implemented"** (2017) predates most companies' use of
-   Fiscenvo. The file gives the balance at the start of the requested period instead; the opening
-   stock entered when the company started is in the stock file of its first period.
+   Fiscenvo. The file gives the stock held at the excise registration date (and at 1 January 2026 for drinks);
+   the balance at the start of any other period is its `Opening balance`.
 4. **Stock file quantity**: the table has no quantity field, so the quantity is in MovementDetails.
 5. **Stock file scope**: Appendix 2 asks for records "for each designated zone (warehouse)". Fiscenvo
    lists every location that held excise goods, with its duty status, so producers and importers outside

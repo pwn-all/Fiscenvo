@@ -28,6 +28,13 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 (1450, 6320) keeps it; that role gets its own account at the next free code, named after the role, the first time
 a purchase needs it, so its postings never land on the unrelated account.
 
+**Accounts kept for a role** (`ledger::ROLE_ACCOUNTS`): 4150 Interest income and 7150 Interest expense, where
+journals, bank lines and (later) loans post interest; Corporate Tax reads net interest from them
+([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account already holds one of these codes
+(added before the role existed) keeps that account as it is: the role takes the next free code of the nine after it
+(4151…, 7151…; `ledger::role_code`, shown with its `role` in `GET /ledger/accounts`). Custom accounts are only
+ever added, and never on a code the chart shows, so a company's role codes never change.
+
 ## Two bases
 
 | | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
@@ -130,11 +137,15 @@ invoice** in the asset's form opens such an invoice. When the invoice is issued,
 
 | Where | What |
 | ----- | ---- |
-| Invoice (accrual) | Receivable and VAT (2100) as on any invoice; the line's net to **4100 Other income**, not 4000 Sales |
+| Invoice (accrual) | Receivable and VAT (2100) as on any invoice; the line's net to **4100 Other income**, not 4000 Sales, on the date of supply: supplied in another month than the invoice, it waits in 1150 Accrued income until the invoice (or 2400 until a later supply) |
 | Register | The asset is disposed of at the invoice's tax date with the line's net (AED) as proceeds (`sale` on the asset). The disposal entry debits 4100 with those proceeds instead of the bank, and books cost (1500), accumulated depreciation (1590) and the gain (4100) or loss (7900) as before: 4100 keeps only the gain |
 | Cash basis | The receipts credit the line's share to 4100 (no sales); the register posts no disposal of its own |
 
 So the income, the bank and the VAT are counted once, and box 1 (or 4) and the FAF supply listing carry the sale.
+The income is booked on the date of supply, the day the disposal takes the asset out (IAS 16.67-71; CT Law Art. 20):
+a van with a net book value of 55,000 delivered on 28 December 2026 and invoiced on 5 January 2027 for 50,000 shows
+its 5,000 loss in 2026 and nothing in 2027 (`tests/vat_recovery.rs`). Invoices issued before this rule keep their
+income on their issue date (`asset_income_on_supply`, frozen on issue), so closed books never move.
 An asset already sold or disposed of is refused (`409 asset_disposed`); the sale cannot predate its acquisition
 (`422 issue_date: out_of_range`). In the register a disposal with proceeds is refused (`422 proceeds:
 invoice_required`): only a scrapping or write-off (no proceeds) is recorded there, or a transfer with the business,
@@ -150,8 +161,11 @@ there, skipping the months it was away (the rest of its life follows). A partial
 income. A debit note adds to the proceeds' income only. An asset an invoice sold cannot be reversed, deleted or
 un-capitalised while the sale stands (`409 sold_on_invoice`); an asset taken back once is not sold on an invoice
 again (shortcut: enter it anew). Under the capital assets scheme the sale sets the disposal treatment: taxable for
-a standard-rated or zero-rated line, exempt for an exempt one ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme));
-a return clears it.
+a standard-rated or zero-rated line, exempt for an exempt one ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)),
+kept with the sale (`sale.disposal`). A return clears the register's treatment; the years the sale settled stay in
+its return and their reversal is reported on the credit note's date. Any invoice or credit note with an asset line
+is refused (`409 period_locked`) when it would change a scheme entry dated in a closed period. Asset lines need full
+Accounting access ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 
 ## Credit notes, refunds and supplier credit notes
 

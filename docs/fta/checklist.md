@@ -268,7 +268,8 @@ simultaneous data editing)?"**
 **2.21 "Does the software have the capability to notify users when the FAF is not generated correctly?"**
 
 - **Answer: Yes.** Every FAF is read back against RD Appendix 5 (markers, number of fields, data types and
-  lengths, footer totals and counts) and reconciled with the VAT return and the trial balance. Problems
+  lengths, footer totals and counts) and reconciled with the VAT return and the trial balance; the Excise FAF
+  likewise against Appendix 6, its stock file included, and with the excise returns. Problems
   are listed in red by file line and FTA field, the page tells the user not to send the file, and the
   audit entry of the download records `ok: false`. The FAF summary also reconciles the reverse charge listed
   with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
@@ -276,8 +277,8 @@ simultaneous data editing)?"**
   need a voluntary disclosure (more than AED 10,000 of payable tax, or no tax difference under FTA Decision
   8/2024), and flags income booked by a manual journal that no box reads.
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
-  Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`),
-  test `backend/tests/fta_faf.rs`.
+  Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`,
+  `verify_excise`), tests `backend/tests/fta_faf.rs`, `backend/tests/excise.rs`.
 
 ### Data Security Controls
 

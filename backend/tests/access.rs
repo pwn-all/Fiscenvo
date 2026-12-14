@@ -417,6 +417,35 @@ async fn access_per_area() {
     assert!(!trash.to_string().contains(sb_id) && !trash.as_array().unwrap().is_empty(), "{trash}");
     assert!(restricted(omar.call("POST", &format!("{base}/trash/invoice/{sb_id}/restore"), None).await));
 
+    // An invoice line that sells a fixed asset (or a credit note that brings it back) changes the register: beyond the
+    // sales area it needs full Accounting access, on saving, issuing and drafting the credit note.
+    let assets = format!("{base}/ledger/fixed-assets");
+    let van = json!({ "name": "Delivery van", "acquired": "2026-01-10", "cost": "60000", "useful_life_months": 60, "paid_from": "1010" });
+    let van = ceo.ok("POST", &assets, Some(van)).await["id"].clone();
+    let sale = json!({ "kind": "invoice", "customer_id": customer_id, "issue_date": "2026-11-20", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Sale of fixed asset: Delivery van", "item_type": "G", "hs_code": "870421", "quantity": "1",
+                    "unit_code": "H87", "unit_price": "50000", "tax_category": "S", "asset_id": van }] });
+    for accounting in ["none", "view"] {
+        ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "accounting": accounting })))).await;
+        assert!(restricted(omar.call("POST", &format!("{base}/invoices"), Some(sale.clone())).await), "{accounting}");
+    }
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(sale.clone())).await;
+    let draft_path = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+    assert!(restricted(omar.call("PUT", &draft_path, Some(sale.clone())).await));
+    assert!(restricted(omar.call("POST", &format!("{draft_path}/issue"), None).await));
+    ceo.ok("POST", &format!("{draft_path}/issue"), None).await;
+    assert!(restricted(omar.call("POST", &format!("{draft_path}/credit-note"), None).await));
+    let listed = ceo.ok("GET", &assets, None).await;
+    assert!(listed.as_array().unwrap().iter().any(|a| a["id"] == van && a["sale"].is_object()), "sold by the owner");
+    // Without an asset line the same member sells as before; with full Accounting access it may sell assets too.
+    let plain = json!({ "kind": "invoice", "customer_id": customer_id, "issue_date": "2026-11-21", "currency": "AED",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_price": "100", "tax_category": "S" }] });
+    assert_eq!(omar.call("POST", &format!("{base}/invoices"), Some(plain)).await.0, StatusCode::CREATED);
+    ceo.ok("PUT", &access(&omar_id), Some(set(json!({})))).await;
+    let cn = omar.ok("POST", &format!("{draft_path}/credit-note"), None).await;
+    assert_eq!(cn["lines"][0]["asset_id"], van);
+
     // A token granted another company needs the settings area there too, as creating one there does.
     let profile = json!({ "legal_name": "Falcon Two LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
         "legal_id_authority": "DET", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });

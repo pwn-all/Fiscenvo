@@ -533,6 +533,10 @@ pub struct CapitalAsset {
     /// The capitalised purchase's use (`ATTRIBUTIONS`), for an asset from one.
     pub attribution: Option<String>,
     pub disposed: Option<Date>,
+    /// Sold on an invoice that a credit note took back in full: `(sold, back, treatment)`. The years its sale settled
+    /// stay in the sale's return; their reversal is reported on the day it came back, and from then the years are
+    /// adjusted as they end, as if it had stayed (Art. 58(12), (15); Decree-Law Art. 61-62).
+    pub returned: Option<(Date, Date, String)>,
 }
 
 fn in_range(d: Option<Date>, start: Date, end: Date) -> bool {
@@ -850,6 +854,9 @@ pub struct CapitalAdjustment {
     pub percent: Decimal,
     /// Deemed use of a year left after the asset was disposed of, reported in the disposal's period (Art. 58(12), (15)).
     pub after_disposal: bool,
+    /// That deemed year taken back, reported on the day a credit note brought the asset back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reversal: bool,
     /// R - Z = W × (Q - X) / intervals: positive is more input tax, in box 9's adjustment column.
     pub adjustment: Decimal,
 }
@@ -916,7 +923,9 @@ pub fn capital_adjustments(
                 (Some(d), Some(how)) if d < y.0 && held(d) => Some((how, d)),
                 _ => None,
             };
-            if k == 1 || (deemed.is_none() && !held(y.0)) {
+            // A sale a credit note took back settled this year too: that stays, reversed on the day it came back.
+            let back = a.returned.as_ref().filter(|(d, _, _)| *d < y.0 && held(*d));
+            if k == 1 || (deemed.is_none() && back.is_none() && !held(y.0)) {
                 continue;
             }
             // The interval ends with the transfer or the joining: its own use up to that day, in that day's return.
@@ -924,36 +933,47 @@ pub fn capital_adjustments(
                 .filter(|t| y.0 <= *t && *t <= y.1)
                 .or_else(|| group.iter().find(|e| !e.1 && y.0 <= e.0 && e.0 <= y.1).map(|e| e.0));
             let interval = (y.0, passed.unwrap_or(y.1));
-            let (how, on, after_disposal) = match (deemed, passed) {
-                (Some((how, d)), _) => (how, d, true),
-                (None, Some(t)) => (used.as_str(), t, false),
-                (None, None) => (used.as_str(), reported_on(s, y.1), false),
-            };
-            if !wanted(on) {
-                continue;
+            // (use, reported on, after a disposal, reversal); a year adjusted again after the return is reported no
+            // earlier than the credit note.
+            let returned_on = back.map_or(Date::MIN, |b| b.1);
+            let mut rows: Vec<(&str, Date, bool, bool)> = Vec::new();
+            if let Some((d, r, how)) = back {
+                rows.extend([(how.as_str(), *d, true, false), (how.as_str(), *r, true, true)]);
             }
-            let q = match how {
-                "taxable" => Decimal::ONE_HUNDRED,
-                "residual" => year_percent(s, cal, docs, interval),
-                _ => Decimal::ZERO, // exempt, or not in the course of business
-            };
-            let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
-            out.push((
-                on,
-                CapitalAdjustment {
-                    asset_id: a.id,
-                    name: a.name.clone(),
-                    year: k,
-                    intervals: n,
-                    year_start: interval.0.to_string(),
-                    year_end: interval.1.to_string(),
-                    input_tax: a.input_tax,
-                    initial_percent: x,
-                    percent: q,
-                    after_disposal,
-                    adjustment,
-                },
-            ));
+            match (deemed, passed) {
+                (Some((how, d)), _) => rows.push((how, d, true, false)),
+                _ if !held(y.0) => {}
+                (None, Some(t)) => rows.push((used.as_str(), t.max(returned_on), false, false)),
+                (None, None) => rows.push((used.as_str(), reported_on(s, y.1).max(returned_on), false, false)),
+            }
+            for (how, on, after_disposal, reversal) in rows {
+                if !wanted(on) {
+                    continue;
+                }
+                let q = match how {
+                    "taxable" => Decimal::ONE_HUNDRED,
+                    "residual" => year_percent(s, cal, docs, interval),
+                    _ => Decimal::ZERO, // exempt, or not in the course of business
+                };
+                let adjustment = round2(a.input_tax * (q - x) / Decimal::from(100 * n));
+                out.push((
+                    on,
+                    CapitalAdjustment {
+                        asset_id: a.id,
+                        name: a.name.clone(),
+                        year: k,
+                        intervals: n,
+                        year_start: interval.0.to_string(),
+                        year_end: interval.1.to_string(),
+                        input_tax: a.input_tax,
+                        initial_percent: x,
+                        percent: q,
+                        after_disposal,
+                        reversal,
+                        adjustment: if reversal { -adjustment } else { adjustment },
+                    },
+                ));
+            }
         }
     }
     out
@@ -1617,6 +1637,7 @@ mod tests {
             input_tax: d(w),
             attribution: attribution.map(Into::into),
             disposed: None,
+            returned: None,
         }
     }
 
@@ -1739,6 +1760,34 @@ mod tests {
         let deemed: Vec<u32> = got.iter().filter(|r| r.1.after_disposal).map(|r| r.1.year).collect();
         assert_eq!(deemed, [4, 5, 6, 7, 8, 9, 10]);
         assert!(got.iter().filter(|r| r.1.after_disposal).all(|r| r.0 == day("2028-06-15")));
+    }
+
+    /// A building (W 1,000,000, X 100%) let as housing from year 3 and sold exempt on 20 May 2026 (year 4): years 5 to
+    /// 10 are settled in the sale's return (-600,000). A credit note on 10 August 2026 takes the sale back: those rows
+    /// stay on 20 May, their reversal (+600,000) is reported on 10 August, and years 4 to 10 are adjusted as they end.
+    #[test]
+    fn a_sale_taken_back_reverses_its_deemed_years() {
+        let q = cal(3, "2023-04-01");
+        let id = uuid::Uuid::now_v7();
+        let scheme = CapitalScheme {
+            building: true,
+            uses: vec![CapitalUse { year: 3, attribution: "exempt".into() }],
+            ..Default::default()
+        };
+        let back = CapitalAsset {
+            returned: Some((day("2026-05-20"), day("2026-08-10"), "exempt".into())),
+            ..asset(id, scheme, "2023-05-10", "1000000", Some("taxable"))
+        };
+        let got =
+            capital_adjustments(&Settings::default(), &q, &docs_of(&[], &[], std::slice::from_ref(&back)), |_| true);
+        let on = |d: &str| got.iter().filter(|r| r.0 == day(d)).map(|r| r.1.adjustment).sum::<Decimal>();
+        assert_eq!((on("2026-05-20"), on("2026-08-10")), (d("-600000"), d("600000")));
+        let reversed: Vec<u32> = got.iter().filter(|r| r.1.reversal).map(|r| r.1.year).collect();
+        assert_eq!(reversed, [5, 6, 7, 8, 9, 10]);
+        let normal: Vec<(u32, Decimal)> =
+            got.iter().filter(|r| !r.1.after_disposal).map(|r| (r.1.year, r.1.adjustment)).collect();
+        assert_eq!(normal.len(), 9, "years 2 to 10 as they end: {normal:?}");
+        assert!(got.iter().filter(|r| !r.1.after_disposal && r.1.year >= 4).all(|r| r.0 > day("2026-08-10")));
     }
 
     #[test]

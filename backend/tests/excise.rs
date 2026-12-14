@@ -375,6 +375,7 @@ async fn excise_from_import_to_filed_return() {
         rows[s]
     );
     assert!(rows[s + 1].contains(",-50.00,D,US,USD,"), "{}", rows[s + 1]);
+    assert!(rows[s + 1].ends_with(",-13.61"), "the excise at the invoice's rate: {}", rows[s + 1]);
     assert!(
         content.contains("DZ-0001,FG20,100.00,Opening balance,Quantity 0,,01-10-2026,31-12-9999,Duty suspended"),
         "{content}"
@@ -862,4 +863,159 @@ async fn closed_books_lock_excise_events() {
     reg["registered_from"] = json!("2026-10-01");
     let (status, err) = ceo.call("PUT", &settings, Some(reg)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excise_filed")));
+}
+
+/// The minimum excise price needs the content: an e-liquid cannot be saved without it, a device needs none; a 10 ml
+/// e-liquid at a designated price of AED 6 is taxed at the AED 10 minimum from 1 September 2026 and at half of 6 the
+/// day before (CD 137/2026 Art. 2). The Excise FAF writes the FTA's reference as TransferID (and warns when a zone
+/// movement has none), the stock held at the registration, and a foreign-currency import in its currency; it is read
+/// back like the VAT file (FTA Requirements Document, Appendix 2 and 6).
+#[tokio::test]
+async fn content_minimum_price_and_the_audit_file() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@vape.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Vapour LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let stock = format!("{base}/stock");
+    let settings = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-08-01",
+                           "activities": ["importer", "warehouse_keeper"], "export_evidence": true });
+    ceo.ok("PUT", &format!("{base}/excise/settings"), Some(settings)).await;
+    let main =
+        ceo.ok("GET", &format!("{stock}/locations"), None).await["locations"][0]["id"].as_str().unwrap().to_string();
+    let zone = ceo
+        .ok(
+            "POST",
+            &format!("{stock}/locations"),
+            Some(json!({ "name": "Bonded store", "code": "BS", "designated_zone": "DZ-0002" })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // --- Content ---------------------------------------------------------------------------------
+    let body = |excise: Value| {
+        json!({ "name": "Mango Ice 10 ml", "sku": "MI10", "item_type": "G", "unit_code": "H87", "price": "8", "hs_code": "240412",
+                "track_stock": true, "excise": excise })
+    };
+    let (status, err) = ceo
+        .call("POST", &format!("{base}/items"), Some(body(json!({ "category": "e_liquid", "retail_price": "6" }))))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["excise.content"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    let liquid = item(
+        &mut ceo,
+        &base,
+        "Mango Ice 10 ml",
+        "MI10",
+        json!({ "category": "e_liquid", "retail_price": "6", "content": "10" }),
+    )
+    .await;
+    let device =
+        item(&mut ceo, &base, "Pod device", "POD1", json!({ "category": "e_device", "retail_price": "100" })).await;
+
+    // 100 units in the zone before the registration (1 August), released 10 on 31 August and 10 on 1 September.
+    movement(
+        &mut ceo,
+        &base,
+        &liquid,
+        json!({ "kind": "receipt", "date": "2026-07-15", "quantity": "100", "unit_cost": "2", "location_id": zone }),
+    )
+    .await;
+    let release = |reference: Option<&str>| {
+        json!({ "from_location_id": zone, "to_location_id": main, "lines": [{ "item_id": liquid, "quantity": "10" }],
+                "fta_reference": reference })
+    };
+    let first = ceo.ok("POST", &format!("{stock}/transfers"), Some(release(Some(" DZ-99 ")))).await;
+    assert_eq!(first["fta_reference"], "DZ-99");
+    let first_url = format!("{stock}/transfers/{}", first["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{first_url}/send"), Some(json!({ "date": "2026-08-31" }))).await;
+    let second = ceo.ok("POST", &format!("{stock}/transfers"), Some(release(None))).await;
+    let second_url = format!("{stock}/transfers/{}", second["id"].as_str().unwrap());
+    let second = ceo.ok("POST", &format!("{second_url}/send"), Some(json!({ "date": "2026-09-01" }))).await;
+    let aug = ceo.ok("GET", &format!("{base}/filings/excise/2026-08-01"), None).await;
+    let sep = ceo.ok("GET", &format!("{base}/filings/excise/2026-09-01"), None).await;
+    assert_eq!(
+        (boxed(&aug, "3"), boxed(&sep, "3")),
+        ((d("60"), d("30")), (d("60"), d("100"))),
+        "half of 6, then 10 ml × AED 1"
+    );
+
+    // A USD import of the devices, linked to its purchase: 10 × AED 367.25, excise 10 × 50.
+    let bill = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-08-10", "supplier_name": "Shenzhen Vape Co", "supplier_country": "CN",
+                         "description": "Pod devices", "category": "cost_of_sales", "currency": "USD", "exchange_rate": "3.6725",
+                         "net_amount": "1000", "vat_amount": "0", "treatment": "out_of_scope", "recoverable_percent": "0",
+                         "document_number": "SVC-77" })),
+        )
+        .await;
+    movement(
+        &mut ceo,
+        &base,
+        &device,
+        json!({ "kind": "receipt", "date": "2026-08-10", "quantity": "10", "unit_cost": "367.25", "excise": "import",
+                "permit_no": "IMP-55", "location_id": main, "expense_id": bill["id"] }),
+    )
+    .await;
+
+    // --- The Excise FAF of August: the registration's opening stock, the FTA reference, the import in USD ----------
+    let file = ceo.ok("GET", &format!("{base}/faf/excise?from=2026-08-01&to=2026-08-31"), None).await;
+    let summary = &file["summary"];
+    assert_eq!((summary["ok"].as_bool(), summary["file"]["ok"].as_bool()), (Some(true), Some(true)), "{summary}");
+    assert!(!summary["warnings"].as_array().unwrap().contains(&json!("zone_transfer_reference_missing")));
+    let content = file["content"].as_str().unwrap();
+    assert!(
+        content.contains(
+            "DZ-0002,MI10,100.00,Opening stock at registration,Quantity 100 · excise registration,,01-08-2026,"
+        ),
+        "{content}"
+    );
+    assert!(content.contains(",DZ-99,31-08-2026,"), "the FTA reference as TransferID: {content}");
+    assert!(
+        content.contains(&format!("Quantity -10 · balance 90 · {}", first["number"].as_str().unwrap())),
+        "our number stays in the details"
+    );
+    assert!(content.contains(",SVC-77,IMP-55,1,Pod device,3672.50,500.00,T,USD,1000.00,136.15\r\n"), "{content}");
+    // September: the second release has no FTA reference yet; the file still generates, with a warning.
+    let sep_faf = format!("{base}/faf/excise?from=2026-09-01&to=2026-09-30");
+    let file = ceo.ok("GET", &sep_faf, None).await;
+    assert_eq!(file["summary"]["ok"], true, "{}", file["summary"]);
+    assert!(file["summary"]["warnings"].as_array().unwrap().contains(&json!("zone_transfer_reference_missing")));
+    assert_eq!(file["summary"]["transfers_without_reference"], json!([second["id"]]));
+    assert!(
+        file["content"].as_str().unwrap().contains(&format!(",{},01-09-2026,", second["number"].as_str().unwrap()))
+    );
+    // Sent, only the reference can still change.
+    let mut late = second.clone();
+    late["fta_reference"] = json!("DZ-100");
+    let late = ceo.ok("PUT", &second_url, Some(late)).await;
+    assert_eq!((late["fta_reference"].as_str(), late["status"].as_str()), (Some("DZ-100"), Some("sent")));
+    let mut moved = late.clone();
+    moved["lines"][0]["quantity"] = json!("11");
+    let (status, err) = ceo.call("PUT", &second_url, Some(moved)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("status")));
+    let file = ceo.ok("GET", &sep_faf, None).await;
+    assert!(file["content"].as_str().unwrap().contains(",DZ-100,01-09-2026,"));
+    assert!(!file["summary"]["warnings"].as_array().unwrap().contains(&json!("zone_transfer_reference_missing")));
 }

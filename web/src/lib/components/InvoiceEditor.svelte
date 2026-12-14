@@ -4,7 +4,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { computeTotals } from '#lib/calc.ts';
 	import { addDays, money, today } from '#lib/format.ts';
-	import { app, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
+	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
 	import {
@@ -124,7 +124,8 @@
 	onMount(async () => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((list) => (catalogue = list), () => {}); // the picker is optional
 		// "Sell on an invoice" from the fixed asset register: one line for the asset (docs/LEDGER.md "Selling a fixed asset").
-		const asset = !invoice && kind === 'invoice' ? new URLSearchParams(location.search).get('asset') : null;
+		// Selling a fixed asset changes the register: only with full Accounting access (docs/SECURITY-MODEL.md).
+		const asset = !invoice && kind === 'invoice' && level('accounting') === 'full' ? new URLSearchParams(location.search).get('asset') : null;
 		if (asset)
 			get<FixedAsset[]>(`/api/companies/${cid}/ledger/fixed-assets`).then((list) => {
 				const a = list.find((x) => x.id === asset);
@@ -652,7 +653,10 @@
 									</select>
 								</div>
 							{/if}
-							{#if line.asset_id}<p class="small muted desc"><span class="badge info">{t('lg.assets.sold_line')}</span></p>{/if}
+							{#if line.asset_id}
+								<p class="small muted desc"><span class="badge info">{t('lg.assets.sold_line')}</span></p>
+								{#if level('accounting') !== 'full'}<p class="alert warn small desc">{t('lg.assets.needs_accounting')}</p>{/if}
+							{/if}
 							<div class="field desc">
 								<label for="l{i}-desc">{t('line.description')}</label>
 								<input id="l{i}-desc" bind:value={line.description} aria-invalid={!!lineErr(i, 'description')} />
