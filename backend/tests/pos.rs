@@ -544,6 +544,7 @@ async fn currencies_offline_sales_and_simplified_invoice_rules() {
         (r["document"]["number"].as_str(), r["offline"].as_bool(), r["sold_at"].as_str()),
         (Some("POS-1-0004"), Some(true), Some(sold_at.as_str()))
     );
+    assert_eq!(r["document"]["issued_at"].as_str(), Some(sold_at.as_str()), "issued when it was sold (its IssueTime)");
     assert_eq!(
         (r["document"]["totals"]["tax_inclusive"].as_str(), r["conflicts"].as_array().unwrap().len()),
         (Some("81.90"), 1),

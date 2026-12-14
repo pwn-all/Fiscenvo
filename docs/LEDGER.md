@@ -330,6 +330,24 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
   issued, so 2000 falls by the credit at once and the bill's payments take only the rest from the bank; otherwise
   the refund counts on its own date (E-INVOICING.md "Self-billed credit notes").
 
+### Discounts and charges on the whole document
+
+A discount or charge on the whole document ([E-INVOICING.md](E-INVOICING.md#discounts-and-charges-on-the-whole-document))
+is part of the document's net: sales (4000) take the lines less the discounts plus the charges, output VAT (2100) the
+VAT of each category after them, receivables the total. Example: AED 1,000 of goods less 5%: Dr 1100 997.50 / Cr 4000
+950 / Cr 2100 47.50. Revenue is the consideration net of discounts (IFRS 15.47, 15.51), so no separate discount
+account is needed.
+
+### Charges collected for others
+
+A charge collected for someone else (`on_behalf`: the Tourism Dirham a hotel collects for the government) is no
+revenue of ours (IFRS 15.47: amounts collected on behalf of third parties are excluded from the transaction price):
+accrual, it is credited to **2050 Due to principals** in the document's entry; cash basis, each receipt credits 2050
+with the same share. Paying it over is a bank line categorised to 2050. Reports that read the documents (invoices,
+customer revenue) leave it out of revenue; the VAT rows keep it in its category (out of scope, `O`). Example: a room
+of 900 with a 7% municipality fee of 63 (standard-rated) and a Tourism Dirham of 20: Dr 1100 1,031.15 / Cr 4000 963
+/ Cr 2100 48.15 / Cr 2050 20.
+
 ### Deemed supplies
 
 A deemed supply (Decree-Law Art. 11, transaction flag 2, [E-INVOICING.md](E-INVOICING.md#deemed-supplies)) owes

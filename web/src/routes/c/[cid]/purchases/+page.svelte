@@ -83,9 +83,11 @@
 			if (detail.blocking?.length) body.confirm = conv.confirm.trim();
 			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate) body.exchange_rate = conv.exchange_rate;
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
-			const r = await post<{ inbound: InboundDetail; expense: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
+			// A document our customer raised for us is booked as our sale: no purchase options apply.
+			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'exchange_rate', 'purchase_order_id']) delete body[k];
+			const r = await post<{ inbound: InboundDetail; expense?: { id: string }; invoice?: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
 			detail = { ...detail, ...r.inbound, parsed: detail.parsed, suggestion: detail.suggestion };
-			toast(t('inb.converted_toast'));
+			toast(detail.raised_by_buyer ? t('ei.booked_sale') : t('inb.converted_toast'));
 			await load();
 		} catch (e) {
 			toastError(e);
@@ -210,6 +212,7 @@
 									<span class="row tight-row">
 										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>
 										{#if d.kind === 'credit_note'}<span class="badge">{t('inb.credit_note')}</span>{/if}
+										{#if d.raised_by_buyer}<span class="badge accent">{t('ei.raised_badge')}</span>{/if}
 										{#if d.duplicate_of && d.status === 'ready'}<span class="badge warn">{t('inb.duplicate')}</span>{/if}
 										{#if d.blocking?.length && d.status === 'ready'}<span class="badge danger">{t('mnd.needs_review')}</span>
 										{:else if d.checks?.length}<span class="badge warn">{t('inb.checks_issues', { n: d.checks.length })}</span>{/if}
@@ -297,7 +300,19 @@
 					<dt class="strong">{t('inb.payable')}</dt><dd class="num strong">{money(p.payable, p.currency)}</dd>
 				</dl>
 
-				{#if detail.status === 'ready' && canWrite()}
+				{#if detail.raised_by_buyer && detail.status === 'ready' && canWrite()}
+					<!-- Our customer raised it under self-billing (Executive Regulation Art. 59(9), 60(4)): our sale. -->
+					<section class="stack convert">
+						<span class="section-title">{t('ei.raised_title')}</span>
+						<p class="small muted">{t('ei.raised_hint')}</p>
+						{#if detail.duplicate_of}
+							<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
+						{/if}
+						{#if detail.blocking?.length}
+							<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
+						{/if}
+					</section>
+				{:else if detail.status === 'ready' && canWrite()}
 					{#if p.kind === 'credit_note'}<p class="alert">{t('inb.credit_note_hint')}</p>{/if}
 					<section class="stack convert">
 							<span class="section-title">{t('inb.convert_title')}</span>
@@ -347,13 +362,15 @@
 				</span>
 				{#if detail.status === 'converted' && detail.expense_id}
 					<a class="btn primary" href="/c/{cid}/expenses?open={detail.expense_id}">{t('inb.open_expense')}</a>
+				{:else if detail.status === 'converted' && detail.invoice_id}
+					<a class="btn primary" href="/c/{cid}/invoices/{detail.invoice_id}">{t('ei.open_sale')}</a>
 				{:else if detail.status === 'ready' && p && canWrite()}
 					<button
 						class="btn primary"
 						onclick={convert}
 						disabled={!!busy || (!!detail.duplicate_of && !conv.allow_duplicate) || (!!detail.blocking?.length && !conv.confirm.trim())}
 					>
-						<Icon name="receipt" size={18} />{t('inb.convert')}
+						<Icon name="receipt" size={18} />{detail.raised_by_buyer ? t('ei.book_sale') : t('inb.convert')}
 					</button>
 				{/if}
 			</div>

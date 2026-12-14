@@ -163,6 +163,8 @@ export type CompanyProfile = {
 	vat_group?: boolean;
 	/** The VAT designated zone its establishment is in, as the FTA's list names it; unset: the mainland. */
 	designated_zone?: string;
+	/** E-invoices give a line of several batches one line per batch, each with its batch number (BTAE-24). */
+	einvoice_batch_lines?: boolean;
 };
 
 export type Company = {
@@ -209,6 +211,11 @@ export type Customer = {
 	notes?: string;
 	/** Date of the written self-billing agreement with this contact as our supplier (Executive Regulation Art. 59(9)). */
 	self_billing_agreed?: string;
+	/** Its last day, when it has one; and whether it covers tax invoices only (the supplier issues its credit notes). */
+	self_billing_until?: string | null;
+	self_billing_invoices_only?: boolean;
+	/** The other way round: this customer raises our tax invoices (and credit notes) under self-billing. */
+	self_billed_by?: SelfBillingAgreement | null;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 	/** When this customer pays; absent: the company's payment terms. */
@@ -223,6 +230,22 @@ export type Customer = {
 	/** The VAT designated zone it is established in, as the FTA's list names it. */
 	designated_zone?: string;
 };
+/** A self-billing agreement: from when, until when (none: open-ended), and whether it leaves credit notes out. */
+export type SelfBillingAgreement = { agreed_on: string; valid_until?: string | null; invoices_only?: boolean };
+/** A discount (`charge` false) or charge on the whole document (IBG-20/21), in one VAT category: an amount or a percentage
+ * of the lines of that category. `on_behalf`: a charge collected for someone else (not revenue). */
+export type Adjustment = {
+	charge: boolean;
+	reason_code?: string;
+	reason?: string;
+	amount?: string;
+	percent?: string;
+	tax_category: TaxCategory;
+	exemption_code?: string;
+	on_behalf?: boolean;
+};
+/** An earlier invoice a document names (IBG-03). */
+export type InvoiceRef = { invoice_id?: string; number?: string; issue_date?: string };
 /** A written declaration for the domestic reverse charge: the goods it covers, when received, until when. */
 export type RcDeclaration = { goods_types: string[]; received_on: string; valid_until?: string; file_id?: string };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
@@ -294,6 +317,10 @@ export type OnlineRefund = {
 
 export type Totals = {
 	line_total: string;
+	/** Discounts and charges on the whole document; `tax_exclusive` is the lines' total less the one plus the other. */
+	allowance_total?: string;
+	charge_total?: string;
+	adjustments?: { amount: string; base?: string | null }[];
 	tax_exclusive: string;
 	tax_total: string;
 	tax_inclusive: string;
@@ -350,6 +377,8 @@ export type CreditNoteInfo = {
 	reason?: string;
 	/** A credit note: the day of the event it records (Decree-Law Art. 61(1)); absent: its own date. */
 	event_date?: string;
+	/** A credit note for several invoices: the others it also credits, after the original. */
+	references?: InvoiceRef[];
 };
 
 export type InvoiceKind = 'invoice' | 'credit_note' | 'self_billed';
@@ -402,6 +431,13 @@ export type InvoiceInput = {
 	incoterms?: string;
 	/** A tourist's tax-free tag (Tax Refunds for Tourists Scheme). */
 	tax_free_tag?: string;
+	/** Discounts and charges on the whole document (IBG-20/21). */
+	adjustments?: Adjustment[];
+	/** Files embedded in the e-invoice (IBG-24), and whether its own PDF is too. */
+	attachments?: string[];
+	embed_pdf?: boolean;
+	/** Why an e-invoice is dated another day than the one it is issued (a paper invoice issued during an outage). */
+	issue_date_reason?: string;
 };
 /** A bad debt written off (Decree-Law Art. 64): the claim's date, the amount (VAT included) and the notice. */
 export type WriteOff = { id: string; date: string; amount: string; reason?: string | null; notified_on: string; notice_file_id?: string };
@@ -461,6 +497,13 @@ export type Invoice = InvoiceInput & {
 	principal?: Customer | null;
 	/** Self-billed: the purchase it was booked as. */
 	expense_id?: string;
+	/** Set on issue: the advances' tax invoices a final invoice references, what was paid when it was issued, the files
+	 * its e-invoice embeds. */
+	advances?: InvoiceRef[];
+	prepaid?: string;
+	embedded?: { file_id: string; filename: string; mime: string; size: number }[];
+	/** Our sale a customer raised for us under self-billing: its number and the received document. */
+	raised_by_buyer?: { number: string; inbound_id: string };
 	/** Credit and re-issue: the invoice this draft replaces, and on that invoice its replacement. */
 	replaces?: string;
 	reissued_as?: string;
@@ -502,6 +545,8 @@ export type InvoiceSummary = {
 	imported_cutover?: string | null;
 	overdue: boolean;
 	debit_note?: boolean;
+	/** Our sale a customer raised for us under self-billing (never sent from here). */
+	raised_by_buyer?: boolean;
 	/** A credit note (a sales one, or a self-billed one: `kind` is `self_billed`). */
 	credit_note?: boolean;
 	/** In the invoice list: the document's custom fields (docs/CUSTOMIZATION.md). */

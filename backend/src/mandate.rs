@@ -582,6 +582,7 @@ pub fn einvoices<'a>(docs: impl IntoIterator<Item = &'a Stored>, live_from: Date
             && !s.doc.b2c
             && s.imported.is_none()
             && s.doc.excluded().is_none()
+            && s.doc.raised_by_buyer.is_none() // the customer that raised it transmits it
             && filings::tax_date(s).is_some_and(|d| d >= live_from)
     })
 }

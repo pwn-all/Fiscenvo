@@ -436,7 +436,15 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     if let Some(cn) = reference {
         if let Some(n) = cn.original_number.as_deref() {
             let date = cn.original_issue_date.as_deref().map(day).unwrap_or_default();
-            facts.push((bi("Original invoice", "الفاتورة الأصلية"), format!("{n} {date}").trim().to_string()));
+            // A credit note for several invoices lists each (MoF e-invoicing guidelines §12.2(3)).
+            let more = cn.references.iter().map(|r| format!("{} {}", r.number, day(&r.issue_date)));
+            let all: Vec<String> = std::iter::once(format!("{n} {date}").trim().to_string()).chain(more).collect();
+            let label = if all.len() > 1 {
+                bi("Original invoices", "الفواتير الأصلية")
+            } else {
+                bi("Original invoice", "الفاتورة الأصلية")
+            };
+            facts.push((label, all.join("\n")));
         }
         let why = [Some(reason(&cn.reason_code)), cn.reason.as_deref()].into_iter().flatten().collect::<Vec<_>>();
         facts.push((bi("Reason", "السبب"), why.join("\n")));
@@ -548,6 +556,17 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     let margin = i.lines.iter().any(|l| l.tax_category == crate::calc::MARGIN);
     let mut sums: Vec<(String, String, bool)> = Vec::new();
     if !margin && !delivery {
+        // Discounts and charges on the whole document, between the lines' total and the total before VAT.
+        if !i.adjustments.is_empty() {
+            sums.push((bi("Subtotal", "المجموع الفرعي"), grouped(t.line_total), false));
+        }
+        for (a, at) in i.adjustments.iter().zip(&t.adjustments) {
+            let (en, ar) = if a.charge { ("Charge", "رسوم إضافية") } else { ("Discount", "خصم") };
+            let what = a.percent.map(|p| format!(" {}%", p.normalize())).unwrap_or_default();
+            let why = a.reason.as_deref().map(|r| format!(" · {r}")).unwrap_or_default();
+            let amount = if a.charge { grouped(at.amount) } else { format!("-{}", grouped(at.amount)) };
+            sums.push((format!("{}{what}{why} · {}", bi(en, ar), category(&a.tax_category)), amount, false));
+        }
         sums.push((bi("Total excl. VAT", "الإجمالي دون الضريبة"), grouped(t.tax_exclusive), false));
         for b in &t.breakdown {
             sums.push((format!("{} · {}", category(&b.category), grouped(b.taxable)), grouped(b.tax), false));
@@ -729,10 +748,13 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
+        // A credit note our customer raised for us under self-billing (Art. 60(4)(d)).
+        ("credit_note", Some("261")) => crate::pint_ae::SELF_BILLED_CREDIT_TITLE,
         ("credit_note", _) => ("Tax Credit Note", "إشعار دائن ضريبي"),
-        // Executive Regulation Art. 60(4)(d) and 59(9)(d): "Tax Credit Note created by buyer", "Tax Invoice raised by buyer".
+        // Executive Regulation Art. 60(4)(d) and 59(9)(d): "Tax Credit Note created by buyer", "Tax Invoice raised by buyer";
+        // also our sale a customer raised for us (389, 261).
         ("self_billed", _) if d.input.credit_note.is_some() => crate::pint_ae::SELF_BILLED_CREDIT_TITLE,
-        ("self_billed", _) => crate::pint_ae::SELF_BILLED_TITLE,
+        ("self_billed", _) | ("invoice", Some("389")) => crate::pint_ae::SELF_BILLED_TITLE,
         // A debit note is an additional tax invoice (Decree-Law Art. 62(1)), so it keeps the invoice's words.
         ("invoice", Some("480")) if d.input.debit_note.is_some() => ("Debit Note", "إشعار مدين"),
         ("invoice", _) if d.input.debit_note.is_some() && d.simplified => {

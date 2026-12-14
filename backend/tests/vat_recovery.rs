@@ -41,6 +41,9 @@ async fn setup() -> Option<(Browser, String)> {
     let base = format!("/api/companies/{cid}");
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    // Outside e-invoicing, so sales of later tax years can be dated as the scenarios need (an e-invoice is dated the
+    // day it is issued from the go-live: docs/E-INVOICING.md "Issue date").
+    owner.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
     Some((owner, base))
 }
 

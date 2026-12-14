@@ -19,6 +19,10 @@ export type InboundSummary = {
 	/** The checks that stop a conversion until confirmed with a reason (inbound.rs `BLOCKING`). */
 	blocking?: string[];
 	duplicate_of?: { kind: 'expense' | 'inbound'; id: string } | null;
+	/** A tax invoice (389) or credit note (261) our customer raised for us under self-billing: booked as our sale. */
+	raised_by_buyer?: boolean;
+	/** The sale it was booked as. */
+	invoice_id?: string | null;
 };
 export type Party = { name: string; trn?: string; country?: string; endpoint?: string };
 export type InboundParsed = {

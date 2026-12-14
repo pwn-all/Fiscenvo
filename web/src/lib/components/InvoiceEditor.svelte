@@ -2,7 +2,7 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
-	import { computeTotals, suggestCategory } from '#lib/calc.ts';
+	import { computeTotals, decimalInput, suggestCategory } from '#lib/calc.ts';
 	import { addDays, date, money, today } from '#lib/format.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -27,6 +27,7 @@
 		type Expense,
 		type Invoice,
 		type InvoiceInput,
+		type InvoiceSummary,
 		type Line
 	} from '#lib/types.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
@@ -78,7 +79,8 @@
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
 				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
-				'einvoice_excluded', 'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag'
+				'einvoice_excluded', 'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag',
+				'adjustments', 'attachments', 'embed_pdf', 'issue_date_reason'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			const copy = $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
@@ -178,7 +180,60 @@
 		onCategory(line);
 	}
 
-	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency));
+	// Discounts and charges on the whole document (IBG-20/21): invoices and their templates, not a margin-scheme
+	// invoice (VAT on each line's margin) nor an advance or a document deducting one (the server's rule).
+	const adjustable = $derived(
+		(mode === 'invoice' || mode === 'template') && inv.transaction_flags[2] !== '1' && !inv.deposit && !inv.lines.some((l) => l.deposit_id)
+	);
+	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency, adjustable ? (inv.adjustments ?? []) : []));
+	const adjCategories = $derived(TAX_CATEGORIES.filter((c) => c !== 'AE' || inv.lines.some((l) => l.tax_category === 'AE')));
+	function addAdjustment(charge: boolean) {
+		const category = inv.lines.find((l) => l.tax_category !== 'N')?.tax_category ?? 'S';
+		inv.adjustments = [...(inv.adjustments ?? []), { charge, percent: charge ? undefined : '', amount: charge ? '' : undefined, tax_category: category }];
+	}
+
+	// Supporting documents embedded in the e-invoice (IBG-24): files of Files, chosen by name.
+	type FileRow = { id: string; name: string; mime: string; size: number };
+	let files = $state<FileRow[] | null>(null);
+	const EMBEDDABLE = ['application/pdf', 'image/png', 'image/jpeg', 'text/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
+	const embeddable = $derived((files ?? []).filter((f) => EMBEDDABLE.includes(f.mime) && !(inv.attachments ?? []).includes(f.id)));
+	const attachable = $derived(mode === 'invoice' && !selfBilled && !consumerBuyer);
+	$effect(() => {
+		if (attachable && !files) untrack(loadFiles);
+	});
+	async function loadFiles() {
+		files = [];
+		try {
+			const r = await get<FileRow[] | { files: FileRow[] }>(`/api/companies/${cid}/files`);
+			files = Array.isArray(r) ? r : r.files;
+		} catch {
+			// Without access to Files there is nothing to attach.
+		}
+	}
+	const fileName = (id: string) => files?.find((f) => f.id === id)?.name ?? id;
+
+	// A credit note for several invoices (IBG-03 0..n): the customer's other issued invoices in its currency.
+	let others = $state<{ id: string; number: string | null; issue_date: string; total: string }[] | null>(null);
+	$effect(() => {
+		if (isCredit && !selfBilled && mode === 'invoice' && inv.credit_note?.original_invoice_id && inv.customer_id && others === null) untrack(loadOthers);
+	});
+	async function loadOthers() {
+		others = [];
+		try {
+			const list = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
+			others = list
+				.filter((x) => x.status === 'issued' && !x.debit_note && x.customer_id === inv.customer_id && x.currency === inv.currency && x.id !== inv.credit_note?.original_invoice_id)
+				.map((x) => ({ id: x.id, number: x.number, issue_date: x.issue_date, total: x.total }));
+		} catch {
+			// The original invoice alone.
+		}
+	}
+	// Its number and date for the draft's preview; the server takes them from the invoice again on issue.
+	function toggleRef(o: { id: string; number: string | null; issue_date: string }, on: boolean) {
+		const cn = inv.credit_note!;
+		const refs = (cn.references ?? []).filter((r) => r.invoice_id !== o.id);
+		cn.references = on ? [...refs, { invoice_id: o.id, number: o.number ?? '', issue_date: o.issue_date }] : refs;
+	}
 
 	// Batches and serial numbers: which ones an invoice delivers or a credit note takes back (not on quotes or templates).
 	const trackingOf = (id?: string) => catalogue.find((x) => x.id === id)?.tracking ?? 'none';
@@ -403,6 +458,13 @@
 			e['debit_note.original_number'] = inv.debit_note.original_number?.trim() ? null : 'required';
 			e['debit_note.original_issue_date'] = isDate(inv.debit_note.original_issue_date ?? '') ? null : 'invalid_date';
 		}
+		(adjustable ? (inv.adjustments ?? []) : []).forEach((a, i) => {
+			const p = `adjustments.${i}.`;
+			e[p + (a.amount !== undefined ? 'amount' : 'percent')] =
+				a.amount !== undefined ? decimal(a.amount, 2) : (decimal(a.percent, 2) ?? (Number(a.percent) > 100 ? 'out_of_range' : null));
+			e[p + 'reason'] = a.reason?.trim() || a.reason_code ? null : 'required';
+			e[p + 'exemption_code'] = a.tax_category === 'E' && !a.exemption_code ? 'required' : null;
+		});
 		inv.lines.forEach((l, i) => {
 			const p = `lines.${i}.`;
 			e[p + 'description'] = l.description.trim() ? null : 'required';
@@ -439,7 +501,8 @@
 						original_number: opt(inv.credit_note.original_number),
 						original_issue_date: opt(inv.credit_note.original_issue_date),
 						reason: opt(inv.credit_note.reason),
-						event_date: opt(inv.credit_note.event_date)
+						event_date: opt(inv.credit_note.event_date),
+						references: inv.credit_note.references?.length ? inv.credit_note.references : undefined
 					}
 				: undefined,
 			debit_note: isDebit && inv.debit_note
@@ -471,7 +534,20 @@
 			rc_declared_on: scrap ? opt(inv.rc_declared_on) : undefined,
 			customs_declaration: exporting ? opt(inv.customs_declaration) : undefined,
 			incoterms: exporting ? inv.incoterms || undefined : undefined,
-			tax_free_tag: opt(inv.tax_free_tag)
+			tax_free_tag: opt(inv.tax_free_tag),
+			adjustments: adjustable && inv.adjustments?.length
+				? inv.adjustments.map((a) => ({
+						...a,
+						amount: a.amount !== undefined ? decimalInput(a.amount).trim() : undefined,
+						percent: a.amount === undefined ? decimalInput(a.percent ?? '').trim() : undefined,
+						reason: opt(a.reason),
+						exemption_code: a.tax_category === 'E' ? a.exemption_code : undefined,
+						on_behalf: a.charge && a.on_behalf ? true : undefined
+					}))
+				: undefined,
+			attachments: attachable && inv.attachments?.length ? inv.attachments : undefined,
+			embed_pdf: attachable && inv.embed_pdf ? true : undefined,
+			issue_date_reason: mode === 'invoice' ? opt(inv.issue_date_reason) : undefined
 		};
 	}
 
@@ -668,6 +744,25 @@
 					/>
 					<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
 				</div>
+				{#if others !== null && inv.credit_note.reason_code !== 'VD'}
+					<fieldset class="stack tight">
+						<legend class="label">{t('ei.refs_title')}</legend>
+						<p class="hint">{t('ei.refs_hint')}</p>
+						{#if others.length}
+							<div class="refs">
+								{#each others as o (o.id)}
+									<label class="check">
+										<input type="checkbox" checked={(inv.credit_note.references ?? []).some((r) => r.invoice_id === o.id)} onchange={(e) => toggleRef(o, e.currentTarget.checked)} />
+										<span><span class="mono">{o.number}</span> · {date(o.issue_date)} · {money(o.total, inv.currency)}</span>
+									</label>
+								{/each}
+							</div>
+						{:else}
+							<p class="small muted">{t('ei.refs_none')}</p>
+						{/if}
+						{#if errors['credit_note.references']}<p class="err" role="alert">{tc('v', errors['credit_note.references'])}</p>{/if}
+					</fieldset>
+				{/if}
 			</section>
 		{/if}
 
@@ -875,6 +970,93 @@
 			</div>
 		</section>
 
+		{#if adjustable}
+			<section class="card stack">
+				<div class="stack tight">
+					<h2>{t('ei.adj_title')}</h2>
+					<p class="small muted">{t('ei.adj_hint')}</p>
+				</div>
+				{#if inv.adjustments?.length}
+					<ol class="lines">
+						{#each inv.adjustments as a, i (i)}
+							<li class="line stack tight">
+								<div class="row between">
+									<span class="badge {a.charge ? 'warn' : 'info'}">{a.charge ? t('ei.charge') : t('ei.discount')}</span>
+									<button type="button" class="btn sm ghost" onclick={() => inv.adjustments?.splice(i, 1)} aria-label={t('ei.remove')}><Icon name="trash" size={16} />{t('ei.remove')}</button>
+								</div>
+								<div class="adj-grid">
+									<Field
+										id="adj-{i}-how"
+										label={t('ei.how')}
+										bind:value={() => (a.amount !== undefined ? 'amount' : 'percent'), (v) => (v === 'amount' ? ([a.amount, a.percent] = [a.percent ?? '', undefined]) : ([a.percent, a.amount] = [a.amount ?? '', undefined]))}
+										options={[{ value: 'amount', label: t('ei.how_amount') }, { value: 'percent', label: t('ei.how_percent') }]}
+									/>
+									{#if a.amount !== undefined}
+										<Field id="adj-{i}-amount" label={t('ei.amount')} bind:value={a.amount} inputmode="decimal" dir="ltr" error={errors[`adjustments.${i}.amount`]} />
+									{:else}
+										<Field id="adj-{i}-percent" label={t('ei.percent')} bind:value={a.percent} inputmode="decimal" dir="ltr" hint={totals.adjustments?.[i]?.base ? `${money(totals.adjustments[i]!.amount, inv.currency)}` : undefined} error={errors[`adjustments.${i}.percent`]} />
+									{/if}
+									<Field id="adj-{i}-cat" label={t('ei.category')} bind:value={a.tax_category} options={opts(adjCategories, 'tax')} oninput={() => (a.exemption_code = a.tax_category === 'E' ? (a.exemption_code ?? 'DL8.46.1') : undefined)} error={errors[`adjustments.${i}.tax_category`]} />
+									{#if a.tax_category === 'E'}
+										<Field id="adj-{i}-ex" label={t('line.exemption')} bind:value={a.exemption_code} options={opts(EXEMPTION_CODES, 'ex')} error={errors[`adjustments.${i}.exemption_code`]} />
+									{/if}
+									<div class="wide">
+										<Field id="adj-{i}-reason" label={t('ei.reason')} bind:value={a.reason} placeholder={a.charge ? t('ei.reason_ph_charge') : t('ei.reason_ph_discount')} maxlength={200} error={errors[`adjustments.${i}.reason`]} />
+									</div>
+								</div>
+								{#if a.charge}
+									<label class="check">
+										<input type="checkbox" bind:checked={a.on_behalf} aria-describedby="adj-{i}-ob-hint" />
+										<span class="stack tight"><span>{t('ei.on_behalf')}</span><span id="adj-{i}-ob-hint" class="small muted">{t('ei.on_behalf_hint')}</span></span>
+									</label>
+								{/if}
+							</li>
+						{/each}
+					</ol>
+				{/if}
+				{#if errors.adjustments}<p class="err" role="alert">{tc('v', errors.adjustments)}</p>{/if}
+				<div class="row wrap">
+					<button type="button" class="btn" onclick={() => addAdjustment(false)}><Icon name="plus" size={18} />{t('ei.add_discount')}</button>
+					<button type="button" class="btn" onclick={() => addAdjustment(true)}><Icon name="plus" size={18} />{t('ei.add_charge')}</button>
+				</div>
+			</section>
+		{/if}
+
+		{#if attachable}
+			<section class="card stack">
+				<div class="stack tight">
+					<h2>{t('ei.att_title')}</h2>
+					<p class="small muted">{t('ei.att_hint')}</p>
+				</div>
+				{#if inv.attachments?.length}
+					<ul class="att">
+						{#each inv.attachments as f, i (f)}
+							<li class="row between">
+								<span class="row"><Icon name="file" size={16} /><span class="ellipsis">{fileName(f)}</span></span>
+								<button type="button" class="btn sm ghost" onclick={() => inv.attachments?.splice(i, 1)} aria-label={t('ei.remove')}><Icon name="x" size={16} /></button>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				{#if embeddable.length && (inv.attachments?.length ?? 0) + (inv.embed_pdf ? 1 : 0) < 5}
+					<div class="grid c2">
+						<Field
+							id="inv-att"
+							label={t('ei.att_choose')}
+							bind:value={() => '', (v) => v && (inv.attachments = [...(inv.attachments ?? []), v])}
+							options={[{ value: '', label: '—' }, ...embeddable.map((f) => ({ value: f.id, label: f.name }))]}
+							hint={t('ei.att_count', { n: (inv.attachments?.length ?? 0) + (inv.embed_pdf ? 1 : 0) })}
+							error={errors.attachments}
+						/>
+					</div>
+				{:else if files !== null && !files.length}
+					<p class="small muted">{t('ei.att_none')}</p>
+				{/if}
+				<!-- Five in all, the PDF included. -->
+				<label class="check"><input type="checkbox" bind:checked={inv.embed_pdf} disabled={!inv.embed_pdf && (inv.attachments?.length ?? 0) >= 5} /><span>{t('ei.att_pdf')}</span></label>
+			</section>
+		{/if}
+
 		{#if scrap || unverified}
 			<section class="card stack tight">
 				<h2>{t('rcd.invoice_title')}</h2>
@@ -898,7 +1080,7 @@
 		{/if}
 
 		{#if inv.kind !== 'self_billed'}
-			<section class="card"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
+			<section class="card custom"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
 		{/if}
 
 		<details class="card more" open={needsDelivery || flags[FREE_ZONE] || !!inv.delivery}>
@@ -974,6 +1156,9 @@
 				</div>
 				{#if !flags[DEEMED]}<Field id="inv-terms" label={t('ed.terms')} bind:value={inv.terms} optional />{/if}
 				<Field id="inv-notes" label={t('ed.notes')} type="textarea" bind:value={inv.notes} optional rows={3} />
+				{#if mode === 'invoice' && !consumerBuyer}
+					<Field id="inv-date-reason" label={t('ei.reason_label')} bind:value={inv.issue_date_reason} optional maxlength={500} placeholder={t('ei.reason_ph')} hint={t('ei.today_title')} error={errors.issue_date_reason} />
+				{/if}
 			</div>
 		</details>
 	</div>
@@ -986,6 +1171,15 @@
 				<hr class="divider detail" style="margin: 4px 0" />
 				<div class="row between total"><span>{t('p.total_margin')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
 			{:else}
+				{#if adjustable && inv.adjustments?.length}
+					<div class="row between small detail"><span class="muted">{t('ei.lines_total')}</span><span class="num">{money(totals.line_total, inv.currency)}</span></div>
+					{#each inv.adjustments as a, i (i)}
+						<div class="row between small detail">
+							<span class="muted ellipsis">{a.charge ? t('ei.charge') : t('ei.discount')}{a.reason?.trim() ? ` · ${a.reason.trim()}` : ''}</span>
+							<span class="num">{money(a.charge ? totals.adjustments?.[i]?.amount : `-${totals.adjustments?.[i]?.amount ?? '0'}`, inv.currency)}</span>
+						</div>
+					{/each}
+				{/if}
 				<div class="row between detail"><span class="muted">{t('tot.subtotal')}</span><span class="num">{money(totals.tax_exclusive, inv.currency)}</span></div>
 				{#each totals.breakdown as b (b.category + b.rate)}
 					<div class="row between small detail">
@@ -1133,5 +1327,37 @@
 		border: 0;
 		padding: 0;
 		margin: 0;
+	}
+	/* A company without sales custom fields gets no empty card. */
+	.custom:not(:has(fieldset)) {
+		display: none;
+	}
+	.adj-grid {
+		display: grid;
+		gap: 10px;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
+	}
+	.adj-grid .wide {
+		grid-column: 1 / -1;
+	}
+	.refs {
+		display: grid;
+		gap: 4px;
+		max-block-size: 220px;
+		overflow-y: auto;
+	}
+	.att {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+	.ellipsis {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-inline-size: 0;
 	}
 </style>

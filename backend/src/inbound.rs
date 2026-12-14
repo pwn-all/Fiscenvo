@@ -27,6 +27,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData};
+use crate::invoices;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Input};
 use crate::{AppState, auth, crypto, rfc3339};
@@ -60,6 +61,11 @@ pub struct ParsedLine {
     pub net: Decimal,
     pub tax_category: Option<String>,
     pub tax_percent: Option<Decimal>,
+    /// Goods, services or both (BTAE-13) and why an exempt line is exempt: what booking it as our sale needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exemption_code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -80,6 +86,10 @@ pub struct DocCharge {
     pub reason: Option<String>,
     pub tax_category: Option<String>,
     pub tax_percent: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exemption_code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -94,8 +104,15 @@ pub struct Parsed {
     pub uuid: Option<String>,
     pub flags: Option<String>,
     pub number: String,
-    /// The earlier invoice it refers to (IBG-03): what a credit note corrects or a debit note adds to.
+    /// The earlier invoice it refers to (IBG-03): what a credit note corrects or a debit note adds to; its date.
     pub preceding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preceding_date: Option<String>,
+    /// A credit note's reason (BTAE-03) and an invoice's date of supply (IBT-007).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax_point: Option<String>,
     pub issue_date: String,
     pub due_date: Option<String>,
     pub currency: String,
@@ -214,6 +231,8 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
                 net: amount(at(l, "cbc:LineExtensionAmount")).unwrap_or_default(),
                 tax_category: tax.and_then(|t| text(at(t, "cbc:ID"))),
                 tax_percent: tax.and_then(|t| amount(at(t, "cbc:Percent"))),
+                item_type: text(at(l, "cac:Item/cac:CommodityClassification/cbc:CommodityCode")),
+                exemption_code: tax.and_then(|t| text(at(t, "cbc:TaxExemptionReasonCode"))),
             }
         })
         .collect();
@@ -245,6 +264,8 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
             reason: text(at(a, "cbc:AllowanceChargeReason")),
             tax_category: text(at(a, "cac:TaxCategory/cbc:ID")),
             tax_percent: amount(at(a, "cac:TaxCategory/cbc:Percent")),
+            reason_code: text(at(a, "cbc:AllowanceChargeReasonCode")),
+            exemption_code: text(at(a, "cac:TaxCategory/cbc:TaxExemptionReasonCode")),
         })
         .collect();
     let m = |name: &str| amount(at(root, &format!("cac:LegalMonetaryTotal/cbc:{name}")));
@@ -298,6 +319,9 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         flags: text(at(root, "cbc:ProfileExecutionID")),
         number,
         preceding: text(at(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID")),
+        preceding_date: text(at(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:IssueDate")),
+        credit_reason: text(at(root, "cac:DiscrepancyResponse/cbc:ResponseCode")),
+        tax_point: text(at(root, "cbc:TaxPointDate")),
         issue_date,
         due_date: text(at(root, "cbc:DueDate")).or_else(|| text(at(root, "cac:PaymentMeans/cbc:PaymentDueDate"))),
         currency,
@@ -323,7 +347,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
 /// The checks that stop a conversion until a person confirms it with a reason (docs/INBOUND.md "Checks"): amounts
 /// that do not add up, a buyer that is not this company, a PINT AE document of a type it does not have. The others
 /// (`supplier_trn_*`, `exchange_rate_missing`, `not_pint_ae`) are for review.
-pub const BLOCKING: [&str; 8] = [
+pub const BLOCKING: [&str; 9] = [
     "lines_total",
     "tax_exclusive",
     "tax_subtotals",
@@ -332,29 +356,64 @@ pub const BLOCKING: [&str; 8] = [
     "payable",
     "buyer_not_us",
     "type_unknown",
+    "self_billing_agreement_missing",
 ];
 
-/// The company's identifiers a received document must name as its buyer.
+/// The company's identifiers a received document must name as its buyer, and its customers that may raise its tax
+/// invoices under self-billing (`CustomerData::self_billed_by`).
 #[derive(Default)]
 pub struct Us {
-    trn: Option<String>,
-    tin: Option<String>,
+    pub(crate) trn: Option<String>,
+    pub(crate) tin: Option<String>,
+    pub(crate) customers: Vec<crate::customers::Customer>,
 }
 
 impl Us {
     pub fn of(p: &crate::company::CompanyProfile) -> Self {
-        Self { trn: p.trn.clone(), tin: p.tin.clone() }
+        Self { trn: p.trn.clone(), tin: p.tin.clone(), customers: Vec::new() }
+    }
+
+    /// `of` the company's profile, with its customers.
+    pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        let customers = crate::customers::load_all(&st.db, ctx).await?;
+        Ok(Self { customers, ..Self::of(&ctx.profile(&st.db).await?) })
+    }
+
+    /// The customer a document names as its buyer: by TRN, else by TIN; of several records with it (branches), the
+    /// first with a self-billing agreement.
+    fn customer(&self, p: &Parsed) -> Option<&crate::customers::Customer> {
+        let by = |f: fn(&crate::customers::CustomerData) -> &Option<String>, id: &Option<String>| {
+            let named = self.customers.iter().filter(|c| id.is_some() && f(&c.data) == id);
+            named.min_by_key(|c| c.data.self_billed_by.is_none())
+        };
+        by(|c| &c.trn, &p.buyer.trn).or_else(|| by(|c| &c.tin, &p.buyer.tin))
     }
 }
 
+/// A tax invoice (389) or tax credit note (261) a customer raised for us under self-billing (Executive Regulation Art.
+/// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing): we are its seller. It is our sale, booked as one, never a
+/// purchase (docs/E-INVOICING.md "Self-billed by your customers").
+pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
+    let ours = |theirs: &Option<String>, ours: &Option<String>| theirs.is_some() && theirs == ours;
+    matches!(p.type_code.as_deref(), Some("389" | "261"))
+        && (ours(&p.supplier.trn, &us.trn) || ours(&p.supplier.tin, &us.tin))
+}
+
 /// The document's checks with `buyer_not_us`: its buyer's TRN or TIN differs from the company's (each compared only
-/// when both sides have one; a document naming no buyer identifier is not flagged).
+/// when both sides have one; a document naming no buyer identifier is not flagged). A document a customer raised for
+/// us names the customer as buyer instead: `self_billing_agreement_missing` unless that customer's agreement covers it
+/// (MoF e-invoicing guidelines §10.3: "check any self-billing arrangements with customers").
 pub fn checks(p: &Parsed, us: &Us) -> Vec<String> {
     let differs = |theirs: &Option<String>, ours: &Option<String>| {
         theirs.as_ref().zip(ours.as_ref()).is_some_and(|(a, b)| a != b)
     };
     let mut out = p.checks.clone();
-    if differs(&p.buyer.trn, &us.trn) || differs(&p.buyer.tin, &us.tin) {
+    if raised_by_buyer(p, us) {
+        let agreement = us.customer(p).and_then(|c| c.data.self_billed_by.as_ref());
+        if !agreement.is_some_and(|a| a.covers(&p.issue_date, p.kind == "credit_note")) {
+            out.push("self_billing_agreement_missing".into());
+        }
+    } else if differs(&p.buyer.trn, &us.trn) || differs(&p.buyer.tin, &us.tin) {
         out.push("buyer_not_us".into());
     }
     out
@@ -612,13 +671,16 @@ struct InboundDoc {
     /// The purchase order a supplier sent it against in its portal (docs/SUPPLIERS.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     purchase_order_id: Option<Uuid>,
+    /// Raised for us by a customer: the sale it was booked as (`raised_by_buyer`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invoice_id: Option<Uuid>,
 }
 
 impl InboundDoc {
     fn new(xml: String, filename: Option<String>) -> Self {
         match parse_ubl(&xml) {
-            Ok(p) => Self { filename, xml, parsed: Some(p), error: None, purchase_order_id: None },
-            Err(e) => Self { filename, xml, parsed: None, error: Some(e), purchase_order_id: None },
+            Ok(p) => Self { filename, xml, parsed: Some(p), error: None, purchase_order_id: None, invoice_id: None },
+            Err(e) => Self { filename, xml, parsed: None, error: Some(e), purchase_order_id: None, invoice_id: None },
         }
     }
 
@@ -672,7 +734,8 @@ impl Stored {
         let checks = p.map(|p| checks(p, us));
         json!({
             "id": self.id, "source": self.source, "status": self.status, "received_at": rfc3339(self.received_at),
-            "expense_id": self.expense_id, "filename": self.doc.filename, "error": self.doc.error,
+            "expense_id": self.expense_id, "invoice_id": self.doc.invoice_id,
+            "raised_by_buyer": p.is_some_and(|p| raised_by_buyer(p, us)), "filename": self.doc.filename, "error": self.doc.error,
             "kind": p.map(|p| p.kind.clone()), "number": p.map(|p| p.number.clone()), "issue_date": p.map(|p| p.issue_date.clone()),
             "supplier_name": p.map(|p| p.supplier.name.clone()), "supplier_trn": p.and_then(|p| p.supplier.trn.clone()),
             "currency": p.map(|p| p.currency.clone()), "total": p.map(|p| p.payable),
@@ -683,7 +746,8 @@ impl Stored {
     fn detail(&self, dup: Option<Duplicate>, us: &Us) -> Value {
         let mut o = self.summary(dup, us);
         o["parsed"] = json!(self.doc.parsed);
-        if let Some(p) = &self.doc.parsed {
+        // A document a customer raised for us is booked as our sale: no purchase to preview.
+        if let Some(p) = self.doc.parsed.as_ref().filter(|p| !raised_by_buyer(p, us)) {
             o["suggestion"] = json!({ "treatment": suggest_treatment(p), "category": suggest_category(p) });
             // The purchase lines a conversion makes without other choices.
             let lines = expense_from(p, None, None, None, None).parts();
@@ -958,7 +1022,14 @@ async fn convert(
         ));
     }
     let p = item.doc.parsed.as_ref().expect("ready documents are parsed");
-    let blocked = blocking(&checks(p, &Us::of(&ctx.profile(&st.db).await?)));
+    let us = Us::load(st, ctx).await?;
+    if raised_by_buyer(p, &us) {
+        return Err(AppError::conflict(
+            "self_billed_by_buyer",
+            "A customer raised this for you: it is booked as your sale",
+        ));
+    }
+    let blocked = blocking(&checks(p, &us));
     e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
@@ -1045,7 +1116,7 @@ pub fn public_routes() -> Router<AppState> {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     crate::supplier_portal::open_uploads(&st, &ctx).await?; // invoices suppliers sent in their portal
     let (all, exp) = with_duplicates(&st, &ctx).await?;
-    let us = Us::of(&ctx.profile(&st.db).await?);
+    let us = Us::load(&st, &ctx).await?;
     Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp), &us)).collect()))
 }
 
@@ -1056,7 +1127,7 @@ async fn read(
 ) -> AppResult<Json<Value>> {
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
-    let us = Us::of(&ctx.profile(&st.db).await?);
+    let us = Us::load(&st, &ctx).await?;
     let mut out = s.detail(s.duplicate(&all, &exp), &us);
     let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready") {
         Some(po) => {
@@ -1098,7 +1169,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     let filename = req.filename.as_deref().map(crate::files::base_name).filter(|f| !f.is_empty());
     let stored = store(&st, &ctx, req.xml, filename).await?;
     let (all, exp) = with_duplicates(&st, &ctx).await?;
-    let us = Us::of(&ctx.profile(&st.db).await?);
+    let us = Us::load(&st, &ctx).await?;
     Ok((StatusCode::CREATED, Json(stored.detail(stored.duplicate(&all, &exp), &us))).into_response())
 }
 
@@ -1137,6 +1208,13 @@ async fn post_convert(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(opts): Input<ConvertIn>,
 ) -> AppResult<Json<Value>> {
+    let us = Us::load(&st, &ctx).await?;
+    let raised = load_all(&st, &ctx).await?.into_iter().find(|s| s.id == id).and_then(|s| s.doc.parsed);
+    if raised.is_some_and(|p| raised_by_buyer(&p, &us)) {
+        let (item, sale) = convert_sale(&st, &ctx, id, &opts).await?;
+        let invoice = json!({ "id": sale.id, "number": sale.number, "kind": sale.kind });
+        return Ok(Json(json!({ "inbound": item.detail(None, &us), "invoice": invoice })));
+    }
     let po = match opts.purchase_order_id {
         Some(po) => {
             let po = crate::purchasing::load(&st, &ctx, po).await?;
@@ -1148,8 +1226,78 @@ async fn post_convert(
         None => None,
     };
     let (item, expense) = convert(&st, &ctx, id, opts, po).await?;
-    let us = Us::of(&ctx.profile(&st.db).await?);
     Ok(Json(json!({ "inbound": item.detail(None, &us), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
+}
+
+/// The XML of a received document (the e-invoice of a sale a customer raised for us: `einvoices::xml`).
+pub async fn received_xml(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    let s = load_all(st, ctx).await?.into_iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    Ok(s.doc.xml)
+}
+
+/// Books a tax invoice (389) or tax credit note (261) a customer raised for us under self-billing as our sale (or the
+/// credit note of one): an issued document of our books in its own series (the buyer's number and TRN), with the
+/// buyer's lines, discounts and charges, its customer the buyer, its e-invoice the XML received. Its totals must come
+/// out of our VAT rules as the buyer stated them, the customer must exist, and the agreement must cover it unless a
+/// person confirms with a reason (`BLOCKING`). Never sent: the buyer transmits it (MD 243/2025 Art. 9). One commit for
+/// the sale and the converted mark; the number refuses the same document twice.
+async fn convert_sale(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    opts: &ConvertIn,
+) -> AppResult<(Stored, invoices::Stored)> {
+    ctx.require(Role::Accountant)?;
+    ctx.need(crate::access::Area::Sales, true)?;
+    let (all, expenses_list) = with_duplicates(st, ctx).await?;
+    let pos = all.iter().position(|s| s.id == id).ok_or_else(AppError::not_found)?;
+    let item = &all[pos];
+    if item.status != "ready" {
+        return Err(AppError::conflict("not_ready", "Only a readable document that is not booked yet can be booked"));
+    }
+    let p = item.doc.parsed.as_ref().expect("ready documents are parsed");
+    let us = Us::load(st, ctx).await?;
+    let blocked = blocking(&checks(p, &us));
+    e_reason(&opts.confirm)?;
+    let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    if !blocked.is_empty() && confirm.is_none() {
+        return Err(AppError::conflict(
+            "blocking_checks",
+            format!("Checks failed ({}): confirm with a reason to book it all the same", blocked.join(", ")),
+        ));
+    }
+    if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
+        return Err(AppError::conflict("duplicate", "This document looks like one that is already recorded"));
+    }
+    let customer = us.customer(p).cloned().ok_or_else(|| {
+        AppError::conflict("customer_missing", "Add the customer with the TRN this document names, then book it")
+    })?;
+    let mut sale = invoices::received_sale(st, ctx, id, p, customer).await?;
+    let mut doc = item.doc.clone();
+    doc.invoice_id = Some(sale.id);
+    let mut tx = ctx.begin(&st.db).await?;
+    invoices::insert_received(&mut tx, ctx, &mut sale).await?;
+    let done = sqlx::query(
+        "UPDATE inbound_invoices SET status = 'converted', data = $3, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND status = 'ready'",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::conflict("not_ready", "This document was booked or dismissed meanwhile"));
+    }
+    let overridden = confirm.map(|_| blocked).filter(|b| !b.is_empty());
+    let details = json!({ "inbound_id": id, "invoice_id": sale.id, "overridden": overridden });
+    ctx.audit_tx(&mut tx, "inbound.booked_as_sale", details).await?;
+    tx.commit().await?;
+    let sale = invoices::received_booked(st, ctx, sale).await;
+    let mut item = all.into_iter().nth(pos).expect("position is valid");
+    item.status = "converted".into();
+    item.doc = doc;
+    Ok((item, sale))
 }
 
 async fn post_fetch(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -1332,7 +1480,7 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     match name {
         "list_inbound_invoices" => {
             let (all, exp) = with_duplicates(st, ctx).await?;
-            let us = Us::of(&ctx.profile(&st.db).await?);
+            let us = Us::load(st, ctx).await?;
             let want = s("status");
             let list: Vec<Value> = all
                 .iter()
@@ -1589,7 +1737,7 @@ mod tests {
         assert!(checks(&p, &Us::default()).is_empty(), "no buyer identifier: nothing to compare");
         let mut other = p.clone();
         other.buyer.trn = Some("100999888700003".into());
-        let us = Us { trn: Some("100765432100003".into()), tin: Some("1007654321".into()) };
+        let us = Us { trn: Some("100765432100003".into()), tin: Some("1007654321".into()), ..Default::default() };
         assert_eq!(blocking(&checks(&other, &us)), ["buyer_not_us"]);
         other.buyer.trn = us.trn.clone();
         assert!(checks(&other, &us).is_empty());
@@ -1605,5 +1753,34 @@ mod tests {
         assert!(blocking(&generic.checks).is_empty());
         let odd = parse_ubl(&SAMPLE.replace(">380<", ">386<")).unwrap();
         assert_eq!(blocking(&odd.checks), ["type_unknown"]);
+    }
+
+    #[test]
+    fn a_sale_our_customer_raised_needs_that_customers_agreement() {
+        let mut p = parse_ubl(&SAMPLE.replace(">380<", ">389<")).unwrap();
+        p.buyer.trn = Some("100555666700003".into());
+        let customer = |since: Option<&str>| crate::customers::Customer {
+            id: Uuid::now_v7(),
+            data: crate::customers::CustomerData {
+                trn: p.buyer.trn.clone(),
+                self_billed_by: since
+                    .map(|d| crate::customers::Agreement { agreed_on: d.into(), ..Default::default() }),
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut us = Us { trn: p.supplier.trn.clone(), customers: vec![customer(None)], ..Default::default() };
+        assert!(raised_by_buyer(&p, &us));
+        assert_eq!(blocking(&checks(&p, &us)), ["self_billing_agreement_missing"]);
+        // Of two records with its TRN (a branch), the one with the agreement; agreed after the document, it does not cover it.
+        us.customers.push(customer(Some("2026-01-01")));
+        assert!(checks(&p, &us).is_empty());
+        us.customers[1].data.self_billed_by =
+            Some(crate::customers::Agreement { agreed_on: "2026-11-21".into(), ..Default::default() });
+        assert_eq!(blocking(&checks(&p, &us)), ["self_billing_agreement_missing"]);
+        // A 380 naming us as its seller is no self-billed document: another company's buyer, as before.
+        let ours = parse_ubl(SAMPLE).unwrap();
+        assert!(!raised_by_buyer(&ours, &us));
     }
 }

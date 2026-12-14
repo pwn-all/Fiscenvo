@@ -1,6 +1,6 @@
 // Invoice totals, mirroring the server algorithm in docs/API.md.
 // Exact decimal arithmetic on BigInt: a value is `v / 10^s`. No floats touch money.
-import type { Line, Payment, TaxCategory, Totals } from './types';
+import type { Adjustment, Line, Payment, TaxCategory, Totals } from './types';
 
 type Dec = { v: bigint; s: number };
 
@@ -84,7 +84,8 @@ export function computeTotals(
 	lines: Line[],
 	payments: Pick<Payment, 'amount'>[] = [],
 	exchangeRate?: string,
-	currency = 'AED'
+	currency = 'AED',
+	adjustments: Adjustment[] = []
 ): Totals {
 	const fx = currency === 'AED' ? { v: 1n, s: 0 } : (parseDec(exchangeRate) ?? { v: 1n, s: 0 });
 	const aed = (c: bigint) => round2(mul(cents(c), fx));
@@ -112,6 +113,27 @@ export function computeTotals(
 		groups.set(key, g);
 	}
 
+	// Discounts and charges on the whole document change their category's taxable amount before its VAT is rounded
+	// (`calc::compute_doc` on the server): an amount, or a percentage of that category's lines.
+	const linesOf = (cat: TaxCategory) =>
+		lines.reduce((sum, l, i) => (l.tax_category === cat ? sum + (parseDec(lineOut[i]!.net) ?? ZERO).v : sum), 0n);
+	let allowances = 0n;
+	let charges = 0n;
+	const adjOut = adjustments.map((a) => {
+		const base = a.amount ? null : linesOf(a.tax_category);
+		const amount = a.amount
+			? round2(parseDec(a.amount) ?? ZERO)
+			: round2({ v: (base ?? 0n) * (parseDec(a.percent) ?? ZERO).v, s: 2 + (parseDec(a.percent) ?? ZERO).s + 2 });
+		if (a.charge) charges += amount;
+		else allowances += amount;
+		const key = `${a.tax_category}|${rateOf(a.tax_category)}`;
+		const g = groups.get(key) ?? { category: a.tax_category, rate: rateOf(a.tax_category), taxable: 0n };
+		g.taxable += a.charge ? amount : -amount;
+		groups.set(key, g);
+		return { amount: fmtCents(amount), base: base === null ? null : fmtCents(base) };
+	});
+	const exclusive = net - allowances + charges;
+
 	let taxTotal = 0n;
 	const breakdown = [...groups.values()].map((g) => {
 		const tax = taxOf(g.taxable, g.category);
@@ -119,13 +141,16 @@ export function computeTotals(
 		return { category: g.category, rate: g.rate, taxable: fmtCents(g.taxable), tax: fmtCents(tax) };
 	});
 
-	const inclusive = net + taxTotal;
+	const inclusive = exclusive + taxTotal;
 	const paid = payments.reduce((sum, p) => sum + round2(parseDec(p.amount) ?? ZERO), 0n);
 	const due = inclusive - paid > 0n ? inclusive - paid : 0n;
 
 	return {
 		line_total: fmtCents(net),
-		tax_exclusive: fmtCents(net),
+		allowance_total: fmtCents(allowances),
+		charge_total: fmtCents(charges),
+		adjustments: adjOut,
+		tax_exclusive: fmtCents(exclusive),
 		tax_total: fmtCents(taxTotal),
 		tax_inclusive: fmtCents(inclusive),
 		paid: fmtCents(paid),

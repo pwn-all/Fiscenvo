@@ -139,9 +139,16 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Disclosed agent billing | a principal (a customer with a TRN) | flag 6, Principal ID (BTAE-14) in `SellerSupplierParty`, see below |
 | Self-billing | `kind=self_billed`, a supplier with a recorded agreement | PINT AE Self-Billing: `selfbilling-1@ae-1`, `389`, supplier as seller, see below |
 | Self-billed tax credit note | from an issued self-billed invoice, with a credit-note reason | PINT AE Self-Billing `CreditNote`, `261`, `BillingReference`, see below |
+| Discounts and charges on the whole document | `adjustments`: an amount or a percentage, a reason, a VAT category (see below) | document `AllowanceCharge` (IBG-20/21) with its `TaxCategory`; `AllowanceTotalAmount`, `ChargeTotalAmount` |
+| Final invoice after an advance | deduction lines of a sales order's advance (docs/SALES-ORDERS.md) | a `BillingReference` per advance tax invoice and a note (IBT-022), see below |
+| Self-billed by your customers | a customer with a self-billing agreement; its `389`/`261` received in Incoming e-invoices | booked as your sale or its credit note, never sent, see below |
+| One credit note for several invoices | `credit_note.references` | a `BillingReference` per invoice (IBG-03, 0..n) |
+| Batch numbers | a line's batches (docs/ITEMS.md), optionally one e-invoice line per batch | `Item/ItemInstance/LotIdentification/LotNumberID` (BTAE-24) |
+| Supporting documents | `attachments` (files of Files), `embed_pdf` | `AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject` (IBG-24) |
+| Paid at issue (a sale paid at the till) | automatic | `PrepaidAmount` (IBT-113), `PayableAmount` the rest, no `DueDate` when nothing is due |
 
-**Not yet supported:** document-level allowances and charges, attachments, and the Tax Data Document
-itself (the ASP produces it).
+**Not supported:** the Tax Data Document itself (the ASP produces it), and spreading an advance over the final
+invoice's line amounts (App. 5 §17.1.1 "should"; the deduction stays a line of its own, see below).
 
 ## Buyers not on Peppol and buyers abroad
 
@@ -344,7 +351,16 @@ The MoF guidelines (section 10.3) add that self-billing exists for tax invoices 
 e-invoicing system.
 
 - **The agreement** is recorded on the supplier's customer record: *Self-billing agreement*, the date of
-  the written agreement (`self_billing_agreed`; a TRN is required with it). Keep the signed agreement.
+  the written agreement (`self_billing_agreed`; a TRN is required with it), its last day when it has one
+  (`self_billing_until`; empty: open-ended) and whether it covers tax invoices only (`self_billing_invoices_only`:
+  the supplier then issues its own tax credit notes, Art. 60(4) being a separate agreement). Keep the signed
+  agreement; link it to the contact in Files. The FTA Requirements Document §3.1 describes self-billing "for a
+  period of approval effective until a given date or period outlined in the contracts"; the Executive Regulation
+  (Art. 59(9)) asks only for the written agreement, so an agreement without an end keeps working. Issuing after
+  the last day is refused (`customer.self_billing_until: out_of_range`), and a self-billed credit note under an
+  agreement for invoices only (`customer.self_billing_invoices_only: not_covered`). An agreement (either way, see
+  [Self-billed by your customers](#self-billed-by-your-customers)) ending within 30 days shows on the dashboard
+  (`self_billing_ending`).
 - **Invoices → Self-billed → New self-billed invoice** opens the editor with the supplier in place of the
   customer (only suppliers with an agreement are listed). Issuing is refused without an agreement dated
   on or before the invoice (`customer.self_billing_agreed: required` / `out_of_range`), without the
@@ -376,8 +392,8 @@ issued by the supplier when the buyer is a Registrant, both agreed that the supp
 notes for these supplies, it has every particular of a tax credit note and displays the words **"Tax Credit
 Note created by buyer"** (Executive Regulation Art. 60(4)); a credit note the supplier issues for such a supply
 is then not a tax credit note (Art. 60(5)). The MoF guidelines (section 10.1) list the self-billed electronic
-Tax Credit Note as one of the six e-invoice categories. Fiscenvo reads the recorded `self_billing_agreed` as
-covering credit notes too (the conservative reading: one written agreement, which should say so).
+Tax Credit Note as one of the six e-invoice categories. A recorded agreement covers credit notes too unless it is
+marked as covering tax invoices only (`self_billing_invoices_only`).
 
 - **Self-billed invoice → Create self-billed credit note** (next to the invoice's other actions) drafts it
   from an issued self-billed invoice: the same supplier, currency, rate and lines, reason C (consideration
@@ -433,6 +449,139 @@ covering credit notes too (the conservative reading: one written agreement, whic
 - FTA, *Profit Margin Scheme* VAT guide VATGPM1 (January 2026),
   <https://tax.gov.ae/Datafolder/Files/Pdf/2026/Guide/Profit%20Margin-Scheme-EN-02-01-2026-re.pdf>:
   sections 3.5, 4.3, 5.2 and 6 (return boxes 1 and 9, the scheme question).
+
+## Self-billed by your customers
+
+The other way round: a customer of yours may raise **your** tax invoices and credit notes for what you sell it,
+under the same conditions (Executive Regulation Art. 59(9), 60(4); MD 243/2025 Art. 9: both registrants). Its
+e-invoice names you as the seller (`AccountingSupplierParty`), is a `389` (tax invoice) or `261` (tax credit note)
+of PINT AE Self-Billing, and the customer transmits it; the MoF guidelines §10.3 ask to "check any self-billing
+arrangements with customers".
+
+- **The agreement** is recorded on the customer: *This customer raises your tax invoices* (`self_billed_by`: agreed
+  on, until, tax invoices only), with its TRN.
+- **Received** (uploaded, in the inbox or fetched from the provider), such a document is recognised: its type is
+  `389`/`261` and its seller's TRN or TIN is the company's. It is marked *Raised by buyer*; no purchase is
+  previewed and `buyer_not_us` does not apply. Without an agreement of that customer covering its date (and, for a
+  credit note, credit notes) it shows the blocking check `self_billing_agreement_missing`: book it only with a
+  reason, as any blocking check.
+- **Book as a sale** (`POST …/inbound/{id}/convert`) makes it an issued sales document of your books: an invoice
+  or a credit note of that customer (found by TRN, else TIN; add the customer first), with the buyer's lines
+  (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
+  dates, currency and rate, its UUID and type code, and the customer's number with its TRN as the number
+  (`SB-00001/100123456700003`: customers' series overlap). Its totals must come out of your VAT rules exactly as the
+  buyer stated them (`409 totals_differ`: record it by hand). It books receivables, revenue and output VAT (VAT 201
+  box 1, or 4 and 5) on its date; a credit note names the sale it corrects when that was booked here and is applied
+  to it. One commit books the sale and marks the received document converted; the number refuses the same
+  document twice (`409 duplicate`), so neither side books a transaction twice: the buyer has its purchase, you your
+  sale.
+- **Never sent**: submitting it returns `409 self_billed_by_buyer`, the automation queue drops it, and neither the
+  e-invoice worklist nor the VAT return's `einvoice_not_sent` check counts it; its XML
+  (download, email) is the one received. PDF and print are titled **Tax Invoice raised by buyer** / **Tax Credit
+  Note created by buyer**. Payments, reminders, statements and the portal treat it as any sale.
+- **Its notes**: while the agreement covers them, the customer issues the credit and debit notes that correct it too
+  (Art. 60(4)-(5): one the supplier issued would be no tax credit note), so issuing your own returns `409
+  self_billed_by_buyer`; under an agreement for tax invoices only you issue the credit notes, which name the
+  customer's number.
+
+## Discounts and charges on the whole document
+
+A discount on the whole invoice (MoF guidelines §12.2(13): "Document Level Allowances") or a charge on it
+(§12.2(7): surcharges such as a municipality fee or a tourism levy; §12.2(8): import VAT an agent paid, Executive
+Regulation Art. 50) is an **adjustment** of the document (`adjustments`, at most 20): a charge or an allowance, an
+amount or a percentage of the lines of its category (`percent`; PINT AE gets the percentage and its base too), a
+reason (`reason`, or `reason_code` from UNCL 5189 for allowances and UNCL 7161 for charges: ibr-033/038,
+ibr-cl-19/20), and a VAT category of `S`, `Z`, `E` (with its exemption code, ibr-168/169-ae), `O` or `AE` (only
+with reverse-charge lines), never `N` (ibr-114/115-ae).
+
+- **VAT** is worked out on each category after its adjustments, as it is due on the consideration after a
+  discount (Decree-Law Art. 36): 5% off AED 1,000 of standard-rated lines leaves 950.00, VAT 47.50, in VAT 201
+  box 1. A discount taking its category below zero is refused (`adjustments.N.amount: out_of_range`); a category
+  only an adjustment uses (an out-of-scope fee) is one of its own. One in a taxed category (`S`, `Z`, `AE`) needs a
+  seller registered for VAT (`adjustments.N.tax_category: requires_vat_registration`) and, on an e-invoice, a taxed
+  line: a tax invoice or credit note has one (ibr-151-ae) and a document of exempt or out-of-scope lines only has
+  exempt or out-of-scope adjustments only (ibr-122-ae), so a taxed fee on exempt rent goes on a line of its own
+  (`adjustments.N.tax_category: invalid` on issue).
+- **XML:** a document `AllowanceCharge` per adjustment after the payment terms (in a credit note after the exchange
+  rate, UBL 2.1's order), with its `TaxCategory` (an exempt one states `Percent 0`, an out-of-scope one none:
+  aligned-ibrp-e/o-06/07); `LegalMonetaryTotal` gets `AllowanceTotalAmount` and `ChargeTotalAmount`
+  (ibr-co-11/12/13). The lines keep their own amounts (BTAE-08, BTAE-10).
+- **Books:** sales take the net after the adjustments. A charge **collected for someone else** (`on_behalf`: the
+  Tourism Dirham a hotel collects for the government) is no revenue (IFRS 15.47): it waits in 2050 *Due to
+  principals* until paid over ([LEDGER.md](LEDGER.md#charges-collected-for-others)); its VAT, if any, is output
+  VAT as usual. The FTA Audit File lists each adjustment as a row of its own after the lines (an allowance
+  negative).
+- **Where:** invoices, credit notes, debit notes and recurring templates; not on a margin-scheme invoice (its VAT is
+  per line, on margins), an advance or a document deducting one, quotes or sales orders. A credit note drafted
+  from an invoice takes its adjustments too; one with lines of its own does not.
+
+## Final invoices after an advance
+
+An advance invoiced on a tax invoice (Decree-Law Art. 25(7)) is deducted on the final invoice as a line of its own
+(docs/SALES-ORDERS.md). Its e-invoice references the advance's e-invoice, as App. 5 §17.1.1 requires ("the final
+eInvoice shall reference the eInvoice(s) issued for the advance payment"; §17.1, §12.2(9)): one `BillingReference`
+(IBG-03: number and date) per advance tax invoice, frozen on issue (`advances`), and the document's note (IBT-022,
+once: ibr-sr-51) says "Final invoice for the amount after the advance payments invoiced on INV-00007 of 2027-01-02".
+The postings to 2400 do not change. Spreading the advance over the final invoice's line amounts (App. 5 §17.1.1:
+a separate negative line "should not be used where the advance can be appropriately reflected through the
+invoice line amounts") is not built: the negative line is accepted by the official Schematron.
+
+## Issue date
+
+An e-invoice's issue date (IBT-002) is the day it is issued; the day of the supply goes in *Date of supply*
+(IBT-007 `TaxPointDate`, MoF guidelines §12.2(23)), which keeps the VAT period and the deadline (MD 243/2025 Art.
+6(4)-(5)) where they belong. From the company's **mandatory** go-live (when lateness is penalised, Cabinet
+Decision 173/2026) an e-invoice dated another day is refused (`422 issue_date: must_be_today`); the invoice page
+offers **Date it today** (the draft's date becomes its date of supply, its due date follows the terms again) or,
+for a tax invoice issued on paper while the e-invoicing system was down (MoF guidelines App. 3 §15.3), keeping the
+date with its reason (`issue_date_reason`). A voluntary adopter is not held to it before its mandatory date;
+consumers' simplified tax invoices and excluded transactions are no e-invoices. A recurring invoice issued by
+automation after its day is issued today with its day as the date of supply when the rule refuses it.
+
+The issue time (IBT-168) is written only when the moment it was issued falls on its issue date in Gulf time, so no
+document states a moment that never existed; a sale a till made without the network keeps the moment it was made
+(`issued_at` is the sale's, docs/POS.md).
+
+## One credit note for several invoices
+
+"References to these multiple electronic Tax Invoices can be provided in one electronic Tax Credit Note" (MoF
+guidelines §12.2(3)). A credit note names its original invoice and, in `credit_note.references`, the other issued
+invoices it also credits (the editor's *Also credits* list: the customer's other issued invoices in the currency).
+Each must be an issued invoice of the same buyer, currency and rate, booked and e-invoiced as the original (a
+consumer's, a deemed supply, an excluded transaction alike), not an advance, not written off; otherwise `422
+credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices. Not with lines
+returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
+the PDF lists them under *Original invoices*. On issue the credit settles the original first, then the others in
+order, while credit is left.
+
+## Batch numbers
+
+A line's batches (docs/ITEMS.md "Batches, serials and bins", frozen on issue) reach the e-invoice as its batch
+number (BTAE-24, `Item/ItemInstance/LotIdentification/LotNumberID`, MoF guidelines §12.2(15)): a line whose units
+are all of one batch or serial number carries it. BTAE-24 occurs once per line, so a line of several batches
+carries none, unless **Settings → Company → Branding & invoicing: E-invoices: one line per batch**
+(`einvoice_batch_lines`, frozen with
+the seller on issue) is on: the line is then written once per batch, at the same price and discount, when those
+parts add up to its own net to the cent (else, by rounding, it stays whole without a batch number). The document,
+its totals and the books do not change.
+
+## Supporting documents
+
+Files of Files can be embedded in the e-invoice (`attachments`, IBG-24): a delivery note, a timesheet, a signed
+copy. At most 5 files (the invoice's own PDF, `embed_pdf`, counts as one) and 5 MB in all; PDF, PNG, JPEG, CSV or
+Excel (the types of ibr-cl-24 Files keeps). On issue each is checked (`attachments.N: invalid` a file this member
+does not see; `file_type`; `attachments: too_large`) and frozen: its version and SHA-256 (`embedded`). The XML has
+an `AdditionalDocumentReference` each with the file in base64 (`EmbeddedDocumentBinaryObject`, its `mimeCode` and
+`filename`); the copy a live provider took is archived with them inside. A file changed or removed after issue
+makes the XML refuse to generate (`409 attachment_missing`) until it was sent.
+
+## Paid amount
+
+A document paid when it is issued, such as a sale to a business paid at the till, states it: `PrepaidAmount`
+(IBT-113) and the rest as `PayableAmount` (IBT-115; MoF mandatory fields v1.1 field 34: "the outstanding amount"),
+with no due date when nothing is due (ibr-127-ae). Only payments recorded with it on issue count (`prepaid`, frozen
+then): one recorded later does not change the e-invoice already issued. An advance deducted on a final invoice keeps
+the App. 5 approach (a deduction line, above), not the paid amount.
 
 ## Reverse charge statement
 
@@ -504,14 +653,17 @@ Run the official artefacts against generated documents:
 # ok    buyer-not-onboarded-invoice.xml
 # ok    continuous-supply-invoice.xml
 # ok    credit-note.xml
-# …     (29 samples, one per scenario)
-# 1309 documents (29 samples, 1280 flag and category combinations), 0 failed
+# …     (39 samples, one per scenario)
+# 1319 documents (39 samples, 1280 flag and category combinations), 0 failed
 ```
 
 The samples (`pint_ae::tests::samples`) cover every scenario above: each transaction flag, buyers not on Peppol
 and abroad, deliver-to and triangular sales, free-zone beneficiaries, deemed supplies to a business and to a
 person, a seller not registered for VAT (`480` with the TIN as IBT-032), `81` and volume-discount credit notes, a
-government buyer (`CD`) paying by cheque, and self-billing with the supplier's IBAN. The **matrix**
+government buyer (`CD`) paying by cheque, self-billing with the supplier's IBAN, discounts and charges on the whole
+document (standard-rated, exempt with its code, an out-of-scope fee, in a foreign-currency credit note), a final
+invoice referencing its advance, a credit note for two invoices, batch numbers (one line, and one line per batch),
+a sale paid at the till and embedded attachments. The **matrix**
 (`pint_ae::tests::matrix`) builds every combination of the eight transaction flags with each tax category, as an
 invoice and a credit note, to a buyer in the UAE and abroad, and keeps those the draft validation and the
 pre-issue check accept: the Schematron must accept them all, so `check` never lets through what the ASP would
@@ -856,6 +1008,11 @@ to the ASP shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD
 | Deliver-to date, address, recipient and its TRN or TIN | IBT-072, IBG-15, IBT-070 | `Delivery/ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty/PartyName/Name`, `DeliveryParty/PartyIdentification/ID` |
 | Supplier profile IBAN (self-billed credit transfer) | IBT-084 | `PaymentMeans/PayeeFinancialAccount/ID` |
 | Item custom fields marked "print" (frozen on issue) | IBG-32: IBT-160 name, IBT-161 value | `Item/AdditionalItemProperty/Name`, `Value` |
+| Discount / charge on the whole document | IBG-20 / IBG-21 (IBT-092…IBT-105) | `AllowanceCharge` (document level), `LegalMonetaryTotal/AllowanceTotalAmount`, `ChargeTotalAmount` |
+| Advance tax invoices of a final invoice; the other invoices a credit note credits | IBG-03 | `BillingReference/InvoiceDocumentReference/ID`, `IssueDate` |
+| A line's batch number | BTAE-24 | `Item/ItemInstance/LotIdentification/LotNumberID` |
+| Supporting documents | IBG-24, IBT-125 | `AdditionalDocumentReference/Attachment/EmbeddedDocumentBinaryObject` |
+| Paid when issued | IBT-113 | `LegalMonetaryTotal/PrepaidAmount` |
 
 Other custom fields never reach the XML: PINT AE has no element for user-defined document data (the
 decision and the spec references: [CUSTOMIZATION.md](CUSTOMIZATION.md#documents-and-pint-ae)).

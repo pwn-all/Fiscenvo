@@ -401,6 +401,10 @@ pub struct CompanyProfile {
     /// the FTA's list names it; `None`: the mainland (docs/TAX-FILING.md "Designated zones").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub designated_zone: Option<String>,
+    /// E-invoices give a line sold from several batches one line per batch, each with its batch number (BTAE-24, MoF
+    /// e-invoicing guidelines §12.2(15)); otherwise only a line of a single batch carries one. Frozen with the seller.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub einvoice_batch_lines: bool,
 }
 
 impl Default for CompanyProfile {
@@ -437,6 +441,7 @@ impl Default for CompanyProfile {
             taan: None,
             vat_group: false,
             designated_zone: None,
+            einvoice_batch_lines: false,
         }
     }
 }

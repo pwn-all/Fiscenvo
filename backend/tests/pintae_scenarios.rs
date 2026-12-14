@@ -908,3 +908,562 @@ async fn payment_means_and_code_lists() {
     let next = draft(&mut ceo, &base, invoice(&oasis, "2027-01-31", "00000000", work("1"))).await;
     assert_eq!(ceo.ok("POST", &format!("{base}/invoices/{next}/issue"), None).await["number"], "INV-00002");
 }
+
+// ---------------------------------------------------------------------------
+// Round 10, e-invoice extras (docs/E-INVOICING.md): discounts and charges on the whole document, advances referenced
+// by the final invoice, sales our customers self-bill, the issue date, one credit note for several invoices,
+// supporting documents, the paid amount and the self-billing agreement's end and scope.
+// ---------------------------------------------------------------------------
+
+/// Today in Gulf Standard Time, and `days` before it.
+fn gst_day(days: i64) -> String {
+    (time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date() - time::Duration::days(days))
+        .to_string()
+}
+
+#[tokio::test]
+async fn document_discounts_and_charges_reach_the_return_the_books_and_the_audit_file() {
+    let Some((_app, mut ceo, base)) = company("adjust").await else { return };
+    let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    let desk = json!({ "description": "Office desk", "item_type": "G", "hs_code": "940330", "quantity": "2",
+                       "unit_price": "500", "tax_category": "S" });
+    // A 5% discount on the whole of AED 1,000 standard-rated: 950.00 taxed 47.50.
+    let mut body = invoice(&buyer, "2027-01-10", "00000000", desk.clone());
+    body["adjustments"] = json!([{ "charge": false, "percent": "5", "reason_code": "95", "tax_category": "s" }]);
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+    let t = &d["totals"];
+    assert_eq!(
+        (num(&t["line_total"]), num(&t["allowance_total"]), num(&t["tax_exclusive"]), num(&t["tax_total"])),
+        (dec("1000"), dec("50"), dec("950"), dec("47.50"))
+    );
+    assert_eq!(d["adjustments"][0]["tax_category"], "S");
+    let id = d["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &id).await;
+    assert!(xml.contains("<cbc:TaxExclusiveAmount currencyID=\"AED\">950.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID=\"AED\">997.50</cbc:TaxInclusiveAmount><cbc:AllowanceTotalAmount currencyID=\"AED\">50.00</cbc:AllowanceTotalAmount>"), "{xml}");
+    let (status, _) = ceo.call("GET", &format!("{base}/invoices/{id}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A hotel bill: a 7% municipality fee in the standard rate, and the Tourism Dirham out of scope, collected for
+    // the government (not revenue: 2050).
+    let room = json!({ "description": "Room, 2 nights", "item_type": "S", "quantity": "2", "unit_price": "450", "tax_category": "S" });
+    let mut hotel = invoice(&buyer, "2027-01-12", "00000000", room);
+    hotel["adjustments"] = json!([
+        { "charge": true, "amount": "63", "reason": "Municipality fee 7%", "tax_category": "S" },
+        { "charge": true, "amount": "20", "reason": "Tourism Dirham", "tax_category": "O", "on_behalf": true }]);
+    let h = draft(&mut ceo, &base, hotel).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{h}/issue"), None).await;
+    assert_eq!(
+        (
+            num(&issued["totals"]["charge_total"]),
+            num(&issued["totals"]["tax_total"]),
+            num(&issued["totals"]["tax_inclusive"])
+        ),
+        (dec("83"), dec("48.15"), dec("1031.15"))
+    );
+
+    // VAT 201 box 1 holds the nets after the discount and with the taxable fee; the ledger agrees and balances.
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    let b1 = vat_box(&vat, "1b");
+    assert_eq!((num(&b1["amount"]), num(&b1["vat"])), (dec("1913"), dec("95.65")), "{vat}");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "1100"), balance(&tb, "4000")), (dec("2028.65"), dec("-1913")));
+    assert_eq!((balance(&tb, "2100"), balance(&tb, "2050")), (dec("-95.65"), dec("-20")));
+    assert_eq!(unbalanced(&tb), dec("0"));
+    // Paid on the cash basis, the Tourism Dirham still goes to 2050.
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{h}/payments"),
+        Some(json!({ "date": "2027-01-15", "amount": "1031.15", "method": "10" })),
+    )
+    .await;
+    let cash = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31&basis=cash"), None).await;
+    assert_eq!(
+        (balance(&cash, "2050"), balance(&cash, "4000"), balance(&cash, "2100")),
+        (dec("-20"), dec("-963"), dec("-48.15"))
+    );
+    // The FTA Audit File lists each discount and charge as a row and reconciles with the return.
+    let check = ceo.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
+    assert_eq!(check["supplies"]["ok"], true, "{check}");
+    assert_eq!(num(&check["supplies"]["reported_vat"]), dec("95.65"));
+    let faf = ceo.ok("GET", &format!("{base}/faf?from=2027-01-01&to=2027-03-31"), None).await;
+    let content = faf["content"].as_str().unwrap();
+    let row = |what: &str| {
+        content.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {content}")).to_string()
+    };
+    assert!(
+        row("Tourism Dirham").ends_with(",3,Tourism Dirham,20.00,0.00,OS,,XXX,0.00,0.00"),
+        "{}",
+        row("Tourism Dirham")
+    );
+    assert!(row(",2,Discount,").contains(",2,Discount,-50.00,-2.50,SR,"), "{}", row(",2,Discount,"));
+    // Reports that read the documents count the fee collected for others out of revenue (the VAT rows keep it, out
+    // of scope).
+    let preview = format!("{base}/custom-reports/preview");
+    let docs = json!({ "name": "x", "source": "invoices", "columns": ["customer", "net_aed", "vat_aed"] });
+    let rows = ceo.ok("POST", &preview, Some(docs)).await["rows"].clone();
+    let net: Decimal = rows.as_array().unwrap().iter().map(|r| num(&r[1])).sum();
+    let customers = json!({ "name": "x", "source": "customers", "columns": ["customer", "revenue_aed"] });
+    let rows = ceo.ok("POST", &preview, Some(customers)).await["rows"].clone();
+    let revenue = rows.as_array().unwrap().iter().find(|r| r[0] == "Oasis Retail").map(|r| num(&r[1])).unwrap();
+    assert_eq!((net, revenue), (dec("1913"), dec("1913")));
+
+    // A credit note of the discounted invoice takes the discount back too.
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    assert_eq!(
+        (cn["adjustments"][0]["percent"].as_str(), num(&cn["totals"]["tax_inclusive"])),
+        (Some("5"), dec("997.50"))
+    );
+
+    // Refused: an exempt one without its exemption code (ibr-168-ae), no reason, a reason code off the list, the
+    // margin category (ibr-115-ae), and a discount taking its category below zero (AED 1,000.00 is the most).
+    let refuse = async |ceo: &mut Browser, adjustment: Value, field: &str, code: &str| {
+        let mut b = body.clone();
+        b["adjustments"] = json!([adjustment]);
+        let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(b)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    };
+    refuse(
+        &mut ceo,
+        json!({ "amount": "10", "reason": "Rebate", "tax_category": "E" }),
+        "adjustments.0.exemption_code",
+        "required",
+    )
+    .await;
+    refuse(&mut ceo, json!({ "amount": "10", "tax_category": "S" }), "adjustments.0.reason", "required").await;
+    refuse(
+        &mut ceo,
+        json!({ "amount": "10", "reason_code": "XX", "tax_category": "S" }),
+        "adjustments.0.reason_code",
+        "invalid",
+    )
+    .await;
+    refuse(
+        &mut ceo,
+        json!({ "amount": "10", "reason": "x", "tax_category": "N" }),
+        "adjustments.0.tax_category",
+        "invalid",
+    )
+    .await;
+    refuse(
+        &mut ceo,
+        json!({ "amount": "1000.01", "reason": "x", "tax_category": "S" }),
+        "adjustments.0.amount",
+        "out_of_range",
+    )
+    .await;
+    refuse(&mut ceo, json!({ "reason": "x", "tax_category": "S" }), "adjustments.0.amount", "required").await;
+    let mut whole = body.clone();
+    whole["adjustments"] = json!([{ "amount": "1000", "reason": "Free of charge", "tax_category": "S" }]);
+    assert_eq!(
+        num(&ceo.ok("POST", &format!("{base}/invoices"), Some(whole)).await["totals"]["tax_inclusive"]),
+        dec("0")
+    );
+}
+
+#[tokio::test]
+async fn a_final_invoice_references_the_advance_invoices() {
+    let Some((_app, mut ceo, base)) = company("advance").await else { return };
+    let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    let today = gst_day(0);
+    let order = json!({ "customer_id": buyer, "issue_date": today, "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Fit-out works", "item_type": "S", "quantity": "1",
+        "unit_code": "C62", "unit_price": "10000", "tax_category": "S" }] });
+    let so = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order)).await["id"].as_str().unwrap().to_string();
+    let o = format!("{base}/sales-orders/{so}");
+    ceo.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let dep = ceo.ok("POST", &format!("{o}/deposit"), Some(json!({ "percent": "10" }))).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let advance = ceo.ok("POST", &format!("{base}/invoices/{dep}/issue"), None).await;
+    let made = ceo.ok("POST", &format!("{o}/invoice"), None).await;
+    let fin = made["id"].as_str().or(made["invoice_id"].as_str()).unwrap().to_string();
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{fin}/issue"), None).await;
+    let number = advance["number"].as_str().unwrap();
+    assert_eq!(
+        (issued["advances"][0]["number"].as_str(), issued["advances"][0]["issue_date"].as_str()),
+        (Some(number), Some(today.as_str()))
+    );
+    // IBG-03 names the advance's tax invoice, the note says what was deducted (MoF guidelines App. 5 §17.1).
+    let xml = xml_of(&mut ceo, &base, &fin).await;
+    assert!(xml.contains(&format!("<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>{number}</cbc:ID><cbc:IssueDate>{today}</cbc:IssueDate>")), "{xml}");
+    assert!(xml.contains(&format!("advance payments invoiced on {number} of {today}</cbc:Note>")), "{xml}");
+    // The advance invoice itself names none.
+    assert!(!xml_of(&mut ceo, &base, &dep).await.contains("<cac:BillingReference>"));
+}
+
+#[tokio::test]
+async fn an_e_invoice_is_dated_the_day_it_is_issued() {
+    let Some((_app, mut ceo, base)) = company("issuedate").await else { return };
+    let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    // From the company's mandatory go-live (1 July 2027 for this one), an e-invoice is dated the day it is issued
+    // (IBT-002): a draft dated another day is refused.
+    let id = draft(&mut ceo, &base, invoice(&buyer, "2027-07-12", "00000000", work("100"))).await;
+    assert_eq!(refused(&mut ceo, &base, &id).await["issue_date"], "must_be_today");
+    // With its reason (issued on paper while the system was down) it keeps its date, without an issue time of that day.
+    let mut d = ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+    d["issue_date_reason"] = json!("Issued on paper during the e-invoicing outage of 12 July");
+    ceo.ok("PUT", &format!("{base}/invoices/{id}"), Some(d)).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    assert!(issued["einvoice_due"].is_string(), "an e-invoice: {issued}");
+    let xml = xml_of(&mut ceo, &base, &id).await;
+    assert!(xml.contains("<cbc:IssueDate>2027-07-12</cbc:IssueDate>") && !xml.contains("IssueTime"), "{xml}");
+    // Before the go-live (and for a voluntary adopter until then) the date is as given; a consumer's simplified tax
+    // invoice is no e-invoice at all.
+    let early = draft(&mut ceo, &base, invoice(&buyer, "2027-06-30", "00000000", work("100"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{early}/issue"), None).await;
+    let mut person = contact("Omar Haddad", None);
+    (person["kind"], person["legal_name"], person["legal_id_type"], person["legal_id"]) =
+        (json!("individual"), Value::Null, Value::Null, Value::Null);
+    let person = add_contact(&mut ceo, &base, person).await;
+    let b2c = draft(&mut ceo, &base, invoice(&person, "2027-07-12", "00000000", work("100"))).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{b2c}/issue"), None).await;
+    assert_eq!((issued["b2c"].as_bool(), issued["issue_date"].as_str()), (Some(true), Some("2027-07-12")));
+    // Issued today, the e-invoice states today and the moment it was issued; an earlier date of supply its own field.
+    let (today, yesterday) = (gst_day(0), gst_day(1));
+    let mut body = invoice(&buyer, &today, "00000000", work("100"));
+    body["supply_date"] = json!(yesterday);
+    let now = draft(&mut ceo, &base, body).await;
+    ceo.ok("POST", &format!("{base}/invoices/{now}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &now).await;
+    assert!(xml.contains(&format!("<cbc:IssueDate>{today}</cbc:IssueDate><cbc:IssueTime>")), "{xml}");
+    assert!(xml.contains(&format!("<cbc:TaxPointDate>{yesterday}</cbc:TaxPointDate>")), "{xml}");
+}
+
+#[tokio::test]
+async fn one_credit_note_for_several_invoices() {
+    let Some((_app, mut ceo, base)) = company("multicredit").await else { return };
+    let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    let other = add_contact(&mut ceo, &base, contact("Gulf Build", Some("100222333400003"))).await;
+    let mut ids = Vec::new();
+    for (who, day) in [(&buyer, "2027-01-10"), (&buyer, "2027-01-12"), (&other, "2027-01-12")] {
+        let id = draft(&mut ceo, &base, invoice(who, day, "00000000", work("1000"))).await;
+        let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        ids.push((id, issued["number"].as_str().unwrap().to_string()));
+    }
+    // A rebate on both invoices of January: one credit note naming both.
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", ids[0].0), None).await;
+    let cid = cn["id"].as_str().unwrap().to_string();
+    cn["issue_date"] = json!("2027-01-20");
+    cn["lines"] = json!([work("1500")]);
+    cn["credit_note"]["references"] = json!([{ "invoice_id": ids[2].0 }]);
+    let mut cn = ceo.ok("PUT", &format!("{base}/invoices/{cid}"), Some(cn)).await;
+    // Another customer's invoice is refused (the same buyer, currency and rate only).
+    assert_eq!(refused(&mut ceo, &base, &cid).await["credit_note.references.0.invoice_id"], "invalid");
+    // What a draft is given for them is bounded (the numbers are taken from the invoices on issue).
+    cn["credit_note"]["references"] = json!([{ "invoice_id": ids[1].0, "number": "x".repeat(101) }]);
+    let (status, err) = ceo.call("PUT", &format!("{base}/invoices/{cid}"), Some(cn.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["credit_note.references.0.number"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long"))
+    );
+    cn["credit_note"]["references"] = json!([{ "invoice_id": ids[1].0, "number": "made up" }]);
+    let saved = ceo.ok("PUT", &format!("{base}/invoices/{cid}"), Some(cn)).await;
+    assert_eq!(saved["credit_note"]["references"].as_array().unwrap().len(), 1);
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{cid}/issue"), None).await;
+    assert_eq!(
+        issued["credit_note"]["references"][0]["number"].as_str(),
+        Some(ids[1].1.as_str()),
+        "taken from the invoice"
+    );
+    // Two BillingReferences; the 1,575 credit settles the first invoice (1,050) and 525 of the second.
+    let xml = xml_of(&mut ceo, &base, &cid).await;
+    assert_eq!(xml.matches("<cac:BillingReference>").count(), 2, "{xml}");
+    assert!(xml.contains(&format!("<cbc:ID>{}</cbc:ID><cbc:IssueDate>2027-01-12</cbc:IssueDate>", ids[1].1)));
+    let first = ceo.ok("GET", &format!("{base}/invoices/{}", ids[0].0), None).await;
+    let second = ceo.ok("GET", &format!("{base}/invoices/{}", ids[1].0), None).await;
+    assert_eq!((num(&first["totals"]["due"]), num(&second["totals"]["due"])), (dec("0"), dec("525")));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "1100"), unbalanced(&tb)), (dec("1575"), dec("0")), "1,050 of Gulf Build and 525 left");
+}
+
+#[tokio::test]
+async fn supporting_documents_and_the_paid_amount() {
+    let Some((_app, mut ceo, base)) = company("attach").await else { return };
+    let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let upload = async |ceo: &mut Browser, name: &str, mime: &str, bytes: &[u8]| -> String {
+        let body = json!({ "filename": name, "file": format!("data:{mime};base64,{}", b64(bytes)) });
+        ceo.ok("POST", &format!("{base}/files"), Some(body)).await["id"].as_str().unwrap().to_string()
+    };
+    let pdf = |kb: usize| {
+        let mut b = b"%PDF-1.4\n".to_vec();
+        b.resize(kb * 1024, b'%');
+        b
+    };
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+        .unwrap();
+    let note = upload(&mut ceo, "delivery-note.pdf", "application/pdf", &pdf(50)).await;
+    let signed = upload(&mut ceo, "signed.png", "image/png", &png).await;
+    let mut body = invoice(&buyer, "2027-01-10", "00000000", work("1000"));
+    (body["attachments"], body["embed_pdf"]) = (json!([note, signed]), json!(true));
+    let id = draft(&mut ceo, &base, body.clone()).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    let embedded = issued["embedded"].as_array().unwrap();
+    assert_eq!(
+        (embedded.len(), embedded[0]["size"].as_u64(), embedded[1]["mime"].as_str()),
+        (2, Some(51_200), Some("image/png"))
+    );
+    let xml = xml_of(&mut ceo, &base, &id).await;
+    assert_eq!(xml.matches("<cbc:EmbeddedDocumentBinaryObject ").count(), 3, "two files and the invoice's own PDF");
+    assert!(xml.contains(&format!(
+        "mimeCode=\"image/png\" filename=\"signed.png\">{}</cbc:EmbeddedDocumentBinaryObject>",
+        b64(&png)
+    )));
+    assert!(xml.contains("filename=\"INV-00001.pdf\">JVBERi0"), "the invoice's PDF");
+    // A 6 MB set is refused, and so is a type PINT AE does not embed (ibr-cl-24).
+    let (a, b) = (
+        upload(&mut ceo, "a.pdf", "application/pdf", &pdf(3 * 1024)).await,
+        upload(&mut ceo, "b.pdf", "application/pdf", &pdf(3 * 1024)).await,
+    );
+    body["attachments"] = json!([a, b]);
+    body["embed_pdf"] = json!(false);
+    let big = draft(&mut ceo, &base, body.clone()).await;
+    assert_eq!(refused(&mut ceo, &base, &big).await["attachments"], "too_large");
+    let text = upload(&mut ceo, "notes.txt", "text/plain", b"hello").await;
+    body["attachments"] = json!([text]);
+    let txt = draft(&mut ceo, &base, body.clone()).await;
+    assert_eq!(refused(&mut ceo, &base, &txt).await["attachments.0"], "file_type");
+    body["attachments"] = json!(["00000000-0000-4000-8000-000000000001"]);
+    let unknown = draft(&mut ceo, &base, body.clone()).await;
+    assert_eq!(refused(&mut ceo, &base, &unknown).await["attachments.0"], "invalid");
+    body["attachments"] = json!([note, signed, a, b, text]);
+    body["embed_pdf"] = json!(true);
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(body)).await;
+    assert_eq!((status, err["fields"]["attachments"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("too_long")));
+
+    // A business buyer paid in full at the till: the Paid amount (IBT-113) is the total, nothing is due, no due date.
+    let item = json!({ "name": "Printer service", "item_type": "S", "unit_code": "C62", "price": "180", "currency": "AED", "tax_category": "S" });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let pos = format!("{base}/pos");
+    ceo.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0" }))).await;
+    let sale = json!({ "customer_id": buyer, "lines": [{ "item_id": item, "quantity": "2" }],
+                       "payments": [{ "method": "card", "amount": "378" }] });
+    let r = ceo.ok("POST", &format!("{pos}/sales"), Some(sale)).await;
+    let sold = r["document"]["id"].as_str().unwrap();
+    assert_eq!((r["document"]["b2c"].as_bool(), r["document"]["prepaid"].as_str()), (Some(false), Some("378.00")));
+    let xml = xml_of(&mut ceo, &base, sold).await;
+    assert!(xml.contains("<cbc:PrepaidAmount currencyID=\"AED\">378.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID=\"AED\">0.00</cbc:PayableAmount>"), "{xml}");
+    assert!(!xml.contains("<cbc:DueDate>"), "{xml}");
+    // An invoice paid after it was issued keeps what it said: all of it due.
+    let later = draft(&mut ceo, &base, invoice(&buyer, "2027-01-10", "00000000", work("100"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{later}/issue"), None).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{later}/payments"),
+        Some(json!({ "date": "2027-01-10", "amount": "105", "method": "10" })),
+    )
+    .await;
+    let xml = xml_of(&mut ceo, &base, &later).await;
+    assert!(
+        !xml.contains("PrepaidAmount")
+            && xml.contains("<cbc:PayableAmount currencyID=\"AED\">105.00</cbc:PayableAmount>")
+    );
+}
+
+#[tokio::test]
+async fn self_billing_agreements_end_and_may_leave_credit_notes_out() {
+    let Some((_app, mut ceo, base)) = company("sbterm").await else { return };
+    let mut body = contact("Copper Recyclers", Some("100765432100003"));
+    (body["self_billing_agreed"], body["self_billing_until"]) = (json!("2027-01-01"), json!("2026-12-31"));
+    let (status, err) = ceo.call("POST", &format!("{base}/customers"), Some(body.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["self_billing_until"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    body["self_billing_until"] = json!("2027-01-31");
+    let supplier = add_contact(&mut ceo, &base, body.clone()).await;
+    supplier_profile(&mut ceo, &base, "100765432100003").await;
+    // After its last day: refused; on its last day: issued.
+    let after = json!({ "kind": "self_billed", "customer_id": supplier, "issue_date": "2027-02-01", "payment_means": "30",
+        "lines": [{ "description": "Scrap collection", "item_type": "S", "quantity": "1", "unit_price": "1000", "tax_category": "S" }] });
+    let late = draft(&mut ceo, &base, after.clone()).await;
+    assert_eq!(refused(&mut ceo, &base, &late).await["customer.self_billing_until"], "out_of_range");
+    let (sb, _) = self_billed_invoice(&mut ceo, &base, &supplier, "2027-01-31").await;
+    // An agreement for invoices only: the supplier issues its own credit notes (Executive Regulation Art. 60(4)).
+    body["self_billing_invoices_only"] = json!(true);
+    ceo.ok("PUT", &format!("{base}/customers/{supplier}"), Some(body.clone())).await;
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{sb}/credit-note"), None).await;
+    let cid = cn["id"].as_str().unwrap().to_string();
+    cn["issue_date"] = json!("2027-01-31");
+    ceo.ok("PUT", &format!("{base}/invoices/{cid}"), Some(cn)).await;
+    assert_eq!(refused(&mut ceo, &base, &cid).await["customer.self_billing_invoices_only"], "not_covered");
+    // Open-ended, it keeps working; ending within 30 days, the overview says so.
+    (body["self_billing_until"], body["self_billing_invoices_only"]) = (Value::Null, json!(false));
+    ceo.ok("PUT", &format!("{base}/customers/{supplier}"), Some(body.clone())).await;
+    ceo.ok("POST", &format!("{base}/invoices/{late}/issue"), None).await;
+    let notices = |o: &Value| {
+        o["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["code"] == "self_billing_ending")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(notices(&ceo.ok("GET", &format!("{base}/filings"), None).await).is_empty());
+    let soon = gst_day(-10);
+    (body["self_billing_agreed"], body["self_billing_until"]) = (json!("2026-01-01"), json!(soon));
+    ceo.ok("PUT", &format!("{base}/customers/{supplier}"), Some(body.clone())).await;
+    let mut customer = contact("Falcon Buyers", Some("100555666700003"));
+    customer["self_billed_by"] = json!({ "agreed_on": "2026-01-01", "valid_until": gst_day(-40) });
+    add_contact(&mut ceo, &base, customer).await;
+    let shown = notices(&ceo.ok("GET", &format!("{base}/filings"), None).await);
+    assert_eq!(
+        (shown.len(), shown[0]["date"].as_str(), shown[0]["n"].as_u64()),
+        (1, Some(soon.as_str()), Some(1)),
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
+async fn self_billed_documents_from_customers_are_booked_as_sales() {
+    // Falcon (the buyer) raises the tax invoices of Copper Recyclers (its supplier), both on this install.
+    let Some((_app, mut ceo, falcon)) = company("sbsales").await else { return };
+    let profile = json!({ "legal_name": "Copper Recyclers LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "CN-1",
+        "legal_id_authority": "DED", "vat_registered": true, "trn": "100765432100003", "tin": "1007654321",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copper = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{copper}/tax-settings"), Some(calendar)).await;
+    // Copper e-invoices (voluntarily) from July 2026: the sales it issues itself are e-invoices to send.
+    ceo.ok("PUT", &format!("{copper}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
+    let mut supplier = contact("Copper Recyclers", Some("100765432100003"));
+    supplier["self_billing_agreed"] = json!("2026-01-01");
+    let supplier = add_contact(&mut ceo, &falcon, supplier).await;
+    supplier_profile(&mut ceo, &falcon, "100765432100003").await;
+    let (sb, bill) = self_billed_invoice(&mut ceo, &falcon, &supplier, "2027-01-15").await;
+    let xml = xml_of(&mut ceo, &falcon, &sb).await;
+
+    // Copper receives it: a document its customer raised for it, which needs that customer's agreement.
+    let mut buyer = contact("Falcon Trading", Some("100123456700003"));
+    let customer = add_contact(&mut ceo, &copper, buyer.clone()).await;
+    let got =
+        ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": xml, "filename": "SB-00001.xml" }))).await;
+    let inbound = got["id"].as_str().unwrap().to_string();
+    assert_eq!(got["raised_by_buyer"], true, "{got}");
+    assert_eq!(got["blocking"], json!(["self_billing_agreement_missing"]), "{got}");
+    assert!(got.get("preview").is_none(), "no purchase to preview");
+    let convert = format!("{copper}/inbound/{inbound}/convert");
+    let (status, err) = ceo.call("POST", &convert, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("blocking_checks")), "{err}");
+    buyer["self_billed_by"] = json!({ "agreed_on": "2026-01-01" });
+    ceo.ok("PUT", &format!("{copper}/customers/{customer}"), Some(buyer.clone())).await;
+    assert!(
+        ceo.ok("GET", &format!("{copper}/inbound/{inbound}"), None).await["blocking"].as_array().unwrap().is_empty()
+    );
+    let done = ceo.ok("POST", &convert, Some(json!({}))).await;
+    let sale = done["invoice"]["id"].as_str().unwrap().to_string();
+    assert_eq!(done["inbound"]["invoice_id"].as_str(), Some(sale.as_str()));
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{sale}"), None).await;
+    assert_eq!(
+        (s["kind"].as_str(), s["number"].as_str(), s["type_code"].as_str(), s["status"].as_str()),
+        (Some("invoice"), Some("SB-00001/100123456700003"), Some("389"), Some("issued"))
+    );
+    assert_eq!(
+        (s["raised_by_buyer"]["number"].as_str(), num(&s["totals"]["tax_inclusive"])),
+        (Some("SB-00001"), dec("12600"))
+    );
+    assert_eq!(s["emirate"], "AUH", "the establishment that made the supply, frozen as on issue");
+    // Copper's sale: AR, revenue and output VAT in box 1; the buyer transmits it, never Copper; its XML is the buyer's.
+    let tb = ceo.ok("GET", &format!("{copper}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!(
+        (balance(&tb, "1100"), balance(&tb, "4000"), balance(&tb, "2100")),
+        (dec("12600"), dec("-12000"), dec("-600"))
+    );
+    let vat = ceo.ok("GET", &format!("{copper}/filings/vat/2027-01-01"), None).await;
+    let b1 = vat_box(&vat, "1a"); // Abu Dhabi
+    assert_eq!((num(&b1["amount"]), num(&b1["vat"])), (dec("12000"), dec("600")), "{vat}");
+    // Not an e-invoice of Copper's to send: neither the worklist nor the return's check asks for it.
+    let w = ceo.ok("GET", &format!("{copper}/einvoices/worklist"), None).await;
+    assert_eq!((w["counts"]["to_send"].as_u64(), w["documents"].as_array().map(Vec::len)), (Some(0), Some(0)), "{w}");
+    let not_sent = vat["checks"].as_array().unwrap().iter().find(|c| c["code"] == "einvoice_not_sent");
+    assert!(not_sent.is_none_or(|c| !c["refs"].as_array().unwrap().contains(&json!(sale))), "{not_sent:?}");
+    let (status, err) = ceo.call("POST", &format!("{copper}/invoices/{sale}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("self_billed_by_buyer")));
+    assert_eq!(xml_of(&mut ceo, &copper, &sale).await.trim_end(), xml.trim_end(), "the e-invoice is the one received");
+    let (status, _) = ceo.call("GET", &format!("{copper}/invoices/{sale}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    // No duplicates: Copper books no purchase from it, the same document again is refused, Falcon keeps its purchase.
+    assert!(ceo.ok("GET", &format!("{copper}/expenses"), None).await.as_array().unwrap().is_empty());
+    let again = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": xml }))).await;
+    assert_eq!(again["duplicate_of"]["id"].as_str(), Some(inbound.as_str()));
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{copper}/inbound/{}/convert", again["id"].as_str().unwrap()),
+            Some(json!({ "allow_duplicate": true })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("duplicate")),
+        "the number is taken: {err}"
+    );
+    let tb = ceo.ok("GET", &format!("{falcon}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!(
+        (balance(&tb, "7900"), balance(&tb, "1300"), balance(&tb, "4000")),
+        (dec("12000"), dec("600"), dec("0"))
+    );
+    let _ = bill;
+
+    // Falcon credits a quarter; Copper books the credit note and it settles the sale.
+    let (cn, _) = self_billed_credit(&mut ceo, &falcon, &sb, "2027-01-20").await;
+    let cn_xml = xml_of(&mut ceo, &falcon, cn["id"].as_str().unwrap()).await;
+    let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": cn_xml }))).await;
+    let done =
+        ceo.ok("POST", &format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap()), Some(json!({}))).await;
+    let credit = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (credit["kind"].as_str(), credit["type_code"].as_str(), credit["credit_note"]["original_invoice_id"].as_str()),
+        (Some("credit_note"), Some("261"), Some(sale.as_str()))
+    );
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{sale}"), None).await;
+    assert_eq!(num(&s["totals"]["due"]), dec("9450"), "12,600 less the 3,150 credit");
+    let vat = ceo.ok("GET", &format!("{copper}/filings/vat/2027-01-01"), None).await;
+    let b1 = vat_box(&vat, "1a"); // Abu Dhabi
+    assert_eq!((num(&b1["amount"]), num(&b1["vat"])), (dec("9000"), dec("450")));
+    let tb = ceo.ok("GET", &format!("{copper}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "1100"), unbalanced(&tb)), (dec("9450"), dec("0")));
+    // While the agreement covers credit notes the buyer issues them: one of Copper's own would be no tax credit note
+    // (Executive Regulation Art. 60(5)).
+    let mut own = ceo.ok("POST", &format!("{copper}/invoices/{sale}/credit-note"), None).await;
+    let own_id = own["id"].as_str().unwrap().to_string();
+    own["issue_date"] = json!("2027-01-25");
+    ceo.ok("PUT", &format!("{copper}/invoices/{own_id}"), Some(own)).await;
+    let (status, err) = ceo.call("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("self_billed_by_buyer")), "{err}");
+    // An agreement for invoices only does not cover the buyer's credit notes: Copper issues its own, naming the buyer's
+    // number.
+    buyer["self_billed_by"] = json!({ "agreed_on": "2026-01-01", "invoices_only": true });
+    ceo.ok("PUT", &format!("{copper}/customers/{customer}"), Some(buyer)).await;
+    let again = ceo
+        .ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": cn_xml.replace("SBCN-00001", "SBCN-00009") })))
+        .await;
+    assert_eq!(again["blocking"], json!(["self_billing_agreement_missing"]), "{again}");
+    let issued = ceo.ok("POST", &format!("{copper}/invoices/{own_id}/issue"), None).await;
+    assert_eq!(issued["credit_note"]["original_number"], "SB-00001", "{issued}");
+    // A buyer's credit note naming the sale without its date (optional in IBG-03), booked with a reason: the sale's date.
+    let undated = cn_xml.replace("SBCN-00001", "SBCN-00010").replace(
+        "<cbc:IssueDate>2027-01-15</cbc:IssueDate></cac:InvoiceDocumentReference>",
+        "</cac:InvoiceDocumentReference>",
+    );
+    assert!(!undated.contains("2027-01-15"), "{undated}");
+    let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": undated }))).await;
+    let convert = format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap());
+    // (It looks like the copy uploaded above: booked all the same.)
+    let body = json!({ "confirm": "Agreed with the buyer by email", "allow_duplicate": true });
+    let done = ceo.ok("POST", &convert, Some(body)).await;
+    let credit = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (credit["credit_note"]["original_invoice_id"].as_str(), credit["credit_note"]["original_issue_date"].as_str()),
+        (Some(sale.as_str()), Some("2027-01-15"))
+    );
+}

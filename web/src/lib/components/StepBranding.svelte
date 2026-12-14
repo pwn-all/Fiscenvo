@@ -49,6 +49,11 @@
 	</fieldset>
 
 	<Field id="co-invoice_footer" label={t('f.invoice_footer')} type="textarea" bind:value={profile.invoice_footer} optional maxlength={500} />
+
+	<label class="check">
+		<input type="checkbox" bind:checked={profile.einvoice_batch_lines} aria-describedby="co-batch-hint" />
+		<span class="stack tight"><span>{t('ei.batch_lines')}</span><span id="co-batch-hint" class="small muted">{t('ei.batch_lines_hint')}</span></span>
+	</label>
 </div>
 
 <style>
