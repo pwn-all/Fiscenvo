@@ -45,6 +45,11 @@ pub struct SupplierData {
     /// When its bills are due; `None`: on their date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<crate::customers::PaymentTerms>,
+    /// The day it issues its tax invoices as e-invoices (Decree-Law Art. 65(5)): purchases from it dated from then that
+    /// came in no other way are listed by the VAT return check `expense_without_einvoice`. `None`: the first of its
+    /// e-invoices converted here tells, else 1 July 2027 (docs/TAX-FILING.md "Evidence of input tax").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub einvoicing_since: Option<String>,
 }
 
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
@@ -72,6 +77,7 @@ impl SupplierData {
         compact(&mut self.iban);
         compact(&mut self.bic);
         self.email = self.email.take().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+        self.einvoicing_since = self.einvoicing_since.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
         self.country =
             if self.country.trim().is_empty() { "AE".into() } else { self.country.trim().to_ascii_uppercase() };
     }
@@ -89,6 +95,7 @@ impl SupplierData {
         if let Some(t) = &self.payment_terms {
             t.validate(&mut e, "payment_terms");
         }
+        e.opt("einvoicing_since", &self.einvoicing_since, |d| v::parse_date(d).is_some(), "invalid_date");
         e.finish()
     }
 

@@ -27,7 +27,7 @@
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
-	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null });
+	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null, einvoicing_since: '' });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -47,7 +47,8 @@
 				iban: s.iban ?? '',
 				bic: s.bic ?? '',
 				custom_fields: { ...(s.custom_fields ?? {}) },
-				payment_terms: s.payment_terms ?? null
+				payment_terms: s.payment_terms ?? null,
+				einvoicing_since: s.einvoicing_since ?? ''
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -73,7 +74,8 @@
 				iban: blank(form.iban),
 				bic: blank(form.bic),
 				custom_fields: $state.snapshot(form.custom_fields),
-				payment_terms: $state.snapshot(form.payment_terms)
+				payment_terms: $state.snapshot(form.payment_terms),
+				einvoicing_since: form.einvoicing_since || null
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -128,6 +130,7 @@
 					<Field id="sup-bic" label={t('sup.bic')} bind:value={form.bic} optional dir="ltr" error={errors.bic} readonly={!write} />
 				</div>
 				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
+				<Field id="sup-einv" label={t('sup.einvoicing_since')} type="date" bind:value={form.einvoicing_since} optional hint={t('sup.einvoicing_since_hint')} error={errors.einvoicing_since} readonly={!write} />
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
 				{#if write}
 					<div class="row between">

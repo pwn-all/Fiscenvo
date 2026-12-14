@@ -15,6 +15,8 @@ export type Supplier = {
 	custom_fields?: Record<string, unknown>;
 	/** When its bills are due; absent: on their date. */
 	payment_terms?: import('./types.ts').PaymentTerms | null;
+	/** The day it issues tax invoices as e-invoices; absent: its first e-invoice received tells, else 1 July 2027. */
+	einvoicing_since?: string | null;
 };
 
 /** A name as the server compares it (`validate::fold`): NFKC, without invisible characters, spaces collapsed, lower-cased. */

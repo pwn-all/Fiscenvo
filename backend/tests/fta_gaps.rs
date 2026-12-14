@@ -1606,3 +1606,98 @@ async fn the_return_reconciles_with_the_vat_accounts() {
     );
     assert!(!s["warnings"].as_array().unwrap().contains(&json!("box7_not_in_faf")));
 }
+
+/// The refs and severity of check `code`, if raised.
+fn refs_of(ret: &Value, code: &str) -> Option<(String, Vec<String>)> {
+    let c = has_check(ret, code)?;
+    Some((
+        c["severity"].as_str()?.to_string(),
+        c["refs"].as_array()?.iter().filter_map(|r| r.as_str().map(str::to_string)).collect(),
+    ))
+}
+
+/// B042: input tax needs its evidence (Decree-Law Art. 55(1)): a tax invoice on file; in e-invoice form once both the
+/// supplier and the company are on the e-invoicing system (Art. 55(1)(c), 65(5); MD 244/2025 as amended by MD
+/// 66/2026); for the reverse charge and imports, the supplier's invoice and the customs declaration that replaced the
+/// self-invoice from 1 January 2026 (Art. 48(1) as replaced by Decree-Law 16/2025). Warnings, never a refusal.
+#[tokio::test]
+async fn evidence_of_input_tax() {
+    let Some((_, mut b, base, run)) = setup(true).await else { return };
+    // AED 50 million of revenue in the last 12 months: the company is on the system from 1 January 2027.
+    sell(&mut b, &base, "2026-06-01", None, "50000000").await;
+    let typed = async |b: &mut Browser, date: &str, trn: &str, n: &str| {
+        id(&b
+            .ok("POST", &format!("{base}/expenses"), Some(expense(date, "Gulf Paper Trading", Some(trn), Some(n))))
+            .await)
+    };
+    let quarter = async |b: &mut Browser, start: &str| b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+    // Typed in from a supplier whose phase is unknown, before 1 July 2027: information.
+    let unknown = typed(&mut b, "2027-06-30", "100222333400003", "T-1").await;
+    assert_eq!(
+        refs_of(&quarter(&mut b, "2027-04-01").await, "expense_without_einvoice"),
+        Some(("info".into(), vec![unknown.clone()]))
+    );
+    // A supplier one of whose e-invoices was converted here is on the system from that day: warning. The converted
+    // purchase itself (linked, its XML on file) is never listed.
+    let xml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/supplier-invoice.xml"))
+        .unwrap()
+        .replace("2026-12-10", "2027-04-01")
+        .replace("GP-2026-0412", &format!("EI-{run}"))
+        .replace("100123456700003", "100765432100003");
+    let inbound = b.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
+    let converted = b.ok("POST", &format!("{base}/inbound/{}/convert", id(&inbound)), Some(json!({}))).await;
+    let converted = id(&converted["expense"]);
+    let known = typed(&mut b, "2027-05-01", "100765432100003", "T-2").await;
+    let q2 = quarter(&mut b, "2027-04-01").await;
+    let (severity, refs) = refs_of(&q2, "expense_without_einvoice").unwrap();
+    assert_eq!(severity, "warning");
+    assert!(refs.contains(&known) && refs.contains(&unknown) && !refs.contains(&converted), "{refs:?}");
+    // No file attached: the tax invoice is not on file. The converted one has its XML.
+    let (_, missing) = refs_of(&q2, "expense_without_tax_invoice").unwrap();
+    assert!(missing.contains(&known) && !missing.contains(&converted), "{missing:?}");
+    let pdf = json!({ "file": format!("data:application/pdf;base64,{}", "JVBERi0xLjQK") });
+    b.ok("PUT", &format!("{base}/expenses/{known}/attachment"), Some(pdf.clone())).await;
+    let (_, missing) = refs_of(&quarter(&mut b, "2027-04-01").await, "expense_without_tax_invoice").unwrap();
+    assert!(!missing.contains(&known), "{missing:?}");
+    // From 1 July 2027 everyone is on it: a warning; a supplier whose profile says it starts later (an excluded
+    // person) is not listed before that day.
+    let july = typed(&mut b, "2027-07-01", "100222333400003", "T-3").await;
+    let later = json!({ "name": "Air Cargo LLC", "trn": "100222333444003", "einvoicing_since": "2027-09-01" });
+    b.ok("POST", &format!("{base}/suppliers"), Some(later)).await;
+    let excluded = typed(&mut b, "2027-08-01", "100222333444003", "T-4").await;
+    let (severity, refs) = refs_of(&quarter(&mut b, "2027-07-01").await, "expense_without_einvoice").unwrap();
+    assert_eq!((severity.as_str(), refs.contains(&july), refs.contains(&excluded)), ("warning", true, false));
+    let bad = json!({ "name": "Air Cargo Two LLC", "einvoicing_since": "2027-13-01" });
+    assert_eq!(
+        refused(b.call("POST", &format!("{base}/suppliers"), Some(bad)).await, "einvoicing_since").1,
+        Some("invalid_date".into())
+    );
+
+    // Reverse charge from 1 January 2026 without the supplier's invoice; an import without its customs declaration.
+    let rc = |date: &str, n: &str| {
+        let mut e = expense(date, "Cloud Services Inc", None, Some(n));
+        (e["supplier_country"], e["treatment"]) = (json!("US"), json!("reverse_charge"));
+        e
+    };
+    let rc_2026 = id(&b.ok("POST", &format!("{base}/expenses"), Some(rc("2026-03-01", "RC-1"))).await);
+    b.ok("POST", &format!("{base}/expenses"), Some(rc("2025-12-31", "RC-0"))).await;
+    let import = |n: &str, permit: Option<&str>| {
+        let mut e = expense("2026-03-05", "Shenzhen Parts Ltd", None, Some(n));
+        (e["supplier_country"], e["treatment"], e["customs"], e["permit_no"]) =
+            (json!("CN"), json!("import_goods"), json!("reverse_charge"), json!(permit));
+        e
+    };
+    let documented = id(&b.ok("POST", &format!("{base}/expenses"), Some(import("IM-1", Some("10120231234567")))).await);
+    let no_permit = id(&b.ok("POST", &format!("{base}/expenses"), Some(import("IM-2", None))).await);
+    for e in [&documented, &no_permit] {
+        b.ok("PUT", &format!("{base}/expenses/{e}/attachment"), Some(pdf.clone())).await;
+    }
+    let (severity, refs) =
+        refs_of(&quarter(&mut b, "2026-01-01").await, "expense_reverse_charge_undocumented").unwrap();
+    assert_eq!(severity, "warning");
+    assert!(refs.contains(&rc_2026) && refs.contains(&no_permit) && !refs.contains(&documented), "{refs:?}");
+    assert!(has_check(&quarter(&mut b, "2025-10-01").await, "expense_reverse_charge_undocumented").is_none());
+    b.ok("PUT", &format!("{base}/expenses/{rc_2026}/attachment"), Some(pdf)).await;
+    let (_, refs) = refs_of(&quarter(&mut b, "2026-01-01").await, "expense_reverse_charge_undocumented").unwrap();
+    assert_eq!(refs, vec![no_permit]);
+}

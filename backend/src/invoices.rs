@@ -63,6 +63,11 @@ pub struct Line {
     /// is the disposal's proceeds and goes to the disposal, not to sales (docs/LEDGER.md "Selling a fixed asset").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<Uuid>,
+    /// An out-of-scope line (`O`) for a supply made outside the UAE that would be taxable had it been made here
+    /// (Decree-Law Art. 54(1)(b)): it counts as a taxable supply in the supplies-based recovery percentage of tax years
+    /// commencing after 1 October 2027 (`recovery::Docs::supplies`). Nothing else reads it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub would_be_taxable: bool,
     /// Profit margin scheme (`N` lines): what one unit cost when it was bought, in the document's currency,
     /// with the purchase costs whose input tax could not be recovered (Executive Regulation Art. 29(4)-(5)).
     pub purchase_price: Option<Decimal>,
@@ -717,6 +722,11 @@ pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>>
     load_kinds(st, ctx, false).await
 }
 
+/// The purchases issued self-billed invoices booked (`InvoiceDoc::expense_id`): their tax invoice is ours.
+pub async fn self_billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Uuid>> {
+    Ok(load_kinds(st, ctx, true).await?.into_iter().filter(|s| s.issued()).filter_map(|s| s.doc.expense_id).collect())
+}
+
 /// Sales documents, or (`self_billed`) only the self-billed invoices.
 async fn load_kinds(st: &AppState, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
@@ -934,6 +944,7 @@ pub fn normalize(input: &mut InvoiceInput) {
         if l.tax_category != "AE" {
             l.rc_goods_type = None;
         }
+        l.would_be_taxable &= l.tax_category == "O" && input.kind != "self_billed";
         crate::items::LotLine::normalize(&mut l.lots);
         l.components.clear(); // the server's, frozen on issue
     }

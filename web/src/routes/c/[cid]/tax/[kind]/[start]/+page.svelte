@@ -74,9 +74,11 @@
 		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
 		// manual part only: the partial exemption and capital assets adjustments are added by the server.
 		const washUp = next.vat?.recovery?.adjustment;
+		const unpaid = next.vat?.input_vat;
+		const auto = (box: string) => (box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10));
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
-			const v = b.box === '9' && washUp ? '0.00' : b.adjustment;
+			const v = auto(b.box) ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
 		}
 		adj = a;
@@ -130,6 +132,11 @@
 	];
 	const payable = $derived(Number(f?.vat?.payable ?? 0));
 	const washUp = $derived(Number(f?.vat?.recovery?.adjustment) ? f!.vat!.recovery!.adjustment : null);
+	// What bills' input VAT changes add to the adjustment column of box 9 and 10 (docs/TAX-FILING.md "Unpaid bills").
+	const billsAdj = (id: string) => {
+		const v = id === '9' ? f?.vat?.input_vat?.box9 : id === '10' ? f?.vat?.input_vat?.box10 : undefined;
+		return Number(v) ? v! : null;
+	};
 
 	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string) {
 		busy = name;
@@ -195,7 +202,11 @@
 	function openConfirm(item: string) {
 		confirming = item;
 		confirmNote = '';
+		noteError = '';
 	}
+	// An item a data check adds is the adviser's decision: confirmed with the reason as its note.
+	const needsReason = $derived(!!f?.checklist.find((c) => c.item === confirming)?.reason);
+	let noteError = $state('');
 
 	async function setConfirmed(item: string, confirmed: boolean, note?: string) {
 		await act('confirm', () => post<Filing>(`${base}/confirm`, { item, confirmed, note: note?.trim() || undefined }));
@@ -239,6 +250,8 @@
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
 		code.startsWith('expense_') ||
+		code.startsWith('input_tax_') ||
+		code.startsWith('cash_') ||
 		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
 			? `/c/${cid}/expenses?open=${id}`
 			: code === 'bank_income'
@@ -347,8 +360,11 @@
 												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
 													{@render adjInput(id, t('fw.col_adjustment'))}
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_plus', { amount: money(washUp) })}</span>{/if}
-												{:else if id === '9' && washUp}
-													{money(b.adjustment)}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>
+													{#if billsAdj(id)}<span class="hint block">{t('ivat.box_plus', { amount: money(billsAdj(id)) })}</span>{/if}
+												{:else if (id === '9' && washUp) || billsAdj(id)}
+													{money(b.adjustment)}
+													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>{/if}
+													{#if billsAdj(id)}<span class="hint block">{t('ivat.box_includes', { amount: money(billsAdj(id)) })}</span>{/if}
 												{:else}
 													{money(adj[id] ?? b.adjustment)}
 												{/if}
@@ -382,6 +398,43 @@
 			{#if f.vat_accounts}<VatAccountsCard accounts={f.vat_accounts} />{/if}
 
 			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
+
+			{#if f.vat?.input_vat}
+				<section class="card stack">
+					<div class="stack tight">
+						<h2>{t('ivat.card_title')}</h2>
+						<p class="small muted">{t('ivat.card_sub')}</p>
+					</div>
+					{#if f.vat.input_vat.changes.length}
+						{@const box10 = f.vat.input_vat.changes.some((c) => Number(c.box10))}
+						<div class="table-wrap">
+							<table class="table">
+								<thead>
+									<tr>
+										<th>{t('ivat.col_date')}</th>
+										<th>{t('ivat.col_reason')}</th>
+										<th class="num">{t('ivat.col_box', { box: '9' })}</th>
+										{#if box10}<th class="num">{t('ivat.col_box', { box: '10' })}</th>{/if}
+									</tr>
+								</thead>
+								<tbody>
+									{#each f.vat.input_vat.changes as c, i (i)}
+										<tr>
+											<td class="nowrap"><a href="/c/{cid}/expenses?open={c.expense_id}">{date(c.date)}</a></td>
+											<td>{tc('ivat.reason', c.reason)}</td>
+											<td class="num nowrap">{money(c.box9)}</td>
+											{#if box10}<td class="num nowrap">{money(c.box10)}</td>{/if}
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+					{#if Number(f.vat.input_vat.cash_blocked_vat)}
+						<p class="small">{t('ivat.cash_blocked', { amount: money(f.vat.input_vat.cash_blocked_vat) })} <a href="/c/{cid}/reports/cash">{t('cash.title')}</a></p>
+					{/if}
+				</section>
+			{/if}
 
 			{#if kind === 'vat' && (editable || corrections.length)}
 				<VatCorrections bind:corrections errors={corrErrors} {editable} />
@@ -532,10 +585,21 @@
 		class="stack"
 		onsubmit={(e) => {
 			e.preventDefault();
-			if (confirming) setConfirmed(confirming, true, confirmNote);
+			noteError = needsReason && !confirmNote.trim() ? 'required' : '';
+			if (confirming && !noteError) setConfirmed(confirming, true, confirmNote);
 		}}
+		novalidate
 	>
-		<Field id="confirm-note" label={t('fw.note_optional')} type="textarea" rows={2} bind:value={confirmNote} maxlength={500} />
+		<Field
+			id="confirm-note"
+			label={needsReason ? t('fw.reason') : t('fw.note_optional')}
+			hint={needsReason ? t('fw.reason_hint') : undefined}
+			type="textarea"
+			rows={2}
+			bind:value={confirmNote}
+			maxlength={500}
+			error={noteError}
+		/>
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (confirming = null)}>{t('common.cancel')}</button>
 			<button type="submit" class="btn primary" disabled={!!busy}>{t('common.confirm')}</button>
@@ -567,6 +631,9 @@
 	.back {
 		display: inline-block;
 		margin-block-end: var(--s2);
+	}
+	.nowrap {
+		white-space: nowrap;
 	}
 	.big {
 		font-size: 1.6rem;

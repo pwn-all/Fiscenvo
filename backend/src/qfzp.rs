@@ -475,6 +475,7 @@ mod tests {
             item_id,
             project_id: None,
             asset_id: None,
+            would_be_taxable: false,
             purchase_price: None,
             order_line: None,
             deposit_id: None,

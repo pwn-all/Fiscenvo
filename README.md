@@ -142,6 +142,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bills stay open until paid**: due dates from each supplier's payment terms, overdue bills, part payments by
   hand, by bank lines or in payment batches, supplier credit notes and advances applied to a bill, and the cash
   basis recognising each payment line by line ([details](docs/PURCHASING.md#bills-and-payments)).
+- **Input VAT that follows the payments**: a bill unpaid six months after its due date gives its input VAT back in the
+  right return and recovers it when it is paid, and so does a supplier's bad-debt notice; from 1 January 2027 a supply
+  of more than AED 100,000 paid in cash recovers none, the AED 1,000,000 limit of 12 months is watched, and a cash
+  payments report shows the FTA how each purchase was paid. The VAT return also flags input VAT without its tax
+  invoice on file, typed in instead of the supplier's e-invoice, or without the documents of a reverse charge or an
+  import ([details](docs/TAX-FILING.md#unpaid-bills-and-cash-payments)).
 - **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
   suspended in a customs warehouse, transit or a designated zone until the goods are released into the UAE
   ([details](docs/TAX-FILING.md#imported-goods)).

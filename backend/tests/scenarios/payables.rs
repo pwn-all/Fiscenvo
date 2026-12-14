@@ -166,3 +166,63 @@ async fn supplier_month_with_lines_and_part_payments() {
     let f = check_vat(u, &base, "2026-12-01", "2026-12-14", "December").await;
     assert_eq!((vat_box(&f, "12").1, vat_box(&f, "13").1), (Decimal::ZERO, Decimal::ZERO));
 }
+
+/// Scenario B040/B041: a trading company's bills unpaid for months and a purchase paid in cash above AED 100,000. The
+/// unpaid bill gives its input tax back in the return holding the first day after six months past its due date and
+/// recovers it in the month it is paid (Executive Regulation Art. 54(2)); a supplier's bad-debt notice gives it back
+/// from its day, once (Decree-Law Art. 64(2)); the cash purchase never recovers it (Art. 54(3); MD 256/2026). After each
+/// phase both trial balances balance, 2000 equals the open bills, 1310 holds what is taken back, and each VAT return
+/// equals what 1300 and 2100 booked, with the FAF's own check.
+#[tokio::test]
+async fn bills_left_unpaid_and_cash_above_the_limit() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2027-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    let bill = |n: &str, date: &str, net: &str, vat: &str, due: &str| {
+        let mut e = document("Gulf Supplies LLC", Some(TRN_GULF), "AE", n, date, json!({ "due_date": due }));
+        (e["net_amount"], e["vat_amount"], e["payment_method"]) = (json!(net), json!(vat), Value::Null);
+        e
+    };
+    // --- January: two bills to pay later and a cash purchase of 120,000 ------------------------------------------
+    let a = id(&u.post(&p("expenses"), bill("GS-1", "2027-01-10", "10000", "500", "2027-01-31")).await);
+    let b = id(&u.post(&p("expenses"), bill("GS-2", "2027-01-20", "2000", "100", "2027-02-28")).await);
+    let mut cash = document("Souk Metals", None, "AE", "SM-1", "2027-01-15", json!({ "payment_method": "cash" }));
+    (cash["net_amount"], cash["vat_amount"]) = (json!("120000"), json!("6000"));
+    let cash = u.post(&p("expenses"), cash).await;
+    assert_eq!(
+        (cash["cash_blocked"].as_bool(), d(&cash["totals"]["recoverable_vat_aed"])),
+        (Some(true), Decimal::ZERO)
+    );
+    let t = check_books(u, &base, "2027-01-31", "January", Expect::default()).await;
+    assert_eq!(t.get("7000"), dec("138000"), "10,000 + 2,000 + 120,000 and its 6,000 of VAT");
+    let f = check_vat(u, &base, "2027-01-01", "2027-01-31", "January").await;
+    assert_eq!(vat_box(&f, "9"), (dec("12000"), dec("600"), Decimal::ZERO));
+
+    // --- August: the six months of GS-1 ended on 31 July; Gulf writes GS-2 off on 5 August ------------------------
+    let notice = json!({ "date": "2027-08-05", "amount": "2100" });
+    u.post(&p(&format!("expenses/{b}/bad-debt-notice")), notice).await;
+    let t = check_books(u, &base, "2027-08-31", "August", Expect::default()).await;
+    assert_eq!(t.get("1310"), dec("600"), "both bills' input tax is suspended");
+    let f = check_vat(u, &base, "2027-08-01", "2027-08-31", "August").await;
+    assert_eq!(vat_box(&f, "9").2, dec("-600"), "GS-1 on 1 August, GS-2 on 5 August; its own six months add nothing");
+
+    // --- October: both paid by bank, the input tax recovered again -------------------------------------------------
+    for (bill, amount, day) in [(&a, "10500", "2027-10-12"), (&b, "2100", "2027-10-20")] {
+        let pay = json!({ "date": day, "amount": amount, "method": "bank_transfer", "reference": "TT" });
+        u.post(&p(&format!("expenses/{bill}/payments")), pay).await;
+    }
+    let t = check_books(u, &base, "2027-10-31", "October", Expect::default()).await;
+    assert_eq!((t.get("1310"), t.get("2000")), (Decimal::ZERO, Decimal::ZERO));
+    let f = check_vat(u, &base, "2027-10-01", "2027-10-31", "October").await;
+    assert_eq!(vat_box(&f, "9").2, dec("600"));
+}

@@ -56,6 +56,8 @@
 	});
 	let x = $state(initial());
 	// svelte-ignore state_referenced_locally
+	let paidInCash = $state(receipt?.paid_in_cash ?? false);
+	// svelte-ignore state_referenced_locally
 	let benefit = $state<EmployeeBenefit>({ exception: 'none', ...(receipt?.employee_benefit ?? {}) });
 	let filled = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
@@ -163,6 +165,7 @@
 			project_id: x.project_id || null,
 			notes: opt(x.notes),
 			employee_benefit: x.category === 'employee_benefits' ? benefit : null,
+			paid_in_cash: paidInCash,
 			...(pending ? { file: pending.dataUrl } : {})
 		};
 		busy = true;
@@ -231,6 +234,10 @@
 				/>
 			{/if}
 			<div class="span2" class:ai={hl('notes')}><Field id="rc-notes" label={t('ecl.r.notes')} bind:value={x.notes} optional error={errors.notes} /></div>
+			<div class="span2 stack tight">
+				<label class="check"><input type="checkbox" bind:checked={paidInCash} disabled={readOnly} /><span>{t('cash.paid_in_cash')}</span></label>
+				<span class="hint">{t('cash.receipt_hint')}</span>
+			</div>
 			{#if x.category === 'employee_benefits'}<div class="span2"><BenefitFields id="rc-benefit" bind:value={benefit} disabled={readOnly} /></div>{/if}
 		</div>
 		<details class="more" bind:open={moreOpen}>

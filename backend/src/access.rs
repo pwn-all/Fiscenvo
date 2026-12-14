@@ -257,6 +257,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["bank" | "bank-feeds", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         ["ledger" | "budgets", ..] => one(Accounting),
+        // Purchases and how they were paid (cash_purchases.rs).
+        ["reports", "cash-purchases"] => Some(Scope::In(Tax, &[Purchases])),
         ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
         // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),

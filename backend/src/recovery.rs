@@ -572,9 +572,8 @@ impl Docs<'_> {
         out
     }
 
-    // shortcut: out-of-scope sales (some are supplies made outside the UAE that would be taxable here, Decree-Law
-    // Art. 54(1)(b)) are left out, and a disposal recorded in the register before sales went on invoices is taken as
-    // a taxable supply; add a per-line choice before 2028 if customers need it.
+    // shortcut: a disposal recorded in the register before sales went on invoices is taken as a taxable supply; add a
+    // choice in the register if customers need it.
     pub fn supplies(&self, start: Date, end: Date) -> Supplies {
         let mut out = Supplies::default();
         // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
@@ -585,8 +584,15 @@ impl Docs<'_> {
             }
             let (fx, sign) = (s.doc.fx(), if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE });
             let t = s.doc.totals();
+            // Out-of-scope lines are no supplies of the return, except one made outside the UAE that would be taxable
+            // had it been made here (Decree-Law Art. 54(1)(b)), which counts as taxable.
+            let counted = |l: &crate::invoices::Line| l.tax_category != "O" || l.would_be_taxable;
+            for (_, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.tax_category == "O" && counted(l)) {
+                let amount = sign * lt.net_aed;
+                (out.taxable, out.total) = (out.taxable + amount, out.total + amount);
+            }
             // A line selling a fixed asset is a supply of a capital asset: left out of both (Art. 55(7)(b)).
-            for (l, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()) {
+            for (l, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some() && counted(l)) {
                 let amount = sign * lt.net_aed;
                 (out.capital_assets, out.total) = (out.capital_assets + amount, out.total - amount);
                 if l.tax_category != "E" {
@@ -1288,6 +1294,7 @@ mod tests {
             gtin: None,
             project_id: None,
             asset_id: None,
+            would_be_taxable: false,
             purchase_price: purchase_price.map(d),
             order_line: None,
             deposit_id: None,

@@ -749,7 +749,8 @@ async fn credit(b: &mut Browser, invoice: &str, date: &str, price: &str) -> (Sta
 }
 
 /// Purchases are encrypted: a return reads only the tax years its rules cover (the period, the year before for its
-/// wash-up) and the purchases behind capital assets. An older purchase that cannot be read does not stop it.
+/// wash-up) and the purchases behind capital assets. An older purchase that cannot be read does not stop it; the
+/// bills a return follows for their input tax changes list it.
 #[tokio::test]
 async fn a_return_reads_only_the_purchases_its_rules_need() {
     let Some((mut b, base)) = setup().await else { return };
@@ -770,6 +771,8 @@ async fn a_return_reads_only_the_purchases_its_rules_need() {
     let f = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     let w = &f["vat"]["recovery"]["annual"];
     assert_eq!([&w["percent"], &w["recovered"], &w["adjustment"]].map(n), ["50", "50", "0"]);
+    // The bills of any age a return follows for their input tax changes (B040): an unreadable one is listed.
+    assert_eq!(check_refs(&f, "expense_unreadable"), Some(("error".into(), vec![old])));
 }
 
 /// Marks the VAT period `start..=end` filed (the period lock reads only these columns).
@@ -1344,4 +1347,315 @@ async fn employee_benefits_recover_only_under_an_exception() {
     assert_eq!(vat_box(&q4, "9").1, "2000");
     // 6320 Staff benefits: six purchases of 10,000 (the two blocked ones with their 500), the new hire's 26 of 45 days.
     assert_eq!(balance(&mut b, &base, "6320", "2026-10-31").await, dec("66777.78"), "blocked VAT is a cost");
+}
+
+/// Confirms the checklist of the VAT return of the period starting `start`, approves it and marks it filed.
+async fn approve_and_file(b: &mut Browser, base: &str, start: &str) {
+    let path = format!("{base}/filings/vat/{start}");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2027-10-20" }))).await;
+}
+
+fn check_refs(filing: &Value, code: &str) -> Option<(String, Vec<String>)> {
+    let c = filing["checks"].as_array().unwrap().iter().find(|c| c["code"] == code)?;
+    let refs = c["refs"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+    Some((c["severity"].as_str().unwrap().to_string(), refs))
+}
+
+/// B040: input tax on what a bill still owes six months after its agreed payment date is taken back in the return of
+/// the period holding the first day after them (Executive Regulation Art. 54(2); VATP017), and recovered again in the
+/// return of the period it is paid in; a supplier's bad-debt notice takes it back in the notice's period (Decree-Law
+/// Art. 64(2)-(3)). Box 9's adjustment column, 1310 Input VAT suspended in the books; derived, so a return worked out
+/// twice is the same, and a filed return keeps its figures.
+#[tokio::test]
+async fn unpaid_bills_give_back_their_input_tax() {
+    let Some((mut b, base)) = setup().await else { return };
+    let bill = |date: &str, net: &str, vat: &str, due: &str, n: &str| {
+        purchase(date, net, vat, "taxable", json!({ "document_number": n, "due_date": due }))
+    };
+    let pay = async |b: &mut Browser, id: &str, date: &str, amount: &str| {
+        let body = json!({ "date": date, "amount": amount, "method": "bank_transfer" });
+        b.ok("POST", &format!("{base}/expenses/{id}/payments"), Some(body)).await
+    };
+    let q3 = format!("{base}/filings/vat/2027-07-01");
+    let q4 = format!("{base}/filings/vat/2027-10-01");
+    // Due 31 December 2026: the six months end on 30 June 2027, so Q3 2027 takes the 50 back; paid 15 November: Q4.
+    let a = post(&mut b, &base, bill("2026-12-01", "1000", "50", "2026-12-31", "U-1")).await;
+    // Paid on the last day of the six months: nothing.
+    let paid_in_time = post(&mut b, &base, bill("2026-12-02", "200", "10", "2026-12-31", "U-2")).await;
+    pay(&mut b, &paid_in_time, "2027-06-30", "210").await;
+    // Due 31 January 2027: the six months end on 31 July, mid-quarter; Q3 takes it (the return holding 1 August).
+    let c = post(&mut b, &base, bill("2027-01-15", "2000", "100", "2027-01-31", "U-3")).await;
+    let d = post(&mut b, &base, bill("2027-01-16", "400", "20", "2027-01-31", "U-4")).await;
+    pay(&mut b, &d, "2027-07-31", "420").await;
+    // Half paid before the six months end: only the other half's 15; the rest paid in December restores exactly that.
+    let e = post(&mut b, &base, bill("2027-01-17", "600", "30", "2027-01-31", "U-5")).await;
+    pay(&mut b, &e, "2027-02-15", "315").await;
+    let f = b.ok("GET", &q3, None).await;
+    assert_eq!(vat_box(&f, "9").2, "-165", "-50 - 100 - 15: {}", f["vat"]["input_vat"]);
+    let (severity, refs) = check_refs(&f, "input_tax_adjusted").unwrap();
+    assert_eq!((severity.as_str(), refs.len()), ("info", 3));
+    assert!(refs.contains(&a) && refs.contains(&c) && refs.contains(&e) && !refs.contains(&d), "{refs:?}");
+    let reasons: Vec<(&str, &str)> = f["vat"]["input_vat"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["date"].as_str().unwrap(), c["reason"].as_str().unwrap()))
+        .collect();
+    assert!(reasons.contains(&("2027-07-01", "unpaid")) && reasons.contains(&("2027-08-01", "unpaid")), "{reasons:?}");
+    // In the books: the 165 sits in 1310 from 1 August, out of 1300.
+    assert_eq!(balance(&mut b, &base, "1310", "2027-07-31").await, dec("50"));
+    assert_eq!(balance(&mut b, &base, "1310", "2027-08-01").await, dec("165"));
+    assert_eq!(f["vat_accounts"]["ok"], true, "{}", f["vat_accounts"]);
+    assert_eq!(b.ok("GET", &q3, None).await["vat"], f["vat"], "worked out twice, the same");
+
+    // A supplier's notice: too early up to six months after the date of supply, never more than is owed.
+    let g = post(&mut b, &base, bill("2027-01-10", "1000", "50", "2027-12-31", "U-6")).await;
+    let notice = format!("{base}/expenses/{g}/bad-debt-notice");
+    let refused = b.call("POST", &notice, Some(json!({ "date": "2027-07-10", "amount": "1050" }))).await;
+    assert_eq!(
+        (refused.0, refused.1["fields"]["date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_early"))
+    );
+    let refused = b.call("POST", &notice, Some(json!({ "date": "2027-08-20", "amount": "1050.01" }))).await;
+    assert_eq!(refused.1["fields"]["amount"], "amount_exceeds_due");
+    let noted = b.ok("POST", &notice, Some(json!({ "date": "2027-08-20", "amount": "1050" }))).await;
+    assert_eq!(
+        (noted["bad_debt_notice"]["amount"].as_str(), noted["input_vat_changes"][0]["reason"].as_str()),
+        (Some("1050"), Some("bad_debt"))
+    );
+    // An edit keeps the notice (the server's), and a body cannot set one.
+    let mut edited = noted.clone();
+    edited["bad_debt_notice"] = Value::Null;
+    edited["description"] = json!("Printer paper");
+    let edited = b.ok("PUT", &format!("{base}/expenses/{g}"), Some(edited)).await;
+    assert_eq!(edited["bad_debt_notice"]["date"], "2027-08-20");
+    assert_eq!(vat_box(&b.ok("GET", &q3, None).await, "9").2, "-215");
+    // Nor a purchase file: the notice is recorded, and checked, on the bill.
+    let mut row = bill("2027-01-11", "100", "5", "2027-12-31", "U-7");
+    row["bad_debt_notice"] = json!({ "date": "2027-01-12", "amount": "-105" });
+    let imported = b.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [row] }))).await;
+    assert_eq!(imported["created"]["expenses"], 1, "{imported}");
+    let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+    let u7 = list.as_array().unwrap().iter().find(|e| e["document_number"] == "U-7").cloned().unwrap();
+    assert!(u7["bad_debt_notice"].is_null(), "{u7}");
+    assert!(u7["input_vat_changes"].as_array().unwrap().iter().all(|c| c["reason"] == "unpaid"), "{u7}");
+
+    // Q3 approved and filed: what is paid later goes in Q4 and Q3 stays as filed; a payment that would change Q3 is
+    // refused.
+    approve_and_file(&mut b, &base, "2027-07-01").await;
+    let filed = b.ok("GET", &q3, None).await;
+    pay(&mut b, &a, "2027-11-15", "1050").await;
+    pay(&mut b, &e, "2027-12-01", "315").await;
+    pay(&mut b, &g, "2027-12-20", "1050").await;
+    let late = b
+        .call("POST", &format!("{base}/expenses/{c}/payments"), Some(json!({ "date": "2027-07-20", "amount": "2100" })))
+        .await;
+    assert_eq!((late.0, late.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(b.ok("GET", &q3, None).await["vat"], filed["vat"]);
+    let f4 = b.ok("GET", &q4, None).await;
+    assert_eq!(vat_box(&f4, "9").2, "115", "+50 + 15 + 50 recovered again");
+    assert_eq!(balance(&mut b, &base, "1310", "2027-12-31").await, dec("100"), "only U-3 is still unpaid");
+    assert_eq!(f4["vat_accounts"]["ok"], true, "{}", f4["vat_accounts"]);
+    // The notice cannot be taken away from the filed quarter.
+    let gone = b.call("DELETE", &notice, None).await;
+    assert_eq!((gone.0, gone.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+
+    // On the cash basis the books hold a bill's input tax only once paid: the adjustments book nothing and are entered.
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "basis": "cash" }))).await;
+    let cash = b.ok("GET", &q4, None).await;
+    assert_eq!(
+        (&cash["vat_accounts"]["ok"], &cash["vat_accounts"]["basis"]),
+        (&json!(true), &json!("cash")),
+        "{}",
+        cash["vat_accounts"]
+    );
+}
+
+/// B041: a supply dated from 1 January 2027 whose VAT-exclusive value paid, or to be paid, in cash is above AED
+/// 100,000.00 recovers no input tax (Executive Regulation Art. 54(3); MD 256/2026 Art. 3(1), 5): out of box 9, its VAT a
+/// cost, the FAF agreeing. Paid partly in cash, the cash share counts. A bill to be paid in cash and paid by bank after
+/// its quarter recovers in the quarter it is paid. Over 12 months above AED 1,000,000 the crossing supply is named;
+/// cash purchases close together from one supplier look split (Art. 3(2), 4(2)). The cash payments report lists how
+/// each purchase was paid (Art. 4(3)).
+#[tokio::test]
+async fn cash_payments_above_the_limit() {
+    let Some((mut b, base)) = setup().await else { return };
+    let cash = |date: &str, net: &str, vat: &str, n: &str, supplier: &str| {
+        let extra =
+            json!({ "document_number": n, "payment_method": "cash", "supplier_name": supplier, "supplier_trn": null });
+        purchase(date, net, vat, "taxable", extra)
+    };
+    let q1 = format!("{base}/filings/vat/2027-01-01");
+    let at_limit = post(&mut b, &base, cash("2027-01-01", "100000.00", "5000", "C-1", "Souk Traders")).await;
+    let over = post(&mut b, &base, cash("2027-01-01", "100000.01", "5000", "C-2", "Souk Traders")).await;
+    // The day before the decision applies: recovered.
+    post(&mut b, &base, cash("2026-12-31", "150000", "7500", "C-3", "Souk Traders")).await;
+    // By bank, any amount.
+    let bank = purchase(
+        "2027-02-01",
+        "500000",
+        "25000",
+        "taxable",
+        json!({ "document_number": "B-1", "payment_method": "bank_transfer" }),
+    );
+    post(&mut b, &base, bank).await;
+    let f = b.ok("GET", &q1, None).await;
+    assert_eq!(vat_box(&f, "9"), ("600000".into(), "30000".into(), "0".into()), "5,000 + 25,000; not C-2's");
+    assert_eq!(check_refs(&f, "input_tax_cash_over_limit"), Some(("error".into(), vec![over.clone()])));
+    assert_eq!(f["vat"]["input_vat"]["cash_blocked_vat"], "5000.00");
+    assert_eq!(vat_box(&b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await, "9").1, "7500");
+    let e = b.ok("GET", &format!("{base}/expenses/{over}"), None).await;
+    assert_eq!((e["cash_blocked"].as_bool(), e["totals"]["recoverable_vat_aed"].as_str()), (Some(true), Some("0.00")));
+    let _ = at_limit;
+    // The FAF agrees with box 9 and the VAT accounts; the VAT taken is a cost (7000 Office: 150,000 + 100,000 +
+    // 100,000.01 + 5,000).
+    let check = b.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
+    assert_eq!((&check["purchases"]["ok"], &check["vat_accounts"]["ok"]), (&json!(true), &json!(true)), "{check}");
+    assert_eq!(balance(&mut b, &base, "1300", "2027-01-01").await, dec("12500"), "C-3's 7,500 and C-1's 5,000");
+    assert_eq!(balance(&mut b, &base, "7000", "2027-01-01").await, dec("355000.01"));
+
+    // Paid partly in cash: 105,000 of 157,500 in cash is 100,000.00 of value, recovered with a warning.
+    let part = purchase(
+        "2027-02-15",
+        "150000",
+        "7500",
+        "taxable",
+        json!({ "document_number": "P-1", "due_date": "2027-03-15" }),
+    );
+    let part = post(&mut b, &base, part).await;
+    for (amount, method) in [("105000", "cash"), ("52500", "bank_transfer")] {
+        let body = json!({ "date": "2027-02-15", "amount": amount, "method": method });
+        b.ok("POST", &format!("{base}/expenses/{part}/payments"), Some(body)).await;
+    }
+    let f = b.ok("GET", &q1, None).await;
+    assert_eq!(check_refs(&f, "cash_part_paid"), Some(("warning".into(), vec![part.clone()])));
+    assert_eq!(vat_box(&f, "9").1, "37500");
+
+    // To be paid in cash at its tax point: nothing recovered in Q1; paid by bank in Q2 after Q1 is filed: Q2 recovers it.
+    let intended = purchase(
+        "2027-03-10",
+        "200000",
+        "10000",
+        "taxable",
+        json!({ "document_number": "I-1", "due_date": "2027-03-31", "intended_payment_method": "cash" }),
+    );
+    let intended = post(&mut b, &base, intended).await;
+    assert_eq!(vat_box(&b.ok("GET", &q1, None).await, "9").1, "37500");
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    let filed = b.ok("GET", &q1, None).await;
+    let body = json!({ "date": "2027-04-05", "amount": "210000", "method": "bank_transfer" });
+    b.ok("POST", &format!("{base}/expenses/{intended}/payments"), Some(body)).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "9").2, "10000", "{}", q2["vat"]["input_vat"]);
+    assert_eq!(q2["vat"]["input_vat"]["changes"][0]["reason"], "cash");
+    assert_eq!(q2["vat_accounts"]["ok"], true, "{}", q2["vat_accounts"]);
+    assert_eq!(b.ok("GET", &q1, None).await["vat"], filed["vat"], "Q1 as filed");
+
+    // Split: two cash purchases of 60,000 from one supplier ten days apart.
+    let s1 = post(&mut b, &base, cash("2027-04-10", "60000", "3000", "S-1", "Split Co")).await;
+    let s2 = post(&mut b, &base, cash("2027-04-20", "60000", "3000", "S-2", "Split Co")).await;
+    // An employee paid in cash: it counts too. With what went before (100,000 + 100,000.01 + 100,000 + 120,000),
+    // 500,000 stays under AED 1,000,000 and 400,000.01 more crosses it.
+    let mut big = cash("2027-05-02", "500000", "25000", "Y-1", "Yard Co");
+    big["payment_method"] = json!("employee");
+    big["paid_in_cash"] = json!(true);
+    post(&mut b, &base, big).await;
+    let cross = post(&mut b, &base, cash("2027-06-01", "400000.01", "20000", "Y-2", "Yard Co")).await;
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2027-04-01"), None).await;
+    let (_, split) = check_refs(&q2, "cash_split_suspected").unwrap();
+    assert!(split.contains(&s1) && split.contains(&s2) && split.len() == 2, "{split:?}");
+    assert_eq!(check_refs(&q2, "input_tax_cash_over_aggregate"), Some(("error".into(), vec![cross.clone()])));
+
+    // The cash payments report: how each purchase was paid, and the 12 months' cash against AED 1,000,000.
+    let r = b.ok("GET", &format!("{base}/reports/cash-purchases?from=2027-01-01&to=2027-06-30"), None).await;
+    let row = |id: &str| r["rows"].as_array().unwrap().iter().find(|x| x["id"] == id).cloned().unwrap();
+    assert_eq!((row(&over)["status"].as_str(), row(&part)["status"].as_str()), (Some("over_limit"), Some("part_cash")));
+    assert!(row(&part)["paid"].as_str().unwrap().contains("2027-02-15 cash 105000"), "{}", row(&part));
+    assert_eq!(r["year"]["over"], true, "{}", r["year"]);
+    let csv =
+        b.call("GET", &format!("{base}/reports/cash-purchases?from=2027-01-01&to=2027-06-30&format=csv"), None).await;
+    assert_eq!(csv.0, StatusCode::OK);
+    let bad = b.call("GET", &format!("{base}/reports/cash-purchases?from=2027-01-01&to=2026-06-30"), None).await;
+    assert_eq!(bad.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Above AED 1,000,000 a blocking warning: approval waits for the adviser's decision, confirmed with its reason.
+    let q2p = format!("{base}/filings/vat/2027-04-01");
+    let review = q2["checklist"].as_array().unwrap().iter().find(|c| c["item"] == "cash_aggregate_reviewed").cloned();
+    assert_eq!(review.map(|c| c["reason"].clone()), Some(json!(true)), "{}", q2["checklist"]);
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q2p}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let refused = b.call("POST", &format!("{q2p}/approve"), None).await;
+    assert_eq!((refused.0, refused.1["error"].as_str()), (StatusCode::CONFLICT, Some("checklist_incomplete")));
+    let bare = b.call("POST", &format!("{q2p}/confirm"), Some(json!({ "item": "cash_aggregate_reviewed" }))).await;
+    assert_eq!((bare.0, bare.1["fields"]["note"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let reason = "Adviser: Y-2 keeps its input VAT pending FTA guidance";
+    b.ok("POST", &format!("{q2p}/confirm"), Some(json!({ "item": "cash_aggregate_reviewed", "note": reason }))).await;
+    assert_eq!(b.ok("POST", &format!("{q2p}/approve"), None).await["status"], "approved");
+    // A return without the check has no such item.
+    let q1 = b.ok("GET", &q1, None).await;
+    assert!(q1["checklist"].as_array().unwrap().iter().all(|c| c["reason"].is_null()), "{}", q1["checklist"]);
+}
+
+/// B043: an out-of-scope sales line for a supply made outside the UAE that would be taxable here (Decree-Law Art.
+/// 54(1)(b)) counts as a taxable supply in the supplies-based recovery percentage (tax years commencing after 1 October
+/// 2027, Executive Regulation Art. 55(7) as amended); unflagged ones count for nothing, and the input-tax method ignores
+/// the flag.
+#[tokio::test]
+async fn supplies_made_abroad_that_would_be_taxable_here() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "legal_id_type": "TL", "legal_id": "1234", "legal_id_authority": "DET",
+                         "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let sell = async |b: &mut Browser, date: &str, lines: Value| {
+        let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
+        let id = b.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await
+    };
+    let line = |cat: &str, price: &str, flag: bool| {
+        let mut l = json!({ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+                            "tax_category": cat, "would_be_taxable": flag });
+        if cat == "E" {
+            l["exemption_code"] = json!("DL8.46.1");
+        }
+        l
+    };
+    // Tax year April 2028 to March 2029 is on the supplies basis: 100,000 taxable, 100,000 exempt, and 100,000 abroad.
+    for (date, flag) in [("2028-04-10", true), ("2027-04-10", true)] {
+        sell(&mut b, date, json!([line("S", "100000", false), line("E", "100000", false), line("O", "100000", flag)]))
+            .await;
+        let shared = purchase(
+            &date.replace("-10", "-12"),
+            "1000",
+            "50",
+            "residual",
+            json!({ "document_number": format!("R-{date}") }),
+        );
+        post(&mut b, &base, shared).await;
+    }
+    let percent = async |b: &mut Browser, start: &str| {
+        let f = b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await;
+        (f["vat"]["recovery"]["basis"].as_str().unwrap().to_string(), n(&f["vat"]["recovery"]["percent"]))
+    };
+    assert_eq!(percent(&mut b, "2028-04-01").await, ("supplies".into(), "67".into()), "200,000 of 300,000");
+    // Before the switch the input-tax method ignores the flag (and there is no direct input tax: not computed).
+    assert_eq!(percent(&mut b, "2027-04-01").await.0, "input_tax");
+    // Unflagged, the abroad line counts for nothing: 100,000 of 200,000.
+    sell(&mut b, "2028-04-11", json!([line("O", "100000", false)])).await;
+    assert_eq!(percent(&mut b, "2028-04-01").await.1, "67");
+    // A flag on any other line is dropped.
+    let flagged = sell(&mut b, "2028-04-12", json!([line("Z", "10", true)])).await;
+    assert!(flagged["lines"][0].get("would_be_taxable").is_none(), "{}", flagged["lines"][0]);
 }

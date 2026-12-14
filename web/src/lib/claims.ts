@@ -24,6 +24,8 @@ export type ReceiptInput = {
 	notes?: string | null;
 	/** Category `employee_benefits`: the exception that lets the company recover its VAT. */
 	employee_benefit?: import('./types.ts').EmployeeBenefit | null;
+	/** Paid in cash: counts for the cash limit of input VAT (MD 256/2026). */
+	paid_in_cash?: boolean;
 };
 export type ClaimReceipt = ReceiptInput & {
 	id: string;

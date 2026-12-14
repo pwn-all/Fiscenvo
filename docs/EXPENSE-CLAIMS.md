@@ -57,6 +57,7 @@ encrypted, with the receipt.
 | Category, project, notes ("what was it for?") | Optional, except the category |
 | Merchant TRN, receipt number, country, currency and exchange rate | Optional. Foreign currency needs the rate the card was charged at (`exchange_rate`): the employee is reimbursed at it |
 | Exchange rate on the tax invoice (`tax_exchange_rate`) | For a full tax invoice in another currency only: the rate the invoice states for its VAT in AED |
+| Paid in cash (`paid_in_cash`) | Banknotes, coins or any payment no bank can trace. The booked expense carries it: a supply of more than AED 100,000 paid in cash recovers no input VAT, and cash supplies count towards AED 1,000,000 in 12 months (MD 256/2026; [TAX-FILING.md](TAX-FILING.md#cash-payments)) |
 
 **Reading the receipt.** The receipt reader of the expense form and the document inbox does this:
 
@@ -227,6 +228,7 @@ type ReceiptInput = {
   vat_amount: string;    // 0..amount
   vat_document: "full" | "simplified" | "none";
   project_id?: string; notes?: string;
+  paid_in_cash?: boolean; // the employee paid in cash: the booked expense's `paid_in_cash` (the cash limit of input tax)
 };
 type Claim = {
   id: string; number: string; title: string; status: "draft" | "submitted" | "rejected" | "approved" | "reimbursed";

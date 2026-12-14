@@ -127,8 +127,8 @@ filing reference stay encrypted.
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
-| 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment, the [capital assets scheme](#capital-assets-scheme) and the input tax of bills that changed after their tax point ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments)). A purchase whose value paid in cash is above AED 100,000 is not in it ([Cash payments](#cash-payments)). |
+| 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. Adjustment column: your adjustment plus the changes of reverse-charge and import bills, as in box 9. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
 The **tax point** is the invoice's *date of supply* when set, otherwise the issue date. A **credit note** has no
@@ -180,11 +180,124 @@ tax invoice is held and payment is intended, or in the next one (Decree-Law Art.
 54(2); FTA public clarification VATP017): `vat_date` moves the claim to that next return. A later claim raises
 `input_tax_recovered_late`: correct one of the first two returns by voluntary disclosure instead. A tax invoice
 dated in a filed period but received after it is recorded in the open one. Purchases recorded before
-`received_on` existed keep their date, so no filed figure moves. Not yet: the six-month rule for unpaid bills
-(reducing input tax six months after the agreed date) builds on the bills' due dates and payments.
+`received_on` existed keep their date, so no filed figure moves. What a bill recovers changes later when it stays
+unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bills and cash payments](#unpaid-bills-and-cash-payments).
 - A filed period keeps its figures (the snapshot taken when it was approved), and nothing can be issued or
   recorded into it (`409 period_locked`). Credit notes issued before 13 December 2026 with a date of supply
   keep counting in that date's period, as they were reported; new ones never do.
+
+### Unpaid bills and cash payments
+
+The input tax a bill recovers at its tax point can change afterwards. Each change goes in the adjustment column of box
+9 (box 10 for the reverse charge and imports declared in the return) of the return of the period holding its day, is
+listed by the check `input_tax_adjusted` and in the return's *Unpaid bills and cash payments* card, and books on its
+day ([LEDGER.md](LEDGER.md#input-vat-of-unpaid-bills)). The changes are worked out from the bill's due date, its
+payments and a supplier's notice every time the return is: never stored, so a return worked out again never repeats
+one, and a return already filed keeps its approved figures (a payment or a notice that would change it is refused,
+`409 period_locked`).
+
+**Six months unpaid (Executive Regulation Art. 54(2)).** Input tax is recovered "to the extent that the Taxable Person
+intends to make the payment before the expiration of six months after the agreed date for the payment". When the
+consideration is still unpaid then, the FTA's public clarification VATP017 says "the taxable person should reduce the
+input tax in the VAT Return of the tax period following the expiry of the six-month period. However, once the payment
+is made, the taxable person will again be entitled to recover the input tax" (also the FTA VAT Returns User Guide,
+box 9's adjustment column). Fiscenvo reads "the tax period following the expiry" as the period holding the first day
+after the six months (`expenses::unpaid_reduced_on`), as the FTA's own examples do and the earlier of the two
+readings: a bill due 31 January has its six months end on 31 July, so the reduction is in the return holding 1 August
+(July to September for calendar quarters), not in the first period starting after the expiry (October to December).
+The six months are calendar months from the due date (31 December plus six months is 30 June). A payment on the last
+day of the six months leaves nothing to reduce; one on the first day after reduces and recovers in the same return.
+
+- What is taken back is the input tax on the unpaid share of the consideration: a bill half paid before the six months
+  end gives back half its input tax, and each later payment recovers its share, in the return of the day it is paid,
+  until the last one recovers the rest (each step rounded on the running total, so the pieces add up exactly).
+- A tax invoice received after the six months already ended is recovered and taken back in the same return.
+- The due date is the bill's (`due_date`; a bill saved to pay later without one is due on the supplier's payment
+  terms, else on its date). Payments are every one recorded on the bill: bank lines, payment batches, by hand, and a
+  supplier credit note or advance applied to it. An open supplier credit note not applied to the bill does not lower
+  what it owes: apply it.
+
+**The supplier's bad-debt notice (Decree-Law Art. 64(2)-(3)).** A supplier that wrote off the consideration as a bad
+debt more than six months after the date of supply notifies the recipient (Art. 64(1)(c)-(d)), which "shall reduce the
+recoverable Input Tax for the current Tax Period" by "the Tax related to the Consideration which has been written
+off". On the bill, *Record the supplier's bad-debt notice* (`POST /expenses/:id/bad-debt-notice { date, amount }`,
+the amount written off VAT included) takes back the input tax on that amount in the return of the notice's day, and
+payments recover it again. A notice dated six months or less after the date of supply is refused (`422 date:
+too_early`), and so is one for more than the bill still owed that day. The six-month rule and the notice never take
+the same input tax twice: whichever takes more holds.
+
+**Ledger.** On the accrual basis the input tax taken back moves from 1300 to **1310 Input VAT suspended** on its day and
+back when paid, so 1300 always equals what the returns recovered. On the cash basis a bill's input tax reaches 1300
+only as it is paid, so these changes book nothing and the reconciliation shows them as entered.
+
+**Not followed:** residual input tax (partial exemption) is recovered at its period's percentage and is not taken back;
+enter that in box 9's adjustment column. Open bills brought over from another app at a cut-over are left to the
+previous app's returns.
+
+### Cash payments
+
+Executive Regulation Art. 54(3) (added by Cabinet Decision 149/2026): "Input Tax may not be recovered on any supply
+which has a value exceeding the amount specified in a decision issued by the Minister where the consideration is paid
+or intended to be paid in cash". Ministerial Decision 256/2026 sets AED 100,000 for each supply and AED 1,000,000 for
+all such supplies in twelve consecutive months (Art. 3), counts as cash "any payment made using banknotes, coins, or
+any other means that does not enable verification of the transfer of Consideration through a licensed financial
+institution", bans splitting a supply, its consideration, invoices or payments to avoid the threshold, and asks for
+evidence of the method of payment on request (Art. 4). It applies to supplies with a date of supply from 1 January
+2027 (Art. 5).
+
+| Paid, or to be paid, in cash | In Fiscenvo |
+| ----------------------------- | ----------- |
+| A purchase paid when bought | Payment method *Cash* |
+| A bill | Its payments made in cash (method cash, or out of 1000 Cash), and what it still owes when *How will it be paid?* (`intended_payment_method`) is *Cash* |
+| An employee's purchase (an expense claim) | *Paid in cash* on the receipt (`paid_in_cash`), carried into the booked purchase |
+
+**The value and the limit (the app's reading, pending FTA guidance).** The decision compares the supply's *value*, and Decree-Law Art. 34(1) defines the value as "the
+Consideration less the Tax": the VAT-exclusive value in AED at the document's rate, and only above AED 100,000.00
+(AED 100,000.00 is recovered, 100,000.01 is not). For a supply paid partly in cash, the cash share of the value counts
+(value × cash paid ÷ the consideration): when it is above AED 100,000 the whole input tax of the supply is not
+recovered; when the value is above it but the cash share is not, the input tax is recovered and the warning
+`cash_part_paid` asks the adviser to decide.
+
+- **At the tax point**, a supply over the limit recovers nothing: it is not in box 9 or 10, its VAT is part of its cost,
+  and partial exemption, the FAF and Corporate Tax agree (the check `input_tax_cash_over_limit` lists it; the purchase
+  shows *Paid, or to be paid, in cash above AED 100,000*). A bill's tax point counts its payments up to that day and
+  how it is to be paid.
+- **Later payments** change it in the return of their day: a bill to be paid in cash and paid by bank transfer recovers
+  its input tax then (Dr 1300 / Cr its cost), one paid in cash above the limit after its tax point gives it back
+  then; the return of the tax point keeps what it showed.
+- **Twelve months (Art. 3(2)).** The decision says neither how the months are counted nor which supplies lose recovery
+  once AED 1,000,000 is passed, so nothing is disallowed silently: the error `input_tax_cash_over_aggregate` names the
+  supplies of the return whose cash value takes the cash supplies of the twelve consecutive months ending on their date
+  of supply (from the day after the same date a year before, the supply itself included) above AED 1,000,000. It blocks
+  approval until the checklist item *Cash supplies over AED 1,000,000 in 12 months reviewed* is confirmed with the
+  adviser's decision as its note (`cash_aggregate_reviewed`, `422 note: required` without one): set the recoverable
+  share of the supplies to 0 where the adviser says so, or keep them and record why.
+- **Splitting (Art. 4(2)).** The warning `cash_split_suspected` lists purchases under the limit paid in cash that, with
+  the same supplier's other cash purchases dated 30 days either side, add up to more than AED 100,000.
+- **Evidence (Art. 4(3)).** *Tax → Cash payments* (`GET /reports/cash-purchases`, CSV, XLSX or PDF) lists the
+  purchases of a range by date of supply, with the value paid in cash, the input tax recovered and how each was paid:
+  the bank line or payment batch reference and the account of every payment, the method of a purchase paid when bought,
+  what a bill still owes and how it is to be paid; and the cash supplies of the twelve months to its last day against
+  AED 1,000,000.
+
+Supplies dated before 1 January 2027 are not affected. A supplier credit note never takes the limit: one for a supply
+the limit took recovers nothing only when its recoverable share is set to 0 by hand.
+
+### Evidence of input tax
+
+Input tax needs its documents (Decree-Law Art. 55(1)): the tax invoice received and kept, for imports the invoices and
+import documents, and the tax invoice "in accordance with the Electronic Invoicing System, where it is required to be
+issued or has been issued in the format of an Electronic Invoice" (Art. 55(1)(c), as amended by Federal Decree-Law
+16/2024; FTA public clarification VATP046: a PDF or paper copy is then not enough). Since 1 January 2026 a reverse
+charge needs no self-invoice, only the supporting documents (Art. 48(1) as replaced by Federal Decree-Law 16/2025).
+The return warns, and never refuses:
+
+| Check | Lists |
+| ----- | ----- |
+| `expense_without_tax_invoice` | Standard-rated purchases claiming input tax with no file attached (*Tax invoice or receipt* on the purchase; a file only linked to it in Files does not count), not converted from a received e-invoice nor booked by a self-billed invoice (whose tax invoice is the company's own). |
+| `expense_without_einvoice` | Domestic standard-rated purchases claiming input tax from a supplier with a TRN, typed in (not linked to a received e-invoice, `inbound_invoices.expense_id`, nor to a self-billed invoice), dated from the company's go-live on the e-invoicing system (`filings::einvoicing_golive`). A **warning** from the supplier's day on the system: its profile's *Sends e-invoices from* (before which none is listed), else the first of its e-invoices converted here, and from 1 July 2027, when every business is on it (Ministerial Decision 244/2025 as amended by 66/2026); **information** from 1 January 2027 while the supplier's phase is unknown. The exclusions of Ministerial Decision 243/2025 Art. 4 (as replaced by 197/2026: sovereign government activities, international air passenger and cargo transport, exempt and zero-rated financial services, supplies within a VAT group) carry no UAE VAT, so they never qualify. |
+| `expense_reverse_charge_undocumented` | Reverse-charge purchases and imports claiming input tax, dated from 1 January 2026, with no file attached, and imports without the customs declaration number (`permit_no`). |
+| `expense_unreadable` | Older purchases that cannot be read (a wrong key or damaged data): the input tax changes of bills of any age are worked out from them, so those of the unreadable ones are not in the return (error). |
 
 ### Emirate of each sale
 
@@ -214,6 +327,12 @@ with box 1 as a whole.
 | `blocked_input_claimed` | Entertainment or vehicle costs with recoverable VAT. |
 | `employee_benefit_input_claimed` | Employee benefits dated from 1 October 2026 claiming input tax without an exception that fully holds (a larger family than the employee, one spouse and three children; a new hire housed over 30 days): Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026, FTA Decision 17/2026 ([PURCHASING.md](PURCHASING.md#employee-benefits)). |
 | `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. |
+| `input_tax_adjusted` | Bills whose input tax this return takes back (unpaid six months after the due date, written off by the supplier, paid in cash above the limit after the tax point) or recovers again (paid): in the adjustment column of box 9 or 10 ([Unpaid bills and cash payments](#unpaid-bills-and-cash-payments); information). |
+| `input_tax_cash_over_limit` | Purchases of the period whose value paid, or to be paid, in cash is above AED 100,000: their input tax is not recovered (Executive Regulation Art. 54(3); [Cash payments](#cash-payments); error). |
+| `input_tax_cash_over_aggregate` | Purchases whose cash value takes the cash supplies of the twelve months ending on their date above AED 1,000,000 (MD 256/2026 Art. 3(2)): not disallowed by the app, ask your adviser (error; approval waits for the checklist item `cash_aggregate_reviewed`, confirmed with the reason). |
+| `cash_part_paid` | Paid partly in cash: the value is above AED 100,000, the cash share is not; recovered, the adviser decides (warning). |
+| `cash_split_suspected` | Cash purchases from one supplier within 30 days that add up to more than AED 100,000 (MD 256/2026 Art. 4(2); warning). |
+| `expense_without_tax_invoice`, `expense_without_einvoice`, `expense_reverse_charge_undocumented`, `expense_unreadable` | Input tax without its evidence, or purchases that cannot be read: [Evidence of input tax](#evidence-of-input-tax). |
 | `customer_missing_trn` | Standard-rated sales to UAE businesses without a TRN on file. |
 | `einvoice_not_sent` | Invoices after 1 Jan 2027 not yet accepted by your e-invoicing provider. |
 | `einvoice_not_reported` | E-invoices handed to a live provider whose report of the tax data to the FTA (corner 5) is not confirmed yet ([E-INVOICING.md](E-INVOICING.md#transmission)): make sure the FTA has them before filing. |
@@ -268,7 +387,7 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 
 | Column | What it holds |
 | ------ | ------------- |
-| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, and corrections of earlier returns |
+| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, and on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column) |
 | Timing | The VAT of this return's documents booked in another period (a date of supply in an earlier period than the invoice; on the cash basis, a sale or purchase not paid yet), less other returns' documents booked in this period |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
 
@@ -340,7 +459,10 @@ sees no change: every purchase stays "taxable".
 - For tax years commencing after 1 October 2027 (Cabinet Decision No. 149 of 2026, footnote 39): taxable supplies
   (standard-rated, zero-rated and domestic reverse-charge sales) ÷ all supplies (those plus exempt sales), leaving out
   supplies of capital assets (invoice lines selling a fixed asset, and disposal proceeds recorded in the fixed asset
-  register before sales went on invoices) and reverse-charge receipts, rounded the same way. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
+  register before sales went on invoices) and reverse-charge receipts, rounded the same way. Out-of-scope sales count
+  for nothing, except a line marked *Supply made outside the UAE that would be taxable here* (`would_be_taxable`,
+  Decree-Law Art. 54(1)(b): input tax on such supplies is recoverable), which counts as a taxable supply; tax years on
+  the input-tax method never read it. The switch follows each tax year's first day. The sales are the return's: profit margin scheme sales
   are standard-rated supplies (Decree-Law Art. 43) at their box 1 value, the price less the VAT on the margin
   (VATGPM1 section 6.2); sales billed as a disclosed agent are the principal's and count for neither.
 - When it cannot be worked out (no attributed input tax, or no supplies on the 2028 basis), nothing of the residual tax

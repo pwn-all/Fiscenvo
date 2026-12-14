@@ -100,6 +100,42 @@
 
 	const payments = $derived(expense.payments ?? []);
 	const label = (p: BillPayment) => others.find((o) => o.id === p.applied_with)?.document_number;
+
+	// Input VAT the bill gives back while unpaid and recovers when paid (Executive Regulation Art. 54(2); a supplier's
+	// write-off notice, Decree-Law Art. 64(2)), each change in the VAT return of its day.
+	const changes = $derived(expense.input_vat_changes ?? []);
+	const notice = $derived(expense.bad_debt_notice ?? null);
+	// svelte-ignore state_referenced_locally
+	let note = $state({ date: today(), amount: expense.open_balance ?? '' });
+	let noteErrors = $state<Record<string, string>>({});
+
+	async function recordNotice(e: SubmitEvent) {
+		e.preventDefault();
+		const amount = decimalInput(note.amount).trim();
+		noteErrors = {};
+		if (!isDate(note.date)) noteErrors.date = 'invalid_date';
+		if (!isDecimal(amount, 2) || Number(amount) <= 0) noteErrors.amount = 'invalid_decimal';
+		if (Object.keys(noteErrors).length) return;
+		busy = 'notice';
+		try {
+			onchange(await post<Expense>(`${base}/bad-debt-notice`, { date: note.date, amount }));
+			toast(t('ivat.notice_saved'));
+		} catch (err) {
+			noteErrors = fieldErrors(err);
+			if (!Object.keys(noteErrors).length) toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function removeNotice() {
+		if (!(await ask({ title: t('ivat.notice_remove'), body: t('ivat.notice_remove_body'), confirm: t('common.delete'), danger: true }))) return;
+		try {
+			onchange(await del<Expense>(`${base}/bad-debt-notice`));
+		} catch (err) {
+			toastError(err);
+		}
+	}
 </script>
 
 <section class="card stack" aria-labelledby="pay-title-{expense.id}">
@@ -170,6 +206,40 @@
 			{:else}
 				<p class="small muted">{t('pay.apply_none')}</p>
 			{/if}
+		</div>
+	{/if}
+	{#if isBill && (changes.length || notice || (canWrite() && open > 0))}
+		<div class="stack tight">
+			<strong>{t('ivat.title')}</strong>
+			{#if changes.length}
+				<ul class="list">
+					{#each changes as c (c.date + c.reason)}
+						<li class="row between wrap pay">
+							<span class="small">{date(c.date)} · {tc('ivat.reason', c.reason)}</span>
+							<span class="num small strong">{money(String(Number(c.box9) + Number(c.box10)))}</span>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if notice}
+				<div class="row between wrap">
+					<span class="small">{t('ivat.notice_on', { date: date(notice.date), amount: money(notice.amount, expense.currency) })}</span>
+					{#if canWrite()}<button type="button" class="btn sm ghost" onclick={removeNotice}>{t('ivat.notice_remove')}</button>{/if}
+				</div>
+			{:else if canWrite() && open > 0}
+				<details>
+					<summary class="small">{t('ivat.notice_record')}</summary>
+					<form class="stack tight" onsubmit={recordNotice} novalidate>
+						<p class="hint">{t('ivat.notice_hint')}</p>
+						<div class="grid c2">
+							<Field id="notice-date" label={t('ivat.notice_date')} type="date" bind:value={note.date} error={noteErrors.date} />
+							<Field id="notice-amount" label={t('ivat.notice_amount')} bind:value={note.amount} inputmode="decimal" dir="ltr" error={noteErrors.amount} />
+						</div>
+						<div class="row end"><button class="btn" type="submit" disabled={!!busy}>{busy === 'notice' ? t('common.loading') : t('ivat.notice_save')}</button></div>
+					</form>
+				</details>
+			{/if}
+			<span class="hint">{t('ivat.hint')}</span>
 		</div>
 	{/if}
 </section>

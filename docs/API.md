@@ -534,6 +534,9 @@ type Line = {
                                    // accounting access to save, issue or draft a note of it (403 area_restricted).
                                    // 409 asset_disposed, period_locked (a capital assets scheme entry in closed books);
                                    // 422 lines.N.asset_id
+  would_be_taxable?: boolean;      // an out-of-scope (O) line for a supply made outside the UAE that would be taxable
+                                   // here (Decree-Law Art. 54(1)(b)): a taxable supply in the supplies-based recovery
+                                   // percentage (TAX-FILING.md "Partial exemption"); dropped on other lines
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
@@ -930,6 +933,23 @@ key rotation.
 
 Revenue and expenses are net of VAT. The `aging` buckets add up to `receivable`.
 
+`GET /api/companies/:cid/reports/cash-purchases?from=YYYY-MM-DD&to=YYYY-MM-DD&format=json|csv|xlsx|pdf` (Tax and
+Purchases areas) → the purchases dated (date of supply) in the range and how each was paid (TAX-FILING.md "Cash
+payments"; at most five years, `422 to: out_of_range`, `format: invalid`):
+
+```ts
+{ from: string; to: string; limit: "100000";
+  rows: { id: string; date: string; supplier_name: string; supplier_trn: string | null; document_number: string | null;
+          currency: string; value_aed: string; vat_aed: string; recovered_vat_aed: string;
+          cash_aed: string;                 // the value paid, or to be paid, in cash
+          paid: string;                     // the evidence as text (the files' column)
+          how: { payments: { date, method, amount, reference?, account? }[]; open: string; intended: string | null }
+             | { method: string; in_cash: boolean; paid_at: string | null; account: string | null };
+          status: "" | "cash" | "part_cash" | "over_limit" }[];
+  totals: { value_aed: string; cash_aed: string; blocked_vat_aed: string };
+  year: { from: string; to: string; cash_aed: string; limit: "1000000"; over: boolean } } // 12 months ending on `to`
+```
+
 `GET /api/companies/:cid/reports/vat?from=YYYY-MM-DD&to=YYYY-MM-DD` → output VAT helper for VAT 201
 
 ```ts
@@ -1082,6 +1102,10 @@ type ExpenseInput = {
                                 // return raises the check input_tax_recovered_late)
   due_date?: string;            // a bill to pay later: owed until payments settle it (not with cash, card, employee)
   pay_later?: boolean;          // request only: a bill due on the supplier's payment terms (else its date)
+  // a bill's intended means of payment: "cash" counts what it still owes as paid in cash for the cash limit of input
+  // tax (TAX-FILING.md "Cash payments"); dropped on a purchase paid when bought (422 intended_payment_method: invalid)
+  intended_payment_method?: "bank_transfer" | "cheque" | "cash" | "card";
+  paid_in_cash?: boolean;       // payment_method "employee" only: the employee paid in cash (claim receipts set it)
   // paid_at on a bill, or a date still to come: the bill's due date (a date passing never pays a bill)
 };
 type Expense = ExpenseInput & {
@@ -1101,7 +1125,14 @@ type Expense = ExpenseInput & {
   payments?: BillPayment[];     // a bill's (an advance's applications); edits keep them
   open_balance?: string;        // bills and advances: what is left; bills: paid_at = the day it was settled
   overdue?: boolean;            // a bill with something left past its due date
-  // `reversal`, `corrects` and `payments` are set by the server only (ignored in a body)
+  bad_debt_notice?: { date: string; amount: string }; // the supplier's write-off notice (POST …/bad-debt-notice)
+  cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
+  // how the input tax the bill recovered changes after its tax point, each in the adjustment column of box 9 or 10 of
+  // the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days while unpaid are what will
+  // happen unless it is paid by then
+  input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash"; box9: string; box10: string;
+                       suspended: string; cost: string }[];
+  // `reversal`, `corrects`, `payments` and `bad_debt_notice` are set by the server only (ignored in a body)
 };
 ```
 
@@ -1120,6 +1151,8 @@ type Expense = ExpenseInput & {
 | POST | `/api/companies/:cid/expenses/:id/payments` | `{ date, amount, method?: "bank_transfer"\|"cheque"\|"cash"\|"card", account?, reference? }` | `201 Expense`: a payment of a bill by hand (part payments leave the rest open). `409 not_a_bill \| not_posted \| period_locked \| in_payment_batch` (a batch not paid yet holds it), `422 amount: amount_exceeds_due`, `date: before_cutover`, `account: invalid` |
 | DELETE | `/api/companies/:cid/expenses/:id/payments/:pid` | – | `Expense`: removes a payment recorded by hand or credit applied (from both documents). `409 payment_linked`: a bank line or batch recorded it |
 | POST | `/api/companies/:cid/expenses/:id/apply-credit` | `{ credit_note_id, amount? }` | `Expense`: applies an open supplier credit note or an advance of the same supplier and currency, today (default: as much as both have). `409 in_payment_batch`, `422 credit_note_id: not_applicable`, `amount: amount_exceeds_due` |
+| POST | `/api/companies/:cid/expenses/:id/bad-debt-notice` | `{ date, amount }` | `Expense` (accountant): records the supplier's notice that it wrote off `amount` (VAT included, the bill's currency) as a bad debt; its input tax is taken back in the return of `date` and recovered as the bill is paid (Decree-Law Art. 64(2)-(3)); a later notice replaces it. `409 not_a_bill \| not_posted \| not_applicable` (a credit note, an advance, a bill brought over at a cut-over), `period_locked`, `no_free_code`; `422 date: too_early` (not more than six months after the date of supply, Art. 64(1)(c)), `date: out_of_range` (before its tax point), `amount: amount_exceeds_due` (more than it owed that day) |
+| DELETE | `/api/companies/:cid/expenses/:id/bad-debt-notice` | – | `Expense`: removes a notice recorded by mistake (`404` without one, `409 period_locked` once a return it changed is filed) |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is
 saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and DeepSeek accept images only (DeepSeek reads them with `deepseek-flash`, whatever model is set) (`422 fields.file = unsupported_for_provider`).
@@ -1254,7 +1287,8 @@ type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSu
 // vat: the current period plus the previous 4; ct: the current financial year plus the previous 1;
 // excise: the current month plus the previous 3, not before the excise registration. Newest first.
 
-type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string };
+type ChecklistItem = { item: string; confirmed_by?: string; confirmed_at?: string; note?: string;
+                       reason?: true };  // an item a check adds: confirmed with the reason as its note
 type AiFinding = { severity: "info" | "warning" | "error"; title: string; detail: string };
 
 type VatBox = { box: "1a"|"1b"|"1c"|"1d"|"1e"|"1f"|"1g"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"10"|"11"|"12"|"13"|"14";
@@ -1264,7 +1298,8 @@ type VatBox = { box: "1a"|"1b"|"1c"|"1d"|"1e"|"1f"|"1g"|"2"|"3"|"4"|"5"|"6"|"7"|
 type Filing = {
   kind: "vat" | "ct" | "excise"; period_start: string; period_end: string; due_date: string; status: FilingStatus;
   checklist: ChecklistItem[];       // VAT items: sales_complete, purchases_complete, imports_reverse_charge,
-                                    //   adjustments_reviewed, figures_reconciled
+                                    //   adjustments_reviewed, figures_reconciled; while the check
+                                    //   input_tax_cash_over_aggregate is raised also cash_aggregate_reviewed (reason)
                                     // CT items: revenue_complete, expenses_complete, adjustments_reviewed,
                                     //   sbr_decision, financials_ready
                                     // Excise items: movements_complete, zones_reconciled, deductions_evidenced,
@@ -1310,6 +1345,12 @@ type Filing = {
     // on the day a credit note returned the asset), and adjustment: all of them, box 9's computed adjustment.
     // Also present (without exempt supplies) when the period reports a capital assets scheme year.
     recovery?: object;
+    // Bills whose input tax changed on a day of the period after their tax point (unpaid six months after the due
+    // date, a supplier's write-off notice, paid later, the cash limit), in box 9's and 10's adjustment columns, and the
+    // input tax the cash limit took from the period's purchases (TAX-FILING.md "Unpaid bills and cash payments").
+    // Present only when there is one.
+    input_vat?: { box9: string; box10: string; cash_blocked_vat: string;
+                  changes: { expense_id: string; date: string; reason: string; box9: string; box10: string }[] };
   };
   ct?: {
     revenue: string; expenses: string; non_recoverable_vat: string; accounting_profit: string;
@@ -1344,9 +1385,9 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 | GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`) |
 | PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9, 10 (any sign), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today); on another kind `corrections`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `prefilled`, `box7` |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
-| POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item |
+| POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item; an item with `reason` needs the note (`422 note: required`) |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
-| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure` or `correction_no_tax_difference` is raised. Audited `filing.approved` in the same transaction |
+| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure` or `correction_no_tax_difference` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`) |

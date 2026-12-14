@@ -653,7 +653,8 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
     if kept.iter().map(|p| p.amount).sum::<rust_decimal::Decimal>() > d.gross() {
         return Err(AppError::field("payments", "invalid"));
     }
-    d.payments = Some(kept);
+    // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
+    (d.payments, d.bad_debt_notice) = (Some(kept), None);
     d.plan_as_bill(crate::invoices::today());
     d.normalize();
     let date = d.validate()?;

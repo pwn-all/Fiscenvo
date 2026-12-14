@@ -419,6 +419,25 @@ struct Inputs {
     /// The return's period and the VAT calendar, for the return a correction belongs in.
     period: Period,
     calendar: Option<Settings>,
+    /// VAT returns: every purchase in the books up to the period's end (not brought over at a cut-over), for the
+    /// changes of input tax dated in the period and the cash limits over 12 months (`vat_inputs`).
+    history: Vec<StoredExpense>,
+    /// VAT returns: what says a purchase came as an e-invoice (`einvoice_sources`).
+    einvoicing: Option<Box<EinvoiceSources>>,
+    /// Older purchases `history` could not read.
+    unreadable: Vec<Uuid>,
+}
+
+/// What the check `expense_without_einvoice` reads (Decree-Law Art. 55(1)(c), 65(5)).
+struct EinvoiceSources {
+    /// The company's go-live on the e-invoicing system (`einvoicing_golive`).
+    golive: Date,
+    /// Purchases a received e-invoice was converted into (`inbound_invoices.expense_id`) or a self-billed invoice
+    /// booked.
+    linked: std::collections::HashSet<Uuid>,
+    /// By supplier TRN, the day it is on the system: its profile's `einvoicing_since` (`true`), else the date of the
+    /// first purchase converted from one of its e-invoices (`false`: known from then on, not before).
+    since: std::collections::HashMap<String, (Date, bool)>,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
@@ -457,7 +476,35 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         income_journals: Vec::new(),
         period: *p,
         calendar: None,
+        history: Vec::new(),
+        einvoicing: None,
+        unreadable: Vec::new(),
     })
+}
+
+/// The e-invoicing facts of `history`'s purchases (`EinvoiceSources`).
+async fn einvoice_sources(st: &AppState, ctx: &CompanyCtx, history: &[StoredExpense]) -> AppResult<EinvoiceSources> {
+    let mut linked: std::collections::HashSet<Uuid> =
+        sqlx::query_scalar("SELECT expense_id FROM inbound_invoices WHERE company_id = $1 AND expense_id IS NOT NULL")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?
+            .into_iter()
+            .collect();
+    linked.extend(invoices::self_billed_expenses(st, ctx).await?);
+    let mut since: std::collections::HashMap<String, (Date, bool)> = std::collections::HashMap::new();
+    for e in history.iter().filter(|e| linked.contains(&e.id)) {
+        if let (Some(trn), Some(d)) = (e.data.supplier_trn.clone(), v::parse_date(&e.data.date)) {
+            let first = since.entry(trn).or_insert((d, false));
+            first.0 = first.0.min(d);
+        }
+    }
+    for s in crate::suppliers::load_all(st, ctx).await? {
+        if let (Some(trn), Some(d)) = (s.data.trn, s.data.einvoicing_since.as_deref().and_then(v::parse_date)) {
+            since.insert(trn, (d, true));
+        }
+    }
+    Ok(EinvoiceSources { golive: einvoicing_golive(st, ctx).await?, linked, since })
 }
 
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
@@ -466,6 +513,13 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
+    // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
+    // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
+    // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
+    // still open and the last 13 months when companies keep years of purchases.
+    let (history, unreadable) = expenses::load_readable(st, ctx, p.end).await?;
+    (inp.history, inp.unreadable) = (history.into_iter().filter(|e| e.imported.is_none()).collect(), unreadable);
+    inp.einvoicing = Some(Box::new(einvoice_sources(st, ctx, &inp.history).await?));
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     inp.late = claimed_late(&cal, &inp.expenses, p);
     inp.calendar = Some(cal.clone());
@@ -635,6 +689,17 @@ fn vat_figures(
         add("9", net9, vat9);
         add("10", net10, vat10);
     }
+    // Input tax of bills that changed after their tax point, on a day of this period (`input_vat_changes`): box 9's and
+    // box 10's adjustment columns (FTA VAT Returns User Guide, box 9: unpaid six months after the due date, recovered
+    // again when paid).
+    let in_period = |d: Date| inp.period.start <= d && d <= inp.period.end;
+    let mut changes: Vec<(&StoredExpense, expenses::InputVatChange)> = inp
+        .history
+        .iter()
+        .flat_map(|e| e.input_vat_changes().into_iter().filter(|c| in_period(c.date)).map(move |c| (e, c)))
+        .collect();
+    changes.sort_by_key(|(e, c)| (c.date, e.id));
+    let (auto9, auto10) = changes.iter().fold((zero(), zero()), |(a, b), (_, c)| (a + c.box9, b + c.box10));
     // Income booked straight from a bank line, by its treatment (docs/TAX-FILING.md "Income outside invoices").
     for i in &inp.income {
         match i.treatment.as_str() {
@@ -683,9 +748,9 @@ fn vat_figures(
     // The partial exemption wash-up and actual-use adjustments and the capital assets scheme go in box 9's adjustment
     // column (Executive Regulation Art. 55(9)-(11), 58(15)-(16); VATGIT1; FTA "VAT User Guide | Returns" (2021), box 9).
     let wash_up = inp.recovery.as_ref().map_or_else(zero, |r| r.adjustment);
-    push("9", Some(in9.0), Some(in9.1), Some(a("9") + wash_up));
-    push("10", Some(in10.0), Some(in10.1), Some(a("10")));
-    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + a("10"));
+    push("9", Some(in9.0), Some(in9.1), Some(a("9") + wash_up + auto9));
+    push("10", Some(in10.0), Some(in10.1), Some(a("10") + auto10));
+    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + auto9 + a("10") + auto10);
     push("11", Some(in_amount), Some(in_vat), Some(in_adj));
     let due = out_vat + out_adj;
     let recoverable = in_vat + in_adj;
@@ -758,6 +823,56 @@ fn vat_figures(
         }),
     );
     check(&mut checks, "input_tax_recovered_late", "warning", inp.late.iter().map(Uuid::to_string).collect());
+    check(&mut checks, "expense_unreadable", "error", inp.unreadable.iter().map(Uuid::to_string).collect());
+    let adjusted: std::collections::BTreeSet<Uuid> = changes.iter().map(|(e, _)| e.id).collect();
+    check(&mut checks, "input_tax_adjusted", "info", adjusted.iter().map(Uuid::to_string).collect());
+    // Cash payments (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-4; docs/TAX-FILING.md "Cash payments").
+    let of = |f: &dyn Fn(&StoredExpense) -> bool| -> Vec<String> {
+        inp.expenses.iter().filter(|e| f(e)).map(|e| e.id.to_string()).collect()
+    };
+    check(&mut checks, "input_tax_cash_over_limit", "error", of(&|e| !e.data.cash_blocked_vat().is_zero()));
+    let named = |ids: Vec<Uuid>| ids.iter().map(Uuid::to_string).collect();
+    check(
+        &mut checks,
+        "input_tax_cash_over_aggregate",
+        "error",
+        named(expenses::cash_over_year(&inp.history, &inp.expenses)),
+    );
+    check(&mut checks, "cash_part_paid", "warning", of(&|e| e.data.cash_part_paid()));
+    check(&mut checks, "cash_split_suspected", "warning", named(expenses::cash_split(&inp.history, &inp.expenses)));
+    // Evidence of input tax (Decree-Law Art. 55(1)): a tax invoice on file, in e-invoice form once the supplier and the
+    // company are on the e-invoicing system (Art. 55(1)(c), 65(5)), and for the reverse charge and imports the documents
+    // that replaced the self-invoice from 1 January 2026 (Art. 48(1) as replaced by Decree-Law 16/2025).
+    let linked = |e: &StoredExpense| inp.einvoicing.as_ref().is_some_and(|s| s.linked.contains(&e.id));
+    let claimed = |d: &expenses::ExpenseData| !d.claimable_vat_aed().is_zero() && d.attribution != "exempt";
+    let standard = |e: &StoredExpense| !e.data.credit_note && e.data.parts().iter().any(|d| std_line(d) && claimed(d));
+    check(
+        &mut checks,
+        "expense_without_tax_invoice",
+        "warning",
+        of(&|e| standard(e) && e.attachment_type.is_none() && !linked(e)),
+    );
+    let rc_from = Date::from_calendar_date(2026, Month::January, 1).expect("valid");
+    check(
+        &mut checks,
+        "expense_reverse_charge_undocumented",
+        "warning",
+        of(&|e| {
+            !e.data.credit_note
+                && v::parse_date(&e.data.date).is_some_and(|d| d >= rc_from)
+                && e.data.parts().iter().any(|d| {
+                    let import = d.treatment == "import_goods";
+                    (import || d.treatment == "reverse_charge")
+                        && claimed(d)
+                        && (e.attachment_type.is_none() || (import && d.permit_no.is_none()))
+                })
+        }),
+    );
+    if let Some(s) = &inp.einvoicing {
+        let (warning, info) = einvoice_missing(s, &inp.expenses, &|e| standard(e) && !linked(e));
+        let severity = if warning.is_empty() { "info" } else { "warning" };
+        check(&mut checks, "expense_without_einvoice", severity, warning.into_iter().chain(info).collect());
+    }
     check(
         &mut checks,
         "customer_missing_trn",
@@ -825,6 +940,17 @@ fn vat_figures(
     if let Some(r) = &inp.recovery {
         figures["recovery"] = json!(r);
     }
+    // Only when there is something: figures approved before would otherwise read as changed since approval. No names:
+    // the AI review gets the figures.
+    let cash_blocked: Decimal = inp.expenses.iter().map(|e| e.data.cash_blocked_vat()).sum();
+    if !changes.is_empty() || !cash_blocked.is_zero() {
+        let rows: Vec<Value> = changes
+            .iter()
+            .map(|(e, c)| json!({ "expense_id": e.id, "date": c.date.to_string(), "reason": c.reason, "box9": c.box9, "box10": c.box10 }))
+            .collect();
+        figures["input_vat"] =
+            json!({ "box9": auto9, "box10": auto10, "changes": rows, "cash_blocked_vat": cash_blocked });
+    }
     // Box 6 shows customs' figure: the imports recorded here, and box 7 as the difference, for the user to accept.
     if let Some((amount6, vat6)) = prefilled("6") {
         let recorded = get("6");
@@ -835,6 +961,38 @@ fn vat_figures(
         figures["import_adjustment"] = json!({ "reference": x.reference, "note": x.note });
     }
     (figures, checks)
+}
+
+/// Purchases typed in although their supplier's tax invoice was due as an e-invoice (`expense_without_einvoice`, as
+/// `(warning, information)` refs): domestic, from a supplier with a TRN, dated from the company's go-live. A warning
+/// from the supplier's day on the system (its profile's `einvoicing_since`, before which none is listed, or the first
+/// of its e-invoices converted here) and from 1 July 2027, when every business is on it (MD 244/2025 as amended by MD
+/// 66/2026); information from 1 January 2027 while the supplier's phase is unknown. The exclusions of MD 243/2025 Art.
+/// 4 (as replaced by MD 197/2026) carry no UAE VAT (exempt, zero-rated or outside the scope), so `typed` never takes
+/// them; a profile date later than everyone's silences a supplier the Minister excludes.
+fn einvoice_missing(
+    s: &EinvoiceSources,
+    expenses: &[StoredExpense],
+    typed: &dyn Fn(&StoredExpense) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let first = |m| Date::from_calendar_date(2027, m, 1).expect("valid");
+    let (everyone, earliest) = (first(Month::July), first(Month::January));
+    let (mut warning, mut info) = (Vec::new(), Vec::new());
+    for e in expenses.iter().filter(|e| e.data.supplier_country == "AE" && typed(e)) {
+        let (Some(trn), Some(date)) = (e.data.supplier_trn.as_ref(), v::parse_date(&e.data.date)) else { continue };
+        if date < s.golive {
+            continue;
+        }
+        let warn = match s.since.get(trn) {
+            Some((since, true)) if date < *since => continue,
+            Some((since, from_profile)) if *from_profile || date >= *since => true,
+            _ if date >= everyone => true,
+            _ if date >= earliest => false,
+            _ => continue,
+        };
+        if warn { &mut warning } else { &mut info }.push(e.id.to_string());
+    }
+    (warning, info)
 }
 
 /// Where the law sends the corrections of each earlier return (Executive Regulation of the Tax Procedures Law, Cabinet
@@ -894,10 +1052,14 @@ fn box_value(figures: &Value, b: &str, column: &str) -> Decimal {
     row.and_then(|x| x[column].as_str()).and_then(|x| x.parse().ok()).unwrap_or_default()
 }
 
-/// What a return's figures add to boxes 12 and 13 that books nothing: adjustment columns (not the partial exemption
-/// adjustments, which post), boxes 2 and 7, box 6 as customs prefilled it, and corrections of earlier returns.
-pub(crate) fn entered(figures: &Value, corrections: &[Correction]) -> (Decimal, Decimal) {
+/// What a return's figures add to boxes 12 and 13 that books nothing on `basis`: adjustment columns (not the partial
+/// exemption adjustments, which post, nor on the accrual basis the input tax changes of bills, `ledger::
+/// input_vat_postings`), boxes 2 and 7, box 6 as customs prefilled it, and corrections of earlier returns.
+pub(crate) fn entered(figures: &Value, corrections: &[Correction], basis: ledger::Basis) -> (Decimal, Decimal) {
     let num = |v: &Value| v.as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+    let bills = &figures["input_vat"];
+    let booked =
+        if basis == ledger::Basis::Accrual { num(&bills["box9"]) + num(&bills["box10"]) } else { Decimal::ZERO };
     let customs =
         figures["recorded_6"].is_object().then(|| box_value(figures, "6", "vat") - num(&figures["recorded_6"]["vat"]));
     let (oa, ia) = corrections.iter().fold((Decimal::ZERO, Decimal::ZERO), |(o, i), c| {
@@ -908,7 +1070,7 @@ pub(crate) fn entered(figures: &Value, corrections: &[Correction]) -> (Decimal, 
         + box_value(figures, "7", "vat")
         + customs.unwrap_or_default()
         + oa;
-    let input = box_value(figures, "11", "adjustment") - num(&figures["recovery"]["adjustment"]) + ia;
+    let input = box_value(figures, "11", "adjustment") - num(&figures["recovery"]["adjustment"]) - booked + ia;
     (output, input)
 }
 
@@ -932,15 +1094,20 @@ pub(crate) fn vat_accounts(
         (-sum(ledger::acct::VAT_OUTPUT), sum(ledger::acct::VAT_INPUT))
     };
     let (mut held, mut timing) = ((Decimal::ZERO, Decimal::ZERO), (Decimal::ZERO, Decimal::ZERO));
+    // A bill's input VAT changes belong to the return of their own day, as the period's own entries do.
+    let document = |p: &ledger::Posting| p.source_id.is_some() && p.source != ledger::INPUT_VAT;
     for p in books.iter().filter(|p| p.source != "bank" && start <= p.date && p.date <= end) {
         let (output, input) = vat(p);
         held = (held.0 + output, held.1 + input);
         // A document's entries here are replaced below by all its VAT; entries of no document are the period's own.
-        if p.source_id.is_some() {
+        if document(p) {
             timing = (timing.0 - output, timing.1 - input);
         }
     }
-    for p in accrual.iter().filter(|p| p.source != "bank" && p.source_id.is_some_and(|id| in_return.contains(&id))) {
+    for p in accrual
+        .iter()
+        .filter(|p| p.source != "bank" && document(p) && p.source_id.is_some_and(|id| in_return.contains(&id)))
+    {
         let (output, input) = vat(p);
         timing = (timing.0 + output, timing.1 + input);
     }
@@ -964,7 +1131,7 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
     let (accrual, held) = (books.postings(ledger::Basis::Accrual), books.postings(basis));
     let ids = inp.invoices.iter().map(|s| s.id).chain(inp.expenses.iter().map(|e| e.id)).collect();
     let period = (f.period.start, f.period.end);
-    let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered(shown, &f.data.corrections));
+    let mut out = vat_accounts((&accrual, &held), period, &ids, shown, entered(shown, &f.data.corrections, basis));
     out["basis"] = json!(basis);
     Ok(out)
 }
@@ -1494,6 +1661,17 @@ fn checklist_items(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// VAT checks that block approval until the adviser's decision is confirmed with a reason (the checklist item beside
+/// each): the cash supplies of 12 months above AED 1,000,000, where the decision says neither how the months are counted
+/// nor which supplies lose recovery (MD 256/2026 Art. 3(2); docs/TAX-FILING.md "Cash payments").
+const REVIEWED_CHECKS: [(&str, &str); 1] = [("input_tax_cash_over_aggregate", "cash_aggregate_reviewed")];
+
+/// The checklist items `checks` add to a return of `kind` (`REVIEWED_CHECKS`).
+fn review_items(kind: &str, checks: &[Check]) -> Vec<&'static str> {
+    let raised = |code: &str| kind == "vat" && checks.iter().any(|c| c.code == code);
+    REVIEWED_CHECKS.iter().filter(|(code, _)| raised(code)).map(|(_, item)| *item).collect()
+}
+
 /// Approved figures as this version writes them, to compare with live ones: CT snapshots approved before
 /// 2026-12 hold loss dates as `[year, day of year]`. The stored snapshot itself is never rewritten.
 fn current_form(figures: &Value) -> Value {
@@ -1519,11 +1697,19 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         }),
         _ => Value::Null,
     };
+    let reviews = review_items(&f.kind, &checks);
     let checklist: Vec<Value> = checklist_items(&f.kind)
         .iter()
-        .map(|item| match f.data.checklist.iter().find(|c| c.item == *item) {
-            Some(c) => json!({ "item": item, "confirmed_by": c.name, "confirmed_at": c.at, "note": c.note }),
-            None => json!({ "item": item }),
+        .chain(&reviews)
+        .map(|item| {
+            let mut out = match f.data.checklist.iter().find(|c| c.item == *item) {
+                Some(c) => json!({ "item": item, "confirmed_by": c.name, "confirmed_at": c.at, "note": c.note }),
+                None => json!({ "item": item }),
+            };
+            if reviews.contains(item) {
+                out["reason"] = json!(true); // confirmed with the reason as its note
+            }
+            out
         })
         .collect();
     Ok(json!({
@@ -2257,11 +2443,15 @@ async fn confirm(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
-    if !checklist_items(&kind).contains(&req.item.as_str()) {
+    let review = kind == "vat" && REVIEWED_CHECKS.iter().any(|(_, item)| *item == req.item);
+    if !checklist_items(&kind).contains(&req.item.as_str()) && !review {
         return Err(AppError::field("item", "invalid"));
     }
     let mut e = Errors::default();
     e.opt_text("note", &req.note, 500);
+    if review && req.confirmed.unwrap_or(true) && req.note.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        e.add("note", "required"); // the adviser's decision, kept with the return
+    }
     e.finish()?;
     f.data.checklist.retain(|c| c.item != req.item);
     if req.confirmed.unwrap_or(true) {
@@ -2298,6 +2488,11 @@ pub async fn approve(
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
     let (live, checks, _) = figures(&st, &ctx, &f).await?;
+    let unreviewed: Vec<&str> =
+        review_items(&kind, &checks).into_iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == *i)).collect();
+    if !unreviewed.is_empty() {
+        return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {unreviewed:?}")));
+    }
     if let Some(c) = checks.iter().find(|c| DISCLOSURE_CHECKS.contains(&c.code.as_str())) {
         return Err(AppError::conflict(
             "voluntary_disclosure_required",
