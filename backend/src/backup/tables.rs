@@ -16,6 +16,7 @@ use crate::registry;
 pub const EXPORTED: &[(&str, &str)] = &[
     ("customers", "customers"),
     ("invoices", "sales"),
+    ("einvoice_archive", "sales"),
     ("quotes", "sales"),
     ("sales_orders", "sales"),
     ("delivery_notes", "sales"),

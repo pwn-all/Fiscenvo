@@ -366,8 +366,21 @@ const SETTINGS: &[&str] =
 /// document to a customer or supplier, `paid` books a payroll run as paid.
 // `override`: letting goods out without their digital tax stamps (excise) is a person's exceptional decision.
 // `refunds`: money back to a card through its payment provider; `resolve`: closing such a refund by hand.
-const CRITICAL_VERBS: &[&str] =
-    &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override", "refunds", "resolve"];
+// `correct` hands a corrected e-invoice to the provider; `reissue` issues a credit note (docs/E-INVOICING.md).
+const CRITICAL_VERBS: &[&str] = &[
+    "issue",
+    "submit",
+    "email",
+    "approve",
+    "reopen",
+    "mark-filed",
+    "paid",
+    "override",
+    "refunds",
+    "resolve",
+    "correct",
+    "reissue",
+];
 
 fn insufficient(scope: Scope) -> AppError {
     AppError::new(

@@ -53,9 +53,11 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
     .fetch_one(&st.db)
     .await?;
     let pay = crate::payments::load_settings(st, ctx).await?;
+    // A provider's live service only: the sandbox and test services transmit nothing (asp::environment).
+    let asp = load_asp(st, ctx).await?;
     let on = [
         ("email", r.get("email")),
-        ("einvoicing", load_asp(st, ctx).await?.provider != "none"),
+        ("einvoicing", asp.provider != "none" && crate::asp::environment(&asp) == "live"),
         ("ai", r.get("ai")),
         ("payments", (pay.provider == "stripe" && pay.secret_key.is_some()) || r.get::<bool, _>("pay_plugin")),
         ("phone", r.get("phone")),

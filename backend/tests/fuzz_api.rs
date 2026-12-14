@@ -1,5 +1,6 @@
 //! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
-//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports and supplier e-invoices.
+//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices and bulk
+//! e-invoice submission.
 //! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
 //! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
 //! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
@@ -198,6 +199,15 @@ async fn fuzz_api_imports() {
                            "tourist_refund_scheme": true });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    // An issued invoice for bulk e-invoice submission (the sandbox provider: nothing leaves).
+    let buyer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].as_str().unwrap().to_string();
+    let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
     let targets: Vec<(&str, String, Value)> = vec![
         ("scan pages", format!("{base}/documents"), json!({ "filename": "scan.jpg", "pages": [png, png] })),
         (
@@ -227,6 +237,7 @@ async fn fuzz_api_imports() {
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
+        ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
     ];
     let puts: Vec<(&str, String, Value)> = vec![
         (

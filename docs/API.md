@@ -23,7 +23,7 @@ Each module documents its own endpoints and behaviour:
 | Files: folders with access and retention, versions, links to records, search, shares, signature and document requests (`/files`, `/files/folders`, `/files/links`, `/files/requests`, `/files/attachments`; public `/api/file-links/:id`) | [FILES.md](FILES.md#api) |
 | Exchange rates: the Central Bank of the UAE's rate for VAT, the company's provider for the rest | [FX-RATES.md](FX-RATES.md) ([endpoints](#exchange-rates): `GET /fx`, `GET/PUT /fx-settings`, `POST /fx-settings/test`) |
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
-| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), attendance reminders and requests, employee documents expiring or to approve (`hr_documents`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
+| Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), e-invoices refused or queued (`einvoices: { refused, queued }`), attendance reminders and requests, employee documents expiring or to approve (`hr_documents`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
 | Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
 | Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
@@ -51,7 +51,8 @@ Each module documents its own endpoints and behaviour:
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
-reminders and bank rules, customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
+reminders and bank rules, e-invoices queued while the provider did not answer and those it has not finished with
+(`einvoices: {submitted, checked, failed}`, [E-INVOICING.md](E-INVOICING.md#transmission)), customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
 portals (`supplier_portal: {answers, invoices, refreshed}`: answers written into orders, invoices moved into the
 purchases inbox, [SUPPLIERS.md](SUPPLIERS.md)), uploads and signatures that arrived through file links and reminders
 of requested documents (`files: {absorbed, reminded}`, [FILES.md](FILES.md)), automation rules (`rules: {ran, failed,
@@ -565,8 +566,9 @@ type Invoice = {
   expense_id?: string;            // self-billed: the expense (a supplier credit note for 261) it was booked as on issue
   payments: Payment[];
   totals: Totals;
-  einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
-              asp_ref?: string; message?: string; updated_at?: string };
+  einvoice: EInvoice;             // its transmission (E-INVOICING.md "Transmission"), below
+  replaces?: string;              // credit and re-issue: the invoice this draft replaces,
+  reissued_as?: string;           // and on that invoice its replacement
   b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN or Peppol endpoint, not a
                                   // deemed supply): a simplified tax invoice, never an e-invoice (E-INVOICING.md
                                   // "Sales to consumers"); frozen on issue, on a draft what issuing would make it
@@ -575,9 +577,23 @@ type Invoice = {
 };
 
 type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" | "number" |
-  "issue_date" | "due_date" | "currency" | "customer_id"> & { customer_name: string; total: string; due: string;
-  total_aed: string; einvoice_status: string; overdue: boolean; debit_note: boolean;
+  "issue_date" | "due_date" | "currency" | "customer_id" | "b2c" | "imported_cutover"> & { customer_name: string;
+  total: string; due: string; total_aed: string; einvoice_status: string; einvoice_env: "live" | "test" | "sandbox";
+  overdue: boolean; debit_note: boolean;
   credit_note: boolean };        // a credit note, sales or (kind self_billed) self-billed
+
+type EInvoice = {
+  status: "not_sent" | "queued" | "submitted" | "accepted" | "rejected" | "failed"; // queued: the provider did not
+                                  // answer; the automation run sends it again
+  asp_ref?: string; message?: string; updated_at?: string; // the provider's reference and words, the last change
+  provider?: string; env: "live" | "test" | "sandbox"; // where it went: only "live" counts as transmitted
+  exchange?: { status: "pending" | "delivered" | "accepted" | "rejected" | "not_required"; at?: string }; // to the buyer
+  reporting?: { status: "pending" | "reported" | "failed" | "not_required"; reference?: string; at?: string }; // to the FTA
+                                  // (absent: the provider has not said)
+  sent_at?: string; accepted_at?: string; // first taken by the provider; first accepted on the buyer's side
+  attempts?: { at: string; outcome: string; message?: string }[]; // the latest 20 hand-overs; outcome "error": no answer
+  next_at?: string | null;        // when the automation run sends it again (queued) or checks on it
+};
 ```
 
 Credit-note reasons (Art. 61(1) of the VAT Decree-Law): `A` supply cancelled, `B` tax treatment
@@ -606,10 +622,14 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`) |
 | POST | `/api/companies/:cid/invoices/:id/apply-credit` | `{invoice_id?, amount?, date?}` | `Invoice` (the credit note): applies credit left to an issued invoice of the same customer, currency and exchange rate, no money moves (`409 exchange_rate_mismatch` for another rate: record a refund and a payment instead). Defaults: the corrected invoice, the most both allow, today. `422 date: before_cutover` when either document was brought over at a migration cut-over on or after `date` |
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
-| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only); `409 not_einvoice` for a B2C document |
+| GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only): the exact XML handed to the provider when it was sent live, else generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`) |
-| POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (polls the ASP for status) |
+| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends the XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), `409 einvoice_busy` while another hand-over of it runs. `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
+| POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider or environment than the one set up now |
+| POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit`; after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
+| GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML (`…/xml` serves what was sent) |
+| POST | `/api/companies/:cid/invoices/:id/einvoice/correct` | `{lines?, purchase_order?, buyer_reference?, payment_means?}` | `Invoice`: corrects an e-invoice the provider refused before the buyer or the FTA had it (status `rejected`, or `failed` and never accepted, delivered or reported) and sends it again: the seller's, buyer's and principal's details are taken again from their records, under the same number, dates and amounts and a new UUID. `lines` are the document's lines with only `name`, `item_type`, `hs_code` and `gtin` changed (`422 lines.N.<field>: as_issued` otherwise); `409 not_correctable`; `422` with PINT AE problems as on issue. Accountant+; tokens need `full` |
+| POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`), linked back (`reissued_as`). `409 conflict` once re-issued or for a credit note. Accountant+; tokens need `full` |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
@@ -712,8 +732,8 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key}` |
-| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?}` | same as GET |
+| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key, auto_submit, environment}` |
+| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?, auto_submit?}` | same as GET |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
 
 `provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents), `"http"`
@@ -721,6 +741,9 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 Network), whose account details go in `endpoint_url`/`account`/`api_key` as `docs/E-INVOICING.md` "Connecting an
 ASP" describes. `api_key` is write-only; omit it to keep the stored key, which is
 kept only while `endpoint_url` stays the same (a new URL needs the key again, so it is never sent to another host).
+`auto_submit` hands every e-invoice to the provider as it is issued (never a consumer's simplified tax invoice);
+`environment` is where documents go: `live`, `test` (A-Cube's or Flick's sandbox host) or `sandbox` (the
+simulator). Only `live` makes a document sent and the onboarding step done ([E-INVOICING.md](E-INVOICING.md#transmission)).
 
 ## Exchange rates
 
@@ -1255,9 +1278,11 @@ type Filing = {
 ```
 
 Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks)): `drafts_in_period`,
-`expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`, `customer_missing_trn`, `einvoice_not_sent`,
-`domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`, `bank_income`,
-`expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
+`expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`, `employee_benefit_input_claimed`,
+`input_tax_recovered_late`, `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
+through a live provider), `einvoice_not_reported` (sent, but the provider has not confirmed the FTA's receipt of their
+tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
+`bank_income`, `expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
 `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
 `correction_later_than_required`; excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`.

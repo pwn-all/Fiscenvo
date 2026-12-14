@@ -12,6 +12,8 @@ mod agency;
 mod backup;
 #[path = "scenarios/concurrency.rs"]
 mod concurrency;
+#[path = "scenarios/einvoicing.rs"]
+mod einvoicing;
 #[path = "scenarios/hr.rs"]
 mod hr;
 #[path = "scenarios/payables.rs"]

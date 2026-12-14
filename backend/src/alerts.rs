@@ -224,6 +224,12 @@ pub const ALERTS: &[Alert] = &[
         "مُنحت إضافة صلاحيات جديدة. تحقّق منها في الإعدادات ← الإضافات.",
     ),
     alert(
+        "einvoice.rejected",
+        To::Admins,
+        "The e-invoicing provider refused an e-invoice, or its transmission or reporting failed. In Invoices, filter on refused e-invoices, then correct and resubmit them.",
+        "رفض مزود خدمة الفواتير الإلكترونية إحدى الفواتير الإلكترونية، أو فشل إرسالها أو الإبلاغ عنها. في قسم «الفواتير»، قم بتصفية الفواتير الإلكترونية المرفوضة، ثم قم بتصحيحها وإعادة إرسالها.",
+    ),
+    alert(
         "company.recovery_key_replaced",
         To::Admins,
         "The company recovery key was replaced.",

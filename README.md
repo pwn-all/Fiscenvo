@@ -112,6 +112,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
   public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
   with idempotent retries.
+- **Transmission on record**: e-invoices are sent as they are issued, queued and sent again while the provider
+  does not answer, and checked until they are delivered to the buyer and reported to the FTA (two separate
+  tracks); refused ones are corrected under their number, accepted ones are cancelled by a credit note and
+  re-issued in one step, and the exact XML sent is kept with the provider's answers
+  ([details](docs/E-INVOICING.md#transmission)).
 - **Sales to consumers (B2C)**, outside e-invoicing: simplified tax invoices that are numbered and counted in
   the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).
 - **Profit margin scheme, disclosed agent billing and self-billing**: VAT on the margin of second-hand goods

@@ -773,22 +773,27 @@ fn vat_figures(
             .collect(),
     );
     let mandate = Date::from_calendar_date(2027, Month::January, 1).expect("valid");
+    // B2C documents are not e-invoices (pint_ae::consumer).
+    let einvoices = || inp.invoices.iter().filter(|s| tax_date(s).is_some_and(|d| d >= mandate) && !s.doc.b2c);
     check(
         &mut checks,
         "einvoice_not_sent",
         "info",
-        inp.invoices
-            .iter()
-            .filter(|s| {
-                // "Submitted" without a provider reference never reached the provider (an unreadable reply).
-                let sent = s.doc.einvoice.status == "accepted"
-                    || (s.doc.einvoice.status == "submitted"
-                        && s.doc.einvoice.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty()));
-                // B2C documents are not e-invoices (pint_ae::consumer).
-                tax_date(s).is_some_and(|d| d >= mandate) && !sent && !s.doc.b2c
-            })
-            .map(|s| s.id.to_string())
-            .collect(),
+        // Sent through a provider's live service: a sandbox or test transmission reaches neither the buyer nor the
+        // FTA (EInvoiceState::sent, MD 243/2025 Art. 6(5), (7)).
+        einvoices().filter(|s| !s.doc.einvoice.sent()).map(|s| s.id.to_string()).collect(),
+    );
+    // Sent, but the provider has not confirmed that the FTA has its tax data: the person must make sure it does (MoF
+    // E-invoicing Guidelines App. 3 §15.3, MD 243/2025 Art. 6(6)). A provider that never says is listed too.
+    let unreported = |s: &&Stored| {
+        let r = s.doc.einvoice.reporting.as_ref().map(|r| r.status.as_str());
+        s.doc.einvoice.sent() && !matches!(r, Some("reported" | "not_required"))
+    };
+    check(
+        &mut checks,
+        "einvoice_not_reported",
+        "info",
+        einvoices().filter(unreported).map(|s| s.id.to_string()).collect(),
     );
     if !rc_sales.is_zero() {
         check(&mut checks, "domestic_reverse_charge_sales", "info", vec![rc_sales.to_string()]);

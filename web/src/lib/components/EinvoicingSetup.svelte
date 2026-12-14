@@ -17,7 +17,7 @@
 
 	let { cid, ondone }: { cid: string; ondone?: () => void } = $props();
 	let einv = $state<EinvoicingSettings | null>(null);
-	let form = $state({ provider: 'none' as EinvoicingSettings['provider'], endpoint: '', env: ACUBE.production, account: '', apiKey: '' });
+	let form = $state({ provider: 'none' as EinvoicingSettings['provider'], endpoint: '', env: ACUBE.production, account: '', apiKey: '', auto: false });
 	let errs = $state<Record<string, string>>({});
 	let busy = $state<'' | 'save' | 'test'>('');
 
@@ -29,7 +29,8 @@
 			endpoint: acube ? '' : (s.endpoint_url ?? ''),
 			env: acube && s.endpoint_url ? s.endpoint_url : ACUBE.production,
 			account: s.account ?? '',
-			apiKey: ''
+			apiKey: '',
+			auto: !!s.auto_submit
 		};
 		errs = {};
 	}
@@ -61,7 +62,8 @@
 		if (Object.keys(v).length) return;
 		busy = 'save';
 		try {
-			fill(await put<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`, { provider: form.provider, endpoint_url: endpointUrl, account, api_key: form.apiKey || undefined }));
+			const body = { provider: form.provider, endpoint_url: endpointUrl, account, api_key: form.apiKey || undefined, auto_submit: form.auto && form.provider !== 'none' };
+			fill(await put<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`, body));
 			toast(t('einv.saved'));
 			ondone?.();
 		} catch (err) {
@@ -161,6 +163,16 @@
 			{#if native}
 				<p class="small"><a href={DOCS[form.provider as 'acube' | 'flick']} target="_blank" rel="noopener noreferrer">{t('asp.docs')}</a></p>
 			{/if}
+			{#if form.provider === 'sandbox'}<div class="alert warn" role="status">{t('asp.not_live')}</div>{/if}
+			{#if form.provider !== 'none'}
+				<label class="check auto">
+					<input type="checkbox" bind:checked={form.auto} disabled={!isAdmin()} aria-describedby="einv-auto-hint" />
+					<span class="stack tight">
+						<span>{t('asp.auto_submit')}</span>
+						<span id="einv-auto-hint" class="small muted">{t('asp.auto_submit_hint')}</span>
+					</span>
+				</label>
+			{/if}
 			{#if isAdmin()}
 				<div class="row between actions">
 					<span class="row">
@@ -174,6 +186,9 @@
 </section>
 
 <style>
+	.auto {
+		align-items: flex-start;
+	}
 	.actions {
 		padding-block-start: var(--s2);
 		border-block-start: 1px solid var(--border);

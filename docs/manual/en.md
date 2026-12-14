@@ -507,19 +507,34 @@ To connect your ASP (owner or admin):
 
 1. Open **Settings → E-invoicing**.
 2. Choose the provider: none (download the XML and upload it yourself), the built-in sandbox (for
-   training: nothing is sent), A-Cube or Flick Network (accredited ASPs: enter their account details), or the
-   HTTP bridge to your ASP (enter the address and key). Choose **Test connection** after saving.
+   training: nothing is sent, and what it accepts still counts as not sent), A-Cube or Flick Network
+   (accredited ASPs: enter their account details), or the HTTP bridge to your ASP (enter the address and key).
+   Choose **Test connection** after saving.
+3. Tick **Send e-invoices as soon as they are issued** to send each e-invoice the moment it is issued, recurring
+   and point-of-sale invoices included.
 
-To send an issued invoice:
+To send an issued invoice yourself:
 
 1. Open the invoice.
-2. In **E-invoice (PINT AE)**, choose **Send e-invoice**.
-3. Choose **Refresh status** to see the ASP's answer: submitted, accepted, rejected or failed. A
-   rejection shows the ASP's message.
+2. In **E-invoice (PINT AE)**, choose **Send e-invoice**. Several at once: in **Invoices**, choose the filter
+   **E-invoices to send**, then **Send n e-invoices**.
+3. The card shows the provider's answer (submitted, accepted, rejected or failed) and, separately, whether the
+   invoice was **delivered to the buyer** and **reported to the FTA**. The app checks again by itself while the
+   provider is not finished; **Refresh status** asks now. *Unconfirmed* means that two days after sending, the
+   provider has not confirmed that the FTA has the tax data: check with your provider.
 
-You can always choose **Download XML**. Invoices to consumers are not e-invoices: they have no XML and
+If the provider does not answer, the invoice is **queued** and sent again automatically (each attempt is listed
+under **Attempts**); the bell shows how many are waiting. If the provider **refuses** an invoice (the bell and an
+email to owners and admins tell you), fix the customer's or your company's details in their record, then choose
+**Correct and resubmit** on the invoice: the same number, dates and amounts go out again with the corrected
+details (you can also fix each line's item name, type, HS code and GTIN, and the references). If the buyer
+already has the e-invoice, choose **Credit and re-issue** instead: a credit note cancels it and a copy opens as a
+new draft to correct and issue.
+
+The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
+**Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
 are never sent to the ASP, but they are numbered in the same series and counted in the VAT return.
-Details: [E-INVOICING.md](../E-INVOICING.md).
+Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 
 #### Profit margin scheme, disclosed agent and self-billing
 

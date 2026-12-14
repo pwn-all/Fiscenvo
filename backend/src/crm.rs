@@ -1103,6 +1103,9 @@ async fn notifications(
         // Delivery notes are Sales records that show stock locations (their routes need a view of both).
         let deliveries = staff && ctx.reaches(Area::Sales, false) && ctx.reaches(Area::Inventory, false);
         body["to_invoice"] = if deliveries { crate::orders::to_invoice(&st, &ctx).await? } else { json!(null) };
+        // E-invoices the provider refused, and those queued while it did not answer (docs/E-INVOICING.md).
+        let sales = staff && ctx.reaches(Area::Sales, false);
+        body["einvoices"] = if sales { crate::einvoices::bell(&st, &ctx).await? } else { json!(null) };
         // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
         // Documents requested from this member, and their own requests and signatures (files/links.rs).

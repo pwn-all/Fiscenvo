@@ -696,6 +696,9 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("invoices/{id}/payments/".into(), paid["payments"][0]["id"].as_str().unwrap().to_string());
     let share = b.ok("POST", &url(&format!("invoices/{inv}/share")), None).await;
     ids.insert("shares/".into(), id_of(&share));
+    // E-invoices handed over in bulk, through the built-in sandbox (nothing leaves).
+    b.ok("PUT", &url("einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
+    post!("einvoices/submit", json!({ "ids": [inv] }));
     ids.insert("quotes/".into(), id_of(&post!("quotes", invoice.clone())));
     ids.insert(
         "recurring/".into(),
@@ -1450,7 +1453,8 @@ async fn api_token_scopes() {
         tokens.insert(scope, t["token"].as_str().unwrap().to_string());
     }
     let never = ["members", "invitations", "rotate-key", "recovery-key", "tokens", "chats", "backup", "ai/enabled"];
-    let critical = ["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override"];
+    let critical =
+        ["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override", "correct", "reissue"];
     let settings_put =
         ["", "logo", "einvoicing", "tax-settings", "ct-profile", "payment-settings", "filing-provider", "ai"];
     let mut fails = Failures::default();

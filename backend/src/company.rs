@@ -631,11 +631,13 @@ pub struct AspSettings {
     pub api_key: Option<String>,
     /// Who the secret belongs to: A-Cube's login email, Flick's participant id (asp.rs).
     pub account: Option<String>,
+    /// Hand every e-invoice to the provider as soon as it is issued (`einvoices::on_issue`).
+    pub auto_submit: bool,
 }
 
 impl Default for AspSettings {
     fn default() -> Self {
-        Self { provider: "none".into(), endpoint_url: None, api_key: None, account: None }
+        Self { provider: "none".into(), endpoint_url: None, api_key: None, account: None, auto_submit: false }
     }
 }
 
@@ -646,6 +648,7 @@ impl std::fmt::Debug for AspSettings {
             .field("endpoint_url", &self.endpoint_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("account", &self.account)
+            .field("auto_submit", &self.auto_submit)
             .finish()
     }
 }
@@ -657,7 +660,8 @@ pub async fn load_asp(st: &AppState, ctx: &CompanyCtx) -> AppResult<AspSettings>
 }
 
 fn asp_out(s: &AspSettings) -> serde_json::Value {
-    json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "account": s.account, "has_api_key": s.api_key.is_some() })
+    json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "account": s.account, "has_api_key": s.api_key.is_some(),
+            "auto_submit": s.auto_submit, "environment": (s.provider != "none").then(|| asp::environment(s)) })
 }
 
 // ---------------------------------------------------------------------------
@@ -908,6 +912,8 @@ async fn put_asp(
     e.finish()?;
     current.api_key = api_key;
     current.account = account;
+    // Sending on issue needs a provider to send to.
+    current.auto_submit = req.auto_submit && p != "none";
     current.provider = req.provider;
     current.endpoint_url = req.endpoint_url;
     let mut tx = ctx.begin(&st.db).await?;
@@ -917,7 +923,12 @@ async fn put_asp(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "einvoicing.settings_updated", json!({ "provider": current.provider })).await;
+    ctx.audit(
+        &st.db,
+        "einvoicing.settings_updated",
+        json!({ "provider": current.provider, "auto_submit": current.auto_submit }),
+    )
+    .await;
     Ok(Json(asp_out(&current)))
 }
 

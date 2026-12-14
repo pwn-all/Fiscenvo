@@ -349,7 +349,7 @@ Configure in **Settings → E-invoicing** (owner/admin). Credentials are encrypt
 | Provider | Use |
 | -------- | --- |
 | `none` | Default. XML can still be downloaded and uploaded manually to any ASP portal. |
-| `sandbox` | Built-in simulator: marks documents as accepted without transmitting anything. For demos and training. |
+| `sandbox` | Built-in simulator: marks documents as accepted without transmitting anything. For demos and training: what it accepts still counts as not sent ([Transmission](#transmission)). |
 | `acube` | Native adapter for [A-Cube](#a-cube-acube) (accredited ASP). |
 | `flick` | Native adapter for [Flick Network](#flick-network-flick) (accredited ASP). |
 | `http` | Generic bridge protocol below. Implement it in a thin adapter in front of your ASP's API, or ask the ASP to support it. |
@@ -362,11 +362,13 @@ hosts only (unless `ALLOW_INSECURE_ASP`), no redirects, a 30-second timeout, the
 and secrets never in logs or error messages.
 
 Native adapters send the PINT AE XML Fiscenvo generates as is. A provider's answer becomes our state like
-this: a refusal by its XML schema or PINT AE Schematron check → *rejected* with its reasons (fix, then
-submit again); a final failure → *failed*; the buyer's ASP accepting it → *accepted*; anything still in
-progress → *submitted* (use **Refresh**). Errors that say nothing about the document (sign-in refused,
-provider down, an answer lost on the way) change nothing and show `424 asp_error`; submitting again is
-safe, as each adapter says below.
+this: a refusal by its XML schema or PINT AE Schematron check → *rejected* with its reasons ([correct
+it](#correcting-a-refused-e-invoice)); a final failure → *failed*; the buyer's ASP accepting it → *accepted*;
+anything still in progress → *submitted* (the automation run checks again; **Refresh** asks now). Where the
+provider tells them apart, the delivery to the buyer and the reporting to the FTA are kept as well ([Delivery
+and reporting](#delivery-to-the-buyer-and-reporting-to-the-fta)). Errors that say nothing about the document
+(sign-in refused, provider down, an answer lost on the way) show `424 asp_error` and queue the document for
+another attempt; sending again is safe, as each adapter says below.
 
 ### A-Cube (`acube`)
 
@@ -380,15 +382,24 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   that sees only this company limits what the password can reach.
 - **Sign-in**: `POST https://common.api.acubeapi.com/login` with the email, password and environment returns a
   24-hour JWT ([authentication](https://docs.acubeapi.com/documentation/common/authentication)). Fiscenvo
-  signs in on each submit or refresh and keeps no token.
+  keeps it in memory for 23 hours, for the endpoint, account and password it was given for (a changed
+  password signs in again), and signs in again once if A-Cube ends the session early (HTTP 401). Nothing of it
+  is stored.
 - **Submit**: `POST /invoices` (or `/credit-notes` for a credit note) with the XML. A-Cube has no
-  idempotency key, so Fiscenvo first lists the issuer's latest 100 outgoing documents
-  (`GET /invoices?direction=outgoing&tin=…`) and takes the one with the same number instead of sending it
-  twice.
+  idempotency key, so Fiscenvo first looks for the same number among the issuer's outgoing documents
+  (`GET /invoices?direction=outgoing&tin=…&itemsPerPage=100&page=…`) and takes that document instead of sending
+  it twice. A first hand-over reads the latest page; a retry after a hand-over that went unanswered pages on,
+  newest first, until it finds the number, the list ends or a whole page is older than the document (at most 50
+  pages; beyond that it sends nothing and asks you to look in A-Cube). A-Cube documents no order for this list,
+  so only retries depend on it. One the buyer's ASP rejected does not count: a corrected document goes again
+  under the same number.
 - **Status**: `GET /invoices/{uuid}` (then `/credit-notes/{uuid}`). Per A-Cube's
   [lifecycle](https://docs.acubeapi.com/documentation/gov-ae/documents/lifecycle), `accepted` and `rejected`
   (the buyer's ASP's answer) are final; A-Cube retries `sending_failed` and `delivery_failed` itself, so they
-  stay *submitted*. `400`/`422` on submit → *rejected* with the violations.
+  stay *submitted*. `400`/`422` on submit → *rejected* with the violations. Delivery: `delivered`,
+  `accepted`, `rejected` as A-Cube says, anything else pending. Reporting: A-Cube sends no event for tax
+  reporting and keeps it apart from the document's status, so Fiscenvo asks for the Tax Data Document
+  (`GET /invoices/{uuid}/tdd`) until it is there: then *reported*, and the TDD is kept in the [record](#records).
 - **Terms**: A-Cube publishes no API terms that restrict client software; its
   [partner programme](https://www.acubeapi.com/en/partners) and [privacy policy](https://www.iubenda.com/privacy-policy/43171605)
   are public. Pricing for production is by agreement with A-Cube.
@@ -408,7 +419,10 @@ L.L.C. Its UAE API is public
   document instead, so a retry after a lost answer records the original and never files twice.
 - **Status**: `GET /v1/participants/{participant}/documents/{id}`. `completed` → *accepted*; `failed` →
   *failed* once the FTA-reporting or delivery track has settled without success (until then Flick is
-  retrying, so it stays *submitted*); the first live errors are shown. An answer without a status (a proxy's
+  retrying, so it stays *submitted*); the first live errors are shown. Each track is kept too: delivery
+  `delivered` (the recipient's Message Level Status: accepted), `failed` and settled (rejected),
+  `not_required`; reporting `reported` (with `reporting_reference` when Flick gives one), `failed` and settled,
+  `not_required`; anything else pending. An answer without a status (a proxy's
   page, a cut-off body) is an error (`424`) and the stored state stays. `400` on submit → *rejected* with the
   rule ids.
 - **Test**: `GET /v1/participants/{participant}`.
@@ -449,17 +463,107 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 Both return JSON:
 
 ```json
-{ "id": "asp-reference", "status": "submitted | accepted | delivered | rejected | failed", "message": "optional detail" }
+{ "id": "asp-reference", "status": "submitted | accepted | delivered | rejected | failed", "message": "optional detail",
+  "exchange_status": "optional: pending | delivered | accepted | rejected | not_required",
+  "reporting_status": "optional: pending | reported | failed | not_required", "reporting_reference": "optional" }
 ```
 
+The three optional fields tell the delivery to the buyer and the reporting to the FTA apart; a bridge that
+leaves them out works as before, and its documents show both as not stated.
+
 - `2xx` with a JSON object carrying `id` → state from `status` (`delivered` is shown as accepted).
-- `4xx` → the document is marked *rejected* and `message` is shown to the user.
-- Anything else (`5xx`, a redirect, a `2xx` that is not JSON or has no `id`) or network errors → nothing
-  changes; the user sees the error (`424 asp_error`) and can retry. The `Idempotency-Key` makes retries safe.
+- `4xx` → the document is marked *rejected* and `message` is shown to the user, except `401`, `403`, `408` and
+  `429`: a refused key, a timeout or a rate limit says nothing about the document, which is queued as below.
+- Anything else (`5xx`, a redirect, a `2xx` that is not JSON or has no `id`) or network errors → the user sees
+  the error (`424 asp_error`) and the document is *queued*: the automation run sends it again
+  ([Transmission](#sending-on-issue-the-queue-and-retries)). The `Idempotency-Key` makes retries safe.
   A document recorded as submitted without a reference (older versions) can be submitted again.
 
 More native adapters are welcome as contributions, for ASPs whose API documentation is public and whose
 terms allow a published client: implement them in [`backend/src/asp.rs`](../backend/src/asp.rs).
+
+## Transmission
+
+What the mandate counts is an e-invoice issued and transmitted through an accredited provider (MD 243/2025
+Art. 6(5) and (7)): within the VAT timeline, and in any case within 14 business days of the transaction (Art.
+6(5) as replaced by MD 197/2026). This section is how Fiscenvo gets it there and keeps track of it.
+
+### Live, test and sandbox
+
+Every answer records the provider and where it went: `live` (an ASP's production service), `test` (A-Cube's
+sandbox host, or Flick's documented sandbox `https://sb-ae-api.flick.network`) or `sandbox` (the built-in
+simulator; documents recorded before this was kept count as sandbox when their reference starts with
+`SANDBOX-`). Only a live transmission makes a document *sent*: the VAT return's `einvoice_not_sent` check, the
+list filters and the **Services** onboarding step (done only with a live provider) all read it that way. A
+document validated in the sandbox or a test service is sent once more, under the same number and UUID, once a
+live provider is set up; a live transmission is final (`409 Already submitted`).
+
+### Sending on issue, the queue and retries
+
+- **Send e-invoices as soon as they are issued** (Settings → E-invoicing, owner/admin, `auto_submit`): every
+  e-invoice is handed over the moment it is issued: by hand, by a recurring schedule, at a till for a
+  business buyer, by a marketplace settlement, self-billed documents and credit notes alike. A consumer's
+  simplified tax invoice never is, nor a document brought over from another app. Issuing never fails because
+  of the provider.
+- **The queue.** A hand-over the provider does not answer (unreachable, `5xx`, an unusable reply) leaves the
+  document *queued*, with the attempt logged (time, outcome, the provider's words; the latest 20 are kept: the
+  evidence of an outage, MoF E-invoicing Guidelines App. 3 §15.3). The automation run (`automation/run`, which
+  runs whenever a member opens the app; the server holds no company key to do it alone) sends queued documents
+  again, oldest first, 5 minutes after a failed attempt, then 10, 20, 40… up to every 6 hours. A provider that
+  still does not answer ends that run's hand-overs, so an outage costs one timeout per run. The queue is in the
+  database (`invoices.einvoice_status`, `einvoice_next_at`, plaintext so the run can find it): a restart keeps
+  it. A retry sends the same XML with the same `Idempotency-Key`, and A-Cube and Flick recognise a number they
+  already hold, so a document is never filed twice. A lease keeps a click, a bulk send and the automation run
+  from sending one document at the same moment (`409 einvoice_busy`).
+- **Checks.** While the provider has not finished (status *submitted*, delivery or reporting pending), the
+  automation run asks again, more rarely as the document ages (a quarter of its age, from 10 minutes up to 12
+  hours), for 30 days after the provider took it. An answer that says nothing new writes nothing: no new
+  version, no amendment. Documents submitted before this release are checked once they are refreshed or changed.
+  Providers' webhooks are not taken in: without the company key they could only be read at the next automation
+  run, which asks the provider anyway (and A-Cube sends no event for tax reporting).
+- **Several at once.** Invoices → filter *E-invoices to send* → **Send n e-invoices** (`POST
+  /einvoices/submit`): not sent yet, queued, or validated only in a sandbox or test service.
+- **Alerts.** A refusal (*rejected*, *failed*) in the live environment emails the owners and admins
+  (`einvoice.rejected`); the bell shows the documents refused and those queued, linked to the list filtered on
+  them.
+
+### Delivery to the buyer and reporting to the FTA
+
+In the five-corner model the supplier's ASP delivers the document to the buyer's ASP (corner 4) and reports its
+tax data to the FTA (corner 5), and forwards the FTA's confirmation (Guidelines §5.1 steps 4–10, App. 4
+§16.2.4). The document keeps both tracks apart from its status:
+
+| Track | Values |
+| ----- | ------ |
+| Delivered to the buyer | `pending`, `delivered`, `accepted` (the buyer's ASP's Message Level Status), `rejected`, `not_required` (a predefined endpoint 9900000097–99: reported only, no buyer to deliver to) |
+| Reported to the FTA | `pending`, `reported` (with the FTA's reference when the provider gives one), `failed`, `not_required` |
+
+Unknown stays unknown: a provider that does not say shows *Not stated by the provider*. Two days after a
+document was sent without a confirmed report it shows *Unconfirmed*, and the VAT return lists sent documents
+without that confirmation (`einvoice_not_reported`, info): the person must make sure the FTA has the tax data of
+every e-invoice (App. 3 §15.3, MD 243/2025 Art. 6(6)).
+
+### Correcting a refused e-invoice
+
+A document the provider refused before the buyer or the FTA had it (status *rejected*, or *failed* without ever
+being accepted, delivered or reported) is corrected under its number (**Correct and resubmit**,
+`POST …/einvoice/correct`, accountant+): the seller's, buyer's and principal's details are taken again from their
+records (fix the customer's TIN or address there first), each line's item name, type, HS code and GTIN and the
+references can be changed, and amounts, quantities, prices, tax categories and dates stay as issued (`422
+as_issued`, the totals are checked equal). It gets a new UUID (BTAE-07) and is sent again at once. The previous
+version stays in the amendment history and its XML in the record. A provider that holds the number already
+(Flick keeps it until both tracks have ended without success) answers with that document: then credit and
+re-issue. A document that was never refused (not sent, or validated in a sandbox) is not corrected this way:
+it may already have been printed or emailed as a tax invoice.
+
+### Credit and re-issue
+
+An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(d) for administrative or numerical
+errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit note for the whole invoice, issued at
+once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to
+stock with the credit note and leave again with the new invoice), which settles what is still owed on it; and a
+draft copy dated today, without the old date of supply (the credit note and the new invoice fall in the same
+period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once.
 
 ## Field mapping (selection)
 
@@ -488,7 +592,21 @@ decision and the spec references: [CUSTOMIZATION.md](CUSTOMIZATION.md#documents-
 
 Issued documents are never edited or deleted. Corrections are made by credit note (or, for an
 increase, by debit note), as Article 6 of
-MD 243/2025 requires. Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
+MD 243/2025 requires; only an e-invoice refused before the buyer or the FTA had it is [corrected under its
+number](#correcting-a-refused-e-invoice), with the previous version kept.
+
+**The e-invoice record.** E-invoices, e-credit notes and their associated data are retained for the Tax Procedures
+Law period and must be producible to the FTA, complete and readable, with their integrity preserved; leaving the
+storage to the ASP does not move the obligation (MD 243/2025 Art. 11 as replaced by MD 197/2026 Art. 2; MoF
+E-invoicing Guidelines §5.4 and App. 4 §16.1–16.2.3). The first time a live provider takes a document, Fiscenvo
+keeps the exact XML it sent, with its SHA-256, the specification (CustomizationID) and the app version that wrote
+it; every answer that changes the document's status, delivery or reporting; and the Tax Data Document where the
+provider serves one (A-Cube). The rows are sealed with the company key and never updated or deleted
+(`einvoice_archive`); they are part of key rotation and of the full backup and restore. Download, email and any
+later hand-over use the kept XML, so a later change of the generator (a new PINT AE version) never changes what
+was sent. Documents sent before this was kept have no copy and are generated as before; documents validated in a
+sandbox or test service are not kept (nothing was transmitted). The invoice page lists the record (**E-invoice
+record**; `GET …/einvoice`). Retention follows the Tax Procedures Law (Executive Regulation Art. 71(1); at
 least 5 years after the tax period), and records related to real estate are kept 15 years after the end
 of the tax period they relate to (Art. 71(2), checked against the Ministry of Finance's consolidated
 text of October 2026).

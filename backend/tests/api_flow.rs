@@ -549,12 +549,14 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
         .await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")));
 
-    // A provider answering 200 with an HTML page records nothing; the retry reuses the same key.
+    // A provider answering 200 with an HTML page records nothing but the attempt: the document is queued for a
+    // retry, which reuses the same key.
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "http", "endpoint_url": asp_url }))).await;
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{eur_id}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")));
     let now = ceo.ok("GET", &format!("{base}/invoices/{eur_id}"), None).await;
-    assert_eq!(now["einvoice"]["status"], "not_sent");
+    assert_eq!((now["einvoice"]["status"].as_str(), now["einvoice"]["asp_ref"].as_str()), (Some("queued"), None));
+    assert_eq!(now["einvoice"]["attempts"][0]["outcome"], "error", "{now}");
     let sent = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/submit"), None).await;
     assert_eq!(
         (sent["einvoice"]["status"].as_str(), sent["einvoice"]["asp_ref"].as_str()),

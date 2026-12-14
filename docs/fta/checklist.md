@@ -364,7 +364,10 @@ corrupted backup files)?"**
   each entry is also authenticated by the zip encryption (AES-256, AE-2). A restore checks all of it first
   and refuses, with a clear reason and an audit entry, a wrong password, a missing part, or any changed or
   damaged file or manifest. The format is open and documented, so the backup stays readable
-  ([BACKUP.md](../BACKUP.md)).
+  ([BACKUP.md](../BACKUP.md)). E-invoices are kept as the exact XML handed to the provider, with its SHA-256 and
+  the provider's answers, so a later version of the app never changes what was sent; the full backup restores
+  them byte for byte (MD 243/2025 Art. 11 as replaced by MD 197/2026; [E-INVOICING.md → Records](../E-INVOICING.md#records);
+  tests `asp_adapters.rs`, `full_backup.rs`).
 - **Where:** manual [§11.2](../manual/en.md#112-restoring-from-a-backup), [§11.4](../manual/en.md#114-how-to-verify-a-restore) and
   [§12](../manual/en.md#12-data-retention-in-the-uae); [SECURITY-MODEL.md → Key hierarchy](../SECURITY-MODEL.md#key-hierarchy);
   [OPERATIONS.md → Restore drill](../OPERATIONS.md#restore-drill).

@@ -34,7 +34,7 @@ use crate::invoices::{self, Attribute, InvoiceInput, Stored};
 use crate::mail::Outgoing;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, crypto, pdf, pint_ae, rfc3339};
+use crate::{AppState, crypto, pdf, rfc3339};
 
 const SHARE_DAYS: i64 = 90;
 const MAX_RECIPIENTS: usize = 10;
@@ -820,6 +820,8 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
         "location_id",
         "margin_confirmed",
         "custom_fields",
+        "replaces",
+        "reissued_as",
     ] {
         o.remove(k);
     }
@@ -867,8 +869,9 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
             Ok(DocView {
                 kind,
                 id,
-                // A sale to a consumer is not an e-invoice: no PINT AE XML to attach.
-                xml: if s.doc.b2c { None } else { Some(pint_ae::to_xml(&number, &s.doc)?) },
+                // A sale to a consumer is not an e-invoice: no PINT AE XML to attach. Otherwise the copy handed to the
+                // provider, when it was (einvoices::xml).
+                xml: if s.doc.b2c { None } else { Some(crate::einvoices::xml(st, ctx, &s).await?) },
                 number,
                 json: for_customer(s.to_json(None)),
                 seller: print.seller.clone(),

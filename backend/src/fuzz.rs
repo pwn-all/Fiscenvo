@@ -1703,6 +1703,45 @@ mod purchases {
 // Webhooks and tokens (passkeys: passkeys.rs)
 // ---------------------------------------------------------------------------
 
+mod asp_answers {
+    use super::*;
+
+    /// What an e-invoicing provider (or whatever answers in its place) sends back (asp.rs): the mapping to our state
+    /// never panics and never records a status or a track outside our own words (docs/E-INVOICING.md).
+    #[test]
+    fn fuzz_asp_answers() {
+        let s = seeds(&[
+            r#"{"uuid":"a-1","status":"delivered","invoiceNumber":"INV-1","invoiceDate":"2027-01-05T00:00:00+00:00"}"#,
+            r#"{"id":"01a0","status":"failed","reporting":{"status":"failed","settled":true,"ok":false},"exchange":{"status":"delivered","settled":true,"ok":true},"references":{"reporting_reference":"R1"},"errors":[{"message":"x"}]}"#,
+            r#"{"document_id":"01a0","status":"processing","reporting_status":"processing","exchange_status":"not_required","is_duplicate":true}"#,
+            r#"{"id":"B-1","status":"accepted","exchange_status":"accepted","reporting_status":"reported","reporting_reference":"FTA-9","message":"ok"}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"status\":",
+            b"\"settled\":true",
+            b"\"ok\":false",
+            b"null",
+            b"[",
+            b"{",
+            b"\"reported\"",
+            b"\"delivered\"",
+            b"\"exchange_status\":",
+            b"\"reporting_reference\":",
+        ];
+        fuzz("asp answers", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            for a in crate::asp::answers(&v) {
+                assert!(["submitted", "accepted", "rejected", "failed"].contains(&a.status.as_str()), "{a:?}");
+                let ex = ["pending", "delivered", "accepted", "rejected", "not_required"];
+                assert!(a.exchange.as_ref().is_none_or(|t| ex.contains(&t.status.as_str())), "{a:?}");
+                let rep = ["pending", "reported", "failed", "not_required"];
+                assert!(a.reporting.as_ref().is_none_or(|t| rep.contains(&t.status.as_str())), "{a:?}");
+                assert!(a.asp_ref.as_deref().is_none_or(|r| !r.trim().is_empty()), "{a:?}");
+            }
+        });
+    }
+}
+
 mod hooks {
     use super::*;
 

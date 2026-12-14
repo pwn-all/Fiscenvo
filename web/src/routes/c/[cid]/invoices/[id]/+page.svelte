@@ -8,7 +8,17 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
-	import { PAYMENT_MEANS, type Invoice, type InvoiceSummary, type OnlineRefund, type Payment } from '#lib/types.ts';
+	import {
+		ITEM_TYPES,
+		PAYMENT_MEANS,
+		type EinvoiceRecord,
+		type EinvoiceTrack,
+		type Invoice,
+		type InvoiceSummary,
+		type Line,
+		type OnlineRefund,
+		type Payment
+	} from '#lib/types.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import StatusBadges from '#lib/components/StatusBadges.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -45,6 +55,7 @@
 			try {
 				inv = await get<Invoice>(path);
 				refunds = inv.online_refunds ?? [];
+				loadRecord();
 			} catch (e) {
 				error = errorText(e);
 			}
@@ -336,16 +347,126 @@
 
 	const canShare = typeof navigator !== 'undefined' && 'share' in navigator;
 
+	// E-invoice: its record, corrections, credit and re-issue (docs/E-INVOICING.md "Transmission") ------------------
+	let record = $state<EinvoiceRecord[]>([]);
+	function loadRecord() {
+		const doc = inv;
+		record = [];
+		if (doc?.status === 'issued' && !doc.b2c)
+			get<EinvoiceRecord[]>(`${base}/einvoice`).then(
+				(r) => (record = r),
+				() => {}
+			);
+	}
+
+	/** The provider has not finished with it: a status check is worth asking for. */
+	const checkable = $derived(
+		!!inv?.einvoice.asp_ref?.trim() &&
+			inv.einvoice.env !== 'sandbox' &&
+			(inv.einvoice.status === 'submitted' || inv.einvoice.exchange?.status === 'pending' || inv.einvoice.reporting?.status === 'pending')
+	);
+	const has = (tr: EinvoiceTrack | undefined, states: string[]) => !!tr && states.includes(tr.status);
+	/** Refused before the buyer or the FTA had it: corrected under its number (the server checks the same). */
+	const correctable = $derived(
+		!!inv &&
+			!inv.b2c &&
+			!inv.imported_cutover &&
+			['rejected', 'failed'].includes(inv.einvoice.status) &&
+			!inv.einvoice.accepted_at &&
+			!has(inv.einvoice.exchange, ['delivered', 'accepted']) &&
+			!has(inv.einvoice.reporting, ['reported'])
+	);
+	/** The buyer has it: corrected by a credit note, and re-issued. */
+	const reissuable = $derived(
+		!!inv &&
+			inv.kind === 'invoice' &&
+			inv.status === 'issued' &&
+			!inv.reissued_as &&
+			(inv.einvoice.env ?? 'live') === 'live' &&
+			(inv.einvoice.status === 'accepted' || !!inv.einvoice.accepted_at)
+	);
+	/** Sent 48 hours ago or more, and the FTA's receipt of its tax data still not confirmed. */
+	const unconfirmed = $derived(
+		!!inv?.einvoice.sent_at &&
+			inv.einvoice.env === 'live' &&
+			!has(inv.einvoice.reporting, ['reported', 'not_required']) &&
+			Date.now() - new Date(inv.einvoice.sent_at).getTime() > 48 * 3_600_000
+	);
+	const trackTone: Record<string, string> = { delivered: 'ok', accepted: 'ok', reported: 'ok', pending: 'info', rejected: 'danger', failed: 'danger' };
+	/** Sent through a sandbox or a test service: not a transmission. */
+	const notLive = $derived(!!inv && (inv.einvoice.env ?? 'live') !== 'live' && !['not_sent', 'queued'].includes(inv.einvoice.status));
+
+	async function einvoiceAct(label: string, fn: () => Promise<Invoice>, okText?: string) {
+		if (await act(label, fn, okText)) loadRecord();
+		else await reload();
+	}
+	/** After a hand-over that failed the document changed all the same (queued, with the attempt): show it. */
+	async function reload() {
+		try {
+			inv = await get<Invoice>(base);
+			loadRecord();
+		} catch {
+			/* the toast said why */
+		}
+	}
+
+	let correctOpen = $state(false);
+	let fix = $state<{ lines: Line[]; purchase_order: string; buyer_reference: string }>({ lines: [], purchase_order: '', buyer_reference: '' });
+	let fixErrors = $state<Record<string, string>>({});
+	function openCorrect() {
+		if (!inv) return;
+		fix = { lines: $state.snapshot(inv.lines), purchase_order: inv.purchase_order ?? '', buyer_reference: inv.buyer_reference ?? '' };
+		fixErrors = {};
+		correctOpen = true;
+	}
+	async function submitCorrect(e: SubmitEvent) {
+		e.preventDefault();
+		busy = 'correct';
+		try {
+			// As the editor sends them: an emptied field is absent, and a service has no HS code.
+			const opt = (v?: string | null) => v?.trim() || undefined;
+			const lines = fix.lines.map((l) => ({ ...l, name: opt(l.name), gtin: opt(l.gtin), hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code) }));
+			const body = { lines, purchase_order: opt(fix.purchase_order), buyer_reference: opt(fix.buyer_reference) };
+			inv = await post<Invoice>(`${base}/einvoice/correct`, body);
+			correctOpen = false;
+			loadRecord();
+			toast(t('einv.corrected_toast'));
+		} catch (err) {
+			if (err instanceof ApiError && Object.keys(err.fields).length) fixErrors = err.fields;
+			else toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+
+	async function reissue() {
+		const ok = await ask({ title: t('einv.reissue'), body: t('einv.reissue_body'), confirm: t('einv.reissue') });
+		if (!ok) return;
+		busy = 'reissue';
+		try {
+			const out = await post<{ credit_note: Invoice; draft: Invoice }>(`${base}/reissue`, {});
+			toast(t('einv.reissued_toast', { number: out.credit_note.number ?? '' }));
+			await goto(`/c/${cid}/invoices/${out.draft.id}/edit`);
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+
 	const fieldLabel = (path: string) =>
 		tc('fld', path) !== path ? tc('fld', path) : path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
-	const einvClass: Record<string, string> = { not_sent: '', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
-	// A "submitted" without a provider reference never reached the provider (older versions): send it again.
+	const einvClass: Record<string, string> = { not_sent: '', queued: 'warn', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
+	// A "submitted" without a provider reference never reached the provider (older versions): send it again. A
+	// sandbox or test transmission is none: it goes again once a live provider is set up.
 	const canSubmit = $derived(
 		!!inv &&
 			inv.status === 'issued' &&
 			!inv.imported_cutover &&
 			!inv.b2c &&
-			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
+			(['not_sent', 'queued', 'failed', 'rejected'].includes(inv.einvoice.status) ||
+				(inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()) ||
+				(inv.einvoice.env ?? 'live') !== 'live')
 	);
 	const selfBilled = $derived(inv?.kind === 'self_billed');
 	const sbCredit = $derived(selfBilled && !!inv?.credit_note);
@@ -397,7 +518,7 @@
 							<button class="btn" onclick={() => note('credit')} disabled={!!busy}><Icon name="receipt" size={18} />{t('sb.credit_note')}</button>
 						{/if}
 						{#if canSubmit}
-							<button class="btn primary" onclick={() => act('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'))} disabled={!!busy}>
+							<button class="btn primary" onclick={() => einvoiceAct('submit', () => post<Invoice>(`${base}/submit`), t('view.submitted_toast'))} disabled={!!busy}>
 								<Icon name="send" size={18} />{busy === 'submit' ? t('common.loading') : t('view.submit')}
 							</button>
 						{/if}
@@ -433,8 +554,8 @@
 					<section class="card stack tight">
 						<div class="row between">
 							<h2>{t('view.einvoice')}</h2>
-							{#if inv.einvoice.status === 'submitted'}
-								<button class="btn ghost sm" onclick={() => act('refresh', () => post<Invoice>(`${base}/refresh`))} disabled={!!busy} aria-label={t('view.refresh')}>
+							{#if checkable && canWrite()}
+								<button class="btn ghost sm" onclick={() => einvoiceAct('refresh', () => post<Invoice>(`${base}/refresh`))} disabled={!!busy} aria-label={t('view.refresh')}>
 									<Icon name="refresh" size={16} />{t('view.refresh')}
 								</button>
 							{/if}
@@ -442,18 +563,80 @@
 						{#if inv.b2c}
 							<p class="small muted">{t('b2c.issued')}</p>
 						{:else}
-							<p class="row small">
-								<span class="badge {einvClass[inv.einvoice.status]}">{tc('einv', inv.einvoice.status)}</span>
-								{#if inv.einvoice.updated_at}<span class="muted">{dateTime(inv.einvoice.updated_at)}</span>{/if}
+							{@const e = inv.einvoice}
+							<p class="row wrap small">
+								<span class="badge {einvClass[e.status]}">{tc('einv', e.status)}</span>
+								{#if notLive}<span class="badge warn">{tc('einv.env', e.env ?? '')}</span>{/if}
+								{#if e.updated_at}<span class="muted">{dateTime(e.updated_at)}</span>{/if}
 							</p>
+							{#if notLive}<p class="small muted">{t(e.env === 'sandbox' ? 'einv.env_note.sandbox' : 'einv.env_note.test')}</p>{/if}
+							{#if e.status === 'queued' && e.next_at}<p class="small">{t('einv.queued_note', { time: dateTime(e.next_at) })}</p>{/if}
+							{#if e.message && e.env !== 'sandbox'}<p class="small muted">{e.message}</p>{/if}
+							{#if e.exchange || e.reporting || (e.sent_at && (e.env ?? 'live') === 'live')}
+								<dl class="kv small">
+									<dt>{t('einv.delivery')}</dt>
+									<dd><span class="badge {trackTone[e.exchange?.status ?? ''] ?? ''}">{tc('einv.track', e.exchange?.status ?? 'unknown')}</span></dd>
+									<dt>{t('einv.reporting')}</dt>
+									<dd class="row wrap">
+										<span class="badge {trackTone[e.reporting?.status ?? ''] ?? ''}">{tc('einv.track', e.reporting?.status ?? 'unknown')}</span>
+										{#if e.reporting?.reference}<span class="mono" dir="ltr">{e.reporting.reference}</span>{/if}
+									</dd>
+								</dl>
+							{/if}
+							{#if unconfirmed}<p class="alert warn small" role="status">{t('einv.unconfirmed')}</p>{/if}
+							{#if correctable && canWrite()}
+								<div class="alert danger stack tight small" role="status">
+									<span>{t('einv.refused_hint')}</span>
+									<div class="row"><button class="btn sm" onclick={openCorrect} disabled={!!busy}>{t('einv.correct')}</button></div>
+								</div>
+							{/if}
 						{/if}
-						{#if inv.einvoice.message}<p class="small muted">{inv.einvoice.message}</p>{/if}
 						<dl class="kv small">
 							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono">{inv.einvoice.asp_ref}</dd>{/if}
 							{#if inv.uuid}<dt>{t('view.uuid')}</dt><dd class="mono">{inv.uuid}</dd>{/if}
 							{#if inv.type_code}<dt>{t('view.type_code')}</dt><dd class="mono">{inv.type_code}</dd>{/if}
 							{#if inv.issued_at}<dt>{t('status.issued')}</dt><dd>{dateTime(inv.issued_at)}</dd>{/if}
+							{#if inv.replaces}<dt>{t('einv.replaces')}</dt><dd><a href="/c/{cid}/invoices/{inv.replaces}">{t('einv.open')}</a></dd>{/if}
+							{#if inv.reissued_as}<dt>{t('einv.reissued_as')}</dt><dd><a href="/c/{cid}/invoices/{inv.reissued_as}">{t('einv.open')}</a></dd>{/if}
 						</dl>
+						{#if inv.einvoice.attempts?.length}
+							<details class="small">
+								<summary>{t('einv.attempts', { n: inv.einvoice.attempts.length })}</summary>
+								<ul class="list">
+									{#each [...inv.einvoice.attempts].reverse() as a, i (i)}
+										<li class="stack tight entry">
+											<span class="row wrap">
+												<span class="badge {a.outcome === 'error' ? 'warn' : (einvClass[a.outcome] ?? '')}">{a.outcome === 'error' ? t('einv.attempt.error') : tc('einv', a.outcome)}</span>
+												<span class="muted">{dateTime(a.at)}</span>
+											</span>
+											{#if a.message}<span class="muted">{a.message}</span>{/if}
+										</li>
+									{/each}
+								</ul>
+							</details>
+						{/if}
+						{#if record.length}
+							<details class="small">
+								<summary>{t('einv.record')}</summary>
+								<p class="muted">{t('einv.record_intro')}</p>
+								<ul class="list">
+									{#each record as r (r.id)}
+										<li class="stack tight entry">
+											<span class="row wrap">
+												<strong>{tc('einv.record', r.kind)}</strong>
+												{#if r.status}<span class="badge {einvClass[r.status] ?? ''}">{tc('einv', r.status)}</span>{/if}
+												<span class="muted">{dateTime(r.created_at)}</span>
+											</span>
+											{#if r.sha256}<span class="mono muted" dir="ltr" title={r.sha256}>SHA-256 {r.sha256.slice(0, 16)}…</span>{/if}
+											{#if r.spec}<span class="mono muted" dir="ltr">{r.spec}</span>{/if}
+										</li>
+									{/each}
+								</ul>
+							</details>
+						{/if}
+						{#if reissuable && canWrite()}
+							<div class="row"><button class="btn sm" onclick={reissue} disabled={!!busy}><Icon name="receipt" size={16} />{t('einv.reissue')}</button></div>
+						{/if}
 					</section>
 
 					{#if selfBilled}
@@ -583,6 +766,46 @@
 	{/if}
 </div>
 
+<Modal bind:open={correctOpen} title={t('einv.correct')}>
+	<form class="stack" onsubmit={submitCorrect} novalidate>
+		<p class="small muted">{t('einv.correct_intro')}</p>
+		{#if Object.keys(fixErrors).some((f) => !f.startsWith('lines.') && !['purchase_order', 'buyer_reference'].includes(f))}
+			<div class="alert danger small" role="alert">
+				<ul>
+					{#each Object.entries(fixErrors) as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
+				</ul>
+			</div>
+		{/if}
+		{#each fix.lines as l, i (i)}
+			<fieldset class="stack tight">
+				<legend class="small strong">{t('einv.correct_line', { n: i + 1, description: l.description })}</legend>
+				<div class="grid c2">
+					<Field id="fx-name-{i}" label={t('einv.item_name')} bind:value={l.name} optional error={fixErrors[`lines.${i}.name`]} />
+					<Field
+						id="fx-type-{i}"
+						label={t('line.item_type')}
+						bind:value={l.item_type}
+						options={ITEM_TYPES.map((v) => ({ value: v, label: tc('item', v) }))}
+						error={fixErrors[`lines.${i}.item_type`]}
+					/>
+					{#if l.item_type !== 'S'}
+						<Field id="fx-hs-{i}" label={t('line.hs_code')} bind:value={l.hs_code} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.hs_code`]} />
+					{/if}
+					<Field id="fx-gtin-{i}" label={t('line.gtin')} bind:value={l.gtin} optional dir="ltr" inputmode="numeric" error={fixErrors[`lines.${i}.gtin`]} />
+				</div>
+			</fieldset>
+		{/each}
+		<div class="grid c2">
+			<Field id="fx-po" label={t('ed.po')} bind:value={fix.purchase_order} optional dir="ltr" error={fixErrors.purchase_order} />
+			<Field id="fx-ref" label={t('ed.buyer_ref')} bind:value={fix.buyer_reference} optional dir="ltr" error={fixErrors.buyer_reference} />
+		</div>
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (correctOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={busy === 'correct'}>{busy === 'correct' ? t('common.loading') : t('einv.correct')}</button>
+		</div>
+	</form>
+</Modal>
+
 <Modal bind:open={payOpen} title={credit ? t('cr.refund') : t('view.record_payment')}>
 	<form class="stack" onsubmit={addPayment} novalidate>
 		{#if credit && receipts.length}
@@ -687,6 +910,22 @@
 	}
 	.kv dd:last-child {
 		margin-block-end: 0;
+	}
+	.entry {
+		padding-block: 6px;
+		border-block-end: 1px solid var(--border);
+	}
+	.entry:last-child {
+		border-block-end: 0;
+	}
+	details summary {
+		cursor: pointer;
+	}
+	fieldset {
+		border: 1px solid var(--border);
+		border-radius: var(--radius, 8px);
+		padding: var(--s1) var(--s2);
+		margin: 0;
 	}
 	.pay {
 		display: flex;
