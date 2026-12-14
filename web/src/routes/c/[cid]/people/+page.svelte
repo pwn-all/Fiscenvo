@@ -135,7 +135,7 @@
 		person.checklist = [...person.checklist, { kind, title: newTask[kind].trim(), done: false }];
 		newTask[kind] = '';
 	}
-	const settlementHref = $derived(`/c/${cid}/payroll?tab=gratuity&as_of=${person.end_date || today()}`);
+	const settlementHref = $derived(`/c/${cid}/payroll?tab=runs&settle=${person.id}&last_day=${person.end_date || today()}`);
 
 	// --- Documents -------------------------------------------------------------------------------------------
 	const blankDoc = () => ({ kind: 'passport', number: '', issued_on: '', expires_on: '', note: '', file: null as File | null });

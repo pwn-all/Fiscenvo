@@ -1,0 +1,333 @@
+//! Pension contributions for UAE and GCC nationals (docs/PAYROLL.md "Pensions"): the contribution salary, the
+//! employee share deducted from pay, the employer share and the government's support.
+//!
+//! - GPSSA (federal), by the day the person was first insured: Federal Law No. 7 of 1999 before 31 October 2023
+//!   (5% insured, 12.5% employer, 2.5% government; salary AED 1,000–50,000), Federal Decree-Law No. 57 of 2023
+//!   from then (11% insured, 15% employer, of which the government bears 2.5% while the contribution salary is
+//!   below AED 20,000, Art. 4; salary AED 3,000–70,000 in the private sector).
+//! - ADPF (Abu Dhabi Pension Fund, Law No. 2 of 2000 as amended): members first registered from 1 December 2023
+//!   11% and 15% (salary up to AED 100,000), earlier members 5% and 15% (up to AED 150,000).
+//! - GCC nationals (the GCC insurance protection extension, paid through GPSSA): their home country's rates, which
+//!   the employer enters; the employer bears at most what it bears for a UAE national (15%), the insured the rest.
+//!
+//! Every rate can be overridden on the employee: the Cabinet may change them, and the AED 3,000 floor and the GCC
+//! cap could not be checked against the law's text.
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use time::Date;
+use time::macros::date;
+
+use crate::calc::round2;
+use crate::validate::{self as v, Errors};
+
+pub const SCHEMES: &[&str] = &["gpssa", "adpf", "gcc"];
+pub const GCC: &[&str] = &["SA", "KW", "BH", "OM", "QA"];
+/// Fixed pay components a contribution salary can be built from (`EmployeeData`).
+pub const COMPONENTS: &[&str] = &["basic", "housing", "transport", "other_allowances"];
+/// The employer's GPSSA rate for a UAE national (Decree-Law 57/2023): what it bears at most for a GCC national.
+const GCC_EMPLOYER_CAP: Decimal = Decimal::from_parts(15, 0, 0, false, 0);
+/// First insured from this day: Decree-Law 57/2023 (GPSSA); first registered from the next: ADPF's new members.
+pub const GPSSA_2023: Date = date!(2023 - 10 - 31);
+pub const ADPF_2023: Date = date!(2023 - 12 - 01);
+
+/// An employee's pension insurance (`EmployeeData.pension`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Pension {
+    /// `gpssa`, `adpf` or `gcc`.
+    pub scheme: String,
+    /// The day the person was first insured with the fund, with any employer: it picks the cohort.
+    pub registered_on: String,
+    pub number: Option<String>,
+    /// GCC: the home country.
+    pub country: Option<String>,
+    /// Percentages of the contribution salary, instead of the scheme's (a GCC scheme needs the first two).
+    pub employee_rate: Option<Decimal>,
+    pub employer_rate: Option<Decimal>,
+    pub government_rate: Option<Decimal>,
+    /// The contribution salary registered with the fund (set from the January salary each year), instead of
+    /// the components below.
+    pub salary: Option<Decimal>,
+    /// The fixed pay components the contribution salary is made of; empty: all of them.
+    pub components: Vec<String>,
+    /// End-of-service gratuity also accrues while insured. Off by default: UAE nationals have a pension instead
+    /// (Decree-Law 33/2021 Art. 51), and a GCC national's home scheme is taken to replace it too.
+    pub gratuity: bool,
+}
+
+/// One month's contributions on a run line (`RunLine.pension`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Contribution {
+    /// `gpssa_1999`, `gpssa_2023`, `adpf_in_service`, `adpf_new` or `gcc_<country>`: the cohort the rates are of.
+    pub scheme: String,
+    /// The contribution salary after the floor and the cap.
+    pub salary: Decimal,
+    /// Deducted from pay (a deduction of the line).
+    pub employee: Decimal,
+    /// The employer's cost (6305), net of the government's support.
+    pub employer: Decimal,
+    /// Paid by the government: shown, never booked.
+    pub government: Decimal,
+    /// Gratuity also accrues for these days (`Pension.gratuity`).
+    pub gratuity: bool,
+}
+
+struct Rates {
+    scheme: String,
+    employee: Decimal,
+    /// The employer side in full, the government's support included.
+    employer: Decimal,
+    government: Decimal,
+    /// The government supports only salaries below this (`None`: all).
+    support_below: Option<Decimal>,
+    floor: Decimal,
+    cap: Option<Decimal>,
+}
+
+fn pct(n: i64, scale: u32) -> Decimal {
+    Decimal::new(n, scale)
+}
+
+impl Pension {
+    pub fn check(&self, e: &mut Errors) {
+        if !SCHEMES.contains(&self.scheme.as_str()) {
+            e.add("pension.scheme", "invalid");
+        }
+        if v::parse_date(&self.registered_on).is_none() {
+            e.add("pension.registered_on", if self.registered_on.is_empty() { "required" } else { "invalid_date" });
+        }
+        e.opt_text("pension.number", &self.number, 40);
+        let gcc = self.scheme == "gcc";
+        match self.country.as_deref() {
+            Some(c) if !gcc || !GCC.contains(&c) => e.add("pension.country", "invalid"),
+            None if gcc => e.add("pension.country", "required"),
+            _ => {}
+        }
+        let hundred = Decimal::ONE_HUNDRED;
+        for (k, r) in [
+            ("pension.employee_rate", self.employee_rate),
+            ("pension.employer_rate", self.employer_rate),
+            ("pension.government_rate", self.government_rate),
+        ] {
+            match r {
+                Some(r) => e.decimal(k, r, Decimal::ZERO, hundred, 3),
+                None if gcc && !k.ends_with("government_rate") => e.add(k, "required"),
+                None => {}
+            }
+        }
+        if self.government_rate.is_some_and(|g| self.employer_rate.is_some_and(|r| g > r)) {
+            e.add("pension.government_rate", "out_of_range");
+        }
+        if let Some(s) = self.salary {
+            e.decimal("pension.salary", s, Decimal::ZERO, Decimal::from(10_000_000), 2);
+        }
+        if self.components.iter().any(|c| !COMPONENTS.contains(&c.as_str())) || self.components.len() > COMPONENTS.len()
+        {
+            e.add("pension.components", "invalid");
+        }
+    }
+
+    fn rates(&self) -> Option<Rates> {
+        let first = v::parse_date(&self.registered_on)?;
+        let mut r = match self.scheme.as_str() {
+            "gpssa" if first < GPSSA_2023 => Rates {
+                scheme: "gpssa_1999".into(),
+                employee: pct(5, 0),
+                employer: pct(15, 0),
+                government: pct(25, 1),
+                support_below: None,
+                floor: Decimal::from(1_000),
+                cap: Some(Decimal::from(50_000)),
+            },
+            "gpssa" => Rates {
+                scheme: "gpssa_2023".into(),
+                employee: pct(11, 0),
+                employer: pct(15, 0),
+                government: pct(25, 1),
+                support_below: Some(Decimal::from(20_000)),
+                floor: Decimal::from(3_000),
+                cap: Some(Decimal::from(70_000)),
+            },
+            "adpf" => {
+                let new = first >= ADPF_2023;
+                Rates {
+                    scheme: if new { "adpf_new" } else { "adpf_in_service" }.into(),
+                    employee: if new { pct(11, 0) } else { pct(5, 0) },
+                    employer: pct(15, 0),
+                    government: Decimal::ZERO,
+                    support_below: None,
+                    floor: Decimal::ZERO,
+                    cap: Some(Decimal::from(if new { 100_000 } else { 150_000 })),
+                }
+            }
+            "gcc" => Rates {
+                scheme: format!("gcc_{}", self.country.as_deref().unwrap_or("").to_lowercase()),
+                employee: Decimal::ZERO,
+                employer: Decimal::ZERO,
+                government: Decimal::ZERO,
+                support_below: None,
+                floor: Decimal::ZERO,
+                cap: None,
+            },
+            _ => return None,
+        };
+        r.employee = self.employee_rate.unwrap_or(r.employee);
+        r.employer = self.employer_rate.unwrap_or(r.employer);
+        r.government = self.government_rate.unwrap_or(r.government).min(r.employer);
+        Some(r)
+    }
+
+    /// The contribution salary before the floor and the cap.
+    fn base(&self, data: &super::EmployeeData) -> Decimal {
+        if let Some(s) = self.salary {
+            return s;
+        }
+        let all = self.components.is_empty();
+        let has = |c: &str| all || self.components.iter().any(|x| x == c);
+        [
+            ("basic", data.basic),
+            ("housing", data.housing),
+            ("transport", data.transport),
+            ("other_allowances", data.other_allowances),
+        ]
+        .into_iter()
+        .filter(|(c, _)| has(c))
+        .map(|(_, a)| a)
+        .sum()
+    }
+
+    /// The contributions of `days` employed out of `month_days`: the month's contributions pro rata, for
+    /// joiners and leavers (unpaid leave does not reduce them).
+    pub fn contribution(&self, data: &super::EmployeeData, days: u32, month_days: u32) -> Option<Contribution> {
+        let r = self.rates()?;
+        let mut salary = self.base(data).max(r.floor);
+        if let Some(cap) = r.cap {
+            salary = salary.min(cap);
+        }
+        let share = |rate: Decimal| {
+            round2(salary * rate / Decimal::ONE_HUNDRED * Decimal::from(days) / Decimal::from(month_days))
+        };
+        let mut employee = share(r.employee);
+        let total = share(r.employer);
+        let government = if r.support_below.is_none_or(|below| salary < below) {
+            share(r.government)
+        } else {
+            round2(Decimal::ZERO)
+        };
+        let mut employer = total - government;
+        let capped = share(GCC_EMPLOYER_CAP);
+        if self.scheme == "gcc" && employer > capped {
+            // The employer bears what it would for a UAE national; the insured pays the excess.
+            employee += employer - capped;
+            employer = capped;
+        }
+        Some(Contribution {
+            scheme: r.scheme,
+            salary: round2(salary),
+            employee,
+            employer,
+            government,
+            gratuity: self.gratuity,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payroll::EmployeeData;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn pay(basic: &str) -> EmployeeData {
+        EmployeeData { basic: d(basic), ..Default::default() }
+    }
+
+    fn scheme(scheme: &str, registered_on: &str) -> Pension {
+        Pension { scheme: scheme.into(), registered_on: registered_on.into(), ..Default::default() }
+    }
+
+    fn shares(c: &Contribution) -> (Decimal, Decimal, Decimal) {
+        (c.employee, c.employer, c.government)
+    }
+
+    #[test]
+    fn gpssa_cohorts_follow_the_day_first_insured() {
+        // Decree-Law 57/2023: 11% insured, 15% employer of which the government bears 2.5% below AED 20,000.
+        let new = scheme("gpssa", "2024-03-01").contribution(&pay("10000"), 30, 30).unwrap();
+        assert_eq!((new.scheme.as_str(), shares(&new)), ("gpssa_2023", (d("1100"), d("1250"), d("250"))));
+        // The day of the new law is in it; the day before is the 1999 law (5%, 12.5%, the government 2.5%).
+        assert_eq!(scheme("gpssa", "2023-10-31").contribution(&pay("10000"), 30, 30).unwrap().scheme, "gpssa_2023");
+        let old = scheme("gpssa", "2023-10-30").contribution(&pay("60000"), 30, 30).unwrap();
+        assert_eq!((old.scheme.as_str(), old.salary), ("gpssa_1999", d("50000.00")), "capped at AED 50,000");
+        assert_eq!(shares(&old), (d("2500"), d("6250"), d("1250")));
+    }
+
+    #[test]
+    fn the_salary_has_a_floor_a_cap_and_the_support_stops_at_20000() {
+        let p = scheme("gpssa", "2024-01-01");
+        let low = p.contribution(&pay("2000"), 31, 31).unwrap();
+        assert_eq!((low.salary, low.employee), (d("3000.00"), d("330.00")), "raised to the AED 3,000 floor");
+        let high = p.contribution(&pay("90000"), 31, 31).unwrap();
+        assert_eq!((high.salary, shares(&high)), (d("70000.00"), (d("7700"), d("10500"), d("0"))));
+        // Below AED 20,000 the government bears 2.5 points; at AED 20,000 the employer bears all 15%.
+        assert_eq!(
+            shares(&p.contribution(&pay("19999.99"), 30, 30).unwrap()),
+            (d("2200.00"), d("2500.00"), d("500.00"))
+        );
+        assert_eq!(shares(&p.contribution(&pay("20000.00"), 30, 30).unwrap()), (d("2200.00"), d("3000.00"), d("0.00")));
+        // A joiner's first 10 days of 30.
+        assert_eq!(p.contribution(&pay("10000"), 10, 30).unwrap().employee, d("366.67"));
+    }
+
+    #[test]
+    fn components_registered_salary_adpf_and_gcc() {
+        let data = EmployeeData { basic: d("8000"), housing: d("3000"), transport: d("1000"), ..Default::default() };
+        let mut p = scheme("gpssa", "2024-01-01");
+        assert_eq!(p.contribution(&data, 30, 30).unwrap().salary, d("12000.00"), "all fixed pay by default");
+        p.components = vec!["basic".into(), "housing".into()];
+        assert_eq!(p.contribution(&data, 30, 30).unwrap().salary, d("11000.00"));
+        p.salary = Some(d("9500"));
+        assert_eq!(p.contribution(&data, 30, 30).unwrap().salary, d("9500.00"), "the registered salary wins");
+        // ADPF: new members from 1 December 2023 pay 11%, earlier ones 5%; the employer 15%, no support.
+        let new = scheme("adpf", "2023-12-01").contribution(&pay("10000"), 30, 30).unwrap();
+        assert_eq!((new.scheme.as_str(), shares(&new)), ("adpf_new", (d("1100"), d("1500"), d("0"))));
+        let old = scheme("adpf", "2023-11-30").contribution(&pay("10000"), 30, 30).unwrap();
+        assert_eq!((old.scheme.as_str(), old.employee), ("adpf_in_service", d("500.00")));
+        // A Saudi national whose home employer rate (16%) exceeds the UAE employer's 15%: he pays the excess.
+        let gcc = Pension {
+            country: Some("SA".into()),
+            employee_rate: Some(d("9")),
+            employer_rate: Some(d("16")),
+            ..scheme("gcc", "2020-01-01")
+        };
+        let c = gcc.contribution(&pay("10000"), 30, 30).unwrap();
+        assert_eq!((c.scheme.as_str(), shares(&c)), ("gcc_sa", (d("1000.00"), d("1500.00"), d("0.00"))));
+        // A home rate above 15% that a support brings below it moves nothing to the insured.
+        let supported = Pension { government_rate: Some(d("5")), ..gcc };
+        assert_eq!(
+            shares(&supported.contribution(&pay("10000"), 30, 30).unwrap()),
+            (d("900.00"), d("1100.00"), d("500.00"))
+        );
+        // A rate override (the Cabinet changes the support): 3% of the employer's 15%.
+        let p = Pension { government_rate: Some(d("3")), ..scheme("gpssa", "2024-01-01") };
+        assert_eq!(shares(&p.contribution(&pay("10000"), 30, 30).unwrap()), (d("1100"), d("1200"), d("300")));
+    }
+
+    #[test]
+    fn validation() {
+        let mut e = Errors::default();
+        Pension { scheme: "gcc".into(), ..Default::default() }.check(&mut e);
+        let fields: Vec<&str> = e.0.iter().map(|(f, _)| f.as_str()).collect();
+        for f in ["pension.registered_on", "pension.country", "pension.employee_rate", "pension.employer_rate"] {
+            assert!(fields.contains(&f), "{f}: {fields:?}");
+        }
+        let mut e = Errors::default();
+        Pension { country: Some("SA".into()), ..scheme("gpssa", "2024-01-01") }.check(&mut e);
+        assert_eq!(e.0, vec![("pension.country".to_string(), "invalid")]);
+    }
+}

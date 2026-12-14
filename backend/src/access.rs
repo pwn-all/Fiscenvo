@@ -260,6 +260,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["attendance", ..] => one(Attendance),
         // Self-service: the employee record linked to the member's own login, nobody else's (people.rs).
         ["people", "me", ..] => Some(Scope::Shell),
+        // An experience certificate prints the last wage: payroll's, about a person of People.
+        ["people", _, "certificates"] => Some(Scope::In(Payroll, &[People])),
         ["people" | "recruitment", ..] => one(People),
         _ => None,
     }

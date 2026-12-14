@@ -173,8 +173,15 @@ Each profile has two light checklists, onboarding and offboarding, of free-text 
 - offboarding: resignation or termination letter and notice, assets returned, access removed, work permit
   and visa cancelled, insurance cancelled, final settlement.
 
-The **final settlement** step links to Payroll → Gratuity as of the last working day
-(`/payroll?tab=gratuity&as_of=`), where Art. 51 is applied. People does not calculate gratuity again.
+The **final settlement** step opens Payroll's final settlement for this employee and the last working day
+(`/payroll?tab=runs&settle=<id>&last_day=`), where the gratuity (Art. 51), unused leave, notice pay, ticket and
+loans are worked out and paid within 14 days (Art. 53): [PAYROLL.md](PAYROLL.md#final-settlement). People does
+not calculate gratuity again.
+
+The **experience certificate** of Decree-Law 33/2021 Art. 13(11) is issued once the settlement is approved
+(`POST /people/:id/certificates {kind: "experience"}`): a bilingual PDF numbered per company with the joining
+and end dates, total service, job title, last wage and the reason the contract ended, in neutral words. It shows
+the wage, so it needs payroll access as well: [PAYROLL.md](PAYROLL.md#experience-certificate).
 
 **Assets** list what was given and when it was returned: laptop, phone, car, SIM card, access card or other,
 with a description and a serial or plate number.
@@ -294,6 +301,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `GET /people/org-chart` | `{roots: [{id, name, designation, department, reports: […]}]}` |
 | `GET`, `PUT /people/settings` | `{reminder_days, retention_days, stages: [{id, name}]}` |
 | `POST /people/:id/documents` | Add a current document: `kind`, `number`, `issued_on`, `expires_on`, `note`, `file` (data URL), `filename`. |
+| `GET`, `POST /people/:id/certificates` | `POST {kind: "experience"}`: the numbered experience certificate (PDF; `409 no_settlement` before an approved final settlement); `GET`: those issued (`number`, `issued_at`, `issued_by`). Needs the payroll area too. Audited as `people.certificate_issued`. |
 | `GET /people/documents` | Current and pending documents of current employees, with `employee_name` and `days_left`, soonest first. |
 | `PUT`, `DELETE /people/documents/:doc` | Edit (a new expiry date restarts the reminders) or delete. |
 | `GET /people/documents/:doc/file` | The file. |

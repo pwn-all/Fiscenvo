@@ -11,7 +11,7 @@
 //!
 //! Contract for other modules: return balanced `Posting`s from `postings()` (see `registry`), using
 //! the account codes in `acct` (bank accounts may use their own codes from 1010 up).
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -45,6 +45,8 @@ pub mod acct {
     pub const INVENTORY: &str = "1200";
     pub const VAT_INPUT: &str = "1300";
     pub const PREPAID: &str = "1400";
+    /// Loans and salary advances to employees, recovered through payroll (docs/PAYROLL.md "Loans and advances").
+    pub const EMPLOYEE_ADVANCES: &str = "1460";
     pub const FIXED_ASSETS: &str = "1500";
     pub const ACCUMULATED_DEPRECIATION: &str = "1590";
     pub const PAYABLES: &str = "2000";
@@ -55,6 +57,8 @@ pub mod acct {
     pub const SALARIES_PAYABLE: &str = "2200";
     pub const EMPLOYEE_CLAIMS: &str = "2210";
     pub const GRATUITY_PROVISION: &str = "2300";
+    /// Pension contributions withheld and owed to the fund (docs/PAYROLL.md "Pensions").
+    pub const PENSION_PAYABLE: &str = "2310";
     pub const DEFERRED_REVENUE: &str = "2400";
     pub const ACCRUED_EXPENSES: &str = "2500";
     pub const CORPORATE_TAX_PAYABLE: &str = "2600";
@@ -73,6 +77,7 @@ pub mod acct {
     pub const RENT: &str = "6100";
     pub const UTILITIES: &str = "6200";
     pub const SALARIES: &str = "6300";
+    pub const PENSION_EMPLOYER: &str = "6305";
     pub const GRATUITY: &str = "6310";
     pub const TRAVEL: &str = "6400";
     pub const ENTERTAINMENT: &str = "6500";
@@ -113,6 +118,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::INVENTORY, "Inventory", AccountType::Asset),
     (acct::VAT_INPUT, "VAT recoverable (input)", AccountType::Asset),
     (acct::PREPAID, "Prepaid expenses", AccountType::Asset),
+    (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
     (acct::FIXED_ASSETS, "Property, plant and equipment", AccountType::Asset),
     (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
@@ -122,6 +128,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
     (acct::EMPLOYEE_CLAIMS, "Employee reimbursements payable", AccountType::Liability),
     (acct::GRATUITY_PROVISION, "End-of-service gratuity provision", AccountType::Liability),
+    (acct::PENSION_PAYABLE, "Pension contributions payable", AccountType::Liability),
     (acct::DEFERRED_REVENUE, "Deferred revenue and customer advances", AccountType::Liability),
     (acct::ACCRUED_EXPENSES, "Accrued expenses", AccountType::Liability),
     (acct::CORPORATE_TAX_PAYABLE, "Corporate Tax payable", AccountType::Liability),
@@ -138,6 +145,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::RENT, "Rent", AccountType::Expense),
     (acct::UTILITIES, "Utilities", AccountType::Expense),
     (acct::SALARIES, "Salaries and wages", AccountType::Expense),
+    (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
     (acct::GRATUITY, "End-of-service gratuity", AccountType::Expense),
     (acct::TRAVEL, "Travel", AccountType::Expense),
     (acct::ENTERTAINMENT, "Entertainment", AccountType::Expense),
@@ -253,6 +261,10 @@ pub struct CustomAccount {
 pub struct LedgerSettings {
     pub basis: Basis,
     pub accounts: Vec<CustomAccount>,
+    /// Default accounts that live on another code because the company's own account held theirs when they came
+    /// (`claim_roles`): default code → code.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -287,15 +299,15 @@ async fn save_settings(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Ledger
 
 pub fn chart(s: &LedgerSettings) -> Vec<Account> {
     // A custom account keeps a code the default chart took later (2150, 5150, 5160 came with excise, 7350
-    // with the point of sale).
+    // with the point of sale); defaults added since move to their own code (`claim_roles`).
     let mut all: Vec<Account> = DEFAULT_ACCOUNTS
         .iter()
-        .filter(|(code, _, _)| !s.accounts.iter().any(|a| a.code == *code))
-        .map(|(code, name, kind)| Account {
-            code: code.to_string(),
-            name: name.to_string(),
-            kind: *kind,
-            custom: false,
+        .filter_map(|(code, name, kind)| {
+            let code = match s.accounts.iter().any(|a| a.code == *code) {
+                true => s.roles.get(*code)?.clone(),
+                false => code.to_string(),
+            };
+            Some(Account { code, name: name.to_string(), kind: *kind, custom: false })
         })
         .chain(s.accounts.iter().map(|a| Account {
             code: a.code.clone(),
@@ -306,6 +318,49 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
         .collect();
     all.sort_by(|a, b| a.code.cmp(&b.code));
     all
+}
+
+/// The code a default account has in this company: its own, or the one `claim_roles` moved it to.
+pub fn role<'a>(s: &'a LedgerSettings, code: &'a str) -> &'a str {
+    s.roles.get(code).map_or(code, String::as_str)
+}
+
+/// Before the app first books to default accounts newer than the company (`codes`), moves each whose code the
+/// company's own account already holds to a free code of the same hundred, and records it: postings meant for the
+/// role never land on the unrelated account (a custom account keeps its code, `chart`).
+pub(crate) async fn claim_roles(st: &AppState, ctx: &CompanyCtx, codes: &[&str]) -> AppResult<()> {
+    let missing = |s: &LedgerSettings| -> Vec<String> {
+        let taken = |c: &str| !s.roles.contains_key(c) && s.accounts.iter().any(|a| a.code == c);
+        codes.iter().filter(|c| taken(c)).map(|c| c.to_string()).collect()
+    };
+    if missing(&settings(st, ctx).await?).is_empty() {
+        return Ok(());
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    // The lock `add_account` and `bank::create_account` allocate codes under.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let mut s = settings(st, ctx).await?;
+    let mut taken: HashSet<String> = full_chart(st, ctx, &s).await?.into_iter().map(|a| a.code).collect();
+    for code in missing(&s) {
+        let n: u32 = code.parse().map_err(|_| AppError::internal("account code"))?;
+        let hundred = n / 100 * 100;
+        let free = (n + 1..hundred + 100)
+            .chain(hundred..n)
+            .map(|c| c.to_string())
+            .find(|c| !taken.contains(c) && !crate::bank::bank_code_ok(c))
+            .ok_or_else(|| {
+                AppError::conflict("no_free_code", format!("No free account code near {code} for a new account"))
+            })?;
+        taken.insert(free.clone());
+        s.roles.insert(code, free);
+    }
+    save_settings(&mut tx, ctx, &s).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.accounts_moved", json!({ "roles": s.roles })).await;
+    Ok(())
 }
 
 /// The chart with the company's own bank accounts (1011… from the bank module) and credit cards (2020…) in it.
@@ -1413,6 +1468,8 @@ pub struct Sources {
     journals: Vec<Journal>,
     /// Module postings with the only basis each belongs to (`None`: both).
     module: Vec<(Option<Basis>, Posting)>,
+    /// `LedgerSettings.roles`: where the pension accounts are, for the cash basis.
+    roles: BTreeMap<String, String>,
     /// The VAT calendar and input tax apportionment settings, when the calendar is set, with the income booked from
     /// bank lines (`recovery::postings`).
     recovery: Option<Box<(crate::filings::Settings, crate::recovery::Settings, Vec<crate::bank::Income>)>>,
@@ -1426,6 +1483,7 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         assets: load_assets(st, ctx).await?,
         journals: load_journals(st, ctx).await?,
         module: registry::module_postings(st, ctx).await?,
+        roles: settings(st, ctx).await?.roles,
         // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
         recovery: Box::pin(async {
             match crate::filings::settings(&st.db, ctx.id).await? {
@@ -1470,7 +1528,10 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     }
     out.sort_by_key(|p| p.date);
     if basis == Basis::Cash {
-        cash_gratuity(&mut out);
+        cash_provision(&mut out, acct::GRATUITY_PROVISION, acct::GRATUITY);
+        // Pension contributions (docs/PAYROLL.md "Pensions") likewise: a cost when paid to the fund out of 2310.
+        let role = |c: &'static str| src.roles.get(c).map_or(c, String::as_str);
+        cash_provision(&mut out, role(acct::PENSION_PAYABLE), role(acct::PENSION_EMPLOYER));
     }
     out
 }
@@ -1479,8 +1540,9 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
 /// leaves a cash or bank account (codes 10xx) against it: a debit to the provision, or to another
 /// liability it was moved to first (e.g. 2200 Salaries payable). Gratuity cleared from a liability without
 /// money follows the other liabilities the same posting credits; money coming back to a liability
-/// gratuity was paid out of (e.g. a reversed payment) undoes that cost. `out` is sorted by date.
-fn cash_gratuity(out: &mut [Posting]) {
+/// gratuity was paid out of (e.g. a reversed payment) undoes that cost. `out` is sorted by date. The same for
+/// any liability (`provision`) the cash basis books nothing into, with its `cost` account.
+fn cash_provision(out: &mut [Posting], provision: &str, cost_account: &str) {
     let money_out = |p: &Posting| -> Decimal {
         p.lines.iter().filter(|l| l.account.starts_with("10")).map(|l| l.credit - l.debit).sum()
     };
@@ -1494,7 +1556,7 @@ fn cash_gratuity(out: &mut [Posting]) {
                 let (mut cash_out, mut cash_in) = (net.max(Decimal::ZERO), (-net).max(Decimal::ZERO));
                 let (mut cost, mut free) = (Decimal::ZERO, Decimal::ZERO);
                 for l in &p.lines {
-                    let held = if l.account == acct::GRATUITY_PROVISION {
+                    let held = if l.account == provision {
                         l.debit
                     } else if let Some(m) = owed.get_mut(&l.account) {
                         let x = l.debit.min(*m);
@@ -1514,18 +1576,15 @@ fn cash_gratuity(out: &mut [Posting]) {
                         y
                     });
                     (cash_in, cost) = (cash_in - back, cost - back);
-                    if l.account != acct::GRATUITY_PROVISION {
+                    if l.account != provision {
                         let x = (l.credit - back).min(free);
                         free -= x;
                         *owed.entry(l.account.clone()).or_default() += back + x;
                     }
                 }
                 if !cost.is_zero() {
-                    let (debit, credit) = if cost > Decimal::ZERO {
-                        (acct::GRATUITY, acct::GRATUITY_PROVISION)
-                    } else {
-                        (acct::GRATUITY_PROVISION, acct::GRATUITY)
-                    };
+                    let (debit, credit) =
+                        if cost > Decimal::ZERO { (cost_account, provision) } else { (provision, cost_account) };
                     p.lines.extend([PostLine::debit(debit, cost.abs()), PostLine::credit(credit, cost.abs())]);
                 }
             }
@@ -3735,6 +3794,7 @@ mod tests {
             assets: vec![],
             journals: vec![],
             module: vec![],
+            roles: BTreeMap::new(),
             recovery: None,
         }
     }
@@ -3744,6 +3804,19 @@ mod tests {
         assert_eq!(year_start(day("2026-12-10"), 12), day("2026-01-01"));
         assert_eq!(year_start(day("2026-03-10"), 3), day("2025-04-01"));
         assert_eq!(year_start(day("2026-04-01"), 3), day("2026-04-01"));
+    }
+
+    #[test]
+    fn a_default_account_moves_off_a_code_the_company_holds() {
+        let own = CustomAccount { code: "2310".into(), name: "Retention held".into(), kind: AccountType::Liability };
+        let mut s = LedgerSettings { accounts: vec![own], ..Default::default() };
+        // Before the move the role has no account of its own; postings would land on "Retention held".
+        assert_eq!(chart(&s).iter().filter(|a| a.name == "Pension contributions payable").count(), 0);
+        s.roles.insert("2310".into(), "2311".into());
+        let c = chart(&s);
+        let at = |code: &str| c.iter().find(|a| a.code == code).map(|a| a.name.as_str());
+        assert_eq!((at("2310"), at("2311")), (Some("Retention held"), Some("Pension contributions payable")));
+        assert_eq!((role(&s, "2310"), role(&s, "6305")), ("2311", "6305"));
     }
 
     #[test]

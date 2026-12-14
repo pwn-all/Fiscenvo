@@ -480,15 +480,23 @@ async fn full_backup_round_trip() {
     )
     .await;
 
-    ceo.ok(
-        "POST",
-        &put("employees"),
-        Some(json!({ "name": "Ravi Kumar", "person_id": "12345678", "nationality": "IN", "designation": "Clerk",
+    let ravi = ceo
+        .ok(
+            "POST",
+            &put("employees"),
+            Some(json!({ "name": "Ravi Kumar", "person_id": "12345678", "nationality": "IN", "designation": "Clerk",
                      "joining_date": "2023-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
                      "basic": "6000", "housing": "2000", "transport": "500", "other_allowances": "0" })),
+        )
+        .await;
+    ceo.ok("POST", &put("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    ceo.ok(
+        "POST",
+        &put("payroll/loans"),
+        Some(json!({ "employee_id": ravi["id"], "kind": "advance", "date": "2026-11-20", "amount": "1500",
+                     "instalment": "500", "start_month": "2026-12" })),
     )
     .await;
-    ceo.ok("POST", &put("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
     // People (HR) and recruitment: a profile with a document and its file, the settings, a position and an
     // applicant with a CV (docs/PEOPLE.md).
     let mona = ceo
@@ -680,6 +688,7 @@ async fn full_backup_round_trip() {
         "journals",
         "bank_transactions",
         "employees",
+        "employee_loans",
         "crm_deals",
         "time_entries",
         "pos_sales",

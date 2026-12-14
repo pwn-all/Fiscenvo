@@ -410,6 +410,11 @@ async fn housekeeping_round(st: &AppState) {
         Ok(n) => tracing::info!("sent {n} employee document expiry reminder(s)"),
         Err(e) => tracing::warn!("document expiry reminders failed: {e:?}"),
     }
+    match payroll::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} payroll due reminder(s)"),
+        Err(e) => tracing::warn!("payroll reminders failed: {e:?}"),
+    }
     match contracts::send_reminders(st).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),

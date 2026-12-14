@@ -402,7 +402,29 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    login under **Self-service** in their profile. They see **My profile**, update their contacts and send
    renewed documents, which you accept or refuse under **People → Documents**. They never see anyone else.
 4. When someone leaves, set their **Last working day** and use **Onboarding and assets → Offboarding**. The
-   **Final settlement** step opens the end-of-service gratuity in Payroll for that day.
+   **Final settlement** step opens the employee's final settlement in Payroll for that day (see Payroll below).
+
+### Payroll
+
+**Payroll** (owners and admins) pays employees through the Wage Protection System. Details and legal sources:
+[PAYROLL.md](../PAYROLL.md).
+
+1. **Employees**: pay, bank details and, for UAE and GCC nationals, the **Pension** fund (GPSSA, Abu Dhabi
+   Pension Fund or the home GCC scheme) with the day first insured. Contributions are worked out on each run:
+   the employee's share is deducted, the employer's booked, the government's shown.
+2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
+   the instalments; remove one from a run to skip a month.
+3. **Pay runs**: create the month's run, adjust variable pay, unpaid leave and typed deductions, then
+   **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
+   AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
+   Download the WPS file and the **Pension contributions** schedule, then mark the run paid, or match the WPS
+   transfer on the bank statement to the run in **Bank**.
+4. **Final settlement**: for a leaver, choose the last working day and the reason. Gratuity, unused leave,
+   notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
+   the statement for the employee to sign, and issue the **Experience certificate**.
+5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
+   payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
+   before payday.
 
 **Recruitment.** Add positions, then publish the **careers page** (**Recruitment → Careers page and
 privacy**) and share its link. Applications arrive encrypted for the company. Move applicants through the

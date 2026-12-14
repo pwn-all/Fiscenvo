@@ -738,6 +738,26 @@ impl Book {
     }
 }
 
+/// Annual leave days not taken at `as_of`, for a leaver's final settlement (`payroll::settlement`); `None` when
+/// the company keeps no leave here (no attendance settings): the balance would count every day accrued as unused.
+pub(crate) async fn annual_balance(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    e: &Employee,
+    as_of: Date,
+) -> AppResult<Option<Decimal>> {
+    let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attendance_settings WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if !used {
+        return Ok(None);
+    }
+    let first = as_of.replace_day(1).expect("day 1");
+    let book = Book::load(st, ctx, Some(e.id), first).await?.with_absences(st, ctx, Some(e.id)).await?;
+    Ok(Some(book.balances(e, as_of)["annual"]["balance"].as_str().and_then(|b| b.parse().ok()).unwrap_or_default()))
+}
+
 async fn employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
     crate::payroll::load_employees(st, ctx).await
 }

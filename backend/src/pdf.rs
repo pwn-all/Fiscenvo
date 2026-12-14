@@ -1596,6 +1596,49 @@ pub fn table(title: &str, notes: &[String], header: &[String], rows: &[Vec<Strin
     finish(&l, title)
 }
 
+/// A letter or statement on A4: a title, paragraphs, label/value rows (labels wrapped, values bold at the right; a
+/// row with both empty leaves a gap) and closing paragraphs. Final settlement statements and experience certificates.
+pub fn letter(title: &str, intro: &[String], rows: &[(String, String)], outro: &[String]) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let content = W - 2.0 * M;
+    let top = M + 20.0;
+    let mut y = top;
+    l.text(M, y, 15.0, true, INK, title);
+    y += 28.0;
+    for p in intro {
+        y = l.para(y, content, 9.5, false, INK, p) + 4.0;
+    }
+    y += 6.0;
+    let (label_w, value_w) = (content * 0.62, content * 0.36);
+    for (label, value) in rows {
+        if label.is_empty() && value.is_empty() {
+            y += 8.0;
+            continue;
+        }
+        let lines = l.sh.wrap(label, 9.0, false, label_w);
+        if y + 13.0 * lines.len() as f32 > BOTTOM {
+            l.pages.push(Vec::new());
+            y = top;
+        }
+        for (k, line) in lines.iter().enumerate() {
+            l.text(M, y + 13.0 * k as f32, 9.0, false, MUTED, line);
+        }
+        l.right(W - M, y, 9.0, true, INK, &fit(&l.sh, value, 9.0, true, value_w));
+        y += 13.0 * lines.len() as f32 + 3.0;
+        l.rect(M, y - 8.0, content, 0.5, RULE);
+        y += 8.0;
+    }
+    y += 10.0;
+    for p in outro {
+        if y + 14.0 > BOTTOM {
+            l.pages.push(Vec::new());
+            y = top;
+        }
+        y = if p.is_empty() { y + 10.0 } else { l.para(y, content, 9.5, false, INK, p) + 4.0 };
+    }
+    finish(&l, title)
+}
+
 /// Draws a layout's pages into a document.
 fn draw(doc: &mut Document, l: &Layout) {
     let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));

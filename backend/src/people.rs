@@ -868,6 +868,109 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{p}/me/documents/{{doc}}/file"), get(my_doc_file))
         .route(&format!("{p}/{{id}}"), get(read).put(update).delete(remove))
         .route(&format!("{p}/{{id}}/documents"), post(add_document))
+        .route(&format!("{p}/{{id}}/certificates"), get(list_certificates).post(issue_certificate))
+}
+
+#[derive(Deserialize)]
+struct CertificateIn {
+    kind: String,
+}
+
+/// Certificates issued to an employee: kind, number, when and by whom.
+async fn list_certificates(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Admin)?;
+    load_one(&st, &ctx, id).await?;
+    let rows = sqlx::query(
+        "SELECT id, kind, number, created_at, data FROM employee_certificates WHERE company_id = $1 AND employee_id = $2 \
+         ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let cid: Uuid = r.get("id");
+            let data: Value = open_doc(&ctx.dek, "employee_certificates", cid, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok(json!({ "id": cid, "kind": r.get::<String, _>("kind"), "number": r.get::<i32, _>("number"),
+                       "issued_at": rfc3339(r.get("created_at")), "issued_by": data["by"] }))
+        })
+        .collect::<AppResult<Vec<_>>>()
+        .map(Json)
+}
+
+/// The experience certificate of Federal Decree-Law No. 33 of 2021, Art. 13(11): free of charge, at the end of the
+/// contract, with the joining and end dates, the total service, the job, the last wage and how the contract ended,
+/// and nothing that could harm the worker. Numbered per company; it shows pay, so it needs payroll (`access.rs`).
+async fn issue_certificate(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CertificateIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    if req.kind != "experience" {
+        return Err(AppError::field("kind", "invalid"));
+    }
+    let rows = crate::payroll::certificate_fields(&st, &ctx, id).await?;
+    let name = rows.first().map(|r| r.1.clone()).unwrap_or_default();
+    let company = ctx.profile(&st.db).await?;
+    let cert = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("certificates:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let number: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(max(number), 0) + 1 FROM employee_certificates WHERE company_id = $1 AND kind = $2",
+    )
+    .bind(ctx.id)
+    .bind(&req.kind)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored = json!({ "rows": rows, "by": ctx.auth.name });
+    sqlx::query(
+        "INSERT INTO employee_certificates (id, company_id, employee_id, kind, number, data) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(cert)
+    .bind(ctx.id)
+    .bind(id)
+    .bind(&req.kind)
+    .bind(number)
+    .bind(seal_doc(&ctx.dek, "employee_certificates", cert, &stored))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.certificate_issued", json!({ "employee_id": id, "kind": req.kind, "number": number }))
+        .await;
+    let employer = company
+        .legal_name_ar
+        .as_deref()
+        .map_or(company.legal_name.clone(), |ar| format!("{} · {ar}", company.legal_name));
+    let intro = [
+        format!("{employer} · No. EXP-{number:04} · {}", crate::invoices::today()),
+        format!(
+            "To whom it may concern: this is to certify that {name} was employed by {} as stated below.",
+            company.legal_name
+        ),
+        format!(
+            "إلى من يهمه الأمر: نُشهد بموجب هذا أن {name} كان موظفًا لدى {} كما هو مذكور أدناه.",
+            company.legal_name_ar.as_deref().unwrap_or(&company.legal_name)
+        ),
+    ];
+    let outro = [
+        "Issued free of charge at the employee's request (Federal Decree-Law No. 33 of 2021, Art. 13(11)).".to_string(),
+        "يُصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".to_string(),
+        String::new(),
+        format!("{}: ____________________", crate::pdf::bi("Authorised signatory", "المفوض بالتوقيع")),
+    ];
+    let pdf = crate::pdf::letter(&crate::pdf::bi("Experience certificate", "شهادة الخبرة"), &intro, &rows, &outro)
+        .map_err(AppError::internal)?;
+    Ok(crate::io::download("application/pdf", format!("experience-certificate-{number:04}.pdf"), pdf))
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
@@ -1301,6 +1404,12 @@ pub const ROTATED: &[Rotated] = &[
         aad: "employee_documents-file",
         select: "SELECT id, file_enc AS data FROM employee_documents WHERE company_id = $1 AND file_enc IS NOT NULL",
         update: "UPDATE employee_documents SET file_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "employee_certificates.data",
+        aad: "employee_certificates",
+        select: "SELECT id, data FROM employee_certificates WHERE company_id = $1",
+        update: "UPDATE employee_certificates SET data = $2 WHERE id = $1",
     },
     Rotated {
         column: "people_settings.data",

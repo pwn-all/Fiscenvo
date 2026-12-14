@@ -979,7 +979,8 @@ async fn settle(
     .bind(ctx.id)
     .bind(ids)
     .bind(from)
-    .bind(paid.map(|p| p.source_id))
+    // An undo by a bank line finds no claim of a run (no run has a line's id); one by a run (`unsettle_run`) its own.
+    .bind(paid.map_or(source, |p| p.source_id))
     .fetch_all(&mut *conn)
     .await?;
     if paid.is_some() && rows.len() != ids.len() {
@@ -1062,6 +1063,20 @@ pub(crate) async fn settle_run(
     .await?;
     let paid = Reimbursement { via: "payroll".into(), date: date.to_string(), account: account.into(), source_id: run };
     settle(conn, ctx, &ids, Some(&paid), run).await?;
+    Ok(ids.len())
+}
+
+/// A payroll run's payment was moved or undone (a bank match, `payroll::settle_bank`): the claims it reimbursed are
+/// approved again, to be settled with its payment as it is now.
+pub(crate) async fn unsettle_run(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: Uuid) -> AppResult<usize> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM expense_claims WHERE company_id = $1 AND payroll_run_id = $2 AND status = 'reimbursed'",
+    )
+    .bind(ctx.id)
+    .bind(run)
+    .fetch_all(&mut *conn)
+    .await?;
+    settle(conn, ctx, &ids, None, run).await?;
     Ok(ids.len())
 }
 

@@ -76,6 +76,8 @@ reference: undoing the line removes it, and matching again reuses it instead of 
   the claims' total in AED and link only claims (`422 links: claims_only`). The claim posts Dr 2210,
   Cr this account's ledger code; undoing the match makes it owed again. The expenses an employee paid
   are not suggested on their own.
+- **Payroll runs and returned salaries** (see below): a WPS transfer pays a pay run; a salary the bank
+  returned, or paid again, is linked to the run and the employee.
 - **Marketplace payouts** (money in, or out when the seller owes the marketplace): a line of exactly a
   booked settlement's payout is suggested as *Marketplace payout*; accepting it categorises the line to
   1160 Marketplace clearing and marks the payout as in the bank. One line per payout
@@ -94,6 +96,30 @@ suggestion, I ignores, J moves to the next line.
 **Ask AI** sends the line's text, date and amount (never other data) to the company's AI provider and
 returns what the line most likely is: an expense with supplier, category and VAT treatment (validated
 like manual input), or an account to post to.
+
+### Payroll runs and returned salaries
+
+A WPS transfer leaves the bank as one debit for the run's net pay
+([PAYROLL.md](PAYROLL.md#pay-runs)):
+
+- **Pay run** (`{ links: [{ kind: "payroll_run", id }] }`, money out): the line must be exactly the run's net pay
+  in AED (`422 links: allocations_must_equal_amount`) of an approved or paid run, matched once. An approved run
+  becomes paid on the line's date from the line's account, as **Mark as paid** does (with the expense claims paid
+  with it). A run marked paid on another date or from another account moves its payment to the line's: the old
+  and the new dates must be open (`409 period_locked`). Undoing the match puts back what it changed (an approved
+  run is approved again and its net owed in 2200); a run that would become unpaid while a salary of it is
+  returned keeps the match until that return is undone (`409 salary_returned`).
+- **Returned salary** (`{ kind: "payroll_return", id: <run>, employee_id }`): money in that the bank returned for
+  one employee of a paid run (at most their net pay) puts it back in 2200 Salaries payable, owed again; money out
+  paying it again (at most what is open) clears it. On the cash basis the return reduces the salary cost until it
+  is paid again. A return its payment again relies on cannot be undone first (`409 return_paid_again`).
+- **Suggestions** list a run whose net equals a payment within 7 days of its payment or due date, or with WPS,
+  SALARY or PAYROLL in the text; owners and admins who reach payroll also get a salary coming back (or paid again)
+  for one employee when the text has those words. They are never accepted automatically.
+- **Access**: matching a run needs the bank area and payroll totals in the books (owners, admins, and accountants
+  or viewers granted payroll totals); a returned salary names an employee, so it needs an owner or admin with the
+  payroll area. Either pays salaries as **Mark as paid** does: through an API token, matching or undoing them
+  needs the `full` scope (`403 insufficient_scope`).
 
 ## Automation
 

@@ -538,6 +538,7 @@ pub const KEYS: &[&str] = &[
     "outreach/messages/",
     "outreach/targets/",
     "payment-batches/",
+    "payroll/loans/",
     "payroll/runs/",
     "people/",
     "people/documents/",
@@ -812,6 +813,17 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("employees/".into(), emp.clone());
     ids.insert("attendance/people/".into(), emp.clone());
     ids.insert("payroll/runs/".into(), id_of(&post!("payroll/runs", json!({ "month": "2026-11" }))));
+    let loan = post!(
+        "payroll/loans",
+        json!({ "employee_id": emp, "kind": "advance", "date": "2026-11-20", "amount": "1500", "instalment": "500",
+                "start_month": "2026-12", "note": format!("{m} school fees") })
+    );
+    ids.insert("payroll/loans/".into(), id_of(&loan));
+    post!(
+        "payroll/settlements",
+        json!({ "employee_id": emp, "last_day": "2026-12-31", "reason": "resignation", "leave_days": "4", "ticket": "1200",
+                "deductions": [{ "kind": "other", "amount": "100", "note": format!("{m} laptop charger") }] })
+    );
     let shift = post!(
         "attendance/shifts",
         json!({ "employee_id": emp, "date": "2026-12-01", "punches": [{ "kind": "in", "at": "2026-12-01T08:00:00+04:00" }],

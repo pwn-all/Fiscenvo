@@ -1,12 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, post, put } from '#lib/api.ts';
+	import { del, downloadBlob, get, getBlob, post, postBlob, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, today } from '#lib/format.ts';
-	import type { Employee, EmployeeInput, Gratuity, PayrollSettings, Run, RunSummary } from '#lib/payroll.ts';
+	import type { Deduction, DeductionKind, Employee, EmployeeInput, Gratuity, Loan, PayrollSettings, Run, RunSummary, WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -15,15 +15,22 @@
 	import PayrollImport from '#lib/components/PayrollImport.svelte';
 	import { hm } from '#lib/attendance.ts';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import Picker from '#lib/components/Picker.svelte';
+	import PensionFields from '#lib/components/PensionFields.svelte';
+	import PayrollLoans from '#lib/components/PayrollLoans.svelte';
+	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
+	import DeductionRows from '#lib/components/DeductionRows.svelte';
 
-	type Tab = 'runs' | 'employees' | 'gratuity' | 'settings';
+	type Tab = 'runs' | 'employees' | 'loans' | 'gratuity' | 'wps' | 'settings';
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}`);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'runs');
 	const tabs = $derived<{ id: Tab; label: string }[]>([
 		{ id: 'runs', label: t('prl.tab_runs') },
 		{ id: 'employees', label: t('prl.tab_employees') },
+		{ id: 'loans', label: t('loan.tab') },
 		{ id: 'gratuity', label: t('prl.tab_gratuity') },
+		{ id: 'wps', label: t('wps.tab') },
 		{ id: 'settings', label: t('prl.tab_settings') }
 	]);
 
@@ -46,8 +53,9 @@
 		if (!isAdmin()) return;
 		untrack(() => {
 			if (current === 'runs' && !runs) load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
-			if (current === 'employees' && !employees) load<Employee[]>('/employees', (v) => (employees = v));
+			if ((current === 'employees' || current === 'loans') && !employees) load<Employee[]>('/employees', (v) => (employees = v));
 			if (current === 'gratuity') loadGratuity();
+			if (current === 'wps') loadWps();
 			if (current === 'settings' && !settings) load<PayrollSettings>('/payroll/settings', (v) => (settings = v));
 		});
 	});
@@ -57,7 +65,18 @@
 	let run = $state<Run | null>(null);
 	let runOpen = $state(false);
 	let busy = $state('');
-	let edits = $state<Record<string, { variable: string; deductions: string; leave_days: number }>>({});
+	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[] }>>({});
+	let openItems = $state<string | null>(null);
+	let loanLabels = $state<Record<string, string>>({});
+	// Approval refused for UAE nationals below the minimum wage: who, and the approver's reason to go ahead.
+	let belowMinimum = $state<string[]>([]);
+	let overrideReason = $state('');
+	// A final settlement for a leaver, also opened from People's offboarding (`?settle=<employee>&last_day=`).
+	let settleOpen = $state(!!page.url.searchParams.get('settle'));
+	const settlePreset = page.url.searchParams.get('settle') ? { employee_id: page.url.searchParams.get('settle')!, last_day: page.url.searchParams.get('last_day') ?? undefined } : null;
+	$effect(() => {
+		if (settleOpen && isAdmin()) untrack(() => !employees && load<Employee[]>('/employees', (v) => (employees = v)));
+	});
 	let lineErrors = $state<Record<string, string>>({});
 	let paidOn = $state(today());
 	let importOpen = $state(false);
@@ -78,9 +97,28 @@
 
 	function showRun(r: Run) {
 		run = r;
-		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, deductions: l.deductions, leave_days: l.leave_days }]));
+		// A line saved before typed deductions has its total only: shown as one "other" deduction.
+		const items = (l: Run['lines'][number]) => {
+			const typed = l.deduction_items ?? [];
+			const rest = Number(l.deductions) - typed.reduce((s, d) => s + Number(d.amount), 0) - Number(l.pension?.employee ?? 0) - Number(l.attendance?.deductions ?? 0);
+			return rest > 0.004 ? [...typed, { kind: 'other' as const, amount: rest.toFixed(2), note: '' }] : typed.map((d) => ({ ...d }));
+		};
+		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l) }]));
 		lineErrors = {};
+		belowMinimum = [];
+		overrideReason = '';
+		openItems = null;
 		runOpen = true;
+		if (r.lines.some((l) => l.deduction_items?.some((d) => d.loan_id))) loadLoanLabels();
+	}
+
+	async function loadLoanLabels() {
+		try {
+			const loans = await get<Loan[]>(`${base}/payroll/loans`);
+			loanLabels = Object.fromEntries(loans.map((l) => [l.id, `${date(l.date)} · ${t('loan.left', { amount: money(l.balance) })}`]));
+		} catch {
+			loanLabels = {};
+		}
 	}
 
 	async function openRun(id: string) {
@@ -92,21 +130,31 @@
 	}
 
 	/** Live preview of the server's formula: fixed pay pro rata to the month's calendar days (imported runs: as paid). */
+	function deductionsOf(l: Run['lines'][number]) {
+		const ed = edits[l.employee_id];
+		if (!ed) return Number(l.deductions);
+		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(l.pension?.employee ?? 0) + Number(l.attendance?.deductions ?? 0);
+	}
 	function preview(l: Run['lines'][number]) {
-		const ed = edits[l.employee_id] ?? { variable: '0', deductions: '0', leave_days: 0 };
+		const ed = edits[l.employee_id] ?? { variable: '0', leave_days: 0, items: [] };
 		const [y, m] = l.start.split('-').map(Number);
 		const monthDays = new Date(Date.UTC(y!, m!, 0)).getUTCDate();
 		const fixed = l.paid_fixed != null ? Number(l.paid_fixed) : Math.round((Number(l.fixed) * Math.max(0, l.days - Number(ed.leave_days || 0))) / monthDays * 100) / 100;
-		return fixed + Number(ed.variable || 0) - Number(ed.deductions || 0);
+		return fixed + Number(ed.variable || 0) - deductionsOf(l);
 	}
 	const previewTotal = $derived(run ? run.lines.reduce((s, l) => s + preview(l), 0) : 0);
+	const hasPension = $derived(!!run?.lines.some((l) => l.pension));
+	const DEDUCTION_KINDS: DeductionKind[] = ['other', 'absence', 'advance', 'loan', 'penalty', 'overpayment', 'damage', 'iloe_fine'];
 
 	async function saveRun() {
 		if (!run) return;
 		busy = 'save';
 		lineErrors = {};
 		try {
-			const lines = run.lines.map((l) => ({ employee_id: l.employee_id, ...edits[l.employee_id], leave_days: Number(edits[l.employee_id]?.leave_days || 0) }));
+			const lines = run.lines.map((l) => {
+				const ed = edits[l.employee_id]!;
+				return { employee_id: l.employee_id, variable: ed.variable, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount) };
+			});
 			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, { lines }));
 			toast(t('prl.saved'));
 			runs = null;
@@ -119,9 +167,9 @@
 		}
 	}
 
-	async function act(kind: 'approve' | 'paid' | 'delete') {
+	async function act(kind: 'approve' | 'paid' | 'delete', override = false) {
 		if (!run) return;
-		if (kind === 'approve' && !(await ask({ title: t('prl.approve_title'), body: t('prl.approve_body'), confirm: t('prl.approve') }))) return;
+		if (kind === 'approve' && !override && !(await ask({ title: t('prl.approve_title'), body: t('prl.approve_body'), confirm: t('prl.approve') }))) return;
 		if (kind === 'delete' && !(await ask({ title: t('prl.delete_run_title'), confirm: t('prl.delete_run'), danger: true }))) return;
 		busy = kind;
 		try {
@@ -130,17 +178,43 @@
 				runOpen = false;
 				toast(t('prl.run_deleted'));
 			} else {
-				showRun(await post<Run>(`${base}/payroll/runs/${run.id}/${kind}`, kind === 'paid' ? { date: paidOn } : {}));
+				const body = kind === 'paid' ? { date: paidOn } : override ? { minimum_wage_override: overrideReason } : {};
+				const r = await post<Run>(`${base}/payroll/runs/${run.id}/${kind}`, body);
+				showRun(r);
 				toast(kind === 'approve' ? t('prl.approved') : t('prl.marked_paid'));
+				if (r.warnings?.length) run.warnings = r.warnings;
 			}
 			runs = null;
 			load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
 		} catch (e) {
+			// UAE nationals below the minimum wage: name them, and ask for the reason to approve anyway.
+			const fields = fieldErrors(e);
+			const below = Object.entries(fields).filter(([, code]) => code === 'below_emirati_minimum_wage').map(([k]) => run?.lines[Number(k.split('.')[1])]?.name ?? '');
+			if (kind === 'approve' && below.length) belowMinimum = below;
+			else lineErrors = fields;
 			toastError(e);
 		} finally {
 			busy = '';
 		}
 	}
+
+	async function downloadFile(path: string, filename: string) {
+		try {
+			downloadBlob(await getBlob(`${base}${path}`), filename);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function certificate(employee: string) {
+		try {
+			downloadBlob(await postBlob(`${base}/people/${employee}/certificates`, { kind: 'experience' }), 'experience-certificate.pdf');
+			toast(t('stl.certificate_issued'));
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	const nameOf = (id: string) => run?.lines.find((l) => l.employee_id === id)?.name ?? '';
 
 	// Approved attendance timesheets: added to a line (or taken back out) on the admin's click, never silently.
 	async function applyAttendance(ids: string[], remove = false) {
@@ -196,7 +270,7 @@
 	let empErrors = $state<Record<string, string>>({});
 
 	function editEmployee(e: Employee | null) {
-		emp = e ? { ...e, custom_fields: { ...e.custom_fields } } : blank();
+		emp = e ? { ...e, custom_fields: { ...e.custom_fields }, pension: e.pension ? { ...e.pension, components: e.pension.components && [...e.pension.components] } : null } : blank();
 		empErrors = {};
 		empOpen = true;
 	}
@@ -243,6 +317,14 @@
 		load<Gratuity>(`/payroll/gratuity?as_of=${asOf}`, (v) => (gratuity = v));
 	}
 
+	// The WPS calendar: when each month's wages were due and paid (Ministerial Resolution 340/2026).
+	let wpsYear = $state(today().slice(0, 4));
+	let wps = $state<WpsCompliance | null>(null);
+	function loadWps() {
+		wps = null;
+		load<WpsCompliance>(`/payroll/wps-compliance?year=${wpsYear}`, (v) => (wps = v));
+	}
+
 	let setErrors = $state<Record<string, string>>({});
 	async function saveSettings(e: SubmitEvent) {
 		e.preventDefault();
@@ -287,10 +369,11 @@
 
 		{#if tab === 'runs'}
 			<div class="stack">
-				<form class="card row new-run" onsubmit={createRun}>
+				<form class="card row new-run wrap" onsubmit={createRun}>
 					<div class="grow"><Field id="prl-month" label={t('prl.month')} type="month" bind:value={newMonth} /></div>
 					<button class="btn primary" type="submit" disabled={!!busy || !newMonth}><Icon name="plus" size={18} />{t('prl.new_run')}</button>
 					<button class="btn" type="button" onclick={() => (importOpen = true)}><Icon name="upload" size={18} />{t('pim.open')}</button>
+					<button class="btn" type="button" onclick={() => (settleOpen = true)}><Icon name="wallet" size={18} />{t('stl.new')}</button>
 				</form>
 				<section class="card flush" aria-live="polite">
 					{#if !runs}
@@ -303,12 +386,15 @@
 								<li>
 									<button type="button" class="list-item item" onclick={() => openRun(r.id)}>
 										<span class="grow stack tight">
-											<span class="strong">{monthLabel(r.month)} {r.month.slice(0, 4)}</span>
-											<span class="small muted">{t('prl.employees_count', { n: r.employees })}{#if r.source === 'imported'}{' · '}{t('pim.source')}{/if}{#if r.paid_on}{' · '}{t('prl.paid_on', { date: date(r.paid_on) })}{/if}</span>
+											<span class="strong">{#if r.kind === 'settlement'}{t('stl.title')} · {r.name}{:else}{monthLabel(r.month)} {r.month.slice(0, 4)}{/if}</span>
+											<span class="small muted">{#if r.kind === 'settlement'}{t('stl.due', { date: date(r.due_on) })}{:else}{t('prl.employees_count', { n: r.employees })}{/if}{#if r.source === 'imported'}{' · '}{t('pim.source')}{/if}{#if r.paid_on}{' · '}{t('prl.paid_on', { date: date(r.paid_on) })}{/if}</span>
 										</span>
 										<span class="stack tight end">
 											<span class="strong num">{money(r.net)}</span>
-											<span class="badge {statusTone[r.status]}">{tc('prlst', r.status)}</span>
+											<span class="row tight">
+												{#if r.late_days > 0}<span class="badge danger">{t('wps.late', { n: r.late_days })}</span>{:else if r.status !== 'paid' && r.due_on < today()}<span class="badge danger">{t('wps.overdue')}</span>{/if}
+												<span class="badge {statusTone[r.status]}">{tc('prlst', r.status)}</span>
+											</span>
 										</span>
 										<Icon name="chevron" size={18} />
 									</button>
@@ -348,6 +434,73 @@
 					{/if}
 				</section>
 			</div>
+		{:else if tab === 'loans'}
+			{#if employees}<PayrollLoans {cid} {employees} />{:else}<div class="skeleton" style="height: 120px"></div>{/if}
+		{:else if tab === 'wps'}
+			<div class="stack">
+				<p class="small muted">{t('wps.intro')}</p>
+				<form
+					class="card row new-run"
+					onsubmit={(e) => {
+						e.preventDefault();
+						loadWps();
+					}}
+				>
+					<div class="grow"><Field id="wps-year" label={t('wps.year')} type="number" min="2020" max="2100" bind:value={wpsYear} /></div>
+					<button class="btn" type="submit"><Icon name="refresh" size={18} />{t('prl.calculate')}</button>
+				</form>
+				<section class="card flush">
+					{#if !wps}
+						<div class="stack pad"><div class="skeleton" style="height: 120px"></div></div>
+					{:else if !wps.months.length}
+						<p class="empty">{t('wps.empty')}</p>
+					{:else}
+						<div class="table-wrap">
+							<table class="table">
+								<thead>
+									<tr><th>{t('prl.month')}</th><th>{t('wps.due_on')}</th><th>{t('wps.paid_on')}</th><th>{t('wps.status')}</th><th class="num">{t('wps.under_85')}</th></tr>
+								</thead>
+								<tbody>
+									{#each wps.months as m (m.month)}
+										<tr>
+											<td>
+												{#if m.run_id}<button type="button" class="link" onclick={() => openRun(m.run_id!)}>{monthLabel(m.month)}</button>{:else}{monthLabel(m.month)}{/if}
+												<br /><span class="small muted">{t('prl.employees_count', { n: m.employees })}</span>
+											</td>
+											<td>{date(m.due_on)}</td>
+											<td>{m.paid_on ? date(m.paid_on) : '—'}</td>
+											<td>
+												{#if m.late_days}<span class="badge danger">{t('wps.late', { n: m.late_days })}</span>
+												{:else if m.overdue_days > 0 && m.employees}<span class="badge danger">{t('wps.overdue_days', { n: m.overdue_days })}</span>
+												{:else if m.paid_on}<span class="badge ok">{t('wps.on_time')}</span>
+												{:else if m.status}<span class="badge">{tc('prlst', m.status)}</span>
+												{:else}<span class="muted">—</span>{/if}
+											</td>
+											<td class="num">{#if m.under_85.length}<span class="badge warn">{m.under_85.length}</span>{:else if m.under_85_lawful.length}<span class="badge">{m.under_85_lawful.length}*</span>{:else}0{/if}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+				</section>
+				<p class="small muted">{t('wps.under_85_hint')}</p>
+				{#if wps?.settlements.length}
+					<section class="card flush" aria-labelledby="wps-stl">
+						<span id="wps-stl" class="section-title pad">{t('wps.settlements')}</span>
+						<ul class="list">
+							{#each wps.settlements as x (x.run_id)}
+								<li>
+									<button type="button" class="list-item item" onclick={() => openRun(x.run_id)}>
+										<span class="grow stack tight"><span class="strong">{x.name}</span><span class="small muted">{t('stl.due', { date: date(x.due_on) })}{#if x.paid_on}{' · '}{t('prl.paid_on', { date: date(x.paid_on) })}{/if}</span></span>
+										{#if x.late_days}<span class="badge danger">{t('wps.late', { n: x.late_days })}</span>{:else}<span class="badge {statusTone[x.status]}">{tc('prlst', x.status)}</span>{/if}
+									</button>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
+			</div>
 		{:else if tab === 'gratuity'}
 			<div class="stack">
 				<p class="small muted">{t('prl.gratuity_intro')}</p>
@@ -378,7 +531,7 @@
 											<td><span class="strong">{g.name}</span><br /><span class="small muted">{date(g.joining_date)}{#if g.end_date} – {date(g.end_date)}{/if}</span></td>
 											<td class="num">{g.years}</td>
 											<td class="num">{money(g.basic)}</td>
-											<td class="num">{#if g.national}<span class="badge">{t('prl.national')}</span>{:else}{money(g.entitlement)}{/if}</td>
+											<td class="num">{#if g.settlement_id}<span class="badge ok">{t('stl.settled')}</span>{:else if g.national || g.pension}<span class="badge">{t('prl.national')}</span>{:else}{money(g.entitlement)}{/if}</td>
 											<td class="num">{money(g.provision)}</td>
 										</tr>
 									{/each}
@@ -403,12 +556,35 @@
 						<Field id="prl-acct" label={t('prl.f_payment_account')} bind:value={settings.payment_account} optional inputmode="numeric" dir="ltr" hint={t('prl.f_payment_account_hint')} error={setErrors.payment_account} />
 					</div>
 					<p class="small muted">{t('prl.sif_hint')}</p>
+					<Picker
+						id="prl-minwage"
+						label={t('prl.minimum_basis')}
+						value={settings.minimum_wage_basis ?? 'basic'}
+						options={[
+							{ value: 'basic', label: t('prl.minimum_basic') },
+							{ value: 'gross', label: t('prl.minimum_gross') }
+						]}
+						onchange={(v) => settings && (settings.minimum_wage_basis = v as 'basic' | 'gross')}
+						hint={t('prl.minimum_hint')}
+					/>
 					<div class="row end"><button class="btn primary" type="submit" disabled={!!busy}>{t('common.save')}</button></div>
 				{/if}
 			</form>
 		{/if}
 	{/if}
 </div>
+
+<PayrollSettlement
+	{cid}
+	employees={employees ?? []}
+	bind:open={settleOpen}
+	preset={settlePreset}
+	oncreated={(r) => {
+		showRun(r);
+		runs = null;
+		load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
+	}}
+/>
 
 <PayrollImport
 	{cid}
@@ -421,13 +597,37 @@
 	}}
 />
 
-<Modal bind:open={runOpen} title={run ? `${t('prl.title')} · ${monthLabel(run.month)} ${run.month.slice(0, 4)}` : ''} wide>
+<Modal bind:open={runOpen} title={run ? (run.kind === 'settlement' ? `${t('stl.title')} · ${run.lines[0]?.name ?? ''}` : `${t('prl.title')} · ${monthLabel(run.month)} ${run.month.slice(0, 4)}`) : ''} wide>
 	{#if run}
 		<div class="stack">
-			<div class="row between">
-				<span class="badge {statusTone[run.status]}">{tc('prlst', run.status)}</span>
+			<div class="row between wrap">
+				<span class="row tight">
+					<span class="badge {statusTone[run.status]}">{tc('prlst', run.status)}</span>
+					{#if run.late_days > 0}<span class="badge danger">{t('wps.late', { n: run.late_days })}</span>{:else if run.status !== 'paid'}<span class="badge {run.due_on < today() ? 'danger' : ''}">{t('wps.due', { date: date(run.due_on) })}</span>{/if}
+				</span>
 				{#if run.approved_by}<span class="small muted">{t('prl.approved_by', { name: run.approved_by, date: dateTime(run.approved_at) })}</span>{/if}
 			</div>
+			{#if run.settlement}
+				{@const s = run.settlement}
+				<section class="card soft stack tight" aria-labelledby="stl-head">
+					<span id="stl-head" class="section-title">{t('stl.breakdown')}</span>
+					<dl class="facts">
+						<dt>{t('stl.reason')}</dt><dd>{t(`stl.r_${s.reason}`)} · {date(s.last_day)}</dd>
+						<dt>{t('stl.gratuity', { years: s.years })}</dt><dd class="num">{money(s.gratuity)}</dd>
+						<dt>{t('stl.leave_pay', { days: s.leave_days })}</dt><dd class="num">{money(s.leave_pay)}</dd>
+						{#if Number(s.notice_pay)}<dt>{t('stl.notice_pay', { days: s.notice_days })}</dt><dd class="num">{money(s.notice_pay)}</dd>{/if}
+						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
+						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
+						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
+						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
+					</dl>
+					<p class="small muted">{t('stl.due_line', { date: date(run.due_on) })}</p>
+					<div class="row wrap">
+						<button class="btn sm" onclick={() => downloadFile(`/payroll/runs/${run!.id}/statement`, `final-settlement-${s.last_day}.pdf`)}><Icon name="download" size={16} />{t('stl.statement')}</button>
+						{#if run.status !== 'draft'}<button class="btn sm" onclick={() => certificate(s.employee_id)}><Icon name="file" size={16} />{t('stl.certificate')}</button>{/if}
+					</div>
+				</section>
+			{/if}
 			<div class="table-wrap">
 				<table class="table run">
 					<thead>
@@ -438,34 +638,55 @@
 							<th class="num">{t('prl.fixed')} (AED)</th>
 							<th class="num">{t('prl.variable')}</th>
 							<th class="num">{t('prl.deductions')}</th>
+							{#if hasPension}<th class="num">{t('pen.column')}</th>{/if}
 							<th class="num">{t('prl.net')} (AED)</th>
 						</tr>
 					</thead>
 					<tbody>
 						{#each run.lines as l, i (l.employee_id)}
 							{@const ed = edits[l.employee_id]!}
-							<tr>
-								<td><span class="strong">{l.name}</span><br /><span class="small muted mono">{l.person_id}</span></td>
+							{@const editable = run.status === 'draft' && run.kind === 'regular'}
+							<tr class:flagged={run.under_85.includes(l.employee_id)}>
+								<td>
+									<span class="strong">{l.name}</span>{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
+									<br /><span class="small muted mono">{l.person_id}</span>
+								</td>
 								<td class="num">{l.days}</td>
-								{#if run.status === 'draft'}
+								{#if editable}
 									<td class="num"><input class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} /></td>
 									<td class="num">{amt(l.fixed)}</td>
 									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} /></td>
-									<td class="num"><input class="cell" inputmode="decimal" dir="ltr" aria-label="{t('prl.deductions')} · {l.name}" bind:value={ed.deductions} aria-invalid={!!lineErrors[`lines.${i}.deductions`]} /></td>
+									<td class="num">
+										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{amt(deductionsOf(l))}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
+									</td>
+									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
 									<td class="num strong">{amt(preview(l))}</td>
 								{:else}
 									<td class="num">{l.leave_days}</td>
 									<td class="num">{amt(l.fixed_paid)}</td>
 									<td class="num">{amt(l.variable)}</td>
 									<td class="num">{amt(l.deductions)}</td>
+									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
 									<td class="num strong">{amt(l.net)}</td>
 								{/if}
 							</tr>
+							{#if editable && openItems === l.employee_id}
+								<tr class="ded-row">
+									<td colspan={hasPension ? 8 : 7}>
+										<div class="stack tight">
+											<DeductionRows bind:items={ed.items} kinds={DEDUCTION_KINDS} loans={loanLabels} idp="ded-{i}" errors={lineErrors} prefix="lines.{i}.deduction_items." />
+											{#if l.pension}<p class="small muted">{t('pen.line', { scheme: l.pension.scheme, employee: amt(l.pension.employee), employer: amt(l.pension.employer), government: amt(l.pension.government) })}</p>{/if}
+											{#if lineErrors[`lines.${i}.deductions`]}<p class="err small" role="alert">{tc('v', lineErrors[`lines.${i}.deductions`])}</p>{/if}
+										</div>
+									</td>
+								</tr>
+							{/if}
 						{/each}
 					</tbody>
 					<tfoot>
 						<tr>
 							<th colspan="6">{t('prl.total')}</th>
+							{#if hasPension}<th class="num">{amt(run.totals.pension_employee ?? '0')}</th>{/if}
 							<th class="num">{amt(run.status === 'draft' ? previewTotal : run.totals.net)}</th>
 						</tr>
 					</tfoot>
@@ -511,18 +732,38 @@
 					<p class="small muted">{t('ecl.prl.hint')}</p>
 				</section>
 			{/if}
+			{#if run.under_85.length || run.under_85_lawful.length}
+				<div class="alert {run.under_85.length ? 'warn' : ''}" role="status">
+					{#if run.under_85.length}<p>{t('wps.below_85', { names: run.under_85.map(nameOf).join(', ') })}</p>{/if}
+					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
+				</div>
+			{/if}
+			{#if belowMinimum.length}
+				<div class="alert danger stack tight" role="alert">
+					<p>{t('prl.below_minimum', { names: belowMinimum.join(', ') })}</p>
+					<Field id="prl-override" label={t('prl.override_reason')} bind:value={overrideReason} hint={t('prl.override_hint')} />
+					<div class="row end"><button class="btn danger" onclick={() => act('approve', true)} disabled={!!busy || overrideReason.trim().length < 3}>{t('prl.approve_anyway')}</button></div>
+				</div>
+			{/if}
+			{#if run.minimum_wage_override}
+				<p class="small muted">{t('prl.overridden', { name: run.minimum_wage_override.by, reason: run.minimum_wage_override.reason })}</p>
+			{/if}
 			{#if run.status === 'draft'}
 				<div class="row between">
 					<button class="btn ghost danger" onclick={() => act('delete')} disabled={!!busy}><Icon name="trash" size={18} />{t('prl.delete_run')}</button>
 					<span class="row">
-						<button class="btn" onclick={saveRun} disabled={!!busy}>{t('prl.save')}</button>
+						{#if run.kind === 'regular'}<button class="btn" onclick={saveRun} disabled={!!busy}>{t('prl.save')}</button>{/if}
 						<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}><Icon name="check" size={18} />{t('prl.approve')}</button>
 					</span>
 				</div>
 			{:else}
 				<div class="stack tight">
-					<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>
+					<div class="row wrap">
+						<button class="btn primary" onclick={downloadSif}><Icon name="download" size={18} />{t('prl.download_sif')}</button>
+						{#if hasPension}<button class="btn" onclick={() => downloadFile(`/payroll/runs/${run!.id}/pension`, `pension-contributions-${run!.month}.csv`)}><Icon name="download" size={18} />{t('pen.csv')}</button>{/if}
+					</div>
 					<p class="small muted">{t('prl.sif_hint')}</p>
+					{#if hasPension}<p class="small muted">{t('pen.csv_hint', { employee: amt(run.totals.pension_employee ?? '0'), employer: amt(run.totals.pension_employer ?? '0'), government: amt(run.totals.pension_government ?? '0') })}</p>{/if}
 				</div>
 				{#if run.status === 'approved'}
 					<div class="row paid">
@@ -562,6 +803,7 @@
 			<Field id="emp-route" label={t('prl.f_routing')} bind:value={emp.routing_code} inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={empErrors.routing_code} />
 			<Field id="emp-iban" label={t('prl.f_iban')} bind:value={emp.iban} dir="ltr" error={empErrors.iban} />
 		</div>
+		<PensionFields bind:pension={emp.pension} nationality={emp.nationality} errors={empErrors} />
 		<Field id="emp-notes" label={t('prl.f_notes')} type="textarea" bind:value={emp.notes} optional error={empErrors.notes} />
 		<CustomFields {cid} record="employee" bind:values={emp.custom_fields} errors={empErrors} fresh={!emp.id} idp="emp-cf" />
 		<div class="row between">
@@ -606,7 +848,7 @@
 		align-items: flex-end;
 	}
 	.cell {
-		width: 84px;
+		width: 72px;
 		min-height: 38px;
 		padding: 6px 10px;
 		text-align: end;
@@ -614,11 +856,58 @@
 	.run td {
 		white-space: nowrap;
 	}
+	.run th {
+		white-space: normal;
+		vertical-align: bottom;
+	}
 	.run :is(th, td) {
 		padding-inline: 8px;
 	}
 	tfoot th {
 		color: var(--text);
 		font-size: 0.95rem;
+	}
+	.ded-toggle {
+		min-height: 38px;
+		font-variant-numeric: tabular-nums;
+	}
+	.ded-toggle.invalid {
+		outline: 2px solid var(--danger);
+	}
+	.ded-row td {
+		background: var(--surface-2);
+		white-space: normal;
+	}
+	/* On a phone the run table scrolls sideways: the editor stays in view. */
+	.ded-row .stack {
+		position: sticky;
+		inset-inline-start: 0;
+		max-width: min(100%, calc(100vw - 72px));
+	}
+	tr.flagged td:first-child {
+		box-shadow: inset 3px 0 0 var(--warn, #d97706);
+	}
+	.facts {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 6px var(--s2);
+		margin: 0;
+	}
+	.facts dd {
+		margin: 0;
+	}
+	.wrap {
+		flex-wrap: wrap;
+	}
+	.err {
+		color: var(--danger);
+	}
+	.link {
+		border: 0;
+		background: none;
+		padding: 0;
+		color: var(--accent);
+		font: inherit;
+		cursor: pointer;
 	}
 </style>
