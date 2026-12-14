@@ -1453,6 +1453,7 @@ async fn put_settings(
     req.csv.validate(&mut e);
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "payment_batch_settings", ctx.id, &req).await?;
     sqlx::query(
         "INSERT INTO payment_batch_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",

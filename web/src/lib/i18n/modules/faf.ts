@@ -49,7 +49,9 @@ export const en = {
 	'rf.status.unsigned': 'No seal found: the file was not exported from Fiscenvo, was exported before return files were sealed, or was saved again in another program.',
 	'faf.seal': 'Download the seal (.seal)',
 	'faf.seal_hint': 'Keep the .seal file with the FAF. Tax → Check a return file reads both and tells whether the FAF was changed; the FAF itself stays exactly in the FTA format.',
-	'rf.faf_needs_seal': 'This is an FTA Audit File: choose it together with its .seal file to check it.'
+	'rf.faf_needs_seal': 'This is an FTA Audit File: choose it together with its .seal file to check it.',
+	'faf.companion': 'Master files and cross-reference',
+	'faf.companion_hint': 'An extra file beside the FAF: the suppliers, customers and products of the period with their IDs and locations, and where each listing row comes from (document, party, product and ledger entries). The FAF itself does not change.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -102,5 +104,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'rf.status.unsigned': 'لم يتم العثور على ختم: لم يتم تصدير الملف من Fiscenvo، أو تم تصديره قبل ختم ملفات الإقرارات، أو تم حفظه مرة أخرى في برنامج آخر.',
 	'faf.seal': 'تنزيل الختم (.seal)',
 	'faf.seal_hint': 'احتفظ بملف .seal مع ملف FAF. الضرائب → «التحقق من ملف الإقرار» يقرأ كلا الملفين ويحدد ما إذا كان ملف FAF قد تم تغييره؛ ويبقى ملف FAF نفسه بالضبط بتنسيق FTA.',
-	'rf.faf_needs_seal': 'هذا ملف تدقيق FTA: اختره مع ملف .seal الخاص به للتحقق منه.'
+	'rf.faf_needs_seal': 'هذا ملف تدقيق FTA: اختره مع ملف .seal الخاص به للتحقق منه.',
+	'faf.companion': 'الملفات الرئيسية والمراجع التبادلية',
+	'faf.companion_hint': 'ملف إضافي إلى جانب ملف FAF: الموردون والعملاء والمنتجات للفترة مع أرقام تعريفهم ومواقعهم، ومصدر كل صف في القائمة (المستند، الطرف، المنتج، وقيدات دفتر الأستاذ). ملف FAF نفسه لا يتغير.'
 };

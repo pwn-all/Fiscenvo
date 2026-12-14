@@ -183,6 +183,28 @@ Warnings:
 | ------ | ---- | --- | ------ |
 | GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, reverse_charge, ledger, vat_accounts, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
 | GET | `/api/companies/:cid/faf?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | `{ name: "<TRN>_FAF_<from>_<to>.csv", content, summary, seal }`, and audits `faf.exported` |
+| GET | `/api/companies/:cid/faf/master-files?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the companion file below: `{ name: "<TRN>_FAF_master_<from>_<to>.csv", content, summary: { suppliers, customers, products, rows, file }, seal }`, and audits `faf.master_files_exported` |
+
+### Master files and cross-reference
+
+Appendix 1 (section 2) lists master files the Appendix 5 layout has no table for: the supplier file (name, internal
+id, location, the offices dealing with the company, TRN, reverse charges), the customer file (name, internal id,
+location, zero-rating or out-of-scope indicator, TRN) and the product file (reference, description, tax code).
+**Download → Master files and cross-reference** (beside the FAF) writes them as a companion file, so the FAF itself
+stays byte for byte as Appendix 5 lays it out. Same conventions as the FAF (start and end markers, no header row,
+CRLF, `String[n]`, an end row counting the rows; checked like it, `summary.file`) and sealed the same way
+(`<name>.seal`):
+
+| Table | Fields |
+| ----- | ------ |
+| `CompInfoStart` | as the FAF's |
+| `SuppMasterStart` | `SupplierID` (the supplier profile's id; without a profile, an id made from the TRN, else the name, the same in every export), `SupplierName`, `SupplierTRN`, `Country`, `Emirate`, `Address`, `OfficesTransacting` (the addresses the period's purchases were dealt with, [SUPPLIERS.md](SUPPLIERS.md#address-offices-licence-and-representative)), `ReverseCharge` (`Y`/`N`) |
+| `CustMasterStart` | `CustomerID`, `CustomerName`, `CustomerTRN`, `Country`, `Emirate`, `Address` (as on the invoices), `ZeroRatedOrOutOfScope` (`ZR`, `OS`) |
+| `ProdMasterStart` | `ProductID`, `ProductCode` (SKU), `ProductDescription`, `TaxCode` (the item's tax category) |
+| `XRefStart` | one row per listing row of the FAF, in its order: `Listing` (`PURC`, `SUPP`), `InvoiceNo` and `LineNo` as the listing writes them, `SourceDocumentID` (the purchase, invoice or bank line), `PartyID`, `ProductID`, `GLTransactionIDs` (the general ledger's `TransactionID`s of that document in the period) |
+
+Each supplier, customer and product of the period's listings appears once, with the listing's name and TRN. A
+correction of an earlier return has no document, party or product; income booked from a bank line has no party.
 
 ### Seal
 
@@ -236,7 +258,8 @@ Checked against the sources above on 10–11 December 2026.
    FTA document: its sample FAF, which would settle it, is not published (see "FTA test data"). If the
    FTA's test data or an auditor asks for header rows, add them after each start marker.
 2. **Purchase columns.** The FTA purchase table has no supplier country and no transaction id. Some
-   vendors add them. Fiscenvo does not.
+   vendors add them. Fiscenvo does not: the companion file ([Master files and cross-reference](#master-files-and-cross-reference))
+   carries the supplier's location and ids and traces each row to its document and ledger entries.
 3. **`OS` tax code.** The FTA document lists the tax codes only by example. `OS` (out of scope) is
    our code for out-of-scope supplies and purchases, which have no code in the document.
 4. **Domestic reverse charge** (gold, electronic devices, hydrocarbons) is reported as `RC`, like

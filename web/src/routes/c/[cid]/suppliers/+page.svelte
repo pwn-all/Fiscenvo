@@ -1,10 +1,11 @@
 <script lang="ts">
-	// Suppliers (docs/SUPPLIERS.md): profiles with bank details and a portal link, plus the suppliers of orders and
-	// purchases that have no profile yet (opening one creates it).
+	// Suppliers (docs/SUPPLIERS.md): profiles with bank details, a portal link and their checks before input tax is
+	// deducted (FTA Decision 13/2026), plus the suppliers of orders and purchases that have no profile yet (opening one
+	// creates it). The register of checks downloads for an FTA audit.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { get, post } from '#lib/api.ts';
+	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { Supplier } from '#lib/suppliers.ts';
@@ -30,6 +31,14 @@
 			}
 		});
 	});
+
+	async function register(format: 'csv' | 'pdf') {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/suppliers/checks/export?format=${format}`), `supplier-checks.${format}`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
 
 	const shown = $derived((items ?? []).filter((s) => `${s.name} ${s.trn ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())));
 
@@ -67,6 +76,15 @@
 
 {#snippet badges(s: Supplier)}
 	<span class="row badges">
+		{#if s.verification?.level && s.verification.level !== 'none' && !s.verification.sufficient}
+			<span class="badge warn">{t('vf.badge_enhanced_needed')}</span>
+		{:else if s.verification?.level && s.verification.level !== 'none'}
+			<span class="badge {s.verification.due_soon ? 'warn' : 'ok'}">{t('vf.badge_checked')}</span>
+		{:else if s.verification?.expired}
+			<span class="badge danger">{t('vf.badge_expired')}</span>
+		{:else if s.verification && s.verification.requirement !== 'from_10000'}
+			<span class="badge warn">{t('vf.badge_needed')}</span>
+		{/if}
 		<span class="badge {s.iban ? 'ok' : ''}">{s.iban ? t('sup.bank_ok') : t('sup.no_bank')}</span>
 		{#if s.portal}<span class="badge info">{t('sup.portal_on')}</span>{/if}
 	</span>
@@ -78,7 +96,11 @@
 			<h1>{t('sup.title')}</h1>
 			<p class="muted small">{t('sup.intro')}</p>
 		</div>
-		{#if canWrite()}<button class="btn primary" onclick={() => openSupplier(null)} disabled={busy}><Icon name="plus" size={18} />{t('sup.new')}</button>{/if}
+		<div class="row wrap-end">
+			<button class="btn" onclick={() => register('pdf')}><Icon name="download" size={18} />{t('vf.register')}</button>
+			<button class="btn ghost" onclick={() => register('csv')}>CSV</button>
+			{#if canWrite()}<button class="btn primary" onclick={() => openSupplier(null)} disabled={busy}><Icon name="plus" size={18} />{t('sup.new')}</button>{/if}
+		</div>
 	</div>
 
 	<div class="search">
@@ -160,6 +182,10 @@
 	}
 	.badges {
 		gap: 6px;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+	.wrap-end {
 		flex-wrap: wrap;
 		justify-content: flex-end;
 	}

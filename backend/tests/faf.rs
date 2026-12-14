@@ -215,6 +215,84 @@ async fn fta_audit_file() {
         assert_eq!(d(last[10]), d(r["debit"].as_str().unwrap()) - d(r["credit"].as_str().unwrap()), "account {code}");
     }
 
+    // --- The companion file (B047): master files and where each listing row comes from ---------------------
+    let master = ceo.ok("GET", &format!("{base}/faf/master-files?{q}"), None).await;
+    assert_eq!(master["summary"]["file"]["ok"], true, "{master}");
+    assert_eq!(master["name"], "100123456700003_FAF_master_2026-10-01_2026-12-31.csv");
+    let again = ceo.ok("GET", &format!("{base}/faf?{q}"), None).await;
+    assert_eq!(again["content"], faf["content"], "the FAF itself is the same file");
+    let text = master["content"].as_str().unwrap();
+    let mrows: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
+    let sorted = |rs: &[&Vec<&str>], i: usize| {
+        let mut v: Vec<String> = rs.iter().map(|r| r[i].to_string()).collect();
+        v.sort();
+        v
+    };
+    // Each supplier and customer of the listings once, with the listing's name and TRN.
+    let (sups, s_end) = table(&mrows, "SuppMasterStart", "SuppMasterEnd");
+    assert_eq!((sorted(&sups, 1), s_end[1]), (vec!["Atlantis".to_string(), "Cloud Co".into(), "DEWA".into()], "3"));
+    let dewa = sups.iter().find(|r| r[1] == "DEWA").unwrap();
+    assert_eq!((dewa[2], dewa[7]), ("100111222333003", "N"));
+    let cloud = sups.iter().find(|r| r[1] == "Cloud Co").unwrap();
+    assert_eq!((cloud[3], cloud[7]), ("US", "Y"), "its reverse charge");
+    let (custs, _) = table(&mrows, "CustMasterStart", "CustMasterEnd");
+    assert_eq!(sorted(&custs, 1), ["Globex Inc", "Oasis LLC"]);
+    let g = custs.iter().find(|r| r[1] == "Globex Inc").unwrap();
+    assert_eq!((g[0], g[3], g[6]), (globex["id"].as_str().unwrap(), "US", "ZR"));
+    let o = custs.iter().find(|r| r[1] == "Oasis LLC").unwrap();
+    assert_eq!((o[0], o[2], o[4]), (oasis["id"].as_str().unwrap(), "100765432100003", "AUH"));
+    // One cross-reference per listing row, in the file's order, each to its document, party and ledger transactions.
+    let (xref, x_end) = table(&mrows, "XRefStart", "XRefEnd");
+    assert_eq!(
+        (xref.len(), x_end[1].to_string()),
+        (purchases.len() + supplies.len(), (purchases.len() + supplies.len()).to_string())
+    );
+    // InvoiceNo and LineNo as the listings write them (a purchase row has PermitNo before LineNo).
+    let expected: Vec<(&str, &str)> =
+        purchases.iter().map(|r| (r[3], r[5])).chain(supplies.iter().map(|r| (r[3], r[4]))).collect();
+    assert_eq!(xref.iter().map(|x| (x[1], x[2])).collect::<Vec<_>>(), expected);
+    let transactions: std::collections::HashSet<&str> = gl.iter().map(|r| r[5]).collect();
+    for x in &xref {
+        assert!(!x[3].is_empty() && !x[4].is_empty() && !x[6].is_empty(), "{x:?}");
+        assert!(x[6].split(' ').all(|t| transactions.contains(t)), "{x:?}");
+    }
+    assert_eq!(xref.iter().filter(|x| x[0] == "SUPP" && x[4] == oasis["id"].as_str().unwrap()).count(), 4);
+    let master2 = ceo.ok("GET", &format!("{base}/faf/master-files?{q}"), None).await;
+    assert_eq!(master2["content"], master["content"], "the same ids in every export");
+    // Sealed like the FAF: a changed byte is a changed file.
+    use base64::Engine as _;
+    let seal_check = async |ceo: &mut Browser, content: &str| {
+        let file = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(content));
+        let body = json!({ "file": file, "seal": master["seal"] });
+        ceo.ok("POST", &format!("{base}/filings/check-file"), Some(body)).await["status"].clone()
+    };
+    assert_eq!(seal_check(&mut ceo, text).await, "unchanged");
+    assert_eq!(seal_check(&mut ceo, &text.replacen("DEWA", "DEWB", 1)).await, "changed");
+    // Products: an item sold in January 2027, with its code and tax code.
+    let item = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper A4", "sku": "PA4", "item_type": "S", "unit_code": "C62", "price": "25", "tax_category": "S" })),
+        )
+        .await;
+    let mut sold = line("Paper A4", "25", "S");
+    sold["item_id"] = item["id"].clone();
+    let body = json!({ "kind": "invoice", "customer_id": oasis["id"], "issue_date": "2027-01-10", "currency": "AED",
+                       "payment_means": "30", "transaction_flags": "00000000", "lines": [sold] });
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let jan = ceo.ok("GET", &format!("{base}/faf/master-files?from=2027-01-01&to=2027-01-31"), None).await;
+    let jrows: Vec<Vec<&str>> = jan["content"].as_str().unwrap().lines().map(|l| l.split(',').collect()).collect();
+    let (products, _) = table(&jrows, "ProdMasterStart", "ProdMasterEnd");
+    assert_eq!(products.len(), 1, "{}", jan["content"]);
+    assert_eq!(
+        (products[0][0], products[0][1], products[0][2], products[0][3]),
+        (item["id"].as_str().unwrap(), "PA4", "Paper A4", "SR")
+    );
+    let (jx, _) = table(&jrows, "XRefStart", "XRefEnd");
+    assert_eq!(jx.iter().filter(|x| x[5] == item["id"].as_str().unwrap()).count(), 1);
+
     // --- Exports are audited; a viewer cannot export ---------------------------------------------------
     let audited: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'faf.exported'")
@@ -222,7 +300,7 @@ async fn fta_audit_file() {
             .fetch_one(&db)
             .await
             .unwrap();
-    assert_eq!(audited, 1, "the check alone is not an export");
+    assert_eq!(audited, 2, "the check alone is not an export (two downloads above)");
     let invite = ceo
         .ok(
             "POST",

@@ -4,12 +4,14 @@
 	import Field from './Field.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 
+	// `withCountry`: off where the form has the country already (a supplier's profile).
 	let {
 		address = $bindable(),
 		errors = {},
 		idp,
-		prefix = 'address.'
-	}: { address: Address; errors?: Record<string, string>; idp: string; prefix?: string } = $props();
+		prefix = 'address.',
+		withCountry = true
+	}: { address: Address; errors?: Record<string, string>; idp: string; prefix?: string; withCountry?: boolean } = $props();
 
 	const emirates = $derived(EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) })));
 </script>
@@ -26,7 +28,7 @@
 	{:else}
 		<Field id="{idp}-region" label={t('f.region')} bind:value={address.region} autocomplete="address-level1" error={errors[prefix + 'region']} />
 	{/if}
-	<CountrySelect id="{idp}-country" label={t('f.country')} bind:value={address.country} error={errors[prefix + 'country']} />
+	{#if withCountry}<CountrySelect id="{idp}-country" label={t('f.country')} bind:value={address.country} error={errors[prefix + 'country']} />{/if}
 	<Field id="{idp}-po_box" label={t('f.po_box')} bind:value={address.po_box} optional dir="ltr" />
 	<Field id="{idp}-postal_code" label={t('f.postal_code')} bind:value={address.postal_code} optional dir="ltr" autocomplete="postal-code" />
 </div>

@@ -141,9 +141,9 @@ filed**, which locks the period. A bridge to an FTA-approved tax integrator is p
 | 3 | "TRN" | Company profile | `TRN` |
 | 4 | "FAF version indicator" | Fixed | `FAFVersion` = `FAFv1.0.0`; `ProductVersion` names the software build |
 | 5 | "GL/ID" | Chart of accounts | `AccountID`, `AccountName` |
-| 6 | "Locations of suppliers" | Supplier country on each purchase | Captured; the RD purchase table has no location column ([FAF.md](../FAF.md#open-points) point 2) |
+| 6 | "Locations of suppliers" | Supplier country on each purchase; the supplier profile's address (emirate in the UAE) and offices, and on each purchase the address it was dealt with | The RD purchase table has no location column ([FAF.md](../FAF.md#open-points) point 2); the companion file's supplier file has them ([FAF.md](../FAF.md#master-files-and-cross-reference)) |
 | 7 | "Reverse charges" | Expense treatment | `TaxCode` = `RC` |
-| 8 | "Locations of customers" | Customer address (emirate or country) | `Country` on zero-rated supplies to customers outside the UAE |
+| 8 | "Locations of customers" | Customer address (emirate or country) | `Country` on zero-rated supplies to customers outside the UAE; the companion file's customer file |
 | 9 | "Tax codes" | Line category and expense treatment | `TaxCode` (`SR`, `ZR`, `EX`, `RC`, `OS`) |
 | 10 | "Invoice numbers" | Document numbers | `InvoiceNo` |
 | 11 | "Invoice dates" | Issue date, date of supply | `InvoiceDate` |
@@ -155,7 +155,7 @@ filed**, which locks the period. A bridge to an FTA-approved tax integrator is p
 | 17 | "VAT amounts in AED" | Computed | `VATValueAED` |
 | 18 | "Accounts receivable" | Ledger | `SourceType` `AR`, `AR Credit Note`, receivable account |
 | 19 | "Accounts payable" | Ledger | `SourceType` `AP`, `AP Credit Note`, payable account |
-| 20 | "Product/service references" | Items (SKU), line item type and HS code | `ProductDescription` (the RD table has no product code column) |
+| 20 | "Product/service references" | Items (SKU), line item type and HS code | `ProductDescription` (the RD table has no product code column); the companion file's product file and cross-reference |
 | 21 | "Description of goods/services" | Line description | `ProductDescription` |
 
 The tax agency (TAN) and tax agent (TAAN) of RD Appendix 1 are captured in the company profile and

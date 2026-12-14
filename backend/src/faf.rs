@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/faf/check", get(check))
         .route("/api/companies/{cid}/faf", get(export))
+        .route("/api/companies/{cid}/faf/master-files", get(master_files))
         .route("/api/companies/{cid}/faf/excise/check", get(excise_check))
         .route("/api/companies/{cid}/faf/excise", get(excise_export))
 }
@@ -306,6 +307,67 @@ const EXCISE_TABLES: [Table; 5] = [
     ),
 ];
 
+/// The companion file (B047): the master files of RD Appendix 1 section 2 that the Appendix 5 layout has no table for
+/// (suppliers, customers and products of the period's listings, with their internal ids and locations) and the
+/// cross-reference of every listing row of the FAF to its document, party, product and general ledger transactions.
+/// Same conventions: start and end markers, no header row, CRLF, String[n]; the end rows count the rows.
+const COMPANION_TABLES: [Table; 5] = [
+    TABLES[0],
+    (
+        "SuppMasterStart",
+        "SuppMasterEnd",
+        &[
+            ("SupplierID", S(50)),
+            ("SupplierName", S(100)),
+            ("SupplierTRN", S(15)),
+            ("Country", S(50)),
+            ("Emirate", S(3)),
+            ("Address", S(250)),
+            ("OfficesTransacting", S(250)),
+            ("ReverseCharge", S(1)),
+        ],
+        &[("TransactionCountTotal", L)],
+        &[],
+    ),
+    (
+        "CustMasterStart",
+        "CustMasterEnd",
+        &[
+            ("CustomerID", S(50)),
+            ("CustomerName", S(100)),
+            ("CustomerTRN", S(15)),
+            ("Country", S(50)),
+            ("Emirate", S(3)),
+            ("Address", S(250)),
+            ("ZeroRatedOrOutOfScope", S(5)),
+        ],
+        &[("TransactionCountTotal", L)],
+        &[],
+    ),
+    (
+        "ProdMasterStart",
+        "ProdMasterEnd",
+        &[("ProductID", S(50)), ("ProductCode", S(50)), ("ProductDescription", S(250)), ("TaxCode", S(2))],
+        &[("TransactionCountTotal", L)],
+        &[],
+    ),
+    (
+        "XRefStart",
+        "XRefEnd",
+        &[
+            ("Listing", S(4)),
+            ("InvoiceNo", S(50)),
+            ("LineNo", L),
+            ("SourceDocumentID", S(50)),
+            ("PartyID", S(50)),
+            ("ProductID", S(50)),
+            ("GLTransactionIDs", S(250)),
+        ],
+        &[("TransactionCountTotal", L)],
+        &[],
+    ),
+];
+
 /// The problem with one value, if any.
 fn bad(ty: Ty, v: &str) -> Option<&'static str> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -326,6 +388,11 @@ fn bad(ty: Ty, v: &str) -> Option<&'static str> {
 /// (FTA Certification Guidelines, Appendix 2 "Output Controls"). Each problem names the file line.
 pub fn verify(csv: &str) -> Vec<Value> {
     verify_tables(csv, &TABLES)
+}
+
+/// `verify` for the companion file (`COMPANION_TABLES`).
+pub fn verify_companion(csv: &str) -> Vec<Value> {
+    verify_tables(csv, &COMPANION_TABLES)
 }
 
 /// `verify` for the Excise file (Appendix 6), its stock file included.
@@ -399,6 +466,21 @@ fn verify_tables(csv: &str, tables: &[Table]) -> Vec<Value> {
 struct Built {
     csv: String,
     summary: Value,
+    /// What the companion file reads (`master_files`): the documents, every listing row in file order, and the
+    /// postings whose enumeration numbers the general ledger's transactions.
+    snap: Option<VatSnapshot>,
+    rows: Vec<Listed>,
+    postings: Vec<ledger::Posting>,
+}
+
+/// A row of the purchase or supply listing: its listing (`PURC`, `SUPP`), invoice number and line as written, and its
+/// source (a purchase, an invoice with its line, a bank line; none for a correction of an earlier return).
+struct Listed {
+    listing: &'static str,
+    number: String,
+    line: usize,
+    source: Option<Uuid>,
+    invoice_line: Option<usize>,
 }
 
 fn row(cells: Vec<String>) -> String {
@@ -430,9 +512,17 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     // The reverse charge listed (RC rows and corrections of boxes 3 and 6), against boxes 3 and 6.
     let mut rc_vat = Decimal::ZERO;
     let mut p_count = 0;
+    let mut listed = Vec::new();
     out += "PurcDataStart\r\n";
     for e in &expenses {
         for (n, d) in e.data.parts().iter().enumerate() {
+            listed.push(Listed {
+                listing: "PURC",
+                number: text(d.document_number.as_deref().unwrap_or(""), 50),
+                line: n + 1,
+                source: Some(e.id),
+                invoice_line: None,
+            });
             let t = d.totals();
             let foreign = d.currency != "AED";
             let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
@@ -469,6 +559,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         } else {
             rc_vat += c.vat;
         }
+        let number = text(&format!("Correction {}", c.period), 50);
+        listed.push(Listed { listing: "PURC", number, line: i + 1, source: None, invoice_line: None });
         out += &correction_row(*reported, c, i, true);
     }
     out += &row(vec!["PurcDataEnd".into(), money(p_net), money(p_vat), p_count.to_string()]);
@@ -520,6 +612,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                 reported_vat += vat;
             }
             let export = l.tax_category == "Z" && customer.is_some_and(|c| c.address.country != "AE");
+            let number = text(s.number.as_deref().unwrap_or(""), 50);
+            listed.push(Listed { listing: "SUPP", number, line: i + 1, source: Some(s.id), invoice_line: Some(i) });
             out += &row(vec![
                 text(customer.map_or("", |c| c.legal_name.as_deref().unwrap_or(&c.name)), 100),
                 text(customer.and_then(|c| c.trn.as_deref()).unwrap_or(""), 15),
@@ -549,6 +643,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         }
         (s_net, s_count) = (s_net + i.aed, s_count + 1);
         let id = i.id.to_string();
+        let number = text(if i.reference.is_empty() { &id } else { &i.reference }, 50);
+        listed.push(Listed { listing: "SUPP", number, line: 1, source: Some(i.id), invoice_line: None });
         out += &row(vec![
             text(&i.counterparty, 100),
             String::new(),
@@ -574,6 +670,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
             reported_vat += c.vat;
         }
         (s_net, s_vat, s_count) = (s_net + c.amount, s_vat + c.vat, s_count + 1);
+        let number = text(&format!("Correction {}", c.period), 50);
+        listed.push(Listed { listing: "SUPP", number, line: i + 1, source: None, invoice_line: None });
         out += &correction_row(*reported, c, i, false);
     }
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
@@ -644,7 +742,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         "ok": supplies_ok && purchases_ok && ledger_ok && file_ok && reverse_charge["ok"] == true,
         "warnings": warnings,
     });
-    Ok(Built { csv: out, summary })
+    Ok(Built { csv: out, summary, snap: Some(snap), rows: listed, postings })
 }
 
 /// A correction of an earlier return as a listing row (purchase listing when `purchase`), coded `OA` or `IA`.
@@ -783,6 +881,150 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     ctx.audit(&st.db, "faf.exported", json!({ "from": q.from, "to": q.to, "ok": b.summary["ok"] })).await;
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
     Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary, "seal": seal })))
+}
+
+/// The companion file (`COMPANION_TABLES`) of the FAF of the same dates, its check and its seal. The FAF itself is the
+/// same file byte for byte: the companion only reads what built it.
+async fn master_files(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {
+    let b = build(&st, &ctx, &q).await?;
+    let (from, to) = range(&q)?;
+    let snap = b.snap.as_ref().expect("the VAT file");
+    let profile = ctx.profile(&st.db).await?;
+    let profiles = crate::suppliers::load_all(&st, &ctx).await?;
+    let all_items: HashMap<Uuid, items::Item> =
+        items::load_items(&st, &ctx).await?.into_iter().map(|i| (i.id, i)).collect();
+    // The general ledger's transaction ids as `gl_table` numbers them: every posting in order, from 1.
+    let mut gl: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for (n, p) in b.postings.iter().enumerate() {
+        if let Some(id) = p.source_id.filter(|_| from <= p.date && p.date <= to) {
+            gl.entry(id).or_default().push(format!("T{:06}", n + 1));
+        }
+    }
+    let expenses: HashMap<Uuid, &crate::expenses::StoredExpense> = snap.expenses.iter().map(|e| (e.id, e)).collect();
+    let invoices: HashMap<Uuid, &invoices::Stored> = snap.invoices.iter().map(|s| (s.id, s)).collect();
+    // Master rows by id (each party and product once), and each listing row's party and product.
+    let (mut suppliers, mut customers, mut products) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut xref = Vec::new();
+    for r in &b.rows {
+        let (mut party, mut product) = (String::new(), String::new());
+        if let Some(e) = r.source.and_then(|id| expenses.get(&id)) {
+            let d = &e.data;
+            let p = crate::verification::profile_of(&profiles, d);
+            // A supplier without a profile: an id made from its TRN, else its name, the same in every export.
+            let who = d.supplier_trn.clone().unwrap_or_else(|| v::fold(&d.supplier_name));
+            party = p.map_or_else(
+                || format!("S-{}", &crate::crypto::hex(&crate::crypto::sha256(who.as_bytes()))[..16]),
+                |p| p.id.to_string(),
+            );
+            let row: &mut Vec<String> = suppliers.entry(party.clone()).or_insert_with(|| {
+                let address = p.and_then(|p| p.data.address.as_ref());
+                vec![
+                    text(p.map_or(&d.supplier_name, |p| &p.data.name), 100),
+                    text(p.and_then(|p| p.data.trn.as_deref()).or(d.supplier_trn.as_deref()).unwrap_or(""), 15),
+                    text(p.map_or(&d.supplier_country, |p| &p.data.country), 50),
+                    text(address.and_then(|a| a.emirate.as_deref()).unwrap_or(""), 3),
+                    text(&address.map(crate::pdf::address).unwrap_or_default(), 250),
+                    String::new(),
+                    "N".into(),
+                ]
+            });
+            if let Some(o) = &d.supplier_office {
+                let place = format!(
+                    "{}{}",
+                    if o.label.is_empty() { String::new() } else { format!("{}: ", o.label) },
+                    crate::pdf::address(&o.address)
+                );
+                if !row[5].split("; ").any(|x| x == text(&place, 250)) {
+                    let joined = if row[5].is_empty() { place } else { format!("{}; {place}", row[5]) };
+                    row[5] = text(&joined, 250);
+                }
+            }
+            if d.parts().iter().any(|x| purchase_code(x) == "RC") {
+                row[6] = "Y".into();
+            }
+        } else if let Some(s) = r.source.and_then(|id| invoices.get(&id)) {
+            if let Some(c) = &s.doc.customer {
+                party = c.id.to_string();
+                let row: &mut Vec<String> = customers.entry(party.clone()).or_insert_with(|| {
+                    let a = &c.data.address;
+                    vec![
+                        text(c.data.legal_name(), 100),
+                        text(c.data.trn.as_deref().unwrap_or(""), 15),
+                        text(&a.country, 50),
+                        text(a.emirate.as_deref().unwrap_or(""), 3),
+                        text(&crate::pdf::address(a), 250),
+                        String::new(),
+                    ]
+                });
+                let code = r.invoice_line.and_then(|i| s.doc.input.lines.get(i)).map(|l| supply_code(&l.tax_category));
+                if let Some(code @ ("ZR" | "OS")) = code {
+                    if !row[5].split(' ').any(|x| x == code) {
+                        row[5] = [row[5].as_str(), code]
+                            .iter()
+                            .filter(|x| !x.is_empty())
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                }
+            }
+            if let Some(l) = r.invoice_line.and_then(|i| s.doc.input.lines.get(i)) {
+                if let Some(id) = l.item_id {
+                    product = id.to_string();
+                    let item = all_items.get(&id).map(|i| &i.data);
+                    products.entry(product.clone()).or_insert_with(|| {
+                        vec![
+                            text(item.and_then(|i| i.sku.as_deref()).unwrap_or(""), 50),
+                            text(item.map_or(l.name.as_deref().unwrap_or(&l.description), |i| &i.name), 250),
+                            supply_code(item.map_or(&l.tax_category, |i| &i.tax_category)).into(),
+                        ]
+                    });
+                }
+            }
+        }
+        let source = r.source.map(|id| id.to_string()).unwrap_or_default();
+        let entries = r.source.and_then(|id| gl.get(&id)).map(|t| t.join(" ")).unwrap_or_default();
+        xref.push(row(vec![
+            r.listing.into(),
+            r.number.clone(),
+            r.line.to_string(),
+            source,
+            party,
+            product,
+            text(&entries, 250),
+        ]));
+    }
+    let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
+    // Parties by name, then id; products by code, then id.
+    let mut table = |start: &str, end: &str, rows: BTreeMap<String, Vec<String>>, sort: usize| {
+        let mut rows: Vec<(String, Vec<String>)> = rows.into_iter().collect();
+        rows.sort_by(|a, b| (a.1[sort].to_lowercase(), &a.0).cmp(&(b.1[sort].to_lowercase(), &b.0)));
+        out += &format!("{start}\r\n");
+        for (id, cells) in &rows {
+            out += &row(std::iter::once(text(id, 50)).chain(cells.iter().cloned()).collect());
+        }
+        out += &row(vec![end.into(), rows.len().to_string()]);
+        rows.len()
+    };
+    let counts = [
+        table("SuppMasterStart", "SuppMasterEnd", suppliers, 0),
+        table("CustMasterStart", "CustMasterEnd", customers, 0),
+        table("ProdMasterStart", "ProdMasterEnd", products, 0),
+    ];
+    out += "XRefStart\r\n";
+    out += &xref.concat();
+    out += &row(vec!["XRefEnd".into(), xref.len().to_string()]);
+    let errors = verify_companion(&out);
+    let summary = json!({
+        "from": from.to_string(), "to": to.to_string(),
+        "suppliers": counts[0], "customers": counts[1], "products": counts[2], "rows": xref.len(),
+        "file": { "ok": errors.is_empty(), "problems": errors.len(), "errors": errors.into_iter().take(50).collect::<Vec<_>>() },
+    });
+    let trn = profile.trn.unwrap_or_else(|| "FAF".into());
+    let name = format!("{trn}_FAF_master_{}_{}.csv", q.from.trim(), q.to.trim());
+    ctx.audit(&st.db, "faf.master_files_exported", json!({ "from": q.from, "to": q.to })).await;
+    let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, out.as_bytes());
+    Ok(Json(json!({ "name": name, "content": out, "summary": summary, "seal": seal })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,7 +1338,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         "ok": purchases_ok && supplies_ok && stock_ok && file_ok && ledger["ok"] == true,
         "warnings": warnings,
     });
-    Ok(Built { csv: out, summary })
+    Ok(Built { csv: out, summary, snap: None, rows: Vec::new(), postings: Vec::new() })
 }
 
 async fn excise_check(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {

@@ -1872,6 +1872,7 @@ async fn update_recurring(
         .await?;
     let next = next_after(&data, last, runs_done(&st, id).await?);
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "recurring", id, &data).await?;
     sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)

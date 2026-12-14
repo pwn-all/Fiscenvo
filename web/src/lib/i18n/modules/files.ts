@@ -220,7 +220,8 @@ export const en = {
 	'err.file_type': 'This type of file cannot be used for this.',
 	'v.file_type': 'Use a PDF, an image, a Word, Excel or PowerPoint file, a CSV or a text file',
 	'v.too_deep': 'Folders nest at most 12 levels deep',
-	'v.in_past': 'Choose today or a later date'
+	'v.in_past': 'Choose today or a later date',
+	'fl.kind.supplier_check': 'Supplier check'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -443,5 +444,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.file_type': 'لا يمكن استخدام هذا النوع من الملفات لهذا الغرض.',
 	'v.file_type': 'استخدم ملف PDF أو صورة أو ملف Word أو Excel أو PowerPoint أو ملف CSV أو ملف نصي',
 	'v.too_deep': 'يتم تداخل المجلدات بحد أقصى 12 مستوى',
-	'v.in_past': 'اختر اليوم أو في وقت لاحق'
+	'v.in_past': 'اختر اليوم أو في وقت لاحق',
+	'fl.kind.supplier_check': 'التحقق من المورد'
 };

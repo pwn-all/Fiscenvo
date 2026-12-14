@@ -239,7 +239,7 @@
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
 		code.startsWith('expense_') ||
-		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
+		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late', 'input_tax_supplier_unverified'].includes(code)
 			? `/c/${cid}/expenses?open=${id}`
 			: code === 'bank_income'
 				? `/c/${cid}/bank`
@@ -412,6 +412,7 @@
 						{#each f.checks as c (c.code)}
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
+								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
 								{#if c.refs.length && !c.code.startsWith('ct_')}
 									<span class="row refs">
 										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}

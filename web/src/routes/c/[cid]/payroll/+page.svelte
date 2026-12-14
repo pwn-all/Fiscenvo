@@ -20,6 +20,7 @@
 	import PayrollLoans from '#lib/components/PayrollLoans.svelte';
 	import PayrollSettlement from '#lib/components/PayrollSettlement.svelte';
 	import DeductionRows from '#lib/components/DeductionRows.svelte';
+	import History from '#lib/components/History.svelte';
 
 	type Tab = 'runs' | 'employees' | 'loans' | 'gratuity' | 'wps' | 'settings';
 	const cid = $derived(page.params.cid!);
@@ -815,6 +816,7 @@
 		</div>
 	</form>
 	{#if emp.id}<LinkedFiles {cid} kind="employee" id={emp.id} />{/if}
+	{#if emp.id}<History {cid} kind="employees" id={emp.id} />{/if}
 </Modal>
 
 <style>

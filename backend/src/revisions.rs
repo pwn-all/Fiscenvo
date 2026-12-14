@@ -21,7 +21,7 @@ use crate::{AppState, rfc3339};
 /// Kinds `track` reads itself: the kind (the record's table), the AAD prefix of its sealed rows and the SQL
 /// that locks and reads the stored version for `$1` = record id, `$2` = company id. Company-wide settings
 /// use the company id as record id.
-const TRACKED: [(&str, &str, &str); 8] = [
+const TRACKED: [(&str, &str, &str); 17] = [
     ("expenses", "expenses", "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("invoices", "invoices", "SELECT data FROM invoices WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
     ("customers", "customers", "SELECT data FROM customers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
@@ -42,11 +42,43 @@ const TRACKED: [(&str, &str, &str); 8] = [
         "ledger_settings",
         "SELECT data FROM ledger_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
     ),
+    // Supplier profiles (bank details included) and their checks (FTA Decision 13/2026), and the records whose changes
+    // move money or decide who approves (B046): employees' pay and bank details, bank rules that book lines on their
+    // own, approval thresholds, recurring invoices, purchase orders.
+    ("suppliers", "suppliers", "SELECT data FROM suppliers WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    (
+        "supplier_checks",
+        "supplier_checks",
+        "SELECT data FROM supplier_checks WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    (
+        "supplier_check_settings",
+        "supplier_check_settings",
+        "SELECT data FROM supplier_check_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    ("employees", "employees", "SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    ("bank_rules", "bank_rules", "SELECT data FROM bank_rules WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    (
+        "purchasing_settings",
+        "purchasing_settings",
+        "SELECT data FROM purchasing_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    (
+        "payment_batch_settings",
+        "payment_batch_settings",
+        "SELECT data FROM payment_batch_settings WHERE company_id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
+    ("recurring", "recurring", "SELECT data FROM recurring WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE"),
+    (
+        "purchase_orders",
+        "purchase_orders",
+        "SELECT data FROM purchase_orders WHERE id = $1 AND company_id = $2 FOR NO KEY UPDATE",
+    ),
 ];
 
 /// Every kind with a history (the API answers only these): the tracked ones plus those whose callers
 /// pass both versions to `record`.
-pub const KINDS: [&str; 10] = [
+pub const KINDS: [&str; 19] = [
     "expenses",
     "invoices",
     "customers",
@@ -57,6 +89,15 @@ pub const KINDS: [&str; 10] = [
     "fixed_assets",
     "ledger_settings",
     "tax_settings",
+    "suppliers",
+    "supplier_checks",
+    "supplier_check_settings",
+    "employees",
+    "bank_rules",
+    "purchasing_settings",
+    "payment_batch_settings",
+    "recurring",
+    "purchase_orders",
 ];
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -251,6 +292,11 @@ async fn history(
 ) -> AppResult<Json<Vec<Value>>> {
     if !KINDS.contains(&kind.as_str()) {
         return Err(AppError::not_found());
+    }
+    // As the record's own pages: an employee's pay history is for members who reach payroll, whatever else they reach.
+    let area = crate::access::kind_area(&kind).map(|a| crate::access::Scope::In(a, &[]));
+    if area.is_some_and(|s| !s.allows_member(ctx.role, &ctx.limits, false)) {
+        return Err(crate::access::restricted());
     }
     if kind == "invoices" {
         crate::invoices::need_purchases_of(&st, &ctx, id, false).await?;

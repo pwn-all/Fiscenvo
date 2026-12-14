@@ -29,7 +29,16 @@ export const en = {
 	'exp.open_correction': 'Open the corrected copy',
 	'exp.open_reversed': 'Open the reversed original',
 	'err.adjusting_entries_only': 'Corrections by adjusting entries only is on: reverse it and enter it again instead.',
-	'err.already_reversed': 'It is reversed and stays as it is.'
+	'err.already_reversed': 'It is reversed and stays as it is.',
+	'amd.kind.suppliers': 'Supplier profiles',
+	'amd.kind.supplier_checks': 'Supplier checks',
+	'amd.kind.supplier_check_settings': 'Supplier verification policy',
+	'amd.kind.employees': 'Employees',
+	'amd.kind.bank_rules': 'Bank rules',
+	'amd.kind.purchasing_settings': 'Purchase approval settings',
+	'amd.kind.payment_batch_settings': 'Supplier payment settings',
+	'amd.kind.recurring': 'Recurring invoices',
+	'amd.kind.purchase_orders': 'Purchase orders'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -62,5 +71,14 @@ export const ar: Record<keyof typeof en, string> = {
 	'exp.open_correction': 'افتح النسخة المصححة',
 	'exp.open_reversed': 'افتح النسخة الأصلية المعكوسة',
 	'err.adjusting_entries_only': 'التصحيحات عن طريق تعديل القيود فقط مفعّلة: قم بعكسها وأدخلها مرة أخرى بدلاً من ذلك.',
-	'err.already_reversed': 'تم عكسها وتبقى كما هي.'
+	'err.already_reversed': 'تم عكسها وتبقى كما هي.',
+	'amd.kind.suppliers': 'ملفات تعريف الموردين',
+	'amd.kind.supplier_checks': 'عمليات التحقق من الموردين',
+	'amd.kind.supplier_check_settings': 'سياسة التحقق من الموردين',
+	'amd.kind.employees': 'الموظفون',
+	'amd.kind.bank_rules': 'قواعد البنوك',
+	'amd.kind.purchasing_settings': 'إعدادات الموافقة على المشتريات',
+	'amd.kind.payment_batch_settings': 'إعدادات الدفع للموردين',
+	'amd.kind.recurring': 'الفواتير المتكررة',
+	'amd.kind.purchase_orders': 'أوامر الشراء'
 };

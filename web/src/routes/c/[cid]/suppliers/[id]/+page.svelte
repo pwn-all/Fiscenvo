@@ -1,6 +1,7 @@
 <script lang="ts">
-	// One supplier (docs/SUPPLIERS.md): its details and bank details, its portal link, its orders and its bills
-	// with their payment state.
+	// One supplier (docs/SUPPLIERS.md): its details and bank details, address, offices, licence and representative, its
+	// checks before input tax is deducted (FTA Decision 13/2026), its portal link, its orders and its bills with their
+	// payment state, and the history of its profile.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
@@ -10,7 +11,11 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { PO_TONE, type PoSummary } from '#lib/purchasing.ts';
-	import { tone, type Bill, type Supplier } from '#lib/suppliers.ts';
+	import { tone, type Bill, type Licence, type Office, type Representative, type Supplier } from '#lib/suppliers.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import AddressFields from '#lib/components/AddressFields.svelte';
+	import History from '#lib/components/History.svelte';
+	import SupplierChecks from '#lib/components/SupplierChecks.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
@@ -19,7 +24,7 @@
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import PaymentTermsField from '#lib/components/PaymentTermsField.svelte';
-	import type { PaymentTerms } from '#lib/types.ts';
+	import type { Address, PaymentTerms } from '#lib/types.ts';
 	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -27,7 +32,28 @@
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
-	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null });
+	const blankAddress = (country: string): Address => ({ street: '', city: '', country });
+	const blankLicence = (): Licence => ({ number: '', authority: '', activities: '', expiry: '' });
+	const blankRep = (): Representative => ({ name: '', id_type: 'emirates_id', id_number: '', id_expiry: '' });
+	let form = $state({
+		name: '',
+		trn: '',
+		email: '',
+		country: 'AE',
+		iban: '',
+		bic: '',
+		custom_fields: {} as Values,
+		payment_terms: null as PaymentTerms | null,
+		address: null as Address | null,
+		offices: [] as Office[],
+		licence: blankLicence(),
+		representative: blankRep(),
+		expected: ''
+	});
+	// The registered address takes the profile's country.
+	$effect(() => {
+		if (form.address && form.address.country !== form.country) form.address.country = form.country;
+	});
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -47,7 +73,12 @@
 				iban: s.iban ?? '',
 				bic: s.bic ?? '',
 				custom_fields: { ...(s.custom_fields ?? {}) },
-				payment_terms: s.payment_terms ?? null
+				payment_terms: s.payment_terms ?? null,
+				address: s.address ? { ...s.address } : null,
+				offices: (s.offices ?? []).map((o) => ({ label: o.label, address: { ...o.address } })),
+				licence: { ...blankLicence(), ...(s.licence ?? {}) },
+				representative: { ...blankRep(), ...(s.representative ?? {}) },
+				expected: s.expected_annual_aed ?? ''
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -64,7 +95,9 @@
 		busy = true;
 		errors = {};
 		try {
-			const blank = (v: string) => v.trim() || null;
+			const blank = (v: string | null | undefined) => v?.trim() || null;
+			const l = form.licence;
+			const r = form.representative;
 			supplier = await put<Supplier>(`/api/companies/${cid}/suppliers/${id}`, {
 				name: form.name,
 				trn: blank(form.trn),
@@ -73,7 +106,12 @@
 				iban: blank(form.iban),
 				bic: blank(form.bic),
 				custom_fields: $state.snapshot(form.custom_fields),
-				payment_terms: $state.snapshot(form.payment_terms)
+				payment_terms: $state.snapshot(form.payment_terms),
+				address: form.address ? { ...$state.snapshot(form.address), country: form.country } : null,
+				offices: $state.snapshot(form.offices),
+				licence: blank(l.number) ? { number: l.number.trim(), authority: blank(l.authority), activities: blank(l.activities), expiry: blank(l.expiry) } : null,
+				representative: blank(r.name) || blank(r.id_number) ? { name: r.name.trim(), id_type: r.id_type, id_number: r.id_number.trim(), id_expiry: blank(r.id_expiry) } : null,
+				expected_annual_aed: blank(decimalInput(form.expected))
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -129,6 +167,55 @@
 				</div>
 				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
+
+				<fieldset class="stack tight section" disabled={!write}>
+					<legend class="strong">{t('sup.address')}</legend>
+					<p class="small muted">{t('sup.address_hint')}</p>
+					{#if form.address}
+						<AddressFields bind:address={form.address} {errors} idp="sup-addr" withCountry={false} />
+						<div><button type="button" class="btn sm ghost" onclick={() => (form.address = null)}>{t('sup.address_remove')}</button></div>
+					{:else}
+						<div><button type="button" class="btn sm" onclick={() => (form.address = blankAddress(form.country))}><Icon name="plus" size={16} />{t('sup.address_add')}</button></div>
+					{/if}
+				</fieldset>
+
+				<fieldset class="stack tight section" disabled={!write}>
+					<legend class="strong">{t('sup.offices')}</legend>
+					<p class="small muted">{t('sup.offices_hint')}</p>
+					{#each form.offices as o, i (i)}
+						<div class="stack tight office">
+							<div class="row between">
+								<div class="grow"><Field id="sup-office-{i}" label={t('sup.office_label')} bind:value={o.label} maxlength={100} error={errors[`offices.${i}.label`]} /></div>
+								<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (form.offices = form.offices.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+							</div>
+							<AddressFields bind:address={o.address} {errors} idp="sup-office-{i}" prefix="offices.{i}.address." />
+						</div>
+					{/each}
+					<div><button type="button" class="btn sm" onclick={() => form.offices.push({ label: '', address: blankAddress(form.country) })}><Icon name="plus" size={16} />{t('sup.office_add')}</button></div>
+				</fieldset>
+
+				<fieldset class="stack tight section" disabled={!write}>
+					<legend class="strong">{t('sup.licence')}</legend>
+					<div class="grid two-tight">
+						<Field id="sup-lic" label={t('sup.licence_number')} bind:value={form.licence.number} optional dir="ltr" maxlength={50} error={errors['licence.number']} />
+						<Field id="sup-lic-auth" label={t('sup.licence_authority')} bind:value={form.licence.authority as string} optional maxlength={100} error={errors['licence.authority']} />
+						<Field id="sup-lic-exp" label={t('sup.licence_expiry')} type="date" bind:value={form.licence.expiry as string} optional error={errors['licence.expiry']} />
+					</div>
+					<Field id="sup-lic-act" label={t('sup.licence_activities')} type="textarea" rows={2} bind:value={form.licence.activities as string} optional hint={t('sup.licence_activities_hint')} error={errors['licence.activities']} />
+				</fieldset>
+
+				<fieldset class="stack tight section" disabled={!write}>
+					<legend class="strong">{t('sup.representative')}</legend>
+					<p class="small muted">{t('sup.representative_hint')}</p>
+					<div class="grid two-tight">
+						<Field id="sup-rep" label={t('sup.rep_name')} bind:value={form.representative.name} optional maxlength={200} error={errors['representative.name']} />
+						<Field id="sup-rep-type" label={t('sup.rep_id_type')} bind:value={form.representative.id_type} options={[{ value: 'emirates_id', label: t('sup.rep_id.emirates_id') }, { value: 'passport', label: t('sup.rep_id.passport') }]} error={errors['representative.id_type']} />
+						<Field id="sup-rep-id" label={t('sup.rep_id_number')} bind:value={form.representative.id_number} optional dir="ltr" maxlength={50} error={errors['representative.id_number']} />
+						<Field id="sup-rep-exp" label={t('sup.rep_id_expiry')} type="date" bind:value={form.representative.id_expiry as string} optional error={errors['representative.id_expiry']} />
+					</div>
+				</fieldset>
+
+				<Field id="sup-expected" label={t('sup.expected')} bind:value={form.expected} optional inputmode="decimal" dir="ltr" hint={t('sup.expected_hint')} error={errors.expected_annual_aed} readonly={!write} />
 				{#if write}
 					<div class="row between">
 						<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('common.delete')}</button>
@@ -144,6 +231,7 @@
 					<CustomValues {cid} object="supplier" {id} values={supplier.custom_fields} />
 				{/if}
 				<LinkedFiles {cid} kind="supplier" {id} />
+				{#key supplier.updated_at}<SupplierChecks {cid} supplierId={id} hasAddress={!!supplier.address} {write} />{/key}
 			</div>
 		</div>
 
@@ -194,6 +282,7 @@
 				</ul>
 			{/if}
 		</section>
+		<History {cid} kind="suppliers" {id} />
 	{/if}
 </div>
 
@@ -233,5 +322,21 @@
 	.wrap {
 		flex-wrap: wrap;
 		gap: 6px;
+	}
+	.section {
+		border: 0;
+		border-block-start: 1px solid var(--border);
+		margin: 0;
+		padding: var(--s2) 0 0;
+		min-inline-size: 0;
+	}
+	.section legend {
+		padding: 0;
+		margin-block-end: 4px;
+	}
+	.office {
+		padding: var(--s1);
+		border: 1px solid var(--border);
+		border-radius: var(--radius, 8px);
 	}
 </style>

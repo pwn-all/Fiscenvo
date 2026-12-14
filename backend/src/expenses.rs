@@ -353,6 +353,14 @@ pub struct ExpenseData {
     /// read as one by `decode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payments: Option<Vec<BillPayment>>,
+    /// The supplier's address it was dealt with (an office, or its registered address with an empty label), copied
+    /// from the supplier profile when saved (`suppliers::place`): profile edits never rewrite it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplier_office: Option<crate::suppliers::Office>,
+    /// The checks of this supply before its input tax is deducted (FTA Decision 13/2026 Art. 4), recorded through
+    /// `verification::put_supply_check` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supply_check: Option<crate::verification::SupplyCheck>,
 }
 
 impl Default for ExpenseData {
@@ -403,6 +411,8 @@ impl Default for ExpenseData {
             vat_date: None,
             due_date: None,
             payments: None,
+            supplier_office: None,
+            supply_check: None,
         }
     }
 }
@@ -693,8 +703,10 @@ impl ExpenseData {
             (None, None, None, Decimal::ZERO, false);
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
         (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
-        // A bill's due date and payments are its settlement too; the benefit record is a tag (its share posts).
+        // A bill's due date and payments are its settlement too; the benefit record is a tag (its share posts). The
+        // supplier's office and the supply's checks are evidence.
         (d.due_date, d.payments, d.employee_benefit) = (None, None, None);
+        (d.supplier_office, d.supply_check) = (None, None);
         // "1000" and "1000.00" are the same amount.
         for x in [&mut d.net_amount, &mut d.vat_amount, &mut d.recoverable_percent] {
             *x = x.normalize();
@@ -1310,6 +1322,9 @@ pub(crate) async fn insert_row(
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
     data.reversal = None; // a new purchase is in the books until `reverse` takes it out
+    if data.corrects.is_none() {
+        data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
+    }
     data.plan_as_bill(crate::invoices::today());
     data.payments = Some(Vec::new()); // recorded afterwards only (`change_payments`), never taken from a body
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
@@ -1429,8 +1444,18 @@ pub async fn update(
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
+    // supplier, or another office named (an edit that names none keeps it).
+    data.supply_check = e.data.supply_check.clone();
+    let office = |d: &ExpenseData| d.supplier_office.as_ref().map(|o| v::fold(&o.label)).unwrap_or_default();
     if !same_supplier {
-        crate::suppliers::link_to(&crate::suppliers::load_all(&st, &ctx).await?, &mut data)?;
+        let all = crate::suppliers::load_all(&st, &ctx).await?;
+        crate::suppliers::link_to(&all, &mut data)?;
+        crate::suppliers::place(&all, &mut data)?;
+    } else if data.supplier_office.is_some() && office(&data) != office(&e.data) {
+        crate::suppliers::place(&crate::suppliers::load_all(&st, &ctx).await?, &mut data)?;
+    } else {
+        data.supplier_office = e.data.supplier_office.clone();
     }
     // A posted purchase is then corrected by reversing it (FTA checklist 2.23); the rest of it stays editable.
     let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
@@ -1936,6 +1961,18 @@ pub(crate) async fn set_supplier(
     supplier: Option<Uuid>,
     version: time::OffsetDateTime,
 ) -> AppResult<bool> {
+    amend(st, ctx, id, version, |d| d.supplier_id = supplier).await
+}
+
+/// Changes what never posts on a stored purchase (its supplier profile, the checks of its supply), with its history,
+/// if it is still the version read at `version` and not reversed; returns whether it did.
+pub(crate) async fn amend(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    version: time::OffsetDateTime,
+    change: impl FnOnce(&mut ExpenseData),
+) -> AppResult<bool> {
     let mut tx = ctx.begin(&st.db).await?;
     let sealed: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND updated_at = $3 AND deleted_at IS NULL \
@@ -1951,7 +1988,7 @@ pub(crate) async fn set_supplier(
     if data.reversal.is_some() {
         return Ok(false); // a reversed purchase is kept as it is
     }
-    data.supplier_id = supplier;
+    change(&mut data);
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
@@ -2179,6 +2216,8 @@ async fn corrected(
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
+    // The same supply corrected: its checks stay with it.
+    data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier);
     (data.reversal, data.corrects, data.corrects_version) = (None, Some(e.id), Some(rfc3339(e.updated_at)));
     data.payments = Some(Vec::new());
     plan_bill(st, ctx, &mut data, body.pay_later).await?;

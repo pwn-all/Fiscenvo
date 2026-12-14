@@ -2,6 +2,7 @@
 // The public supplier page uses the customer portal's link and decryption (portal.ts): the key is in the URL
 // fragment and only a hash of it reaches the server.
 import { open, PortalError, type Link } from './portal.ts';
+import type { Address } from './types.ts';
 
 export type Supplier = {
 	id: string | null;
@@ -15,6 +16,98 @@ export type Supplier = {
 	custom_fields?: Record<string, unknown>;
 	/** When its bills are due; absent: on their date. */
 	payment_terms?: import('./types.ts').PaymentTerms | null;
+	/** Where it is established (in the UAE with its emirate); its country is `country`. */
+	address?: Address | null;
+	/** Its offices the company deals with; purchases keep a copy of the one they were dealt with. */
+	offices?: Office[];
+	licence?: Licence | null;
+	representative?: Representative | null;
+	/** Purchases expected over the next 12 months, AED excluding VAT (FTA Decision 13/2026). */
+	expected_annual_aed?: string | null;
+	/** In the list: its checks and what its purchases need (`verification::states`). */
+	verification?: VerificationState;
+	updated_at?: string;
+};
+
+export type Office = { label: string; address: Address };
+export type Licence = { number: string; authority?: string | null; activities?: string | null; expiry?: string | null };
+export type Representative = { name: string; id_type: 'emirates_id' | 'passport'; id_number: string; id_expiry?: string | null };
+
+// Checks before input tax is deducted (FTA Decision 13/2026; docs/SUPPLIERS.md "Verification").
+export type VerificationLevel = 'none' | 'standard' | 'enhanced';
+export type VerificationState = {
+	level: VerificationLevel;
+	/** The check in force is what its purchases need (an enhanced one above AED 375,000). */
+	sufficient: boolean;
+	/** The last complete check's last day. */
+	valid_until: string | null;
+	expired: boolean;
+	due_soon: boolean;
+	/** What its purchases need from its supplies around today. */
+	requirement: 'enhanced' | 'every_purchase' | 'from_10000';
+	previous_12m: string;
+	next_12m: string;
+};
+export type SupplierCheck = {
+	id?: string;
+	performed_on: string;
+	person: 'legal' | 'natural';
+	incorporation: boolean;
+	identity_document: boolean;
+	met: boolean;
+	premises?: 'electronic' | 'visit' | null;
+	premises_fit: boolean;
+	risk_address: boolean;
+	risk_staff: boolean;
+	risk_volume: boolean;
+	risk_explanation?: string | null;
+	bank_confirmation: boolean;
+	public_review: boolean;
+	notes?: string | null;
+	level?: VerificationLevel;
+	valid_until?: string | null;
+	by_name?: string | null;
+	updated_at?: string;
+};
+/** What a supplier check achieves, as the server counts it (`verification::CheckData::level`). */
+export function checkLevel(c: SupplierCheck): VerificationLevel {
+	const identity = c.person === 'natural' ? c.identity_document && c.met : c.incorporation && c.identity_document;
+	const risks = !(c.risk_address || c.risk_staff || c.risk_volume) || !!c.risk_explanation?.trim();
+	if (!(identity && c.premises && c.premises_fit && risks)) return 'none';
+	return c.bank_confirmation && c.public_review ? 'enhanced' : 'standard';
+}
+
+export type SupplyCheck = {
+	commercial_reason?: string | null;
+	unusual_payment: boolean;
+	payment_explanation?: string | null;
+	cash: boolean;
+	cash_reason?: string | null;
+	market_price: boolean;
+	licensed_activity: boolean;
+	/** Goods only; null for services. */
+	goods_origin?: boolean | null;
+	intermediary: boolean;
+	intermediary_explanation?: string | null;
+	notes?: string | null;
+	by_name?: string | null;
+	at?: string | null;
+};
+export type PurchaseVerification = {
+	need: VerificationLevel;
+	reason: 'before_in_force' | 'not_a_supply' | 'small_supply' | 'checks_needed';
+	net: string;
+	previous: string;
+	next: string;
+	expected: string | null;
+	supplier_id: string | null;
+	supplier: { id: string; name: string; state: VerificationState } | null;
+	supplier_ok: boolean;
+	supply_ok: boolean;
+	facts: { cash: boolean; foreign_account: boolean };
+	vat: string;
+	at_risk: boolean;
+	supply_check: SupplyCheck | null;
 };
 
 /** A name as the server compares it (`validate::fold`): NFKC, without invisible characters, spaces collapsed, lower-cased. */

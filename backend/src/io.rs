@@ -791,8 +791,9 @@ async fn insert_expenses(
     let mut linked = rows
         .iter()
         .map(|(d, _, _)| {
-            let mut d = ExpenseData { supplier_id: None, ..d.clone() };
-            crate::suppliers::link_to(&profiles, &mut d).map(|_| d)
+            let mut d = ExpenseData { supplier_id: None, supplier_office: None, ..d.clone() };
+            crate::suppliers::link_to(&profiles, &mut d)?;
+            crate::suppliers::place(&profiles, &mut d).map(|_| d)
         })
         .collect::<AppResult<Vec<_>>>()?;
     crate::suppliers::hold(&mut *tx, ctx, &mut linked).await?;

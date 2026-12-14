@@ -273,13 +273,15 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
 /// The area of a record kind in the trash (`customer`) or in the amendment history (`customers`).
 pub fn kind_area(kind: &str) -> Option<Area> {
     Some(match kind {
-        "customer" | "customers" | "invoice" | "invoices" | "items" => Area::Sales,
-        "expense" | "expenses" | "document" => Area::Purchases,
+        "customer" | "customers" | "invoice" | "invoices" | "items" | "recurring" => Area::Sales,
+        "expense" | "expenses" | "document" | "suppliers" | "supplier_checks" | "purchase_orders" => Area::Purchases,
+        "purchasing_settings" | "payment_batch_settings" => Area::Purchases,
         "deal" | "note" | "task" | "contract" => Area::Crm,
         "file" | "folder" => Area::Files,
-        "bank_transactions" => Area::Bank,
+        "bank_transactions" | "bank_rules" => Area::Bank,
         "fixed_assets" | "ledger_settings" => Area::Accounting,
-        "ct_profiles" | "tax_settings" => Area::Tax,
+        "ct_profiles" | "tax_settings" | "supplier_check_settings" => Area::Tax,
+        "employees" => Area::Payroll,
         "companies" => Area::Settings,
         _ => return None,
     })

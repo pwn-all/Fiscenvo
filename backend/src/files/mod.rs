@@ -381,13 +381,15 @@ fn parse_upload(data_url: Option<&str>, filename: &str) -> AppResult<(Vec<u8>, &
 // Links to records
 // ---------------------------------------------------------------------------
 
-pub const LINK_KINDS: [&str; 11] = [
+pub const LINK_KINDS: [&str; 12] = [
     "customer",
     "invoice",
     "sales_order",
     "delivery_note",
     "expense",
     "supplier",
+    // The evidence of a supplier check (FTA Decision 13/2026 Art. 5(3), `verification.rs`).
+    "supplier_check",
     "employee",
     "applicant",
     "project",
@@ -402,7 +404,7 @@ pub fn link_scope(kind: &str) -> Option<(Area, &'static [Area])> {
     Some(match kind {
         "customer" | "invoice" | "sales_order" => (Area::Sales, &[]),
         "delivery_note" => (Area::Sales, &[Area::Inventory]),
-        "expense" | "supplier" => (Area::Purchases, &[]),
+        "expense" | "supplier" | "supplier_check" => (Area::Purchases, &[]),
         "employee" | "applicant" => (Area::People, &[]),
         "project" => (Area::Projects, &[]),
         "deal" | "contract" => (Area::Crm, &[]),
@@ -487,6 +489,7 @@ async fn label(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResu
         "sales_order" => numbered("sales_orders").await?,
         "delivery_note" => numbered("delivery_notes").await?,
         "supplier" => crate::suppliers::load(st, ctx, id).await?.data.name,
+        "supplier_check" => crate::verification::label(st, ctx, id).await?,
         "applicant" => crate::recruit::applicant_name(st, ctx, id).await?,
         "invoice" => {
             let i = crate::invoices::load_any(st, ctx, id, false).await?;
@@ -546,6 +549,24 @@ async fn resolve(st: &AppState, ctx: &CompanyCtx, asked: &[LinkIn], had: &[Recor
         }
     }
     e.finish()?;
+    Ok(out)
+}
+
+/// The names of the live files this member sees linked to records of `kind`, by record: the evidence a register lists.
+pub(crate) async fn linked_names(st: &AppState, ctx: &CompanyCtx, kind: &str) -> AppResult<HashMap<Uuid, Vec<String>>> {
+    let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if !sees(ctx, Area::Files, false) || !sees_link(ctx, kind) {
+        return Ok(out);
+    }
+    let tree = Tree::load(st, ctx, false).await?;
+    for f in load_all(st, ctx).await? {
+        if !tree.reaches(ctx, f.folder_id, false) || !shown(ctx, &f.data.links) {
+            continue;
+        }
+        for l in f.data.links.iter().filter(|l| l.kind == kind) {
+            out.entry(l.id).or_default().push(f.data.name.clone());
+        }
+    }
     Ok(out)
 }
 

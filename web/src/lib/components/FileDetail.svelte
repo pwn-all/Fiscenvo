@@ -120,7 +120,8 @@
 	// Links to records ------------------------------------------------------------------------------------
 	type Rec = { id: string; label: string };
 	type Raw = Record<string, unknown> & { id: string };
-	const SOURCES: Record<LinkKind, [string, (x: Raw) => string]> = {
+	// A supplier check is linked from its own card (SupplierChecks), never chosen here.
+	const SOURCES: Partial<Record<LinkKind, [string, (x: Raw) => string]>> = {
 		customer: ['customers', (c) => String(c.name)],
 		invoice: ['invoices', (i) => `${i.number ?? date(String(i.issue_date))} · ${i.customer_name ?? ''}`],
 		sales_order: ['sales-orders', (o) => `${o.number} · ${o.customer_name ?? ''}`],
@@ -133,7 +134,7 @@
 		deal: ['crm/deals', (d) => String(d.title)],
 		contract: ['contracts', (c) => String(c.title)]
 	};
-	const kinds = $derived(LINK_KINDS.filter((k) => seesLink(k, level, isAdmin())));
+	const kinds = $derived(LINK_KINDS.filter((k) => SOURCES[k] && seesLink(k, level, isAdmin())));
 	let kind = $state<LinkKind | ''>('');
 	let record = $state('');
 	let records = $state<Rec[]>([]);
@@ -141,9 +142,10 @@
 		const k = kind;
 		record = '';
 		records = [];
-		if (!k) return;
+		const source = k && SOURCES[k];
+		if (!source) return;
 		untrack(async () => {
-			const [path, label] = SOURCES[k];
+			const [path, label] = source;
 			try {
 				const r = await get<Raw[] | { projects: Raw[] }>(`/api/companies/${cid}/${path}`);
 				// Suppliers of orders without a profile yet have no id: nothing to link.

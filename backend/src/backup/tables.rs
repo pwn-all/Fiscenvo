@@ -29,6 +29,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("purchase_orders", "purchases"),
     ("purchasing_settings", "purchases"),
     ("suppliers", "purchases"),
+    ("supplier_checks", "purchases"),
+    ("supplier_check_settings", "purchases"),
     ("payment_batches", "purchases"),
     ("payment_batch_items", "purchases"),
     ("payment_batch_settings", "purchases"),

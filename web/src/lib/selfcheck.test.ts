@@ -9,7 +9,7 @@ import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice }
 import { expiryState, lotsLeft, trimLots } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
-import { fold, payeeOf } from './suppliers.ts';
+import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -365,6 +365,19 @@ test('suppliers: a bill\'s payee is its linked profile; otherwise the profiles t
 		assert.deepEqual(payeeOf(cafe, { supplier_name: name, supplier_id: null }).fits.map((x) => x.id), ['n', 'd', 'z'], name);
 	}
 	assert.equal(fold('\uff21\uff23\uff2d\u00ad  Ltd'), 'acm ltd', 'full-width letters, soft hyphen');
+});
+
+test('supplier checks: what a check achieves, as verification.rs counts it (FTA Decision 13/2026 Art. 3)', () => {
+	const c: SupplierCheck = {
+		performed_on: '2026-10-01', person: 'legal', incorporation: true, identity_document: true, met: false, premises: 'visit', premises_fit: true,
+		risk_address: false, risk_staff: false, risk_volume: false, bank_confirmation: false, public_review: false
+	};
+	assert.equal(checkLevel(c), 'standard');
+	assert.equal(checkLevel({ ...c, risk_staff: true }), 'none', 'an indicator without its explanation');
+	assert.equal(checkLevel({ ...c, risk_staff: true, risk_explanation: ' ' }), 'none', 'a blank explanation is none');
+	assert.equal(checkLevel({ ...c, risk_staff: true, risk_explanation: 'New owners', bank_confirmation: true, public_review: true }), 'enhanced');
+	assert.equal(checkLevel({ ...c, person: 'natural' }), 'none', 'an individual must be met');
+	assert.equal(checkLevel({ ...c, premises: null }), 'none', 'its place of business verified');
 });
 
 test('inventory: reorder suggestions grouped by supplier, unassigned last; low-stock notice per day', () => {

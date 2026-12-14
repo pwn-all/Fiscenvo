@@ -84,6 +84,7 @@ pub mod team;
 pub mod transfer_pricing;
 pub mod trash;
 pub mod validate;
+pub mod verification;
 pub mod version;
 pub mod voice;
 pub mod web;

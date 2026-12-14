@@ -797,6 +797,30 @@ invoice (PDF or PINT AE XML) against an order. The invoice lands in **Incoming e
 **Document inbox** (PDF) for you to review and convert; the supplier never writes your books. Details:
 [SUPPLIERS.md](../SUPPLIERS.md).
 
+A supplier's page also keeps its **address** (with its emirate in the UAE), the **offices you deal with**, its
+**trade licence** and its **authorised representative**. On a purchase, pick the supplier's office it was dealt
+with: the purchase keeps a copy of that address, so a later move of the supplier never changes past purchases.
+Every change of a supplier's page is in its **History**; a change of its bank details also emails the owners and
+admins.
+
+**Checks before input tax (FTA Decision 13/2026).** Since 1 October 2026 the FTA expects you to check a supplier
+when you first deal with it and every 12 months, and to check each supply, before deducting its input tax; a
+supply under AED 10,000 excluding VAT needs no checks unless the supplier's supplies exceed AED 100,000 over 12
+months, and above AED 375,000 the supplier check also needs a bank's confirmation and a review of public sources.
+
+1. On the supplier's page, under **Supplier checks**, choose **Record a check** and answer the five steps
+   (identity, place of business, risks, bank and public sources, review). Then attach the documents you checked
+   to the check. The card shows until when the check is valid and what the supplier's purchases need.
+2. On a purchase that needs it, open **Checks before input tax** and record the supply's checks: why this
+   supplier, the price, its licensed activity, the goods' origin, unusual payments or cash with their reason.
+3. In **Settings → Tax → Supplier verification policy**, an owner or admin names who implements, reviews and
+   supervises the checks and describes their responsibilities.
+
+The VAT return warns about input tax from purchases that are not verified yet (**Input VAT from suppliers or
+supplies not verified**) with the amount at risk; it never changes the boxes. **Purchases → Suppliers → Register of
+checks** downloads every check with its evidence and the policy, sealed, for an FTA audit. Details:
+[SUPPLIERS.md](../SUPPLIERS.md#verification-before-input-tax-is-deducted).
+
 ### 5.2 Expenses
 
 To record a purchase:
@@ -1333,6 +1357,11 @@ Tax codes: `SR` standard rated, `ZR` zero rated, `EX` exempt, `RC` reverse charg
 goods), `OS` out of scope. Dates are DD-MM-YYYY, amounts have two decimals and credit notes are
 negative. The full field list is in [FAF.md](../FAF.md).
 
+**Master files and cross-reference** (beside the download) is a second, optional file for the auditor: the
+suppliers, customers and products of the period with their IDs, locations and TRNs, and for each row of the
+listings the document, party, product and general ledger transactions it comes from. It is sealed like the FAF;
+the FAF itself does not change ([FAF.md](../FAF.md#master-files-and-cross-reference)).
+
 **ProductVersion identifies the build.** It reads, for example,
 `Fiscenvo 0.1.0 (official build 1a2b3c4d5e6f)` or `Fiscenvo 0.1.0 (community build …)`. Section 1
 explains how to check it.
@@ -1410,10 +1439,10 @@ Some of the recorded actions:
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
 | Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
-| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `purchase_order.billed` |
+| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
 | Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
-| Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed` |
+| Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `faf.master_files_exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed`, `verification.policy_updated` |
 | Data | `data.exported`, `data.imported` |
 | Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
 
@@ -1429,9 +1458,11 @@ Some of the recorded actions:
   cannot be written, the action does not happen.
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
-- **History** on a record (expense, invoice, customer, item, bank line, fixed asset, company profile,
-  tax settings, Corporate Tax profile, ledger settings), for every member: each change with the person,
-  the date and time, the API token or connector used, and each field's previous and new value.
+- **History** on a record (expense, invoice, customer, item, bank line, fixed asset, supplier, supplier check,
+  employee, bank rule, recurring invoice, purchase order, company profile, tax settings, Corporate Tax profile,
+  ledger settings, purchase and supplier payment approvals, supplier verification policy), for every member who
+  may see the record (an employee's only for owners and admins): each change with the person, the date and time,
+  the API token or connector used, and each field's previous and new value.
 - **The full history**: the application never deletes audit entries. For events older than the last
   100, ask the operator (the vendor for the hosted service). The operator also receives every event in
   the server's security log.

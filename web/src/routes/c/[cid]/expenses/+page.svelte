@@ -17,6 +17,7 @@
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import PayeePicker from '#lib/components/PayeePicker.svelte';
 	import BillPayments from '#lib/components/BillPayments.svelte';
+	import SupplyCheck from '#lib/components/SupplyCheck.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Expense[] | null>(null);
@@ -62,7 +63,7 @@
 		editing = e;
 		correcting = false;
 		open = true;
-		if (e && isAdmin()) get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
+		get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
 	}
 
 	function relinked(e: Expense) {
@@ -225,6 +226,7 @@
 			expense={editing}
 			{aiEnabled}
 			{correcting}
+			{profiles}
 			save={correcting ? correct : undefined}
 			onsaved={saved}
 			oncancel={() => (open = false)}
@@ -233,6 +235,7 @@
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
 			<BillPayments {cid} expense={editing} others={items ?? []} onchange={relinked} />
 		{/if}
+		{#if editing && !correcting && !editing.reversal}<SupplyCheck {cid} expense={editing} />{/if}
 		{#if editing && payee && !payee.linked && payee.fits.length}
 			<div class="card stack tight">
 				<p class="small muted">{t('spay.payee_admin')}</p>

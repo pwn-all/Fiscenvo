@@ -23,6 +23,7 @@
 	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
 	import VatRecoverySettings from '#lib/components/VatRecoverySettings.svelte';
+	import VerificationPolicy from '#lib/components/VerificationPolicy.svelte';
 	import PublicHolidays from '#lib/components/PublicHolidays.svelte';
 	import AiSetup from '#lib/components/AiSetup.svelte';
 	import Pager from '#lib/components/Pager.svelte';
@@ -347,6 +348,8 @@
 				<PublicHolidays {cid} manage={manageTax} />
 				<VatRecoverySettings {cid} />
 				<History {cid} kind="tax_settings" id={cid} />
+				<VerificationPolicy {cid} />
+				<History {cid} kind="supplier_check_settings" id={cid} />
 				<CtProfileCard {cid} />
 				<History {cid} kind="ct_profiles" id={cid} />
 				<section class="card stack">

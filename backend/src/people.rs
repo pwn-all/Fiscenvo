@@ -511,6 +511,7 @@ pub(crate) async fn store_profile(
     id: Option<Uuid>,
     p: &ProfileIn,
 ) -> AppResult<Person> {
+    let existing = id.is_some();
     let (id, mut data) = match id {
         Some(id) => {
             let enc: Vec<u8> =
@@ -525,6 +526,10 @@ pub(crate) async fn store_profile(
         None => (Uuid::now_v7(), EmployeeData::default()),
     };
     p.apply(&mut data);
+    if existing {
+        // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).
+        crate::revisions::track(&mut *conn, ctx, "employees", id, &data).await?;
+    }
     sqlx::query(
         "INSERT INTO employees (id, company_id, data, hr_enc, user_id) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, hr_enc = EXCLUDED.hr_enc, user_id = EXCLUDED.user_id, \
