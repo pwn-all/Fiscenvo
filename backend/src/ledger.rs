@@ -1365,6 +1365,22 @@ async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal
         .collect()
 }
 
+/// Manual journals (a member's, the assistant's or MCP's) dated in `[from, to]` that credit an income account: income
+/// no VAT return box reads, since the return reads documents (`filings` check `income_outside_documents`). Opening
+/// balances, accruals and reclassifications credit income legitimately, so they are flagged for review, not refused.
+pub(crate) async fn income_journals(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
+    let chart = Chart::load(st, ctx).await?;
+    Ok(load_journals(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|j| v::parse_date(&j.data.date).is_some_and(|d| from <= d && d <= to))
+        .filter(|j| {
+            j.data.lines.iter().any(|l| l.credit > Decimal::ZERO && chart.get(&l.account).kind == AccountType::Income)
+        })
+        .map(|j| j.id)
+        .collect())
+}
+
 fn journal_posting(j: &Journal) -> Option<Posting> {
     Some(Posting {
         date: v::parse_date(&j.data.date)?,
@@ -1394,8 +1410,8 @@ async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> 
         .bind(seal_doc(&ctx.dek, "journals", id, data))
         .execute(&mut *tx)
         .await?;
+    ctx.audit_tx(&mut tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await;
     Ok(id)
 }
 

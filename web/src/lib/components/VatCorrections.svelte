@@ -25,11 +25,10 @@
 		<div class="grid c3 row-item">
 			<Field id="vc-period-{i}" label={t('vc.period')} type="date" bind:value={c.period} readonly={!editable} error={err(i, 'period')} />
 			<Field id="vc-box-{i}" label={t('vc.box')} bind:value={c.box} options={boxes} disabled={!editable} error={err(i, 'box')} />
+			<Field id="vc-found-{i}" label={t('vc.found_on')} type="date" bind:value={c.found_on} optional readonly={!editable} error={err(i, 'found_on')} />
 			<Field id="vc-amount-{i}" label={t('vc.amount')} bind:value={c.amount} inputmode="decimal" readonly={!editable} error={err(i, 'amount')} />
 			<Field id="vc-vat-{i}" label={t('vc.vat')} bind:value={c.vat} inputmode="decimal" readonly={!editable} error={err(i, 'vat')} />
-			<div class="span2">
-				<Field id="vc-note-{i}" label={t('vc.note')} bind:value={c.note} maxlength={300} readonly={!editable} error={err(i, 'note')} />
-			</div>
+			<Field id="vc-note-{i}" label={t('vc.note')} bind:value={c.note} maxlength={300} readonly={!editable} error={err(i, 'note')} />
 			{#if editable}
 				<div class="row end span3">
 					<button type="button" class="btn ghost sm" onclick={() => (corrections = corrections.filter((_, k) => k !== i))}>{t('vc.remove')}</button>
@@ -50,9 +49,6 @@
 	.row-item {
 		padding-block-end: var(--s2);
 		border-block-end: 1px solid var(--border);
-	}
-	.span2 {
-		grid-column: span 2;
 	}
 	.span3 {
 		grid-column: 1 / -1;

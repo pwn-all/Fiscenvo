@@ -29,6 +29,8 @@ pub struct DocData {
     pub expense_id: Option<Uuid>,
     /// Sent here from Files ("create an expense from this"): the expense is linked back to that file.
     pub file_id: Option<Uuid>,
+    /// Photographed page by page: how many pages the PDF holds (`pdf::scan`).
+    pub pages: Option<i32>,
 }
 
 struct Doc {
@@ -45,6 +47,7 @@ fn out(d: &Doc) -> Value {
         "id": d.id, "status": d.status, "filename": d.data.filename, "mime": d.mime, "size": d.size,
         "uploaded_by": d.data.uploaded_by, "created_at": rfc3339(d.created_at),
         "parsed": d.data.parsed, "error": d.data.error, "expense_id": d.data.expense_id, "file_id": d.data.file_id,
+        "pages": d.data.pages,
     })
 }
 
@@ -135,20 +138,55 @@ pub(crate) async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
 struct UploadIn {
     filename: String,
     file: Option<String>,
+    /// Instead of `file`: photos of the pages of one paper document, in their order (`pdf::scan`).
+    pages: Vec<String>,
 }
+
+/// The most pages one scan takes; the request body limit (`auth::BODY_LIMIT`) bounds their size together.
+const MAX_PAGES: usize = 30;
 
 async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<UploadIn>) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     st.guard.hit(&format!("doc-upload:{}", ctx.auth.user_id), 300, 3600).await?;
     // Keep only the base name: clients may send a path.
-    let filename = crate::files::base_name(&req.filename);
+    let mut filename = crate::files::base_name(&req.filename);
     let mut e = Errors::default();
     e.text("filename", &filename, 1, 200);
+    if req.pages.len() > MAX_PAGES {
+        e.add("pages", "too_long");
+    }
+    if !req.pages.is_empty() && req.file.is_some() {
+        e.add("file", "invalid"); // one or the other
+    }
     e.finish()?;
-    let (bytes, mime) = expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
-    let doc =
-        insert(&st, &ctx, DocData { filename, uploaded_by: ctx.auth.name.clone(), ..Default::default() }, &bytes, mime)
-            .await?;
+    let (bytes, mime, pages) = if req.pages.is_empty() {
+        let (bytes, mime) =
+            expenses::parse_file(req.file.as_deref().ok_or_else(|| AppError::field("file", "required"))?)?;
+        (bytes, mime, None)
+    } else {
+        let mut photos = Vec::with_capacity(req.pages.len());
+        for (i, page) in req.pages.iter().enumerate() {
+            let field = || format!("pages.{i}");
+            // Each page within the size of one file, under its own name.
+            let (bytes, mime) = expenses::parse_file(page).map_err(|e| match e {
+                AppError::Validation(fields) => {
+                    AppError::Validation(fields.into_iter().map(|(_, c)| (field(), c)).collect())
+                }
+                other => other,
+            })?;
+            if mime == "application/pdf" {
+                return Err(AppError::field(field(), "invalid_image"));
+            }
+            photos.push((bytes, mime));
+        }
+        // FTA Decision 4/2026 Art. 2: every page, in the order of the original, in one copy.
+        let pdf =
+            crate::pdf::scan(&filename, &photos).map_err(|i| AppError::field(format!("pages.{i}"), "invalid_image"))?;
+        filename = format!("{}.pdf", filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem));
+        (pdf, "application/pdf", Some(photos.len() as i32))
+    };
+    let data = DocData { filename, uploaded_by: ctx.auth.name.clone(), pages, ..Default::default() };
+    let doc = insert(&st, &ctx, data, &bytes, mime).await?;
     Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
 }
 
@@ -341,6 +379,8 @@ async fn convert(
     // expense is rolled back. Duplicates are checked as for an expense entered by hand.
     let file = Some((bytes.as_slice(), doc.mime.as_str()));
     let (expense, mut tx) = expenses::insert_tx(&st, &ctx, data, date, file, req.expense.allow_duplicate).await?;
+    // The purchase's first file, with its pages when they were photographed one by one.
+    expenses::add_version(&mut tx, &ctx, expense.id, &bytes, &doc.mime, doc.data.pages).await?;
     doc.data.expense_id = Some(expense.id);
     doc.status = "converted".into();
     save_in(&mut tx, &ctx, &doc).await?;

@@ -86,6 +86,8 @@ async fn expenses_filings_email_and_ai() {
         ct_year_end_month: 12,
         reminders: true,
         ct_first: None,
+        tourist_refunds: false,
+        holidays: Default::default(),
     };
     let today = filings::today();
     let p = filings::vat_period(&settings, filings::vat_period(&settings, today).start - Duration::days(1)); // last ended period
@@ -328,13 +330,13 @@ async fn expenses_filings_email_and_ai() {
     assert!(csv.as_str().unwrap().contains("\"9\",\"Standard rated expenses\""));
     let (status, _) = ceo.call("POST", &format!("{fpath}/submit"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "manual filing by default");
-    let f = ceo
-        .ok(
-            "POST",
-            &format!("{fpath}/mark-filed"),
-            Some(json!({ "reference": "FTA-VAT-2026-0001", "filed_at": today.to_string() })),
-        )
-        .await;
+    // The books changed after approval (above): filing needs the approver to confirm the approved figures were filed.
+    let filed = json!({ "reference": "FTA-VAT-2026-0001", "filed_at": today.to_string() });
+    let (status, err) = ceo.call("POST", &format!("{fpath}/mark-filed"), Some(filed.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed_since_approval")));
+    let mut confirmed = filed;
+    confirmed["accept_changes"] = json!(true);
+    let f = ceo.ok("POST", &format!("{fpath}/mark-filed"), Some(confirmed)).await;
     assert_eq!(f["status"], "filed");
     let (status, err) = ceo.call("POST", &format!("{base}/expenses"), Some(expense(json!({})))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));

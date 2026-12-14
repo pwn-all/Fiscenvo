@@ -161,10 +161,17 @@ Before you prepare returns, open **Settings → Tax & filing** and enter:
 | First day of any VAT period | Your VAT registration certificate. It fixes your FTA "stagger". |
 | Financial year end month | Your Corporate Tax registration (most companies: December) |
 | Email reminders | On by default. Sent to owners, admins and accountants. |
+| We refund VAT to tourists under the Tax Refunds for Tourists Scheme | Tick it only if you are registered with the scheme's operator: box 2 of your returns then takes the refunds. |
 
 The VAT return is due 28 days after the period ends. The Corporate Tax return is due on the last day
-of the 9th month after the financial year ends. If a due date falls on the UAE weekend, Fiscenvo moves
-it to Monday. Public holidays are not taken into account: check them yourself.
+of the 9th month after the financial year ends. If a due date falls on the UAE weekend or an official holiday of
+the Federal Government, Fiscenvo moves it to the next business day.
+
+**Official holidays for tax deadlines** (same page) lists the year's holidays Fiscenvo uses. Islamic holidays show
+**Expected** until their dates are announced. If a date is announced or moved before Fiscenvo's list is updated, an
+owner or admin can add the announced day under **Add an announced holiday**, or mark an expected one **Not a
+holiday**; **Undo the correction** goes back to Fiscenvo's list. Your corrections change your company's deadlines
+only, and a return already filed keeps its due date. Holidays you set up for attendance do not move tax deadlines.
 
 ### 2.6 Invite your team
 
@@ -758,6 +765,17 @@ return warns you when the TRN is missing.
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
 
+**Every file is kept.** Replacing or removing a purchase's file keeps the old one: **Versions of the file**, under the
+form, lists each version with its fingerprint (SHA-256), who added it and when, and who replaced or removed it, and
+opens any of them as it was. With corrections by adjusting entries only on, a booked purchase can get a new file but
+cannot lose its file.
+
+**Documents of several pages.** In **Documents**, **Photograph pages** takes a photo of each page in order; move a
+page up or down or remove it, then **Save as one document**. The pages are kept as one PDF with every page in its
+place, as the FTA requires for electronic copies (FTA Decision 4/2026). The page count shows in the list and on the
+purchase. If the document says it has more pages ("Page 1 of 3") than you photographed, the reading notes that pages
+are missing.
+
 **Duplicates.** If a purchase with the same document number from the same supplier (the same TRN, or
 the same name when either has no TRN) is already recorded, Fiscenvo asks before saving: **Already
 recorded?** Choose **Record anyway** only if it is a different document, for example when a supplier
@@ -906,12 +924,12 @@ The return follows the EmaraTax VAT 201 layout:
 | Box | Source |
 | --- | ------ |
 | 1a–1g | Standard-rated sales minus credit notes, in the emirate of the establishment that made each sale |
-| 2 | Tourist refunds. Filled by the FTA on EmaraTax; shown as 0 |
+| 2 | Tourist refunds. Prefilled by EmaraTax; a retailer in the Tax Refunds for Tourists Scheme enters them as the portal shows them (6.3), everyone else has 0 |
 | 3 | Expenses with treatment Reverse charge (self-assessed VAT) |
 | 4 | Zero-rated sales |
 | 5 | Exempt sales |
-| 6 | Imported goods declared in the return (5.7). The FTA prefills this from customs; Fiscenvo's figure is for checking |
-| 7 | Your adjustment to imports |
+| 6 | Imported goods declared in the return (5.7). EmaraTax prefills this from customs: enter its figure to see it against the imports you recorded (6.3) |
+| 7 | Adjustments to imports: a net amount and its VAT, with the customs declaration and the reason (6.3) |
 | 8 | Total of outputs |
 | 9 | Standard-rated expenses and import VAT paid at customs, recoverable share; with exempt supplies also the shared costs' recovered part (6.8) |
 | 10 | Recovery of the VAT in boxes 3 and 6 |
@@ -932,17 +950,43 @@ credit note takes its invoice's emirate. The emirate is fixed when the invoice i
 You can enter adjustments while the return is **Open** or **In review**:
 
 - boxes 1a to 1g: negative amounts only (for example bad debt relief);
-- boxes 7, 9 and 10: any sign.
+- boxes 9 and 10: any sign.
 
 Totals are always calculated. Write the reason in **Notes for the team**.
 
-**Corrections of earlier returns.** An error in a return already filed that changes its payable tax by AED
-10,000 or less is corrected in the return of the period you find it in. Under **Corrections of earlier returns**
-choose **Add a correction** and enter the first day of the return corrected, the box, the net amount and the VAT
-of the correction (both negative to reduce), and what was wrong. The amounts go into the box's Amount and VAT
-columns, as the FTA's returns guide asks; the FTA Audit File codes them `OA` (output figures) or `IA` (boxes 9
-and 10). When the corrections of one period come to more than AED 10,000 of payable tax, the data checks warn:
-file a voluntary disclosure for that period instead.
+**Figures EmaraTax fills in.** EmaraTax prefills box 2 from the tourist refund operator and box 6 from customs.
+Under **Figures EmaraTax fills in**, enter them as the portal shows them, so the return you approve is the one you
+file:
+
+1. **Box 2** (only when **Settings → Tax & filing → We refund VAT to tourists under the Tax Refunds for Tourists
+   Scheme** is ticked): the amount and VAT, zero or negative. They lower the VAT due.
+2. **Box 6**: customs' figure. Leave it empty to use the imports you recorded. When it differs, the return shows
+   the difference and the data checks list your imports with their customs declaration numbers.
+3. **Box 7**: what completes or corrects box 6, as a net amount and its VAT (either can be negative), with the
+   customs declaration and the reason. **Use this in box 7** fills in the difference between your imports and
+   customs' figure.
+
+**Reconciliation with the books.** Under the boxes, the return compares its VAT with your books: the output VAT
+booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. Figures you entered in the return
+(adjustments, boxes 2 and 7, corrections) are shown apart, and so is timing: VAT of this return's documents booked
+in another period (a date of supply in an earlier period; on the cash basis, sales and purchases not paid yet).
+**Reconciled** means nothing is left unexplained; otherwise check the period's documents.
+
+**Corrections of earlier returns.** An error in a return already filed that raises its payable tax by AED
+10,000 or less is corrected in the first return not yet due when you find it. Under **Corrections of earlier
+returns** choose **Add a correction** and enter the first day of the return corrected, the box, the day you found
+the error (optional), the net amount and the VAT of the correction (both negative to reduce), and what was wrong.
+The amounts go into the box's Amount and VAT columns, as the FTA's returns guide asks; the FTA Audit File codes them
+`OA` (output figures) or `IA` (boxes 9 and 10). The data checks route each period's corrections as the law does:
+
+- more than AED 10,000 of extra payable tax: a voluntary disclosure within 20 business days, not this return;
+- supplies moved between emirates, or zero-rated or exempt supplies corrected, with no tax difference: a voluntary
+  disclosure too (FTA Decision 8/2024);
+- a lower tax: a voluntary disclosure is optional (information);
+- found while an earlier return was not due yet: it belongs in that return.
+
+The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on
+EmaraTax.
 
 **Income outside invoices.** Income you post straight from a bank line to an income account (for example
 deposit interest to 4100 Other income) is in the return too: in box 5 when exempt (the default), box 4 when
@@ -967,6 +1011,9 @@ Fiscenvo checks the period's data and lists what it finds:
 | Domestic reverse-charge supplies made | Check with your adviser how to report them. |
 | Shared-cost VAT, but the percentage cannot be worked out | Choose what the period's purchases are used for (6.8). Nothing is recovered until the yearly correction. |
 | Imports under customs suspension or in a designated zone | Record the release when the goods enter the UAE (5.7). |
+| Income booked by manual journals | Each journal crediting an income account in the period is listed: a standard-rated sale needs a tax invoice. |
+| Box 6 differs from customs | Check your imports against the customs declarations and enter the difference in box 7. |
+| Corrections that need a voluntary disclosure, or found late | See **Corrections of earlier returns** (6.3). |
 
 ### 6.5 Review and approval
 
@@ -1011,7 +1058,9 @@ Opening a file in a spreadsheet program and saving it rewrites it, so keep the f
 files are not encrypted: the FTA has not published an encryption scheme for return files
 ([TAX-FILING.md](../TAX-FILING.md#return-files)).
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
-   date filed and, if paid, the date paid.
+   date filed and, if paid, the date paid. If the books changed after approval, Fiscenvo refuses unless you
+   tick that the approved figures were filed on EmaraTax; the changes then go into a later return. While a
+   return is being marked filed, nothing new can be recorded in its period.
 
 If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing**.
 Then **Submit to tax integrator** sends the approved figures, and the integrator's answer updates the
@@ -1249,19 +1298,25 @@ Some of the recorded actions:
 | Area | Actions |
 | ---- | ------- |
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
-| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced` |
+| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
-| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated`, `purchase_order.billed` |
+| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `purchase_order.billed` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
 | Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
-| Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated` |
+| Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed` |
 | Data | `data.exported`, `data.imported` |
 | Access | `token.created`, `token.revoked`, `ai.enabled`, `ai.disabled` |
 
 ### 9.2 Where to see it
 
-- **Team → Audit log** (owners and admins): the 100 most recent events of the company, newest first,
-  10, 25 or 50 per page.
+- **Team → Audit trail** (owners and admins): every event of the company, newest first. Filter by dates, member,
+  action (for example `invoice.` for every invoice action) or record ID, and **Load older entries** to page back.
+  **Export CSV** or **Export JSON** saves the entries the filters select as a sealed file for your auditor;
+  **Tax → Check a return file** tells whether it was changed. The **Amendments** tab lists every change to recorded
+  entries and tax master data in the period: the kind of record, who, when, and each field before and after, also
+  as a sealed file. Issuing an invoice or credit note, posting or reversing a journal, reversing a purchase, and
+  approving, submitting or filing a tax return write their audit entry in the same step as the action: if the entry
+  cannot be written, the action does not happen.
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
 - **History** on a record (expense, invoice, customer, item, bank line, fixed asset, company profile,

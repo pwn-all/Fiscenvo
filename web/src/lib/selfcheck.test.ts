@@ -170,7 +170,7 @@ test('row mapping: customers and expenses', () => {
 });
 
 // --- On-device receipt parsing -----------------------------------------------------------------
-import { amountsIn, datesIn, normalizeDigits, parseReceiptText, toSuggestion, trnsIn } from './receipts/parse.ts';
+import { amountsIn, datesIn, normalizeDigits, parseReceiptText, statedPages, toSuggestion, trnsIn } from './receipts/parse.ts';
 
 const TODAY = '2026-12-10';
 
@@ -1792,4 +1792,13 @@ test('modals: a tap on the backdrop dismisses, a drag out of the box does not; t
 	assert.equal(edit({ type: 'text' }), true);
 	assert.equal(edit({ type: 'select-one' }), true);
 	assert.equal(edit({ type: 'search' }), false, 'a filter loses no work');
+});
+
+test('receipt: the page count a document states (FTA Decision 4/2026: every page of an electronic copy)', () => {
+	assert.equal(statedPages('INVOICE 77\nPage 1 of 2\nTotal 105.00'), 2);
+	assert.equal(statedPages('pg. 2/3'), 3);
+	assert.equal(statedPages('صفحة ١ من ٣'), 3);
+	assert.equal(statedPages('Page 3 of 2'), null, 'not a count');
+	assert.equal(statedPages('Total 105.00 of 2 items'), null);
+	assert.equal(statedPages('Page 1'), null);
 });

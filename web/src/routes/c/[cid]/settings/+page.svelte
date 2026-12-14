@@ -23,6 +23,7 @@
 	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
 	import VatRecoverySettings from '#lib/components/VatRecoverySettings.svelte';
+	import PublicHolidays from '#lib/components/PublicHolidays.svelte';
 	import AiSetup from '#lib/components/AiSetup.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import SecurityEvents from '#lib/components/SecurityEvents.svelte';
@@ -141,7 +142,8 @@
 				ct_year_end_month: Number(tax.ct_year_end_month),
 				reminders: tax.reminders,
 				ct_first_period_start: tax.ct_first_period_start || null,
-				ct_first_period_end: tax.ct_first_period_end || null
+				ct_first_period_end: tax.ct_first_period_end || null,
+				tourist_refund_scheme: !!tax.tourist_refund_scheme
 			});
 			toast(t('ts.saved'));
 		} catch (err) {
@@ -333,11 +335,16 @@
 								<Field id="ts-ct-first-end" label={t('ts.ct_first_end')} type="date" bind:value={tax.ct_first_period_end as string} optional hint={t('ts.ct_first_hint')} error={taxErrs.ct_first_period_end} />
 							</div>
 							<label class="check"><input type="checkbox" bind:checked={tax.reminders} /><span>{t('ts.reminders')}</span></label>
+							<label class="check">
+								<input type="checkbox" bind:checked={tax.tourist_refund_scheme} aria-describedby="ts-tourist-hint" />
+								<span class="stack tight">{t('ts.tourist_refunds')}<span class="hint" id="ts-tourist-hint">{t('ts.tourist_refunds_hint')}</span></span>
+							</label>
 							{#if app.me?.features && !app.me.features.email}<p class="small muted">{t('ts.no_email')}</p>{/if}
 						</fieldset>
 						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
+				<PublicHolidays {cid} manage={manageTax} />
 				<VatRecoverySettings {cid} />
 				<History {cid} kind="tax_settings" id={cid} />
 				<CtProfileCard {cid} />

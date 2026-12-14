@@ -111,7 +111,7 @@ impl Member {
             juridical: self.profile.entity == corporate_tax::Entity::Juridical,
             qfzp: self.profile.qualifying_free_zone,
             exempt: self.profile.exempt,
-            year_end_month: self.settings.map(|s| s.ct_year_end_month),
+            year_end_month: self.settings.as_ref().map(|s| s.ct_year_end_month),
         }
     }
 }
@@ -179,7 +179,7 @@ pub async fn validate(st: &AppState, auth: &Auth, companies: &[Uuid], tg: &mut T
         };
         e.add(field, code);
     }
-    let Some(s) = loaded[parent].settings else { return };
+    let Some(s) = loaded[parent].settings.clone() else { return };
     let from = v::parse_date(&tg.effective_from);
     if !from.is_some_and(|d| ct_period(&s, d).start == d) {
         e.add("tax_group.effective_from", "not_period_start");
@@ -401,7 +401,7 @@ async fn report(
     let tg = g.tax_group.clone().ok_or_else(AppError::not_found)?;
     let ms = members(&st, &auth, &g.companies).await?;
     let parent = ms.iter().position(|m| m.id == tg.parent).ok_or_else(AppError::not_found)?;
-    let s = ms[parent].settings.ok_or_else(|| {
+    let s = ms[parent].settings.clone().ok_or_else(|| {
         AppError::conflict("tax_settings_missing", "Set up the tax calendar of the parent company first")
     })?;
     let all = periods(&s, &tg)?;

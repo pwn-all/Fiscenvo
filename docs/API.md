@@ -817,7 +817,9 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | PUT | `/api/companies/:cid/members/:uid/access` | `{access: {area: "none" \| "view" \| "totals" \| "full" \| "default"}}` | `MemberAccess`; replaces every restriction and the payroll totals grant (areas left out keep the role's access); `422` with `access.<area>` for an unknown area or level (`totals` only for an accountant's or a viewer's payroll); `403` when the member cannot be restricted by you. Audited as `member.access_changed` `{user_id, role, access}` |
 | POST | `/api/companies/:cid/rotate-key` | – | `{key_version}` |
 | POST | `/api/companies/:cid/recovery-key` | `{password}` | `{recovery_key}` (old one stops working) |
-| GET | `/api/companies/:cid/audit` | – | `[{id, at, actor, action, ip, details}]`: the 100 most recent entries, newest first; the client pages them 10 / 25 / 50 per page |
+| GET | `/api/companies/:cid/audit?from&to&user_id&action&record&before&limit` | – | `[{id, at, actor, action, ip, details}]` newest first: `limit` entries (default 100, at most 500) older than `before` (the last `id` of the page before: keyset paging, each entry once). `from`/`to`: days in UAE time, both included; `action`: an action, or every action of a kind when it ends with a dot (`invoice.`); `record`: entries naming that id. Admins only. `422 from \| to: invalid_date`, `to: out_of_range`, `user_id \| record \| before \| action: invalid`, `limit: out_of_range` |
+| GET | `/api/companies/:cid/audit/export?from&to&user_id&action&record&format=csv\|json` | – | The entries the filters select, oldest first, as a file sealed like the return files (`audit-log-<from>-<to>.csv`: `id, at, actor, action, ip, details` then the seal row; `.json`: `{list: "audit_log", company, trn, from, to, generator, generated_at, rows, signature}`); `POST /filings/check-file` verifies it. At most 100,000 entries (`409 too_many`). Admins only; audited `audit.exported` |
+| GET | `/api/companies/:cid/audit/amendments?from&to&user_id&kind&record&before&limit[&format=csv\|json]` | – | The amendments of the period across records (`revisions`), newest first: `[{id, at, kind, record_id, user_id, user, via, changes: [{field, old, new}]}]`, paged by `before` (an amendment `id`); only the kinds of record the member's access reaches. With `format`, a sealed file of every amendment selected, one row per changed field (`at, kind, record_id, user, via, field, old, new`), audited `audit.amendments_exported`. Admins only; `422 kind: invalid` |
 
 ```ts
 type Member = { user_id: string; name: string; email: string; role: Role; joined_at: string; has_key: boolean;
@@ -999,8 +1001,10 @@ type Expense = ExpenseInput & {
 | POST | `/api/companies/:cid/expenses` | `ExpenseInput & { allow_duplicate? }` | `201 Expense` |
 | GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204`. `409 landed_cost`: an edit would leave less cost than the posted landed costs and billed receipts took (or make it capitalised or a credit note); cancel the landed costs first ([ITEMS.md](ITEMS.md#landed-costs)) |
 | POST | `/api/companies/:cid/expenses/:id/reverse` | `{ updated_at?, replacement?: ExpenseInput & { allow_duplicate? } }` | `201 { reversed: Expense, replacement: Expense \| null }`: reverses a posted purchase and, with `replacement`, enters the corrected copy in the same transaction (see below) |
-| PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
-| GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
+| PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB). The file it replaces or removes is kept as a version; the old and new SHA-256 go into the purchase's history and the audit entry `expense.attachment_updated` (`old_sha256`, `new_sha256`). With corrections by adjusting entries only, a booked purchase's file cannot be removed (`409 adjusting_entries_only`); in a filed period or closed books `409 period_locked` |
+| GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes (the current version) |
+| GET | `/api/companies/:cid/expenses/:id/attachments` | – | every version, oldest first: `[{version, sha256, type, size, pages, added_by, added_at, removed_by, removed_at, current}]` ([FILES.md](FILES.md#purchase-files)) |
+| GET | `/api/companies/:cid/expenses/:id/attachments/:version` | – | that version's bytes, as it was |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin: `Expense` paid to another supplier profile ([SUPPLIERS.md](SUPPLIERS.md)) |
 | POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |
 
@@ -1080,10 +1084,21 @@ type TaxSettings = {
   vat_first_period_start: string; // first day of any VAT period (fixes the FTA "stagger"), e.g. "2026-02-01"
   ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
   reminders: boolean;             // email reminders to owners, admins and accountants
+  tourist_refund_scheme: boolean; // in the Tax Refunds for Tourists Scheme: box 2 takes the refunds (PUT: left out, unchanged)
 };
 ```
 
 `GET /api/companies/:cid/tax-settings`, `PUT` (admin+) with the same shape minus `configured`.
+
+Official holidays for deadlines ([TAX-FILING.md → Tax calendar](TAX-FILING.md#tax-calendar)):
+`GET /api/companies/:cid/tax-settings/holidays?year=YYYY` (this year by default) answers `{year, holidays: [{day, name,
+holiday, own, confirmed, source}]}`: the server's list (`source`: the announcement, or `expected` for an Islamic date
+not yet announced, `confirmed: false`) with this company's corrections (`own`); a server day the company says is not a
+holiday stays listed with `holiday: false`. `PUT …/holidays/:day` (owner or admin; API tokens need `full`) with
+`{name, holiday?}` (default `true`; the name is required for a holiday) adds or corrects a day for this company's
+deadlines only; `DELETE …/holidays/:day` takes the correction back (`404` when there is none). Both answer the
+year's list. `422 day: invalid_date \| too_many` (200 corrections), `name: required \| too_long`, `year: out_of_range`;
+audited `tax.holiday_updated` / `tax.holiday_removed` (the day). Filed returns keep their due dates.
 
 Input VAT recovery (partial exemption, sealed), `GET/PUT /api/companies/:cid/tax-settings/recovery` (PUT admin+,
 API tokens need `full`): `{ exempt_supplies: boolean; special: null | { kind: "specified" | "alternative";
@@ -1142,13 +1157,22 @@ type Filing = {
                                     // Excise items: movements_complete, zones_reconciled, deductions_evidenced,
                                     //   stockpiling_reviewed, figures_reconciled
   checks: { code: string; severity: "info" | "warning" | "error"; count: number; refs: string[] }[]; // deterministic data checks
-  adjustments: Record<string, string>; // VAT: keys = box ids ("1b", "9", …); CT: see ct.adjustments;
+  adjustments: Record<string, string>; // VAT: keys = box ids ("1b", "9", …; "7": box 7's VAT as returns stored it
+                                       //   before `box7`); CT: see ct.adjustments;
                                        // excise: "5_value", "5" (stockpiling) ≥ 0 and "7" (other deductible; may be
                                        //   negative while box 7 stays ≥ 0, else 422 adjustments.7: out_of_range)
   notes?: string;
   ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
   approved?: { by: string; at: string };
   changed_since_approval: boolean;     // live figures differ from the approved snapshot
+  prefilled?: Record<"2" | "6", { amount: string; vat: string }>; // VAT: boxes 2 and 6 as EmaraTax shows them
+  box7?: { amount: string; vat: string; reference?: string; note: string } | null; // VAT: adjustments to imports
+  vat_accounts?: {                     // VAT: the books' VAT accounts against boxes 12 and 13 (TAX-FILING.md
+    output: VatAccountsSide;           //   "Reconciliation with the books"); null for other kinds
+    input: VatAccountsSide;            // { books, return, entered, timing, unexplained }
+    ok: boolean;                       // nothing unexplained
+    basis: "accrual" | "cash";
+  } | null;
   filing?: { reference?: string; filed_at?: string; paid_at?: string; via: "manual" | "integrator"; message?: string };
   vat?: {
     emirate: string;                   // box 1x used for standard-rated sales
@@ -1159,6 +1183,9 @@ type Filing = {
     reverse_charge_sales: string;      // informational: domestic reverse-charge supplies you made
     profit_margin_scheme: boolean;     // margin-scheme sales or purchases in the period: answer Yes to the
                                        // return's profit margin scheme question (TAX-FILING.md)
+    recorded_6?: { amount: string; vat: string };    // with box 6 as customs prefilled it: the imports recorded
+    box7_proposed?: { amount: string; vat: string }; //   and box 7 proposed as their difference
+    import_adjustment?: { reference: string | null; note: string }; // box 7's declaration and reason
     // Partial exemption, only for a company that apportions input tax (TAX-FILING.md): the period's method
     // ("standard" | "specified" | "alternative", reference), basis ("input_tax" | "supplies"), input_tax
     // { taxable, exempt, residual, residual_box10 }, supplies { taxable, total, capital_assets } | null, percent,
@@ -1188,22 +1215,25 @@ type Filing = {
 };
 ```
 
-Check codes: `drafts_in_period`, `expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`,
-`customer_missing_trn`, `einvoice_not_sent`, `foreign_currency_without_rate`, `expense_recovery_percent_unknown`,
-`expense_import_suspended`; excise: `excise_credit_notes`,
+Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks)): `drafts_in_period`,
+`expense_missing_trn`, `expense_vat_mismatch`, `blocked_input_claimed`, `customer_missing_trn`, `einvoice_not_sent`,
+`domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`, `bank_income`,
+`expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
+`correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
+`correction_later_than_required`; excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`.
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
 | GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`) |
-| PUT | `…/:kind/:start` | `{adjustments, corrections?, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 7, 9, 10 (any sign); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). Boxes 2 and 6 are prefilled by the FTA on EmaraTax; our figures are estimates for reconciliation. VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`; on another kind `corrections: invalid`. The filing returns them as `corrections` |
+| PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9, 10 (any sign), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today); on another kind `corrections`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `prefilled`, `box7` |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
-| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved` |
+| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure` or `correction_no_tax_difference` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
-| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock") |
+| POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`) |
 | GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version) and `xml` (the same content as `<VATReturn form="VAT201">`); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line. Every file of every kind is sealed (JSON `signature`, a last CSV row `"signature"`, a last XLSX row `Signature`, a last XML element `<Signature>`, a last PDF comment line `%fiscenvo-seal`: `hmac-sha256:<key id>:<hex>` over the file's content, [TAX-FILING.md](TAX-FILING.md#return-files)); the VAT CSV ends with the return's details (`form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) before the seal. With `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` set, every VAT file and every JSON export carries them (`vendor_name`, `vendor_fta_registration`) |
 | POST | `/api/companies/:cid/filings/check-file` | `{file, seal?}` (data URL, at most 6 MB decoded; `seal`: the text of an FTA Audit File's `.seal` file, at most 1,000 characters) | all | `{format: "json" \| "csv" \| "xlsx" \| "xml" \| "pdf" \| "faf", status: "unchanged" \| "changed" \| "unknown_key" \| "unsigned"}`: whether a return file (VAT, Excise, the Corporate Tax pack and its transfer pricing schedule) is still exactly as this server exported it (`unknown_key`: sealed by another server; `unsigned`: no seal found). With a `seal` the file is checked as the FTA Audit File it seals ([FAF.md](FAF.md#seal)), whatever its first bytes (one saved again with other line ends reads as `changed`); without it, `{format: "faf", status: "unsigned"}`. Nothing is stored. `422 file: invalid \| too_large`, `seal: too_long` |
 
@@ -1323,13 +1353,14 @@ type DocumentItem = {
   error?: string;           // last parse error
   expense_id?: string;      // set when converted
   file_id?: string;         // sent from Files ("create expense"): the expense is linked back to that file
+  pages?: number;           // photographed page by page: the pages of its PDF (FTA Decision 4/2026 Art. 2)
 };
 ```
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/companies/:cid/documents` | – | `DocumentItem[]` newest first |
-| POST | `/api/companies/:cid/documents` | `{filename, file: dataUrl}` | `201 DocumentItem` (png, jpeg, webp, pdf; max 5 MiB; accountant+) |
+| POST | `/api/companies/:cid/documents` | `{filename, file: dataUrl}` or `{filename, pages: dataUrl[]}` | `201 DocumentItem` (png, jpeg, webp, pdf; max 5 MiB; accountant+). `pages`: photos of the pages of one paper document (png, jpeg or webp, each at most 5 MiB, at most 30, together within the 8 MiB request), assembled in that order into one PDF named after the first (`.pdf`) with `pages` set; `422 pages.N: invalid_image \| image_too_large`, `pages: too_long`, `file: invalid` (both sent) |
 | GET | `/api/companies/:cid/documents/:id` | – | `DocumentItem` |
 | GET | `/api/companies/:cid/documents/:id/file` | – | file bytes |
 | POST | `/api/companies/:cid/documents/:id/parse` | – | `DocumentItem` (AI; `409 ai_not_configured`; on AI failure the item has `status: "failed"` and `error`) |

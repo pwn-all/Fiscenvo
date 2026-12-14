@@ -56,6 +56,12 @@ fn money(d: Decimal) -> String {
     format!("{:.2}", if d.is_zero() { Decimal::ZERO } else { d })
 }
 
+/// Every VAT tax code the FAF writes (RD Appendix 3, `OS` ours: docs/FAF.md), as docs/fta/checklist.md 2.6 lists them
+/// (`tests/fta_pack.rs` keeps the two equal).
+pub const TAX_CODES: [&str; 7] = ["SR", "ZR", "EX", "RC", "OS", "OA", "IA"];
+/// Every Excise tax code the Excise FAF writes (`excise_code`).
+pub const EXCISE_CODES: [&str; 4] = ["T", "D", "S", "P"];
+
 /// FTA tax codes (Appendix 3). "OS" (out of scope) is not in the FTA list: see docs/FAF.md.
 fn supply_code(category: &str) -> &'static str {
     match category {
@@ -342,6 +348,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     let mut expenses: Vec<_> = snap.expenses.iter().collect();
     expenses.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
     let (mut p_net, mut p_vat, mut p_recoverable) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+    // The reverse charge listed (RC rows and corrections of boxes 3 and 6), against boxes 3 and 6.
+    let mut rc_vat = Decimal::ZERO;
     out += "PurcDataStart\r\n";
     for e in &expenses {
         let d = &e.data;
@@ -349,6 +357,9 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         let foreign = d.currency != "AED";
         let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         (p_net, p_vat, p_recoverable) = (p_net + t.net_aed, p_vat + t.vat_aed, p_recoverable + t.recoverable_vat_aed);
+        if purchase_code(d) == "RC" {
+            rc_vat += t.vat_aed;
+        }
         out += &row(vec![
             text(&d.supplier_name, 100),
             text(d.supplier_trn.as_deref().unwrap_or(""), 15),
@@ -374,6 +385,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         (p_net, p_vat, p_count) = (p_net + c.amount, p_vat + c.vat, p_count + 1);
         if ["9", "10"].contains(&c.box_id.as_str()) {
             p_recoverable += c.vat;
+        } else {
+            rc_vat += c.vat;
         }
         out += &correction_row(*reported, c, i, true);
     }
@@ -485,7 +498,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
     // 4. General ledger.
-    let (gl, ledger) = gl_table(st, ctx, from, to).await?;
+    let (gl, ledger, [accrual, postings]) = gl_table(st, ctx, from, to).await?;
     out += &gl;
 
     // Reconciliation with the VAT return of the same dates and with the trial balance.
@@ -518,6 +531,17 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     if profile.trn.is_none() {
         warnings.push("company_trn_missing");
     }
+    // Box 7 adjusts imports without a document: no row of the file carries it.
+    if snap.box7 {
+        warnings.push("box7_not_in_faf");
+    }
+    let return_rc = box_sum(&|b| b == "3" || b == "6", "vat");
+    let reverse_charge =
+        json!({ "listed": round2(rc_vat), "return": round2(return_rc), "ok": round2(rc_vat) == round2(return_rc) });
+    let ids = snap.invoices.iter().map(|s| s.id).chain(snap.expenses.iter().map(|e| e.id)).collect();
+    let corrections: Vec<filings::Correction> = snap.corrections.iter().map(|(_, c)| c.clone()).collect();
+    let entered = filings::entered(&snap.figures, &corrections);
+    let vat_accounts = filings::vat_accounts((&accrual, &postings), (from, to), &ids, &snap.figures, entered);
     let file_errors = verify(&out);
     let file_ok = file_errors.is_empty();
     let supplies_ok = round2(reported_net) == round2(return_net) && round2(reported_vat) == round2(return_vat);
@@ -532,9 +556,11 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                        "recoverable_vat": round2(p_recoverable), "return_recoverable_vat": round2(return_recoverable),
                        "ok": purchases_ok },
         "ledger": ledger,
+        "reverse_charge": reverse_charge,
+        "vat_accounts": vat_accounts,
         "file": { "ok": file_ok, "problems": file_errors.len(),
                   "errors": file_errors.into_iter().take(50).collect::<Vec<_>>() },
-        "ok": supplies_ok && purchases_ok && ledger_ok && file_ok,
+        "ok": supplies_ok && purchases_ok && ledger_ok && file_ok && reverse_charge["ok"] == true,
         "warnings": warnings,
     });
     Ok(Built { csv: out, summary })
@@ -590,7 +616,14 @@ async fn payroll_hidden(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
 /// The General Ledger table: every posting line dated in the period, with the running balance of its
 /// account (debit minus credit, opening balance included); a posting is one transaction. Returns the
 /// table and its check: debits equal credits and every closing balance equals the trial balance.
-async fn gl_table(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<(String, Value)> {
+/// The general ledger table, its check against the trial balance, and the postings it was built from with the same
+/// books on the accrual basis (`filings::vat_accounts`).
+async fn gl_table(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<(String, Value, [Vec<ledger::Posting>; 2])> {
     let books = Books::load(st, ctx).await?;
     let basis = ledger::settings(st, ctx).await?.basis;
     let postings = books.postings(basis);
@@ -647,7 +680,13 @@ async fn gl_table(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppR
             m
         });
     let ok = g_debit == g_credit && balance == trial;
-    Ok((out, json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok })))
+    let accrual =
+        if basis == ledger::Basis::Accrual { postings.clone() } else { books.postings(ledger::Basis::Accrual) };
+    Ok((
+        out,
+        json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok }),
+        [accrual, postings],
+    ))
 }
 
 /// The validation summary only (nothing is exported).
@@ -817,7 +856,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
         events.iter().filter(|e| within(e.date) && e.source == "invoice").map(|e| e.tax).sum();
 
     // 4. General ledger.
-    let (gl, ledger) = gl_table(st, ctx, from, to).await?;
+    let (gl, ledger, _) = gl_table(st, ctx, from, to).await?;
     out += &gl;
 
     // 5. Stock File: per excise good and location, the balance at the start of the period, then every
@@ -960,6 +999,28 @@ mod tests {
         assert_eq!(purchase_code(&import("reverse_charge")), "RC");
         assert_eq!(purchase_code(&import("paid_at_customs")), "SR");
         assert_eq!(purchase_code(&import("suspended")), "OS");
+        // Every code a listing can carry is in the published list (and only those: tests/fta_pack.rs).
+        let mut written: std::collections::BTreeSet<&str> = ["S", "N", "Z", "E", "AE", "O"].map(supply_code).into();
+        for treatment in
+            ["standard", "zero", "exempt", "out_of_scope", "reverse_charge", "margin_goods", "import_goods"]
+        {
+            for customs in ["reverse_charge", "paid_at_customs", "suspended"] {
+                let d = crate::expenses::ExpenseData {
+                    treatment: treatment.into(),
+                    customs: customs.into(),
+                    ..Default::default()
+                };
+                written.insert(purchase_code(&d));
+            }
+        }
+        let correction = |b: &str| filings::Correction { box_id: b.into(), ..Default::default() };
+        written.extend([correction("1b").code(), correction("9").code(), "ZR", "EX", "OS"]); // bank income: ZR, EX, OS
+        assert_eq!(written, TAX_CODES.into());
+        let excise: std::collections::BTreeSet<&str> =
+            [(Some("export"), false), (Some("import"), false), (None, true), (None, false)]
+                .map(|(k, z)| excise_code(k, z))
+                .into();
+        assert_eq!(excise, EXCISE_CODES.into());
         // Every source the ledger derives maps to an FTA source type of at most 20 characters.
         for src in [
             "invoice",

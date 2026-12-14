@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -154,6 +154,92 @@ fn flatten(path: String, v: &Value, out: &mut BTreeMap<String, Value>) {
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/companies/{cid}/history/{kind}/{id}", get(history))
+}
+
+/// The amendments of a period across records (`GET /audit/amendments`): kind, record, who, when and the changed fields,
+/// newest first, `limit` of them before `before` (a revision id), or the whole period as a sealed CSV or JSON file
+/// (`format`). Admins only, and only the kinds of record their access reaches (FTA RD 3.2.3: "reconstruct the events").
+pub(crate) async fn amendments(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<crate::team::AuditQuery>,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    ctx.require(crate::company::Role::Admin)?;
+    let f = q.filter()?;
+    let kind = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if kind.is_some_and(|k| !KINDS.contains(&k)) {
+        return Err(AppError::field("kind", "invalid"));
+    }
+    let before = q.before.as_deref().map(|b| b.parse::<Uuid>().map_err(|_| AppError::field("before", "invalid")));
+    let reached: Vec<&str> = KINDS
+        .iter()
+        .copied()
+        .filter(|k| crate::access::kind_area(k).is_none_or(|a| ctx.reaches(a, false)))
+        .filter(|k| kind.is_none_or(|x| x == *k))
+        .collect();
+    let export = q.format.is_some();
+    let limit = if export { crate::team::EXPORT_MAX + 1 } else { f.limit };
+    let rows = sqlx::query(
+        "SELECT r.id, r.kind, r.record_id, r.created_at, r.user_id, r.data, u.name FROM revisions r \
+         LEFT JOIN users u ON u.id = r.user_id WHERE r.company_id = $1 AND r.kind = ANY($2) \
+         AND ($3::timestamptz IS NULL OR r.created_at >= $3) AND ($4::timestamptz IS NULL OR r.created_at < $4) \
+         AND ($5::uuid IS NULL OR r.user_id = $5) AND ($6::uuid IS NULL OR r.record_id = $6) \
+         AND ($7::uuid IS NULL OR r.id < $7) \
+         AND ($9::boolean OR r.kind <> 'invoices' OR NOT EXISTS \
+           (SELECT 1 FROM invoices i WHERE i.id = r.record_id AND i.company_id = r.company_id AND i.kind = 'self_billed')) \
+         ORDER BY r.id DESC LIMIT $8",
+    )
+    .bind(ctx.id)
+    .bind(&reached)
+    .bind(f.from)
+    .bind(f.to)
+    .bind(f.user)
+    .bind(f.record)
+    .bind(before.transpose()?)
+    .bind(limit)
+    // A self-billed invoice is a purchase: its amendments need the purchases area too (as `history`).
+    .bind(ctx.reaches(crate::access::Area::Purchases, false))
+    .fetch_all(&st.db)
+    .await?;
+    if rows.len() as i64 > crate::team::EXPORT_MAX {
+        return Err(AppError::conflict("too_many", "More than 100,000 amendments: export a shorter period"));
+    }
+    let list = rows
+        .iter()
+        .map(|r| {
+            let rid: Uuid = r.get("id");
+            let doc: Value = open_doc(&ctx.dek, "revisions", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok(json!({
+                "id": rid,
+                "at": rfc3339(r.get("created_at")),
+                "kind": r.get::<String, _>("kind"),
+                "record_id": r.get::<Uuid, _>("record_id"),
+                "user_id": r.get::<Option<Uuid>, _>("user_id"),
+                "user": r.get::<Option<String>, _>("name"),
+                "via": doc["via"],
+                "changes": diff(&doc["before"], &doc["after"]),
+            }))
+        })
+        .collect::<AppResult<Vec<Value>>>()?;
+    let Some(format) = q.format.as_deref() else { return Ok(Json(list).into_response()) };
+    // One row per changed field, oldest first: what a spreadsheet reads.
+    let rows: Vec<Value> = list
+        .iter()
+        .rev()
+        .flat_map(|a| {
+            a["changes"].as_array().cloned().unwrap_or_default().into_iter().map(move |c| {
+                json!({ "at": a["at"], "kind": a["kind"], "record_id": a["record_id"], "user": a["user"], "via": a["via"],
+                        "field": c["field"], "old": c["old"], "new": c["new"] })
+            })
+        })
+        .collect();
+    let (name, dates) = crate::team::export_name("amendments", &f);
+    let columns = ["at", "kind", "record_id", "user", "via", "field", "old", "new"];
+    let dates = (dates.0.as_deref(), dates.1.as_deref());
+    let file = crate::return_file::sealed_list(&st, &ctx, (format, &name, "amendments"), dates, &columns, rows).await?;
+    ctx.audit(&st.db, "audit.amendments_exported", json!({ "format": format })).await;
+    Ok(file)
 }
 
 /// The amendments of one record, newest first: who, when, through which API token or connector, and

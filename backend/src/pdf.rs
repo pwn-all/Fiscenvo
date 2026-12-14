@@ -1448,6 +1448,52 @@ fn embed(doc: &mut Document, pdf: Vec<u8>) -> bool {
     true
 }
 
+/// A grey PNG for tests elsewhere (`fuzz`).
+#[cfg(test)]
+pub(crate) fn tests_png(w: u32, h: u32) -> Vec<u8> {
+    tests::png(w, h)
+}
+
+/// A photo or scan fitted on an A4 page of its own; false when it cannot be read (or declares too many pixels).
+fn image_page(doc: &mut Document, mime: &str, bytes: &[u8]) -> bool {
+    let data: krilla::Data = bytes.to_vec().into();
+    // krilla decodes the whole image into memory as it is created: the header's size is checked first.
+    let image = match mime {
+        _ if declared_pixels(bytes).is_none_or(|n| n > IMAGE_PIXELS) => Err("too large".into()),
+        "image/png" => krilla::image::Image::from_png(data, true),
+        "image/jpeg" => krilla::image::Image::from_jpeg(data, true),
+        "image/webp" => krilla::image::Image::from_webp(data, true),
+        _ => Err("unsupported".into()),
+    };
+    let Ok(image) = image else { return false };
+    let (iw, ih) = image.size();
+    let scale = ((W - 2.0 * M) / iw as f32).min((H - 2.0 * M) / ih as f32).min(1.0);
+    let (w, h) = (iw as f32 * scale, ih as f32 * scale);
+    let mut page = doc.start_page_with(PageSettings::from_wh(W, H).expect("A4 is a valid size"));
+    let mut surface = page.surface();
+    surface.push_transform(&krilla::geom::Transform::from_translate((W - w) / 2.0, M));
+    if let Some(s) = krilla::geom::Size::from_wh(w, h) {
+        surface.draw_image(image, s);
+    }
+    surface.pop();
+    surface.finish();
+    page.finish();
+    true
+}
+
+/// Photos of the pages of one paper document as one PDF, a page each in the order given (FTA Decision 4/2026 Art. 2:
+/// an electronic copy holds every page in the original order). `Err` names the first page that cannot be read.
+pub fn scan(title: &str, pages: &[(Vec<u8>, &str)]) -> Result<Vec<u8>, usize> {
+    let mut doc = Document::new();
+    doc.set_metadata(Metadata::new().title(title.to_string()).creator(crate::version::product()));
+    for (i, (bytes, mime)) in pages.iter().enumerate() {
+        if !image_page(&mut doc, mime, bytes) {
+            return Err(i);
+        }
+    }
+    doc.finish().map_err(|_| 0)
+}
+
 /// One PDF: the cover letter, then each attachment's pages. An attachment that cannot be read gets a
 /// page saying so instead of failing the whole bundle.
 pub fn bundle(c: &Cover, attachments: &[Attachment], slot: Option<&ProbeSlot>) -> Result<Vec<u8>, String> {
@@ -1492,7 +1538,6 @@ pub fn bundle(c: &Cover, attachments: &[Attachment], slot: Option<&ProbeSlot>) -
     let mut doc = Document::new();
     doc.set_metadata(Metadata::new().title(c.title.trim().to_string()).creator(crate::version::product()));
     draw(&mut doc, &l);
-    let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
     for a in attachments {
         let failed = match a {
             // Without a slot (`ProbeSlot::for_bundle`) an outside PDF cannot be probed, so it is not embedded.
@@ -1500,35 +1545,7 @@ pub fn bundle(c: &Cover, attachments: &[Attachment], slot: Option<&ProbeSlot>) -
                 (!(slot.is_some_and(|s| readable(bytes, s)) && embed(&mut doc, bytes.clone()))).then_some(name)
             }
             Attachment::Own { name, bytes } => (!embed(&mut doc, bytes.clone())).then_some(name),
-            Attachment::Image { name, mime, bytes } => {
-                let data: krilla::Data = bytes.clone().into();
-                // krilla decodes the whole image into memory as it is created: the header's size is checked first.
-                let image = match mime.as_str() {
-                    _ if declared_pixels(bytes).is_none_or(|n| n > IMAGE_PIXELS) => Err("too large".into()),
-                    "image/png" => krilla::image::Image::from_png(data, true),
-                    "image/jpeg" => krilla::image::Image::from_jpeg(data, true),
-                    "image/webp" => krilla::image::Image::from_webp(data, true),
-                    _ => Err("unsupported".into()),
-                };
-                match image.ok() {
-                    Some(image) => {
-                        let (iw, ih) = image.size();
-                        let scale = (content / iw as f32).min((H - 2.0 * M) / ih as f32).min(1.0);
-                        let (w, h) = (iw as f32 * scale, ih as f32 * scale);
-                        let mut page = doc.start_page_with(size.clone());
-                        let mut surface = page.surface();
-                        surface.push_transform(&krilla::geom::Transform::from_translate((W - w) / 2.0, M));
-                        if let Some(s) = krilla::geom::Size::from_wh(w, h) {
-                            surface.draw_image(image, s);
-                        }
-                        surface.pop();
-                        surface.finish();
-                        page.finish();
-                        None
-                    }
-                    None => Some(name),
-                }
-            }
+            Attachment::Image { name, mime, bytes } => (!image_page(&mut doc, mime, bytes)).then_some(name),
         };
         if let Some(name) = failed {
             let mut note = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
@@ -1642,6 +1659,45 @@ mod tests {
     use super::*;
     use crate::customers::CustomerData;
     use crate::invoices::Line;
+
+    /// A grey `w` × `h` PNG.
+    pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {
+        use std::io::Write;
+        let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+            out.extend((data.len() as u32).to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend(kind);
+            out.extend(data);
+            out.extend(crc.sum().to_be_bytes());
+        };
+        let mut header = [w.to_be_bytes(), h.to_be_bytes()].concat();
+        header.extend([8, 0, 0, 0, 0]); // 8-bit greyscale
+        let rows: Vec<u8> =
+            (0..h).flat_map(|_| std::iter::once(0).chain(std::iter::repeat_n(128, w as usize))).collect();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&rows).unwrap();
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut out, b"IHDR", &header);
+        chunk(&mut out, b"IDAT", &z.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// FTA Decision 4/2026 Art. 2: every photographed page in one PDF, in the order given; a page that is not an image
+    /// is named.
+    #[test]
+    fn a_scan_keeps_every_page_in_order() {
+        let pages = [(png(7, 5), "image/png"), (png(9, 5), "image/png"), (png(8, 5), "image/png")];
+        let pdf = scan("Receipt", &pages).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Type/Page").count() - text.matches("/Type/Pages").count(), 3);
+        let at = |w: u32| text.find(&format!("/Width {w}")).unwrap_or_else(|| panic!("no image {w} wide"));
+        assert!(at(7) < at(9) && at(9) < at(8), "the pages in the order photographed");
+        let broken = [(png(7, 5), "image/png"), (b"not an image".to_vec(), "image/jpeg")];
+        assert_eq!(scan("Receipt", &broken), Err(1));
+    }
 
     /// The probe's slots are the process's: one test at a time takes them.
     static SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -24,6 +24,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("sales_emails", "sales"),
     ("sales_settings", "sales"),
     ("expenses", "purchases"),
+    ("expense_files", "purchases"),
     ("purchase_orders", "purchases"),
     ("purchasing_settings", "purchases"),
     ("suppliers", "purchases"),
@@ -42,6 +43,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("budgets", "ledger"),
     ("filings", "tax"),
     ("reminder_log", "tax"),
+    ("company_holidays", "tax"),
     ("ct_profiles", "tax"),
     ("bank_accounts", "bank"),
     ("bank_imports", "bank"),
@@ -174,6 +176,7 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("webhook_deliveries", "webhook delivery log (excluded)"),
     ("backup_chunks", "backup parts in transit"),
     ("fx_rates", "public exchange rates, fetched again when needed"),
+    ("public_holidays", "public data: the official holidays of the Federal Government, kept by the operator"),
 ];
 
 /// Columns of the `companies` row a restore brings back. The rest are listed in `SKIPPED_COLUMNS`.
@@ -209,6 +212,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "ai_autonomy",
     "books_closed_until",
     "adjusting_entries_only",
+    "tourist_refund_scheme",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";
@@ -247,6 +251,7 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.recovery_public_key", "keys", KEYS),
     ("companies.recovery_wrapped_dek", "keys", KEYS),
     ("companies.rotate_requested", "keys", KEYS),
+    ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
 ];
 
 /// The company's rows of `table` (`$1` = company id).
@@ -374,7 +379,8 @@ pub fn import_order(fks: &[(String, Vec<String>, String)]) -> Vec<&'static str> 
 /// Rows a new company gets before anyone records anything (settings saved on first use, the main stock
 /// location, deadline reminders sent, profile history): a restore replaces them, history excepted.
 pub fn is_default(table: &str) -> bool {
-    table.ends_with("_settings") || ["ct_profiles", "stock_locations", "reminder_log", "revisions"].contains(&table)
+    table.ends_with("_settings")
+        || ["ct_profiles", "stock_locations", "reminder_log", "revisions", "company_holidays"].contains(&table)
 }
 
 /// `SELECT true` when the company (`$1`) has nothing but default rows.

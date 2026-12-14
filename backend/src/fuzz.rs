@@ -1117,6 +1117,45 @@ mod files {
         });
     }
 
+    /// Photos of pages (any image a client sends) into one PDF (`documents` upload with `pages`): refused or a PDF.
+    #[test]
+    fn fuzz_scan_pages() {
+        let png = crate::pdf::tests_png(3, 2);
+        let jpeg = b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xFF\xD9".to_vec();
+        let webp = b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0".to_vec();
+        const D: &[&[u8]] =
+            &[b"IHDR", b"IDAT", b"IEND", b"\xFF\xD8\xFF", b"\xFF\xC0", b"VP8 ", b"VP8L", b"\xFF\xFF\xFF\xFF"];
+        fuzz("scan pages", vec![png, jpeg, webp], D, nasty_texts(), 600, |b| {
+            let Some(mime) = crate::expenses::file_type(b).filter(|m| m.starts_with("image/")) else { return };
+            if let Ok(pdf) = crate::pdf::scan("scan", &[(b.to_vec(), mime), (b.to_vec(), mime)]) {
+                assert!(pdf.starts_with(b"%PDF-"));
+            }
+        });
+    }
+
+    /// The audit trail's filters (`GET /audit`, `/audit/export`, `/audit/amendments`): refused or parsed, never a panic.
+    #[test]
+    fn fuzz_audit_filters() {
+        let seeds = vec![b"2026-01-01|2026-02-28|0190f1d2-0000-7000-8000-000000000001|invoice.|500|1234".to_vec()];
+        fuzz("audit filters", seeds, &[b"|", b"-", b".", b"9999", b"0000", b"%"], nasty_texts(), 2000, |b| {
+            let s = lossy(b);
+            let mut parts = s.split('|').map(|p| Some(p.to_string()));
+            let mut next = || parts.next().flatten();
+            let q = crate::team::AuditQuery {
+                from: next(),
+                to: next(),
+                user_id: next(),
+                action: next(),
+                limit: next().and_then(|l| l.parse().ok()),
+                before: next(),
+                ..Default::default()
+            };
+            if let Ok(f) = q.filter() {
+                assert!((1..=500).contains(&f.limit) && f.from.zip(f.to).is_none_or(|(a, b)| a < b));
+            }
+        });
+    }
+
     /// File type confusion and polyglots. What is accepted is served with its sniffed type, `nosniff` and the
     /// app's CSP, inline only for PDF and images: a payload after the image data or in EXIF never runs.
     #[test]

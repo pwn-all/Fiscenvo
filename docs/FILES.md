@@ -92,6 +92,27 @@ UAE documents with a file (`employee_document`, People: owners and admins who re
 who reach its area, and opens them through their own endpoints. Employee claim receipts are not listed: a
 claim is visible to its claimant and its approvers only.
 
+### Purchase files
+
+A purchase keeps every file it has had (FTA Requirements Document 3.2.2: "prevent the editing and deleting of
+entries", with the previous and the current entry; VAT Decree-Law Art. 78). Replacing a purchase's file, or removing
+it, moves the file it had into its version (`expense_files`, migration 0117, sealed with the company key like the
+current file): each version keeps its number, SHA-256, type, size, pages, who added it and when, and who replaced or
+removed it and when. The purchase's form lists them under **Versions of the file**, each can be opened as it was
+(`GET /expenses/:id/attachments/:version`), and the purchase's history and the audit entry `expense.attachment_updated`
+name the old and the new SHA-256. With **corrections by adjusting entries only** on, a booked purchase can gain a
+file but never lose one (`409 adjusting_entries_only`); in a filed period or closed books nothing changes
+(`409 period_locked`). A file a purchase had before 14 December 2026 stays where it was and gets its version row the
+first time it is replaced or removed. Versions go with the purchase, in the full backup too. A document of the inbox
+that became a purchase is its source and is never purged from the trash.
+
+**Pages photographed one by one.** In the document inbox, **Photograph pages** takes a photo of each page of one paper
+document, in order (pages can be moved up or down and removed before saving), and the server assembles them into one
+PDF, every page in its place (FTA Decision 4/2026 Art. 2: an electronic copy "must include all the pages in the same
+order as the original document"; partial scanning is not accepted). The inbox shows its page count, and so does the
+purchase it becomes. When the text read on the device says "Page 1 of 3" and fewer pages were photographed, the
+reading notes that pages are missing. Up to 30 pages, each at most 5 MB, together within the 8 MB request.
+
 ### Create an expense
 
 *Create expense* copies the current version (a PDF or a photo) into the

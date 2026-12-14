@@ -180,7 +180,13 @@ async fn fuzz_api_imports() {
     let rows = json!([{ "date": "2026-11-01", "order": "N-1", "kind": "sale", "amount": "105.00" },
         { "date": "2026-11-03", "kind": "fee", "amount": "-10.00" }, { "date": "2026-11-03", "kind": "fee_vat", "amount": "-0.50" }]);
     let mapping = json!({ "header_row": 0, "date": 0, "description": [1], "debit": 3, "credit": 4, "balance": 5, "date_format": "dmy" });
+    // The VAT return's boxes 2, 6 and 7 (a retailer in the tourist refund scheme) and the holiday calendar.
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                           "tourist_refund_scheme": true });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
     let targets: Vec<(&str, String, Value)> = vec![
+        ("scan pages", format!("{base}/documents"), json!({ "filename": "scan.jpg", "pages": [png, png] })),
         (
             "bank csv",
             format!("{base}/bank/accounts/{account}/preview"),
@@ -207,18 +213,33 @@ async fn fuzz_api_imports() {
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
     ];
+    let puts: Vec<(&str, String, Value)> = vec![
+        (
+            "vat return entries",
+            format!("{base}/filings/vat/2026-04-01"),
+            json!({ "adjustments": { "1b": "-10" }, "prefilled": { "2": { "amount": "-2000", "vat": "-100" },
+                "6": { "amount": "20000", "vat": "1000" } }, "box7": { "amount": "1000", "vat": "50", "reference": "101-1", "note": "Customs" },
+                "corrections": [{ "period": "2026-01-01", "box": "1b", "amount": "100", "vat": "5", "note": "x", "found_on": "2026-04-10" }] }),
+        ),
+        (
+            "holiday",
+            format!("{base}/tax-settings/holidays/2027-03-10"),
+            json!({ "name": "Eid Al Fitr", "holiday": true }),
+        ),
+    ];
     let n = iterations(60);
     let mut rng = Rng(0x00f0_22a9_1d00_0001);
     let started = std::time::Instant::now();
-    for (name, path, seed) in &targets {
-        let (status, body) = ceo.call("POST", path, Some(seed.clone())).await;
+    let all = targets.iter().map(|t| ("POST", t)).chain(puts.iter().map(|t| ("PUT", t)));
+    for (method, (name, path, seed)) in all {
+        let (status, body) = ceo.call(method, path, Some(seed.clone())).await;
         assert!(status.is_success(), "{name}: the seed itself is accepted: {status} {body}");
         for i in 0..n {
             let mut v = seed.clone();
             for _ in 0..1 + rng.below(3) {
                 mutate(&mut rng, &mut v);
             }
-            let (status, res) = ceo.call("POST", path, Some(v.clone())).await;
+            let (status, res) = ceo.call(method, path, Some(v.clone())).await;
             assert!(
                 status.is_success() || status.is_client_error() && status != StatusCode::NOT_FOUND,
                 "{name} #{i}: {status} {res}\nrequest: {}",
@@ -226,5 +247,5 @@ async fn fuzz_api_imports() {
             );
         }
     }
-    eprintln!("api imports: {} endpoints x {n} requests in {:.2?}", targets.len(), started.elapsed());
+    eprintln!("api imports: {} endpoints x {n} requests in {:.2?}", targets.len() + puts.len(), started.elapsed());
 }

@@ -166,6 +166,44 @@ pub async fn table(
     Ok(io::download(mime, format!("{name}.{format}"), body))
 }
 
+/// Records of the company (the audit trail, the amendments of records) as a sealed file named `name`: `csv` (a row per
+/// record with `columns`, nested values as JSON, then the seal row) or `json` (the records under `rows`, with the
+/// company, the dates and the software, and the `signature`). "Check a return file" reads both.
+pub async fn sealed_list(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    (format, name, list): (&str, &str, &str),
+    (from, to): (Option<&str>, Option<&str>),
+    columns: &[&str],
+    rows: Vec<Value>,
+) -> AppResult<Response> {
+    let key = key(&st.db).await?;
+    let profile = ctx.profile(&st.db).await?;
+    let (mime, ext, body) = match format {
+        "csv" => {
+            let mut out = columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n";
+            for r in &rows {
+                let cell = |c: &&str| match &r[*c] {
+                    v @ (Value::Object(_) | Value::Array(_)) => csv_cell(&json!(v.to_string())),
+                    v => csv_cell(v),
+                };
+                out += &(columns.iter().map(cell).collect::<Vec<_>>().join(",") + "\n");
+            }
+            ("text/csv; charset=utf-8", "csv", seal_csv(&key, out).into_bytes())
+        }
+        "json" => {
+            let doc = json!({
+                "list": list, "company": profile.legal_name, "trn": profile.trn, "from": from, "to": to,
+                "generator": version::product(), "generated_at": crate::rfc3339(time::OffsetDateTime::now_utc()),
+                "rows": rows,
+            });
+            ("application/json", "json", json(&key, doc).into_bytes())
+        }
+        _ => return Err(AppError::field("format", "invalid")),
+    };
+    Ok(io::download(mime, format!("{name}.{ext}"), body))
+}
+
 fn details(doc: &Value) -> Vec<(&'static str, String)> {
     let t = &doc["taxpayer"];
     let mut out = vec![
@@ -182,6 +220,22 @@ fn details(doc: &Value) -> Vec<(&'static str, String)> {
         if doc[k].is_string() {
             out.push((k, text(&doc[k])));
         }
+    }
+    out.extend(entered(doc));
+    out
+}
+
+/// What box 7 and box 6 carry beyond their figures: the customs declaration and why box 7 adjusts the imports, and the
+/// imports recorded here when box 6 shows customs' figure.
+fn entered(doc: &Value) -> Vec<(&'static str, String)> {
+    let (f, mut out) = (&doc["figures"], Vec::new());
+    if f["import_adjustment"].is_object() {
+        out.push(("box7_reference", text(&f["import_adjustment"]["reference"])));
+        out.push(("box7_note", text(&f["import_adjustment"]["note"])));
+    }
+    if f["recorded_6"].is_object() {
+        out.push(("box6_recorded_amount", text(&f["recorded_6"]["amount"])));
+        out.push(("box6_recorded_vat", text(&f["recorded_6"]["vat"])));
     }
     out
 }
@@ -209,6 +263,7 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
     if let Some(r) = doc["vendor_fta_registration"].as_str() {
         notes.push(format!("Vendor FTA registration {r}"));
     }
+    notes.extend(entered(doc).into_iter().map(|(k, v)| format!("{k} {v}")));
     let sheet = Sheet {
         title: "VAT Return (VAT 201)".into(),
         note: notes.join(" · "),
@@ -267,6 +322,18 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
         ("ProfitMarginScheme", &f["profit_margin_scheme"]),
     ] {
         x += &format!("  {}\n", el(name, v));
+    }
+    if f["import_adjustment"].is_object() {
+        let a = &f["import_adjustment"];
+        x += &format!(
+            "  <ImportAdjustment>{}{}</ImportAdjustment>\n",
+            el("Reference", &a["reference"]),
+            el("Note", &a["note"])
+        );
+    }
+    if f["recorded_6"].is_object() {
+        let r = &f["recorded_6"];
+        x += &format!("  <RecordedBox6>{}{}</RecordedBox6>\n", el("Amount", &r["amount"]), el("VAT", &r["vat"]));
     }
     x += "  ";
     let tail = "\n</VATReturn>\n";

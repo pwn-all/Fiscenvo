@@ -1348,9 +1348,9 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         }
         Err(e) => return Err(e.into()),
     }
+    let issued = json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id });
+    ctx.audit_tx(&mut tx, "invoice.issued", issued).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "invoice.issued", json!({ "invoice_id": id, "number": number, "expense_id": s.doc.expense_id }))
-        .await;
     match &booked {
         // A purchase, not a sale: integrations hear of the expense it booked.
         Some(e) => crate::expenses::inserted(st, ctx, e).await,

@@ -28,6 +28,7 @@
 	import Picker from './Picker.svelte';
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
 	import LinkedFiles from './LinkedFiles.svelte';
+	import AttachmentVersions from './AttachmentVersions.svelte';
 
 	let {
 		cid,
@@ -620,6 +621,7 @@
 </form>
 
 {#if expense?.id}<div class="linked-files"><LinkedFiles {cid} kind="expense" id={expense.id} /></div>{/if}
+{#if expense?.id && !save}<AttachmentVersions {cid} id={expense.id} />{/if}
 
 <style>
 	.linked-files {

@@ -402,6 +402,15 @@ async fn access_per_area() {
     assert_eq!(ceo.ok("GET", &history, None).await.as_array().unwrap().len(), 1);
     assert!(restricted(omar.call("GET", &history, None).await));
     assert_eq!(omar.call("GET", &format!("{base}/history/invoices/{inv_id}"), None).await.0, StatusCode::OK);
+    // The amendments of a period across records list it only for an admin who reaches purchases.
+    let amendments = format!("{base}/audit/amendments?kind=invoices");
+    assert!(ceo.ok("GET", &amendments, None).await.to_string().contains(sb_id));
+    ceo.ok("PUT", &access(&sara_id), Some(set(json!({ "payroll": "none", "purchases": "none" })))).await;
+    let listed = sara.ok("GET", &amendments, None).await;
+    assert!(!listed.to_string().contains(sb_id), "{listed}");
+    let (status, file) = sara.call("GET", &format!("{amendments}&format=json"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!file.to_string().contains(sb_id), "nor in its export: {file}");
     ceo.ok("DELETE", &sb_path, None).await;
     assert!(ceo.ok("GET", &format!("{base}/trash"), None).await.to_string().contains(sb_id));
     let trash = omar.ok("GET", &format!("{base}/trash"), None).await;

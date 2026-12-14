@@ -148,7 +148,9 @@ The check and the download return the same summary:
 | ---- | --------------- |
 | Supplies | The standard-rated, zero-rated and exempt net values in the file equal the return's boxes 1a–1g, 4 and 5, and the standard-rated VAT equals the VAT in boxes 1a–1g. |
 | Purchases | The recoverable VAT on the listed purchases, plus the residual input tax the period's partial exemption percentage recovers, equals boxes 9 and 10 of the return. |
+| Reverse charge | The VAT of the purchase rows coded `RC` and of the corrections of boxes 3 and 6 equals the VAT of boxes 3 and 6 (`reverse_charge: { listed, return, ok }`). |
 | Ledger | Debits equal credits, and every account's closing balance in the file equals the trial balance at the end of the period. |
+| VAT accounts | What the books credit to 2100 and debit to 1300 in the period against boxes 12 and 13, split into figures entered in the returns, timing and the unexplained rest (`vat_accounts`; [TAX-FILING.md → Reconciliation with the books](TAX-FILING.md#reconciliation-with-the-books)). Shown; the file's `ok` does not depend on it. |
 | File | The generated file, read back, follows Appendix 5: the start and end markers in order, the number of fields of every row, each value's data type (String[n] lengths, `DD-MM-YYYY` dates, Decimal[14,2] amounts, Long counts) and footer totals and counts that add up to the rows. |
 
 The return figures are computed live for the period, from the same documents as the VAT return
@@ -167,13 +169,15 @@ Warnings:
 - `expenses_pending_approval`: expenses awaiting approval are not in the file;
 - `payroll_not_included`: the payroll postings are not in this member's books (an accountant without the
   payroll totals grant) and the company has payroll runs;
-- `company_trn_missing`: the company has no TRN.
+- `company_trn_missing`: the company has no TRN;
+- `box7_not_in_faf`: a return of the dates has a box 7 figure (an adjustment to imports), which no row of the file
+  carries.
 
 ## API
 
 | Method | Path | Who | Result |
 | ------ | ---- | --- | ------ |
-| GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, ledger, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
+| GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, reverse_charge, ledger, vat_accounts, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
 | GET | `/api/companies/:cid/faf?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | `{ name: "<TRN>_FAF_<from>_<to>.csv", content, summary, seal }`, and audits `faf.exported` |
 
 ### Seal

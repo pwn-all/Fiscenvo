@@ -13,7 +13,8 @@ export type Issue =
 	| 'vat_not_5'
 	| 'vat_derived'
 	| 'reverse_charge_guess'
-	| 'no_vat_found';
+	| 'no_vat_found'
+	| 'pages_missing';
 
 export type RawReceipt = {
 	supplier_name: string | null;
@@ -156,6 +157,15 @@ function lastAmount(lines: string[], i: number): bigint | null {
 		if (a.length) return a[a.length - 1];
 	}
 	return null;
+}
+
+/** The number of pages a document says it has ("Page 1 of 3", "Pg 2/3", "صفحة 1 من 3"), when it says so. */
+export function statedPages(text: string): number | null {
+	const t = normalizeDigits(text);
+	const m = t.match(/\b(?:page|pg\.?)\s*(\d{1,3})\s*(?:of|\/)\s*(\d{1,3})\b/i) ?? t.match(/صفحة\s*(\d{1,3})\s*من\s*(\d{1,3})/);
+	if (!m) return null;
+	const [page, of] = [Number(m[1]), Number(m[2])];
+	return page >= 1 && page <= of && of <= 500 ? of : null;
 }
 
 export function parseReceiptText(text: string, today = new Date().toISOString().slice(0, 10)): RawReceipt {

@@ -286,7 +286,8 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         // shortcut: voided booked records are kept for good; purge them after the retention period only
         // once the company declares which periods apply to it (real estate: 15 years).
         "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND NOT ever_booked RETURNING id",
-        "DELETE FROM documents WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // A document that became a purchase is its source: kept with the purchase's records, never purged.
+        "DELETE FROM documents WHERE deleted_at < now() - interval '30 days' AND status <> 'converted' RETURNING id",
         "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days' RETURNING id",
