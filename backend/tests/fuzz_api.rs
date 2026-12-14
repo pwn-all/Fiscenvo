@@ -1,12 +1,13 @@
 //! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
 //! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices, bulk
-//! e-invoice submission, open items at a cut-over and sanctions lists.
+//! e-invoice submission, open items at a cut-over, sanctions lists and the EmaraTax offline template.
 //! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
 //! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
 //! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
 mod common;
 
 use axum::http::StatusCode;
+use base64::Engine;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
@@ -198,6 +199,15 @@ async fn fuzz_api_imports() {
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
                            "tourist_refund_scheme": true });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    // An approved VAT return, whose EmaraTax offline template is filled (B098).
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item, "confirmed": true }))).await;
+    }
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    let template = include_bytes!("fixtures/emaratax/vat201-template.xlsx");
+    let template =
+        format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(template));
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
     // An issued invoice for bulk e-invoice submission (the sandbox provider: nothing leaves).
     let buyer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
@@ -263,6 +273,7 @@ async fn fuzz_api_imports() {
             "payouts": [{ "date": "2026-11-30", "amount": "94.50" }], "fee_invoice": "F-1" }),
         ),
         ("crm", format!("{base}/crm/import"), json!({ "source": "hubspot", "bundle": bundle, "dry_run": true })),
+        ("emaratax template", format!("{q3}/emaratax-template"), json!({ "file": template })),
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.

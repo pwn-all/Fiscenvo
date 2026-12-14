@@ -1066,8 +1066,9 @@ export type VatBoxId = (typeof VAT_BOXES)[number];
 export const FTA_PREFILLED_BOXES: VatBoxId[] = ['2', '6'];
 /** Adjustments on boxes 1a–1g reduce output tax (bad debt relief etc.), so they must be ≤ 0. */
 export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d', '1e', '1f', '1g'];
-/** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. */
-export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9', '10'];
+/** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. Box 10 has none: EmaraTax's
+ * VAT 201 has one input tax adjustment column, box 9's. */
+export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9'];
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
 export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'interest_specific', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
@@ -1120,8 +1121,9 @@ export type Filing = {
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 		/** Partial exemption: only for a company that apportions input tax. */
 		recovery?: VatRecovery;
-		/** Bills whose input VAT changed after their tax point on a day of the period (in boxes 9 and 10's adjustment
-		 * columns), and the input VAT the cash limit took from the period's purchases. */
+		/** Bills whose input VAT changed after their tax point on a day of the period (`box9` of standard-rated bills,
+		 * `box10` of the reverse charge, both in box 9's adjustment column), and the input VAT the cash limit took from
+		 * the period's purchases. */
 		input_vat?: { box9: string; box10: string; changes: (InputVatChange & { expense_id: string })[]; cash_blocked_vat: string };
 		/** Bad-debt relief in the adjustment column of boxes 1a–1g (negative VAT), added by the server. */
 		bad_debt_relief?: Partial<Record<VatBoxId, string>>;

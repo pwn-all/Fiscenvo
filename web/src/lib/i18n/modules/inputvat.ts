@@ -2,7 +2,7 @@
 // (Decree-Law Art. 64(2)), the cash payment limit (Art. 54(3), Ministerial Decision 256/2026), the evidence checks of
 // input tax and supplies abroad in the recovery percentage (docs/TAX-FILING.md). `ar` must cover every key of `en`.
 export const en = {
-	'chk.input_tax_adjusted': 'Bills whose input VAT this return takes back (unpaid six months after the due date, written off by the supplier, or paid in cash above the limit) or recovers again once paid: in the adjustment column of box 9 or 10',
+	'chk.input_tax_adjusted': 'Bills whose input VAT this return takes back (unpaid six months after the due date, written off by the supplier, or paid in cash above the limit) or recovers again once paid: in box 9\'s adjustment column, the only input one',
 	'chk.input_tax_cash_over_limit': 'Input VAT not recovered: the supply was paid, or is to be paid, in cash above AED 100,000 (Executive Regulation Art. 54(3))',
 	'chk.input_tax_cash_over_aggregate': 'Cash supplies of the last 12 months add up to more than AED 1,000,000 with these: their input VAT may not be recoverable, so ask your adviser (Ministerial Decision 256/2026 Art. 3(2))',
 	'chk.cash_part_paid': 'Paid partly in cash: the value is above AED 100,000 but the part paid in cash is not. Its input VAT is recovered: ask your adviser',
@@ -74,7 +74,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'chk.input_tax_adjusted': 'فواتير يُخفِّض هذا الإقرار ضريبة مدخلاتها (غير مسددة بعد ستة أشهر من تاريخ الاستحقاق، أو شطبها المورد، أو سُددت نقدًا بما يتجاوز الحد) أو يستردها مجددًا بعد سدادها: في عمود التعديل في الخانة 9 أو 10',
+	'chk.input_tax_adjusted': 'فواتير يُخفِّض هذا الإقرار ضريبة مدخلاتها (غير مسددة بعد ستة أشهر من تاريخ الاستحقاق، أو شطبها المورد، أو سُددت نقدًا بما يتجاوز الحد) أو يستردها مجددًا بعد سدادها: في عمود التعديل في الخانة 9',
 	'chk.input_tax_cash_over_limit': 'ضريبة مدخلات غير مستردة: سُدد مقابل التوريد، أو يُعتزم سداده، نقدًا بما يزيد على 100,000 درهم (المادة 54(3) من اللائحة التنفيذية)',
 	'chk.input_tax_cash_over_aggregate': 'يتجاوز مجموع التوريدات المسددة نقدًا خلال آخر 12 شهرًا مع هذه التوريدات 1,000,000 درهم: قد لا تكون ضريبة مدخلاتها قابلة للاسترداد، فاستشر مستشارك الضريبي (القرار الوزاري رقم 256 لسنة 2026، المادة 3(2))',
 	'chk.cash_part_paid': 'سُدد جزء منه نقدًا: القيمة تتجاوز 100,000 درهم لكن الجزء المسدد نقدًا لا يتجاوزها. تُسترد ضريبة مدخلاته: استشر مستشارك الضريبي',

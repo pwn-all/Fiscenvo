@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Json, Router, routing::get, routing::post};
+use base64::Engine;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -276,7 +277,9 @@ pub(crate) fn emirate_box(emirate: Option<&str>) -> &'static str {
     EMIRATE_BOXES.iter().find(|(_, e)| Some(*e) == emirate).map_or("1b", |(b, _)| *b)
 }
 /// Adjustment columns a VAT return takes; `7` is box 7's VAT as returns stored it before `box7` (`ImportAdjustment`).
-const VAT_ADJUSTABLE: [&str; 10] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
+/// Input tax has one adjustment column, box 9's: EmaraTax's VAT 201 (the online form and its offline template) has none
+/// in box 10, and the FTA VAT Returns User Guide describes one for the inputs section (`fold_box10`).
+const VAT_ADJUSTABLE: [&str; 9] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9"];
 /// Boxes a correction of an earlier return can go in: output figures (`OA`) and input figures (9, 10: `IA`).
 const CORRECTION_BOXES: [&str; 13] = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "3", "4", "5", "6", "9", "10"];
 /// Above this net difference in payable tax for one earlier period a return cannot correct it: a voluntary disclosure
@@ -958,9 +961,9 @@ fn vat_figures(
         add("9", net9, vat9);
         add("10", net10, vat10);
     }
-    // Input tax of bills that changed after their tax point, on a day of this period (`input_vat_changes`): box 9's and
-    // box 10's adjustment columns (FTA VAT Returns User Guide, box 9: unpaid six months after the due date, recovered
-    // again when paid).
+    // Input tax of bills that changed after their tax point, on a day of this period (`input_vat_changes`), the reverse
+    // charge's too: box 9's adjustment column, the only input one (FTA VAT Returns User Guide, box 9: unpaid six months
+    // after the due date, recovered again when paid).
     let in_period = |d: Date| inp.period.start <= d && d <= inp.period.end;
     let mut changes: Vec<(&StoredExpense, expenses::InputVatChange)> = inp
         .history
@@ -1029,9 +1032,9 @@ fn vat_figures(
     // The partial exemption wash-up and actual-use adjustments and the capital assets scheme go in box 9's adjustment
     // column (Executive Regulation Art. 55(9)-(11), 58(15)-(16); VATGIT1; FTA "VAT User Guide | Returns" (2021), box 9).
     let wash_up = inp.recovery.as_ref().map_or_else(zero, |r| r.adjustment);
-    push("9", Some(in9.0), Some(in9.1), Some(a("9") + wash_up + auto9));
-    push("10", Some(in10.0), Some(in10.1), Some(a("10") + auto10));
-    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + auto9 + a("10") + auto10);
+    let (in_amount, in_vat, in_adj) = (in9.0 + in10.0, in9.1 + in10.1, a("9") + wash_up + auto9 + auto10);
+    push("9", Some(in9.0), Some(in9.1), Some(in_adj));
+    push("10", Some(in10.0), Some(in10.1), None);
     push("11", Some(in_amount), Some(in_vat), Some(in_adj));
     let due = out_vat + out_adj;
     let recoverable = in_vat + in_adj;
@@ -1408,8 +1411,8 @@ const DISCLOSURE_CHECKS: [&str; 4] = [
     "ct_correction_needs_voluntary_disclosure",
 ];
 
-/// A VAT figure: `vat` of box `b` of `figures` (`column`: `vat` or `adjustment`).
-fn box_value(figures: &Value, b: &str, column: &str) -> Decimal {
+/// A VAT figure: `column` (`amount`, `vat` or `adjustment`) of box `b` of `figures`, 0 when empty.
+pub(crate) fn box_value(figures: &Value, b: &str, column: &str) -> Decimal {
     let row = figures["boxes"].as_array().into_iter().flatten().find(|x| x["box"] == b);
     row.and_then(|x| x[column].as_str()).and_then(|x| x.parse().ok()).unwrap_or_default()
 }
@@ -1984,13 +1987,26 @@ async fn load(st: &AppState, ctx: &CompanyCtx, kind: &str, p: Period) -> AppResu
                 .map_err(|_| AppError::internal(format!("cannot decrypt {aad} (wrong key or tampered data)")))?;
             (
                 r.get("status"),
-                serde_json::from_slice(&plain).map_err(|e| AppError::internal(format!("filing data: {e}")))?,
+                serde_json::from_slice::<FilingData>(&plain)
+                    .map_err(|e| AppError::internal(format!("filing data: {e}")))?,
                 Some(r.get("updated_at")),
             )
         }
         None => ("open".to_string(), FilingData::default(), None),
     };
+    let mut data = data;
+    if kind == "vat" {
+        fold_box10(&mut data.adjustments);
+    }
     Ok(Ctx { kind: kind.into(), period: p, status, data, read_at })
+}
+
+/// A box 10 adjustment a VAT return stored before 14 December 2026, in box 9's column: the inputs have one adjustment
+/// column (`VAT_ADJUSTABLE`). Approved snapshots keep theirs; `current_form` reads them the same way.
+fn fold_box10(adjustments: &mut BTreeMap<String, Decimal>) {
+    if let Some(x) = adjustments.remove("10").filter(|x| !x.is_zero()) {
+        *adjustments.entry("9".into()).or_insert_with(zero) += x;
+    }
 }
 
 /// Writes `f` only over the version `load` read: a request that raced another change (marking the
@@ -2149,12 +2165,21 @@ fn review_items(kind: &str, checks: &[Check]) -> Vec<&'static str> {
     REVIEWED_CHECKS.iter().filter(|(code, _)| raised(code)).map(|(_, item)| *item).collect()
 }
 
-/// Approved figures as this version writes them, to compare with live ones: CT snapshots approved before
-/// 2026-12 hold loss dates as `[year, day of year]`. The stored snapshot itself is never rewritten.
-fn current_form(figures: &Value) -> Value {
+/// Approved figures as this version writes them, to compare with live ones and to fill the EmaraTax template: CT
+/// snapshots approved before 2026-12 hold loss dates as `[year, day of year]`; VAT snapshots approved before 14 December
+/// 2026 an adjustment column in box 10, whose figure is box 9's (`fold_box10`; the totals are the same). The stored
+/// snapshot itself is never rewritten.
+pub(crate) fn current_form(figures: &Value) -> Value {
     let mut out = figures.clone();
     if let Some(r) = figures.get("ct_result").and_then(|r| corporate_tax::Result::deserialize(r).ok()) {
         out["ct_result"] = json!(r);
+    }
+    if let Some(boxes) = out.get_mut("boxes").and_then(Value::as_array_mut) {
+        let ten = boxes.iter_mut().find(|b| b["box"] == "10").map(|b| b["adjustment"].take());
+        if let Some((moved, nine)) = ten.filter(|x| !x.is_null()).zip(boxes.iter_mut().find(|b| b["box"] == "9")) {
+            let n = |v: &Value| v.as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+            nine["adjustment"] = json!(n(&nine["adjustment"]) + n(&moved));
+        }
     }
     out
 }
@@ -2243,6 +2268,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/filings/{kind}/{start}/submit", post(submit))
         .route("/api/companies/{cid}/filings/{kind}/{start}/mark-filed", post(mark_filed))
         .route("/api/companies/{cid}/filings/{kind}/{start}/export", get(export))
+        .route("/api/companies/{cid}/filings/vat/{start}/emaratax-template", post(emaratax_template))
         .route(
             "/api/companies/{cid}/filings/ct/{start}/classification",
             get(get_classification).put(put_classification),
@@ -3130,7 +3156,13 @@ async fn update(
                 e.decimal(&field, *val, if k == "7" { -max } else { Decimal::ZERO }, max, 2);
             }
         } else if kind == "vat" {
-            if !VAT_ADJUSTABLE.contains(&k.as_str()) {
+            if k == "10" {
+                // EmaraTax has no box 10 adjustment: input tax adjustments go in box 9's. A zero, as the form sent
+                // before, is dropped.
+                if !val.is_zero() {
+                    e.add(field, "use_box_9");
+                }
+            } else if !VAT_ADJUSTABLE.contains(&k.as_str()) {
                 e.add(field, "invalid");
             } else if EMIRATE_BOXES.iter().any(|(b, _)| b == k) && *val > Decimal::ZERO {
                 e.add(field, "out_of_range"); // output adjustments only reduce tax (bad debt relief etc.)
@@ -3237,7 +3269,8 @@ async fn update(
         e.text(&field("description"), x.description.trim(), 1, 300);
     }
     e.finish()?;
-    f.data.adjustments = req.adjustments.into_iter().map(|(k, v)| (k, round2(v))).collect();
+    f.data.adjustments =
+        req.adjustments.into_iter().filter(|(k, _)| kind != "vat" || k != "10").map(|(k, v)| (k, round2(v))).collect();
     f.data.corrections = corrections;
     // A box 6 of zero is customs' figure too (no import data yet: box 7 then carries them all); a box 2 of zero is none.
     f.data.prefilled =
@@ -3801,6 +3834,42 @@ async fn export(
     Ok(file("application/json", "json", rf::json(&key, doc).into_bytes()))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TemplateIn {
+    /// The blank VAT 201 template downloaded from EmaraTax, as a data URL.
+    file: String,
+}
+
+/// The EmaraTax offline template the user downloaded, filled with the approved VAT return (B098, `emaratax.rs`): the
+/// file to upload on EmaraTax, `VAT201-<TRN>-<start>-<end>.xlsx`, kept with the return in the tax archive.
+async fn emaratax_template(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Input(req): Input<TemplateIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let p = resolve(&st, &ctx, "vat", &start).await?;
+    let f = load(&st, &ctx, "vat", p).await?;
+    let approved = f.data.approved.as_ref().filter(|_| !["open", "in_review"].contains(&f.status.as_str()));
+    let approved = approved.ok_or_else(|| {
+        AppError::conflict("not_approved", "Approve the return first: the template is filled from the approved figures")
+    })?;
+    let bytes = (req.file.split_once(";base64,"))
+        .and_then(|(_, d)| base64::engine::general_purpose::STANDARD.decode(d).ok())
+        .ok_or_else(|| AppError::field("file", "invalid"))?;
+    if bytes.len() > crate::emaratax::MAX_FILE {
+        return Err(AppError::field("file", "too_large"));
+    }
+    let filled = crate::emaratax::fill_vat201(&bytes, &current_form(&approved.figures))?;
+    let trn = ctx.profile(&st.db).await?.trn.map(|t| format!("-{t}")).unwrap_or_default();
+    let name = format!("VAT201{trn}-{}-{}.xlsx", p.start, p.end);
+    let file = crate::return_file::keep(&st, &ctx, ("vat", p), &name, &filled, crate::io::XLSX_TYPE).await?;
+    ctx.audit(&st.db, "filing.template_filled", json!({ "kind": "vat", "period_start": start, "file_id": file })).await;
+    Ok(crate::io::download(crate::io::XLSX_TYPE, name, filled))
+}
+
 /// Sends the approved figures to an FTA-approved tax integrator through the vendor-neutral bridge.
 async fn submit(
     State(st): State<AppState>,
@@ -4239,6 +4308,28 @@ mod tests {
         assert_eq!(current_form(&legacy), live);
         legacy["tax_due"] = json!("1.00");
         assert_ne!(current_form(&legacy), live, "a real change still shows");
+        assert!(current_form(&live).get("boxes").is_none(), "nothing added to a Corporate Tax snapshot");
+    }
+
+    /// EmaraTax's VAT 201 has no box 10 adjustment: one stored by a return before is box 9's, and an approved snapshot
+    /// holding one reads as the same return in box 9 (the totals unchanged), so it shows no change and fills the
+    /// template's box 9 cell.
+    #[test]
+    fn box_10s_adjustment_is_box_9s() {
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        let mut stored: BTreeMap<String, Decimal> = [("1b".into(), d("-40.00")), ("10".into(), d("25.00"))].into();
+        fold_box10(&mut stored);
+        assert_eq!(stored, [("1b".into(), d("-40.00")), ("9".into(), d("25.00"))].into());
+        let mut both: BTreeMap<String, Decimal> = [("9".into(), d("-5.50")), ("10".into(), d("0.00"))].into();
+        fold_box10(&mut both);
+        assert_eq!(both, [("9".into(), d("-5.50"))].into(), "a zero is dropped");
+        let b = |id: &str, adj: Value| json!({ "box": id, "amount": "100.00", "vat": "5.00", "adjustment": adj });
+        let old = json!({ "boxes": [b("9", json!("-5.50")), b("10", json!("25.00")), b("11", json!("19.50"))] });
+        let now = json!({ "boxes": [b("9", json!("19.50")), b("10", Value::Null), b("11", json!("19.50"))] });
+        assert_eq!(current_form(&old), now);
+        assert_eq!(current_form(&now), now);
+        let zero = json!({ "boxes": [b("9", json!("-5.50")), b("10", json!("0.00"))] });
+        assert_eq!(current_form(&zero), json!({ "boxes": [b("9", json!("-5.50")), b("10", Value::Null)] }));
     }
 
     /// B027: the VAT accounts against boxes 12 and 13. Settlement with the FTA is left out, a document of the return

@@ -71,7 +71,9 @@ transaction with its tax code), `invoices/*.pdf`.
 > software vendor or any other IT specialist."
 
 **Steps.** **Tax → Returns** → the period → confirm the checklist (accountant) → **Approve** (owner or
-admin) → **Export JSON**, **Export CSV**, **XLSX** or **XML**.
+admin) → **Export JSON**, **Export CSV**, **XLSX** or **XML**; or **Upload to EmaraTax with its offline
+template** → the blank template downloaded from EmaraTax, filled from the approved return
+([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)).
 
 **Result: partly met.** The user produces the return file alone, from the approved snapshot, in one
 click. Every file is sealed (HMAC-SHA256 under a key the server holds), and **Tax → Check a return
@@ -80,7 +82,8 @@ only as credentials the e-Tax portal would authenticate; no scheme or key has be
 ([Gap 1](checklist.md#gaps)).
 
 **Evidence.** `vat-return/2026Q4-export.json`, `.csv`, `.xlsx` and `.xml`; `vat-return/2026Q4-file-check.json`
-(each export checked as unchanged, and as changed after one edit).
+(each export checked as unchanged, and as changed after one edit); `vat-return/2026Q4-emaratax-template.xlsx` (the
+EmaraTax offline template filled from the approved return).
 **Screens.** 13.
 **Manual.** [§6.6](../manual/en.md#66-filing).
 
@@ -96,8 +99,16 @@ writes JSON, CSV, `.xlsx` and `.xml` ([Gap 1](checklist.md#gaps)). The `.xlsx` n
 its TRN, the tax period, its due date and status, and the software name and version (row 2) above the
 boxes.
 
+The file EmaraTax itself takes is its offline VAT 201 template: Fiscenvo fills it from the approved return
+(every box's input cells, the refund and profit margin scheme answers; the rest of the workbook byte for byte)
+and refuses any other layout ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template); test
+`backend/tests/fta_gaps.rs` `the_emaratax_template_is_filled_from_the_approved_return`, golden test
+`backend/src/emaratax.rs` against the template in `backend/tests/fixtures/emaratax/`). **Upload to EmaraTax: not
+recorded yet**: it needs the company's own EmaraTax account; record the date, the period and EmaraTax's answer here
+once done.
+
 **Evidence.** `vat-return/2026Q4-export.csv`, `.xlsx` and `.xml` (one row or element per box: box,
-label, amount, VAT, adjustment).
+label, amount, VAT, adjustment); `vat-return/2026Q4-emaratax-template.xlsx`.
 **Doc.** [TAX-FILING.md → VAT 201 prefill](../TAX-FILING.md#vat-201-prefill).
 
 ## Case 4: Credentials in the encrypted VAT return file

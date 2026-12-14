@@ -2382,3 +2382,74 @@ fn fuzz_sanctions_list() {
     assert_eq!(crate::sanctions::parse_list(xml.as_bytes(), "un.xml").len(), 1);
     assert!(crate::sanctions::parse_list(b"not a list", "list.xml").is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// The EmaraTax offline VAT 201 template (B098): the file, and each part the filler reads inside a valid zip
+// ---------------------------------------------------------------------------
+
+mod emaratax_template {
+    use super::*;
+    use std::io::Write;
+
+    const TEMPLATE: &[u8] = include_bytes!("../tests/fixtures/emaratax/vat201-template.xlsx");
+    const DICT: &[&[u8]] = &[
+        b"<c r=\"H15\" s=\"82\">",
+        b"</c>",
+        b"<v>",
+        b"</v>",
+        b" t=\"s\"",
+        b" t=\"inlineStr\"",
+        b"<f>H13</f>",
+        b"<si><t>1b</t></si>",
+        b"<protection locked=\"0\"/>",
+        b"<calcPr",
+        b" fullCalcOnLoad=\"0\"",
+        b"<x:Checked>1</x:Checked>",
+        b"</x:TextVAlign>",
+        b"<v:shape id=\"_x0000_s1045\"",
+        b"objectType=\"Radio\"",
+        b"fmlaLink=\"$D$63\"",
+        b" checked=\"Checked\"",
+        b"PK\x03\x04",
+        b"PK\x01\x02",
+    ];
+
+    /// A filled workbook (a zip again) or a refusal, never a panic.
+    fn check(file: &[u8]) {
+        let figures = json!({ "boxes": [{ "box": "1b", "amount": "1000.00", "vat": "50.00", "adjustment": "-10.00" }],
+            "refund_requested": true, "profit_margin_scheme": false });
+        if let Ok(out) = crate::emaratax::fill_vat201(file, &figures) {
+            assert!(crate::return_file::zip_parts(&out, usize::MAX).is_ok());
+        }
+    }
+
+    /// The template with part `name` replaced by `body`.
+    fn with_part(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (n, b) in crate::return_file::zip_parts(TEMPLATE, usize::MAX).unwrap() {
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            w.start_file(n.as_str(), stored).unwrap();
+            w.write_all(if n == name { body } else { &b }).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn fuzz_emaratax_template() {
+        fuzz("emaratax template", vec![TEMPLATE.to_vec()], DICT, nasty_texts(), 300, check);
+        let parts = crate::return_file::zip_parts(TEMPLATE, usize::MAX).unwrap();
+        for name in [
+            "xl/worksheets/sheet1.xml",
+            "xl/sharedStrings.xml",
+            "xl/styles.xml",
+            "xl/workbook.xml",
+            "xl/drawings/vmlDrawing1.vml",
+            "xl/ctrlProps/ctrlProp3.xml",
+        ] {
+            let seed = parts.iter().find(|p| p.0 == name).unwrap().1.clone();
+            let target = move |b: &[u8]| check(&with_part(name, b));
+            // Each input that reaches the filler parses and zips the whole template: fewer runs than the cheap parsers.
+            fuzz(&format!("emaratax template, {name}"), vec![seed], DICT, Vec::new(), 80, target);
+        }
+    }
+}

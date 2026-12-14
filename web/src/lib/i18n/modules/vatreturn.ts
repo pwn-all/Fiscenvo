@@ -1,4 +1,4 @@
-// Strings for the VAT return core: official holidays for deadlines, boxes 2, 6 and 7 as EmaraTax fills them, the reconciliation with the books, correction routing and filing. `ar` must cover every key of `en`.
+// Strings for the VAT return core: official holidays for deadlines, boxes 2, 6 and 7 as EmaraTax fills them, the reconciliation with the books, correction routing, filing and the EmaraTax offline template. `ar` must cover every key of `en`.
 export const en = {
 	'hol.title': 'Official holidays for tax deadlines',
 	'hol.hint': 'A return or payment due on a weekend or an official holiday of the Federal Government is due on the next business day. Fiscenvo uses the holiday list kept on this server; Islamic holidays show their expected dates until they are announced. When a date is announced or moved before the list is updated, correct it here: the correction applies to this company’s deadlines only. Filed returns keep their due dates.',
@@ -53,7 +53,18 @@ export const en = {
 	'fw.accept_changes_hint': 'The books changed after the return was approved. If you have not filed yet, reopen the return and approve it again instead.',
 	'err.voluntary_disclosure_required': 'Some corrections must go to the FTA as a voluntary disclosure: remove them from this return first.',
 	'err.changed_since_approval': 'The books changed after approval: reopen and approve the return again, or confirm that the approved figures were filed.',
-	'vbx.prefilled_hint': 'Prefilled by EmaraTax: enter the portal’s figure under Figures EmaraTax fills in.'
+	'vbx.prefilled_hint': 'Prefilled by EmaraTax: enter the portal’s figure under Figures EmaraTax fills in.',
+	'etx.title': 'Upload to EmaraTax with its offline template',
+	'etx.sub': 'Instead of typing each box into EmaraTax, let Fiscenvo fill the template EmaraTax gives you, then upload it.',
+	'etx.step_download': 'In EmaraTax, open the VAT 201 return of this period and download the offline template.',
+	'etx.step_fill': 'Choose the downloaded file. Fiscenvo fills every box from the approved return, answers the refund and profit margin scheme questions and gives the file back to you. A copy is kept with the return in the tax archive.',
+	'etx.step_upload': 'In EmaraTax, upload the completed template, check boxes 2 and 6, which EmaraTax fills in itself, and submit the return.',
+	'etx.pick': 'Choose the template',
+	'etx.filled': 'Filled and downloaded: {name}',
+	'etx.filled_toast': 'Template filled',
+	'v.template_unrecognised': 'This is not the EmaraTax VAT 201 offline template, or EmaraTax has changed its layout. Download it from EmaraTax again; if it still fails, type the figures into EmaraTax.',
+	'v.use_box_9': 'EmaraTax has no box 10 adjustment: enter input tax adjustments in box 9.',
+	'err.template_out_of_range': 'A figure of this return is outside what the EmaraTax template accepts: type the return into EmaraTax instead.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -110,5 +121,16 @@ export const ar: Record<keyof typeof en, string> = {
 	'fw.accept_changes_hint': 'تم تعديل السجلات بعد الموافقة على الإقرار الضريبي. إذا لم تكن قد قدمت الإقرار بعد، فقم بإعادة فتح الإقرار واعتمده مرة أخرى بدلاً من ذلك.',
 	'err.voluntary_disclosure_required': 'يجب إرسال بعض التصحيحات إلى الهيئة الاتحادية للضرائب كإفصاح طوعي: لذا يجب حذفها من هذه الإقرار أولاً.',
 	'err.changed_since_approval': 'تغيرت السجلات بعد الموافقة: يجب إعادة فتح الملف والموافقة على الإقرار مرة أخرى، أو التأكيد على أن الأرقام التي تمت الموافقة عليها قد تم تسجيلها.',
-	'vbx.prefilled_hint': 'تم ملؤها مسبقًا بواسطة EmaraTax: أدخل الرقم الوارد في البوابة الإلكترونية تحت عنوان «الأرقام التي تملؤها EmaraTax».'
+	'vbx.prefilled_hint': 'تم ملؤها مسبقًا بواسطة EmaraTax: أدخل الرقم الوارد في البوابة الإلكترونية تحت عنوان «الأرقام التي تملؤها EmaraTax».',
+	'etx.title': 'التحميل إلى EmaraTax باستخدام النموذج الذي يعمل دون اتصال بالإنترنت',
+	'etx.sub': 'بدلاً من إدخال بيانات كل خانة يدويًّا في EmaraTax، دع Fiscenvo تقوم بملء النموذج الذي يوفره لك EmaraTax، ثم قم بتحميله.',
+	'etx.step_download': 'في EmaraTax، افتح الإقرار الضريبي VAT 201 الخاص بهذه الفترة وقم بتنزيل النموذج الذي يمكن استخدامه دون اتصال بالإنترنت.',
+	'etx.step_fill': 'اختر الملف الذي تم تنزيله. تملأ Fiscenvo كل خانة من الإقرار المعتمد، وتجيب على الأسئلة المتعلقة بالاسترداد ونظام هامش الربح، ثم تعيد الملف إليك. ويُحتفظ بنسخة منه مع الإقرار في أرشيف الضرائب.',
+	'etx.step_upload': 'في EmaraTax، قم بتحميل النموذج المملوء، وراجع الخانتين 2 و6 اللتين تملؤهما EmaraTax تلقائيًا، ثم أرسل الإقرار.',
+	'etx.pick': 'اختر النموذج',
+	'etx.filled': 'تم ملؤه وتنزيله: {name}',
+	'etx.filled_toast': 'تم ملء النموذج',
+	'v.template_unrecognised': 'هذا ليس نموذج الإقرار VAT 201 من EmaraTax الذي يعمل دون اتصال بالإنترنت، أو أن EmaraTax غيّرت تصميمه. نزّله من EmaraTax مرة أخرى؛ وإذا استمرت المشكلة، فأدخل الأرقام يدويًّا في EmaraTax.',
+	'v.use_box_9': 'لا يتضمن نموذج EmaraTax تعديلاً في الخانة 10: أدخل تعديلات ضريبة المدخلات في الخانة 9.',
+	'err.template_out_of_range': 'أحد أرقام هذا الإقرار الضريبي يتجاوز الحدود التي يقبلها نموذج EmaraTax: يرجى إدخال الإقرار الضريبي في EmaraTax يدويًا بدلاً من ذلك.',
 };

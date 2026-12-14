@@ -825,7 +825,8 @@ its default), and a failure prints the input and reproduces from the fixed seed.
 | Files we write from stored text: ISO 20022 pain.001 (well-formed, every name round-trips, one transfer per account), bank CSV, XLSX | `fuzz_pain001`, `fuzz_xlsx_writer` | 1,500 / 500 |
 | Outreach replies (MIME) and the IMAP client against a hostile server | `fuzz_outreach_mail`, `fuzz_outreach_imap` | 2,000 / 1,500 |
 | Central bank exchange-rate pages (CBUAE, ECB) | `fuzz_fx_feeds` | 3,000 |
-| Import endpoints with hostile JSON (bank preview, payroll register, marketplace preview, CRM dry run, Tally upload, inbound upload): only `2xx`/`4xx` | `fuzz_api_imports` (`backend/tests/fuzz_api.rs`, needs `DATABASE_URL_TEST`) | 60 per endpoint |
+| The EmaraTax offline VAT 201 template: the file, and each part the filler reads (sheet, shared strings, styles, workbook, drawing, radio button) inside a valid zip | `fuzz_emaratax_template` | 300 / 80 per part |
+| Import endpoints with hostile JSON (bank preview, payroll register, marketplace preview, CRM dry run, Tally upload, inbound upload, EmaraTax template): only `2xx`/`4xx` | `fuzz_api_imports` (`backend/tests/fuzz_api.rs`, needs `DATABASE_URL_TEST`) | 60 per endpoint |
 | Web: CSV, XLSX and zip reading (zip bombs capped at 64 MB, encrypted entries skipped), XML attacks, HTML-as-xls tables, CRM files, receipt OCR text, import value normalisers, `safeUrl` | `fuzz_csv_parser`, `fuzz_xlsx_reader`, `fuzz_zip_archive_tricks`, `fuzz_xml_attacks`, `fuzz_html_table_reader`, `fuzz_crm_read_file`, `fuzz_receipt_parser`, `fuzz_import_values`, `fuzz_safe_url` (`web/src/lib/selfcheck.test.ts`) | 300 to 5,000 |
 
 What the tests established and the code now enforces:

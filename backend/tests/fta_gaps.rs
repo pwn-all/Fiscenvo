@@ -2494,3 +2494,163 @@ async fn reverse_and_re_enter_a_reconciled_purchase() {
     let s = b.ok("GET", &format!("/api/companies/{two}/ledger/settings"), None).await;
     assert_eq!(s["adjusting_entries_only"], true);
 }
+
+/// The blank VAT 201 template as EmaraTax gives it to download (its authors' names blanked).
+const TEMPLATE: &[u8] = include_bytes!("fixtures/emaratax/vat201-template.xlsx");
+
+/// Sends `file` to the template filler: the status, the file's name (Content-Disposition) and the body.
+async fn fill(b: &Browser, path: &str, file: &[u8]) -> (StatusCode, String, Vec<u8>) {
+    let data = base64::engine::general_purpose::STANDARD.encode(file);
+    let body = json!({ "file": format!("data:application/octet-stream;base64,{data}") }).to_string();
+    let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("POST", path, &body, true)).await.unwrap();
+    let name = res.headers().get("content-disposition").map(|h| h.to_str().unwrap().to_string()).unwrap_or_default();
+    (res.status(), name, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+fn unzip(file: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut part = zip.by_index(i).unwrap();
+            let mut body = Vec::new();
+            std::io::Read::read_to_end(&mut part, &mut body).unwrap();
+            (part.name().unwrap().to_string(), body)
+        })
+        .collect()
+}
+
+/// B098: the EmaraTax offline template the user downloads, filled from the approved VAT return. Every box cell holds
+/// the approved figure (box 1's relief as the positive number the form subtracts; box 10 has no adjustment, every
+/// input tax adjustment is box 9's, and a new one in box 10 is refused), every other part is the template's, and the
+/// file is kept with the return in the tax archive and audited. An open return, a viewer, another file and one over
+/// 2 MB are refused.
+#[tokio::test]
+async fn the_emaratax_template_is_filled_from_the_approved_return() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    let q1 = format!("{base}/filings/vat/2026-01-01");
+    let path = format!("{q1}/emaratax-template");
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    let purchase = expense("2026-02-01", "DEWA", Some("100111222333003"), Some("D-1"));
+    b.ok("POST", &format!("{base}/expenses"), Some(purchase)).await;
+    let mut services = expense("2026-02-05", "Cloud Hosting Inc", None, Some("CH-7"));
+    (services["supplier_country"], services["treatment"]) = (json!("US"), json!("reverse_charge"));
+    (services["net_amount"], services["vat_amount"]) = (json!("2000"), json!("100"));
+    b.ok("POST", &format!("{base}/expenses"), Some(services)).await;
+    let got = refused(b.call("PUT", &q1, Some(json!({ "adjustments": { "10": "25" } }))).await, "adjustments.10");
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("use_box_9".into())), "EmaraTax has no box 10 adjustment");
+    let entries = json!({ "adjustments": { "1b": "-10", "9": "7.50", "10": "0.00" },
+        "box7": { "amount": "-200", "vat": "-10", "reference": "101-1", "note": "Customs reported an import twice" } });
+    let f = b.ok("PUT", &q1, Some(entries)).await;
+    assert_eq!(f["adjustments"], json!({ "1b": "-10.00", "9": "7.50" }), "a zero box 10 adjustment is dropped");
+    let (status, _, body) = fill(&b, &path, TEMPLATE).await;
+    let err = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_approved")));
+    approve_vat(&mut b, &base, "2026-01-01").await;
+    let ret = b.ok("GET", &q1, None).await;
+
+    let (status, name, filled) = fill(&b, &path, TEMPLATE).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&filled));
+    assert!(name.contains("filename=\"VAT201-100123456700003-2026-01-01-2026-03-31.xlsx\""), "{name}");
+    let parts = unzip(&filled);
+    let sheet = String::from_utf8(parts.iter().find(|p| p.0 == "xl/worksheets/sheet1.xml").unwrap().1.clone()).unwrap();
+    let doc = roxmltree::Document::parse(&sheet).unwrap();
+    let cell = |r: &str| -> String {
+        let c = doc.descendants().find(|n| n.has_tag_name("c") && n.attribute("r") == Some(r));
+        c.and_then(|c| c.children().find(|v| v.has_tag_name("v"))).and_then(|v| v.text()).unwrap_or("").into()
+    };
+    let figure = |id: &str, column: &str| -> String {
+        let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == id).unwrap();
+        row[column].as_str().unwrap_or("").into()
+    };
+    let dec = |s: String| s.parse::<rust_decimal::Decimal>().unwrap();
+    for (id, row) in [("1a", 13), ("1b", 15), ("1c", 17), ("1d", 19), ("1e", 21), ("1f", 23), ("1g", 25)] {
+        assert_eq!((cell(&format!("H{row}")), cell(&format!("K{row}"))), (figure(id, "amount"), figure(id, "vat")));
+        assert_eq!(dec(cell(&format!("O{row}"))), -dec(figure(id, "adjustment")), "{id}: the relief, positive");
+    }
+    for (id, row, columns) in
+        [("3", 29, "HK"), ("4", 31, "H"), ("5", 33, "H"), ("7", 37, "HK"), ("9", 45, "HKN"), ("10", 47, "HK")]
+    {
+        for c in columns.chars() {
+            let column = match c {
+                'H' => "amount",
+                'K' => "vat",
+                _ => "adjustment",
+            };
+            assert_eq!(cell(&format!("{c}{row}")), figure(id, column), "box {id} {column}");
+        }
+    }
+    assert_eq!(
+        [
+            cell("H15"),
+            cell("K15"),
+            cell("O15"),
+            cell("H37"),
+            cell("N45"),
+            cell("H47"),
+            cell("K47"),
+            cell("D63"),
+            cell("D70")
+        ],
+        ["1000.00", "50.00", "10.00", "-200.00", "7.50", "2000.00", "100.00", "2", "2"]
+    );
+    assert!(figure("10", "adjustment").is_empty() && cell("N47").is_empty(), "box 10 has no adjustment");
+    // Every other part is the template's; the workbook recalculates its totals on open.
+    let template = unzip(TEMPLATE);
+    assert_eq!(template.iter().map(|p| &p.0).collect::<Vec<_>>(), parts.iter().map(|p| &p.0).collect::<Vec<_>>());
+    for ((name, a), (_, z)) in template.iter().zip(&parts) {
+        match name.as_str() {
+            "xl/worksheets/sheet1.xml" => {}
+            "xl/workbook.xml" => {
+                assert!(String::from_utf8_lossy(z).contains("<calcPr fullCalcOnLoad=\"1\" calcId=\"191029\"/>"))
+            }
+            _ => assert!(a == z, "{name}"),
+        }
+    }
+    // The return files show box 10 without an adjustment too.
+    let csv = String::from_utf8(download(&b, &format!("{q1}/export?format=csv")).await).unwrap();
+    assert!(
+        csv.contains("\"10\",\"Supplies subject to the reverse charge provisions\",\"2000.00\",\"100.00\",\"\"\n"),
+        "{csv}"
+    );
+    let xml = String::from_utf8(download(&b, &format!("{q1}/export?format=xml")).await).unwrap();
+    assert!(xml.contains("<Box id=\"10\"><Label>Supplies subject to the reverse charge provisions</Label><Amount>2000.00</Amount><VAT>100.00</VAT></Box>"), "{xml}");
+
+    // Kept with the return (filled again: a new version of the same file) and audited, identifiers only.
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    assert_eq!(fill(&accountant, &path, TEMPLATE).await.0, StatusCode::OK, "an accountant fills it too");
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let period =
+        archive["periods"].as_array().unwrap().iter().find(|p| p["name"] == "VAT 2026-01-01 – 2026-03-31").unwrap();
+    let kept: Vec<&Value> = period["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["name"] == "VAT201-100123456700003-2026-01-01-2026-03-31.xlsx")
+        .collect();
+    assert_eq!(kept.len(), 1, "{period}");
+    assert_eq!(download(&b, &format!("{base}/files/{}/content", id(kept[0]))).await.len(), filled.len());
+    let audit = b.ok("GET", &format!("{base}/audit?action=filing.template_filled"), None).await;
+    let audit = audit.as_array().unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(
+        (&audit[0]["details"]["kind"], &audit[0]["details"]["period_start"]),
+        (&json!("vat"), &json!("2026-01-01"))
+    );
+    assert_eq!(audit[0]["details"]["file_id"], kept[0]["id"]);
+
+    // Refused: a viewer; another file (Fiscenvo's own export, not a workbook); one over 2 MB; no data URL.
+    let viewer = member(&app, &mut b, &base, "viewer", &run).await;
+    assert_eq!(fill(&viewer, &path, TEMPLATE).await.0, StatusCode::FORBIDDEN);
+    let field = |(status, _, body): (StatusCode, String, Vec<u8>)| {
+        (status, serde_json::from_slice::<Value>(&body).unwrap()["fields"]["file"].as_str().map(str::to_string))
+    };
+    let unrecognised = (StatusCode::UNPROCESSABLE_ENTITY, Some("template_unrecognised".to_string()));
+    let ours = download(&b, &format!("{q1}/export?format=xlsx")).await;
+    assert_eq!(field(fill(&b, &path, &ours).await), unrecognised);
+    assert_eq!(field(fill(&b, &path, b"Box,Amount\n1a,0\n").await), unrecognised);
+    assert_eq!(field(fill(&b, &path, &vec![b'x'; 2 * 1024 * 1024]).await), unrecognised, "2 MB is read");
+    let large = (StatusCode::UNPROCESSABLE_ENTITY, Some("too_large".to_string()));
+    assert_eq!(field(fill(&b, &path, &vec![b'x'; 2 * 1024 * 1024 + 1]).await), large);
+    let (status, err) = accountant.call("POST", &path, Some(json!({ "file": "VAT 201" }))).await;
+    assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+}

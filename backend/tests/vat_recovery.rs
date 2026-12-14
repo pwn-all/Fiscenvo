@@ -148,7 +148,7 @@ async fn mixed_company_recovers_residual_input_tax_at_the_period_percentage() {
     );
     assert_eq!(vat_box(&f, "6"), ("1000".into(), "50".into(), String::new()));
     assert_eq!(vat_box(&f, "9"), ("3000".into(), "150".into(), "0".into()), "2000 + 25% of 4000; 100 + 50");
-    assert_eq!(vat_box(&f, "10"), ("250".into(), "12.5".into(), "0".into()));
+    assert_eq!(vat_box(&f, "10"), ("250".into(), "12.5".into(), String::new()), "box 10 has no adjustment");
     assert_eq!(vat_box(&f, "13").1, "162.5");
     assert_eq!(vat_box(&f, "14").1, "-112.5");
     assert!(f["checks"].as_array().unwrap().iter().all(|c| c["code"] != "expense_missing_trn"));
@@ -357,7 +357,7 @@ async fn imported_goods_by_customs_treatment() {
     let f = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
     assert_eq!(vat_box(&f, "6"), ("15200".into(), "760".into(), String::new()), "reverse charge and the release");
     assert_eq!(vat_box(&f, "9"), ("2000".into(), "100".into(), "0".into()), "VAT paid at customs");
-    assert_eq!(vat_box(&f, "10"), ("15200".into(), "760".into(), "0".into()));
+    assert_eq!(vat_box(&f, "10"), ("15200".into(), "760".into(), String::new()));
     assert_eq!(vat_box(&f, "14").1, "-100");
     assert!(f["vat"]["recovery"].is_null(), "no partial exemption, nothing changes");
     let info = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "expense_import_suspended").unwrap();
@@ -1538,6 +1538,30 @@ async fn unpaid_bills_give_back_their_input_tax() {
         "{}",
         cash["vat_accounts"]
     );
+}
+
+/// A reverse-charge bill (imported services) unpaid six months after its due date gives back the input tax box 10
+/// recovered, in box 9's adjustment column: EmaraTax's VAT 201 has one input tax adjustment column (box 9's; the online
+/// form and its offline template have none in box 10). Box 11 carries it, the books agree.
+#[tokio::test]
+async fn a_reverse_charge_bills_change_is_in_box_9s_adjustment() {
+    let Some((mut b, base)) = setup().await else { return };
+    let extra = json!({ "document_number": "CH-9", "due_date": "2027-01-31", "supplier_name": "Cloud Hosting Inc",
+        "supplier_trn": null, "supplier_country": "US", "treatment": "reverse_charge" });
+    post(&mut b, &base, purchase("2027-01-15", "2000", "100", "taxable", extra)).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    assert_eq!((vat_box(&q1, "3").1, vat_box(&q1, "10").1), ("100".into(), "100".into()));
+    // Unpaid on 31 July 2027: Q3 takes the 100 back, in box 9's adjustment column.
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2027-07-01"), None).await;
+    assert_eq!(vat_box(&q3, "9").2, "-100", "{}", q3["vat"]["input_vat"]);
+    assert_eq!(
+        (vat_box(&q3, "10").2, vat_box(&q3, "11").2),
+        (String::new(), "-100".into()),
+        "box 10 has no adjustment"
+    );
+    assert_eq!((n(&q3["vat"]["input_vat"]["box9"]), n(&q3["vat"]["input_vat"]["box10"])), ("0".into(), "-100".into()));
+    assert_eq!(vat_box(&q3, "13").1, "-100");
+    assert_eq!(q3["vat_accounts"]["ok"], true, "{}", q3["vat_accounts"]);
 }
 
 /// B041: a supply dated from 1 January 2027 whose VAT-exclusive value paid, or to be paid, in cash is above AED

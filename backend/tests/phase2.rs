@@ -181,13 +181,15 @@ async fn expenses_filings_email_and_ai() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "output adjustments can only reduce tax");
     let (status, err) = ceo.call("PUT", &fpath, Some(json!({ "adjustments": { "8": "0.00", "11": "0.00" } }))).await;
     assert_eq!((status, err["fields"]["adjustments.8"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
-    // An input-tax adjustment may be positive; the form sends every adjustable box, even on a notes-only save.
+    // An input-tax adjustment may be positive, in box 9's column, the only input one (EmaraTax has none in box 10); the
+    // form sends every adjustable box, even on a notes-only save (box 10's as zero from a form loaded before).
     let adjustable = ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "7", "9", "10"];
     let mut adj: serde_json::Map<String, Value> = adjustable.iter().map(|b| (b.to_string(), json!("0.00"))).collect();
-    adj["10"] = json!("25.00");
+    adj["9"] = json!("25.00");
     adj["7"] = json!("12.00");
     let f = ceo.ok("PUT", &fpath, Some(json!({ "adjustments": adj, "notes": "Late reverse-charge claim" }))).await;
     assert_eq!(find_box(&f, "13")["vat"], "418.63");
+    assert_eq!((&find_box(&f, "9")["adjustment"], &find_box(&f, "10")["adjustment"]), (&json!("25.00"), &Value::Null));
     // Box 7 has no adjustment column on the form: its adjustment is its VAT, counted once in box 8.
     assert_eq!((find_box(&f, "7")["vat"].as_str(), &find_box(&f, "7")["adjustment"]), (Some("12.00"), &Value::Null));
     assert_eq!(find_box(&f, "12")["vat"], "1045.63");
