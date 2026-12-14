@@ -1112,6 +1112,8 @@ async fn notifications(
         body["einvoices"] = if sales { crate::einvoices::bell(&st, &ctx).await? } else { json!(null) };
         // Employee documents expiring and uploads to approve (owners and admins with People: people.rs).
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
+        // Cheques to deposit or fund this week, stale and bounced ones (cheques.rs).
+        body["cheques"] = crate::cheques::bell(&st, &ctx).await?;
         // Documents requested from this member, and their own requests and signatures (files/links.rs).
         let files = crate::files::links::notices(&st, &ctx).await?;
         match body["notices"].as_array_mut() {

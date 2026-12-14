@@ -66,6 +66,14 @@
 		get<Supplier[]>(`/api/companies/${cid}/suppliers`).then((l) => (profiles = l.filter((s) => s.id)), () => {});
 	}
 
+	async function purchaseVoucher(e: Expense) {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/expenses/${e.id}/voucher`), 'payment-voucher.pdf');
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
 	function relinked(e: Expense) {
 		const list = items ?? [];
 		const i = list.findIndex((x) => x.id === e.id);
@@ -257,6 +265,12 @@
 		/>
 		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
 			<BillPayments {cid} expense={editing} others={items ?? []} onchange={relinked} />
+		{:else if editing?.id && !correcting && !editing.approval && !editing.reversal && editing.payment_method !== 'employee'}
+			<!-- A purchase paid when bought: its payment voucher (docs/SALES.md "Vouchers"). -->
+			<div class="card row between wrap">
+				<span class="small muted">{t('vch.purchase_hint')}</span>
+				<button class="btn sm" type="button" onclick={() => purchaseVoucher(editing!)}><Icon name="receipt" size={16} />{t('vch.payment')}</button>
+			</div>
 		{/if}
 		{#if editing && !correcting && !editing.reversal}<SupplyCheck {cid} expense={editing} />{/if}
 		{#if editing && payee && !payee.linked && payee.fits.length}

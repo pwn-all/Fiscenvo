@@ -315,6 +315,13 @@ pub struct BatchData {
     pub remitted_at: Option<String>,
     /// AED per unit of the batch currency when it was made (the approval threshold is in AED).
     pub rate: Decimal,
+    /// `cheque`: paid by cheques, one per supplier, issued when the batch is marked sent (`cheques.rs`); empty: a
+    /// transfer file.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// The cheques a batch paid by cheque issued.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cheques: Vec<Uuid>,
 }
 
 impl Item {
@@ -426,6 +433,9 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                     applied_with: Some(*credit),
                     by: Some(b.id),
                     rate: None,
+                    cheque: None,
+                    cleared: None,
+                    voucher: None,
                 };
                 let other = expenses::BillPayment { applied_with: Some(bill), ..applied.clone() };
                 // The credit note first: at another exchange rate its rate goes on the bill's entry, and the bill books
@@ -614,7 +624,12 @@ fn can_approve(ctx: &CompanyCtx, b: &Batch) -> bool {
 }
 
 fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Value {
-    let suppliers: HashSet<&str> = b.data.items.iter().map(|i| i.iban.as_str()).collect();
+    let suppliers: HashSet<String> = b
+        .data
+        .items
+        .iter()
+        .map(|i| if b.data.method.is_empty() { i.iban.clone() } else { format!("{:?}", i.supplier_id) })
+        .collect();
     json!({
         "id": b.id, "number": b.number, "status": b.status, "account_id": b.account_id,
         "account_name": accounts.get(&b.account_id), "currency": b.data.currency, "total": b.data.total(),
@@ -624,6 +639,7 @@ fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Val
         "approved_by_name": b.data.approved_by_name, "approved_at": b.data.approved_at, "sent_at": b.data.sent_at,
         "remitted_at": b.data.remitted_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
         "can_approve": b.status == "pending" && can_approve(ctx, b),
+        "method": if b.data.method.is_empty() { "transfer" } else { b.data.method.as_str() }, "cheques": b.data.cheques,
     })
 }
 
@@ -697,7 +713,8 @@ pub async fn payable_batches(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<C
     Ok(load_batches(st, ctx)
         .await?
         .into_iter()
-        .filter(|b| matches!(b.status.as_str(), "approved" | "sent"))
+        // A batch paid by cheque leaves the bank cheque by cheque (`cheques.rs`), never as one debit.
+        .filter(|b| matches!(b.status.as_str(), "approved" | "sent") && b.data.method.is_empty())
         .map(|b| Candidate {
             id: b.id,
             total: b.data.total(),
@@ -938,6 +955,8 @@ async fn due_bills(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<
             o["iban"] = json!(p.and_then(|p| p.data.iban.clone()));
             o["ready"] =
                 json!(b.state == "unpaid" && p.is_some_and(|p| p.data.iban.is_some()) && b.amount > Decimal::ZERO);
+            // Paid by cheque the supplier needs no bank details, only its profile (the payee).
+            o["cheque_ready"] = json!(b.state == "unpaid" && p.is_some() && b.amount > Decimal::ZERO);
             o
         })
         .collect();
@@ -953,6 +972,8 @@ pub struct CreateIn {
     pub execution_date: Option<String>,
     pub expense_ids: Vec<Uuid>,
     pub note: Option<String>,
+    /// `transfer` (default: a bank file) or `cheque` (a cheque per supplier, no IBAN needed).
+    pub method: Option<String>,
 }
 
 pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> AppResult<Batch> {
@@ -976,7 +997,15 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         return Err(e.finish().expect_err("an error was added"));
     };
     let a = crate::bank::payer(st, ctx, account_id).await?;
-    if a.iban.is_none() {
+    let by_cheque = match req.method.as_deref() {
+        None | Some("transfer") => false,
+        Some("cheque") => true,
+        Some(_) => {
+            e.add("method", "invalid");
+            false
+        }
+    };
+    if a.iban.is_none() && !by_cheque {
         e.add("account_id", "no_iban"); // the debtor account of the file
     }
     let rows: HashMap<Uuid, BillRow> = linked_bills(st, ctx).await?.into_iter().map(|b| (b.e.id, b)).collect();
@@ -997,8 +1026,9 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         let code = match (b.state, p.and_then(|p| p.data.iban.clone())) {
             ("unpaid", _) if b.e.data.currency != a.currency => Some("currency"),
             ("unpaid", _) if b.amount <= Decimal::ZERO => Some("not_payable"),
-            ("unpaid", None) => Some("no_iban"),
-            ("unpaid", Some(_)) => None,
+            ("unpaid", None) if !by_cheque => Some("no_iban"),
+            ("unpaid", _) if by_cheque && p.is_none() => Some("no_supplier"),
+            ("unpaid", _) => None,
             ("scheduled" | "in_progress", _) => Some("in_batch"),
             _ => Some("not_payable"),
         };
@@ -1007,10 +1037,12 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
             continue;
         }
         let p = p.expect("checked above");
-        let iban = p.data.iban.clone().expect("checked above");
+        let iban = p.data.iban.clone().unwrap_or_default();
         booked_aed += round2(b.amount * b.e.data.fx());
         let next = transfer_of.len() + 1;
-        let t = *transfer_of.entry(iban.clone()).or_insert(next);
+        // A cheque per supplier; a transfer per supplier account.
+        let key = if by_cheque { p.id.to_string() } else { iban.clone() };
+        let t = *transfer_of.entry(key).or_insert(next);
         items.push(Item {
             expense_id: *id,
             supplier_id: Some(p.id),
@@ -1034,7 +1066,9 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     for i in &items {
         *left.entry(i.supplier_id.expect("a profile")).or_default() += i.amount;
     }
-    for (c, p) in open_credits(st, ctx, &profiles).await? {
+    // shortcut: a batch paid by cheque leaves supplier credit notes out (apply them on the bills by hand); set them off
+    // as for transfers if cheque batches with credit notes show up.
+    for (c, p) in open_credits(st, ctx, &profiles).await?.into_iter().filter(|_| !by_cheque) {
         let open = payable(&c);
         let fits =
             |rest: &&mut Decimal| c.data.currency == a.currency && open > Decimal::ZERO && **rest > Decimal::ZERO;
@@ -1059,6 +1093,7 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         note,
         created_by_name: ctx.auth.name.clone(),
         rate: a.rate,
+        method: if by_cheque { "cheque".into() } else { String::new() },
         ..Default::default()
     };
     let aed = data.total_aed().max(booked_aed);
@@ -1180,10 +1215,10 @@ async fn unchanged(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> 
                 || (d.supplier_id.is_none()
                     && suppliers::payee(&profiles, d.supplier_trn.as_deref(), &d.supplier_name).map(|p| p.id)
                         != i.supplier_id)
-                || profiles
-                    .iter()
-                    .find(|p| Some(p.id) == i.supplier_id)
-                    .is_none_or(|p| p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
+                || profiles.iter().find(|p| Some(p.id) == i.supplier_id).is_none_or(|p| {
+                    // A cheque names its payee, not an account.
+                    b.data.method.is_empty() && (p.data.iban.as_ref() != Some(&i.iban) || p.data.bic != i.bic)
+                })
         })
     });
     if stale {
@@ -1210,6 +1245,9 @@ async fn file(
     let b = load_batch(&st, &ctx, id).await?;
     if !matches!(b.status.as_str(), "approved" | "sent" | "paid") {
         return Err(AppError::conflict("batch_status", "The batch needs its approval before the bank file"));
+    }
+    if !b.data.method.is_empty() {
+        return Err(AppError::conflict("cheque_batch", "This batch pays by cheque: print its cheques instead"));
     }
     if b.status == "approved" {
         unchanged(&st, &ctx, &b).await?;
@@ -1255,10 +1293,27 @@ async fn mark_sent(
     if b.status == "approved" {
         set_off(&st, &mut tx, &ctx, &b).await?;
     }
-    transition_tx(&mut tx, &ctx, &mut b, &["approved"], "sent").await?;
+    // Paid by cheque: a cheque per supplier for its bills, issued now; the bills are paid by them (B088).
+    let to = if b.data.method == "cheque" && b.status == "approved" {
+        let payees: Vec<crate::cheques::Payee> = transfers(&b.data.items)
+            .iter()
+            .map(|t| {
+                let first = t.items[0];
+                let bills = t.items.iter().map(|i| (i.expense_id, i.amount)).collect();
+                (first.supplier_id, first.supplier_name.clone(), bills)
+            })
+            .collect();
+        let day = invoices::today().max(v::parse_date(&b.data.execution_date).unwrap_or(Date::MIN));
+        b.data.cheques =
+            crate::cheques::issue_for_batch(&st, &mut tx, &ctx, b.account_id, day, Some(b.id), payees).await?;
+        "paid"
+    } else {
+        "sent"
+    };
+    transition_tx(&mut tx, &ctx, &mut b, &["approved"], to).await?;
     tx.commit().await?;
-    b.status = "sent".into();
-    ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id })).await;
+    b.status = to.into();
+    ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id, "cheques": b.data.cheques.len() })).await;
     if !covered(&b.data.items).is_empty() {
         // Covered transfers alone leave nothing for a bank line: the batch is paid now.
         settle_batches(&st, &ctx, &HashSet::from([id])).await?;
@@ -1509,7 +1564,8 @@ pub const TOOLS: &[Tool] = &[
         schema: || {
             obj(
                 json!({ "account_id": { "type": "string" }, "expense_ids": { "type": "array", "items": { "type": "string" } },
-                        "execution_date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "note": { "type": "string" } }),
+                        "execution_date": { "type": "string", "description": "YYYY-MM-DD, default today" }, "note": { "type": "string" },
+                        "method": { "type": "string", "enum": ["transfer", "cheque"], "description": "cheque: one cheque per supplier, issued when the batch is marked sent" } }),
                 &["account_id", "expense_ids"],
             )
         },
@@ -1552,6 +1608,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     execution_date: s("execution_date"),
                     expense_ids: ids,
                     note: s("note"),
+                    method: s("method"),
                 };
                 let b = create_batch(st, ctx, req).await?;
                 let summary_text = format!(

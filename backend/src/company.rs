@@ -416,6 +416,9 @@ pub struct CompanyProfile {
     /// e-invoicing guidelines §12.2(15)); otherwise only a line of a single batch carries one. Frozen with the seller.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub einvoice_batch_lines: bool,
+    /// Print the total in words (English and Arabic) on invoices, credit and debit notes, quotes and orders (B086).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub amount_in_words: bool,
 }
 
 impl Default for CompanyProfile {
@@ -453,6 +456,7 @@ impl Default for CompanyProfile {
             vat_group: false,
             designated_zone: None,
             einvoice_batch_lines: false,
+            amount_in_words: false,
         }
     }
 }

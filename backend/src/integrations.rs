@@ -389,6 +389,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "bad-debt-notice",
     // Closing the books from the period-close checklist: what `ledger/settings` does with a PUT.
     "close",
+    // A cheque printed on its leaf is a payment instrument.
+    "print",
 ];
 
 fn insufficient(scope: Scope) -> AppError {

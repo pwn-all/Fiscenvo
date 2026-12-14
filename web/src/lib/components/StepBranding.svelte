@@ -54,6 +54,8 @@
 		<input type="checkbox" bind:checked={profile.einvoice_batch_lines} aria-describedby="co-batch-hint" />
 		<span class="stack tight"><span>{t('ei.batch_lines')}</span><span id="co-batch-hint" class="small muted">{t('ei.batch_lines_hint')}</span></span>
 	</label>
+	<label class="row small"><input type="checkbox" bind:checked={profile.amount_in_words} />{t('vch.amount_in_words')}</label>
+	<p class="hint">{t('vch.amount_in_words_hint')}</p>
 </div>
 
 <style>

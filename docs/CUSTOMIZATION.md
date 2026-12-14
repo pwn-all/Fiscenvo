@@ -129,10 +129,12 @@ type RuleDef = {
   name: string;                     // 1–100 characters
   active: boolean;
   object: "customer" | "item" | "invoice" | "quote" | "sales_order" | "delivery_note" | "expense" | "purchase_order"
-        | "supplier" | "payment_batch" | "project" | "deal" | "employee" | "person" | "leave" | "timesheet" | "applicant" | "file";
+        | "supplier" | "payment_batch" | "project" | "deal" | "employee" | "person" | "leave" | "timesheet" | "applicant" | "file"
+        | "cheque";
   event: string;                    // below
   field?: string | null;            // field_changed: the custom field (none: any)
-  days?: number | null;             // overdue: 1–365 days past the due date; invoice_due: 0–14 days before the deadline
+  days?: number | null;             // overdue: 1–365 days past the due date; invoice_due: 0–14 days before the deadline;
+                                    // maturing: 0–90 days before the cheque's date
   weekday?: number | null;          // weekly: 1 Monday … 7 Sunday
   conditions: { field: string; op: "eq" | "ne" | "contains" | "gt" | "lt" | "empty" | "not_empty"; value?: string }[]; // all must hold, ≤ 10
   actions: Action[];                // 1–10, in order
@@ -163,11 +165,13 @@ type RuleDef = {
 | `requested`, `approved` | leave | an employee asked for leave; leave approved (a request, or leave a manager records) |
 | `approved` | timesheet | a month's timesheet approved |
 | `request_fulfilled` | file | the first file a document request received (once per request) |
+| `maturing` | cheque | a cheque received and held, or issued and not yet paid, `days` or fewer before the date written on it (or past it); once per cheque ([BANK.md](BANK.md#cheques)) |
+| `bounced` | cheque | a cheque recorded as bounced |
 | `daily`, `weekly` | all with custom fields | every record meeting the conditions, at most 50 a run: those the rule acted on least recently first, so beyond 50 each gets its turn on the following runs |
 
 Objects: `employee` is the payroll employee (payroll area, its record holds the pay), `person` the same
 employee as People shows it (people area, never the pay); a change in either queues both. `leave`,
-`timesheet`, `applicant` and `payment_batch` have no custom fields; their records read as stored (`status`,
+`timesheet`, `applicant`, `payment_batch` and `cheque` have no custom fields; their records read as stored (`status`,
 the leave's `kind` and dates, `employee_name` for leave and timesheets, the batch's `number`). A sales order
 reads as its page (`totals`, `delivered`, `invoiced`, `deadline`), a delivery note with `days_to_deadline`.
 

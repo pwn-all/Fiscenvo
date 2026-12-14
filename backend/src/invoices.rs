@@ -427,9 +427,17 @@ pub struct Payment {
     /// rate. `None`: the document's rate (AED documents, payments recorded before rates were kept).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
-    /// Money in hand (cash, a cheque in undeposited funds) a bank line deposited (B064).
+    /// Money in hand (cash, a cheque in undeposited funds) a bank line deposited (B064); a cheque of the register cleared
+    /// by a bank line, or by hand (`line` nil).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deposit: Option<Deposit>,
+    /// The cheque of the register (B085, `cheques.rs`) this payment is, or returns when negative (a bounce, a partial
+    /// payment or a return reverses it on its own day). Recorded and changed only by the register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheque: Option<Uuid>,
+    /// Its receipt voucher number (a refund's payment voucher number), given once when first printed (B087).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voucher: Option<String>,
 }
 
 /// Where money in hand was deposited: the bank line, its account's ledger code and its date.
@@ -987,7 +995,7 @@ impl Stored {
         if let Some((scheme, value)) = buyer.and_then(|c| pint_ae::buyer_endpoint(&self.doc, &c.data)) {
             obj.insert("buyer_endpoint".into(), json!(format!("{scheme}:{value}")));
         }
-        obj.insert("totals".into(), json!(totals));
+        obj.insert("totals".into(), crate::words::with_words(json!(totals), &self.doc.input.currency));
         // Where its e-invoice went (`live`, `test`, `sandbox`) and when the automation run acts on it next.
         if let Some(e) = obj.get_mut("einvoice").and_then(Value::as_object_mut) {
             e.insert("env".into(), json!(self.doc.einvoice.env()));
@@ -1111,6 +1119,21 @@ async fn fetch(st: &AppState, ctx: &CompanyCtx, id: Uuid, self_billed: bool) -> 
     decode(ctx, &r)
 }
 
+/// A sales document read inside `tx` under its row lock: a write in the same transaction (the cheque register's
+/// several steps on one invoice) sees the one before.
+pub(crate) async fn load_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
+    let r = sqlx::query(
+        "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE id = $1 \
+         AND company_id = $2 AND deleted_at IS NULL AND kind <> 'self_billed' FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
 // shortcut: list, dashboard and reports decrypt every document in memory; fine for SME volumes,
 // add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
 /// Every sales document (invoices and credit notes, not self-billed invoices: see [`load`]).
@@ -1208,9 +1231,18 @@ fn changed() -> AppError {
 /// The new `updated_at` is set on each document, so it can be saved again.
 pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, docs).await?;
+    tx.commit().await?;
+    touch_portals(st, ctx, docs).await;
+    Ok(())
+}
+
+/// `save_all` inside the caller's transaction (the cheque register writes a cheque and the documents it settles
+/// together); after committing, the caller refreshes the customers' portals (`touch_portals`).
+pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs: &mut [&mut Stored]) -> AppResult<()> {
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
-        crate::revisions::track(&mut tx, ctx, "invoices", s.id, &s.doc).await?;
+        crate::revisions::track(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
         // greatest(…): the revision always moves, even if the clock repeats a value. The e-invoice status and its
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
@@ -1229,10 +1261,13 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
     }
-    tx.commit().await?;
     for (s, t) in docs.iter_mut().zip(stamps) {
         s.updated_at = t;
     }
+    Ok(())
+}
+
+pub(crate) async fn touch_portals(st: &AppState, ctx: &CompanyCtx, docs: &[&mut Stored]) {
     // The customer portal shows issued documents: payments, applied credit and payment links change it.
     let mut customers: Vec<Uuid> = docs.iter().filter(|s| s.issued()).filter_map(|s| s.doc.input.customer_id).collect();
     customers.sort();
@@ -1240,7 +1275,6 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
     for c in customers {
         crate::portal::touch(st, ctx, Some(c)).await;
     }
-    Ok(())
 }
 
 /// The deadline of an e-invoice a live provider does not have yet (`invoices.einvoice_due`, which the bell counts).
@@ -2759,6 +2793,9 @@ async fn book_self_billed(
             applied_with: Some(credit.id),
             by: None,
             rate: None,
+            cheque: None,
+            cleared: None,
+            voucher: None,
         };
         let other = crate::expenses::BillPayment {
             method: "applied".into(),
@@ -3046,6 +3083,8 @@ pub async fn record_payment_replacing(
         account: req.account,
         rate: rate.filter(|r| *r != s.doc.fx() || req.reconciled),
         deposit: None,
+        cheque: None,
+        voucher: None,
     });
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
@@ -3169,6 +3208,8 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         account: None,
         rate: (inv_rate != cn_rate).then_some(rate),
         deposit: None,
+        cheque: None,
+        voucher: None,
     };
     let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
     inv.doc.payments.push(for_inv);
@@ -3205,6 +3246,10 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
             "online_payment",
             "This was recorded from the payment provider; refund it through the provider instead",
         ));
+    }
+    // The cheque register recorded it: a bounce or a return there reverses it, keeping the cheque's history.
+    if payment.cheque.is_some() {
+        return Err(AppError::conflict("cheque_payment", "A cheque of the register is this payment: change it there"));
     }
     // Deposited by a bank line: the line's undo takes the deposit back first.
     if payment.deposit.is_some() {

@@ -100,6 +100,8 @@
 	const icon = (kind: BankLink['kind'] | 'payout' | 'batch' | 'transfer' | 'facility') =>
 		kind === 'invoice' || kind === 'payment'
 			? 'file'
+			: kind === 'cheque'
+				? 'receipt'
 			: kind === 'claim' || kind.startsWith('payroll')
 				? 'wallet'
 				: kind === 'payout'
@@ -252,7 +254,7 @@
 			{#if tx.status === 'matched'}
 				<span class="label">{t('bank.matched_to')}</span>
 				{#each tx.links as l (l.kind + l.id + (l.payment_id ?? ''))}
-					<a class="row" href={l.kind === 'invoice' || l.kind === 'payment' ? `/c/${cid}/invoices/${l.id}` : `/c/${cid}/${l.kind === 'claim' ? 'claims' : 'expenses'}?open=${l.id}`}>
+					<a class="row" href={l.kind === 'invoice' || l.kind === 'payment' ? `/c/${cid}/invoices/${l.id}` : l.kind === 'cheque' ? `/c/${cid}/bank?view=cheques&cheque=${l.id}` : `/c/${cid}/${l.kind === 'claim' ? 'claims' : 'expenses'}?open=${l.id}`}>
 						<Icon name={icon(l.kind)} size={16} />{tc('bank.kind', l.kind)} {l.label}
 					</a>
 				{/each}

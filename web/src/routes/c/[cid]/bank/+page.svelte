@@ -25,8 +25,11 @@
 	import BankEntry from '#lib/components/BankEntry.svelte';
 	import CashCount from '#lib/components/CashCount.svelte';
 	import BankStatement from '#lib/components/BankStatement.svelte';
+	import Cheques from '#lib/components/Cheques.svelte';
 
 	const cid = $derived(page.params.cid!);
+	// Statement lines, or the cheque register (docs/BANK.md "Cheques"): `?view=cheques&cheque=<id>` opens one.
+	let view = $state<'lines' | 'cheques'>(page.url.searchParams.get('view') === 'cheques' ? 'cheques' : 'lines');
 	const api = $derived(`/api/companies/${cid}/bank`);
 	let overview = $state<BankOverview | null>(null);
 	let txs = $state<BankTx[] | null>(null);
@@ -318,7 +321,14 @@
 
 	{#if overview}<BankFeeds {cid} onsynced={() => (loadOverview(), loadTxs())} />{/if}
 
-	{#if error}
+	<div class="tabs views" role="tablist" aria-label={t('bank.title')}>
+		<button role="tab" aria-selected={view === 'lines'} onclick={() => (view = 'lines')}>{t('chq.view_lines')}</button>
+		<button role="tab" aria-selected={view === 'cheques'} onclick={() => (view = 'cheques')}>{t('chq.view_cheques')}</button>
+	</div>
+
+	{#if view === 'cheques'}
+		<Cheques {cid} accounts={overview?.accounts ?? []} open={page.url.searchParams.get('cheque')} />
+	{:else if error}
 		<div class="alert danger" role="alert">{error}</div>
 	{:else if !overview}
 		<div class="grid c3">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 140px"></div>{/each}</div>

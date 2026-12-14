@@ -60,6 +60,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("bank_rules", "bank"),
     ("bank_reconciliations", "bank"),
     ("bank_facilities", "bank"),
+    ("cheque_books", "bank"),
+    ("cheques", "bank"),
     ("items", "items"),
     ("stock_locations", "items"),
     ("stock_movements", "items"),
@@ -233,6 +235,8 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "rc_declarations",
     "defer_unverified_vat",
     "defer_unverified_vat_since",
+    "receipt_voucher_seq",
+    "payment_voucher_seq",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";

@@ -253,6 +253,16 @@ pub struct BillPayment {
     /// exchange difference (`ledger::bill_payments_aed`). `None`: the bill's rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Decimal>,
+    /// The cheque of the register (B085, `cheques.rs`) this payment is, or returns when negative. Its money leaves the
+    /// bank when the bank pays the cheque (`cleared`); recorded and changed only by the register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheque: Option<Uuid>,
+    /// When and from which bank account the bank paid the cheque: by a statement line, or marked by hand (`line` nil).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<crate::invoices::Deposit>,
+    /// Its payment voucher number, given once when first printed (B087).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voucher: Option<String>,
 }
 
 impl Default for BillPayment {
@@ -267,12 +277,16 @@ impl Default for BillPayment {
             applied_with: None,
             by: None,
             rate: None,
+            cheque: None,
+            cleared: None,
+            voucher: None,
         }
     }
 }
 
 impl BillPayment {
-    /// The ledger account it moves money from, `None` for credit applied (it moves none).
+    /// The ledger account it moves money from, `None` for credit applied (it moves none): a cheque of the register
+    /// first leaves the issued cheques' account (2060, its company code stored with it).
     pub fn ledger_account(&self) -> Option<&str> {
         match self.method.as_str() {
             "set_off" | "credit_note" | "applied" => None,
@@ -280,10 +294,22 @@ impl BillPayment {
             // The bank paid the supplier with a loan (a trust receipt, `facilities.rs`): owed to the bank instead.
             "loan" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::BORROWINGS)),
             _ => Some(match self.account.as_deref() {
+                Some(c) if crate::ledger::issued_cheque(c) && self.cheque.is_some() => c,
                 Some(c) if crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH => c,
                 _ if self.method == "cash" => crate::ledger::acct::CASH,
                 _ => crate::ledger::acct::BANK,
             }),
+        }
+    }
+
+    /// The day its money left the company, for what follows payment (the cash basis, the six-month rule of Executive
+    /// Regulation Art. 54(2)): a cheque of the register when the bank paid it (a cheque is paid on presentment, not
+    /// when handed over: Decree-Law 50/2022 Art. 648), never once returned; any other payment, its date.
+    pub fn money_day(&self) -> Option<Date> {
+        match self.cheque {
+            Some(_) if self.amount <= Decimal::ZERO => None,
+            Some(_) => v::parse_date(&self.cleared.as_ref()?.date),
+            None => v::parse_date(&self.date),
         }
     }
 
@@ -452,6 +478,10 @@ pub struct ExpenseData {
     /// The supplier's bad-debt notice (set by the server only, `record_notice`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bad_debt_notice: Option<BadDebtNotice>,
+    /// The payment voucher of a purchase paid when bought (a bill's are on its payments), given once when first
+    /// printed (B087, `vouchers.rs`); set by the server only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voucher: Option<String>,
     /// A line as `parts` splits a document: the document's cash limit is in its recoverable share already.
     #[serde(skip)]
     pub(crate) part: bool,
@@ -514,6 +544,7 @@ impl Default for ExpenseData {
             intended_payment_method: None,
             paid_in_cash: false,
             bad_debt_notice: None,
+            voucher: None,
             part: false,
         }
     }
@@ -1308,7 +1339,8 @@ impl StoredExpense {
         if (v9.is_zero() && v10.is_zero()) || payable <= Decimal::ZERO {
             return Vec::new();
         }
-        let dated = |p: &BillPayment| v::parse_date(&p.date);
+        // A cheque counts when the bank pays it; returned, neither it nor its return does.
+        let dated = |p: &BillPayment| p.money_day();
         let unpaid = |t: Date| {
             let paid: Decimal = d.paid().iter().filter(|p| dated(p).is_some_and(|x| x <= t)).map(|p| p.amount).sum();
             (payable - paid).max(Decimal::ZERO)
@@ -1713,8 +1745,8 @@ pub(crate) async fn insert_row(
         data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
     }
     data.plan_as_bill(crate::invoices::today());
-    // Recorded afterwards only (`change_payments`, `record_notice`), never taken from a body.
-    (data.payments, data.bad_debt_notice) = (Some(Vec::new()), None);
+    // Recorded afterwards only (`change_payments`, `record_notice`, `vouchers.rs`), never taken from a body.
+    (data.payments, data.bad_debt_notice, data.voucher) = (Some(Vec::new()), None, None);
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let r = sqlx::query(
@@ -1860,8 +1892,9 @@ pub async fn update(
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
     // Its checks are recorded on their own (`verification`); its supplier's address is copied again only for another
-    // supplier, or another office named (an edit that names none keeps it).
+    // supplier, or another office named (an edit that names none keeps it). Its voucher number stays.
     data.supply_check = e.data.supply_check.clone();
+    data.voucher = e.data.voucher.clone();
     let office = |d: &ExpenseData| d.supplier_office.as_ref().map(|o| v::fold(&o.label)).unwrap_or_default();
     if !same_supplier {
         let all = crate::suppliers::load_all(&st, &ctx).await?;
@@ -2115,7 +2148,7 @@ pub(crate) async fn change_payments(
 }
 
 /// `change_payments` for anything of a bill's settlement: `f` edits its data (payments, a supplier's notice).
-async fn change_settlement(
+pub(crate) async fn change_settlement(
     st: &AppState,
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -2158,7 +2191,7 @@ fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
 }
 
 /// `409` unless `e` is a bill in the books that a payment can settle.
-fn ensure_payable(e: &StoredExpense) -> AppResult<()> {
+pub(crate) fn ensure_payable(e: &StoredExpense) -> AppResult<()> {
     if !e.booked() {
         return Err(AppError::conflict("not_posted", "This purchase is not in the books"));
     }
@@ -2175,7 +2208,7 @@ pub(crate) async fn in_open_batch(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid])
     Ok(ids.iter().any(|id| items.get(id).is_some_and(|i| i.status != "paid")))
 }
 
-async fn ensure_not_batched(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+pub(crate) async fn ensure_not_batched(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
     if in_open_batch(st, ctx, ids).await? {
         return Err(AppError::conflict(
             "in_payment_batch",
@@ -2279,6 +2312,12 @@ async fn delete_payment(
     lock_rows(&mut tx, &ctx, &[Some(id), other].into_iter().flatten().collect::<Vec<_>>()).await?;
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
         let p = list.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
+        if p.cheque.is_some() {
+            return Err(AppError::conflict(
+                "cheque_payment",
+                "A cheque of the register is this payment: change it there",
+            ));
+        }
         if p.by.is_some() {
             return Err(AppError::conflict(
                 "payment_linked",
@@ -2380,6 +2419,9 @@ async fn apply_credit(
         // At another exchange rate the bill keeps the credit's: the difference is booked on the bill (B063,
         // `ledger::applied_bill_fx`); an advance leaves its account at its own rate.
         rate: (c.fx() != b.fx()).then(|| c.fx()),
+        cheque: None,
+        cleared: None,
+        voucher: None,
     };
     let on_credit = BillPayment {
         method: "applied".into(),

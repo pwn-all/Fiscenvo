@@ -781,6 +781,43 @@ earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as tha
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
 transfer when it arrives in your bank.
 
+**Receipt vouchers.** The receipt icon next to a payment downloads its receipt voucher (RV) in English and Arabic:
+who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
+number (RV-00001, RV-00002…) the first time it is printed and keeps it; a credit note's refund gives a payment voucher
+(PV). A bill's payment or a purchase paid when bought gives a payment voucher from the purchase. One bank line or one
+cheque that paid several invoices is one receipt. The customer portal lists the receipts issued.
+
+**Total in words.** Under **Settings → Company**, tick **Print the total in words** to print each invoice's, credit
+note's, quote's and order's total in English and Arabic below its totals ("… Dirhams and … Fils Only", «فقط … لا
+غير»).
+
+### 4.6.1 Cheques and post-dated cheques
+
+**Bank → Cheques** keeps every cheque received and issued, post-dated ones included.
+
+1. Choose **Cheques received** or **Cheques issued**, then **Record a cheque**. Enter the number, the bank, who signed
+   it (or who it pays), the amount, the day you received or handed it over and the **date written on it**.
+2. Tick the invoices (or bills) it pays and how much of each. The invoice is settled at once; the money reaches the bank
+   only when the cheque clears. For rent or instalments, tick **Several cheques**: give the first number, the first date
+   and every how many months they fall; each cheque settles its share of the invoice.
+3. A **security cheque** (a guarantee) settles and posts nothing; **Return** it at the end.
+4. On or after its date, **Deposit** it. When the bank statement shows it, the reconciliation suggests the cheque by
+   its number (a deposit with the number and exact amount is matched on import by itself). Without bank statements,
+   **Mark as cleared**.
+5. If it bounces (also after you marked it cleared by hand), choose **Bounced** with the bank's reason: the invoice is
+   owed again from that day, the cheque keeps its history, and **Replace** records the new cheque. If the bank paid
+   only part (the account held less), choose **Partly paid**.
+
+The bell reminds you of cheques to deposit or to fund within a week, stale cheques (more than six months after their
+date: they can no longer be presented) and bounced ones. The summary shows what is held per bank and what falls due by
+month.
+
+**Printing cheques.** Add the account's **Cheque book** (first and last leaf numbers). Print a **calibration page** on
+plain paper, hold it against a leaf and move each field by the millimetres it is off. An issued cheque recorded from
+the book takes the next leaf; **Print** puts the date in its boxes, the payee, the amount in words (English or
+Arabic) and figures, crossed "A/C Payee Only". Printing again asks for a reason. Void a spoilt leaf with its reason.
+A **supplier payment batch** can pay by cheque: one cheque per supplier, issued when you mark the batch sent.
+
 ### 4.7 Recurring invoices
 
 1. Open **Sales → Recurring** and create a schedule from an invoice template.

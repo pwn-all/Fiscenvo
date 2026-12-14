@@ -85,6 +85,38 @@ A4, English and Arabic labels like the printed view) and is never stored. A debi
 *Tax Invoice · Debit Note* with the invoice it raises ([E-INVOICING.md](E-INVOICING.md#debit-notes)). The font is IBM Plex Sans
 Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
 
+## Amount in words
+
+With **Print the total in words** (Settings → Company → branding, `CompanyProfile.amount_in_words`) tax invoices,
+credit and debit notes, quotes and sales orders print their total in words below the totals, in English and Arabic, on
+the PDF and the printed view alike (`words.rs`; the documents' JSON carries `totals.words: { en, ar }` either way). The
+e-invoice XML is unchanged. English uses thousands, millions and billions with the British "and", closed by "Only": "One
+Million Two Hundred and Thirty-Four Thousand Five Hundred and Sixty-Seven Dirhams and Eighty-Nine Fils Only". Arabic
+is framed «فقط … لا غير» and counts its noun as Arabic does: «درهم واحد», «درهمان», «ثلاثة دراهم», «أحد عشر درهماً»,
+«مائة درهم», «ألفا درهم». AED reads dirhams and fils; USD, EUR, GBP, SAR, QAR, OMR, KWD, BHD (a thousand fils) and INR
+their own units; any other currency keeps its code and prints its minor part as a fraction of 100. Vouchers and
+cheques always print the amount in words.
+
+## Vouchers
+
+A **receipt voucher** (RV, money received) or **payment voucher** (PV, money paid) is a printable proof of one
+payment, in English and Arabic: the company, its number and date, who paid or was paid (with the TRN), the amount in
+figures and in words, how (cash, cheque with its number, bank and date from the cheque register, transfer with its
+reference, card), each document it settles with what it paid of it and what is left after it, and lines to sign. It
+posts nothing.
+
+- **Which.** An invoice's payment gives an RV, a credit note's refund a PV (`GET /invoices/:id/payments/:pid/voucher`);
+  a bill's payment (`?payment_id`, default its latest) or a purchase paid when bought gives a PV, a supplier's refund on
+  its credit note an RV (`GET /expenses/:id/voucher`). Applied credit is no voucher (no money moves).
+- **One receipt for one payment.** A bank line matched to several invoices, or one cheque settling several, is one
+  voucher listing them all, its number on each payment (a cheque presented again after a bounce pays anew: another
+  receipt).
+- **Numbering.** `RV-00001` and `PV-00001` series, given once when the voucher is first printed (by anyone who sees the
+  payment, viewers included), in the transaction that stores it on the payment: printing again keeps it, and a
+  payment deleted later keeps its number unused, never handed out again. Audited `voucher.numbered`.
+- **JSON.** `?format=json` gives what the PDF prints.
+- **Portal.** The customer portal lists the receipt vouchers issued for the customer's payments, with their PDFs.
+
 ## Recurring invoices
 
 ```ts

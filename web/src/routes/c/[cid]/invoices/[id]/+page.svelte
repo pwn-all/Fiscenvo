@@ -336,6 +336,17 @@
 		if (ok) applyOpen = false;
 	}
 
+	/** The receipt voucher of a payment (a refund's payment voucher), numbered the first time (docs/SALES.md "Vouchers"). */
+	async function voucher(p: Payment) {
+		try {
+			const blob = await getBlob(`${base}/payments/${p.id}/voucher`);
+			downloadBlob(blob, `${p.voucher ?? (credit ? 'payment-voucher' : 'receipt-voucher')}.pdf`);
+			if (!p.voucher) inv = await get<Invoice>(base);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
 	async function removePayment(pid: string) {
 		const ok = await ask({ title: t('pay.remove'), confirm: t('common.delete'), danger: true });
 		if (ok) await act('pay', () => del<Invoice>(`${base}/payments/${pid}`), t('pay.removed'));
@@ -835,16 +846,22 @@
 													{#if p.applied_with}
 														{t('cr.applied_entry')} · <a href="/c/{cid}/invoices/{p.applied_with}" class="mono">{p.reference ?? ''}</a>
 													{:else}
-														{credit ? `${t('cr.refund_entry')} · ` : ''}{tc('pm', p.method)}{p.reference ? ` · ${p.reference}` : ''}
+														{credit ? `${t('cr.refund_entry')} · ` : ''}{p.cheque ? '' : tc('pm', p.method)}{p.reference ? `${p.cheque ? '' : ' · '}${p.reference}` : ''}{#if p.voucher}{' · '}<span class="mono">{p.voucher}</span>{/if}
 													{/if}
+													{#if p.cheque}{' · '}<a href="/c/{cid}/bank?view=cheques&cheque={p.cheque}">{Number(p.amount) < 0 ? t('chq.returned_entry') : t('chq.in_register')}</a>{/if}
 												</span>
 											</span>
+											{#if !p.applied_with && Number(p.amount) > 0}
+												<button class="btn ghost icon sm" aria-label={credit ? t('vch.payment') : t('vch.receipt')} title={credit ? t('vch.payment') : t('vch.receipt')} onclick={() => voucher(p)}>
+													<Icon name="receipt" size={16} />
+												</button>
+											{/if}
 											{#if canWrite() && !credit && !p.applied_with}
 												<a class="btn ghost icon sm" href="/c/{cid}/justify?invoice={inv.id}&payment={p.id}" aria-label={t('crm.justify')} title={t('crm.justify')}>
 													<Icon name="file" size={16} />
 												</a>
 											{/if}
-											{#if canWrite() && !p.online}
+											{#if canWrite() && !p.online && !p.cheque}
 												<button class="btn ghost icon sm" aria-label={t('pay.remove')} onclick={() => removePayment(p.id)} disabled={!!busy}>
 													<Icon name="trash" size={16} />
 												</button>

@@ -2,6 +2,8 @@
 //! payment reminders. `DATABASE_URL_TEST=postgres://… cargo test --test sales` (skipped when unset).
 
 mod common;
+#[path = "scenarios/support.rs"]
+mod support;
 
 use std::sync::{Arc, Mutex};
 
@@ -1224,4 +1226,118 @@ async fn opening_items_at_cutover() {
     let (status, err) =
         ceo.call("POST", &format!("{base}/opening-items/preview"), Some(body("bills", &bills, &cut))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("documents_before_cutover")));
+}
+
+/// Receipt and payment vouchers (B087, docs/SALES.md "Vouchers"): numbered once when first printed, in gapless RV and PV
+/// series; one bank line or cheque that paid two invoices is one receipt; the balance left on each document; cheque
+/// details; a credit note's refund and a bill's payment are payment vouchers; viewers download, other companies do not.
+#[tokio::test]
+async fn receipt_and_payment_vouchers() {
+    use support::{Co, d, dec, id, profile};
+    let Some(mut co) =
+        Co::start("Mona Haddad", profile("Voucher Trading LLC", "شركة القسائم للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = id(&co.owner.post(&p("customers"), customer).await);
+    let mut invoices = Vec::new();
+    for price in ["1000", "2000"] {
+        let body = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-01", "currency": "AED", "payment_means": "30",
+                           "transaction_flags": "00000000", "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1",
+                           "unit_code": "C62", "unit_price": price, "tax_category": "S", "hs_code": "940360" }] });
+        let draft = id(&co.owner.post(&p("invoices"), body).await);
+        invoices.push(id(&co.owner.post(&p(&format!("invoices/{draft}/issue")), json!({})).await));
+    }
+    let u = &mut co.owner;
+    // A part payment of the first invoice: RV-00001, kept when printed again.
+    let paid = u
+        .post(
+            &p(&format!("invoices/{}/payments", invoices[0])),
+            json!({ "date": "2026-11-05", "amount": "400", "method": "10" }),
+        )
+        .await;
+    let first = paid["payments"][0]["id"].as_str().unwrap().to_string();
+    let voucher = |inv: &str, pid: &str| p(&format!("invoices/{inv}/payments/{pid}/voucher?format=json"));
+    let v = u.get(&voucher(&invoices[0], &first)).await;
+    assert_eq!((v["number"].as_str(), v["kind"].as_str()), (Some("RV-00001"), Some("receipt")));
+    assert_eq!((d(&v["amount"]), d(&v["documents"][0]["balance"])), (dec("400"), dec("650")), "1,050 less 400: {v}");
+    assert_eq!(v["method"][0], "Cash");
+    assert_eq!(u.get(&voucher(&invoices[0], &first)).await["number"], "RV-00001", "numbered once");
+    let (status, _) = u.b.call("GET", &p(&format!("invoices/{}/payments/{first}/voucher", invoices[0])), None).await;
+    assert_eq!(status, StatusCode::OK, "the PDF");
+    // A deleted payment's number is never given again.
+    let second = u
+        .post(
+            &p(&format!("invoices/{}/payments", invoices[0])),
+            json!({ "date": "2026-11-06", "amount": "50", "method": "10" }),
+        )
+        .await;
+    let second = second["payments"][1]["id"].as_str().unwrap().to_string();
+    assert_eq!(u.get(&voucher(&invoices[0], &second)).await["number"], "RV-00002");
+    u.ok("DELETE", &p(&format!("invoices/{}/payments/{second}", invoices[0])), None).await;
+    // One cheque for the rest of both invoices: one receipt, both documents, the cheque's details.
+    let cheque = json!({ "direction": "in", "number": "004711", "bank": "Emirates NBD", "contact_id": customer, "amount": "2700",
+                         "date": "2026-11-10", "cheque_date": "2026-12-10",
+                         "links": [{ "id": invoices[0], "amount": "600" }, { "id": invoices[1], "amount": "2100" }] });
+    u.post(&p("cheques"), cheque).await;
+    let inv = u.get(&p(&format!("invoices/{}", invoices[1]))).await;
+    let by_cheque = inv["payments"][0]["id"].as_str().unwrap().to_string();
+    let v = u.get(&voucher(&invoices[1], &by_cheque)).await;
+    assert_eq!((v["number"].as_str(), d(&v["amount"])), (Some("RV-00003"), dec("2700")), "{v}");
+    assert_eq!(v["documents"].as_array().unwrap().len(), 2, "{v}");
+    assert!(v["details"].to_string().contains("004711") && v["details"].to_string().contains("Emirates NBD"), "{v}");
+    assert_eq!(v["method"][0], "Cheque");
+    let other = u.get(&p(&format!("invoices/{}", invoices[0]))).await;
+    assert!(
+        other["payments"].as_array().unwrap().iter().any(|x| x["voucher"] == "RV-00003"),
+        "the same number on both: {other}"
+    );
+    // A credit note's refund is a payment voucher.
+    let mut draft = u.post(&p(&format!("invoices/{}/credit-note", invoices[1])), json!({})).await;
+    draft["lines"][0]["unit_price"] = json!("100");
+    draft["issue_date"] = json!("2026-11-20");
+    draft["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    let cn = id(&draft);
+    u.put(&p(&format!("invoices/{cn}")), draft).await;
+    u.post(&p(&format!("invoices/{cn}/issue")), json!({})).await;
+    let refund = u
+        .post(
+            &p(&format!("invoices/{cn}/payments")),
+            json!({ "date": "2026-11-20", "amount": "105", "method": "30", "reference": "TT-9" }),
+        )
+        .await;
+    let rid = refund["payments"][0]["id"].as_str().unwrap().to_string();
+    let v = u.get(&voucher(&cn, &rid)).await;
+    assert_eq!((v["number"].as_str(), v["kind"].as_str()), (Some("PV-00001"), Some("payment")), "{v}");
+    // A bill's payment: PV-00002.
+    let bill = json!({ "date": "2026-11-02", "supplier_name": "Gulf Supplies LLC", "description": "Stock", "category": "office",
+                       "currency": "AED", "net_amount": "500", "vat_amount": "25", "treatment": "standard", "due_date": "2026-12-02" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    u.post(
+        &p(&format!("expenses/{bill}/payments")),
+        json!({ "date": "2026-11-15", "amount": "525", "method": "cash" }),
+    )
+    .await;
+    let v = u.get(&p(&format!("expenses/{bill}/voucher?format=json"))).await;
+    assert_eq!((v["number"].as_str(), d(&v["documents"][0]["balance"])), (Some("PV-00002"), dec("0")), "{v}");
+    // Viewers download; another company does not find the payment.
+    let mut viewer = co.member("Vera Viewer", "viewer", None).await;
+    assert_eq!(viewer.get(&voucher(&invoices[0], &first)).await["number"], "RV-00001");
+    let Some(mut other) = Co::start("Other Owner", profile("Elsewhere LLC", "شركة أخرى", "100123456700003")).await
+    else {
+        return;
+    };
+    other
+        .owner
+        .fails(
+            StatusCode::NOT_FOUND,
+            "GET",
+            &format!("{}/invoices/{}/payments/{first}/voucher", other.base, invoices[0]),
+            None,
+        )
+        .await;
 }

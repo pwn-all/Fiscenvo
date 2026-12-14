@@ -102,7 +102,13 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
         };
         out.push(if cn { entry(&i.issue_date, "credit_note", -total) } else { entry(&i.issue_date, "invoice", total) });
         for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
-            out.push(if cn { entry(&p.date, "refund", p.amount) } else { entry(&p.date, "payment", -p.amount) });
+            // A cheque of the register (B085): received, or returned unpaid (owed again).
+            let kind = match (p.cheque.is_some(), p.amount < Decimal::ZERO) {
+                (true, true) => "cheque_returned",
+                (true, false) => "cheque",
+                _ => "payment",
+            };
+            out.push(if cn { entry(&p.date, "refund", p.amount) } else { entry(&p.date, kind, -p.amount) });
         }
         // Paid beyond the total and given back to the original payment (`ledger::overpayment_refunds`).
         for r in s.doc.online_refunds.iter().filter(|r| r.credit_note_id.is_none() && r.status == "refunded") {
@@ -154,7 +160,14 @@ struct Snapshot {
     plain: Zeroizing<Vec<u8>>,
     /// Quotes the customer may still answer: `[{ id, until }]`.
     open: Value,
-    prints: Vec<(Uuid, pdf::Doc)>,
+    prints: Vec<(Uuid, Print)>,
+}
+
+/// A PDF copy the page offers: a document, or a receipt voucher (B087, by its payment's id).
+#[derive(serde::Serialize)]
+enum Print {
+    Doc(Box<pdf::Doc>),
+    Voucher(Box<pdf::Voucher>),
 }
 
 /// One customer's page: only documents whose buyer is this customer ever enter it.
@@ -163,6 +176,23 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
     let docs: Vec<&Stored> =
         b.invoices.iter().filter(|s| s.issued() && s.doc.input.customer_id == Some(c.id)).collect();
     let (mut rows, mut prints, mut quotes, mut open) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Receipt vouchers issued for this customer's payments (numbered when first printed), one per number.
+    let mut receipts: Vec<Value> = Vec::new();
+    for s in &docs {
+        for p in s.doc.payments.iter().filter(|p| p.voucher.is_some() && p.amount > Decimal::ZERO) {
+            if receipts.iter().any(|r| r["number"].as_str() == p.voucher.as_deref()) {
+                continue;
+            }
+            let Some(v) = crate::vouchers::invoice_print(st, ctx, &b.invoices, s, p.id, &b.seller).await? else {
+                continue;
+            };
+            let documents: Vec<&str> = v.documents.iter().map(|d| d.number.as_str()).collect();
+            receipts
+                .push(json!({ "id": p.id, "number": v.number, "kind": v.kind, "date": v.date, "currency": v.currency,
+                                  "amount": v.amount, "documents": documents.join(", ") }));
+            prints.push((p.id, Print::Voucher(Box::new(v))));
+        }
+    }
     for s in &docs {
         let t = s.doc.totals();
         let print = sales::invoice_print(st, ctx, s).await?;
@@ -172,20 +202,20 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
             "paid": t.paid, "due": t.due, "status": s.payment_status(&t), "overdue": s.overdue(&t, today),
             "pay_url": print.pay_url, "deposit": s.doc.input.deposit,
         }));
-        prints.push((s.id, print));
+        prints.push((s.id, Print::Doc(Box::new(print))));
     }
     for (_, id, row, print) in b.quotes.iter().filter(|q| q.0 == c.id) {
         if row["status"] == "sent" {
             open.push(json!({ "id": id, "until": row["valid_until"] }));
         }
         quotes.push(row);
-        prints.push((*id, print.clone()));
+        prints.push((*id, Print::Doc(Box::new(print.clone()))));
     }
     let (mut orders, mut deliveries) = (Vec::new(), Vec::new());
     for (list, out) in [(&b.orders, &mut orders), (&b.deliveries, &mut deliveries)] {
         for (_, id, row, print) in list.iter().filter(|d| d.0 == c.id) {
             out.push(row);
-            prints.push((*id, print.clone()));
+            prints.push((*id, Print::Doc(Box::new(print.clone()))));
         }
     }
     let s = &b.seller;
@@ -195,6 +225,7 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
                     "phone": s.phone, "website": s.website, "brand_color": s.brand_color },
         "logo": b.logo, "customer": { "name": c.data.name },
         "documents": rows, "quotes": quotes, "orders": orders, "deliveries": deliveries, "statement": statement(&docs),
+        "receipts": receipts,
     });
     let plain = Zeroizing::new(serde_json::to_vec(&page).expect("portal snapshot serialises"));
     Ok(Snapshot { plain, open: Value::Array(open), prints })
@@ -208,7 +239,7 @@ fn seal(id: Uuid, key: &[u8; 32], plain: &[u8]) -> ([u8; 12], Vec<u8>) {
 /// PDF copies, re-rendered only when a document's printable form changed. The fingerprint is an HMAC
 /// under the link key, so the stored value cannot confirm a guess at a document's content. Written in the
 /// transaction that wrote the page, so the files always match it.
-async fn store_files(db: &mut PgConnection, id: Uuid, key: &[u8; 32], prints: Vec<(Uuid, pdf::Doc)>) -> AppResult<()> {
+async fn store_files(db: &mut PgConnection, id: Uuid, key: &[u8; 32], prints: Vec<(Uuid, Print)>) -> AppResult<()> {
     let known: HashMap<Uuid, Vec<u8>> =
         sqlx::query_as::<_, (Uuid, Vec<u8>)>("SELECT doc_id, hash FROM portal_files WHERE portal_id = $1")
             .bind(id)
@@ -223,7 +254,10 @@ async fn store_files(db: &mut PgConnection, id: Uuid, key: &[u8; 32], prints: Ve
         if known.get(&doc).is_some_and(|h| h.as_slice() == hash.as_ref()) {
             continue;
         }
-        let bytes = sales::render_pdf(print).await?;
+        let bytes = match print {
+            Print::Doc(d) => sales::render_pdf(*d).await?,
+            Print::Voucher(v) => crate::vouchers::render(*v).await?,
+        };
         let nonce: [u8; 12] = crypto::random_bytes();
         let blob = sales::seal_share(key, &nonce, format!("portal-file:{id}:{doc}").as_bytes(), &bytes);
         sqlx::query(

@@ -263,6 +263,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             Some(Scope::In(Bank, &[Accounting]))
         }
         ["bank" | "bank-feeds", ..] => one(Bank),
+        // The cheque register (docs/BANK.md "Cheques"): received cheques settle invoices, issued ones bills, each
+        // checked in its handlers against the area of its documents.
+        ["cheques", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         // Ageing lists the customers' and suppliers' documents one by one (docs/STATEMENTS.md).
         ["ledger", "reports", "aged-receivables"] => Some(Scope::In(Accounting, &[Sales])),
@@ -331,6 +334,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
         "list_bills_to_pay" => one(Purchases),
         "list_payment_batches" | "create_payment_batch" => Some(Scope::In(Purchases, &[Bank])),
+        // The cheque register; each cheque also needs the area of its documents (cheques.rs).
+        "list_cheques" | "record_cheque" => one(Bank),
         "get_vat_return" | "get_tax_deadlines" | "request_tax_review" | "approve_tax_return" => one(Tax),
         "get_stock" | "record_stock_receipt" | "adjust_stock" => one(Inventory),
         // Delivery notes show stock locations (as their routes).

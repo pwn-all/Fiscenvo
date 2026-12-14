@@ -698,6 +698,27 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     }
     y = ny.max(sy) + 12.0;
 
+    // The total in words (B086), when the company prints it: English, then Arabic on the right.
+    if s.amount_in_words && !delivery {
+        let (en, ar) = crate::words::amount_words(t.tax_inclusive, &i.currency);
+        let mut lines = vec![(bi("Amount in words", "المبلغ كتابةً"), 7.5, false, MUTED)];
+        lines.extend(l.sh.wrap(&en, 8.5, true, content).into_iter().map(|x| (x, 8.5, true, INK)));
+        let arabic = l.sh.wrap(&ar, 8.5, true, content);
+        if y + (lines.len() + arabic.len()) as f32 * 12.0 > BOTTOM {
+            l.pages.push(Vec::new());
+            y = M + 10.0;
+        }
+        for (text, size, bold, color) in lines {
+            l.text(M, y, size, bold, color, &text);
+            y += size * 1.5;
+        }
+        for line in arabic {
+            l.right(W - M, y, 8.5, true, INK, &line);
+            y += 12.0;
+        }
+        y += 8.0;
+    }
+
     let mut tail: Vec<(String, f32)> = Vec::new();
     if let Some(f) = s.invoice_footer.as_deref() {
         tail.push((f.to_string(), 8.0));
@@ -1742,8 +1763,13 @@ pub fn letter(title: &str, intro: &[String], rows: &[(String, String)], outro: &
 
 /// Draws a layout's pages into a document.
 fn draw(doc: &mut Document, l: &Layout) {
+    draw_sized(doc, l, W, H)
+}
+
+/// `draw` on pages of `w` × `h` points (a cheque leaf).
+fn draw_sized(doc: &mut Document, l: &Layout, w: f32, h: f32) {
     let fonts = [REGULAR, BOLD].map(|data| Font::new(data.into(), 0).expect("embedded font parses"));
-    let size = PageSettings::from_wh(W, H).expect("A4 is a valid size");
+    let size = PageSettings::from_wh(w, h).expect("a valid page size");
     for ops in &l.pages {
         let mut page = doc.start_page_with(size.clone());
         let mut surface = page.surface();
@@ -1781,6 +1807,415 @@ fn draw(doc: &mut Document, l: &Layout) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Receipt and payment vouchers (B087)
+// ---------------------------------------------------------------------------
+
+/// A receipt voucher (money received, RV) or payment voucher (money paid, PV), already decrypted.
+#[derive(Clone, serde::Serialize)]
+pub struct Voucher {
+    /// `receipt` or `payment`.
+    pub kind: String,
+    pub number: String,
+    pub date: String,
+    pub seller: CompanyProfile,
+    /// Who paid (a receipt) or was paid (a payment), and their TRN.
+    pub party: String,
+    pub party_trn: Option<String>,
+    pub currency: String,
+    pub amount: Decimal,
+    /// How: cash, cheque, transfer, card (English, Arabic).
+    pub method: (String, String),
+    /// The cheque's number, bank and date, or the transfer's reference: `(label, value)`.
+    pub details: Vec<(String, String)>,
+    pub documents: Vec<VoucherLine>,
+}
+
+/// A document the payment settles, what it paid of it and what is left to pay after it.
+#[derive(Clone, serde::Serialize)]
+pub struct VoucherLine {
+    pub number: String,
+    pub date: String,
+    pub total: Decimal,
+    pub paid: Decimal,
+    pub balance: Decimal,
+}
+
+impl Voucher {
+    pub fn filename(&self) -> String {
+        format!("{}.pdf", self.number.replace(['"', '\\', '/'], ""))
+    }
+}
+
+/// A voucher on A4: the company, its title and number, the party, the amount in figures and in words (English and
+/// Arabic), how it was paid, the documents it settles with the balance left, and lines to sign.
+pub fn voucher(v: &Voucher) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let s = &v.seller;
+    let accent = s.brand_color.as_deref().and_then(hex).unwrap_or((14, 124, 102));
+    let content = W - 2.0 * M;
+    let receipt = v.kind == "receipt";
+    let (title_en, title_ar) =
+        if receipt { ("Receipt Voucher", "سند قبض") } else { ("Payment Voucher", "سند صرف") };
+    let left_w = seller_width(&l.sh, (title_en, title_ar));
+    let mut y = M + 14.0;
+    y = l.para(y, left_w, 13.0, true, INK, &s.legal_name);
+    if let Some(ar) = s.legal_name_ar.as_deref() {
+        y = l.para(y, left_w, 11.0, true, INK, ar);
+    }
+    y = l.para(y + 2.0, left_w, 8.5, false, MUTED, &address(&s.address));
+    if let Some(trn) = s.trn.as_deref() {
+        l.pair(M, y, 8.5, &bi("TRN", "الرقم الضريبي"), trn);
+        y += 12.0;
+    }
+    l.right(W - M, M + 18.0, 20.0, true, accent, title_en);
+    l.right(W - M, M + 42.0, 16.0, true, accent, title_ar);
+    y = y.max(M + 62.0) + 4.0;
+    l.rect(M, y, content, 1.5, accent);
+    y += 22.0;
+    // The party on the left, number and date on the right.
+    let who = if receipt { bi("Received from", "استلمنا من") } else { bi("Paid to", "صرفنا إلى") };
+    l.text(M, y, 7.5, true, MUTED, &who);
+    l.pair(W - M - 170.0, y, 9.0, &bi("Number", "الرقم"), &v.number);
+    let mut py = l.para(y + 14.0, content / 2.0, 11.0, true, INK, &v.party);
+    if let Some(trn) = v.party_trn.as_deref() {
+        l.pair(M, py, 8.5, &bi("TRN", "الرقم الضريبي"), trn);
+        py += 12.0;
+    }
+    l.pair(W - M - 170.0, y + 16.0, 9.0, &bi("Date", "التاريخ"), &day(&v.date));
+    y = py.max(y + 30.0) + 8.0;
+    // The amount, in figures and in words.
+    l.rect(M, y, content, 30.0, SHADE);
+    l.text(M + 10.0, y + 19.0, 8.0, true, MUTED, &bi("Amount", "المبلغ"));
+    l.right(W - M - 10.0, y + 21.0, 16.0, true, accent, &format!("{} {}", v.currency, grouped(v.amount)));
+    y += 48.0;
+    let (en, ar) = crate::words::amount_words(v.amount, &v.currency);
+    l.text(M, y, 7.5, true, MUTED, &bi("The sum of", "مبلغ وقدره"));
+    y += 14.0;
+    y = l.para(y, content, 10.0, true, INK, &en);
+    for line in l.sh.wrap(&ar, 10.0, true, content) {
+        l.right(W - M, y, 10.0, true, INK, &line);
+        y += 14.0;
+    }
+    y += 8.0;
+    l.text(M, y, 7.5, true, MUTED, &bi("By", "طريقة الدفع"));
+    l.text(M + 120.0, y, 9.0, true, INK, &bi(&v.method.0, &v.method.1));
+    y += 14.0;
+    for (label, value) in &v.details {
+        l.pair(M + 120.0, y, 8.5, label, value);
+        y += 12.0;
+    }
+    y += 10.0;
+    // The documents it settles.
+    if !v.documents.is_empty() {
+        let cols = [content - 4.0 * 85.0, 85.0, 85.0, 85.0, 85.0];
+        let heads = [
+            ("Document", "المستند"),
+            ("Date", "التاريخ"),
+            ("Total", "الإجمالي"),
+            ("Paid now", "المدفوع"),
+            ("Balance due", "الرصيد المستحق"),
+        ];
+        l.rect(M, y, content, 26.0, SHADE);
+        let mut x = M;
+        for (k, (h, w)) in heads.iter().zip(cols).enumerate() {
+            if k == 0 {
+                l.text(x + 4.0, y + 11.0, 7.5, true, INK, h.0);
+                l.text(x + 4.0, y + 21.0, 7.5, false, MUTED, h.1);
+            } else {
+                l.right(x + w - 4.0, y + 11.0, 7.5, true, INK, h.0);
+                l.right(x + w - 4.0, y + 21.0, 7.5, false, MUTED, h.1);
+            }
+            x += w;
+        }
+        y += 26.0;
+        for d in &v.documents {
+            if y + 20.0 > BOTTOM - 80.0 {
+                l.pages.push(Vec::new());
+                y = M + 10.0;
+            }
+            let cells = [d.number.clone(), day(&d.date), grouped(d.total), grouped(d.paid), grouped(d.balance)];
+            let mut x = M;
+            for (k, (cell, w)) in cells.iter().zip(cols).enumerate() {
+                if k == 0 {
+                    l.text(x + 4.0, y + 13.0, 8.5, false, INK, &fit(&l.sh, cell, 8.5, false, w - 8.0));
+                } else {
+                    l.right(x + w - 4.0, y + 13.0, 8.5, false, INK, cell);
+                }
+                x += w;
+            }
+            y += 20.0;
+            l.rect(M, y, content, 0.6, RULE);
+        }
+        y += 10.0;
+    }
+    // Signatures.
+    if y + 70.0 > BOTTOM {
+        l.pages.push(Vec::new());
+        y = M + 10.0;
+    }
+    y = y.max(BOTTOM - 70.0) + 40.0;
+    let signs = if receipt {
+        [bi("Received by", "المستلم"), bi("Authorised signature", "التوقيع المعتمد")]
+    } else {
+        [bi("Paid by", "صرف بواسطة"), bi("Receiver's signature", "توقيع المستلم")]
+    };
+    let half = content / 2.0 - 20.0;
+    for (k, label) in signs.iter().enumerate() {
+        let x = M + k as f32 * (half + 40.0);
+        l.rect(x, y, half, 0.8, INK);
+        l.text(x, y + 12.0, 8.0, false, MUTED, label);
+    }
+    let pages = l.pages.len();
+    for (p, page) in l.pages.iter_mut().enumerate() {
+        let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+        footer.rect(M, H - 40.0, content, 0.6, RULE);
+        footer.text(M, H - 26.0, 7.5, false, MUTED, &format!("{} · {title_en} {}", s.display_name(), v.number));
+        footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
+        page.extend(footer.pages.pop().unwrap_or_default());
+    }
+    finish(&l, &format!("{title_en} {}", v.number))
+}
+
+// ---------------------------------------------------------------------------
+// Cheque leaves (B088)
+// ---------------------------------------------------------------------------
+
+/// Millimetres from a cheque leaf's top-left corner: where a field's text starts on its baseline (the date: the left
+/// edge of its first box; the figures: where the amount ends).
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Mm {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A cheque book's print layout (docs/BANK.md "Printing cheques"): a preset leaf with its fixed fields, each placed in
+/// millimetres and moved after a calibration print. Not a designer: the fields are always these.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ChequeLayout {
+    pub preset: String,
+    /// The leaf, in millimetres.
+    pub width: f64,
+    pub height: f64,
+    /// Eight boxes, DDMMYYYY, `date_pitch` millimetres apart.
+    pub date: Mm,
+    pub date_pitch: f64,
+    pub payee: Mm,
+    pub payee_width: f64,
+    /// Up to two lines, the second `words_gap` below the first.
+    pub words: Mm,
+    pub words_width: f64,
+    pub words_gap: f64,
+    pub figures: Mm,
+    /// "A/C Payee Only" between two lines.
+    pub crossing: Mm,
+    /// The amount in words in English (`en`) or Arabic (`ar`).
+    pub language: String,
+    /// Text size in points.
+    pub font: f64,
+}
+
+/// The preset leaves: a starting point for the common UAE cheque (8 × 3.5 inches), to measure against a real leaf and
+/// adjust with the calibration print.
+// shortcut: one generic leaf, no bank-specific presets (no measured leaves of each bank to copy); add one row per bank
+// once its leaf is measured.
+pub const CHEQUE_PRESETS: &[Preset] = &[("standard", standard_leaf)];
+
+/// A preset's name and its layout.
+pub type Preset = (&'static str, fn() -> ChequeLayout);
+
+fn standard_leaf() -> ChequeLayout {
+    ChequeLayout {
+        preset: "standard".into(),
+        width: 203.2,
+        height: 88.9,
+        date: Mm { x: 150.0, y: 13.0 },
+        date_pitch: 5.5,
+        payee: Mm { x: 24.0, y: 30.0 },
+        payee_width: 140.0,
+        words: Mm { x: 24.0, y: 40.0 },
+        words_width: 120.0,
+        words_gap: 8.0,
+        figures: Mm { x: 195.0, y: 46.0 },
+        crossing: Mm { x: 6.0, y: 8.0 },
+        language: "en".into(),
+        font: 10.0,
+    }
+}
+
+impl Default for ChequeLayout {
+    fn default() -> Self {
+        standard_leaf()
+    }
+}
+
+impl ChequeLayout {
+    pub fn validate(&self, e: &mut crate::validate::Errors) {
+        if !CHEQUE_PRESETS.iter().any(|p| p.0 == self.preset) {
+            e.add("layout.preset", "invalid");
+        }
+        let within = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
+        if !within(self.width, 120.0, 250.0) || !within(self.height, 50.0, 120.0) {
+            e.add("layout.width", "out_of_range");
+        }
+        let fields = [
+            ("date", self.date),
+            ("payee", self.payee),
+            ("words", self.words),
+            ("figures", self.figures),
+            ("crossing", self.crossing),
+        ];
+        for (name, at) in fields {
+            if !within(at.x, 0.0, self.width) || !within(at.y, 0.0, self.height) {
+                e.add(format!("layout.{name}"), "out_of_range");
+            }
+        }
+        if !within(self.date_pitch, 3.0, 12.0) || self.date.x + 8.0 * self.date_pitch > self.width {
+            e.add("layout.date_pitch", "out_of_range");
+        }
+        if !within(self.payee_width, 20.0, self.width) || !within(self.words_width, 20.0, self.width) {
+            e.add("layout.words_width", "out_of_range");
+        }
+        if !within(self.words_gap, 3.0, 20.0) || !within(self.font, 7.0, 14.0) {
+            e.add("layout.font", "out_of_range");
+        }
+        if !["en", "ar"].contains(&self.language.as_str()) {
+            e.add("layout.language", "invalid");
+        }
+    }
+}
+
+/// One cheque to print.
+pub struct Leaf {
+    pub layout: ChequeLayout,
+    pub date: time::Date,
+    pub payee: String,
+    pub words: String,
+    pub figures: String,
+    pub payee_only: bool,
+}
+
+const PT_PER_MM: f64 = 72.0 / 25.4;
+
+/// Millimetres to points (the layout keeps millimetres as typed: 203.2, not 203.1999969).
+fn pt(mm: f64) -> f32 {
+    (mm * PT_PER_MM) as f32
+}
+
+/// Where each field of a leaf prints: `(field, x, y, text)` in points from the leaf's top-left, the x where the text
+/// starts (right-aligned fields already moved left by their width).
+fn leaf_fields(sh: &Shaper, leaf: &Leaf) -> Vec<(&'static str, f32, f32, String, f32)> {
+    let (lay, size) = (&leaf.layout, leaf.layout.font as f32);
+    let mut out = Vec::new();
+    let digits = format!("{:02}{:02}{:04}", leaf.date.day(), u8::from(leaf.date.month()), leaf.date.year());
+    for (k, ch) in digits.chars().enumerate() {
+        let centre = pt(lay.date.x + lay.date_pitch * (k as f64 + 0.5));
+        let text = ch.to_string();
+        out.push(("date", centre - sh.width(&text, size, true) / 2.0, pt(lay.date.y), text, size));
+    }
+    out.push(("payee", pt(lay.payee.x), pt(lay.payee.y), fit(sh, &leaf.payee, size, true, pt(lay.payee_width)), size));
+    // The words on at most two lines: smaller until they fit.
+    let max = pt(lay.words_width);
+    let mut wsize = size;
+    let mut lines = sh.wrap(&leaf.words, wsize, true, max);
+    while lines.len() > 2 && wsize > 6.0 {
+        wsize -= 0.5;
+        lines = sh.wrap(&leaf.words, wsize, true, max);
+    }
+    let arabic = lay.language == "ar";
+    for (k, line) in lines.into_iter().take(2).enumerate() {
+        let y = pt(lay.words.y + lay.words_gap * k as f64);
+        let x = if arabic { pt(lay.words.x) + max - sh.width(&line, wsize, true) } else { pt(lay.words.x) };
+        out.push(("words", x, y, line, wsize));
+    }
+    let fw = sh.width(&leaf.figures, size, true);
+    out.push(("figures", pt(lay.figures.x) - fw, pt(lay.figures.y), leaf.figures.clone(), size));
+    out
+}
+
+/// "A/C Payee Only" between two lines, at the crossing's place.
+fn crossing(l: &mut Layout, at: Mm) {
+    let (x, y, w) = (pt(at.x), pt(at.y), pt(34.0));
+    l.rect(x, y - 9.0, w, 0.8, INK);
+    l.text(x + 3.0, y, 7.0, true, INK, "A/C PAYEE ONLY");
+    l.rect(x, y + 4.0, w, 0.8, INK);
+}
+
+/// Issued cheques printed on their leaves, one page each (the page is the leaf).
+pub fn cheques(leaves: &[Leaf]) -> Result<Vec<u8>, String> {
+    let mut doc = Document::new();
+    doc.set_metadata(Metadata::new().title("Cheques".to_string()).creator(crate::version::product()));
+    for leaf in leaves {
+        let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+        if leaf.payee_only {
+            crossing(&mut l, leaf.layout.crossing);
+        }
+        for (_, x, y, text, size) in leaf_fields(&l.sh, leaf) {
+            l.text(x, y, size, true, INK, &text);
+        }
+        draw_sized(&mut doc, &l, pt(leaf.layout.width), pt(leaf.layout.height));
+    }
+    doc.finish().map_err(|e| format!("PDF: {e:?}"))
+}
+
+/// A calibration print of a layout: the leaf's outline, a 10 mm grid, the date boxes and every field with a sample
+/// where it will print, named, to hold against a real leaf.
+pub fn cheque_calibration(layout: &ChequeLayout) -> Result<Vec<u8>, String> {
+    let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
+    let (w, h) = (pt(layout.width), pt(layout.height));
+    for k in 0..=(layout.width / 10.0) as usize {
+        l.rect(pt(k as f64 * 10.0), 0.0, 0.3, h, RULE);
+    }
+    for k in 0..=(layout.height / 10.0) as usize {
+        l.rect(0.0, pt(k as f64 * 10.0), w, 0.3, RULE);
+    }
+    for (x, y, rw, rh) in [(0.0, 0.0, w, 0.8), (0.0, h - 0.8, w, 0.8), (0.0, 0.0, 0.8, h), (w - 0.8, 0.0, 0.8, h)] {
+        l.rect(x, y, rw, rh, MUTED);
+    }
+    // The date boxes as the leaf has them.
+    let font = layout.font as f32;
+    let (bx, by, bh) = (pt(layout.date.x), pt(layout.date.y) - font - 3.0, font + 6.0);
+    for k in 0..=8 {
+        l.rect(bx + pt(layout.date_pitch) * k as f32, by, 0.5, bh, MUTED);
+    }
+    l.rect(bx, by, pt(layout.date_pitch) * 8.0, 0.5, MUTED);
+    l.rect(bx, by + bh, pt(layout.date_pitch) * 8.0, 0.5, MUTED);
+    let sample = Leaf {
+        layout: layout.clone(),
+        date: time::Date::from_calendar_date(2026, time::Month::December, 31).expect("a valid date"),
+        payee: "PAYEE NAME / اسم المستفيد".into(),
+        words: if layout.language == "ar" {
+            "فقط ألف ومائتان وخمسون درهماً لا غير".into()
+        } else {
+            "One Thousand Two Hundred and Fifty Dirhams Only".into()
+        },
+        figures: "**1,250.00**".into(),
+        payee_only: true,
+    };
+    crossing(&mut l, layout.crossing);
+    let mut named = Vec::new();
+    for (field, x, y, text, size) in leaf_fields(&l.sh, &sample) {
+        l.text(x, y, size, true, INK, &text);
+        if !named.contains(&field) {
+            named.push(field);
+            l.text(x, y - size - 2.0, 6.0, false, RED, field);
+        }
+    }
+    l.text(
+        pt(2.0),
+        h - pt(2.0),
+        6.0,
+        false,
+        MUTED,
+        &format!("{} × {} mm · {}", layout.width, layout.height, layout.preset),
+    );
+    let mut doc = Document::new();
+    doc.set_metadata(Metadata::new().title("Cheque calibration".to_string()).creator(crate::version::product()));
+    draw_sized(&mut doc, &l, w, h);
+    doc.finish().map_err(|e| format!("PDF: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1810,6 +2245,99 @@ mod tests {
         chunk(&mut out, b"IDAT", &z.finish().unwrap());
         chunk(&mut out, b"IEND", &[]);
         out
+    }
+
+    /// B088: a cheque prints on a page the size of its leaf, each field within 0.5 mm of where its layout puts it.
+    #[test]
+    fn a_cheque_leaf_puts_each_field_where_its_layout_says() {
+        let layout = ChequeLayout { payee: Mm { x: 30.0, y: 31.5 }, language: "en".into(), ..ChequeLayout::default() };
+        let leaf = Leaf {
+            layout: layout.clone(),
+            date: time::Date::from_calendar_date(2026, time::Month::December, 31).unwrap(),
+            payee: "Gulf Supplies LLC".into(),
+            words: crate::words::amount_words(Decimal::from(1250), "AED").0,
+            figures: "**1,250.00**".into(),
+            payee_only: true,
+        };
+        let sh = Shaper::new();
+        let fields = leaf_fields(&sh, &leaf);
+        let mm = |pt: f32| f64::from(pt) / PT_PER_MM;
+        let near = |a: f64, b: f64| (a - b).abs() <= 0.5;
+        let at = |name: &str| fields.iter().filter(|f| f.0 == name).collect::<Vec<_>>();
+        let payee = at("payee")[0];
+        assert!(near(mm(payee.1), 30.0) && near(mm(payee.2), 31.5), "{payee:?}");
+        let digits = at("date");
+        assert_eq!(digits.iter().map(|f| f.3.as_str()).collect::<String>(), "31122026", "DDMMYYYY in the boxes");
+        for (k, f) in digits.iter().enumerate() {
+            let centre = mm(f.1 + sh.width(&f.3, f.4, true) / 2.0);
+            assert!(near(centre, layout.date.x + layout.date_pitch * (k as f64 + 0.5)), "box {k}: {centre}");
+            assert!(near(mm(f.2), layout.date.y));
+        }
+        let words = at("words");
+        assert!(near(mm(words[0].1), layout.words.x) && near(mm(words[0].2), layout.words.y), "{words:?}");
+        let figures = at("figures")[0];
+        assert!(near(mm(figures.1 + sh.width(&figures.3, figures.4, true)), layout.figures.x), "the amount ends there");
+        // Arabic words end at the right of their line.
+        let ar = Leaf { layout: ChequeLayout { language: "ar".into(), ..layout.clone() }, ..leaf_clone(&leaf) };
+        let w = leaf_fields(&sh, &ar).into_iter().find(|f| f.0 == "words").unwrap();
+        assert!(near(mm(w.1 + sh.width(&w.3, w.4, true)), layout.words.x + layout.words_width));
+        // The page is the leaf: 8 × 3.5 inches.
+        let pdf = cheques(&[leaf]).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        let media = text.split("/MediaBox").nth(1).expect("a MediaBox").split(']').next().unwrap().replace('[', "");
+        let n: Vec<f64> = media.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        assert!(near(n[2] / PT_PER_MM, 203.2) && near(n[3] / PT_PER_MM, 88.9), "{media}");
+        assert!(cheque_calibration(&layout).is_ok());
+    }
+
+    fn leaf_clone(l: &Leaf) -> Leaf {
+        Leaf {
+            layout: l.layout.clone(),
+            date: l.date,
+            payee: l.payee.clone(),
+            words: l.words.clone(),
+            figures: l.figures.clone(),
+            payee_only: l.payee_only,
+        }
+    }
+
+    #[test]
+    fn cheque_layouts_stay_on_the_leaf() {
+        let mut e = crate::validate::Errors::default();
+        ChequeLayout::default().validate(&mut e);
+        assert!(e.0.is_empty(), "{:?}", e.0);
+        let off = ChequeLayout { figures: Mm { x: 260.0, y: 10.0 }, language: "fr".into(), ..ChequeLayout::default() };
+        let mut e = crate::validate::Errors::default();
+        off.validate(&mut e);
+        let fields: Vec<&str> = e.0.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(fields, ["layout.figures", "layout.language"]);
+    }
+
+    /// B087: a voucher renders with its words and a table of the documents it settles.
+    #[test]
+    fn a_voucher_renders() {
+        let v = Voucher {
+            kind: "receipt".into(),
+            number: "RV-00001".into(),
+            date: "2026-12-01".into(),
+            seller: CompanyProfile { legal_name: "Falcon Trading LLC".into(), ..Default::default() },
+            party: "Oasis Retail LLC".into(),
+            party_trn: Some("100765432100003".into()),
+            currency: "AED".into(),
+            amount: Decimal::from(26250),
+            method: ("Cheque".into(), "شيك".into()),
+            details: vec![(bi("Cheque no.", "رقم الشيك"), "000101".into())],
+            documents: vec![VoucherLine {
+                number: "INV-00001".into(),
+                date: "2026-06-01".into(),
+                total: Decimal::from(105000),
+                paid: Decimal::from(26250),
+                balance: Decimal::from(78750),
+            }],
+        };
+        let pdf = voucher(&v).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+        assert_eq!(v.filename(), "RV-00001.pdf");
     }
 
     /// FTA Decision 4/2026 Art. 2: every photographed page in one PDF, in the order given; a page that is not an image

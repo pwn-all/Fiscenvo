@@ -150,6 +150,8 @@ export type Bill = {
 	supplier_id?: string | null;
 	iban?: string | null;
 	ready?: boolean;
+	/** A batch paid by cheque can take it: the supplier has a profile (no bank details needed). */
+	cheque_ready?: boolean;
 };
 
 export type BatchStatus = 'pending' | 'approved' | 'sent' | 'paid' | 'cancelled';
@@ -187,6 +189,9 @@ export type Batch = {
 	remitted_at: string | null;
 	created_at: string;
 	can_approve: boolean;
+	/** `cheque`: a cheque per supplier, issued when marked sent (docs/BANK.md "Cheques"). */
+	method?: 'transfer' | 'cheque';
+	cheques?: string[];
 	items?: BatchItem[];
 };
 

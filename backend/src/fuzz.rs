@@ -2279,3 +2279,61 @@ mod stripe_balance {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cheques (cheques.rs, words.rs)
+// ---------------------------------------------------------------------------
+
+mod cheques {
+    use super::*;
+
+    /// A cheque book's layout as a member sends it (`cheques::put_layout`) and amounts in words: checking and printing
+    /// never panic, and what passes the check prints inside its leaf (docs/BANK.md "Printing cheques"); any amount reads
+    /// "… Only" and «فقط … لا غير».
+    #[test]
+    fn fuzz_cheque_layouts_and_amount_words() {
+        let s = seeds(&[
+            r#"{"preset":"standard","width":203.2,"height":88.9,"date":{"x":150,"y":13},"date_pitch":5.5,"payee":{"x":24,"y":30},"payee_width":140,"words":{"x":24,"y":40},"words_width":120,"words_gap":8,"figures":{"x":195,"y":46},"crossing":{"x":6,"y":8},"language":"ar","font":10}"#,
+            r#"{"width":120,"height":50,"date":{"x":0,"y":0},"date_pitch":12,"language":"en","font":14}"#,
+            "1234567.89",
+            "0.995",
+            "-79228162514264337593543950335",
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"width\":",
+            b"\"height\":",
+            b"1e39",
+            b"-0",
+            b"NaN",
+            b"\"language\":\"ar\"",
+            b"\"date_pitch\":",
+            b"999999999999999.99",
+            b"{",
+            b"}",
+        ];
+        fuzz("cheque layouts", s, D, nasty_texts(), 300, |b| {
+            if let Ok(layout) = serde_json::from_slice::<crate::pdf::ChequeLayout>(b) {
+                let mut e = crate::validate::Errors::default();
+                layout.validate(&mut e);
+                if e.0.is_empty() {
+                    let leaf = crate::pdf::Leaf {
+                        layout,
+                        date: time::Date::from_calendar_date(2026, time::Month::December, 31).unwrap(),
+                        payee: lossy(b).chars().take(200).collect(),
+                        words: crate::words::amount_words(Decimal::from(1250), "AED").1,
+                        figures: "**1,250.00**".into(),
+                        payee_only: true,
+                    };
+                    assert!(crate::pdf::cheques(&[leaf]).is_ok());
+                }
+            }
+            if let Ok(d) = lossy(b).trim().parse::<Decimal>() {
+                for c in ["AED", "SAR", "KWD", "XYZ"] {
+                    let (en, ar) = crate::words::amount_words(d, c);
+                    assert!(en.ends_with("Only") || en.ends_with(c), "{en}");
+                    assert!(ar.starts_with("فقط") || ar.ends_with(c), "{ar}");
+                }
+            }
+        });
+    }
+}

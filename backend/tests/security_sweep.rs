@@ -449,6 +449,7 @@ const FIXED: &[(&str, &str)] = &[
     ("filings/vat/", "2026-07-01"),
     // Closing the books to before anything the seed records (`closing.rs`).
     ("close/", "2025-12-31"),
+    ("cheques/{id}/", "deposit"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -494,6 +495,7 @@ pub const KEYS: &[&str] = &[
     "bank-feeds/",
     "bank/accounts/",
     "bank/facilities/",
+    "bank/cheque-books/",
     "bank/imports/",
     "bank/reconciliations/",
     "bank/rules/",
@@ -503,6 +505,8 @@ pub const KEYS: &[&str] = &[
     "close/",
     "chats/",
     "chats/{id}/actions/",
+    "cheques/",
+    "cheques/{id}/",
     "claims/",
     "claims/{id}/receipts/",
     "contracts/",
@@ -913,6 +917,15 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "date": "2026-12-01", "statement_balance": preview["expected"] })
     );
     ids.insert("bank/reconciliations/".into(), id_of(&rec));
+    // A cheque book of the account and a security cheque held (posts nothing).
+    let book = post!("bank/cheque-books", json!({ "account_id": acc, "first": "000100", "last": "000199" }));
+    ids.insert("bank/cheque-books/".into(), id_of(&book));
+    let cheque = post!(
+        "cheques",
+        json!({ "direction": "in", "number": "990001", "bank": "ADCB", "party": format!("{m} tenant"), "amount": "5000",
+                "date": "2026-10-01", "cheque_date": "2026-12-31", "security": true })
+    );
+    ids.insert("cheques/".into(), id_of(&cheque));
     // A bill to pay from the supplier profile with an IBAN.
     let bill = post!(
         "expenses",

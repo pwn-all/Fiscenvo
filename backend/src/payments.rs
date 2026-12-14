@@ -817,6 +817,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             account,
             rate: None,
             deposit: None,
+            cheque: None,
+            voucher: None,
         });
         added.push(id);
     }
@@ -1368,6 +1370,8 @@ async fn store_refund(
                 account: account.clone(),
                 rate: None,
                 deposit: None,
+                cheque: None,
+                voucher: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {

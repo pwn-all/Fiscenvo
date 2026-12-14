@@ -165,6 +165,8 @@ pub const OBJECTS: &[Object] = &[
         &["status", "stage", "job_id"],
         None,
     )),
+    // The cheque register: received cheques name customers, issued ones suppliers (cheques.rs).
+    object("cheque", "cheques", NONE, Area::Bank, "", &["status", "direction", "cheque_date"], None),
     Object {
         also: &[Area::Bank],
         ..object(

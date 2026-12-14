@@ -25,6 +25,7 @@
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
 	type Einvoices = { refused: number; queued: number; late?: number };
+	type Cheques = { to_deposit: number; to_fund: number; stale: number; bounced: number };
 	let server = $state<{
 		notices: Notice[];
 		low_stock: number;
@@ -32,6 +33,7 @@
 		to_invoice?: ToInvoice | null;
 		hr?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 		einvoices?: Einvoices | null;
+		cheques?: Cheques | null;
 	}>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
@@ -51,6 +53,7 @@
 				to_invoice?: ToInvoice | null;
 				hr_documents?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 				einvoices?: Einvoices | null;
+				cheques?: Cheques | null;
 				alerts?: RuleAlert[];
 			}>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
@@ -72,7 +75,8 @@
 					expiring: r.expiring ?? 0,
 					to_invoice: r.to_invoice,
 					hr: r.hr_documents,
-					einvoices: r.einvoices
+					einvoices: r.einvoices,
+					cheques: r.cheques
 				};
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
@@ -127,6 +131,20 @@
 							cta: t('einv.open'),
 							key: `einvoice_${k}:${today()}:${server.einvoices[k]}`,
 							tone: k === 'queued' ? 'info' : 'danger'
+						}
+					: null
+			),
+			// Cheques to deposit or fund within a week, stale and bounced ones (docs/BANK.md "Cheques").
+			...(['to_deposit', 'to_fund', 'stale', 'bounced'] as const).map((k): Notice | null =>
+				server.cheques?.[k]
+					? {
+							code: `cheque_${k}`,
+							date: today(),
+							n: server.cheques[k],
+							href: `/c/${cid}/bank?view=cheques`,
+							cta: t('chq.open_register'),
+							key: `cheque_${k}:${today()}:${server.cheques[k]}`,
+							tone: k === 'bounced' ? 'danger' : k === 'stale' ? 'warn' : 'info'
 						}
 					: null
 			),

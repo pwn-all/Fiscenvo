@@ -45,6 +45,7 @@ pub const EVENTS: &[&str] = &[
     "credit_note.issued",
     "payment.recorded",
     "payment.deleted",
+    "cheque.bounced",
     "quote.created",
     "quote.converted",
     "sales_order.created",

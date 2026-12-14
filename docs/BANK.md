@@ -254,6 +254,92 @@ a credit note, for a payment provider's statement). The line must add up to the 
   they add up to the line. Automation matches a payment whose reference is in the bank text by itself (a provider's
   charge with its payment intent).
 
+## Cheques
+
+Bank → Cheques is the register of cheques received (customers, tenants) and issued (suppliers, landlords), post-dated
+ones included (UAE rent, instalments, distributor terms). A cheque holds its number, the bank it is drawn on, who
+signed it or is paid by it, its amount and currency, the day it was received or handed over, the **date written on
+it**, the documents it settles and its history. Statuses: received `in_hand` → `deposited` → `cleared`, or `bounced`
+→ deposited again, `returned` or `replaced`; `partly_paid` when the bank pays what the account holds; issued
+`issued` → `cleared`, or `bounced`, `cancelled` (stopped), `returned`, `replaced`; a security cheque `held` → `returned`,
+or allocated when the guarantee is called on (it then waits like any cheque).
+
+- **Allocated to documents.** A received cheque settles issued invoices of its currency (several, amounts adding up to
+  the cheque), an issued one bills. It records a payment on each: the invoice or bill shows it paid by the cheque, and
+  the payment cannot be deleted there (`409 cheque_payment`); the register changes it. A cheque can be recorded without
+  documents (rent cheques before their invoices) and **allocated** later; then it posts nothing until allocated. A
+  **security cheque** (a tenant's, an employee's guarantee) is `held`: it settles and posts nothing, is never reminded of
+and never counted in what is held or outstanding; it is returned at the end, or allocated to the documents a called
+guarantee pays.
+- **Schedules.** `count` cheques of one amount, numbered on from the first (000101, 000102…), dated every
+  `every_months` from the first date, sharing one invoice or bill in date order; all or none are recorded, and
+  together they may not settle more than the document asks.
+- **Never before its date.** A cheque is not presented before the date written on it (Federal Decree-Law 50/2022
+  Art. 648): depositing, clearing, bouncing or a part payment before it is refused (`422 date: before_cheque_date`), and
+  bank suggestions never offer it before then. Received six months after its date it is refused as stale (Art. 649:
+  presentment within six months; `422 cheque_date: stale`); one held that long is flagged stale.
+- **Clearing.** A bank line of exactly what the cheque holds, the right way (money in for a received cheque, out for an
+  issued one), on or after its date, clears it: link `{ kind: "cheque", id }`. Suggestions rank the cheque number in the
+  bank's text (a deposit slip or a cheque debit carries it), the party's name and the date; on import, a deposit with
+  the number and the exact amount is matched by itself. Without bank statements, **Mark as cleared** records the day
+  and account by hand; a line that shows it later takes the clearing over (and gives the hand marking back on its
+  undo). Undoing the line takes the clearing back.
+- **Bounced, returned, cancelled.** What the cheque settled is owed again from that day, through a negative payment
+  of the cheque on each document: the receipt and its return both stay on the invoice and on the customer's statement,
+  so earlier periods do not move. A replacement records a new cheque for the same party, amount and documents, linked
+  both ways (`replaces`, `replaced_by`). A cheque a bank line cleared is paid: it no longer bounces; one only marked
+  cleared by hand still can (the bounce takes the marking back, from the day it was made).
+- **Partly paid.** When the account holds less, the bank may pay what it holds (Art. 648(2)): `partial { amount }`
+  returns the rest to the documents and keeps the paid part waiting for its bank line.
+- **Bank charges** for a returned cheque come through their own statement line, categorised to 7100 Bank charges like
+  any bank fee (with their VAT, when the bank's tax invoice shows it); the register does not book them twice.
+- **Reminders.** The bell counts cheques received whose date is within a week (to deposit), cheques issued due within
+  a week (keep the account funded), stale and bounced ones. Owners and admins get a weekly count-only email while
+  cheques reach their date within 7 days. Automation rules have the object `cheque` with the events `maturing` (`days`
+  before its date, at most 90) and `bounced`; webhooks have `cheque.bounced`.
+- **Report.** The register's summary per direction: held or outstanding in total and per bank, by month (the maturity
+  calendar), what is due already, within a week, a month or later, and how many are stale or bounced.
+
+### Ledger of cheques
+
+| Step | Accrual basis | Cash basis |
+| ---- | ------------- | ---------- |
+| Received, allocated | Dr 1120 PDC receivable / Cr 1100 on the day received | nothing |
+| Cleared | Dr the bank / Cr 1120 on the clearing day | Dr the bank / Cr sales and VAT on the clearing day |
+| Bounced, returned (held) | Dr 1100 / Cr 1120 on that day | nothing |
+| Issued, allocated | Dr 2000 / Cr 2060 PDC payable on the day handed over | nothing |
+| Paid by the bank | Dr 2060 / Cr the bank on that day | the bill's cost and input VAT, Cr the bank, on that day |
+| Bounced, cancelled, returned (issued) | Dr 2060 / Cr 2000 on that day | nothing |
+
+1120 and 2060 are accounts reserved for a role ([LEDGER.md](LEDGER.md#accounts-reserved-for-a-role)): a company whose
+own account holds the code keeps it, the role takes the next free one. For the six-month rule on unpaid bills
+(Executive Regulation Art. 54(2)) a bill paid by cheque counts as paid on the day the bank paid it; a cheque returned
+counts as nothing. The register's cheques settle documents in their own currency at the document's rate (no exchange
+difference on foreign-currency cheques). Refunds by cheque to customers (credit notes) are recorded as payments on the
+credit note, not in the register.
+
+## Printing cheques
+
+Cheque books belong to a bank account (Bank → Cheques → Cheque books): the first and last leaf numbers (their width
+kept: 000550), handed out in order and never twice; a spoilt, torn or lost leaf is **voided** with its reason (`422
+number: used` for one used or voided already; audited `cheque_book.leaf_voided`). An issued cheque recorded with its
+book takes the next leaf.
+
+Each book has a **print layout**: a preset leaf (`standard`: 203.2 × 88.9 mm, the common 8 × 3.5 inch UAE leaf) and
+the fixed fields placed in millimetres from its top-left corner: the eight date boxes (DDMMYYYY, their width), the
+payee, the amount in words on up to two lines (English or Arabic, `words.rs`), the amount in figures (its right end)
+and the "A/C PAYEE ONLY" crossing. The **calibration print** draws the leaf's outline, a 10 mm grid and every field
+with a sample: held against a real leaf it shows how far to move each field. No designer: the fields are always these.
+Banks' leaves differ; measure yours and adjust before printing real cheques.
+
+Printing (`POST /cheques/print`, accountants with purchases; the full scope for API tokens) puts each issued cheque on
+a page the size of its leaf. A cheque printed before needs a reprint reason (`409 reprint`), kept in its history.
+
+**Payment batches by cheque.** A supplier payment batch made with `method: "cheque"` needs no IBANs: marking it sent
+issues one cheque per supplier for its bills (from the account's newest cheque book when there is one) and the batch
+is paid; the cheques clear one by one. It makes no bank file (`409 cheque_batch`). Supplier credit notes are not set off
+in a cheque batch; apply them on the bills first.
+
 ## Payment providers
 
 Stripe, payment plugins (Tabby, Tamara, N-Genius…) and card terminals pay out later, net of their fees. A **payment
@@ -402,12 +488,35 @@ All under `/api/companies/:cid/bank`.
 | POST | `/rules/apply` | – | automation counts |
 
 Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_bank_matches` (read),
-`reconcile_bank_transaction`, `categorise_bank_transaction`, `create_bank_rule` (write).
+`reconcile_bank_transaction`, `categorise_bank_transaction`, `create_bank_rule` (write); `list_cheques` (read),
+`record_cheque` (write).
+
+The cheque register and cheque books ([API.md](API.md#cheques)):
+
+| Method | Path | Body | Result |
+| ------ | ---- | ---- | ------ |
+| GET | `/api/companies/:cid/cheques?direction&status` | – | `{ items: Cheque[], summary: { received, issued } }` (the member's areas: received with sales, issued with purchases) |
+| POST | `/cheques` | `{ direction, number?, bank?, party?, contact_id?, amount, currency?, date?, cheque_date, security?, memo?, links?: [{ id, amount? }], account_id? (issued), book_id?, payee_only? }` | `201` `Cheque` |
+| POST | `/cheques/schedule` | the same with `count` (2–60) and `every_months` (1–12), one link at most | `201` `Cheque[]` |
+| GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
+| POST | `/cheques/:id/{deposit,clear,bounce,partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date` |
+| POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id? }` | `201` the new `Cheque` |
+| POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
+| GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book |
+| PUT | `/bank/cheque-books/:id` | `{ layout }` | book; `422 layout.<field>: out_of_range` |
+| POST | `/bank/cheque-books/:id/void` | `{ number, reason }` | book |
+| GET | `/bank/cheque-books/:id/calibration` | – | PDF |
 
 ## Limits
 
 - Reconciliation statements tie dirham accounts to the ledger; a foreign-currency account has no statement yet (its
   ledger entries are in AED only).
+- Cheques: one bank layout preset (measured leaves of each bank would add presets); foreign-currency cheques post at
+  the document's rate; refunds by cheque to customers stay payments on the credit note; a bounced cheque's bank charge is
+  categorised from its statement line.
+
+- The reconcile panel accepts one suggestion at a time; splitting one transfer over several invoices
+  is available through the API and the assistant.
 - Set suggestions of recorded payments cover all payments in hand of a deposit's 30 days, or one day of a provider's;
   any other combination is linked through the API.
 - A Stripe dispute is a line of the clearing account the accountant books by hand (the invoice's payment stays
