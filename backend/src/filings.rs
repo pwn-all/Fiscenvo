@@ -2259,7 +2259,15 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
 /// Revenue of AED 50M or more in the most recent Accounting Period 1 Jan 2027, less 1 Jul 2027, a Government Entity
 /// 1 Oct 2027). `Date::MAX` for a company not subject to it (only consumers as customers, Art. 5(2)).
 pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx) -> AppResult<Date> {
-    Ok(crate::mandate::scope(st, ctx).await?.1.live_from.unwrap_or(Date::MAX))
+    match crate::mandate::scope(st, ctx).await {
+        Ok((_, s)) => Ok(s.live_from.unwrap_or(Date::MAX)),
+        // The phase reads the whole books: a record that cannot be read must not stop a VAT return (which lists it,
+        // `expense_unreadable`). Assume the earliest phase meanwhile: e-invoicing checks warn rather than go silent.
+        Err(e) => {
+            tracing::warn!("e-invoicing phase of {} not read from the books: {e:?}", ctx.id);
+            Ok(Date::from_calendar_date(2027, Month::January, 1).expect("valid"))
+        }
+    }
 }
 
 /// VAT/CT periods with deadlines and notices (used by the API and the AI agent).

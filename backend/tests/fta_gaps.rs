@@ -1632,8 +1632,8 @@ fn refs_of(ret: &Value, code: &str) -> Option<(String, Vec<String>)> {
 #[tokio::test]
 async fn evidence_of_input_tax() {
     let Some((_, mut b, base, run)) = setup(true).await else { return };
-    // AED 50 million of revenue in the last 12 months: the company is on the system from 1 January 2027.
-    sell(&mut b, &base, "2026-06-01", None, "50000000").await;
+    // The company is on the system from 1 January 2027 (here by choice; MD 244/2025 Art. 4).
+    b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     let typed = async |b: &mut Browser, date: &str, trn: &str, n: &str| {
         id(&b
             .ok("POST", &format!("{base}/expenses"), Some(expense(date, "Gulf Paper Trading", Some(trn), Some(n))))

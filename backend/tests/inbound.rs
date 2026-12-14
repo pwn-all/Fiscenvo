@@ -531,7 +531,7 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
     let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
     let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
-    ceo.ok("PUT", &format!("{buyer}/tax-settings"), Some(calendar)).await;
+    ceo.ok("PUT", &format!("{buyer}/tax-settings"), Some(calendar.clone())).await;
     let ours = "100765432100003";
     let received = async |id: &str, at: &str| {
         sqlx::query("UPDATE inbound_invoices SET received_at = $2::timestamptz WHERE id = $1::uuid")
@@ -542,6 +542,10 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
             .unwrap();
     };
 
+    // The seller issues its domestic reverse-charge supply without the buyer's declarations on file (warned only).
+    let mut settings = calendar.clone();
+    settings["rc_declarations"] = json!("warn");
+    ceo.ok("PUT", &format!("{seller}/tax-settings"), Some(settings)).await;
     // S 1,000 and AE 2,000 on one e-invoice dated 20 January, received 5 March: two lines, recovered in March.
     let xml =
         sale(&mut ceo, &seller, ours, "2027-01-20", "AED", &[("Fittings", "1000", "S"), ("Gold bars", "2000", "AE")])
