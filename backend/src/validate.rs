@@ -97,12 +97,24 @@ pub fn version(s: &Option<String>) -> AppResult<Option<time::OffsetDateTime>> {
         .transpose()
 }
 
-pub fn is_country(s: &str) -> bool {
-    s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase())
+/// A code of one of the PINT AE code lists (`codelists`): the Schematron refuses any other (ibr-cl-*).
+pub fn listed(list: &str, code: &str) -> bool {
+    !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric()) && list.contains(&format!(" {code} "))
 }
 
+/// ISO 3166-1 alpha-2 (ibr-cl-14).
+pub fn is_country(s: &str) -> bool {
+    s.len() == 2 && listed(crate::codelists::COUNTRIES, s)
+}
+
+/// ISO 4217 (ibr-cl-04).
 pub fn is_currency(s: &str) -> bool {
-    s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase())
+    s.len() == 3 && listed(crate::codelists::CURRENCIES, s)
+}
+
+/// UN/ECE Recommendation 20 or 21 unit of measure (ibr-cl-23).
+pub fn is_unit(s: &str) -> bool {
+    listed(crate::codelists::UNITS, s)
 }
 
 pub fn is_hex_color(s: &str) -> bool {
@@ -338,6 +350,17 @@ mod tests {
         assert!(!is_iban("AE070331234567890123457"));
         assert!(is_iban("GB82WEST12345698765432"));
         assert!(!is_iban("AE07033123456789012345"), "UAE IBAN must be 23 chars");
+    }
+
+    #[test]
+    fn code_lists_match_the_schematron() {
+        assert!(is_currency("AED") && is_currency("XAU") && !is_currency("ABC") && !is_currency("aed"));
+        assert!(is_country("AE") && is_country("1A") && !is_country("XK") && !is_country("ZZ"));
+        assert!(is_unit("C62") && is_unit("XBX") && is_unit("TNE") && !is_unit("XX9") && !is_unit("BX"));
+        // No partial match across the spaces that separate the codes.
+        assert!(!is_unit("C6") && !is_unit("") && !listed(crate::codelists::UNITS, "C62 H87") && !is_unit(" "));
+        assert!(listed(crate::codelists::EAS, "0235") && listed(crate::codelists::EAS, "9930"));
+        assert!(!listed(crate::codelists::EAS, "0236"));
     }
 
     #[test]

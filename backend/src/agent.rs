@@ -461,8 +461,8 @@ fn invoice_draft(input: &Value, vat: bool, today: &str) -> InvoiceInput {
     let margin = input["margin_scheme"].as_bool() == Some(true) || s(input, "margin_scheme").as_deref() == Some("true");
     InvoiceInput {
         kind: if self_billed { "self_billed" } else { "invoice" }.into(),
-        // A credit transfer would need the supplier's IBAN on a self-billed invoice: payment to bank account.
-        payment_means: if self_billed { "42" } else { "30" }.into(),
+        // A credit transfer (a self-billed invoice pays the IBAN of the supplier's profile, ibr-192-ae).
+        payment_means: "30".into(),
         transaction_flags: if margin { "00100000" } else { "00000000" }.into(),
         principal_id: s(input, "principal_id").and_then(|c| c.parse().ok()),
         customer_id: s(input, "customer_id").and_then(|c| c.parse().ok()),

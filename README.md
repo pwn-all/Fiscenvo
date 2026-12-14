@@ -118,6 +118,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   with no VAT shown, invoices issued for a principal (its TRN as Principal ID, kept out of your sales and VAT),
   and tax invoices raised as the buyer under a recorded agreement and booked as purchases
   ([details](docs/E-INVOICING.md#profit-margin-scheme)).
+- **Buyers not on Peppol and abroad**: a customer's e-invoicing status (with a participant lookup through your
+  ASP) sends the e-invoice to its TIN or to the MoF predefined endpoints, with its TIN or its tax number abroad as
+  buyer identifier; deliver-to addresses for e-commerce, exports and triangular sales; free-zone beneficiaries
+  ([details](docs/E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
+- **Deemed supplies** (gifts, private use) reported to endpoint 9900000097 with only their VAT booked; the UAE
+  payment means list; and a CI matrix that checks every combination of transaction types and tax categories the
+  pre-issue check accepts against the official Schematron ([details](docs/E-INVOICING.md#deemed-supplies)).
 
 **Purchases, VAT returns and Corporate Tax**
 

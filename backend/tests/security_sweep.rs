@@ -646,7 +646,10 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let customer = post!(
         "customers",
         json!({ "kind": "business", "name": format!("{m} Oasis"), "legal_name": format!("{m} Oasis LLC"),
-                "trn": "100765432100003", "email": "buyer@oasis.ae", "phone": "+971 50 123 4567", "address": addr })
+                "trn": "100765432100003", "email": "buyer@oasis.ae", "phone": "+971 50 123 4567", "address": addr,
+                "einvoicing_status": "on_peppol", "foreign_tax_id": "OM1100123456",
+                "ship_to": [{ "party_name": format!("{m} site"), "party_id": "100222333400003",
+                              "address": { "street": format!("{m} yard"), "city": "Sharjah", "emirate": "SHJ", "country": "AE" } }] })
     );
     let cust = id_of(&customer);
     ids.insert("customers/".into(), cust.clone());
@@ -1439,7 +1442,7 @@ async fn api_token_scopes() {
         tokens.insert(scope, t["token"].as_str().unwrap().to_string());
     }
     let never = ["members", "invitations", "rotate-key", "recovery-key", "tokens", "chats", "backup", "ai/enabled"];
-    let critical = ["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override"];
+    let critical = ["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override", "peppol-check"];
     let settings_put =
         ["", "logo", "einvoicing", "tax-settings", "ct-profile", "payment-settings", "filing-provider", "ai"];
     let mut fails = Failures::default();

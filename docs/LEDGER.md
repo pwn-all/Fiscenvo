@@ -206,6 +206,20 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
   sets it against the purchase and its bank match settles both on one date); otherwise the refund counts on its
   own date (E-INVOICING.md "Self-billed credit notes").
 
+### Deemed supplies
+
+A deemed supply (Decree-Law Art. 11, transaction flag 2, [E-INVOICING.md](E-INVOICING.md#deemed-supplies)) owes
+output VAT on what the goods or services cost (Art. 37) but is no sale: nobody pays it. Issuing books only the VAT,
+the same on both bases, on the issue date: Dr **7900 Other expenses** (the cost of a gift or a sample), or Dr
+**3200 Owner drawings** when the recipient is the company itself (its own TIN: private use, goods held at
+deregistration) / Cr 2100. No revenue (4000), no receivable (1100): its balance is zero, so it never reaches
+reminders, customer statements, the aging or payment links. Goods taken from stock leave it at cost as on any
+sale. A credit note of it takes the VAT back. Example: gift hampers that cost 1,000: Dr 7900 50 / Cr 2100 50;
+VAT 201 box 1 shows 1,000 and 50. Reports count no revenue for it, only its VAT. The rule is recorded on each
+document when it is issued (`deemed`); documents issued before it keep the revenue and receivable they were booked
+with, and a credit or debit note books as the invoice it corrects. Billed as a disclosed agent (flag 6), the tax is
+the principal's: nothing is booked.
+
 ## Journals
 
 Balanced manual entries (opening balances, accruals, corrections). They are never edited or deleted:

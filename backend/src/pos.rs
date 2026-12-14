@@ -55,9 +55,14 @@ pub const ROTATED: &[Rotated] = &[
 const MAX: i64 = 1_000_000_000;
 const TENDERS: [&str; 2] = ["cash", "card"];
 
-/// UNTDID 4461 payment means on the document: 10 cash (posts to 1000 Cash), 48 bank card (1010 Bank).
+/// The UNTDID 4461 code a tender's payment is recorded with: 10 cash (posts to 1000 Cash), 48 bank card (1010 Bank).
 fn means(method: &str) -> &'static str {
     if method == "cash" { "10" } else { "48" }
+}
+
+/// The document's payment means, from the UAE list: cash, else a card (54, credit card: the list has no bank card).
+fn document_means(card: bool) -> &'static str {
+    if card { "54" } else { "10" }
 }
 
 // ---------------------------------------------------------------------------
@@ -1848,8 +1853,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     if req.offline.is_some() && tenders.iter().any(|t| t.terminal.is_some()) {
         return Err(AppError::field("payments", "invalid")); // a terminal needs the network
     }
-    input.payment_means =
-        if !tenders.is_empty() && tenders.iter().all(|t| t.method == "card") { "48" } else { "10" }.into();
+    input.payment_means = document_means(!tenders.is_empty() && tenders.iter().all(|t| t.method == "card")).into();
     // The number, the terminal approvals and the draft are taken together under the session lock.
     let mut tx = ctx.begin(&st.db).await?;
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
@@ -2250,7 +2254,7 @@ async fn refund(
     };
     allocate_rounding(&mut lines, rest, complete);
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
-    input.payment_means = means(&req.method).into();
+    input.payment_means = document_means(req.method != "cash").into();
     // The goods go back where the sale took them from; once that location is archived, to this register's.
     if input.location_id.is_some_and(|l| !locations.iter().any(|x| x.id == l && !x.data.archived)) {
         input.location_id = session.data.location_id;

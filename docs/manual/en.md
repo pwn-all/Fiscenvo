@@ -425,6 +425,14 @@ Fiscenvo checks every identifier when you save, for example the TRN format, emai
 **Individual** with no TRN, TIN or Peppol address is a **consumer**. Sales to consumers are made on a
 simplified tax invoice and are not sent as e-invoices (see 4.4).
 
+Under **E-invoicing** you record whether the customer receives e-invoices: leave the status empty for a
+business on Peppol with its TIN; choose **Not on e-invoicing yet** (with its start date: 1 July 2027 for most
+businesses, 1 October 2027 for government entities) or **Outside UAE e-invoicing** otherwise. For such a buyer
+the e-invoice is only reported to the FTA, so also send it the PDF tax invoice (**Send**). On a saved customer,
+**Check on Peppol** asks your e-invoicing provider and sets the status for you. For a buyer abroad, enter its
+**Peppol participant ID** if it has one (for example `0088:5790000435951`), else its **tax number abroad**.
+**Delivery addresses** are the places you deliver this customer's goods to, offered on its invoices.
+
 Deleting a customer moves it to the trash. Issued invoices are not affected: each one keeps a frozen
 copy of the customer's details from the day it was issued.
 
@@ -541,6 +549,21 @@ Details: [E-INVOICING.md](../E-INVOICING.md).
   (a payment batch with that purchase does this for you).
   If you already paid it, the supplier owes you the credit: when the money arrives, open the credit note's
   purchase (**Open the purchase**) and enter the date.
+
+- **Deemed supply** (goods given away, taken for private use, or held when your VAT registration is
+  cancelled). Tick **Deemed supply** in the editor; price each line at what it cost (a catalogue item fills in
+  its cost). Use **The company itself (private use)** when you are the recipient. The invoice is titled
+  *Tax Invoice · Deemed Supply*, has no due date, and is only reported to the FTA. Nobody pays it: the app books
+  only its VAT (as a cost, or as owner drawings for private use) and puts its value and VAT in box 1.
+- **Deliver to.** Under **More options → Deliver to** choose the buyer's address, one of its delivery
+  addresses or another address, the recipient and the delivery date. E-commerce sales and exports to a buyer
+  with a UAE address cannot be issued without it.
+- **Free zone.** When you tick **Free trade zone**, the buyer is the beneficiary by its TRN or TIN. If another
+  company ultimately uses what you supply, enter its name and TRN, TIN or registration number as the
+  **Free-zone beneficiary**.
+- **Payment method.** Choose cheque, bank transfer, cash, card, online payment service, direct debit or banker's
+  draft. A self-billed invoice paid by bank transfer uses the IBAN of the supplier's profile (**Purchases →
+  Suppliers**, with the same TRN): add it there first.
 
 Details: [E-INVOICING.md](../E-INVOICING.md#profit-margin-scheme).
 

@@ -263,8 +263,9 @@ the same lock: units found need their batch or serial, a serial once in a unit o
 (`422 lines.<i>.lots…: required | duplicate | invalid`), and a batch or serial counted short must still be there
 afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one stay at their place. Edits of one sheet are saved one at a time, so two
 people counting different shelves never overwrite each other. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
-given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11), so invoice
-those instead of writing them off.
+given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11): issue a deemed-supply
+invoice for them, at cost (Art. 37), instead of writing them off; only its VAT is booked
+([E-INVOICING.md](E-INVOICING.md#deemed-supplies)).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |

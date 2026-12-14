@@ -35,13 +35,20 @@ fn vat_box<'a>(vat: &'a Value, id: &str) -> &'a Value {
 
 /// A VAT-registered Dubai company with a calendar; returns the app, its owner and the company base path.
 async fn company(tag: &str) -> Option<(Router, Browser, String)> {
+    company_on(tag, false).await
+}
+
+/// `company`, with `local_asp`: its e-invoicing provider may be a local test double (plain http on 127.0.0.1).
+async fn company_on(tag: &str, local_asp: bool) -> Option<(Router, Browser, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db, test_config(url)));
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = local_asp;
+    let app = app(AppState::new(db, cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("{tag}-{run}@falcon.ae"), "correct horse battery staple").await;
@@ -295,8 +302,18 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
     assert_eq!((status, err["fields"]["trn"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
     supplier_body["self_billing_agreed"] = json!("2027-01-01");
     ceo.ok("PUT", &format!("{base}/customers/{supplier}"), Some(supplier_body)).await;
+    // "Payment to bank account" (42) of a draft saved before the UAE list is a credit transfer (30): it names the
+    // supplier's IBAN (ibr-192-ae), which its supplier profile keeps, matched by TRN.
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["payment_means"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("no_supplier_iban")),
+        "{err}"
+    );
+    supplier_profile(&mut ceo, &base, "100765432100003").await;
     let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
     assert_eq!((issued["number"].as_str(), issued["type_code"].as_str()), (Some("SB-00001"), Some("389")));
+    assert_eq!(issued["payment_means"], "30");
     let expense_id = issued["expense_id"].as_str().unwrap().to_string();
 
     // XML: the self-billing specification, the supplier as seller, us as buyer.
@@ -307,6 +324,7 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
     let supplier_part =
         &xml[xml.find("<cac:AccountingSupplierParty>").unwrap()..xml.find("<cac:AccountingCustomerParty>").unwrap()];
     assert!(supplier_part.contains("Copper Recyclers LLC") && supplier_part.contains("100765432100003"));
+    assert!(xml.contains("<cbc:PaymentMeansCode>30</cbc:PaymentMeansCode><cac:PayeeFinancialAccount><cbc:ID>AE950210000000693123456</cbc:ID>"), "{xml}");
 
     // It is a purchase: booked as an expense with input VAT, never among sales.
     let e = ceo.ok("GET", &format!("{base}/expenses/{expense_id}"), None).await;
@@ -352,6 +370,13 @@ async fn self_billing_books_a_purchase_and_needs_an_agreement() {
         (status, err["fields"]["customer.self_billing_agreed"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
     );
+}
+
+/// The purchasing profile of the supplier with `trn`, with the IBAN a self-billed credit transfer pays.
+async fn supplier_profile(ceo: &mut Browser, base: &str, trn: &str) {
+    let profile =
+        json!({ "name": "Copper Recyclers LLC", "trn": trn, "country": "AE", "iban": "AE950210000000693123456" });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(profile)).await;
 }
 
 /// Sum of every account's debit minus credit: zero when the books balance.
@@ -400,6 +425,7 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     let mut body = contact("Copper Recyclers", Some("100765432100003"));
     body["self_billing_agreed"] = json!("2026-01-01");
     let supplier = add_contact(&mut ceo, &base, body).await;
+    supplier_profile(&mut ceo, &base, "100765432100003").await;
 
     // 1. Applied: the invoice's purchase is still to be paid in 30 days, so the credit note is set against it.
     let (sb, bill) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
@@ -478,4 +504,398 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     let check = ceo.ok("GET", &format!("{base}/faf/check?from={quarter}&to={day}"), None).await;
     assert_eq!(check["purchases"]["ok"], true, "{check}");
     let _ = app;
+}
+
+// ---------------------------------------------------------------------------
+// PINT AE 1.0.5 content (docs/E-INVOICING.md): buyers not on Peppol and abroad, deliver-to, free-zone beneficiaries,
+// deemed supplies, payment means and code lists
+// ---------------------------------------------------------------------------
+
+async fn draft(ceo: &mut Browser, base: &str, body: Value) -> String {
+    ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string()
+}
+
+async fn xml_of(ceo: &mut Browser, base: &str, id: &str) -> String {
+    let (status, xml) = ceo.call("GET", &format!("{base}/invoices/{id}/xml"), None).await;
+    assert_eq!(status, StatusCode::OK, "{xml}");
+    xml.as_str().unwrap().to_string()
+}
+
+/// The field errors issuing `id` is refused with (422).
+async fn refused(ceo: &mut Browser, base: &str, id: &str) -> Value {
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    err["fields"].clone()
+}
+
+fn invoice(customer: &str, day: &str, flags: &str, line: Value) -> Value {
+    json!({ "kind": "invoice", "customer_id": customer, "issue_date": day, "transaction_flags": flags, "lines": [line] })
+}
+
+fn work(price: &str) -> Value {
+    json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_price": price, "tax_category": "S" })
+}
+
+fn goods(price: &str, category: &str) -> Value {
+    json!({ "description": "Dates (premium)", "item_type": "G", "hs_code": "080410", "quantity": "1", "unit_price": price,
+            "tax_category": category, "exemption_code": (category == "E").then_some("DL8.46.1") })
+}
+
+const BERLIN: &str = r#"{ "street": "Unter den Linden 1", "city": "Berlin", "region": "Berlin", "country": "DE" }"#;
+const MUSCAT: &str = r#"{ "street": "Sultan Qaboos Street", "city": "Muscat", "region": "Muscat", "country": "OM" }"#;
+
+#[tokio::test]
+async fn deemed_supplies_owe_only_their_vat() {
+    let Some((_app, mut ceo, base)) = company("deemed").await else { return };
+    // Gift hampers costing AED 1,000 (a deemed supply valued at cost, Decree-Law Art. 11 and 37) to a customer with
+    // a TIN and no TRN.
+    let mut body = contact("Oasis Retail", None);
+    body["tin"] = json!("1007654321");
+    let recipient = add_contact(&mut ceo, &base, body).await;
+    let mut gift = invoice(&recipient, "2027-01-20", "01000000", goods("250", "S"));
+    gift["lines"][0]["quantity"] = json!("4");
+    (gift["due_date"], gift["payment_means"], gift["terms"]) = (json!("2027-02-19"), json!("30"), json!("30 days"));
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(gift)).await;
+    // Nothing is paid for it: no due date or terms, payment means 1 "instrument not defined".
+    assert_eq!((d["payment_means"].as_str(), d["due_date"].as_str(), d["terms"].as_str()), (Some("1"), None, None));
+    let id = d["id"].as_str().unwrap().to_string();
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    assert_eq!((issued["due_date"].as_str(), issued["deemed"].as_bool()), (None, Some(true)));
+    assert_eq!((num(&issued["totals"]["tax_total"]), num(&issued["totals"]["due"])), (dec("50"), dec("0")));
+    assert_eq!(issued["buyer_endpoint"], "0235:9900000097");
+    // 9900000097 whatever the recipient's TIN (MoF guidelines §10.4 scenario 2), which identifies it (IBT-046).
+    let xml = xml_of(&mut ceo, &base, &id).await;
+    assert!(xml.contains("<cbc:EndpointID schemeID=\"0235\">9900000097</cbc:EndpointID><cac:PartyIdentification><cbc:ID schemeID=\"0235\">1007654321</cbc:ID>"), "{xml}");
+    assert!(xml.contains("<cac:PaymentMeans><cbc:PaymentMeansCode>1</cbc:PaymentMeansCode></cac:PaymentMeans>"));
+    assert!(!xml.contains("DueDate") && !xml.contains("PayeeFinancialAccount") && !xml.contains("PaymentTerms"));
+    let (status, _) = ceo
+        .call(
+            "POST",
+            &format!("{base}/invoices/{id}/payments"),
+            Some(json!({ "date": "2027-01-21", "amount": "1", "method": "30" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing to collect");
+    let (status, _) = ceo.call("GET", &format!("{base}/invoices/{id}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Books: the output VAT is a cost of ours; no revenue, no receivable, on either basis.
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "2100"), balance(&tb, "7900")), (dec("-50"), dec("50")));
+    assert_eq!((balance(&tb, "1100"), balance(&tb, "4000"), unbalanced(&tb)), (dec("0"), dec("0"), dec("0")));
+    let cash = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31&basis=cash"), None).await;
+    assert_eq!((balance(&cash, "2100"), balance(&cash, "4000")), (dec("-50"), dec("0")));
+    // VAT 201 box 1 has its value and VAT, as the ledger and the FTA Audit File.
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    let b1 = vat_box(&vat, "1b");
+    assert_eq!((num(&b1["amount"]), num(&b1["vat"])), (dec("1000"), dec("50")), "{vat}");
+    let check = ceo.ok("GET", &format!("{base}/faf/check?from=2027-01-01&to=2027-03-31"), None).await;
+    assert_eq!(check["supplies"]["ok"], true, "{check}");
+    assert_eq!(num(&check["supplies"]["reported_vat"]), dec("50"));
+    // The invoices listing counts its VAT but no revenue.
+    let preview = format!("{base}/custom-reports/preview");
+    let listing =
+        json!({ "name": "x", "source": "invoices", "columns": ["number", "net_aed", "vat_aed", "balance_aed"] });
+    let rows = ceo.ok("POST", &preview, Some(listing)).await["rows"].clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r[0] == issued["number"]).unwrap().clone();
+    assert_eq!((num(&row[1]), num(&row[2]), num(&row[3])), (dec("0"), dec("50"), dec("0")), "{row}");
+
+    // Private use: the company itself is the recipient (its own TIN): the owner's drawings bear the VAT.
+    let mut own = contact("Falcon Trading (own use)", Some("100123456700003"));
+    own["tin"] = json!("1001234567");
+    let own = add_contact(&mut ceo, &base, own).await;
+    let laptop = json!({ "description": "Laptop taken for private use, at cost", "item_type": "G", "hs_code": "847130",
+                         "quantity": "1", "unit_price": "200", "tax_category": "S" });
+    let used = draft(&mut ceo, &base, invoice(&own, "2027-01-25", "01000000", laptop)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{used}/issue"), None).await;
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "3200"), balance(&tb, "2100"), balance(&tb, "7900")), (dec("10"), dec("-60"), dec("50")));
+
+    // A credit note of the gift takes its VAT back: booked as the invoice it corrects was, whatever its own flags say.
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    assert_eq!((cn["transaction_flags"].as_str(), cn["payment_means"].as_str()), (Some("01000000"), Some("1")));
+    let cn_url = format!("{base}/invoices/{}", cn["id"].as_str().unwrap());
+    cn["transaction_flags"] = json!("00000000");
+    ceo.ok("PUT", &cn_url, Some(cn)).await;
+    let cn = ceo.ok("POST", &format!("{cn_url}/issue"), None).await;
+    assert_eq!((cn["deemed"].as_bool(), num(&cn["totals"]["due"])), (Some(true), dec("0")));
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2027-01-31"), None).await;
+    assert_eq!((balance(&tb, "2100"), balance(&tb, "7900"), balance(&tb, "1100")), (dec("-10"), dec("0"), dec("0")));
+    assert_eq!(unbalanced(&tb), dec("0"));
+
+    // A deemed supply is a taxable one: never wholly exempt (ibr-157-ae), and no number is used by the refusal.
+    let exempt = draft(&mut ceo, &base, invoice(&recipient, "2027-01-26", "01000000", goods("100", "E"))).await;
+    assert_eq!(refused(&mut ceo, &base, &exempt).await["transaction_flags"], "not_for_out_of_scope");
+    let next = draft(&mut ceo, &base, invoice(&recipient, "2027-01-26", "00000000", work("100"))).await;
+    let next = ceo.ok("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!(next["number"], "INV-00003");
+}
+
+/// A fake Flick (`GET /v1/peppol/lookup/{scheme:value}`) that knows the participants in `on_peppol`.
+async fn fake_flick(on_peppol: &'static [&'static str]) -> String {
+    use axum::extract::Path;
+    let lookup = move |Path(id): Path<String>, h: axum::http::HeaderMap| async move {
+        assert_eq!(h.get("x-flick-auth-key").and_then(|v| v.to_str().ok()), Some("key-1"));
+        let data = json!({ "network": "peppol", "sml": "production", "identifier": id,
+                           "is_registered": on_peppol.contains(&id.as_str()), "supported_document_types": [] });
+        axum::Json(json!({ "status": "success", "message": "Success", "data": data }))
+    };
+    let router = Router::new().route("/v1/peppol/lookup/{id}", axum::routing::get(lookup));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn buyers_not_on_peppol_and_abroad() {
+    let Some((_app, mut ceo, base)) = company_on("peppol", true).await else { return };
+    // A UAE buyer with a TRN not on e-invoicing yet (it goes live on 1 July 2027): its e-invoice is reported to
+    // 9900000098, identified by its TIN (IBT-046) and TRN (IBT-048), and it gets the PDF too (§10.2.2).
+    let mut body = contact("Oasis Retail", Some("100765432100003"));
+    (body["einvoicing_status"], body["einvoicing_from"]) = (json!("not_onboarded"), json!("2027-07-01"));
+    let oasis = add_contact(&mut ceo, &base, body).await;
+    let first = draft(&mut ceo, &base, invoice(&oasis, "2027-01-20", "00000000", work("1000"))).await;
+    let d = ceo.ok("GET", &format!("{base}/invoices/{first}"), None).await;
+    assert_eq!(d["buyer_endpoint"], "0235:9900000098", "a draft shows where it would go");
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    assert_eq!(issued["buyer_endpoint"], "0235:9900000098");
+    let xml = xml_of(&mut ceo, &base, &first).await;
+    assert!(xml.contains("<cbc:EndpointID schemeID=\"0235\">9900000098</cbc:EndpointID><cac:PartyIdentification><cbc:ID schemeID=\"0235\">1007654321</cbc:ID>"), "{xml}");
+    assert!(xml.contains("<cac:PartyTaxScheme><cbc:CompanyID>100765432100003</cbc:CompanyID>"));
+
+    // The participant lookup goes through the company's provider: the sandbox looks nobody up.
+    let check = format!("{base}/customers/{oasis}/peppol-check");
+    let (status, err) = ceo.call("POST", &check, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_lookup")), "{err}");
+    let flick = fake_flick(&["0235:1007654321"]).await;
+    let settings = json!({ "provider": "flick", "endpoint_url": flick, "account": "019fc2bd-5623-7e33-aeca-a95afb39541a",
+                           "api_key": "key-1" });
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(settings)).await;
+    // Flick finds it on Peppol now: on Peppol, and the next invoice goes to its TIN; the issued one keeps 9900000098.
+    let found = ceo.ok("POST", &check, None).await;
+    assert_eq!((found["registered"].as_bool(), found["einvoicing_status"].as_str()), (Some(true), Some("on_peppol")));
+    assert_eq!(found["einvoicing_from"], Value::Null);
+    let second = draft(&mut ceo, &base, invoice(&oasis, "2027-01-21", "00000000", work("1000"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{second}/issue"), None).await;
+    assert!(xml_of(&mut ceo, &base, &second).await.contains(">1007654321</cbc:EndpointID>"));
+    assert!(xml_of(&mut ceo, &base, &first).await.contains(">9900000098</cbc:EndpointID>"), "frozen on issue");
+    // A buyer Flick does not find is not onboarded yet.
+    let gulf = add_contact(&mut ceo, &base, contact("Gulf Build", Some("100222333400003"))).await;
+    let missing = ceo.ok("POST", &format!("{base}/customers/{gulf}/peppol-check"), None).await;
+    assert_eq!(
+        (missing["registered"].as_bool(), missing["einvoicing_status"].as_str()),
+        (Some(false), Some("not_onboarded"))
+    );
+    // Without a TIN or a participant id there is nothing to look up.
+    let mut no_tin = contact("No TIN Trading", None);
+    no_tin["einvoicing_status"] = json!("not_subject");
+    let no_tin = add_contact(&mut ceo, &base, no_tin).await;
+    let (status, err) = ceo.call("POST", &format!("{base}/customers/{no_tin}/peppol-check"), None).await;
+    assert_eq!((status, err["fields"]["tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    // ... and its e-invoice on 9900000098 needs IBT-046 or IBT-048: a trade licence alone does not do (ibr-135-ae).
+    let licence_only = draft(&mut ceo, &base, invoice(&no_tin, "2027-01-22", "00000000", work("100"))).await;
+    assert_eq!(refused(&mut ceo, &base, &licence_only).await["customer.tin"], "required");
+
+    // Customer records: a participant id of the EAS list with its check digits; a known status.
+    for (field, value) in
+        [("peppol_endpoint", "0088:5790000435952"), ("peppol_endpoint", "0999:1"), ("einvoicing_status", "soon")]
+    {
+        let mut body = contact("Bad", None);
+        body[field] = json!(value);
+        let (status, err) = ceo.call("POST", &format!("{base}/customers"), Some(body)).await;
+        assert_eq!(
+            (status, err["fields"][field].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+            "{value}"
+        );
+    }
+
+    // A German buyer with its own Peppol participant (VAT scheme 9930), in a sale that is not an export: there,
+    // with its company number and no UAE type (§18.2.1).
+    let german = json!({ "kind": "business", "name": "Berlin Optik", "legal_name": "Berlin Optik GmbH",
+        "peppol_endpoint": "9930:DE123456789", "legal_id": "HRB 12345", "address": serde_json::from_str::<Value>(BERLIN).unwrap() });
+    let berlin = add_contact(&mut ceo, &base, german.clone()).await;
+    let sale = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000000", work("500"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &sale).await;
+    assert!(xml.contains("<cbc:EndpointID schemeID=\"9930\">DE123456789</cbc:EndpointID>"), "{xml}");
+    assert!(xml.contains(
+        "<cbc:RegistrationName>Berlin Optik GmbH</cbc:RegistrationName><cbc:CompanyID>HRB 12345</cbc:CompanyID>"
+    ));
+    // Without one: 9900000098, identified by its VAT number abroad (§18.2.2); without that, refused (ibr-135-ae).
+    let mut german = german;
+    (german["peppol_endpoint"], german["foreign_tax_id"]) = (Value::Null, json!("DE 123 456 789"));
+    ceo.ok("PUT", &format!("{base}/customers/{berlin}"), Some(german.clone())).await;
+    let sale = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000000", work("500"))).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    assert_eq!(issued["customer"]["foreign_tax_id"], "DE123456789");
+    let xml = xml_of(&mut ceo, &base, &sale).await;
+    assert!(xml.contains(">9900000098</cbc:EndpointID><cac:PartyIdentification><cbc:ID>DE123456789</cbc:ID>"), "{xml}");
+    german["foreign_tax_id"] = Value::Null;
+    ceo.ok("PUT", &format!("{base}/customers/{berlin}"), Some(german)).await;
+    let sale = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000000", work("500"))).await;
+    assert_eq!(refused(&mut ceo, &base, &sale).await["customer.foreign_tax_id"], "required");
+    // An export to it goes to 9900000099, delivered at its address abroad (ibr-152-ae).
+    let export = draft(&mut ceo, &base, invoice(&berlin, "2027-01-22", "00000001", goods("900", "Z"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{export}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &export).await;
+    assert!(
+        xml.contains(">9900000099</cbc:EndpointID>")
+            && xml.contains("<cac:Delivery><cac:DeliveryLocation><cac:Address><cbc:StreetName>Unter den Linden 1")
+    );
+}
+
+#[tokio::test]
+async fn deliver_to_and_free_zone_beneficiaries() {
+    let Some((_app, mut ceo, base)) = company("deliver").await else { return };
+    let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    // E-commerce (flag 7) needs where the goods go (ibr-142-ae): refused before a number is taken.
+    let shop = draft(&mut ceo, &base, invoice(&oasis, "2027-01-20", "00000010", goods("100", "S"))).await;
+    assert_eq!(refused(&mut ceo, &base, &shop).await["delivery.address.street"], "required");
+    let mut d = ceo.ok("GET", &format!("{base}/invoices/{shop}"), None).await;
+    d["delivery"] = json!({ "party_name": "Oasis Retail, Al Reem branch", "date": "2027-01-19",
+        "address": { "street": "Shams Boutik", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    ceo.ok("PUT", &format!("{base}/invoices/{shop}"), Some(d)).await;
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{shop}/issue"), None).await;
+    assert_eq!(issued["number"], "INV-00001", "the refusal used no number");
+    let xml = xml_of(&mut ceo, &base, &shop).await;
+    assert!(xml.contains("<cac:Delivery><cbc:ActualDeliveryDate>2027-01-19</cbc:ActualDeliveryDate><cac:DeliveryLocation><cac:Address><cbc:StreetName>Shams Boutik</cbc:StreetName>"), "{xml}");
+    assert!(xml.contains("<cac:DeliveryParty><cac:PartyName><cbc:Name>Oasis Retail, Al Reem branch</cbc:Name>"));
+    // Its credit note keeps the flag, so the deliver-to too.
+    let cn = ceo.ok("POST", &format!("{base}/invoices/{shop}/credit-note"), None).await;
+    assert_eq!(cn["delivery"]["address"]["street"], "Shams Boutik");
+
+    // An export to a buyer with a UAE address: refused without a deliver-to; delivered to Oman it passes (ibr-152-ae).
+    let export = draft(&mut ceo, &base, invoice(&oasis, "2027-01-20", "00000001", goods("100", "Z"))).await;
+    assert_eq!(refused(&mut ceo, &base, &export).await["delivery.address.street"], "required");
+    let mut d = ceo.ok("GET", &format!("{base}/invoices/{export}"), None).await;
+    d["delivery"] = json!({ "address": serde_json::from_str::<Value>(MUSCAT).unwrap() });
+    ceo.ok("PUT", &format!("{base}/invoices/{export}"), Some(d)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{export}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &export).await;
+    assert!(xml.contains("<cbc:CountrySubentity>Muscat</cbc:CountrySubentity><cac:Country><cbc:IdentificationCode>OM</cbc:IdentificationCode>"), "{xml}");
+    let (status, _) = ceo.call("GET", &format!("{base}/invoices/{export}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    // A deliver-to address is checked like any other.
+    let mut bad = invoice(&oasis, "2027-01-20", "00000000", work("1"));
+    bad["delivery"] =
+        json!({ "party_id": "100222333400003", "address": { "street": "x", "city": "Dubai", "country": "AE" } });
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (err["fields"]["delivery.address.emirate"].as_str(), err["fields"]["delivery.party_name"].as_str()),
+        (Some("required"), Some("required")),
+        "{err}"
+    );
+
+    // Saved delivery addresses on the customer (the editor offers them).
+    let mut body = contact("Gulf Build", Some("100222333400003"));
+    body["ship_to"] = json!([{ "party_name": "Site 12", "address": { "street": "Industrial Area 12", "city": "Sharjah", "emirate": "SHJ", "country": "AE" } }]);
+    let saved = ceo.ok("POST", &format!("{base}/customers"), Some(body.clone())).await;
+    assert_eq!(saved["ship_to"][0]["address"]["emirate"], "SHJ");
+    body["ship_to"] = json!([{ "party_name": "No address" }]);
+    let (status, err) = ceo.call("POST", &format!("{base}/customers"), Some(body)).await;
+    assert_eq!(
+        (status, err["fields"]["ship_to.0.address.street"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+
+    // Free zone (flag 1): a customer without a TRN is the beneficiary by its TIN (BTAE-01) ...
+    let mut body = contact("Dune Labs", None);
+    body["tin"] = json!("1009998887");
+    let dune = add_contact(&mut ceo, &base, body).await;
+    let fz = draft(&mut ceo, &base, invoice(&dune, "2027-01-21", "10000000", work("2000"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{fz}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &fz).await;
+    assert!(
+        xml.contains("<cac:BuyerCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID>1009998887</cbc:ID>"),
+        "{xml}"
+    );
+    // ... or another company is (MoF guidelines §10.4 scenario 1), its identifier required.
+    let mut other = invoice(&dune, "2027-01-21", "10000000", work("2000"));
+    other["beneficiary"] = json!({ "name": "Tenant Co FZE", "id": "" });
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(other.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["beneficiary.id"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"))
+    );
+    other["beneficiary"]["id"] = json!("100444555600003");
+    let other = draft(&mut ceo, &base, other).await;
+    ceo.ok("POST", &format!("{base}/invoices/{other}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &other).await;
+    assert!(
+        xml.contains("<cac:BuyerCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID>100444555600003</cbc:ID>")
+    );
+    let (status, _) = ceo.call("GET", &format!("{base}/invoices/{other}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    // Without the flag no beneficiary is kept.
+    let mut plain = invoice(&dune, "2027-01-21", "00000000", work("10"));
+    plain["beneficiary"] = json!({ "id": "100444555600003" });
+    assert_eq!(ceo.ok("POST", &format!("{base}/invoices"), Some(plain)).await["beneficiary"], Value::Null);
+}
+
+#[tokio::test]
+async fn payment_means_and_code_lists() {
+    let Some((_app, mut ceo, base)) = company("codes").await else { return };
+    let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
+    // Only the UAE payment means: payment to bank account and bank card of drafts saved before become a credit
+    // transfer and a credit card; codes off the list are refused.
+    for (given, kept) in [("42", "30"), ("48", "54"), ("20", "20"), ("68", "68")] {
+        let mut body = invoice(&oasis, "2027-01-20", "00000000", work("100"));
+        body["payment_means"] = json!(given);
+        assert_eq!(ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await["payment_means"], kept, "{given}");
+    }
+    let mut body = invoice(&oasis, "2027-01-20", "00000000", work("100"));
+    body["payment_means"] = json!("97");
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+    assert_eq!((status, err["fields"]["payment_means"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    // A cheque names no account.
+    body["payment_means"] = json!("20");
+    let cheque = draft(&mut ceo, &base, body).await;
+    ceo.ok("POST", &format!("{base}/invoices/{cheque}/issue"), None).await;
+    let xml = xml_of(&mut ceo, &base, &cheque).await;
+    assert!(
+        xml.contains("<cac:PaymentMeans><cbc:PaymentMeansCode>20</cbc:PaymentMeansCode></cac:PaymentMeans>"),
+        "{xml}"
+    );
+
+    // Code lists of PINT AE 1.0.5: units (UN/ECE Rec 20/21), currencies (ISO 4217), countries (ISO 3166-1).
+    let mut line = work("1");
+    line["unit_code"] = json!("XX9");
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices"), Some(invoice(&oasis, "2027-01-20", "00000000", line))).await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.unit_code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let mut line = work("1");
+    line["unit_code"] = json!("xbx");
+    assert_eq!(
+        ceo.ok("POST", &format!("{base}/invoices"), Some(invoice(&oasis, "2027-01-20", "00000000", line))).await["lines"]
+            [0]["unit_code"],
+        "XBX"
+    );
+    let mut body = invoice(&oasis, "2027-01-20", "00000000", work("1"));
+    (body["currency"], body["exchange_rate"]) = (json!("ABC"), json!("1.5"));
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices"), Some(body)).await;
+    assert_eq!((status, err["fields"]["currency"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let mut body = contact("Nowhere", None);
+    body["address"] = json!({ "street": "x", "city": "y", "region": "z", "country": "ZZ" });
+    let (status, err) = ceo.call("POST", &format!("{base}/customers"), Some(body)).await;
+    assert_eq!(
+        (status, err["fields"]["address.country"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    let item = json!({ "name": "Rope", "item_type": "G", "unit_code": "XX9", "price": "5", "currency": "AED", "tax_category": "S" });
+    let (status, err) = ceo.call("POST", &format!("{base}/items"), Some(item)).await;
+    assert_eq!((status, err["fields"]["unit_code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+
+    // A summary invoice is a VAT document (ibr-157-ae): refused when every line is exempt, before it is numbered.
+    let mut summary = invoice(&oasis, "2027-01-31", "00010000", goods("100", "E"));
+    (summary["period_start"], summary["period_end"]) = (json!("2027-01-01"), json!("2027-01-31"));
+    let summary = draft(&mut ceo, &base, summary).await;
+    assert_eq!(refused(&mut ceo, &base, &summary).await["transaction_flags"], "not_for_out_of_scope");
+    let next = draft(&mut ceo, &base, invoice(&oasis, "2027-01-31", "00000000", work("1"))).await;
+    assert_eq!(ceo.ok("POST", &format!("{base}/invoices/{next}/issue"), None).await["number"], "INV-00002");
 }

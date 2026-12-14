@@ -1,10 +1,11 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { post, put } from '#lib/api.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
-	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isTrn, length, normalizePhone, optEmail, optPhone, optTin, optTrn } from '#lib/validators.ts';
-	import { LEGAL_ID_TYPES, type Customer, type CustomerInput } from '#lib/types.ts';
+	import { EINVOICING_STATUSES, LEGAL_ID_TYPES, type Customer, type CustomerInput, type Delivery } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import AddressFields from './AddressFields.svelte';
 	import CountrySelect from './CountrySelect.svelte';
@@ -28,6 +29,41 @@
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
+	// The version a save is checked against: a participant lookup saves the record too.
+	let version = $state(untrack(() => customer?.updated_at));
+	let checking = $state(false);
+	const statuses = $derived([
+		{ value: '', label: t('pe.status.auto') },
+		...EINVOICING_STATUSES.map((s) => ({ value: s, label: t(`pe.status.${s}`) }))
+	]);
+	const abroad = $derived(c.address.country !== 'AE');
+
+	/** Not live yet: the start of its phase (MD 244/2025 as amended: government entities 1 October 2027, others 1 July 2027). */
+	function onStatus() {
+		if (c.einvoicing_status === 'not_onboarded') c.einvoicing_from ||= c.kind === 'government' ? '2027-10-01' : '2027-07-01';
+	}
+
+	/** Asks the company's e-invoicing provider whether the saved customer is on Peppol; the server records the answer. */
+	async function lookup() {
+		if (!customer) return;
+		checking = true;
+		try {
+			const r = await post<Customer & { registered: boolean }>(`/api/companies/${cid}/customers/${customer.id}/peppol-check`);
+			[c.einvoicing_status, c.einvoicing_from, version] = [r.einvoicing_status, r.einvoicing_from, r.updated_at];
+			toast(r.registered ? t('pe.found') : t('pe.not_found'));
+		} catch (err) {
+			toast(errorText(err), 'err');
+		} finally {
+			checking = false;
+		}
+	}
+
+	const addShipTo = () => (c.ship_to = [...(c.ship_to ?? []), { address: emptyAddress(c.address.country) }]);
+	const shipTo = (d: Delivery): Delivery => ({
+		party_name: opt(d.party_name),
+		party_id: opt(d.party_id),
+		address: normalizeAddress(d.address ?? emptyAddress())
+	});
 
 	const kinds = $derived((['business', 'government', 'individual'] as const).map((k) => ({ value: k, label: tc('kind', k) })));
 	const idTypes = $derived([{ value: '', label: t('common.none') }, ...LEGAL_ID_TYPES.map((v) => ({ value: v, label: tc('legal_id_type', v) }))]);
@@ -43,13 +79,14 @@
 			phone: optPhone(c.phone),
 			// Self-billing is for VAT-registered suppliers only (Executive Regulation Art. 59(9)).
 			trn: c.self_billing_agreed && !opt(c.trn) ? 'required' : optTrn(c.trn),
-			...validateAddress(c.address)
+			...validateAddress(c.address),
+			...Object.assign({}, ...(c.ship_to ?? []).map((d, i) => validateAddress(d.address ?? emptyAddress(), `ship_to.${i}.address.`)))
 		});
 	}
 
 	const opt = (v?: string) => (v && v.trim() ? v.trim() : undefined);
-	// The server's rule (pint_ae::consumer): an individual without TRN, TIN or Peppol endpoint is a consumer.
-	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint));
+	// The server's rule (pint_ae::consumer): an individual without TRN, TIN, Peppol ID or tax number abroad is a consumer.
+	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint) && !opt(c.foreign_tax_id));
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -68,6 +105,10 @@
 			legal_id_authority: c.legal_id_type === 'TL' ? opt(c.legal_id_authority) : undefined,
 			passport_country: c.legal_id_type === 'PAS' ? opt(c.passport_country)?.toUpperCase() : undefined,
 			peppol_endpoint: opt(c.peppol_endpoint),
+			einvoicing_status: c.einvoicing_status || undefined,
+			einvoicing_from: c.einvoicing_status === 'not_onboarded' ? opt(c.einvoicing_from) : undefined,
+			foreign_tax_id: opt(c.foreign_tax_id),
+			ship_to: (c.ship_to ?? []).map(shipTo),
 			email: opt(c.email),
 			phone: c.phone?.trim() ? normalizePhone(c.phone) : undefined,
 			address: normalizeAddress(c.address),
@@ -79,7 +120,7 @@
 		error = '';
 		try {
 			const saved = customer
-				? await put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, { ...body, updated_at: customer.updated_at })
+				? await put<Customer>(`/api/companies/${cid}/customers/${customer.id}`, { ...body, updated_at: version })
 				: await post<Customer>(`/api/companies/${cid}/customers`, body);
 			onsaved(saved);
 		} catch (err) {
@@ -112,14 +153,53 @@
 			{:else if c.legal_id_type === 'PAS'}
 				<CountrySelect id="cu-passport_country" label={t('f.passport_country')} bind:value={c.passport_country} error={errors.passport_country} />
 			{/if}
-			<Field id="cu-peppol" label={t('cust.peppol')} bind:value={c.peppol_endpoint} optional dir="ltr" hint={t('cust.peppol_hint')} error={errors.peppol_endpoint} />
 		</div>
 		{#if consumer}<p class="alert info small" role="status">{t('b2c.customer')}</p>{/if}
 	</fieldset>
 
 	<fieldset class="stack">
+		<legend class="section-title">{t('pe.section')}</legend>
+		<div class="grid c2">
+			<Field id="cu-einv" label={t('pe.status')} bind:value={c.einvoicing_status} options={statuses} oninput={onStatus} error={errors.einvoicing_status} />
+			{#if c.einvoicing_status === 'not_onboarded'}
+				<Field id="cu-einv-from" label={t('pe.from')} type="date" bind:value={c.einvoicing_from} optional hint={t('pe.from_hint')} error={errors.einvoicing_from} />
+			{/if}
+			<Field id="cu-peppol" label={t('pe.peppol')} bind:value={c.peppol_endpoint} optional dir="ltr" hint={t('pe.peppol_hint')} error={errors.peppol_endpoint} />
+			{#if abroad || c.foreign_tax_id}
+				<Field id="cu-ftid" label={t('pe.foreign_tax_id')} bind:value={c.foreign_tax_id} optional dir="ltr" hint={t('pe.foreign_tax_id_hint')} error={errors.foreign_tax_id} />
+			{/if}
+		</div>
+		<p class="small muted">{t('pe.status_hint')}</p>
+		{#if customer?.tin || customer?.peppol_endpoint}
+			<div class="row wrap">
+				<button type="button" class="btn sm" onclick={lookup} disabled={checking}><Icon name="search" size={16} />{checking ? t('common.loading') : t('pe.check')}</button>
+				<span class="small muted">{t('pe.check_hint')}</span>
+			</div>
+		{/if}
+	</fieldset>
+
+	<fieldset class="stack">
 		<legend class="section-title">{t('cust.address')}</legend>
 		<AddressFields bind:address={c.address} {errors} idp="cu" />
+	</fieldset>
+
+	<fieldset class="stack">
+		<legend class="section-title">{t('pe.ship_to')}</legend>
+		<p class="small muted">{t('pe.ship_to_hint')}</p>
+		{#each c.ship_to ?? [] as d, i (i)}
+			<div class="ship stack">
+				<div class="row between">
+					<strong class="small">{d.party_name || d.address?.city || t('pe.ship_to')}</strong>
+					<button type="button" class="btn ghost icon sm" aria-label={t('pe.remove_ship_to')} onclick={() => c.ship_to?.splice(i, 1)}><Icon name="trash" size={16} /></button>
+				</div>
+				<div class="grid c2">
+					<Field id="cu-st{i}-name" label={t('dv.party_name')} bind:value={d.party_name} optional error={errors[`ship_to.${i}.party_name`]} />
+					<Field id="cu-st{i}-id" label={t('dv.party_id')} bind:value={d.party_id} optional dir="ltr" hint={t('dv.party_id_hint')} error={errors[`ship_to.${i}.party_id`]} />
+				</div>
+				<AddressFields bind:address={() => d.address ?? emptyAddress(), (v) => (d.address = v)} {errors} idp="cu-st{i}" prefix="ship_to.{i}.address." />
+			</div>
+		{/each}
+		<div><button type="button" class="btn sm" onclick={addShipTo}><Icon name="plus" size={16} />{t('pe.add_ship_to')}</button></div>
 	</fieldset>
 
 	<fieldset class="stack">
@@ -158,5 +238,10 @@
 	}
 	legend {
 		margin-block-end: var(--s1);
+	}
+	.ship {
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 12px;
 	}
 </style>

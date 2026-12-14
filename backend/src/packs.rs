@@ -234,7 +234,9 @@ fn cash_sheet(postings: &[Posting], from: Date, to: Date, note: String) -> Sheet
 fn aged_sheet(docs: &[Stored], as_of: Date, note: String) -> Sheet {
     let mut by: BTreeMap<String, [Decimal; 6]> = BTreeMap::new();
     let none = std::collections::HashMap::new(); // issued invoices carry their customer
-    for s in docs.iter().filter(|s| s.issued() && matches!(s.kind.as_str(), "invoice" | "credit_note")) {
+    // A deemed supply is owed by nobody (`InvoiceDoc::deemed`).
+    for s in docs.iter().filter(|s| s.issued() && !s.doc.deemed && matches!(s.kind.as_str(), "invoice" | "credit_note"))
+    {
         if v::parse_date(&s.doc.input.issue_date).is_none_or(|d| d > as_of) {
             continue;
         }

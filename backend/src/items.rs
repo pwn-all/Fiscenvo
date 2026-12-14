@@ -30,8 +30,11 @@ use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, expenses, inventory, invoices, rfc3339};
 
 pub const ITEM_TYPES: [&str; 3] = ["G", "S", "B"];
-/// UN/ECE Rec 20 units offered by the invoice editor.
-pub const UNIT_CODES: [&str; 9] = ["H87", "C62", "HUR", "DAY", "MON", "KGM", "MTR", "LTR", "E48"];
+/// UN/ECE Rec 20 and Rec 21 units the editors offer; any other code of those lists is taken (`validate::is_unit`).
+pub const UNIT_CODES: [&str; 30] = [
+    "H87", "C62", "HUR", "DAY", "MON", "KGM", "MTR", "LTR", "E48", "MIN", "WEE", "ANN", "GRM", "TNE", "CMT", "MMT",
+    "KMT", "MTK", "MTQ", "MLT", "KWH", "SET", "PR", "DZN", "XBX", "XCT", "XPK", "XBG", "XPX", "LS",
+];
 pub const MOVEMENT_KINDS: [&str; 4] = ["opening", "receipt", "adjustment", "move"];
 /// How a stock item's units are told apart: not at all, by batch (lot, with an expiry date) or by serial number.
 pub const TRACKING: [&str; 3] = ["none", "batch", "serial"];
@@ -277,8 +280,8 @@ impl ItemData {
         if !ITEM_TYPES.contains(&self.item_type.as_str()) {
             e.add("item_type", "invalid");
         }
-        if !(1..=3).contains(&self.unit_code.len()) || !self.unit_code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            e.add("unit_code", "invalid");
+        if !v::is_unit(&self.unit_code) {
+            e.add("unit_code", "invalid"); // ibr-cl-23
         }
         e.decimal("price", self.price, Decimal::ZERO, Decimal::from(MAX), 4);
         if !v::is_currency(&self.currency) {
@@ -1584,7 +1587,7 @@ fn suggest_schema() -> Value {
                         "sku": nullable("Article code or SKU if shown"),
                         "item_type": { "type": "string", "enum": ITEM_TYPES, "description": "G goods, S services, B both" },
                         "unit_code": { "type": "string", "enum": UNIT_CODES,
-                                       "description": "H87 piece, C62 unit, HUR hour, DAY day, MON month, KGM kg, MTR metre, LTR litre, E48 service unit" },
+                                       "description": "H87 piece, C62 unit, HUR hour, DAY day, MON month, KGM kg, MTR metre, LTR litre, E48 service unit, MIN minute, WEE week, ANN year, GRM gram, TNE tonne, CMT cm, MMT mm, KMT km, MTK m², MTQ m³, MLT ml, KWH kWh, SET set, PR pair, DZN dozen, XBX box, XCT carton, XPK package, XBG bag, XPX pallet, LS lump sum" },
                         "price": nullable("Selling price per unit excluding VAT as a plain decimal like 1499.00"),
                         "currency": nullable("ISO 4217 code of the prices"),
                         "tax_category": { "type": "string", "enum": calc::CATEGORIES },

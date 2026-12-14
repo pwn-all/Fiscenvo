@@ -433,6 +433,13 @@ Field errors use these codes: `required`, `too_short`, `too_long`, `invalid`, `i
 
 `GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id`.
 
+`POST /api/companies/:cid/customers/:id/peppol-check` (accountant; API tokens need `full`) asks the company's
+e-invoicing provider whether the customer is on Peppol (its `peppol_endpoint`, else `0235:` and its TIN) and saves
+the answer as its `einvoicing_status` (`on_peppol`, else `not_onboarded`; `not_subject` stays): `200 Customer &
+{ registered: boolean }`. `422 tin: required` without a TIN or participant id, `422 peppol_endpoint: invalid` for a
+predefined endpoint, `409 no_lookup` when the provider has none (the sandbox, A-Cube), `424 asp_error` when it does
+not answer, `409 customer_changed` when the customer was saved meanwhile ([E-INVOICING.md](E-INVOICING.md#buyers-not-on-peppol-and-buyers-abroad)).
+
 Every record people edit (customers, items, invoices, credit notes, quotes, expenses, purchase orders,
 projects, deals, employees) carries `custom_fields`, its values of the company's custom fields
 ([CUSTOMIZATION.md](CUSTOMIZATION.md)); an issued invoice changes them through
@@ -453,7 +460,17 @@ type Customer = {
   trn?: string;                    // ^1\d{12}03$
   tin?: string;                    // ^1\d{9}$, defaults from trn
   legal_id_type?: LegalIdType; legal_id?: string; legal_id_authority?: string; passport_country?: string;
-  peppol_endpoint?: string;        // override, e.g. "9900000099" (export, buyer not on Peppol). Defaults to tin.
+  peppol_endpoint?: string;        // its Peppol participant id when not its TIN: 10 digits under 0235, or
+                                   // "scheme:value" with an EAS scheme ("9930:DE123456789", a GLN "0088:…" with its
+                                   // check digit); 422 peppol_endpoint: invalid. A predefined endpoint typed here
+                                   // before einvoicing_status existed is kept (deemed supplies still go to 97)
+  einvoicing_status?: "on_peppol" | "not_onboarded" | "not_subject"; // unset: on Peppol with its TIN. Not onboarded
+                                   // (until einvoicing_from) or not subject: e-invoices go to 0235:9900000098
+                                   // (9900000099 on an export) and the buyer gets the PDF too
+  einvoicing_from?: string;        // YYYY-MM-DD: when a not_onboarded buyer goes live (dropped for other statuses)
+  foreign_tax_id?: string;         // its VAT or tax number abroad (up to 50, spaces and dashes dropped): the buyer
+                                   // identifier (IBT-046) of a buyer without a UAE TIN
+  ship_to?: Delivery[];            // up to 20 delivery addresses (each with an address), offered as "Deliver to"
   email?: string; phone?: string;
   address: Address;
   notes?: string;
@@ -467,6 +484,13 @@ type Customer = {
 ## Invoices and credit notes
 
 ```ts
+type Delivery = {                  // deliver-to (IBG-13)
+  party_name?: string;             // IBT-070, required with party_id
+  party_id?: string;               // the recipient's TRN or TIN ("Delivery to Party ID")
+  address?: Address;               // validated like any address (422 delivery.address.<field>)
+  date?: string;                   // actual delivery date (IBT-072)
+};
+
 type TaxCategory = "S" | "Z" | "E" | "O" | "AE" | "N"; // standard 5%, zero, exempt, out of scope, reverse charge,
                                                        // N: every line of a profit margin scheme invoice (set by the server)
 type ItemType = "G" | "S" | "B";                 // goods, services, both
@@ -477,7 +501,8 @@ type Line = {
   item_type: ItemType;
   hs_code?: string;                // required for G and B when issued as an e-invoice (not to a consumer)
   quantity: string;                // > 0, max 4 decimals
-  unit_code: string;               // UN/ECE Rec 20: H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service
+  unit_code: string;               // UN/ECE Rec 20 or Rec 21 (PINT AE list, ibr-cl-23; 422 lines.N.unit_code: invalid):
+                                   // H87 piece, C62 unit, HUR hour, DAY, MON, KGM, MTR, LTR, E48 service, XBX box, …
   unit_price: string;              // >= 0, max 4 decimals
   discount_percent?: string;       // 0..100
   tax_category: TaxCategory;       // rate is implied: S and AE → 5, Z → 0, E and O → none
@@ -536,7 +561,15 @@ type Invoice = {
   transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
   purchase_order?: string; buyer_reference?: string;
   period_start?: string; period_end?: string;            // required for summary invoices (flag 4)
-  payment_means: "10" | "30" | "42" | "48" | "49" | "54" | "55"; // cash, credit transfer, bank account, card, direct debit, credit card, debit card
+  payment_means: "1" | "10" | "20" | "21" | "30" | "49" | "54" | "55" | "68"; // the UAE list: not defined (deemed
+                                  // supplies), cash, cheque, banker's draft, credit transfer, direct debit, credit
+                                  // card, debit card, online payment service; "42" and "48" of drafts saved before
+                                  // become "30" and "54", other codes 422 payment_means: invalid
+  delivery?: Delivery;            // deliver-to: required on issue for e-commerce (flag 7) and for an export (flag 8)
+                                  // to a buyer with a UAE address (422 delivery.address.street: required); kept by
+                                  // its credit notes
+  beneficiary?: { name?: string; id: string }; // free-zone beneficiary (BTAE-01) when not the buyer; dropped without
+                                  // flag 1; flag 1 without any identifier: 422 beneficiary.id: required
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
                   reason?: string };
@@ -563,9 +596,13 @@ type Invoice = {
   totals: Totals;
   einvoice: { status: "not_sent" | "submitted" | "accepted" | "rejected" | "failed";
               asp_ref?: string; message?: string; updated_at?: string };
-  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN or Peppol endpoint, not a
-                                  // deemed supply): a simplified tax invoice, never an e-invoice (E-INVOICING.md
-                                  // "Sales to consumers"); frozen on issue, on a draft what issuing would make it
+  b2c: boolean;                   // sold to a consumer (an individual without TRN, TIN, Peppol endpoint or tax
+                                  // number abroad, not a deemed supply): a simplified tax invoice, never an e-invoice
+                                  // (E-INVOICING.md "Sales to consumers"); frozen on issue, on a draft what issuing
+                                  // would make it
+  buyer_endpoint?: string;        // where its e-invoice goes, "scheme:value"; "0235:99000000xx": reported to the FTA
+                                  // only (97 deemed supply, 98 buyer not on Peppol, 99 export), send the PDF
+  deemed?: boolean;               // a deemed supply (flag 2) booked as VAT only: totals.due is 0, nothing to collect
   imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
   created_at: string; updated_at: string; issued_at?: string;
 };
@@ -610,7 +647,14 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
 period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?,
-emirate?`.
+emirate?, delivery?, beneficiary?`.
+
+Issuing also refuses a summary, deemed-supply or margin-scheme document that is wholly exempt or out of scope
+(`422 transaction_flags: not_for_out_of_scope`, ibr-157-ae), a buyer on a predefined endpoint identified only by a
+legal registration (`422 customer.tin` or `customer.foreign_tax_id: required`, ibr-135-ae) and a UAE buyer's legal
+registration without its type (`422 customer.legal_id_type: required`). A *deemed supply* (flag 2) has no due date
+or terms and payment means `1`, goes to `0235:9900000097` and books only its VAT (`deemed: true`)
+([E-INVOICING.md](E-INVOICING.md#deemed-supplies)).
 
 **PINT AE special scenarios** ([E-INVOICING.md](E-INVOICING.md#profit-margin-scheme)):
 
@@ -626,7 +670,8 @@ emirate?`.
 - *Self-billing*: `kind: "self_billed"`, `customer_id` the supplier. Issuing needs the supplier's
   `self_billing_agreed` on or before the issue date (`422 customer.self_billing_agreed: required` /
   `out_of_range`), the supplier's TRN, TIN and legal ID, our TRN, a taxable line (`422 lines: not_taxable`),
-  a payment means other than credit transfer (`422 payment_means: requires_supplier_iban`), no reverse charge
+  for a credit transfer the IBAN of the supplier's profile matched by TRN (frozen on issue as `supplier_bank`;
+  `422 payment_means: no_supplier_iban` without one), no reverse charge
   line and only flags 4 and 5 (`not_for_self_billing`). On issue it books an expense (the XML attached) and
   sets `expense_id`; payments, debit notes, sending and payment links are for sales (`404`).
 - *Self-billed credit notes*: `POST …/invoices/:id/credit-note` on an issued self-billed invoice drafts one:

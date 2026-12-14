@@ -193,6 +193,35 @@ pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
     }
 }
 
+/// Whether `participant` (`scheme:value`) can receive over Peppol, as the company's ASP reads it from the network
+/// (SML, then SMP): Flick's lookup, or the bridge protocol's `GET /participants/{participant}` answering
+/// `{ "is_registered": true|false }` (docs/E-INVOICING.md "Buyers not on Peppol"). The participant goes to the ASP
+/// only, which already receives every e-invoice.
+pub async fn lookup(st: &AppState, s: &AspSettings, participant: &str) -> AppResult<bool> {
+    match s.provider.as_str() {
+        "flick" => flick::lookup(st, s, participant).await,
+        "http" => {
+            let mut url = endpoint(st, s, "/participants")?;
+            url.path_segments_mut().map_err(|_| asp_error("Endpoint URL is not usable"))?.push(participant);
+            let mut req = st.asp_http.get(url);
+            if let Some(key) = &s.api_key {
+                req = req.bearer_auth(key);
+            }
+            let res = req.send().await.map_err(offline)?;
+            let code = res.status();
+            let body = crate::json_capped(res, 64 * 1024).await;
+            match body["is_registered"].as_bool() {
+                Some(registered) if code.is_success() => Ok(registered),
+                _ => Err(asp_error(format!("Provider gave no participant answer (HTTP {code})"))),
+            }
+        }
+        _ => Err(AppError::conflict(
+            "no_lookup",
+            "This e-invoicing provider cannot look participants up: set the customer's e-invoicing status by hand",
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native adapters
 // ---------------------------------------------------------------------------
@@ -452,6 +481,17 @@ mod flick {
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
         let (code, b) = call(st.asp_http.get(url(st, s, "")?), s).await?;
         if code.is_success() { Ok(()) } else { Err(fail(code, &b)) }
+    }
+
+    /// `GET /v1/peppol/lookup/{scheme:value}`: `data.is_registered`, false being an answer, not an error.
+    pub async fn lookup(st: &AppState, s: &AspSettings, participant: &str) -> AppResult<bool> {
+        let mut url = checked_url(st, s.endpoint_url.as_deref(), "/v1/peppol/lookup")?;
+        url.path_segments_mut().map_err(|_| asp_error("Endpoint URL is not usable"))?.push(participant);
+        let (code, b) = call(st.asp_http.get(url), s).await?;
+        match b["data"]["is_registered"].as_bool() {
+            Some(registered) if code.is_success() => Ok(registered),
+            _ => Err(fail(code, &b)),
+        }
     }
 
     /// `status` folds the FTA-reporting and Peppol-delivery tracks: `completed` is done; `failed` is final only

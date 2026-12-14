@@ -276,7 +276,7 @@ impl CompanyCtx {
 // Profile model and validation
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Address {
     pub street: String,

@@ -55,10 +55,13 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 | Tax credit note | from an issued invoice, with reason `DL8.61.1.A`–`E` or `VD`; no date of supply, so it counts in the VAT period of its own date ([TAX-FILING.md](TAX-FILING.md#credit-and-debit-notes-their-own-period)) | `CreditNote` document, `381`/`81`, `BillingReference`, no `TaxPointDate` |
 | Debit note | from an issued invoice, with reason `DL8.61.1.B`, `C` or `E` (see below) | `Invoice` document, `380`/`480`, `BillingReference` |
 | Foreign currency | currency + exchange rate (≤ 6 decimals) | `TaxCurrencyCode AED`, `TaxExchangeRate`, VAT total in AED, BTAE-20 total in AED |
-| Exports to buyers not on Peppol | transaction flag 8 | predefined endpoint `9900000099`, delivery address |
-| Deemed supply | transaction flag 2 | predefined endpoint `9900000097` |
-| Free trade zone | transaction flag 1 | beneficiary id (BTAE-01) = buyer TRN |
-| Summary / continuous supply / e-commerce | flags 4, 5, 7 | invoicing period required for summary invoices |
+| Buyers not on Peppol (yet), buyers abroad | the customer's e-invoicing status, its participant id in any Peppol scheme, its tax number abroad (see below) | predefined endpoint `9900000098`, buyer identifier IBT-046 (the TIN, scheme `0235`) |
+| Exports | transaction flag 8 | the buyer's Peppol id, else predefined endpoint `9900000099`; deliver-to address |
+| Deemed supply | transaction flag 2; nothing is paid and only its VAT is booked (see below) | predefined endpoint `9900000097` always, payment means `1`, no due date |
+| Free trade zone | transaction flag 1; a beneficiary other than the buyer (see below) | beneficiary id (BTAE-01): the buyer's TRN, TIN or tax number abroad, or the one given |
+| Summary / continuous supply / e-commerce | flags 4, 5, 7 | invoicing period required for summary invoices; deliver-to address for e-commerce (ibr-142-ae) |
+| Deliver to (triangular sales, e-commerce, exports) | a delivery address, recipient and date on the document, or one of the customer's (see below) | `Delivery` (IBG-13): `ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty` |
+| Payment means | the UAE list: 1, 10, 20, 21, 30, 49, 54, 55, 68 | `PaymentMeans` (UNCL 4461); a credit transfer names the payee's IBAN (ibr-192-ae) |
 | Goods vs services | item type `G`/`S`/`B` (BTAE-13) | HS code required for goods (checked on issue; not on a consumer's simplified invoice) |
 | Line discounts | `discount_percent` | line `AllowanceCharge` reason 95 |
 | Seller not VAT registered | `vat_registered=false` | TIN as `PartyTaxScheme` (IBT-032), `480` documents |
@@ -70,6 +73,90 @@ PINT AE has no signature inside the XML; transport security is the ASP's job.
 
 **Not yet supported:** document-level allowances and charges, attachments, and the Tax Data Document
 itself (the ASP produces it).
+
+## Buyers not on Peppol and buyers abroad
+
+Every UAE buyer is identified by its TIN (IBT-046, scheme `0235`; MoF guidelines v2.1, App. 6 §18.2.1) and, when
+VAT registered, its TRN (IBT-048). Where the e-invoice goes (IBT-049) follows the customer's **e-invoicing status**
+(customer form, *E-invoicing*):
+
+| Status | Endpoint | |
+| ------ | -------- | - |
+| *Automatic* (the default), or *On Peppol* | its Peppol participant id if one is recorded, else its TIN (`0235:1XXXXXXXXX`); a buyer abroad with neither: `0235:9900000098` (`9900000099` on an export) | delivered over Peppol |
+| *Not on e-invoicing yet*, until its start date | `0235:9900000098` | reported to the FTA only; send the PDF tax invoice too (§10.2.2) |
+| *Outside UAE e-invoicing* | `0235:9900000098` (`9900000099` on an export) | reported to the FTA only (§18.3.3) |
+
+A buyer *not on e-invoicing yet* goes live on its phase's date (MD 244/2025 as amended by MD 66/2026, Art. 5(1):
+revenue of AED 50 million or more 1 January 2027, other businesses 1 July 2027, government entities 1 October 2027):
+documents dated from its start date go to its TIN, earlier ones keep `9900000098`. The endpoint is taken from the
+customer as it was when the document was issued, so changing the status later never changes an issued e-invoice.
+
+**Participant lookup.** *Check on Peppol* (on a saved customer with a TIN or a participant id;
+`POST /customers/{id}/peppol-check`) asks the company's e-invoicing provider, which reads the Peppol network
+(SML, then the participant's SMP): found, the status becomes *On Peppol*; not found, *Not on e-invoicing yet*
+(a customer *outside UAE e-invoicing* stays so). Flick answers with its lookup
+(`GET /v1/peppol/lookup/{scheme:value}`), a bridge with `GET /participants/{scheme:value}` (below); the sandbox and
+A-Cube cannot (`409 no_lookup`): set the status by hand. The participant id goes to the company's own provider
+only, which receives every e-invoice anyway.
+
+**Buyers abroad.** A foreign buyer's own Peppol participant id is recorded as `scheme:value` in any scheme of the
+Peppol EAS list (`9930:DE123456789`, `0088:5790000435951`; a GLN's check digit is checked). Without one, a sale
+that is not an export goes to `9900000098` (§18.2.2) and an export to `9900000099` (§10.4 scenario 8). On a
+predefined `0235` endpoint other than an export, PINT AE asks for IBT-046 or IBT-048 (ibr-135-ae): a UAE TIN or
+TRN, else the buyer's **tax number abroad** (its VAT or tax number, customer form), which becomes IBT-046; a legal
+registration alone is refused before issue (`customer.tin` or `customer.foreign_tax_id: required`). A company
+number abroad needs no UAE registration type (BTAE-16 is for businesses registered in the UAE, §18.2.1; ibr-180-ae
+exempts `9900000098/99`): it goes as `PartyLegalEntity/CompanyID` without a scheme.
+
+## Deliver to and free-zone beneficiaries
+
+**Deliver to (IBG-13).** An invoice can name where the goods go: an address (with an emirate in the UAE, a region
+abroad), a recipient (IBT-070) and its TRN or TIN ("Delivery to Party ID", the recipient of a triangular sale,
+MoF guidelines §12.2(12)), and the delivery date (IBT-072). The editor offers the buyer's address and the
+customer's saved **delivery addresses** (customer form). PINT AE needs one for an e-commerce supply (flag 7,
+ibr-142-ae) and for an export to a buyer whose address is in the UAE (flag 8, ibr-152-ae; to a buyer abroad its
+own address stands for it): without it, issuing is refused before a number is taken
+(`delivery.address.street: required`). An invoice drafted from a delivery note carries the delivery date, one
+from a sales order the order's deliver-to; a credit note keeps its invoice's. The PDF prints it under *Bill to*.
+
+**Free-zone beneficiary (BTAE-01).** With flag 1 the beneficiary is the buyer, identified by its TRN, else its TIN
+or tax number abroad, else (a buyer abroad) its registration number (§18.3.4). When the end user is another
+company (§10.4 scenario 1), give its name and identifier on the invoice; without any identifier issuing is
+refused (`beneficiary.id: required`). PINT AE carries the identifier only (`BuyerCustomerParty`); the PDF also
+prints the name.
+
+## Deemed supplies
+
+A deemed supply (Federal Decree-Law 8/2017 Art. 11: goods or services given away, put to private use, or still
+held when the registration is cancelled) is invoiced with flag 2 (*Deemed supply* in the editor), valued at cost
+(Art. 37; picking a catalogue item fills in its cost). MoF guidelines §10.4 scenario 2:
+
+- the buyer endpoint is always `0235:9900000097`, whatever the recipient's own endpoint: the e-invoice is reported
+  to the FTA only;
+- nothing is paid: no due date, no payment terms, payment means `1` *instrument not defined* (as the official
+  sample; ibr-127-ae and ibr-191-ae exempt flag 2);
+- the recipient is identified by its TRN, TIN or (a person) Emirates ID (IBT-048 or IBT-046; ibr-135-ae); *The
+  company itself (private use)* records the company as the recipient;
+- the PDF is titled *Tax Invoice · Deemed Supply* and shows no bank details.
+
+**Books.** Only the output VAT is booked: on the cost account 7900 (other expenses), or owner drawings (3200) when
+the company itself is the recipient; no revenue, no receivable, nothing to collect (no reminders, statement
+balance, payment link or payment), on either basis (docs/LEDGER.md "Deemed supplies"). VAT 201 box 1 reports
+its value and VAT; a credit note of it takes the VAT back. Documents issued before this rule keep their postings.
+A deemed supply is a taxable supply: a wholly exempt or out-of-scope one is refused (ibr-157-ae).
+
+## Payment means
+
+The payment method is one of the UAE list of PINT AE 1.0.5 (codelist `UNCL4461.gc`): `10` cash, `20` cheque
+(post-dated cheques too), `21` banker's draft, `30` credit transfer, `49` direct debit, `54` credit card, `55`
+debit card, `68` online payment service, `1` instrument not defined (deemed supplies). Drafts saved before with
+`42` (payment to bank account) or `48` (bank card) become `30` and `54`; any other code is refused
+(`payment_means: invalid`). A point-of-sale card sale is `54`.
+
+A credit transfer names the account paid (ibr-192-ae): ours on what we sell; on a **self-billed** invoice the
+supplier's, the IBAN of its supplier profile (*Suppliers*, matched by TRN) frozen on issue; without one, issuing is
+refused (`payment_means: no_supplier_iban`): add it there or choose another method. Issued documents keep their
+code (their XML does not change).
 
 ## Sales to consumers (B2C)
 
@@ -315,32 +402,36 @@ invoice that references an earlier invoice is recognised as one when it is conve
 
 ## Validation
 
-Every draft is validated on save. Before a number is assigned, `pint_ae::check` re-validates the
-document against the UAE rules (seller TIN/TRN, buyer identifiers, reverse charge buyer TRN, IBAN for
-credit transfers, and so on; for a consumer only the VAT rules above) and returns field-level errors
-that the editor highlights.
+Every draft is validated on save, with the code lists of PINT AE 1.0.5 (`backend/src/codelists.rs`, generated by
+`scripts/codelists.sh` from the official genericode files): currencies ISO 4217 (ibr-cl-04), countries ISO 3166-1
+(ibr-cl-14, every address), units UN/ECE Recommendation 20 with Recommendation 21 (ibr-cl-23; items and lines; the
+editors offer the 30 most used) and Peppol endpoint schemes (EAS, ibr-cl-25). Before a number is assigned,
+`pint_ae::check` re-validates the document against the UAE rules (seller TIN/TRN, buyer identifiers and endpoint,
+reverse charge buyer TRN, IBAN for credit transfers, deliver-to, beneficiary, and that a summary, deemed-supply or
+margin-scheme document is never wholly exempt or out of scope, ibr-157-ae; for a consumer only the VAT rules above)
+and returns field-level errors that the editor highlights.
 
-Run the official artefacts against generated samples of every scenario:
+Run the official artefacts against generated documents:
 
 ```bash
 ./scripts/validate-pint-ae.sh
+# ok    buyer-not-onboarded-invoice.xml
+# ok    continuous-supply-invoice.xml
 # ok    credit-note.xml
-# ok    debit-note.xml
-# ok    deposit-final-invoice.xml
-# ok    disclosed-agent-invoice.xml
-# ok    export-invoice.xml
-# ok    foreign-currency-invoice.xml
-# ok    margin-scheme-invoice.xml
-# ok    out-of-scope-invoice.xml
-# ok    reverse-charge-invoice.xml
-# ok    self-billed-credit-note.xml
-# ok    self-billed-invoice.xml
-# ok    standard-invoice.xml
+# …     (29 samples, one per scenario)
+# 1309 documents (29 samples, 1280 flag and category combinations), 0 failed
 ```
 
-The script downloads and caches the OASIS UBL 2.1 XSD, the OpenPeppol PINT AE 1.0.5 Schematron
+The samples (`pint_ae::tests::samples`) cover every scenario above: each transaction flag, buyers not on Peppol
+and abroad, deliver-to and triangular sales, free-zone beneficiaries, deemed supplies to a business and to a
+person, a seller not registered for VAT (`480` with the TIN as IBT-032), `81` and volume-discount credit notes, a
+government buyer (`CD`) paying by cheque, and self-billing with the supplier's IBAN. The **matrix**
+(`pint_ae::tests::matrix`) builds every combination of the eight transaction flags with each tax category, as an
+invoice and a credit note, to a buyer in the UAE and abroad, and keeps those the draft validation and the
+pre-issue check accept: the Schematron must accept them all, so `check` never lets through what the ASP would
+refuse. The script downloads and caches the OASIS UBL 2.1 XSD, the OpenPeppol PINT AE 1.0.5 Schematron
 (`PINT-UBL-validation-preprocessed`, `PINT-jurisdiction-aligned-rules`; the PINT AE Self-Billing 1.0.5
-artefacts for self-billed documents) and Saxon-HE. It fails on any
+artefacts for self-billed documents) and Saxon-HE, and runs each validator once per folder. It fails on any
 XSD error or any fatal assertion. CI runs it on every push.
 
 ## Connecting an ASP
@@ -413,6 +504,8 @@ L.L.C. Its UAE API is public
   page, a cut-off body) is an error (`424`) and the stored state stays. `400` on submit → *rejected* with the
   rule ids.
 - **Test**: `GET /v1/participants/{participant}`.
+- **Participant lookup** (*Check on Peppol* on a customer): `GET /v1/peppol/lookup/{scheme:value}`, answered
+  from the SML and SMP; `data.is_registered` sets the customer's e-invoicing status.
 - **Terms**: Flick's [terms and conditions](https://www.flick.network/en/terms-and-conditions) (updated
   23 October 2024) say nothing about the API; they forbid reproducing or reverse engineering Flick's own
   software, which a client of its published API does not do.
@@ -447,7 +540,10 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 
 **Status** `GET {endpoint}/documents/{id}`
 
-Both return JSON:
+**Participant lookup** `GET {endpoint}/participants/{scheme:value}` (optional; *Check on Peppol*) answers
+`{ "is_registered": true | false }` from the Peppol SML/SMP.
+
+Submit and status return JSON:
 
 ```json
 { "id": "asp-reference", "status": "submitted | accepted | delivered | rejected | failed", "message": "optional detail" }
@@ -480,6 +576,11 @@ terms allow a published client: implement them in [`backend/src/asp.rs`](../back
 | HS code | IBT-158 | `ItemClassificationCode[@listID='HS']` |
 | Reverse-charge goods type | BTAE-09 | `CommodityClassification/NatureCode` |
 | Principal's TRN (agent billing) | BTAE-14 | `SellerSupplierParty/Party/PartyIdentification/ID` |
+| Buyer's Peppol participant (else its TIN, or a predefined endpoint) | IBT-049, scheme IBT-049-1 (EAS) | `AccountingCustomerParty/Party/EndpointID/@schemeID` |
+| Buyer's TIN (else its tax number abroad, or a person's Emirates ID) | IBT-046 | `AccountingCustomerParty/Party/PartyIdentification/ID` (`@schemeID="0235"` for a TIN) |
+| Free-zone beneficiary's identifier | BTAE-01 | `BuyerCustomerParty/Party/PartyIdentification/ID` |
+| Deliver-to date, address, recipient and its TRN or TIN | IBT-072, IBG-15, IBT-070 | `Delivery/ActualDeliveryDate`, `DeliveryLocation/Address`, `DeliveryParty/PartyName/Name`, `DeliveryParty/PartyIdentification/ID` |
+| Supplier profile IBAN (self-billed credit transfer) | IBT-084 | `PaymentMeans/PayeeFinancialAccount/ID` |
 | Item custom fields marked "print" (frozen on issue) | IBG-32: IBT-160 name, IBT-161 value | `Item/AdditionalItemProperty/Name`, `Value` |
 
 Other custom fields never reach the XML: PINT AE has no element for user-defined document data (the

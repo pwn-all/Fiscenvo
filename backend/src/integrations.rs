@@ -366,8 +366,20 @@ const SETTINGS: &[&str] =
 /// document to a customer or supplier, `paid` books a payroll run as paid.
 // `override`: letting goods out without their digital tax stamps (excise) is a person's exceptional decision.
 // `refunds`: money back to a card through its payment provider; `resolve`: closing such a refund by hand.
-const CRITICAL_VERBS: &[&str] =
-    &["issue", "submit", "email", "approve", "reopen", "mark-filed", "paid", "override", "refunds", "resolve"];
+/// A Peppol participant lookup (`customers/{id}/peppol-check`) calls out to the e-invoicing provider, as a submission.
+const CRITICAL_VERBS: &[&str] = &[
+    "issue",
+    "submit",
+    "email",
+    "approve",
+    "reopen",
+    "mark-filed",
+    "paid",
+    "override",
+    "refunds",
+    "resolve",
+    "peppol-check",
+];
 
 fn insufficient(scope: Scope) -> AppError {
     AppError::new(

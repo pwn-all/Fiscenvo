@@ -172,7 +172,8 @@ async fn margin_scheme_agent_and_self_billing_month() {
     assert_eq!(t.get("2050"), dec("-1050"), "the credit lowers what is due to the insurer");
 
     // --- Self-billing: the dealer raises the towing company's invoice (a purchase) --------------------------
-    let towing_doc = json!({ "kind": "self_billed", "customer_id": towing, "issue_date": "2026-11-25", "payment_means": "42",
+    // Paid by cheque (20): a credit transfer would name the supplier's IBAN, which is on file only from December.
+    let towing_doc = json!({ "kind": "self_billed", "customer_id": towing, "issue_date": "2026-11-25", "payment_means": "20",
                              "lines": [service("Towing and recovery services, November", "3000")] });
     let err = hamad.fails(StatusCode::FORBIDDEN, "POST", &p("invoices"), Some(towing_doc.clone())).await;
     assert_eq!(err["error"], "area_restricted", "self-billed invoices need full purchases access");

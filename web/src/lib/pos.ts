@@ -339,7 +339,7 @@ export function offlineReceipt(o: {
 		currency: o.sale.code,
 		exchange_rate: o.sale.rate,
 		transaction_flags: '00000000',
-		payment_means: card > 0n && applied <= 0n ? '48' : '10',
+		payment_means: card > 0n && applied <= 0n ? '54' : '10', // the server's: a card sale is a credit card (UAE list)
 		lines: o.lines,
 		payments: [],
 		totals,

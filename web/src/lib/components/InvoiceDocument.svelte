@@ -43,11 +43,17 @@
 	const isOrder = $derived((invoice.kind as string) === 'sales_order');
 	const isQuote = $derived((invoice.kind as string) === 'quote' || isOrder);
 	const selfBilled = $derived(invoice.kind === 'self_billed');
+	// A deemed supply: nobody pays it (no bank details); a free-zone beneficiary other than the buyer (BTAE-01).
+	const deemed = $derived(invoice.transaction_flags?.[1] === '1');
+	const beneficiary = $derived(invoice.transaction_flags?.[0] === '1' ? invoice.beneficiary : undefined);
+	const delivery = $derived(invoice.delivery?.address || invoice.delivery?.party_name ? invoice.delivery : undefined);
 	const title = $derived(
 		isQuote
 			? bi(isOrder ? 'p.sales_order' : 'p.quote')
 			: invoice.deposit && invoice.kind === 'invoice'
 				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
+			: deemed && invoice.kind === 'invoice'
+				? bi('p.deemed') // Decree-Law Art. 11, MoF guidelines §10.4 scenario 2
 			: selfBilled
 				? bi(invoice.credit_note ? 'p.self_billed_credit' : 'p.self_billed') // Executive Regulation Art. 60(4)(d), 59(9)(d)
 				: invoice.kind === 'credit_note'
@@ -118,6 +124,15 @@
 				{#if buyer.address?.emirate}<div class="muted">{emirateBoth(buyer.address.emirate)}</div>{/if}
 				{#if buyer.trn}<div>{@render L('p.trn')}: <strong class="mono">{buyer.trn}</strong></div>{/if}
 			{/if}
+			{#if delivery}
+				<div class="cap deliver">{@render L('p.deliver_to')}</div>
+				{#if delivery.party_name}<div class="strong">{delivery.party_name}</div>{/if}
+				{#if delivery.address}
+					<div class="muted">{addr(delivery.address)}</div>
+					{#if delivery.address.emirate}<div class="muted">{emirateBoth(delivery.address.emirate)}</div>{/if}
+				{/if}
+				{#if delivery.party_id}<div class="mono">{delivery.party_id}</div>{/if}
+			{/if}
 		</div>
 		<dl class="box facts">
 			<dt>{@render L('p.number')}</dt><dd class="mono strong">{invoice.number ?? '—'}</dd>
@@ -125,6 +140,8 @@
 			{#if invoice.due_date}<dt>{@render L(isOrder ? 'p.deliver_by' : isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
 			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
 			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
+			{#if invoice.delivery?.date}<dt>{@render L('p.delivered')}</dt><dd>{day(invoice.delivery.date)}</dd>{/if}
+			{#if beneficiary}<dt>{@render L('p.beneficiary')}</dt><dd>{[beneficiary.name, beneficiary.id].filter(Boolean).join(' · ')}</dd>{/if}
 			{#if ref?.original_number}
 				<dt>{@render L('p.original_invoice')}</dt>
 				<dd class="mono">{ref.original_number} {day(ref.original_issue_date)}</dd>
@@ -190,7 +207,11 @@
 				{@const b = bi('p.agent')}
 				<p class="rc"><span>{b.en} <strong>{principal.legal_name || principal.name}</strong>{principal.trn ? `, TRN ${principal.trn}` : ''}</span><span lang="ar" dir="rtl">{b.ar} <strong>{principal.legal_name || principal.name}</strong></span></p>
 			{/if}
-			{#if seller.bank?.iban && !selfBilled}
+			{#if deemed && !isQuote}
+				{@const b = bi('p.deemed_note')}
+				<p class="rc strong">{b.en}<br /><span lang="ar" dir="rtl">{b.ar}</span></p>
+			{/if}
+			{#if seller.bank?.iban && !selfBilled && !deemed}
 				<div class="cap">{@render L('p.bank')}</div>
 				<div>{seller.bank.bank_name ?? ''} {seller.bank.account_name ? `· ${seller.bank.account_name}` : ''}</div>
 				<div class="mono">IBAN {seller.bank.iban}{seller.bank.swift ? ` · SWIFT ${seller.bank.swift}` : ''}</div>
@@ -236,6 +257,9 @@
 </article>
 
 <style>
+	.deliver {
+		margin-top: 10px;
+	}
 	.link {
 		overflow-wrap: anywhere;
 	}

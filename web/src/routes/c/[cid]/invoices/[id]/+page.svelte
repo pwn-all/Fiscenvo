@@ -348,6 +348,13 @@
 			(['not_sent', 'failed', 'rejected'].includes(inv.einvoice.status) || (inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()))
 	);
 	const selfBilled = $derived(inv?.kind === 'self_billed');
+	// A predefined endpoint: nobody receives the e-invoice over Peppol (MoF guidelines §10.2.2, §10.4); the buyer
+	// gets the PDF tax invoice instead (Send, below).
+	const reportedOnly = $derived(
+		({ '0235:9900000097': t('pe.notice_97'), '0235:9900000098': t('pe.notice_98'), '0235:9900000099': t('pe.notice_99') } as Record<string, string>)[
+			inv?.buyer_endpoint ?? ''
+		]
+	);
 	const sbCredit = $derived(selfBilled && !!inv?.credit_note);
 	const title = $derived(
 		inv?.number ?? (inv?.kind === 'credit_note' ? t('ed.new_credit') : sbCredit ? t('sb.credit_title') : selfBilled ? t('sb.title') : t('inv.draft_number'))
@@ -367,9 +374,10 @@
 				<a href="/c/{cid}/invoices{inv.kind === 'invoice' ? '' : `?kind=${inv.kind}`}" class="small">← {t('inv.title')}</a>
 				<div class="row">
 					<h1 class="mono">{title}</h1>
-					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} creditNote={sbCredit} />
+					<StatusBadges status={inv.status} payment={inv.payment_status} einvoice={inv.einvoice.status} kind={inv.kind} debitNote={!!inv.debit_note} creditNote={sbCredit} deemed={inv.deemed} />
 					{#if inv.b2c}<span class="badge info">{t('b2c.badge')}</span>{/if}
 					{#if inv.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}
+					{#if inv.deemed || inv.transaction_flags?.[1] === '1'}<span class="badge accent">{t('dm.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
 				</div>
 				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}{#if inv.sales_order_id} · <a href="/c/{cid}/orders/{inv.sales_order_id}">{t('so.view_order')}</a>{/if}</p>
@@ -422,6 +430,8 @@
 
 		{#if inv.b2c && inv.status === 'draft'}
 			<p class="alert info no-print" style="margin-bottom: 16px">{t('b2c.draft')}</p>
+		{:else if reportedOnly && inv.status === 'draft'}
+			<p class="alert info no-print" style="margin-bottom: 16px">{reportedOnly}</p>
 		{/if}
 
 		<div class="layout">
@@ -448,6 +458,7 @@
 							</p>
 						{/if}
 						{#if inv.einvoice.message}<p class="small muted">{inv.einvoice.message}</p>{/if}
+						{#if reportedOnly}<p class="alert info small" role="status">{reportedOnly}</p>{/if}
 						<dl class="kv small">
 							{#if inv.einvoice.asp_ref}<dt>{t('view.asp_ref')}</dt><dd class="mono">{inv.einvoice.asp_ref}</dd>{/if}
 							{#if inv.uuid}<dt>{t('view.uuid')}</dt><dd class="mono">{inv.uuid}</dd>{/if}
