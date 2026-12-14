@@ -339,6 +339,9 @@ struct Inputs {
     income: Vec<crate::bank::Income>,
     /// Corrections of earlier returns reported in this one.
     corrections: Vec<Correction>,
+    /// Purchases of the period claiming input tax more than one period after the one they could first be claimed in
+    /// (`vat_inputs`).
+    late: Vec<Uuid>,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
@@ -371,6 +374,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         recovery: None,
         income: Vec::new(),
         corrections: Vec::new(),
+        late: Vec::new(),
     })
 }
 
@@ -380,6 +384,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
+    inp.late = claimed_late(&cal, &inp.expenses, p);
     let s = recovery::load(st, ctx).await?;
     // The purchases of the tax year before the period (its wash-up) up to the period's end; the scheme's assets bring
     // their own purchase.
@@ -390,6 +395,23 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
         recovery::Docs { invoices, expenses: &expenses, disposals: &disposals, capital: &capital, income: &income };
     inp.recovery = recovery::for_return(&s, &cal, &docs, p.start, p.end).map(Box::new);
     Ok(inp)
+}
+
+/// Purchases a return for `p` claims later than VATP017 allows: input tax is recovered in the first period in which
+/// the tax invoice is received (and payment intended, Decree-Law Art. 55(1); Executive Regulation Art. 54(2)), or in
+/// the next one; a later claim needs a voluntary disclosure for one of those two returns instead.
+fn claimed_late(cal: &Settings, expenses: &[StoredExpense], p: &Period) -> Vec<Uuid> {
+    expenses
+        .iter()
+        .filter(|e| !e.data.credit_note && !e.data.claimable_vat_aed().is_zero())
+        .filter(|e| {
+            let Some(date) = v::parse_date(&e.data.date) else { return false };
+            let received = e.data.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
+            let first = vat_period(cal, received);
+            first.end.next_day().is_some_and(|d| vat_period(cal, d).end < p.start)
+        })
+        .map(|e| e.id)
+        .collect()
 }
 
 /// The documents and VAT figures a return for `[start, end]` uses, so other exports (the FTA Audit
@@ -483,8 +505,9 @@ fn vat_figures(
             }
         }
     }
-    for e in &inp.expenses {
-        let (d, t) = (&e.data, e.data.totals());
+    // Line by line: one bill can mix standard, exempt and reverse-charge supplies, each in its own box.
+    for d in inp.expenses.iter().flat_map(|e| e.data.parts()) {
+        let (d, t) = (&d, d.totals());
         // The input tax this document recovers itself; residual input tax is added below at the period's percentage.
         let direct =
             if d.attribution == "taxable" { d.recoverable_percent / Decimal::ONE_HUNDRED } else { Decimal::ZERO };
@@ -581,41 +604,52 @@ fn vat_figures(
     let over = by_period.iter().filter(|(_, net)| net.abs() > CORRECTION_LIMIT).map(|(p, _)| p.to_string()).collect();
     check(&mut checks, "correction_needs_voluntary_disclosure", "warning", over);
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
-    let std_exp = || inp.expenses.iter().filter(|e| e.data.treatment == "standard");
+    // Purchases one of whose lines matches.
+    let lines = |f: &dyn Fn(&expenses::ExpenseData) -> bool| -> Vec<String> {
+        inp.expenses.iter().filter(|e| e.data.parts().iter().any(f)).map(|e| e.id.to_string()).collect()
+    };
+    let std_line = |d: &expenses::ExpenseData| d.treatment == "standard";
     check(
         &mut checks,
         "expense_missing_trn",
         "error",
-        std_exp()
-            .filter(|e| {
-                e.data.supplier_trn.is_none() && !e.data.claimable_vat_aed().is_zero() && e.data.attribution != "exempt"
-            })
-            .map(|e| e.id.to_string())
-            .collect(),
+        lines(&|d| {
+            std_line(d) && d.supplier_trn.is_none() && !d.claimable_vat_aed().is_zero() && d.attribution != "exempt"
+        }),
     );
     check(
         &mut checks,
         "expense_vat_mismatch",
         "warning",
-        std_exp()
-            .filter(|e| (e.data.vat_amount - round2(e.data.net_amount * Decimal::new(5, 2))).abs() > Decimal::ONE)
-            .map(|e| e.id.to_string())
-            .collect(),
+        lines(&|d| std_line(d) && (d.vat_amount - round2(d.net_amount * Decimal::new(5, 2))).abs() > Decimal::ONE),
     );
     check(
         &mut checks,
         "blocked_input_claimed",
         "warning",
-        inp.expenses
-            .iter()
-            .filter(|e| {
-                ["entertainment", "vehicles"].contains(&e.data.category.as_str())
-                    && !e.data.claimable_vat_aed().is_zero()
-                    && e.data.attribution != "exempt"
-            })
-            .map(|e| e.id.to_string())
-            .collect(),
+        lines(&|d| {
+            ["entertainment", "vehicles"].contains(&d.category.as_str())
+                && !d.claimable_vat_aed().is_zero()
+                && d.attribution != "exempt"
+        }),
     );
+    // Employee benefits from Cabinet Decision 149/2026 on: input tax only under an exception of Art. 53(1)(c), and
+    // health insurance only for the employee, one spouse and three children under 18.
+    check(
+        &mut checks,
+        "employee_benefit_input_claimed",
+        "warning",
+        lines(&|d| {
+            let (Some(on), b) = (d.tax_point(), d.employee_benefit.clone().unwrap_or_default()) else { return false };
+            let days = d.service_period().map(|(s, e)| (e - s).whole_days() + 1);
+            d.category == "employee_benefits"
+                && on >= expenses::benefits_rule_from()
+                && !d.claimable_vat_aed().is_zero()
+                && d.attribution != "exempt"
+                && b.assess(on, days) != Ok(None)
+        }),
+    );
+    check(&mut checks, "input_tax_recovered_late", "warning", inp.late.iter().map(Uuid::to_string).collect());
     check(
         &mut checks,
         "customer_missing_trn",
@@ -657,7 +691,7 @@ fn vat_figures(
         let residual = ids(&|e| !e.data.totals().residual_vat_aed.is_zero());
         check(&mut checks, "expense_recovery_percent_unknown", "warning", residual);
     }
-    let suspended = ids(&|e| e.data.treatment == "import_goods" && e.data.customs == "suspended");
+    let suspended = ids(&|e| e.data.parts().iter().any(|d| d.treatment == "import_goods" && d.customs == "suspended"));
     check(&mut checks, "expense_import_suspended", "info", suspended);
 
     let mut figures = json!({

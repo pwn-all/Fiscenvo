@@ -1190,7 +1190,12 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     if !s.doc.input.credit() && s.doc.input.due_date.is_none() {
         let issue =
             v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
-        s.doc.input.due_date = Some((issue + Duration::days(seller.payment_terms_days.into())).to_string());
+        // The customer's payment terms, else the company's.
+        let due = customer
+            .data
+            .payment_terms
+            .map_or(issue + Duration::days(seller.payment_terms_days.into()), |t| t.due(issue));
+        s.doc.input.due_date = Some(due.to_string());
     }
     // A credit note settles its invoice on issue: at another exchange rate that would leave AED behind in
     // receivables, so it must use the invoice's rate (refused before anything is issued).
@@ -1396,10 +1401,10 @@ async fn load_principal(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> Ap
 /// e-invoice is converted (inbound.rs), with its XML attached; the expense carries the books and the VAT
 /// return (input tax, box 9), never the sales side. In the issuing transaction, so both commit or neither.
 /// A self-billed credit note is booked the same way as a supplier credit note (negative costs and input tax).
-/// While `bill`, the purchase of the invoice it corrects, is still to be paid, the credit note is applied to
-/// it: it takes the bill's payment date and method, so the payable falls by the credit and only the rest is
-/// paid. Otherwise the supplier owes the refund: received on the credit note's date unless its purchase is
-/// changed.
+/// While `bill`, the purchase of the invoice it corrects, is still owed, the credit note is applied to it in the same
+/// transaction (credit applied on both, `expenses::apply_credit`'s records): the bill owes that much less and only
+/// the rest is paid, whenever and however it is paid (a bill a payment batch holds keeps the open credit note for a
+/// later batch or by hand). Otherwise the supplier owes the refund: received on the credit note's date.
 async fn book_self_billed(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1417,22 +1422,61 @@ async fn book_self_billed(
         }
         _ => format!("Self-billed invoice {number}, raised by us for the supplier"),
     });
-    // Applied while the bill is still owed (approved or not) and paid no earlier than the credit note's date: an
-    // open credit note, which a payment batch of the bill sets against it (supplier_payments.rs), settled with it.
-    // shortcut: the bill's payment date is copied once; moved by hand, or the bill matched to a bank line alone,
-    // the credit note's stays (match both, or edit it); have it follow when credit notes are linked to bills.
     let open = bill.filter(|b| {
-        let unapproved = crate::expenses::StoredExpense { approval: None, ..(*b).clone() };
-        crate::supplier_payments::owed(&unapproved, today()).is_some()
-            && b.data.paid_date() >= v::parse_date(&data.date)
+        data.credit_note
+            && b.is_bill()
+            && b.open_balance() > Decimal::ZERO
+            && b.data.currency == data.currency
+            && b.data.reversal.is_none()
     });
     if let Some(b) = open {
-        (data.paid_at, data.payment_method) = (b.data.paid_at.clone(), b.data.payment_method.clone());
+        // An open credit note of the bill's supplier until it is applied.
+        (data.due_date, data.payment_method, data.supplier_id) =
+            (Some(data.date.clone()), b.data.payment_method.clone(), b.data.supplier_id);
+        data.payment_method = data.payment_method.filter(|m| m == "bank_transfer" || m == "cheque");
     }
     let date = data.validate()?;
     let approval = crate::purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let file = Some((xml.as_bytes(), "application/xml"));
-    crate::expenses::insert_row(tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await
+    let mut credit =
+        crate::expenses::insert_row(&mut *tx, ctx, data, date, file, approval, Some(ctx.auth.user_id)).await?;
+    // A bill a payment batch holds is paid as the batch froze it: the credit note stays open for a later one.
+    let batched = match open {
+        Some(b) => crate::expenses::in_open_batch(st, ctx, &[b.id]).await?,
+        None => false,
+    };
+    if let Some(b) = open.filter(|b| !batched && b.approval.is_none() && credit.approval.is_none()) {
+        let amount = b.open_balance().min(credit.open_balance());
+        let applied = crate::expenses::BillPayment {
+            id: Uuid::now_v7(),
+            date: today().to_string(),
+            amount,
+            method: "credit_note".into(),
+            reference: credit.data.document_number.clone(),
+            account: None,
+            applied_with: Some(credit.id),
+            by: None,
+        };
+        let other = crate::expenses::BillPayment {
+            method: "applied".into(),
+            reference: b.data.document_number.clone(),
+            applied_with: Some(b.id),
+            ..applied.clone()
+        };
+        crate::expenses::lock_rows(&mut *tx, ctx, &[b.id, credit.id]).await?;
+        crate::expenses::change_payments(st, &mut *tx, ctx, b.id, false, |_, list| {
+            list.push(applied);
+            Ok(())
+        })
+        .await?;
+        credit = crate::expenses::change_payments(st, &mut *tx, ctx, credit.id, false, |_, list| {
+            list.push(other);
+            Ok(())
+        })
+        .await?
+        .1;
+    }
+    Ok(credit)
 }
 
 /// Starts a draft credit note pre-filled from an issued invoice, or a self-billed credit note from an issued

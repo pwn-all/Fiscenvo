@@ -508,10 +508,10 @@ async fn moving_from_other_apps() {
     let bill = expenses.as_array().unwrap().iter().find(|e| e["document_number"] == "B-77").expect("open bill");
     assert_eq!((bill["net_amount"].as_str(), bill["imported_cutover"].as_str()), (Some("1050.00"), Some("2026-06-30")));
     let bill_id = bill["id"].as_str().unwrap().to_string();
-    let mut early = bill.clone();
-    early["paid_at"] = json!("2026-06-30");
-    let (status, err) = ceo.call("PUT", &format!("{base}/expenses/{bill_id}"), Some(early)).await;
-    assert_eq!((status, err["fields"]["paid_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
+    // Its payments are recorded after the cut-over only (the opening balance holds what was paid before).
+    let early = json!({ "date": "2026-06-30", "amount": "1050" });
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses/{bill_id}/payments"), Some(early)).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_cutover")));
     let bank = format!("{base}/bank");
     let account = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Current" }))).await;
     let statement = "Transaction Date;Description;Ref No.;Debit;Credit\n15/07/2026;OUTWARD TRANSFER;M1;1,050.00;\n";

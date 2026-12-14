@@ -1609,6 +1609,58 @@ mod plugins {
 }
 
 // ---------------------------------------------------------------------------
+// Purchases: files of bill lines and suggested lines (expenses.rs, io.rs)
+// ---------------------------------------------------------------------------
+
+mod purchases {
+    use super::*;
+
+    /// Rows of a purchase file are grouped into documents with lines (`io::group_lines`) and checked like a purchase
+    /// entered by hand; AI or on-device suggestions with lines are sanitized. Nothing panics, every row is used once,
+    /// and a document that passes validation adds up: its header is the sum of its lines.
+    #[test]
+    fn fuzz_purchase_lines() {
+        let s = seeds(&[
+            r#"[{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Rent","net_amount":"1000","vat_amount":"50","treatment":"standard"},{"date":"2026-11-20","supplier_name":"Gulf","document_number":"GS-1","description":"Insurance","net_amount":"500","vat_amount":"0","treatment":"exempt","account":"6450"}]"#,
+            r#"[{"date":"2026-11-20","supplier_name":"Gulf","description":"Bill","lines":[{"description":"a","net_amount":"-5","vat_amount":"-0.25"},{"description":"b","net_amount":"10","vat_amount":"0.5"}]}]"#,
+            r#"{"lines":[{"description":"Paper","net_amount":"1,000.00","vat_amount":"50","treatment":"standard","category":"office"},{"description":"x","net_amount":"1","vat_amount":null,"treatment":"zero","category":"employee_benefits"}]}"#,
+        ]);
+        const D: &[&[u8]] = &[
+            b"\"lines\":",
+            b"\"document_number\":",
+            b"\"net_amount\":",
+            b"\"-79228162514264337593543950335\"",
+            b"\"received_on\":",
+            b"\"due_date\":",
+            b"\"employee_benefit\":{\"exception\":",
+            b"[",
+            b"{",
+            b"null",
+        ];
+        fuzz("purchase lines", s, D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            let _ = crate::expenses::sanitize(&v);
+            let Some(rows) = v.as_array().cloned() else { return };
+            let n = rows.len();
+            let grouped = crate::io::group_lines(rows);
+            let mut firsts: Vec<usize> = grouped.iter().map(|(i, _)| *i).collect();
+            firsts.dedup();
+            assert!(grouped.len() <= n && firsts.len() == grouped.len() && firsts.iter().all(|i| *i < n));
+            for (_, row) in grouped {
+                let Ok(mut d) = serde_json::from_value::<crate::expenses::ExpenseData>(row) else { continue };
+                d.normalize();
+                if d.validate().is_ok() && !d.lines.is_empty() {
+                    let net: Decimal = d.lines.iter().map(|l| l.net_amount).sum();
+                    assert_eq!(net, d.net_amount);
+                    let t = d.totals();
+                    assert!(t.total_aed >= Decimal::ZERO || d.credit_note, "{t:?}");
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Webhooks and tokens (passkeys: passkeys.rs)
 // ---------------------------------------------------------------------------
 

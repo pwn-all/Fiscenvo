@@ -14,9 +14,11 @@
 		EXPENSE_CATEGORIES,
 		EXPENSE_TREATMENTS,
 		IMPORT_CUSTOMS,
+		type EmployeeBenefit,
 		type Expense,
 		type ExpenseInput,
 		type ExtractResult,
+		type PurchaseLine,
 		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import type { ProjectList } from '#lib/projects.ts';
@@ -28,6 +30,8 @@
 	import Picker from './Picker.svelte';
 	import { readReceipt, ReceiptError, type Engine } from '#lib/receipts/reader.ts';
 	import LinkedFiles from './LinkedFiles.svelte';
+	import BenefitFields from './BenefitFields.svelte';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 
 	let {
 		cid,
@@ -55,7 +59,27 @@
 	} = $props();
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
-	type MoreKey = 'service_start' | 'service_end' | 'capitalize' | 'useful_life_months' | 'paid_at' | 'payment_method' | 'deductibility' | 'private_percent' | 'connected_person' | 'credit_note' | 'debit_note' | 'project_id' | 'customs_release';
+	type MoreKey =
+		| 'service_start'
+		| 'service_end'
+		| 'capitalize'
+		| 'useful_life_months'
+		| 'paid_at'
+		| 'payment_method'
+		| 'deductibility'
+		| 'private_percent'
+		| 'connected_person'
+		| 'credit_note'
+		| 'debit_note'
+		| 'project_id'
+		| 'customs_release'
+		| 'lines'
+		| 'employee_benefit'
+		| 'account'
+		| 'received_on'
+		| 'vat_date'
+		| 'due_date'
+		| 'pay_later';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -91,8 +115,14 @@
 		service_end: expense?.service_end ?? '',
 		capitalize: expense?.capitalize ?? false,
 		useful_life_months: expense?.useful_life_months ? String(expense.useful_life_months) : '',
-		paid_later: !!expense?.paid_at && expense.paid_at !== expense.date,
+		// A bill to pay later (owed until its payments settle it); `paid_at` of a purchase paid when bought is kept.
+		bill: !!expense?.due_date,
+		due_date: expense?.due_date ?? '',
 		paid_at: expense?.paid_at ?? '',
+		received_on: expense?.received_on ?? '',
+		vat_later: !!expense?.vat_date,
+		vat_date: expense?.vat_date ?? '',
+		account: expense?.account ?? '',
 		payment_method: expense?.payment_method ?? '',
 		deductibility: expense?.deductibility ?? '',
 		private_percent: expense?.private_percent ?? '0',
@@ -102,6 +132,56 @@
 		customs_release: expense?.customs_release ?? false
 	});
 	let more = $state(initialMore());
+	// Lines of one supplier document (B001): each with its own category, VAT treatment, amounts and account.
+	type LineForm = { key: number; description: string; category: string; treatment: string; net_amount: string; vat_amount: string; recoverable_percent: string; account: string };
+	let lineKey = 0;
+	const lineForm = (l?: Partial<PurchaseLine>): LineForm => ({
+		key: ++lineKey,
+		description: l?.description ?? '',
+		category: l?.category ?? 'other',
+		treatment: l?.treatment ?? 'standard',
+		net_amount: l?.net_amount ?? '',
+		vat_amount: l?.vat_amount ?? '',
+		recoverable_percent: l?.recoverable_percent ?? (BLOCKED_CATEGORIES.includes(l?.category as never) ? '0' : '100'),
+		account: l?.account ?? ''
+	});
+	// svelte-ignore state_referenced_locally
+	const startLines = expense?.lines ?? prefill?.lines ?? [];
+	let lines = $state<LineForm[]>(startLines.map(lineForm));
+	let split = $state(startLines.length > 1);
+	function splitLines() {
+		lines = [
+			lineForm({ description: x.description, category: x.category as PurchaseLine['category'], treatment: x.treatment as PurchaseLine['treatment'], net_amount: x.net_amount, vat_amount: x.vat_amount, recoverable_percent: x.recoverable_percent, account: more.account || null }),
+			lineForm()
+		];
+		split = true;
+	}
+	function oneLine() {
+		const l = lines[0];
+		if (l) Object.assign(x, { category: l.category, treatment: l.treatment, net_amount: sumAmounts(lines.map((m) => m.net_amount)), vat_amount: sumAmounts(lines.map((m) => m.vat_amount)), recoverable_percent: l.recoverable_percent });
+		split = false;
+	}
+	const lineNet = $derived(sumAmounts(lines.map((l) => decimalInput(l.net_amount))));
+	const lineVat = $derived(sumAmounts(lines.map((l) => decimalInput(l.vat_amount))));
+	// svelte-ignore state_referenced_locally
+	let benefit = $state<EmployeeBenefit>({ exception: 'none', ...(expense?.employee_benefit ?? {}) });
+	// svelte-ignore state_referenced_locally
+	let lastException = benefit.exception;
+	$effect(() => {
+		const e = benefit.exception;
+		if (e === lastException) return;
+		lastException = e;
+		if (!recTouched && x.category === 'employee_benefits') x.recoverable_percent = e === 'none' ? '0' : '100';
+	});
+	// The chart's own expense accounts, for a cost booked elsewhere than its category's account.
+	let accounts = $state<{ value: string; label: string }[]>([]);
+	onMount(() => {
+		get<{ accounts: { code: string; name: string; type: string }[] }>(`/api/companies/${cid}/ledger/settings`).then(
+			(s) => (accounts = s.accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} ${a.name}` }))),
+			() => {} // the account choice is optional
+		);
+	});
+	const accountOptions = $derived([{ value: '', label: t('bill.account_default') }, ...accounts]);
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
 	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
 	let errors = $state<Record<string, string>>({});
@@ -133,6 +213,8 @@
 		if (c === lastCategory) return;
 		lastCategory = c;
 		if (!recTouched) x.recoverable_percent = BLOCKED_CATEGORIES.includes(c as never) ? '0' : '100';
+		// An advance is money held with the supplier: no VAT, paid when made.
+		if (c === 'supplier_advance') Object.assign(x, { treatment: 'out_of_scope', vat_amount: '0' }), (more.bill = false);
 	});
 
 	// Attachment: undefined = unchanged, null = remove, object = upload on save.
@@ -201,6 +283,10 @@
 
 	function apply(suggestion: Record<string, unknown>) {
 		const filled: string[] = [];
+		if (Array.isArray(suggestion.lines) && suggestion.lines.length > 1) {
+			lines = (suggestion.lines as Partial<PurchaseLine>[]).map(lineForm);
+			split = true;
+		}
 		for (const [k, v] of Object.entries(suggestion)) {
 			if (v === undefined || v === null || v === '' || !(k in x)) continue;
 			x[k as keyof Form] = String(v);
@@ -284,9 +370,24 @@
 				more.capitalize && more.doc !== 'credit_note' && !release && !(/^\d+$/.test(more.useful_life_months) && +more.useful_life_months >= 1 && +more.useful_life_months <= 600)
 					? 'out_of_range'
 					: null,
-			paid_at: more.paid_later && !isDate(more.paid_at) ? 'invalid_date' : null,
-			private_percent: isDecimal(more.private_percent || '0', 2) && Number(more.private_percent || 0) <= 100 ? null : 'out_of_range'
+			due_date: more.bill && more.due_date && (!isDate(more.due_date) || more.due_date < x.date) ? 'out_of_range' : null,
+			received_on: more.received_on && (!isDate(more.received_on) || more.received_on < x.date) ? 'out_of_range' : null,
+			vat_date: more.vat_later && more.doc !== 'credit_note' && (!isDate(more.vat_date) || more.vat_date < (more.received_on || x.date)) ? 'out_of_range' : null,
+			private_percent: isDecimal(more.private_percent || '0', 2) && Number(more.private_percent || 0) <= 100 ? null : 'out_of_range',
+			...(split ? lineErrors() : {})
 		});
+	}
+
+	function lineErrors(): Record<string, string | null> {
+		const out: Record<string, string | null> = {};
+		lines.forEach((l, i) => {
+			out[`lines.${i}.description`] = length(l.description, 1, 500);
+			out[`lines.${i}.net_amount`] = isDecimal(decimalInput(l.net_amount), 2, true) ? null : 'invalid_decimal';
+			out[`lines.${i}.vat_amount`] = !l.vat_amount.trim() || isDecimal(decimalInput(l.vat_amount), 2, true) ? null : 'invalid_decimal';
+			out[`lines.${i}.recoverable_percent`] = isDecimal(l.recoverable_percent, 2) && Number(l.recoverable_percent) <= 100 ? null : 'out_of_range';
+		});
+		if (Number(lineNet) < 0) out.lines = 'out_of_range';
+		return out;
 	}
 
 	async function submit(e: SubmitEvent) {
@@ -303,16 +404,34 @@
 			category: x.category as ExpenseInput['category'],
 			currency: x.currency,
 			exchange_rate: x.currency === 'AED' ? undefined : x.exchange_rate.trim(),
-			net_amount: x.net_amount.trim(),
-			vat_amount: x.vat_amount.trim() || '0',
-			treatment: x.treatment as ExpenseInput['treatment'],
+			net_amount: split ? lineNet : x.net_amount.trim(),
+			vat_amount: split ? lineVat : x.vat_amount.trim() || '0',
+			treatment: (split ? lines[0].treatment : x.treatment) as ExpenseInput['treatment'],
 			recoverable_percent: x.recoverable_percent.trim(),
+			lines: split
+				? lines.map((l) => ({
+						description: l.description.trim(),
+						category: l.category as PurchaseLine['category'],
+						treatment: l.treatment as PurchaseLine['treatment'],
+						net_amount: decimalInput(l.net_amount).trim(),
+						vat_amount: decimalInput(l.vat_amount).trim() || '0',
+						recoverable_percent: l.recoverable_percent.trim(),
+						account: l.account || null,
+						attribution: x.attribution as PurchaseLine['attribution']
+					}))
+				: undefined,
+			account: split ? undefined : more.account || null,
+			employee_benefit: !split && x.category === 'employee_benefits' ? benefit : undefined,
+			received_on: more.received_on || undefined,
+			vat_date: more.vat_later && more.doc !== 'credit_note' ? more.vat_date : undefined,
+			due_date: more.bill ? more.due_date || undefined : undefined,
+			pay_later: more.bill,
 			notes: opt(x.notes),
 			service_start: more.period && !more.capitalize && !release ? more.service_start : undefined,
 			service_end: more.period && !more.capitalize && !release ? more.service_end : undefined,
 			capitalize: more.capitalize && more.doc !== 'credit_note' && !release,
 			useful_life_months: more.capitalize && more.doc !== 'credit_note' && !release ? Number(more.useful_life_months) : undefined,
-			paid_at: more.paid_later ? more.paid_at : undefined,
+			paid_at: more.bill ? undefined : more.paid_at || undefined,
 			payment_method: (more.payment_method || undefined) as ExpenseInput['payment_method'],
 			deductibility: more.deductibility || undefined,
 			private_percent: more.private_percent.trim() || '0',
@@ -433,6 +552,13 @@
 		<div class="grid c2">
 			<div class:ai={ai('date')}><Field id="ex-date" disabled={frozen} label={t('exp.date')} type="date" bind:value={x.date} error={errors.date} /></div>
 			<div class:ai={ai('document_number')}><Field id="ex-doc" disabled={frozen} label={t('exp.document_number')} bind:value={x.document_number} optional dir="ltr" error={errors.document_number} /></div>
+			<div><Field id="ex-received" disabled={frozen} label={t('bill.received_on')} type="date" bind:value={more.received_on} optional hint={t('bill.received_hint')} error={errors.received_on} /></div>
+			{#if more.doc !== 'credit_note'}
+				<div class="stack tight">
+					<label class="check"><input type="checkbox" bind:checked={more.vat_later} disabled={frozen} /><span>{t('bill.claim_later')}</span></label>
+					{#if more.vat_later}<Field id="ex-vat-date" disabled={frozen} label={t('bill.vat_date')} type="date" bind:value={more.vat_date} hint={t('bill.vat_date_hint')} error={errors.vat_date} />{/if}
+				</div>
+			{/if}
 			<div class:ai={ai('supplier_name')}><Field id="ex-supplier" disabled={frozen} label={t('exp.supplier_name')} bind:value={x.supplier_name} error={errors.supplier_name} /></div>
 			<div class:ai={ai('supplier_trn')}>
 				<Field
@@ -449,7 +575,7 @@
 				/>
 			</div>
 			<div class:ai={ai('supplier_country')}><CountrySelect id="ex-country" disabled={frozen} label={t('exp.supplier_country')} bind:value={x.supplier_country} error={errors.supplier_country} /></div>
-			<div class:ai={ai('category')}><Field id="ex-category" disabled={frozen} label={t('exp.category')} bind:value={x.category} options={categories} /></div>
+			{#if !split}<div class:ai={ai('category')}><Field id="ex-category" disabled={frozen} label={t('exp.category')} bind:value={x.category} options={categories} /></div>{/if}
 			<div class="span2" class:ai={ai('description')}><Field id="ex-desc" disabled={frozen} label={t('exp.description')} bind:value={x.description} error={errors.description} /></div>
 			{#if projects.length || more.project_id}
 				<div>
@@ -461,6 +587,7 @@
 					/>
 				</div>
 			{/if}
+			{#if !split}
 			<div class:ai={ai('treatment')}><Field id="ex-treatment" disabled={frozen} label={t('exp.treatment')} bind:value={x.treatment} options={treatments} /></div>
 			{#if imported}
 				<div><Field id="ex-permit" disabled={frozen} label={t('exp.permit_no')} bind:value={x.permit_no} optional maxlength={20} dir="ltr" hint={t('exp.permit_no_hint')} error={errors.permit_no} /></div>
@@ -472,12 +599,45 @@
 					{/if}
 				</div>
 			{/if}
+			{/if}
 			<div class:ai={ai('currency')}><Field id="ex-currency" disabled={frozen} label={t('ed.currency')} bind:value={x.currency} options={currencies} /></div>
 			{#if x.currency !== 'AED'}
 				<div class:ai={ai('exchange_rate')}>
 					<FxRate {cid} id="ex-fx" disabled={frozen} label={t('ed.exchange_rate')} currency={x.currency} date={x.date} bind:value={x.exchange_rate} error={errors.exchange_rate} />
 				</div>
 			{/if}
+			{#if split}
+				<div class="span2 stack tight">
+					<div class="row between wrap">
+						<span class="label">{t('bill.lines')}</span>
+						{#if !frozen}<button type="button" class="btn sm ghost" onclick={oneLine}>{t('bill.one_line')}</button>{/if}
+					</div>
+					{#if errors.lines}<span class="err" role="alert">{tc('v', errors.lines)}</span>{/if}
+					{#each lines as l, i (l.key)}
+						<div class="card line stack tight">
+							<div class="row between">
+								<strong class="small">{t('bill.line_n', { n: i + 1 })}</strong>
+								{#if !frozen && lines.length > 2}
+									<button type="button" class="btn sm ghost icon" aria-label={t('bill.remove_line', { n: i + 1 })} title={t('bill.remove_line', { n: i + 1 })} onclick={() => (lines = lines.filter((m) => m.key !== l.key))}><Icon name="trash" size={16} /></button>
+								{/if}
+							</div>
+							<div class="grid c3">
+								<div class="span-all"><Field id="ex-l{i}-desc" disabled={frozen} label={t('exp.description')} bind:value={l.description} error={errors[`lines.${i}.description`]} /></div>
+								<Field id="ex-l{i}-cat" disabled={frozen} label={t('exp.category')} bind:value={l.category} options={categories} />
+								<Field id="ex-l{i}-treat" disabled={frozen} label={t('exp.treatment')} bind:value={l.treatment} options={treatments} />
+								{#if accounts.length}<Field id="ex-l{i}-acct" disabled={frozen} label={t('bill.account')} bind:value={l.account} options={accountOptions} error={errors[`lines.${i}.account`]} />{/if}
+								<Field id="ex-l{i}-net" disabled={frozen} label={t('exp.net_amount')} bind:value={l.net_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.net_amount`]} />
+								<Field id="ex-l{i}-vat" disabled={frozen} label={t('exp.vat_amount')} bind:value={l.vat_amount} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.vat_amount`]} />
+								<Field id="ex-l{i}-rec" disabled={frozen} label={t('exp.recoverable')} bind:value={l.recoverable_percent} inputmode="decimal" dir="ltr" error={errors[`lines.${i}.recoverable_percent`]} />
+							</div>
+						</div>
+					{/each}
+					<div class="row between wrap">
+						{#if !frozen}<button type="button" class="btn sm" onclick={() => (lines = [...lines, lineForm()])}><Icon name="plus" size={16} />{t('bill.add_line')}</button>{:else}<span></span>{/if}
+						<span class="small">{t('bill.lines_total')}: <span class="num strong">{money(lineNet, x.currency)}</span> + <span class="num">{money(lineVat, x.currency)}</span></span>
+					</div>
+				</div>
+			{:else}
 			<div class:ai={ai('net_amount')}><Field id="ex-net" disabled={frozen} label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>
 			<div class:ai={ai('vat_amount')}>
 				<Field
@@ -505,12 +665,24 @@
 					oninput={() => (recTouched = true)}
 				/>
 			</div>
+				{#if accounts.length && x.category !== 'supplier_advance'}
+					<div><Field id="ex-account" disabled={frozen} label={t('bill.account')} bind:value={more.account} options={accountOptions} error={errors.account} /></div>
+				{/if}
+				{#if x.category !== 'supplier_advance' && !frozen}
+					<div class="span2 stack tight">
+						<button type="button" class="btn sm ghost split" onclick={splitLines}><Icon name="plus" size={16} />{t('bill.split')}</button>
+						<span class="hint">{t('bill.split_hint')}</span>
+					</div>
+				{/if}
+			{/if}
 			{#if showAttribution}
 				<div class="span2" class:ai={ai('attribution')}>
 					<Picker id="ex-attribution" disabled={frozen} label={t('vr.attribution')} bind:value={x.attribution} options={attributions} error={errors.attribution} />
 				</div>
 			{/if}
 		</div>
+		{#if !split && x.category === 'employee_benefits'}<BenefitFields id="ex-benefit" bind:value={benefit} disabled={frozen} />{/if}
+		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
 		{:else if showAttribution && x.attribution === 'exempt'}<p class="small muted">{t('vr.preview_exempt')}</p>
 		{:else if recoverable}<p class="small muted">{t('exp.recoverable_preview', { amount: money(recoverable, x.currency) })}</p>{/if}
@@ -524,8 +696,9 @@
 					options={[{ value: '', label: t('lg.exp.method_default') }, ...PAY_METHODS.map((m) => ({ value: m, label: t(`lg.method.${m}`) }))]}
 				/>
 				<div class="stack tight">
-					<label class="check"><input type="checkbox" bind:checked={more.paid_later} /><span>{t('lg.exp.paid_later')}</span></label>
-					{#if more.paid_later}<Field id="ex-paid-at" label={t('lg.exp.paid_at')} type="date" bind:value={more.paid_at} hint={t('lg.exp.paid_at_hint')} error={errors.paid_at} />{/if}
+					<label class="check"><input type="checkbox" bind:checked={more.bill} disabled={x.category === 'supplier_advance'} /><span>{t('bill.pay_later')}</span></label>
+					{#if more.bill}<Field id="ex-due" label={t('bill.due_date')} type="date" bind:value={more.due_date} optional hint={t('bill.due_hint')} error={errors.due_date} />{/if}
+					<span class="hint">{t('bill.pay_later_hint')}</span>
 				</div>
 			</div>
 			{#if !more.capitalize && !release}
@@ -656,6 +829,15 @@
 	}
 	label.btn {
 		cursor: pointer;
+	}
+	.line {
+		padding: var(--s2);
+	}
+	.span-all {
+		grid-column: 1 / -1;
+	}
+	.split {
+		align-self: flex-start;
 	}
 	.ct summary {
 		cursor: pointer;

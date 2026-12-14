@@ -633,12 +633,99 @@ fn waiting(row: &Value) -> bool {
 
 fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Date)> {
     let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
+    // A restored bill keeps the payments that moved money (links to other records do not survive their new ids), as
+    // `add_payment` takes them: a money method, a reference of 100 characters at most, a bank account's code or cash;
+    // a planned date still to come makes a bill due then, as in manual entry.
+    let kept: Vec<expenses::BillPayment> = d
+        .paid()
+        .iter()
+        .filter(|p| d.due_date.is_some() && expenses::MONEY_METHODS.contains(&p.method.as_str()))
+        .filter(|p| v::parse_date(&p.date).is_some() && p.amount > rust_decimal::Decimal::ZERO && p.amount.scale() <= 2)
+        .map(|p| expenses::BillPayment {
+            id: Uuid::now_v7(),
+            reference: p.reference.as_deref().map(|r| r.trim().chars().take(100).collect()),
+            account: p.account.clone().filter(|c| crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH),
+            applied_with: None,
+            by: None,
+            ..p.clone()
+        })
+        .collect();
+    if kept.iter().map(|p| p.amount).sum::<rust_decimal::Decimal>() > d.gross() {
+        return Err(AppError::field("payments", "invalid"));
+    }
+    d.payments = Some(kept);
+    d.plan_as_bill(crate::invoices::today());
     d.normalize();
     let date = d.validate()?;
     if expenses::posting_dates(&d, None).iter().any(|date| filed.iter().any(|(s, e)| s <= date && date <= e)) {
         return Err(AppError::field("date", "period_locked"));
     }
     Ok((d, date))
+}
+
+/// What a row of a purchase file says about its line (`expenses::PurchaseLine`).
+const LINE_KEYS: [&str; 11] = [
+    "description",
+    "category",
+    "account",
+    "net_amount",
+    "vat_amount",
+    "treatment",
+    "customs",
+    "recoverable_percent",
+    "attribution",
+    "project_id",
+    "deductibility",
+];
+
+/// Rows of one supplier document (the same supplier, number and date: a file with a row per bill line, as other
+/// apps export bills) become one purchase with a line per row, its header from the first row. Each purchase comes
+/// with the index of its first row, which reports and confirmations name.
+pub(crate) fn group_lines(rows: Vec<Value>) -> Vec<(usize, Value)> {
+    let key = |r: &Value| -> Option<(String, String, String)> {
+        let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
+        let number = s("document_number").filter(|_| r.get("lines").is_none())?;
+        let supplier =
+            s("supplier_trn").map(v::compact_upper).unwrap_or_else(|| v::fold(s("supplier_name").unwrap_or("")));
+        Some((supplier, v::fold(number), s("date")?.to_string()))
+    };
+    let line = |r: &Value| -> Value {
+        let mut l = serde_json::Map::new();
+        for k in LINE_KEYS {
+            if let Some(x) = r.get(k) {
+                l.insert(k.into(), x.clone());
+            }
+        }
+        Value::Object(l)
+    };
+    let mut out: Vec<(usize, Value)> = Vec::new();
+    let mut first: HashMap<(String, String, String), usize> = HashMap::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let Some(k) = key(&row) else {
+            out.push((i, row));
+            continue;
+        };
+        match first.get(&k) {
+            Some(&at) => {
+                let head = &mut out[at].1;
+                if head.get("lines").is_none() {
+                    let own = line(head);
+                    head["lines"] = json!([own]);
+                }
+                let new = line(&row);
+                match head["lines"].as_array_mut() {
+                    // The same line again is the document twice (a row copied): left to the duplicate rule.
+                    Some(lines) if !lines.contains(&new) => lines.push(new),
+                    _ => out.push((i, row)),
+                }
+            }
+            None => {
+                first.insert(k, out.len());
+                out.push((i, row));
+            }
+        }
+    }
+    out
 }
 
 /// Supplier documents by folded number, each with where it was seen: `{date}` of a purchase already recorded
@@ -710,6 +797,9 @@ async fn insert_expenses(
         .collect::<AppResult<Vec<_>>>()?;
     crate::suppliers::hold(&mut *tx, ctx, &mut linked).await?;
     for ((_, date, approval), d) in rows.iter().zip(&linked) {
+        let mut d = d.clone();
+        d.payments.get_or_insert_with(Vec::new);
+        let d = &d;
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO expenses (id, company_id, date, data, approval, submitted_by) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -777,12 +867,14 @@ async fn import_expenses(
     // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
     // which saves waiting for that lock may hold.
     let mut rows = Vec::new();
-    for (i, row) in req.rows.into_iter().enumerate() {
+    for (i, row) in group_lines(req.rows) {
         let waits = waiting(&row);
         let parsed = match expense_row(row, &filed) {
-            Ok((mut d, date)) => {
-                import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await.map(|_| (d, date))
-            }
+            Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
+                // The accounts it names are checked against the chart, as for a purchase entered by hand.
+                Ok(()) => crate::ledger::check_accounts(&st, &ctx, &mut d).await.map(|_| (d, date)),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         let (mut d, date) = match parsed {
@@ -1051,6 +1143,10 @@ async fn import_backup(
             }
             Ok(p) => p,
         };
+        if let Err(e) = crate::ledger::check_accounts(&st, &ctx, &mut d).await {
+            report.error("expenses", i, e);
+            continue;
+        }
         if !unlinked(&mut d, approval.is_some()) {
             report.skipped += 1;
             continue;
@@ -1185,6 +1281,37 @@ pub(crate) async fn table_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B001: rows of one supplier document (same supplier, number and date) become one purchase with a line per row;
+    /// other rows stay as they are, each named by its first row.
+    #[test]
+    fn rows_of_one_bill_become_lines() {
+        let row = |n: &str, date: &str, desc: &str, net: &str, treatment: &str| {
+            json!({ "date": date, "supplier_name": "Gulf Supplies", "supplier_trn": "100222333444003", "document_number": n,
+                    "description": desc, "net_amount": net, "vat_amount": "0", "treatment": treatment, "category": "office" })
+        };
+        let rows = vec![
+            row("GS-1", "2026-11-20", "Shelving", "1000", "standard"),
+            row("GS-2", "2026-11-20", "Other bill", "10", "zero"),
+            row("gs-1 ", "2026-11-20", "Insurance", "500", "exempt"),
+            row("GS-1", "2026-11-21", "Same number, another day", "5", "zero"),
+            row("GS-1", "2026-11-20", "Shelving", "1000", "standard"),
+        ];
+        let grouped = group_lines(rows);
+        // The copied row (4) stays a document of its own, for the duplicate rule to flag.
+        assert_eq!(grouped.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 3, 4]);
+        let lines = grouped[0].1["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            (lines[0]["description"].as_str(), lines[1]["treatment"].as_str()),
+            (Some("Shelving"), Some("exempt"))
+        );
+        assert!(grouped[1].1.get("lines").is_none() && grouped[2].1.get("lines").is_none());
+        assert!(grouped[3].1.get("lines").is_none());
+        let mut d: ExpenseData = serde_json::from_value(grouped[0].1.clone()).unwrap();
+        d.normalize();
+        assert_eq!((d.net_amount.to_string(), d.lines.len()), ("1500".to_string(), 2));
+    }
 
     #[test]
     fn expense_import_checks_service_and_payment_dates() {

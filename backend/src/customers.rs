@@ -39,6 +39,36 @@ pub struct CustomerData {
     /// Custom fields (docs/CUSTOMIZATION.md), checked by `custom_fields::check` where people enter them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// When this customer pays; `None`: the company's payment terms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_terms: Option<PaymentTerms>,
+}
+
+/// Payment terms agreed with a customer or a supplier (docs/SUPPLIERS.md "Payment terms"): due `days` after the
+/// document's date, or after the end of its month.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PaymentTerms {
+    pub days: u16,
+    pub end_of_month: bool,
+}
+
+impl PaymentTerms {
+    pub fn due(&self, from: time::Date) -> time::Date {
+        let base = if self.end_of_month {
+            time::Date::from_calendar_date(from.year(), from.month(), from.month().length(from.year()))
+                .expect("last day of month")
+        } else {
+            from
+        };
+        base + time::Duration::days(self.days.into())
+    }
+
+    pub fn validate(&self, e: &mut Errors, field: &str) {
+        if self.days > 365 {
+            e.add(format!("{field}.days"), "out_of_range");
+        }
+    }
 }
 
 impl CustomerData {
@@ -99,6 +129,9 @@ impl CustomerData {
             e.add("trn", "required");
         }
         self.address.validate(&mut e, "address.");
+        if let Some(t) = &self.payment_terms {
+            t.validate(&mut e, "payment_terms");
+        }
         e.finish()
     }
 }

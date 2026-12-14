@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -145,10 +145,21 @@
 		e.preventDefault();
 		busy = 'bill';
 		try {
-			const r = await post<{ purchase_order: PurchaseOrder; expense: { id: string } }>(`${base}/bill`, {
-				date: bill.date,
-				document_number: bill.document_number.trim() || undefined
-			});
+			const send = (allow_duplicate: boolean) =>
+				post<{ purchase_order: PurchaseOrder; expense: { id: string } }>(`${base}/bill`, {
+					date: bill.date,
+					document_number: bill.document_number.trim() || undefined,
+					allow_duplicate
+				});
+			let r;
+			try {
+				r = await send(false);
+			} catch (err) {
+				// The supplier's invoice number is already recorded: the purchase form's confirmation (FTA checklist 2.17).
+				if (!(err instanceof ApiError && err.error === 'duplicate')) throw err;
+				if (!(await ask({ title: t('exp.duplicate_title'), body: t('exp.duplicate_body'), confirm: t('exp.duplicate_confirm') }))) return;
+				r = await send(true);
+			}
 			po = r.purchase_order;
 			billOpen = false;
 			toast(t('po.billed_toast'));

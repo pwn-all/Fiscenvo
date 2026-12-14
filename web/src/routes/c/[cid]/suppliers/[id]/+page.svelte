@@ -18,6 +18,8 @@
 	import CustomFields from '#lib/components/CustomFields.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
+	import PaymentTermsField from '#lib/components/PaymentTermsField.svelte';
+	import type { PaymentTerms } from '#lib/types.ts';
 	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -25,7 +27,7 @@
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
-	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values });
+	let form = $state({ name: '', trn: '', email: '', country: 'AE', iban: '', bic: '', custom_fields: {} as Values, payment_terms: null as PaymentTerms | null });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -37,7 +39,16 @@
 			orders = r.orders;
 			bills = r.bills;
 			const s = r.supplier;
-			form = { name: s.name, trn: s.trn ?? '', email: s.email ?? '', country: s.country, iban: s.iban ?? '', bic: s.bic ?? '', custom_fields: { ...(s.custom_fields ?? {}) } };
+			form = {
+				name: s.name,
+				trn: s.trn ?? '',
+				email: s.email ?? '',
+				country: s.country,
+				iban: s.iban ?? '',
+				bic: s.bic ?? '',
+				custom_fields: { ...(s.custom_fields ?? {}) },
+				payment_terms: s.payment_terms ?? null
+			};
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -61,7 +72,8 @@
 				country: form.country,
 				iban: blank(form.iban),
 				bic: blank(form.bic),
-				custom_fields: $state.snapshot(form.custom_fields)
+				custom_fields: $state.snapshot(form.custom_fields),
+				payment_terms: $state.snapshot(form.payment_terms)
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -115,6 +127,7 @@
 					<Field id="sup-iban" label={t('sup.iban')} bind:value={form.iban} optional dir="ltr" hint={t('sup.iban_hint')} error={errors.iban} readonly={!write} />
 					<Field id="sup-bic" label={t('sup.bic')} bind:value={form.bic} optional dir="ltr" error={errors.bic} readonly={!write} />
 				</div>
+				{#key supplier.id}<PaymentTermsField id="sup-terms" bind:value={form.payment_terms} hint={t('terms.supplier_hint')} error={errors['payment_terms.days']} />{/key}
 				{#if write}<CustomFields {cid} record="supplier" bind:values={form.custom_fields} {errors} idp="sup-cf" />{/if}
 				{#if write}
 					<div class="row between">
@@ -168,10 +181,11 @@
 								<span class="row wrap">
 									<span class="strong mono">{b.number ?? '—'}</span>
 									<span class="badge {tone(b.state)}">{tc('sup.state', b.state)}</span>
+									{#if b.overdue}<span class="badge danger">{t('pay.overdue')}</span>{/if}
 									{#if b.batch}<a class="small" href="/c/{cid}/supplier-payments/{b.batch.id}">{b.batch.number}</a>{/if}
 								</span>
 								<span class="small muted">
-									{date(b.date)}{#if b.due_date && b.state !== 'paid'} · {t('sup.due', { date: date(b.due_date) })}{/if}{#if b.paid_at} · {t('sup.paid_on', { date: date(b.paid_at) })}{/if}
+									{date(b.date)}{#if b.due_date && b.state !== 'paid'}{' · '}{t('sup.due', { date: date(b.due_date) })}{/if}{#if b.paid_at}{' · '}{t('sup.paid_on', { date: date(b.paid_at) })}{/if}
 								</span>
 							</span>
 							<span class="num strong">{money(b.amount, b.currency)}</span>

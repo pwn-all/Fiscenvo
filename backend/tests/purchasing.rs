@@ -155,11 +155,13 @@ async fn purchase_orders_and_approvals() {
     assert_eq!(billed["purchase_order"]["status"], "billed");
     assert_eq!(billed["purchase_order"]["expense_id"], expense["id"]);
     assert_eq!(ceo.call("POST", &format!("{po_url}/bill"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    // A bill to pay later, due on the supplier's terms (none: on its date), owed until a payment is recorded.
+    assert_eq!((expense["due_date"].as_str(), expense["open_balance"].as_str()), (Some("2026-05-20"), Some("8400.00")));
     let bs = ceo.ok("GET", &format!("{l}/balance-sheet?as_of=2026-05-31"), None).await;
     assert_eq!(
         (amount(&bs["assets"], "1200"), amount(&bs["liabilities"], "2000")),
-        (Decimal::from(8000), Decimal::ZERO),
-        "stock stays, nothing is owed twice"
+        (Decimal::from(8000), Decimal::from(8400)),
+        "stock stays, the bill is owed once (VAT included), the receipt's payable moved onto it"
     );
     let pl = ceo.ok("GET", &format!("{l}/profit-and-loss?from=2026-05-01&to=2026-05-31"), None).await;
     assert_eq!(num(&pl["net_profit"]), Decimal::ZERO, "goods in stock are not a cost yet: {pl}");
@@ -421,4 +423,94 @@ async fn purchase_orders_receive_and_bill_once() {
     ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-04-30" }))).await;
     let (status, err) = ceo.call("POST", &format!("{base}/expenses/{late_id}/approve"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}
+
+/// B001 and B002: billing an order keeps its lines and their VAT categories (a line per order line, no collapse), and
+/// runs the duplicate check of manual entry: a supplier invoice already recorded is refused (409 duplicate, the
+/// existing purchase named) unless confirmed; two clicks still make one purchase.
+#[tokio::test]
+async fn billing_an_order_keeps_lines_and_checks_duplicates() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("polines-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let order = async |ceo: &mut Browser, lines: Value| {
+        let po = json!({ "supplier": { "name": "Seat Co", "trn": "100222333444003" }, "issue_date": "2026-05-01",
+                         "currency": "AED", "lines": lines });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(po)).await;
+        let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+        url
+    };
+    let line = |description: &str, price: &str, category: &str| json!({ "description": description, "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": category });
+    // S and E lines: one purchase with two lines, each in its own box.
+    let po1 =
+        order(&mut ceo, json!([line("Chairs", "1000", "S"), line("Insurance of the delivery", "500", "E")])).await;
+    let billed =
+        ceo.ok("POST", &format!("{po1}/bill"), Some(json!({ "date": "2026-05-20", "document_number": "S-1" }))).await;
+    let e = &billed["expense"];
+    let lines: Vec<(String, String)> = e["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["treatment"].as_str().unwrap().into(), l["vat_amount"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(lines, [("standard".into(), "50.00".into()), ("exempt".into(), "0".into())], "{e}");
+    assert_eq!((num(&e["net_amount"]), num(&e["open_balance"])), (Decimal::from(1500), Decimal::from(1550)));
+    let q2 = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    let b9 = q2["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap().clone();
+    assert_eq!(
+        (num(&b9["amount"]), num(&b9["vat"])),
+        (Decimal::from(1000), Decimal::from(50)),
+        "only the S line in box 9"
+    );
+
+    // S-9 typed in by hand, then an order billed with S-9: refused, naming the purchase; confirmed, recorded.
+    let manual = json!({ "date": "2026-05-21", "supplier_name": "Seat Co", "supplier_trn": "100222333444003", "document_number": "S-9",
+                         "description": "Chairs", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+                         "treatment": "standard" });
+    let manual = ceo.ok("POST", &format!("{base}/expenses"), Some(manual)).await;
+    let po2 = order(&mut ceo, json!([line("Chairs", "100", "S")])).await;
+    let s9 = json!({ "date": "2026-05-22", "document_number": "S-9" });
+    let (status, err) = ceo.call("POST", &format!("{po2}/bill"), Some(s9.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")));
+    assert!(err["message"].as_str().unwrap().contains(manual["id"].as_str().unwrap()), "{err}");
+    assert_eq!(ceo.ok("GET", &po2, None).await["status"], "sent", "the order is not billed");
+    let count =
+        async |ceo: &mut Browser| ceo.ok("GET", &format!("{base}/expenses"), None).await.as_array().unwrap().len();
+    let before = count(&mut ceo).await;
+    // Two clicks on "Record anyway" at once: one purchase.
+    let mut confirmed = s9.clone();
+    confirmed["allow_duplicate"] = json!(true);
+    let mut tab = ceo.clone();
+    let bill2 = format!("{po2}/bill");
+    let (a, b) =
+        tokio::join!(ceo.call("POST", &bill2, Some(confirmed.clone())), tab.call("POST", &bill2, Some(confirmed)));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    assert_eq!(count(&mut ceo).await, before + 1, "exactly one more purchase");
 }

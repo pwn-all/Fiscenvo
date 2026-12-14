@@ -45,6 +45,8 @@ pub mod acct {
     pub const INVENTORY: &str = "1200";
     pub const VAT_INPUT: &str = "1300";
     pub const PREPAID: &str = "1400";
+    /// Money paid to suppliers ahead of their bills (`expenses` category `supplier_advance`).
+    pub const SUPPLIER_ADVANCES: &str = "1450";
     pub const FIXED_ASSETS: &str = "1500";
     pub const ACCUMULATED_DEPRECIATION: &str = "1590";
     pub const PAYABLES: &str = "2000";
@@ -74,6 +76,8 @@ pub mod acct {
     pub const UTILITIES: &str = "6200";
     pub const SALARIES: &str = "6300";
     pub const GRATUITY: &str = "6310";
+    /// Goods and services employees use for their own benefit (`expenses` category `employee_benefits`).
+    pub const STAFF_BENEFITS: &str = "6320";
     pub const TRAVEL: &str = "6400";
     pub const ENTERTAINMENT: &str = "6500";
     pub const VEHICLES: &str = "6600";
@@ -113,6 +117,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::INVENTORY, "Inventory", AccountType::Asset),
     (acct::VAT_INPUT, "VAT recoverable (input)", AccountType::Asset),
     (acct::PREPAID, "Prepaid expenses", AccountType::Asset),
+    (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
     (acct::FIXED_ASSETS, "Property, plant and equipment", AccountType::Asset),
     (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
@@ -139,6 +144,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::UTILITIES, "Utilities", AccountType::Expense),
     (acct::SALARIES, "Salaries and wages", AccountType::Expense),
     (acct::GRATUITY, "End-of-service gratuity", AccountType::Expense),
+    (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
     (acct::TRAVEL, "Travel", AccountType::Expense),
     (acct::ENTERTAINMENT, "Entertainment", AccountType::Expense),
     (acct::VEHICLES, "Vehicles", AccountType::Expense),
@@ -172,6 +178,8 @@ pub fn expense_account(category: &str) -> &'static str {
         "marketing" => acct::MARKETING,
         "office" => acct::OFFICE,
         "bank_charges" => acct::BANK_CHARGES,
+        "employee_benefits" => acct::STAFF_BENEFITS,
+        "supplier_advance" => acct::SUPPLIER_ADVANCES,
         _ => acct::OTHER_EXPENSES,
     }
 }
@@ -319,6 +327,79 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
     }
     all.sort_by(|a, b| a.code.cmp(&b.code));
     Ok(all)
+}
+
+/// Checks the accounts a purchase names (each an expense account of the chart) and books the lines of a category
+/// whose standard code a custom account of the company already holds (the default chart took the code later) on the
+/// account of that role instead (`role_code`), never on the unrelated one.
+pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
+    let role = |category: &str| match category {
+        "employee_benefits" => Some((acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense)),
+        "supplier_advance" => Some((acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset)),
+        _ => None,
+    };
+    // An advance is held on the role's account only, chosen here every time (its stored code, an asset, would fail
+    // the expense check below on the next edit).
+    if d.category == "supplier_advance" {
+        d.account = None;
+    }
+    let mut wanted: Vec<(Option<usize>, Option<String>, &str)> =
+        d.lines.iter().enumerate().map(|(i, l)| (Some(i), l.account.clone(), l.category.as_str())).collect();
+    if d.lines.is_empty() {
+        wanted.push((None, d.account.clone(), d.category.as_str()));
+    }
+    if wanted.iter().all(|(_, a, c)| a.is_none() && role(c).is_none()) {
+        return Ok(());
+    }
+    let s = settings(st, ctx).await?;
+    let chart = full_chart(st, ctx, &s).await?;
+    let mut e = Errors::default();
+    let mut roles = Vec::new();
+    for (i, account, category) in &wanted {
+        let field = i.map_or_else(|| "account".to_string(), |i| format!("lines.{i}.account"));
+        match (account, role(category)) {
+            (Some(a), _) if !chart.iter().any(|x| x.code == *a && x.kind == AccountType::Expense) => {
+                e.add(field, "invalid")
+            }
+            (None, Some(r)) if s.accounts.iter().any(|x| x.code == r.0) => roles.push((*i, r)),
+            _ => {}
+        }
+    }
+    e.finish()?;
+    for (i, (code, name, kind)) in roles {
+        let code = role_code(st, ctx, code, name, kind).await?;
+        match i {
+            Some(i) => d.lines[i].account = Some(code),
+            None => d.account = Some(code),
+        }
+    }
+    Ok(())
+}
+
+/// The company's account for a standard role whose code (`code`) a custom account took first: its custom account of
+/// that name, else a new one at the next free code after `code` (recorded in the chart, so the role keeps it).
+async fn role_code(st: &AppState, ctx: &CompanyCtx, code: &str, name: &str, kind: AccountType) -> AppResult<String> {
+    let mut tx = ctx.begin(&st.db).await?;
+    // The lock `add_account` and `bank::create_account` allocate codes under.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let mut s = settings(st, ctx).await?;
+    if let Some(a) = s.accounts.iter().find(|a| a.name == name && a.kind == kind) {
+        return Ok(a.code.clone());
+    }
+    let taken = full_chart(st, ctx, &s).await?;
+    let start: u32 = code.parse().unwrap_or(0);
+    let free = (start + 1..start + 100)
+        .map(|n| n.to_string())
+        .find(|c| kind_by_code(c) == kind && !taken.iter().any(|a| a.code == *c))
+        .ok_or_else(|| AppError::conflict("no_free_code", format!("No free account code near {code} for {name}")))?;
+    s.accounts.push(CustomAccount { code: free.clone(), name: name.into(), kind });
+    save_settings(&mut tx, ctx, &s).await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.account_added", json!({ "code": free })).await;
+    Ok(free)
 }
 
 /// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
@@ -710,9 +791,48 @@ fn paid_from(d: &crate::expenses::ExpenseData) -> &str {
 /// Cost of an expense in AED: net plus the VAT that cannot be recovered. Residual input tax waits in 1300 until
 /// the VAT period's apportionment (`recovery::postings`); a release from customs suspension adds no goods again.
 pub fn expense_cost(e: &StoredExpense) -> Decimal {
-    let t = e.data.totals();
-    let goods = if e.data.customs_release { Decimal::ZERO } else { t.net_aed };
-    goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed
+    part_costs(&e.data).iter().map(|(_, c)| *c).sum()
+}
+
+/// The cost of each line by the account it is booked to (lines sharing an account added up, in line order).
+fn part_costs(d: &crate::expenses::ExpenseData) -> Vec<(String, Decimal)> {
+    let mut out: Vec<(String, Decimal)> = Vec::new();
+    for p in d.parts() {
+        let t = p.totals();
+        let goods = if p.customs_release { Decimal::ZERO } else { t.net_aed };
+        let cost = goods + t.vat_aed - t.recoverable_vat_aed - t.residual_vat_aed;
+        let account = p.cost_account();
+        match out.iter_mut().find(|(a, _)| *a == account) {
+            Some(x) => x.1 += cost,
+            None => out.push((account, cost)),
+        }
+    }
+    out
+}
+
+/// A debit, or a credit when negative.
+fn signed(account: &str, amount: Decimal) -> PostLine {
+    if amount.is_sign_negative() { PostLine::credit(account, -amount) } else { PostLine::debit(account, amount) }
+}
+
+/// A bill's payments that move money, in AED at its rate, with the account each leaves: once nothing is left to pay
+/// the last one takes the exchange rounding, so the payable clears exactly. Credit applied moves none.
+fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<(Date, Decimal, String)> {
+    let (fx, ps) = (e.data.fx(), e.data.paid());
+    let mut aed: Vec<Decimal> = ps.iter().map(|p| round2(p.amount * fx)).collect();
+    if e.open_balance().is_zero()
+        && let Some(last) = ps.iter().rposition(|p| p.ledger_account().is_some())
+    {
+        let others: Decimal = aed.iter().enumerate().filter(|(i, _)| *i != last).map(|(_, a)| *a).sum();
+        aed[last] = total_aed - others;
+    }
+    let mut out: Vec<(Date, Decimal, String)> = ps
+        .iter()
+        .zip(aed)
+        .filter_map(|(p, a)| Some((v::parse_date(&p.date)?, a, p.ledger_account()?.to_string())))
+        .collect();
+    out.sort_by_key(|x| x.0);
+    out
 }
 
 pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
@@ -733,26 +853,32 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
     }
     let d = &e.data;
-    if let Some(cutover) = e.imported {
-        // An open bill brought over from another app: the opening journal holds the payable, so only
-        // its payment after the cut-over posts (an explicit paid date; until then it stays unpaid).
-        let paid = d.paid_at.as_deref().and_then(v::parse_date).filter(|p| *p > cutover);
-        let Some(paid) = paid else { return Vec::new() };
+    let reference = d.document_number.clone().unwrap_or_default();
+    if e.imported.is_some() {
+        // An open bill brought over from another app: the opening journal holds the payable, so only its payments
+        // after the cut-over post (`add_payment` and bank matches refuse earlier ones).
         let t = d.totals();
-        let to_pay = t.net_aed + t.vat_aed;
-        let money = paid_from(d);
         let memo = format!("Paid: {}", d.supplier_name);
-        let reference = d.document_number.clone().unwrap_or_default();
-        return vec![entry(
-            paid,
-            "expense_payment",
-            e.id,
-            &reference,
-            &memo,
-            vec![PostLine::debit(acct::PAYABLES, to_pay), PostLine::credit(money, to_pay)],
-        )];
+        return bill_payments_aed(e, t.net_aed + t.vat_aed)
+            .into_iter()
+            .filter(|(day, ..)| e.imported.is_some_and(|c| *day > c))
+            .map(|(day, aed, account)| {
+                let lines = vec![PostLine::debit(acct::PAYABLES, aed), PostLine::credit(&account, aed)];
+                entry(day, "expense_payment", e.id, &reference, &memo, lines)
+            })
+            .collect();
     }
-    let (Some(date), Some(paid)) = (v::parse_date(&d.date), d.paid_date()) else { return Vec::new() };
+    let (Some(date), Some(paid)) = (d.tax_point(), d.paid_date()) else { return Vec::new() };
+    let t = d.totals();
+    let costs = part_costs(d);
+    let cost: Decimal = costs.iter().map(|c| c.1).sum();
+    let memo = format!("{}: {}", d.supplier_name, d.description);
+    let money = paid_from(d);
+    // Self-assessed VAT is owed to the FTA, not paid to the supplier (`total_aed` leaves it out).
+    let self_assessed: Decimal = d.parts().iter().filter(|p| p.self_assessed()).map(|p| p.totals().vat_aed).sum();
+    let (input, to_pay) = (t.recoverable_vat_aed + t.residual_vat_aed, t.total_aed);
+    // A bill is paid by the payments recorded on it; anything else when bought (`paid_at`, else its date).
+    let bill = e.is_bill() && !to_pay.is_zero();
     // Paid by an employee (an expense claim): owed to them from its date; the cash basis counts it when
     // the company reimburses them (`paid_at`, set by the reimbursement), not before.
     let paid = match (d.payment_method.as_deref(), basis) {
@@ -763,21 +889,13 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
         },
         _ => paid,
     };
-    let t = d.totals();
-    let cost = expense_cost(e);
-    let account = expense_account(&d.category);
-    let reference = d.document_number.clone().unwrap_or_default();
-    let memo = format!("{}: {}", d.supplier_name, d.description);
-    let money = paid_from(d);
-    // Self-assessed VAT is owed to the FTA, not paid to the supplier (`total_aed` leaves it out).
-    let (self_assessed, to_pay) = (if d.self_assessed() { t.vat_aed } else { Decimal::ZERO }, t.total_aed);
-    let mut lines = vec![
-        PostLine::debit(acct::VAT_INPUT, t.recoverable_vat_aed + t.residual_vat_aed),
-        PostLine::credit(acct::VAT_OUTPUT, self_assessed),
-    ];
+    let mut lines = vec![PostLine::debit(acct::VAT_INPUT, input), PostLine::credit(acct::VAT_OUTPUT, self_assessed)];
     if basis == Basis::Cash {
+        if bill {
+            return cash_bill(e, costs, input, self_assessed, to_pay, &reference, &memo);
+        }
         // Everything, capital purchases included, is a cost of the day it is paid.
-        lines.push(PostLine::debit(account, cost));
+        lines.extend(costs.iter().map(|(a, c)| PostLine::debit(a, *c)));
         lines.push(PostLine::credit(money, to_pay));
         return vec![entry(paid, "expense", e.id, &reference, &memo, lines)];
     }
@@ -787,25 +905,28 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     if d.capitalize {
         lines.push(PostLine::debit(acct::FIXED_ASSETS, cost));
     } else if let Some((start, end)) = spread_over {
-        let schedule = spread(cost, start, end);
-        let before: Decimal = schedule.iter().filter(|(w, _)| *w < date).map(|x| x.1).sum();
+        // Each account's cost over the period by days, one entry a month.
+        let schedules: Vec<(&str, Vec<(Date, Decimal)>)> =
+            costs.iter().map(|(a, c)| (a.as_str(), spread(*c, start, end))).collect();
+        let before: Decimal = schedules.iter().flat_map(|(_, s)| s).filter(|(w, _)| *w < date).map(|x| x.1).sum();
         lines.push(PostLine::debit(acct::ACCRUED_EXPENSES, before));
         lines.push(PostLine::debit(acct::PREPAID, cost - before));
-        for (when, amount) in schedule {
-            let contra = if when < date { acct::ACCRUED_EXPENSES } else { acct::PREPAID };
-            out.push(entry(
-                when,
-                "expense_recognition",
-                e.id,
-                &reference,
-                &format!("Cost incurred: {memo}"),
-                vec![PostLine::debit(account, amount), PostLine::credit(contra, amount)],
-            ));
+        for (k, (when, _)) in schedules[0].1.iter().enumerate() {
+            let contra = if *when < date { acct::ACCRUED_EXPENSES } else { acct::PREPAID };
+            let mut month: Vec<PostLine> = schedules.iter().map(|(a, s)| PostLine::debit(a, s[k].1)).collect();
+            month.push(PostLine::credit(contra, schedules.iter().map(|(_, s)| s[k].1).sum()));
+            out.push(entry(*when, "expense_recognition", e.id, &reference, &format!("Cost incurred: {memo}"), month));
         }
     } else {
-        lines.push(PostLine::debit(account, cost));
+        lines.extend(costs.iter().map(|(a, c)| PostLine::debit(a, *c)));
     }
-    if paid == date {
+    if bill {
+        lines.push(PostLine::credit(acct::PAYABLES, to_pay));
+        for (day, aed, account) in bill_payments_aed(e, to_pay) {
+            let pay = vec![PostLine::debit(acct::PAYABLES, aed), PostLine::credit(&account, aed)];
+            out.push(entry(day, "expense_payment", e.id, &reference, &format!("Paid: {memo}"), pay));
+        }
+    } else if paid == date {
         lines.push(PostLine::credit(money, to_pay));
     } else {
         lines.push(PostLine::credit(acct::PAYABLES, to_pay));
@@ -822,12 +943,52 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     out
 }
 
+/// A bill on the cash basis: each payment recognises the same share of every line's cost, of the input VAT and of
+/// the self-assessed VAT, taken on what has been paid so far so the shares add up to the whole; the cent a share's
+/// rounding leaves goes to the largest cost, and the payment that settles the bill takes what is left of each.
+fn cash_bill(
+    e: &StoredExpense,
+    costs: Vec<(String, Decimal)>,
+    input: Decimal,
+    self_assessed: Decimal,
+    to_pay: Decimal,
+    reference: &str,
+    memo: &str,
+) -> Vec<Posting> {
+    let largest = (0..costs.len()).max_by_key(|&i| costs[i].1.abs()).unwrap_or(0);
+    let mut parts = costs;
+    parts.push((acct::VAT_INPUT.into(), input));
+    parts.push((acct::VAT_OUTPUT.into(), -self_assessed));
+    let mut booked = vec![Decimal::ZERO; parts.len()];
+    let mut paid = Decimal::ZERO;
+    let mut out = Vec::new();
+    for (day, aed, account) in bill_payments_aed(e, to_pay) {
+        paid += aed;
+        let mut shares: Vec<Decimal> = parts
+            .iter()
+            .zip(&booked)
+            .map(|((_, whole), done)| (if paid >= to_pay { *whole } else { round2(*whole * paid / to_pay) }) - done)
+            .collect();
+        let rest = aed - shares.iter().sum::<Decimal>();
+        shares[largest] += rest;
+        let mut lines: Vec<PostLine> = parts.iter().zip(&shares).map(|((a, _), x)| signed(a, *x)).collect();
+        lines.push(PostLine::credit(&account, aed));
+        for (b, x) in booked.iter_mut().zip(&shares) {
+            *b += x;
+        }
+        out.push(entry(day, "expense", e.id, reference, memo, lines));
+    }
+    out
+}
+
 /// Corporate Tax tags of an expense, for the P&L tax summary.
 #[derive(Clone, Debug)]
 pub struct ExpenseTax {
     pub deductibility: String,
     pub private_percent: Decimal,
     pub connected_person: bool,
+    /// The tag of each line's account where it differs (a bill with a client dinner on one line).
+    pub by_account: Vec<(String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,7 +1405,7 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
             .map(|o| o.name.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("{}: {}", e.data.supplier_name, e.data.description)),
-        acquired: v::parse_date(&e.data.date)?,
+        acquired: e.data.tax_point()?,
         cost: expense_cost(e),
         residual: overlay.map(|o| o.residual).unwrap_or_default(),
         useful_life_months: e.data.useful_life_months.unwrap_or(0),
@@ -1537,10 +1698,16 @@ fn tags(src: &Sources) -> HashMap<Uuid, ExpenseTax> {
     src.expenses
         .iter()
         .map(|e| {
+            let by_account = if e.data.lines.is_empty() {
+                Vec::new()
+            } else {
+                e.data.parts().iter().map(|p| (p.cost_account(), p.deductibility().to_string())).collect()
+            };
             let tax = ExpenseTax {
                 deductibility: e.data.deductibility().to_string(),
                 private_percent: e.data.private_percent,
                 connected_person: e.data.connected_person,
+                by_account,
             };
             (e.id, tax)
         })
@@ -1665,21 +1832,22 @@ fn tax_summary(
     let mut out = TaxSummary::default();
     for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else { continue };
-        let cost: Decimal = p
-            .lines
-            .iter()
-            .filter(|l| chart.get(&l.account).kind == AccountType::Expense)
-            .map(|l| l.debit - l.credit)
-            .sum();
-        if cost.is_zero() {
-            continue;
+        let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
+        for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
+            let t = tag.by_account.iter().find(|(a, _)| *a == l.account).map_or(tag.deductibility.as_str(), |x| &x.1);
+            match by_tag.iter_mut().find(|(x, _)| *x == t) {
+                Some(x) => x.1 += l.debit - l.credit,
+                None => by_tag.push((t, l.debit - l.credit)),
+            }
         }
-        // The private share is added back whole; only the business share follows its category's rule.
-        let private = round2(cost * tag.private_percent / Decimal::ONE_HUNDRED);
-        *out.by_deductibility.entry(tag.deductibility.clone()).or_default() += cost - private;
-        out.private_use += private;
-        if tag.connected_person {
-            out.connected_persons += cost;
+        for (deductibility, cost) in by_tag.into_iter().filter(|(_, c)| !c.is_zero()) {
+            // The private share is added back whole; only the business share follows its category's rule.
+            let private = round2(cost * tag.private_percent / Decimal::ONE_HUNDRED);
+            *out.by_deductibility.entry(deductibility.to_string()).or_default() += cost - private;
+            out.private_use += private;
+            if tag.connected_person {
+                out.connected_persons += cost;
+            }
         }
     }
     out
@@ -2568,7 +2736,7 @@ async fn update_asset(
         (a.reversal, a.corrects) = (None, None);
         let overlay = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| &s.data);
         kept_sale(&mut a, overlay);
-        let acquired = v::parse_date(&e.data.date).ok_or_else(AppError::not_found)?;
+        let acquired = e.data.tax_point().ok_or_else(AppError::not_found)?;
         validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
         ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
@@ -3068,6 +3236,121 @@ mod tests {
 
     fn chart0() -> Chart {
         Chart::of(chart(&LedgerSettings::default()))
+    }
+
+    /// Debit less credit per account of `postings` dated by `to`.
+    fn by_account(postings: &[Posting], to: &str) -> BTreeMap<String, Decimal> {
+        net_by_account(postings, None, day(to))
+    }
+
+    fn payment(date: &str, amount: &str) -> crate::expenses::BillPayment {
+        crate::expenses::BillPayment {
+            id: Uuid::now_v7(),
+            date: date.into(),
+            amount: d(amount),
+            account: Some("1010".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A bill with a rent line (6100, standard) and an insurance line on a custom account (6450, exempt), paid in two
+    /// parts: on the cash basis each payment takes the same share of every line (B006 with B001).
+    fn rent_and_insurance(payments: Vec<crate::expenses::BillPayment>) -> StoredExpense {
+        expense("2027-01-20", "0", "rent", |e| {
+            e.lines = vec![
+                crate::expenses::PurchaseLine {
+                    description: "Rent".into(),
+                    category: "rent".into(),
+                    net_amount: d("1000.00"),
+                    vat_amount: d("50.00"),
+                    ..Default::default()
+                },
+                crate::expenses::PurchaseLine {
+                    description: "Insurance".into(),
+                    category: "other".into(),
+                    account: Some("6450".into()),
+                    net_amount: d("500.00"),
+                    treatment: "exempt".into(),
+                    ..Default::default()
+                },
+            ];
+            e.normalize();
+            e.due_date = Some("2027-02-28".into());
+            e.payments = Some(payments);
+        })
+    }
+
+    #[test]
+    fn bills_post_each_line_and_each_payment() {
+        let paid = vec![payment("2027-02-10", "1000.00"), payment("2027-03-10", "550.00")];
+        let e = rent_and_insurance(paid.clone());
+        assert_eq!((e.data.gross(), e.open_balance()), (d("1550.00"), d("0.00")));
+        // Cash basis: 1,000 of 1,550 recognises 64.52% of every line, the rest with the second payment.
+        let cash = expense_postings(&e, Basis::Cash);
+        assert!(cash.iter().all(Posting::is_balanced));
+        let feb = by_account(&cash, "2027-02-28");
+        assert_eq!(
+            (feb["6100"], feb["1300"], feb["6450"], feb["1010"]),
+            (d("645.16"), d("32.26"), d("322.58"), d("-1000.00"))
+        );
+        let second: BTreeMap<String, Decimal> = net_by_account(&cash, Some(day("2027-03-01")), day("2027-03-31"));
+        assert_eq!((second["6100"], second["1300"], second["6450"]), (d("354.84"), d("17.74"), d("177.42")));
+        let all = by_account(&cash, "2027-03-31");
+        assert_eq!((all["6100"], all["1300"], all["6450"], all["1010"]), (d("1000"), d("50"), d("500"), d("-1550")));
+        // Accrual: the bill at its date, each payment on its own day; 2000 clears when the last one is made.
+        let acc = expense_postings(&e, Basis::Accrual);
+        assert!(acc.iter().all(Posting::is_balanced));
+        let jan = by_account(&acc, "2027-01-31");
+        assert_eq!((jan["6100"], jan["6450"], jan["1300"], jan["2000"]), (d("1000"), d("500"), d("50"), d("-1550")));
+        assert_eq!(by_account(&acc, "2027-02-28")["2000"], d("-550.00"));
+        assert_eq!(by_account(&acc, "2027-03-31").get("2000").copied().unwrap_or_default(), d("0"));
+        // Unpaid, it stays owed past its due date and moves no money, whatever the date.
+        let open = rent_and_insurance(Vec::new());
+        let acc = expense_postings(&open, Basis::Accrual);
+        let later = by_account(&acc, "2027-12-31");
+        assert_eq!((later["2000"], later.get("1010").copied().unwrap_or_default()), (d("-1550"), d("0")));
+        assert!(expense_postings(&open, Basis::Cash).is_empty(), "the cash basis waits for the money");
+        // Credit applied moves no money; an advance's application moves its share out of 1450.
+        let mut credited = rent_and_insurance(vec![payment("2027-02-10", "1000.00")]);
+        credited.data.payments.as_mut().unwrap().push(crate::expenses::BillPayment {
+            method: "credit_note".into(),
+            account: None,
+            applied_with: Some(Uuid::now_v7()),
+            ..payment("2027-02-15", "50.00")
+        });
+        credited.data.payments.as_mut().unwrap().push(crate::expenses::BillPayment {
+            method: "advance".into(),
+            account: None,
+            applied_with: Some(Uuid::now_v7()),
+            ..payment("2027-02-20", "500.00")
+        });
+        let acc = by_account(&expense_postings(&credited, Basis::Accrual), "2027-02-28");
+        assert_eq!((acc["2000"], acc["1010"], acc["1450"]), (d("-50.00"), d("-1000.00"), d("-500.00")));
+    }
+
+    /// A one-line purchase written as one line is stored and posted as the purchase itself (every purchase recorded
+    /// before lines), and the cash basis never splits it.
+    #[test]
+    fn one_line_is_the_purchase_itself() {
+        let legacy = expense("2026-11-02", "1000", "rent", |_| {});
+        let lined = expense("2026-11-02", "0", "office", |e| {
+            e.lines = vec![crate::expenses::PurchaseLine {
+                description: "Office rent".into(),
+                category: "rent".into(),
+                net_amount: d("1000"),
+                vat_amount: d("50.00"),
+                ..Default::default()
+            }];
+            e.normalize();
+        });
+        assert!(lined.data.lines.is_empty());
+        assert_eq!(lined.data.posted(), legacy.data.posted());
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let lines = |e: &StoredExpense| -> Vec<_> {
+                expense_postings(e, basis).into_iter().map(|p| (p.date, p.source, p.lines)).collect()
+            };
+            assert_eq!(lines(&lined), lines(&legacy));
+        }
     }
 
     fn all_balanced(ps: &[Posting]) {
@@ -3614,6 +3897,38 @@ mod tests {
         assert_eq!(pl.tax.private_use, d("525.00")); // 25% of 2,100 (vehicle VAT is blocked)
         assert_eq!(pl.tax.connected_persons, d("2100"));
         assert_eq!((pl.income_accrual_basis, pl.income_cash_basis), (d("5000"), Decimal::ZERO));
+    }
+
+    /// B001: each line of a bill keeps its own Corporate Tax tag (a client dinner on a hotel bill).
+    #[test]
+    fn line_tags_follow_their_accounts() {
+        let hotel = expense("2026-05-01", "0", "travel", |x| {
+            x.lines = vec![
+                crate::expenses::PurchaseLine {
+                    description: "Rooms".into(),
+                    category: "travel".into(),
+                    net_amount: d("1000"),
+                    vat_amount: d("50"),
+                    ..Default::default()
+                },
+                crate::expenses::PurchaseLine {
+                    description: "Client dinner".into(),
+                    category: "entertainment".into(),
+                    net_amount: d("400"),
+                    vat_amount: d("20"),
+                    recoverable_percent: Decimal::ZERO,
+                    ..Default::default()
+                },
+            ];
+            x.normalize();
+        });
+        let src = sources_of(vec![], vec![hotel]);
+        let pl = profit_and_loss_of(&src, &chart0(), day("2026-01-01"), day("2026-12-31"), Basis::Accrual);
+        assert_eq!(
+            (pl.tax.by_deductibility["normal"], pl.tax.by_deductibility["client_entertainment"]),
+            (d("1000"), d("420")),
+            "the dinner (its VAT blocked) is client entertainment, the rooms are not"
+        );
     }
 
     #[test]

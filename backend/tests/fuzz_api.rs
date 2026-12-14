@@ -141,6 +141,19 @@ const TALLY: &str = r#"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><L
 <ALLLEDGERENTRIES.LIST><LEDGERNAME>Oasis</LEDGERNAME><AMOUNT>-105.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100.00</AMOUNT></ALLLEDGERENTRIES.LIST>
 <ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>W</STOCKITEMNAME><ACTUALQTY>8 Nos</ACTUALQTY><AMOUNT>100.00</AMOUNT></ALLINVENTORYENTRIES.LIST></VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"#;
 
+fn purchase_rows() -> Value {
+    let row = |n: &str, net: &str, vat: &str, treatment: &str| {
+        json!({ "date": "2026-11-20", "supplier_name": "Gulf Supplies", "supplier_trn": "100222333444003", "document_number": n,
+                "description": format!("{treatment} line"), "category": "office", "currency": "AED", "net_amount": net,
+                "vat_amount": vat, "treatment": treatment, "due_date": "2026-12-20" })
+    };
+    json!([
+        row("GS-1", "1000", "50", "standard"),
+        row("GS-1", "500", "0", "exempt"),
+        row("GS-2", "10", "0.5", "standard")
+    ])
+}
+
 #[tokio::test]
 async fn fuzz_api_imports() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -206,6 +219,8 @@ async fn fuzz_api_imports() {
         ("crm", format!("{base}/crm/import"), json!({ "source": "hubspot", "bundle": bundle, "dry_run": true })),
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
+        // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
+        ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
     ];
     let n = iterations(60);
     let mut rng = Rng(0x00f0_22a9_1d00_0001);

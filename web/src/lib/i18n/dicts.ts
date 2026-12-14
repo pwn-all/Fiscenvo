@@ -16,6 +16,7 @@ import * as voice from './modules/voice.ts';
 import * as reporting from './modules/reporting.ts';
 import * as projects from './modules/projects.ts';
 import * as purchasing from './modules/purchasing.ts';
+import * as bills from './modules/bills.ts';
 import * as residency from './modules/residency.ts';
 import * as smtp from './modules/smtp.ts';
 import * as migrate from './modules/migrate.ts';
@@ -78,6 +79,7 @@ export const en = {
 	...reporting.en,
 	...projects.en,
 	...purchasing.en,
+	...bills.en,
 	...residency.en,
 	...smtp.en,
 	...bankfeeds.en,
@@ -145,6 +147,7 @@ export const ar: Record<Key, string> = {
 	...reporting.ar,
 	...projects.ar,
 	...purchasing.ar,
+	...bills.ar,
 	...residency.ar,
 	...smtp.ar,
 	...bankfeeds.ar,

@@ -14,6 +14,8 @@ mod backup;
 mod concurrency;
 #[path = "scenarios/hr.rs"]
 mod hr;
+#[path = "scenarios/payables.rs"]
+mod payables;
 #[path = "scenarios/retail.rs"]
 mod retail;
 #[path = "scenarios/services.rs"]

@@ -54,12 +54,16 @@ The file has four tables, in this order.
 
 ### 2. Purchase listing
 
-`PurcDataStart`, one row per approved expense, supplier credit note or supplier debit note in the
-period, sorted by date and then document number, then the footer row
-`PurcDataEnd,PurchaseTotalAED,VATTotalAED,TransactionCountTotal`.
+`PurcDataStart`, one row per line of each approved expense, supplier credit note or supplier debit note in
+the period (by its tax point: a tax invoice received after its date counts in the period received), sorted by
+date and then document number, then the footer row
+`PurcDataEnd,PurchaseTotalAED,VATTotalAED,TransactionCountTotal` (the count is of rows). An advance to a
+supplier is no purchase and is not listed.
 
-Fields: SupplierName, SupplierTRN, InvoiceDate, InvoiceNo, PermitNo, LineNo (`1`),
-ProductDescription, PurchaseValueAED, VATValueAED, TaxCode, FCYCode, PurchaseFCY, VATFCY.
+Fields: SupplierName, SupplierTRN, InvoiceDate (the supplier's date), InvoiceNo, PermitNo, LineNo (`1`..n: the
+document's lines, [PURCHASING.md](PURCHASING.md#lines); `1` for a purchase without lines), ProductDescription
+(the line's), PurchaseValueAED, VATValueAED, TaxCode (each line's own: SR, ZR, EX, RC, OS), FCYCode, PurchaseFCY,
+VATFCY.
 
 - PermitNo is the customs declaration (import permit) number of imported goods, entered on the
   purchase form when the treatment is *Imported goods* (at most 20 characters, as the FTA field). Imports

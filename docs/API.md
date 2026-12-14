@@ -191,7 +191,7 @@ indexes (`lines.0.quantity`). Error codes are stable and can be translated by th
 | 401 | `unauthenticated`, `invalid_credentials`, `totp_required`, `invalid_totp`, `passkey_required`, `email_code_required`, `invalid_email_code`, `session_expired`, `session_binding_mismatch`, `bad_signature` |
 | 403 | `forbidden`, `area_restricted` (an owner or admin restricted this member's access to the area of this route or tool; see [Roles](#roles)), `no_key_access` (membership exists but the company key has not been (re)granted yet), `mfa_setup_required` (the session has no second factor yet), `mfa_reauth_required`, `password_change_required` (an owner or admin asked this user for a new password: only `GET /api/me`, `POST /api/auth/logout` and `POST /api/auth/password` answer, before and instead of the second-factor setup, until it is changed), `email_code_unavailable`, `residency_blocked` (data residency forbids sending data to that host) |
 | 404 | `not_found` |
-| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `period_locked` (the date is in a filed VAT period or in closed books), `asset_disposed` (an invoice line sells a fixed asset already sold or disposed of), `sold_on_invoice` (an asset an invoice sold is not reversed, deleted or un-capitalised; credit the sale first), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
+| 409 | `conflict`, `email_taken`, `key_rotated` (retry the request), `account_changed` (a password reset or recovery of the account came in while a password change, TOTP enrolment or new passkey was being saved; nothing was saved, sign in again), `invoice_changed` (the invoice or credit note changed since the request read it; nothing was saved, reload and retry), `expense_changed`, `customer_changed`, `item_changed` (the record changed since the `updated_at` the edit sent; nothing was saved, reload and retry), `purchase_order_changed` (the order was received, billed or edited at the same moment; nothing was saved), `stock_history` (stock tracking cannot be turned off for an item with stock history), `already_reversed` (a reversed journal, purchase or fixed asset is kept as it is), `adjusting_entries_only` (corrections by adjusting entries only is on: a posted purchase or fixed asset is reversed and entered again instead of edited or deleted; [Expenses](#expenses-purchases-input-vat)), `duplicate` (a purchase with the same supplier document is already recorded; send `allow_duplicate: true` to record it anyway), `bill_has_payments` / `payment_linked` / `not_a_bill` / `in_payment_batch` (bill payments, [Expenses](#expenses-purchases-input-vat)), `period_locked` (the date is in a filed VAT period or in closed books), `asset_disposed` (an invoice line sells a fixed asset already sold or disposed of), `sold_on_invoice` (an asset an invoice sold is not reversed, deleted or un-capitalised; credit the sale first), `exchange_rate_mismatch`, `online_payment` (a payment or refund recorded from the payment provider cannot be removed), `opening_settlement` (settled before a migration cut-over: part of the opening balance) |
 | 422 | `validation_failed` |
 | 429 | `rate_limited` |
 | 424 | `asp_error`, `ai_error`, `ai_key_rejected`, `ai_no_credit`, `payment_error`, `payment_not_found`, `integrator_error`, `lookup_failed`: an external service failed or refused (`message` has its reason); `payment_not_found`: Stripe does not know the invoice's payment link (another Stripe account or mode since). `ai_key_rejected`: the AI provider refused the company key (wrong, expired or revoked); `ai_no_credit`: no credit or quota left on it. Not 502, because proxies such as Cloudflare replace 502 bodies with their own page. |
@@ -442,6 +442,10 @@ projects, deals, employees) carries `custom_fields`, its values of the company's
 and the answer is `409 customer_changed` (reload and retry). Without `updated_at` the last write wins (both
 versions are kept in the history). Items (`PUT /items/:id`, `409 item_changed`) and expenses
 (`PUT /expenses/:id`, `409 expense_changed`) work the same way.
+
+A customer's `payment_terms: { days: 0..365, end_of_month }` (optional) sets the due date of its invoices when
+they are issued, also on recurring runs without days of their own; without it, the company's `payment_terms_days`
+([SUPPLIERS.md](SUPPLIERS.md#payment-terms)).
 
 ```ts
 type Customer = {
@@ -941,7 +945,26 @@ type ExpenseTreatment =
   | "import_goods"    // goods imported through customs: see `customs`
   | "margin_goods";   // goods bought without VAT to resell under the profit margin scheme → box 9 amount, no VAT
 type ExpenseCategory = "cost_of_sales" | "rent" | "utilities" | "salaries" | "travel" | "entertainment" |
-  "vehicles" | "professional_fees" | "software" | "marketing" | "office" | "bank_charges" | "other";
+  "vehicles" | "professional_fees" | "software" | "marketing" | "office" | "bank_charges" | "other" |
+  "employee_benefits" |  // 6320; input VAT blocked unless `employee_benefit` holds (PURCHASING.md "Employee benefits")
+  "supplier_advance";    // 1450 Advances to suppliers: out of scope, one amount, applied to later bills
+type PurchaseLine = {           // a document's line (PURCHASING.md "Lines"); may be negative (a deduction)
+  description: string; category: ExpenseCategory; account?: string; // an expense account of the chart
+  net_amount: string; vat_amount: string; treatment: ExpenseTreatment; customs?: string;
+  recoverable_percent: string; attribution?: string; project_id?: string; deductibility?: string;
+  employee_benefit?: EmployeeBenefit;
+};
+type EmployeeBenefit = {
+  exception: "none" | "labour_law" | "contract_or_policy" | "health_insurance" | "deemed_supply";
+  policy_case?: "transport" | "remote_food" | "work_accommodation" | "new_hire_accommodation" | "phone_internet" | "parking";
+  no_cash_alternative?: boolean; policy_file?: string; spouses?: number; children?: number;
+};
+type BillPayment = {            // set by the server; in the bill's currency
+  id: string; date: string; amount: string;
+  method: "bank_transfer" | "cheque" | "cash" | "card" | "set_off" | "credit_note" | "advance" | "applied";
+  reference?: string; account?: string; applied_with?: string; // the credit note, advance or bill of an application
+  by?: string;                  // the bank line or payment batch that recorded it (undone there)
+};
 
 type ExpenseInput = {
   date: string;                 // tax invoice date (decides the VAT period)
@@ -975,6 +998,15 @@ type ExpenseInput = {
   // supplier_id: invalid); left out, the one profile that fits. Edits keep it, or link again when they change the
   // supplier; an admin changes it with PUT /expenses/:id/supplier
   supplier_id?: string;
+  account?: string;             // an expense account of the chart instead of the category's (422 account: invalid)
+  lines?: PurchaseLine[];       // ≤ 200; the header's amounts become their totals; one line is stored as the header
+  employee_benefit?: EmployeeBenefit;
+  received_on?: string;         // the tax invoice (credit note) was received: input tax is recovered from then (≥ date)
+  vat_date?: string;            // a later day whose return claims it (not on credit notes; later than the next
+                                // return raises the check input_tax_recovered_late)
+  due_date?: string;            // a bill to pay later: owed until payments settle it (not with cash, card, employee)
+  pay_later?: boolean;          // request only: a bill due on the supplier's payment terms (else its date)
+  // paid_at on a bill, or a date still to come: the bill's due date (a date passing never pays a bill)
 };
 type Expense = ExpenseInput & {
   id: string; created_at: string; updated_at: string; has_attachment: boolean; attachment_type?: string;
@@ -989,7 +1021,11 @@ type Expense = ExpenseInput & {
   adjusting_only: boolean;      // posted while corrections by adjusting entries only is on: see below
   reversal?: { at: string; by: string; replaced_by: string | null }; // reversed: out of returns and reports, read-only
   corrects?: string;            // the reversed purchase this one corrects
-  // `reversal` and `corrects` are set by the server only (ignored in a body)
+  tax_point: string;            // max(date, received_on), or vat_date: the VAT period, the lock and the books
+  payments?: BillPayment[];     // a bill's (an advance's applications); edits keep them
+  open_balance?: string;        // bills and advances: what is left; bills: paid_at = the day it was settled
+  overdue?: boolean;            // a bill with something left past its due date
+  // `reversal`, `corrects` and `payments` are set by the server only (ignored in a body)
 };
 ```
 
@@ -1002,7 +1038,10 @@ type Expense = ExpenseInput & {
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB) |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin: `Expense` paid to another supplier profile ([SUPPLIERS.md](SUPPLIERS.md)) |
-| POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` |
+| POST | `/api/companies/:cid/expenses/extract` | `{file: dataUrl}` | `{suggestion: Partial<ExpenseInput>, confidence: "high"\|"medium"\|"low", notes?: string}` (`suggestion.lines` when the document mixes treatments) |
+| POST | `/api/companies/:cid/expenses/:id/payments` | `{ date, amount, method?: "bank_transfer"\|"cheque"\|"cash"\|"card", account?, reference? }` | `201 Expense`: a payment of a bill by hand (part payments leave the rest open). `409 not_a_bill \| not_posted \| period_locked \| in_payment_batch` (a batch not paid yet holds it), `422 amount: amount_exceeds_due`, `date: before_cutover`, `account: invalid` |
+| DELETE | `/api/companies/:cid/expenses/:id/payments/:pid` | – | `Expense`: removes a payment recorded by hand or credit applied (from both documents). `409 payment_linked`: a bank line or batch recorded it |
+| POST | `/api/companies/:cid/expenses/:id/apply-credit` | `{ credit_note_id, amount? }` | `Expense`: applies an open supplier credit note or an advance of the same supplier and currency, today (default: as much as both have). `409 in_payment_batch`, `422 credit_note_id: not_applicable`, `amount: amount_exceeds_due` |
 
 `extract` sends the image/PDF to the company's AI provider and returns a **suggestion only** (nothing is
 saved). PDFs are supported with Anthropic, OpenAI and Google; xAI, Qwen and DeepSeek accept images only (DeepSeek reads them with `deepseek-flash`, whatever model is set) (`422 fields.file = unsupported_for_provider`).

@@ -42,6 +42,9 @@ pub struct SupplierData {
     /// Custom fields of suppliers (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// When its bills are due; `None`: on their date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_terms: Option<crate::customers::PaymentTerms>,
 }
 
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
@@ -83,6 +86,9 @@ impl SupplierData {
         }
         e.opt("iban", &self.iban, v::is_iban, "invalid_iban");
         e.opt("bic", &self.bic, is_bic, "invalid");
+        if let Some(t) = &self.payment_terms {
+            t.validate(&mut e, "payment_terms");
+        }
         e.finish()
     }
 
@@ -149,6 +155,21 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Profil
 /// The profile of the supplier on a document (TRN, else name).
 pub fn find<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
     all.iter().find(|p| p.data.is(trn, name))
+}
+
+/// A bill's due date by its supplier's payment terms (the profile it is linked to, else the one that fits it); with
+/// none, its date (due on receipt).
+pub async fn due_date(st: &AppState, ctx: &CompanyCtx, d: &crate::expenses::ExpenseData) -> AppResult<String> {
+    let all = load_all(st, ctx).await?;
+    let profile = match d.supplier_id {
+        Some(id) => all.iter().find(|p| p.id == id),
+        None => payee(&all, d.supplier_trn.as_deref(), &d.supplier_name),
+    };
+    let terms = profile.and_then(|p| p.data.payment_terms);
+    Ok(match (terms, v::parse_date(&d.date)) {
+        (Some(t), Some(date)) => t.due(date).to_string(),
+        _ => d.date.clone(),
+    })
 }
 
 /// The profile a bill is linked to when nobody chose one: the one that fits it (`is`), none when several do (one

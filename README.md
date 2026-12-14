@@ -122,7 +122,14 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 **Purchases, VAT returns and Corporate Tax**
 
 - **Expenses** with the correct input-VAT treatment: standard, zero, exempt, out of scope, reverse charge
-  and imports. Blocked input tax (entertainment, private vehicles) defaults to 0% recoverable.
+  and imports. Blocked input tax (entertainment, private vehicles, employee benefits without an exception of
+  Art. 53(1)(c)) defaults to 0% recoverable.
+- **Bills with lines**: one supplier invoice mixing standard, zero-rated, exempt and reverse-charge lines, each in
+  its own VAT return box, FTA Audit File line and ledger account (custom accounts too); purchase orders bill line by
+  line. A tax invoice received late is recovered in the period it arrived ([details](docs/PURCHASING.md#lines)).
+- **Bills stay open until paid**: due dates from each supplier's payment terms, overdue bills, part payments by
+  hand, by bank lines or in payment batches, supplier credit notes and advances applied to a bill, and the cash
+  basis recognising each payment line by line ([details](docs/PURCHASING.md#bills-and-payments)).
 - **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
   suspended in a customs warehouse, transit or a designated zone until the goods are released into the UAE
   ([details](docs/TAX-FILING.md#imported-goods)).

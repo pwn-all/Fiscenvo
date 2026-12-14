@@ -313,7 +313,7 @@ export type ReceiptSuggestion = {
 };
 
 const TREATMENTS: Treatment[] = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods'];
-const CATEGORIES = ['cost_of_sales', 'rent', 'utilities', 'salaries', 'travel', 'entertainment', 'vehicles', 'professional_fees', 'software', 'marketing', 'office', 'bank_charges', 'other'];
+const CATEGORIES = ['cost_of_sales', 'rent', 'utilities', 'salaries', 'travel', 'entertainment', 'vehicles', 'professional_fees', 'software', 'marketing', 'office', 'bank_charges', 'other', 'employee_benefits'];
 
 /** Keeps only fields that pass the same rules as manual input (the server re-checks them anyway). */
 export function toSuggestion(raw: Partial<RawReceipt>): ReceiptSuggestion {
@@ -340,6 +340,6 @@ export function toSuggestion(raw: Partial<RawReceipt>): ReceiptSuggestion {
 	put('treatment', raw.treatment && TREATMENTS.includes(raw.treatment) ? raw.treatment : null);
 	const category = raw.category && CATEGORIES.includes(raw.category) ? raw.category : null;
 	put('category', category);
-	if (category === 'entertainment' || category === 'vehicles') s.recoverable_percent = '0'; // blocked input tax
+	if (category === 'entertainment' || category === 'vehicles' || category === 'employee_benefits') s.recoverable_percent = '0'; // blocked input tax
 	return { suggestion: s, confidence: raw.confidence ?? 'low', issues: raw.issues ?? [] };
 }

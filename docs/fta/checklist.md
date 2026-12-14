@@ -219,7 +219,8 @@ was processed)?"**
   the same document number (case and surrounding spaces aside) from the same supplier: by TRN when both
   have one, otherwise by name. The date does not matter, so a number repeated a year later is caught too;
   a supplier that really restarts its numbering is recorded only after the user confirms it in a dialog
-  (`allow_duplicate`). CSV imports apply the same rule and import a flagged row only once the user ticks it
+  (`allow_duplicate`). Billing a purchase order with a supplier invoice number runs the same check and dialog.
+  CSV imports apply the same rule and import a flagged row only once the user ticks it
   (`allow_duplicates`); a restore keeps every purchase of the backup; bank statement lines already imported
   are skipped.
 - **Where:** Evidence `input-validation.md` (the refusal, and the explicit confirmation); manual
@@ -436,11 +437,11 @@ the numbers used elsewhere stay valid.
    issues the tax invoice on the supplier's behalf (`389`) and, from it, the self-billed tax credit note
    (`261`, Executive Regulation Art. 60(4)), both as PINT AE Self-Billing validated against the official XSD
    and Schematron, with the margin scheme and disclosed-agent scenarios ([E-INVOICING.md](../E-INVOICING.md)).
-   A self-billed credit note books a supplier credit note: set against the invoice's purchase while it is
-   unpaid, otherwise a refund; box 9 falls in its period. Payment batches set supplier credit notes off against
-   the bills of the same supplier. Left: a credit note larger than what is left to pay waits for a later batch;
-   a self-billed credit note keeps the payment date it copied from its purchase if that purchase is paid by hand
-   on another date or matched to a bank line on its own.
+   A self-billed credit note books a supplier credit note: applied to the invoice's purchase while that bill is
+   owed (credit applied on both, so it follows the bill however and whenever the bill is paid), otherwise a
+   refund; box 9 falls in its period. Payment batches set supplier credit notes off against the bills of the same
+   supplier, a larger one in part (the rest stays to come back). *Closed 14 December 2026:* both leftovers
+   (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)).
 4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
    apply one rule (folded supplier and number, any date); the import preview lists such rows, including
    repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full

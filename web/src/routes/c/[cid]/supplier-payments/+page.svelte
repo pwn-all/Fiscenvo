@@ -286,7 +286,7 @@
 									<span class="grow stack tight">
 										<span class="strong">{b.supplier_name}</span>
 										<span class="small muted">
-											{b.number ?? '—'} · {date(b.date)}{#if b.due_date} · {t('sup.due', { date: date(b.due_date) })}{/if}
+											{b.number ?? '—'} · {date(b.date)}{#if b.due_date}{' · '}{t('sup.due', { date: date(b.due_date) })}{/if}{#if b.overdue}{' '}<span class="badge danger">{t('pay.overdue')}</span>{/if}
 										</span>
 										{#if b.batch}
 											<span class="small"><span class="badge {tone(b.state)}">{t('spay.in_batch', { number: b.batch.number })}</span></span>

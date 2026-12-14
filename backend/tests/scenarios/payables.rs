@@ -1,0 +1,168 @@
+//! Scenario: a trading company's supplier month. Bills with lines of different VAT treatments and accounts (B001),
+//! a supplier credit note applied to one bill and an advance to another, part payments by hand and by bank lines
+//! (B006). After each phase both trial balances balance, 2000 equals the open bills and the VAT return equals what
+//! the ledger booked in 1300 and 2100 (with the FAF's own check).
+
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+const TRN_GULF: &str = "100222333444003";
+const TRN_NINGBO: &str = "100333444555003";
+
+fn line(description: &str, net: &str, vat: &str, treatment: &str, extra: Value) -> Value {
+    let mut l = json!({ "description": description, "category": "office", "net_amount": net, "vat_amount": vat,
+                        "treatment": treatment });
+    for (k, v) in extra.as_object().unwrap() {
+        l[k] = v.clone();
+    }
+    l
+}
+
+fn document(supplier: &str, trn: Option<&str>, country: &str, number: &str, date: &str, extra: Value) -> Value {
+    let mut e = json!({ "date": date, "supplier_name": supplier, "supplier_trn": trn, "supplier_country": country,
+                        "document_number": number, "description": format!("{supplier} {number}"), "category": "office",
+                        "currency": "AED", "net_amount": "0", "vat_amount": "0", "treatment": "standard",
+                        "payment_method": "bank_transfer" });
+    for (k, v) in extra.as_object().unwrap() {
+        e[k] = v.clone();
+    }
+    e
+}
+
+#[tokio::test]
+async fn supplier_month_with_lines_and_part_payments() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    u.post(&p("ledger/accounts"), json!({ "code": "6450", "name": "Insurance", "type": "expense" })).await;
+    let bank = id(&u.post(&p("bank/accounts"), json!({ "name": "ENBD Current" })).await);
+
+    // --- November: bills, a credit note and an advance ---------------------------------------------------------
+    // Gulf: stock standard rated and its transit insurance exempt (on 6450), due at the end of December.
+    let b1 = u
+        .post(
+            &p("expenses"),
+            document(
+                "Gulf Supplies LLC",
+                Some(TRN_GULF),
+                "AE",
+                "GS-41",
+                "2026-11-05",
+                json!({ "due_date": "2026-12-31", "lines": [
+                line("Shelving", "10000", "500", "standard", json!({})),
+                line("Transit insurance", "2000", "0", "exempt", json!({ "account": "6450" }))] }),
+            ),
+        )
+        .await;
+    assert_eq!(d(&b1["open_balance"]), dec("12500"));
+    // A German consultant: services under the reverse charge, samples zero rated.
+    let b2 = u
+        .post(
+            &p("expenses"),
+            document(
+                "Berlin Consulting GmbH",
+                None,
+                "DE",
+                "BC-7",
+                "2026-11-12",
+                json!({ "due_date": "2026-12-15", "lines": [
+                line("Market study", "4000", "200", "reverse_charge", json!({})),
+                line("Samples", "1000", "0", "zero", json!({}))] }),
+            ),
+        )
+        .await;
+    assert_eq!(d(&b2["open_balance"]), dec("5000"), "the reverse-charge VAT is owed to the FTA");
+    // Gulf credits 1,000 + VAT of the shelving (damaged), received on the 28th.
+    let credit = u
+        .post(
+            &p("expenses"),
+            document("Gulf Supplies LLC", Some(TRN_GULF), "AE", "GS-CN-3", "2026-11-26",
+                     json!({ "credit_note": true, "original_document": "GS-41", "received_on": "2026-11-28", "due_date": "2026-11-28",
+                             "net_amount": "1000", "vat_amount": "50" })),
+        )
+        .await;
+    // Ningbo is paid 3,000 ahead of its bill, then bills 5,000 + VAT.
+    let advance = u
+        .post(
+            &p("expenses"),
+            document(
+                "Ningbo Trading FZE",
+                Some(TRN_NINGBO),
+                "AE",
+                "ADV-1",
+                "2026-11-10",
+                json!({ "category": "supplier_advance", "treatment": "out_of_scope", "net_amount": "3000" }),
+            ),
+        )
+        .await;
+    let b4 = u
+        .post(
+            &p("expenses"),
+            document(
+                "Ningbo Trading FZE",
+                Some(TRN_NINGBO),
+                "AE",
+                "NT-88",
+                "2026-11-20",
+                json!({ "due_date": "2026-12-20", "net_amount": "5000", "vat_amount": "250" }),
+            ),
+        )
+        .await;
+    let t = check_books(u, &base, "2026-11-30", "November bills", Expect::default()).await;
+    assert_eq!((t.get("6100"), t.get("6450"), t.get("1450")), (Decimal::ZERO, dec("2000"), dec("3000")));
+    assert_eq!(
+        t.get("2000"),
+        -(dec("12500") + dec("5000") + dec("5250") - dec("1050")),
+        "the bills less the open credit"
+    );
+    let f = check_vat(u, &base, "2026-11-01", "2026-11-30", "November").await;
+    // Box 9: 10,000 + 5,000 less the 1,000 credit; the exempt and zero-rated lines in none; boxes 3 and 10 the study.
+    assert_eq!((vat_box(&f, "9").0, vat_box(&f, "9").1), (dec("14000"), dec("700")));
+    assert_eq!((vat_box(&f, "3").0, vat_box(&f, "3").1, vat_box(&f, "10").1), (dec("4000"), dec("200"), dec("200")));
+
+    // --- December: credit and advance applied, part paid by hand, the rest by the bank ---------------------------
+    let b1 = u.post(&p(&format!("expenses/{}/apply-credit", id(&b1))), json!({ "credit_note_id": id(&credit) })).await;
+    assert_eq!(d(&b1["open_balance"]), dec("11450"));
+    let b4 = u.post(&p(&format!("expenses/{}/apply-credit", id(&b4))), json!({ "credit_note_id": id(&advance) })).await;
+    assert_eq!(d(&b4["open_balance"]), dec("2250"));
+    let b2 = u
+        .post(
+            &p(&format!("expenses/{}/payments", id(&b2))),
+            json!({ "date": "2026-12-01", "amount": "2000", "method": "cheque", "reference": "CHQ 117" }),
+        )
+        .await;
+    assert_eq!(d(&b2["open_balance"]), dec("3000"));
+    check_books(u, &base, "2026-12-02", "credit, advance and a cheque", Expect::default()).await;
+    let statement = "Date,Description,Amount\n05/12/2026,GULF SUPPLIES GS-41,-11450.00\n06/12/2026,BERLIN CONSULTING,-3000.00\n\
+                     07/12/2026,NINGBO NT-88,-2250.00\n";
+    u.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": statement, "filename": "dec.csv" })).await;
+    let lines = u.get(&p(&format!("bank/transactions?account_id={bank}"))).await;
+    for (amount, bill) in [("-11450.00", &b1), ("-3000.00", &b2), ("-2250.00", &b4)] {
+        let l = lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == amount).unwrap().clone();
+        u.post(
+            &p(&format!("bank/transactions/{}/match", id(&l))),
+            json!({ "links": [{ "kind": "expense", "id": id(bill) }] }),
+        )
+        .await;
+        let e = u.get(&p(&format!("expenses/{}", id(bill)))).await;
+        assert_eq!(d(&e["open_balance"]), Decimal::ZERO, "{e}");
+    }
+    let t = check_books(u, &base, "2026-12-14", "all paid", Expect::default()).await;
+    assert_eq!((t.get("2000"), t.get("1450")), (Decimal::ZERO, Decimal::ZERO), "nothing owed, the advance used up");
+    assert_eq!(t.get("1010"), -(dec("3000") + dec("2000") + dec("11450") + dec("3000") + dec("2250")));
+    // December books no VAT: payments move money only.
+    let f = check_vat(u, &base, "2026-12-01", "2026-12-14", "December").await;
+    assert_eq!((vat_box(&f, "12").1, vat_box(&f, "13").1), (Decimal::ZERO, Decimal::ZERO));
+}

@@ -25,7 +25,7 @@ use crate::agent::ChatAction;
 use crate::calc::{self, round2};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
-use crate::expenses::{self, ExpenseData, StoredExpense};
+use crate::expenses::{self, ExpenseData, PurchaseLine, StoredExpense};
 use crate::mail::{self, Outgoing};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
@@ -948,49 +948,68 @@ struct BillIn {
     /// The supplier's invoice number.
     document_number: Option<String>,
     category: Option<String>,
+    /// Record it although a purchase with this supplier and number is already recorded (the duplicate check of
+    /// manual entry, FTA checklist 2.17).
+    #[serde(default)]
+    allow_duplicate: bool,
 }
 
-/// The purchase an order turns into: what was received (everything ordered when nothing was).
+/// The purchase an order turns into: what was received (everything ordered when nothing was), a line per order
+/// line with its own VAT treatment, so a bill mixing categories reports each in its box. Each category's VAT is the
+/// order's (rounded on the category's total), shared over its lines. A foreign supplier charges no UAE VAT: the buyer
+/// self-accounts for it (reverse charge) at 5% on the lines that would be standard rated here; its zero-rated, exempt
+/// and out-of-scope lines carry none. The bill is paid later, due on the supplier's terms (`bill_po`).
 fn bill_data(po: &Po, catalogue: &[items::Item], date: String) -> ExpenseData {
     let d = &po.doc.input;
     let any_received = d.lines.iter().any(|l| l.received > Decimal::ZERO);
     let qty = |l: &PoLine| if any_received { l.received } else { l.quantity };
-    let net: Decimal = d.lines.iter().map(|l| l.net(qty(l))).sum();
-    let vat = vat_of(&d.lines, qty);
-    let stock = d
-        .lines
-        .iter()
-        .any(|l| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).is_some_and(|i| i.data.track_stock));
-    let first = d.lines.first().map_or("S", |l| l.tax_category.as_str());
     let foreign = d.supplier.country != "AE";
-    // A foreign supplier charges no UAE VAT: the buyer self-accounts for it (reverse charge), at 5% on what
-    // would be standard rated here; zero-rated, exempt and out-of-scope lines add none.
-    // shortcut: one expense, one treatment: a bill mixing categories reports its whole net in the box of
-    // the treatment (the VAT is right); split it into one expense per category if returns need the amounts.
-    let (treatment, vat_amount) = match (foreign, vat.is_zero(), first) {
-        (true, _, _) => {
-            let taxable: Decimal =
-                d.lines.iter().filter(|l| matches!(l.tax_category.as_str(), "S" | "AE")).map(|l| l.net(qty(l))).sum();
-            ("reverse_charge", round2(taxable * Decimal::new(5, 2)))
-        }
-        (false, false, _) => ("standard", vat),
-        (false, true, "Z") => ("zero", Decimal::ZERO),
-        (false, true, "E") => ("exempt", Decimal::ZERO),
-        (false, true, _) => ("out_of_scope", Decimal::ZERO),
+    let stock =
+        |l: &PoLine| l.item_id.and_then(|id| catalogue.iter().find(|i| i.id == id)).is_some_and(|i| i.data.track_stock);
+    let billed: Vec<&PoLine> = d.lines.iter().filter(|l| !qty(l).is_zero()).collect();
+    let treatment = |c: &str| match (foreign, c) {
+        (true, "S" | "AE") | (false, "AE") => "reverse_charge",
+        (false, "S") => "standard",
+        (_, "Z") => "zero",
+        (_, "E") => "exempt",
+        _ => "out_of_scope",
     };
-    let descriptions: Vec<&str> = d.lines.iter().map(|l| l.description.as_str()).collect();
+    let mut vat: Vec<Decimal> = vec![Decimal::ZERO; billed.len()];
+    for t in ["standard", "reverse_charge"] {
+        let idx: Vec<usize> = (0..billed.len()).filter(|&i| treatment(&billed[i].tax_category) == t).collect();
+        let Some(&last) = idx.last() else { continue };
+        let net = |i: usize| billed[i].net(qty(billed[i]));
+        let total = round2(idx.iter().map(|&i| net(i)).sum::<Decimal>() * Decimal::new(5, 2));
+        for &i in &idx {
+            vat[i] = if i == last {
+                total - idx.iter().filter(|&&j| j != last).map(|&j| vat[j]).sum::<Decimal>()
+            } else {
+                round2(net(i) * Decimal::new(5, 2))
+            };
+        }
+    }
+    let lines = billed
+        .iter()
+        .zip(vat)
+        .map(|(l, vat)| PurchaseLine {
+            description: if l.description.trim().is_empty() { po.number.clone() } else { l.description.clone() },
+            category: if stock(l) { "cost_of_sales" } else { "other" }.into(),
+            net_amount: l.net(qty(l)),
+            vat_amount: vat,
+            treatment: treatment(&l.tax_category).into(),
+            ..Default::default()
+        })
+        .collect();
+    let descriptions: Vec<&str> = billed.iter().map(|l| l.description.as_str()).collect();
     ExpenseData {
         date,
         supplier_name: d.supplier.name.clone(),
         supplier_trn: d.supplier.trn.clone(),
         supplier_country: d.supplier.country.clone(),
         description: format!("{}: {}", po.number, descriptions.join("; ")).chars().take(500).collect(),
-        category: if stock { "cost_of_sales" } else { "other" }.into(),
         currency: d.currency.clone(),
         exchange_rate: d.exchange_rate,
-        net_amount: net,
-        vat_amount,
-        treatment: treatment.into(),
+        lines,
         notes: Some(format!("From purchase order {}", po.number)),
         custom_fields: d.custom_fields.clone(),
         ..Default::default()
@@ -1004,6 +1023,7 @@ pub async fn bill_po(
     date: Option<String>,
     document_number: Option<String>,
     category: Option<String>,
+    allow_duplicate: bool,
 ) -> AppResult<(Po, StoredExpense)> {
     ctx.require(Role::Accountant)?;
     let po = load(st, ctx, id).await?;
@@ -1015,14 +1035,18 @@ pub async fn bill_po(
     let mut data = bill_data(&po, &catalogue, date);
     data.document_number = document_number.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     if let Some(c) = category.filter(|c| !c.is_empty()) {
-        data.category = c;
+        data.category = c.clone();
+        for l in &mut data.lines {
+            l.category = c.clone();
+        }
     }
     data.normalize();
+    data.due_date = Some(crate::suppliers::due_date(st, ctx, &data).await?);
     let day = data.validate()?;
     let mut po = po;
-    // shortcut: billing takes no `allow_duplicate`, so a supplier number already recorded is not refused here;
-    // add the flag to the bill request to check it like a purchase entered by hand.
-    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, true).await?;
+    // The duplicate check of manual entry (FTA checklist 2.17) in the transaction that claims the order: a second
+    // click waits for the first and finds the order billed.
+    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, day, None, allow_duplicate).await?;
     claim_bill(&mut tx, ctx, &mut po, expense.id).await?;
     tx.commit().await?;
     expenses::inserted(st, ctx, &expense).await;
@@ -1063,7 +1087,8 @@ async fn bill(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<BillIn>,
 ) -> AppResult<Json<Value>> {
-    let (po, expense) = bill_po(&st, &ctx, id, req.date, req.document_number, req.category).await?;
+    let (po, expense) =
+        bill_po(&st, &ctx, id, req.date, req.document_number, req.category, req.allow_duplicate).await?;
     Ok(Json(json!({ "purchase_order": po.to_json(), "expense": expenses::to_json_for(&st, &ctx, &expense).await? })))
 }
 
@@ -1674,26 +1699,39 @@ mod tests {
         let mut po = order(vec![line("10", "2.50", "S"), line("1", "100", "Z")]);
         let t = po.doc.totals();
         assert_eq!((t.net, t.vat, t.total), (d("125.00"), d("1.25"), d("126.25")));
-        // Nothing received: the bill is the full order.
-        let e = bill_data(&po, &[], "2026-12-05".into());
-        assert_eq!((e.net_amount, e.vat_amount, e.treatment.as_str()), (d("125.00"), d("1.25"), "standard"));
+        let bill = |po: &Po| {
+            let mut e = bill_data(po, &[], "2026-12-05".into());
+            e.normalize();
+            e
+        };
+        let lines = |e: &ExpenseData| -> Vec<(String, Decimal, Decimal)> {
+            e.lines.iter().map(|l| (l.treatment.clone(), l.net_amount, l.vat_amount)).collect()
+        };
+        let row = |t: &str, net: &str, vat: &str| (t.to_string(), d(net), d(vat));
+        // Nothing received: the bill is the full order, a line per order line in its own box (no collapse).
+        let e = bill(&po);
+        assert_eq!((e.net_amount, e.vat_amount), (d("125.00"), d("1.25")));
+        assert_eq!(lines(&e), [row("standard", "25.00", "1.25"), row("zero", "100.00", "0")]);
         assert!(e.description.starts_with("PO-00001: "));
-        // Partly received: the bill covers what arrived.
+        assert!(e.validate().is_ok());
+        // Partly received: the bill covers what arrived; one line is the purchase itself.
         po.doc.input.lines[0].received = d("4");
-        let e = bill_data(&po, &[], "2026-12-05".into());
-        assert_eq!((e.net_amount, e.vat_amount), (d("10.00"), d("0.50")));
+        let e = bill(&po);
+        assert_eq!((e.net_amount, e.vat_amount, e.lines.len()), (d("10.00"), d("0.50"), 0));
         // A foreign supplier: reverse charge, VAT self-assessed at 5%.
         po.doc.input.supplier.country = "DE".into();
-        let e = bill_data(&po, &[], "2026-12-05".into());
+        let e = bill(&po);
         assert_eq!((e.treatment.as_str(), e.vat_amount), ("reverse_charge", d("0.50")));
         assert!(e.validate().is_ok());
-        // Only on what would be standard rated here: the zero-rated line adds none.
+        // Only on what would be standard rated here: the zero-rated line stays zero rated, without VAT.
         po.doc.input.lines[0].received = Decimal::ZERO;
-        let e = bill_data(&po, &[], "2026-12-05".into());
-        assert_eq!((e.net_amount, e.vat_amount), (d("125.00"), d("1.25")));
+        let e = bill(&po);
+        assert_eq!(lines(&e), [row("reverse_charge", "25.00", "1.25"), row("zero", "100.00", "0")]);
         // VAT is rounded per category, as on the PDF: 2 × 1.10 at 5% is 0.11, not 0.06 + 0.06.
         let po = order(vec![line("1", "1.10", "S"), line("1", "1.10", "S")]);
         assert_eq!((po.doc.totals().vat, po.doc.totals().total), (d("0.11"), d("2.31")));
+        let e = bill(&po);
+        assert_eq!((e.vat_amount, lines(&e)[1].2), (d("0.11"), d("0.05")), "the last line takes the rounding");
     }
 
     #[test]

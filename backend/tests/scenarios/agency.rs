@@ -221,7 +221,7 @@ async fn margin_scheme_agent_and_self_billing_month() {
     assert_eq!(fatima.fails(StatusCode::CONFLICT, "POST", &p("expenses"), Some(late)).await["error"], "period_locked");
     check_books(&mut fatima, &base, "2026-11-30", "filed", Expect::default()).await;
 
-    // --- December: towing paid in 30 days, a self-billed credit note set against it in a payment batch -------
+    // --- December: towing paid in 30 days, a self-billed credit note applied to it, the rest paid in a batch -----
     let (day, later) = (today().to_string(), (today() + time::Duration::days(30)).to_string());
     let bank = json!({ "name": "Mashreq Current", "iban": "AE950210000000693123456" });
     let bank = id(&fatima.post(&p("bank/accounts"), bank).await);
@@ -240,7 +240,11 @@ async fn margin_scheme_agent_and_self_billing_month() {
     fatima.put(&p(&format!("invoices/{}", id(&cn))), cn.clone()).await;
     let credit = fatima.post(&p(&format!("invoices/{}/issue", id(&cn))), json!({})).await["expense_id"].clone();
     let batch = fatima.post(&p("payment-batches"), json!({ "account_id": bank, "expense_ids": [bill] })).await;
-    assert_eq!((d(&batch["total"]), &batch["credit_notes"]), (dec("3150"), &json!(1)), "4,200 less the 1,050 credit");
+    assert_eq!(
+        (d(&batch["total"]), &batch["credit_notes"]),
+        (dec("3150"), &json!(0)),
+        "4,200 less the 1,050 credit, applied when it was issued"
+    );
     fatima.post(&p(&format!("payment-batches/{}/mark-sent", id(&batch))), json!({})).await;
     let number = batch["number"].as_str().unwrap();
     let statement = format!("Date,Description,Amount,Balance\n{day},BULK {number},-3150.00,-3150.00\n");
