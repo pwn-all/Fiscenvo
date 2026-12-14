@@ -1,0 +1,472 @@
+//! End-of-service final settlement (docs/PAYROLL.md "Final settlement"): an off-cycle run with one line for the
+//! leaver, approved, paid and sent through WPS like any run. Federal Decree-Law No. 33 of 2021:
+//! - gratuity on the last basic wage (Art. 51), nothing for UAE nationals or the days a pension insured the worker;
+//! - leave not taken, paid on the basic wage (Art. 29(9); Executive Regulation, Cabinet Resolution No. 1 of 2022,
+//!   Art. 19);
+//! - notice pay in lieu of notice not served, by either side, on the full wage (Art. 43);
+//! - the repatriation ticket, unless the worker caused the termination (Art. 13(12)): never on a dismissal under
+//!   Art. 44;
+//! - loans and other amounts the worker owes, deducted from the end-of-service benefits (Art. 51(7); Executive
+//!   Regulation Art. 29), outside Art. 25's monthly limits;
+//! - everything due within 14 days of the contract's end (Art. 53).
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::{Deduction, Employee, Run, RunData, gratuity, loans, month_bounds, new_line, unpaid_days};
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::pdf::bi;
+use crate::validate::{self as v, Errors, Input};
+
+/// Why the contract ended. `dismissal`: by the employer without notice under Art. 44.
+pub const REASONS: &[&str] = &["resignation", "termination", "contract_expiry", "dismissal", "death"];
+/// Kinds a settlement takes besides the loans, which it takes by itself.
+const OWED: &[&str] = &["penalty", "overpayment", "damage", "iloe_fine", "other"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Settlement {
+    pub employee_id: Uuid,
+    pub last_day: String,
+    pub reason: String,
+    /// Years of service the gratuity counts (unpaid leave and the time a pension insured the worker left out).
+    pub years: Decimal,
+    pub gratuity: Decimal,
+    pub leave_days: Decimal,
+    pub leave_pay: Decimal,
+    pub notice_days: u32,
+    /// The worker left without serving the notice: its pay is deducted (`notice_pay` is then 0).
+    pub notice_by_worker: bool,
+    pub notice_pay: Decimal,
+    pub ticket: Decimal,
+    /// Days of the last month worked and not paid by a regular run, and their pay.
+    pub salary_days: u32,
+    pub salary: Decimal,
+}
+
+impl Settlement {
+    pub fn last_day(&self) -> Date {
+        v::parse_date(&self.last_day).expect("validated settlement")
+    }
+
+    /// Art. 53: within 14 days of the contract's end.
+    pub fn due_on(&self) -> Date {
+        self.last_day() + Duration::days(14)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct SettlementIn {
+    pub employee_id: Option<Uuid>,
+    pub last_day: String,
+    pub reason: String,
+    pub notice_days: u32,
+    pub notice_by_worker: bool,
+    /// Unused annual leave; by default the attendance balance at the last day.
+    pub leave_days: Option<Decimal>,
+    pub ticket: Decimal,
+    pub salary_days: u32,
+    pub deductions: Vec<Deduction>,
+}
+
+/// A day's wage: the monthly wage / 30 (Art. 67 counts a month as 30 days).
+fn days_of(monthly: Decimal, days: Decimal) -> Decimal {
+    round2(monthly * days / Decimal::from(30))
+}
+
+/// Creates the draft settlement run of a leaver.
+pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, req: SettlementIn) -> AppResult<Run> {
+    ctx.require(Role::Admin)?;
+    let id = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
+    let e = match super::load_employee(st, ctx, id).await {
+        Err(AppError::Api { code: "not_found", .. }) => return Err(AppError::field("employee_id", "not_found")),
+        r => r?,
+    };
+    e.data.validate()?;
+    let joining = v::parse_date(&e.data.joining_date).expect("validated employee");
+    let mut err = Errors::default();
+    let last = v::parse_date(&req.last_day);
+    match last {
+        None => err.add("last_day", if req.last_day.is_empty() { "required" } else { "invalid_date" }),
+        Some(l) if l < joining => err.add("last_day", "before_joining"),
+        Some(l) if e.data.end_date.as_deref().and_then(v::parse_date).is_some_and(|end| end != l) => {
+            err.add("last_day", "end_date_differs")
+        }
+        _ => {}
+    }
+    if !REASONS.contains(&req.reason.as_str()) {
+        err.add("reason", "invalid");
+    }
+    let dismissed = req.reason == "dismissal";
+    // Notice is 30 to 90 days (Art. 43(1)); a worker dismissed under Art. 44 gets none, nor a ticket home.
+    if req.notice_days > 90 {
+        err.add("notice_days", "out_of_range");
+    } else if dismissed && req.notice_days > 0 && !req.notice_by_worker {
+        err.add("notice_days", "not_due");
+    }
+    err.decimal("ticket", req.ticket, Decimal::ZERO, Decimal::from(1_000_000), 2);
+    if dismissed && req.ticket > Decimal::ZERO {
+        err.add("ticket", "not_due");
+    }
+    if let Some(d) = req.leave_days {
+        err.decimal("leave_days", d, Decimal::ZERO, Decimal::from(365), 2);
+    }
+    if req.deductions.len() > 20 {
+        err.add("deductions", "too_long");
+    }
+    for (i, d) in req.deductions.iter().enumerate() {
+        if !OWED.contains(&d.kind.as_str()) || d.loan_id.is_some() {
+            err.add(format!("deductions.{i}.kind"), "invalid");
+        }
+        err.decimal(&format!("deductions.{i}.amount"), d.amount, Decimal::new(1, 2), Decimal::from(10_000_000), 2);
+        err.opt_text(&format!("deductions.{i}.note"), &d.note, 200);
+    }
+    if let Some(l) = last {
+        if req.salary_days > u32::from(l.day()) {
+            err.add("salary_days", "out_of_range");
+        }
+    }
+    err.finish()?;
+    let last = last.expect("checked");
+    crate::filings::ensure_unlocked(&st.db, ctx.id, last).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // One settlement per employee: a second request waits here, then sees the first one's.
+    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    let runs = super::load_runs(st, ctx).await?;
+    if runs.iter().any(|r| r.data.settlement.as_ref().is_some_and(|s| s.employee_id == id)) {
+        return Err(AppError::conflict("settlement_exists", "This employee already has a final settlement"));
+    }
+    let leave_days = match req.leave_days {
+        Some(d) => d,
+        None => match crate::attendance::annual_balance(st, ctx, &e, last).await? {
+            Some(d) => d.max(Decimal::ZERO),
+            None => return Err(AppError::field("leave_days", "required")),
+        },
+    };
+    let s = compute(&e, &runs, &req, last, joining, leave_days);
+    let first = month_bounds(last).0;
+    let mut line = new_line(&e, joining.max(first), last);
+    line.pension = None;
+    line.paid_fixed = Some(s.salary);
+    line.variable = s.gratuity + s.leave_pay + s.notice_pay + s.ticket;
+    line.deduction_items = loans::outstanding(&loans::load(st, ctx, Some(id)).await?, &runs, id);
+    if s.notice_by_worker && s.notice_days > 0 {
+        let note = Some(format!("Notice not served: {} days (Art. 43)", s.notice_days));
+        line.deduction_items.push(Deduction {
+            kind: "other".into(),
+            amount: days_of(e.data.fixed(), s.notice_days.into()),
+            loan_id: None,
+            note,
+        });
+    }
+    line.deduction_items.extend(req.deductions.into_iter().map(|d| Deduction { amount: round2(d.amount), ..d }));
+    line.recompute();
+    if line.net() < Decimal::ZERO {
+        return Err(AppError::field("deductions", "exceeds_pay"));
+    }
+    let data = RunData { lines: vec![line], settlement: Some(s), ..Default::default() };
+    let run_id = Uuid::now_v7();
+    let due = data.settlement.as_ref().map(Settlement::due_on);
+    let updated_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO payroll_runs (id, company_id, month, status, kind, due_on, data) \
+         VALUES ($1, $2, $3, 'draft', 'settlement', $4, $5) RETURNING updated_at",
+    )
+    .bind(run_id)
+    .bind(ctx.id)
+    .bind(first)
+    .bind(due)
+    .bind(seal_doc(&ctx.dek, "payroll_runs", run_id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "payroll.settlement_created", json!({ "run_id": run_id, "employee_id": id })).await;
+    Ok(Run { id: run_id, month: first, status: "draft".into(), kind: "settlement".into(), data, updated_at })
+}
+
+/// The entitlements, from the employee, the runs before and the request (pure, for the tests).
+fn compute(
+    e: &Employee,
+    runs: &[Run],
+    req: &SettlementIn,
+    last: Date,
+    joining: Date,
+    leave_days: Decimal,
+) -> Settlement {
+    // UAE nationals have a pension instead of gratuity (Art. 51); service ends where a pension insures the worker.
+    let end = super::service_end(&e.data, last);
+    let (years, gratuity) = gratuity(e.data.basic, joining, end, unpaid_days(runs, e.id, end), true);
+    let gratuity = if e.data.nationality == "AE" { round2(Decimal::ZERO) } else { gratuity };
+    let notice = days_of(e.data.fixed(), req.notice_days.into());
+    let month_days = Decimal::from(month_bounds(last).1.day());
+    Settlement {
+        employee_id: e.id,
+        last_day: last.to_string(),
+        reason: req.reason.clone(),
+        years,
+        gratuity,
+        leave_days: round2(leave_days),
+        leave_pay: days_of(e.data.basic, leave_days),
+        notice_days: req.notice_days,
+        notice_by_worker: req.notice_by_worker,
+        notice_pay: if req.notice_by_worker { round2(Decimal::ZERO) } else { notice },
+        ticket: round2(req.ticket),
+        salary_days: req.salary_days,
+        salary: round2(e.data.fixed() * Decimal::from(req.salary_days) / month_days),
+    }
+}
+
+/// Approval ends the employment on the settlement's last day (People and Payroll show the leaver).
+pub(super) async fn end_employment(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Settlement) -> AppResult<()> {
+    let enc: Vec<u8> = sqlx::query_scalar("SELECT data FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(s.employee_id)
+        .bind(ctx.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut data: super::EmployeeData = open_doc(&ctx.dek, "employees", s.employee_id, &enc)?;
+    match data.end_date.as_deref() {
+        Some(end) if end == s.last_day => return Ok(()),
+        Some(_) => {
+            return Err(AppError::conflict(
+                "end_date_differs",
+                "The employee's end date was changed: create the settlement again",
+            ));
+        }
+        None => data.end_date = Some(s.last_day.clone()),
+    }
+    sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(s.employee_id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "employees", s.employee_id, &data))
+        .execute(&mut *conn)
+        .await?;
+    crate::people::sync_leaver(conn, s.employee_id, true).await
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    use axum::routing::{get, post};
+    Router::new()
+        .route("/api/companies/{cid}/payroll/settlements", post(post_settlement))
+        .route("/api/companies/{cid}/payroll/runs/{id}/statement", get(statement))
+}
+
+async fn post_settlement(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<SettlementIn>,
+) -> AppResult<Response> {
+    let run = create(&st, &ctx, req).await?;
+    Ok((StatusCode::CREATED, Json(super::run_json(&st, &ctx, &run).await?)).into_response())
+}
+
+fn reason_label(reason: &str) -> String {
+    // Neutral words only: the experience certificate must say nothing that harms the worker (Art. 13(11)).
+    match reason {
+        "resignation" => bi("Resignation", "الاستقالة"),
+        "contract_expiry" => bi("End of the contract term", "انتهاء مدة العقد"),
+        "death" => bi("Death of the employee", "وفاة الموظف"),
+        _ => bi("Termination by the employer", "إنهاء الخدمة من جانب صاحب العمل"),
+    }
+}
+
+/// Total service from the first day to the last, both counted: years, months and days.
+fn service(joining: Date, last: Date) -> (u32, u32, u32) {
+    let end = last.next_day().expect("a day");
+    let mut months = 0;
+    while crate::sales::add_months(joining, months + 1).is_some_and(|d| d <= end) {
+        months += 1;
+    }
+    let days = (end - crate::sales::add_months(joining, months).expect("a date")).whole_days() as u32;
+    (months / 12, months % 12, days)
+}
+
+fn service_label((y, m, d): (u32, u32, u32)) -> String {
+    let en: Vec<String> = [(y, "year"), (m, "month"), (d, "day")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} {w}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    let ar: Vec<String> =
+        [(y, "سنة"), (m, "شهر"), (d, "يوم")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+    bi(&en.join(", "), &ar.join(" و"))
+}
+
+fn aed(d: Decimal) -> String {
+    format!("AED {}", crate::sales::grouped(round2(d)))
+}
+
+/// The settlement statement the leaver acknowledges, in English and Arabic.
+async fn statement(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let run = super::load_run(&st, &ctx, id).await?;
+    let (Some(s), Some(l)) = (&run.data.settlement, run.data.lines.first()) else {
+        return Err(AppError::conflict("not_settlement", "Only a final settlement has a statement"));
+    };
+    let e = super::load_employee(&st, &ctx, s.employee_id).await?;
+    let company = ctx.profile(&st.db).await?.legal_name;
+    let mut rows = vec![
+        (bi("Employer", "صاحب العمل"), company),
+        (bi("Employee", "الموظف"), e.data.name.clone()),
+        (bi("Labour card number", "رقم بطاقة العمل"), e.data.person_id.clone()),
+        (bi("Joining date", "تاريخ الانضمام"), e.data.joining_date.clone()),
+        (bi("Last working day", "آخر يوم عمل"), s.last_day.clone()),
+        (bi("Reason", "السبب"), reason_label(&s.reason)),
+        (bi("Due by (Art. 53)", "الموعد النهائي (المادة 53)"), s.due_on().to_string()),
+        (String::new(), String::new()),
+        (
+            bi(
+                &format!("End-of-service gratuity, {} years (Art. 51)", s.years),
+                &format!("مكافأة نهاية الخدمة، {} سنة (المادة 51)", s.years),
+            ),
+            aed(s.gratuity),
+        ),
+        (
+            bi(
+                &format!("Unused annual leave, {} days", s.leave_days),
+                &format!("الإجازة السنوية غير المستخدمة، {} يومًا", s.leave_days),
+            ),
+            aed(s.leave_pay),
+        ),
+    ];
+    if s.notice_pay > Decimal::ZERO {
+        rows.push((
+            bi(
+                &format!("Pay in lieu of notice, {} days (Art. 43)", s.notice_days),
+                &format!("مبلغ بدلاً من فترة الإشعار، {} يومًا (المادة 43)", s.notice_days),
+            ),
+            aed(s.notice_pay),
+        ));
+    }
+    if s.ticket > Decimal::ZERO {
+        rows.push((bi("Ticket for the journey home (Art. 13)", "تذكرة العودة إلى الوطن (المادة 13)"), aed(s.ticket)));
+    }
+    if s.salary > Decimal::ZERO {
+        rows.push((
+            bi(&format!("Salary, {} days", s.salary_days), &format!("الراتب، {} يومًا", s.salary_days)),
+            aed(s.salary),
+        ));
+    }
+    for d in &l.deduction_items {
+        let what = match d.kind.as_str() {
+            "loan" => bi("Loan recovered", "تم استرداد القرض"),
+            "advance" => bi("Salary advance recovered", "استرداد السلفة على الراتب"),
+            _ => d.note.clone().unwrap_or_else(|| bi("Deduction", "الخصم")),
+        };
+        rows.push((what, format!("- {}", aed(d.amount))));
+    }
+    rows.push((bi("Net payable", "صافي المبلغ المستحق الدفع"), aed(l.net())));
+    let outro = [
+        "I received the amount above in full and final settlement of my end-of-service entitlements.".to_string(),
+        "لقد استلمت المبلغ المذكور أعلاه كسداد كامل ونهائي لمستحقاتي عند انتهاء الخدمة.".to_string(),
+        String::new(),
+        format!(
+            "{}: ____________________    {}: ____________",
+            bi("Employee's signature", "توقيع الموظف"),
+            bi("Date", "التاريخ")
+        ),
+    ];
+    let title = bi("Final settlement statement", "بيان التسوية النهائي");
+    let pdf = crate::pdf::letter(&title, &[], &rows, &outro).map_err(AppError::internal)?;
+    ctx.audit(&st.db, "payroll.settlement_statement", json!({ "run_id": id })).await;
+    Ok(crate::io::download("application/pdf", format!("final-settlement-{}.pdf", s.last_day), pdf))
+}
+
+/// What an experience certificate prints (Art. 13(11)): the employee record and their approved settlement.
+pub(crate) async fn certificate_fields(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    employee: Uuid,
+) -> AppResult<Vec<(String, String)>> {
+    let e = super::load_employee(st, ctx, employee).await?;
+    let runs = super::load_runs(st, ctx).await?;
+    let s = super::settled(&runs, employee).and_then(|r| r.data.settlement.clone()).ok_or_else(|| {
+        AppError::conflict(
+            "no_settlement",
+            "Approve the employee's final settlement first: it records how the contract ended",
+        )
+    })?;
+    let joining = v::parse_date(&e.data.joining_date).expect("validated employee");
+    Ok(vec![
+        (bi("Name", "الاسم"), e.data.name.clone()),
+        (bi("Joining date", "تاريخ الانضمام"), e.data.joining_date.clone()),
+        (bi("End date", "تاريخ الانتهاء"), s.last_day.clone()),
+        (bi("Total length of service", "إجمالي مدة الخدمة"), service_label(service(joining, s.last_day()))),
+        (bi("Job title", "المسمى الوظيفي"), e.data.designation.clone().unwrap_or_default()),
+        (bi("Last wage", "الراتب الأخير"), format!("{} / {}", aed(e.data.fixed()), bi("month", "شهريًّا"))),
+        (bi("Reason the contract ended", "سبب انتهاء العقد"), reason_label(&s.reason)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payroll::EmployeeData;
+    use std::str::FromStr;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn leaver(nationality: &str) -> Employee {
+        let data = EmployeeData {
+            name: "Leaver".into(),
+            nationality: nationality.into(),
+            joining_date: "2021-01-01".into(),
+            basic: d("10000"),
+            housing: d("4000"),
+            transport: d("1000"),
+            ..Default::default()
+        };
+        Employee { id: Uuid::now_v7(), data }
+    }
+
+    #[test]
+    fn entitlements_follow_the_labour_law() {
+        let e = leaver("IN");
+        let req = SettlementIn { reason: "termination".into(), notice_days: 30, ..Default::default() };
+        let (joining, last) = (date!(2021 - 01 - 01), date!(2026 - 12 - 31));
+        let s = compute(&e, &[], &req, last, joining, d("12"));
+        // Art. 51 on the basic wage; 12 days' leave on the basic wage; 30 days' notice on the full wage.
+        assert_eq!(s.gratuity, gratuity(d("10000"), joining, last, 0, true).1);
+        assert_eq!((s.leave_pay, s.notice_pay, s.due_on()), (d("4000.00"), d("15000.00"), date!(2027 - 01 - 14)));
+        // A UAE national has a pension instead of gratuity, and keeps the leave pay.
+        let s = compute(&leaver("AE"), &[], &req, last, joining, d("10"));
+        assert_eq!((s.gratuity, s.leave_pay), (d("0.00"), d("3333.33")));
+        // 10 days on a basic wage of AED 3,000: AED 1,000.
+        let mut low = leaver("IN");
+        low.data.basic = d("3000");
+        assert_eq!(compute(&low, &[], &req, last, joining, d("10")).leave_pay, d("1000.00"));
+        // A resignation after less than a year: no gratuity (Art. 51 minimum).
+        let s = compute(&e, &[], &req, date!(2021 - 12 - 30), joining, Decimal::ZERO);
+        assert_eq!(s.gratuity, d("0.00"));
+        // The worker who did not serve the notice owes it: nothing is paid for it.
+        let owes = SettlementIn { notice_by_worker: true, ..req };
+        assert_eq!(compute(&e, &[], &owes, last, joining, Decimal::ZERO).notice_pay, d("0.00"));
+    }
+
+    #[test]
+    fn total_service_in_years_months_and_days() {
+        assert_eq!(service(date!(2021 - 01 - 01), date!(2026 - 12 - 31)), (6, 0, 0));
+        assert_eq!(service(date!(2020 - 02 - 01), date!(2026 - 11 - 20)), (6, 9, 20));
+        assert_eq!(service(date!(2026 - 01 - 15), date!(2026 - 03 - 20)), (0, 2, 6));
+        assert_eq!(service_label((6, 0, 0)), bi("6 years", "6 سنة"));
+    }
+}

@@ -195,7 +195,7 @@ pub async fn import_register(
     let mut employees = load_employees(&st, &ctx).await?;
     let known = employees.len();
     let existing: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, status FROM payroll_runs WHERE company_id = $1 AND month = $2")
+        sqlx::query_as("SELECT id, status FROM payroll_runs WHERE company_id = $1 AND month = $2 AND kind = 'regular'")
             .bind(ctx.id)
             .bind(start)
             .fetch_optional(&st.db)
@@ -350,7 +350,7 @@ pub async fn import_register(
                 start: f.to_string(),
                 end: t.to_string(),
                 employer_costs: r.employer_costs,
-                attendance: None,
+                ..Default::default()
             });
         }
     }
@@ -385,16 +385,18 @@ pub async fn import_register(
             .await?;
     }
     // Replace a draft; an approved or paid run (also one approved meanwhile) is never touched.
-    let replaced = sqlx::query("DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft'")
-        .bind(ctx.id)
-        .bind(start)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+    let replaced = sqlx::query(
+        "DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft' AND kind = 'regular'",
+    )
+    .bind(ctx.id)
+    .bind(start)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
         > 0;
     let updated_at = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
-         ON CONFLICT (company_id, month) DO NOTHING RETURNING updated_at",
+         ON CONFLICT (company_id, month) WHERE kind = 'regular' DO NOTHING RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
@@ -403,7 +405,7 @@ pub async fn import_register(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::conflict("run_locked", "This month's payroll run is already approved or paid"))?;
-    let run = Run { id, month: start, status: "draft".into(), data, updated_at };
+    let run = Run { id, month: start, status: "draft".into(), kind: "regular".into(), data, updated_at };
     tx.commit().await?;
     ctx.audit(
         &st.db,

@@ -82,9 +82,9 @@
 	}
 
 	const icon = (kind: BankLink['kind'] | 'payout' | 'batch') =>
-		kind === 'invoice' ? 'file' : kind === 'claim' ? 'wallet' : kind === 'payout' ? 'globe' : kind === 'batch' ? 'send' : 'receipt';
+		kind === 'invoice' ? 'file' : kind === 'claim' || kind.startsWith('payroll') ? 'wallet' : kind === 'payout' ? 'globe' : kind === 'batch' ? 'send' : 'receipt';
 	const accept = (s: BankSuggestion) =>
-		act(() => post<BankTx>(`${base}/match`, { links: [{ kind: s.kind, id: s.id }] }), t('bank.matched'));
+		act(() => post<BankTx>(`${base}/match`, { links: [{ kind: s.kind, id: s.id, employee_id: s.employee_id }] }), t('bank.matched'));
 
 	async function postToAccount(e: SubmitEvent) {
 		e.preventDefault();
@@ -206,7 +206,7 @@
 				<p class="muted small">{t('bank.no_suggestions')}</p>
 			{:else}
 				<ul class="list sugg">
-					{#each suggestions as s, i (s.id)}
+					{#each suggestions as s, i (s.kind + s.id + (s.employee_id ?? ''))}
 						<li class="row">
 							<Icon name={icon(s.kind)} size={18} />
 							<span class="grow stack tight">

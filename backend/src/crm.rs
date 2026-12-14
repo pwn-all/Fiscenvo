@@ -1092,6 +1092,8 @@ async fn notifications(
         };
         if let Some(list) = notices.as_array_mut() {
             list.extend(crate::attendance::notices(&st, &ctx).await?);
+            // Wages and final settlements due (Wage Protection System; payroll's owners and admins).
+            list.extend(crate::payroll::notices(&st, &ctx).await?);
         }
         body["notices"] = notices;
         let inventory = staff && ctx.reaches(Area::Inventory, false);

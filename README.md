@@ -290,7 +290,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Payroll** ([details](docs/PAYROLL.md)):
   - employees and monthly runs;
   - **WPS salary files (SIF)**;
-  - end-of-service gratuity (Art. 51), with ledger postings.
+  - end-of-service gratuity (Art. 51), with ledger postings;
+  - pensions of UAE and GCC nationals (the General Pension and Social Security Authority, with rates by the date the
+    person was first insured; the Abu Dhabi Pension Fund; the GCC extension) with the monthly contributions
+    schedule, and the AED 6,000 minimum wage for UAE nationals;
+  - deductions by type within the Labour Law's limits, and employee loans and salary advances recovered with the
+    employee's consent;
+  - final settlement (gratuity, unused leave, notice pay, the ticket home, loans) with its own WPS file and a
+    settlement statement for the employee's signature, and the experience certificate;
+  - a WPS payday calendar with the 85% rule and reminders, and WPS transfers and returned salaries matched on the
+    bank statement.
 - **Time and attendance** ([details](docs/ATTENDANCE.md)):
   - work schedules and a calendar of UAE public holidays, days off, short days and Ramadan hours;
   - one-tap clocking for staff, with corrections and leave approved by a manager;

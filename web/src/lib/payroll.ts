@@ -16,9 +16,29 @@ export type EmployeeInput = {
 	transport: string;
 	other_allowances: string;
 	notes?: string;
+	/** Pension insurance of a UAE or GCC national (docs/PAYROLL.md "Pensions"). */
+	pension?: Pension | null;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };
+export type PensionScheme = 'gpssa' | 'adpf' | 'gcc';
+export type Pension = {
+	scheme: PensionScheme;
+	/** The day first insured with the fund, with any employer: picks the cohort's rates. */
+	registered_on: string;
+	number?: string;
+	country?: string;
+	employee_rate?: string;
+	employer_rate?: string;
+	government_rate?: string;
+	/** The contribution salary registered with the fund, instead of the components. */
+	salary?: string;
+	components?: string[];
+	gratuity?: boolean;
+};
+export type Contribution = { scheme: string; salary: string; employee: string; employer: string; government: string; gratuity?: boolean };
+export type DeductionKind = 'loan' | 'advance' | 'absence' | 'penalty' | 'overpayment' | 'damage' | 'iloe_fine' | 'other';
+export type Deduction = { kind: DeductionKind; amount: string; loan_id?: string | null; note?: string | null };
 export type Employee = EmployeeInput & { id: string; fixed_monthly: string; /** False for someone People (HR) added whose pay and bank details are still missing. */ payroll_ready?: boolean };
 
 export type RunStatus = 'draft' | 'approved' | 'paid';
@@ -44,14 +64,44 @@ export type RunLine = {
 	net: string;
 	/** What approved attendance timesheets added to this line (docs/ATTENDANCE.md "Payroll"). */
 	attendance?: AttendanceApplied | null;
+	/** Typed deductions; `deductions` is their total with the pension share and attendance's half-pay days. */
+	deduction_items?: Deduction[];
+	pension?: Contribution | null;
 };
 export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number };
+export type Settlement = {
+	employee_id: string;
+	last_day: string;
+	reason: SettlementReason;
+	years: string;
+	gratuity: string;
+	leave_days: string;
+	leave_pay: string;
+	notice_days: number;
+	notice_by_worker: boolean;
+	notice_pay: string;
+	ticket: string;
+	salary_days: number;
+	salary: string;
+};
+export type SettlementReason = 'resignation' | 'termination' | 'contract_expiry' | 'dismissal' | 'death';
 export type Run = {
 	id: string;
 	month: string;
 	status: RunStatus;
+	kind: 'regular' | 'settlement';
 	lines: RunLine[];
-	totals: { employees: number; gross: string; deductions: string; net: string; reimbursements?: string };
+	totals: { employees: number; gross: string; deductions: string; net: string; reimbursements?: string; pension_employee?: string; pension_employer?: string; pension_government?: string };
+	/** Wages are due on the 1st of the next month (WPS); a settlement 14 days after the last day. */
+	due_on: string;
+	late_days: number;
+	/** Employees transferred below 85% of the wage due: leaving lawful deductions out, and counting them. */
+	under_85: string[];
+	under_85_lawful: string[];
+	settlement?: Settlement | null;
+	minimum_wage_override?: { by: string; at: string; reason: string; employees: string[] } | null;
+	warnings?: { code: 'under_85' | 'under_85_lawful'; employee_id: string }[];
+	paid_from?: string | null;
 	/** Expense claims paid with the run, outside the WPS file. */
 	reimbursements?: import('./claims.ts').RunReimbursement[];
 	approved_by?: string;
@@ -63,10 +113,25 @@ export type Run = {
 	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
 	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
 };
-export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source'> & { employees: number; gross: string; deductions: string; net: string };
+export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source' | 'kind' | 'due_on' | 'late_days'> & { employees: number; gross: string; deductions: string; net: string; name?: string | null };
 
 export type ImportPreset = { name: string; columns: Record<string, string>; date_format: string };
-export type PayrollSettings = { employer_id: string; routing_code: string; reference?: string; payment_account?: string; import_presets?: ImportPreset[] };
+export type PayrollSettings = { employer_id: string; routing_code: string; reference?: string; payment_account?: string; import_presets?: ImportPreset[]; minimum_wage_basis?: 'basic' | 'gross' | null };
+
+/** An employee loan or salary advance (docs/PAYROLL.md "Loans and advances"). */
+export type LoanInput = { employee_id?: string; kind: 'loan' | 'advance'; date: string; amount: string; paid_from?: string; instalment: string; start_month: string; consent_file?: string | null; note?: string };
+export type Loan = LoanInput & {
+	id: string;
+	employee_id: string;
+	employee_name?: string | null;
+	recovered: string;
+	balance: string;
+	recoveries: { run_id: string; month: string; kind: string; status: RunStatus; amount: string }[];
+};
+
+/** GET /payroll/wps-compliance?year= */
+export type WpsMonth = { month: string; due_on: string; employees: number; run_id?: string | null; status?: RunStatus | null; paid_on?: string | null; late_days?: number | null; overdue_days: number; under_85: string[]; under_85_lawful: string[] };
+export type WpsCompliance = { year: number; months: WpsMonth[]; settlements: { run_id: string; employee_id: string; name?: string; last_day: string; due_on: string; status: RunStatus; paid_on?: string | null; late_days: number }[] };
 
 // POST /payroll/import report (backend/src/payroll/import.rs).
 export type PayrollImportReport = {
@@ -89,6 +154,9 @@ export type GratuityRow = {
 	years: string;
 	unpaid_leave_days: number;
 	national: boolean;
+	/** The pension scheme insuring the employee, if any; `settlement_id`: their final settlement paid the gratuity. */
+	pension?: PensionScheme | null;
+	settlement_id?: string | null;
 	entitlement: string;
 	provision: string;
 };

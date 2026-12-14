@@ -10,15 +10,15 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 ## Chart of accounts
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
-1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1450 Advances to suppliers ([PURCHASING.md](PURCHASING.md#supplier-advances)), 1500 Property and equipment,
+1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1450 Advances to suppliers ([PURCHASING.md](PURCHASING.md#supplier-advances)), 1460 Employee advances and loans ([PAYROLL.md](PAYROLL.md#loans-and-advances)), 1500 Property and equipment,
 1590 Accumulated depreciation, 2000 Payables (also stock received and landed costs owed until their purchase posts, [ITEMS.md](ITEMS.md#ledger-postings-itemspostings)), 2050 Due to principals (what a disclosed agent billed for its
 principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
-2210 Employee reimbursements payable, 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
+2210 Employee reimbursements payable, 2300 Gratuity provision, 2310 Pension contributions payable ([PAYROLL.md](PAYROLL.md#pensions)), 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
 2600 Corporate Tax payable, 3000 Share capital, 3100 Retained earnings, 3200 Owner drawings,
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
 tax stamps ([EXCISE.md](EXCISE.md#ledger)), 5180 Production costs absorbed (labour and overhead an assembly order
 adds to the cost of the goods it makes, IAS 2.12, [ITEMS.md](ITEMS.md#kits-and-assembly)), 6100–7900 operating
-costs (one per expense category, 6320 Staff benefits among them, 7200 Depreciation, 7250 Capital purchases expensed on the cash
+costs (one per expense category, 6320 Staff benefits and 6305 Employer pension contributions among them, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
 session closes), 8000 Corporate Tax. Each bank account of the bank module has its own code (1010, 1011,
 …, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (not a
@@ -34,6 +34,12 @@ journals, bank lines and (later) loans post interest; Corporate Tax reads net in
 (added before the role existed) keeps that account as it is: the role takes the next free code of the nine after it
 (4151…, 7151…; `ledger::role_code`, shown with its `role` in `GET /ledger/accounts`). Custom accounts are only
 ever added, and never on a code the chart shows, so a company's role codes never change.
+
+**Default accounts newer than a company's own.** A custom account keeps its code when a later version adds a
+default account there. For the accounts added since (1460, 2310, 6305), the first time the app is about to book
+to one whose code the company's own account holds, it moves the default account to the next free code of the
+same hundred (2310 → 2311) and records the move in the ledger settings (`roles`, kept in their history; audited
+as `ledger.accounts_moved`): the app's postings never land on the unrelated account, and the chart shows both.
 
 ## Two bases
 

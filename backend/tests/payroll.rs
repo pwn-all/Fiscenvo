@@ -1,8 +1,9 @@
-//! Payroll end to end: WPS settings, employees, runs, SIF export, gratuity, permissions, rotation.
+//! Payroll end to end: WPS settings, employees, runs, SIF export, gratuity, permissions, rotation; pensions, loans,
+//! final settlements, experience certificates and the WPS payday reminders.
 mod common;
 
 use axum::http::StatusCode;
-use common::{Browser, test_config};
+use common::{Browser, decode_mail, fake_smtp, test_config, verify_email};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -348,4 +349,615 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
     });
     assert_eq!((approved.0, approved.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
     assert_eq!(ceo.ok("POST", &format!("{base}/payroll/runs/{dec}/approve"), None).await["status"], "approved");
+}
+
+/// An employee with this nationality, pay and (optionally) pension insurance.
+fn person(
+    name: &str,
+    person: &str,
+    nationality: &str,
+    joining: &str,
+    basic: &str,
+    housing: &str,
+    pension: Option<Value>,
+) -> Value {
+    let mut e = json!({
+        "name": name, "person_id": person, "nationality": nationality, "designation": "Officer", "joining_date": joining,
+        "routing_code": "803320101", "iban": "AE070331234567890123456",
+        "basic": basic, "housing": housing, "transport": "0", "other_allowances": "0"
+    });
+    if let Some(p) = pension {
+        e["pension"] = p;
+    }
+    e
+}
+
+fn line_of<'a>(run: &'a Value, employee: &Value) -> (usize, &'a Value) {
+    run["lines"].as_array().unwrap().iter().enumerate().find(|(_, l)| l["employee_id"] == employee["id"]).unwrap()
+}
+
+fn dec(v: &Value) -> Decimal {
+    v.as_str().unwrap_or_else(|| panic!("not a decimal: {v}")).parse().unwrap()
+}
+
+async fn tb_of(b: &mut Browser, base: &str, as_of: &str, basis: &str) -> std::collections::HashMap<String, Decimal> {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis={basis}"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{basis} trial balance balances: {tb}");
+    tb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["code"].as_str().unwrap().to_string(), dec(&r["debit"]) - dec(&r["credit"])))
+        .collect()
+}
+
+async fn pl_of(b: &mut Browser, base: &str, from: &str, to: &str, basis: &str, code: &str) -> Decimal {
+    let pl =
+        b.ok("GET", &format!("{base}/ledger/reports/profit-and-loss?from={from}&to={to}&basis={basis}"), None).await;
+    pl["lines"].as_array().unwrap().iter().find(|l| l["code"] == code).map_or(Decimal::ZERO, |l| dec(&l["amount"]))
+}
+
+/// Pensions of UAE and GCC nationals (Decree-Law 57/2023, Federal Law 7/1999, the GCC extension), the minimum wage
+/// for UAE nationals with its audited override, typed deductions, the WPS payday and 85% rule, the pension
+/// schedule and the contributions on the cash basis.
+#[tokio::test]
+async fn pensions_minimum_wage_and_the_wps_calendar() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pension-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let p = |t: &str| format!("{base}/{t}");
+    let gpssa = |since: &str| json!({ "scheme": "gpssa", "registered_on": since, "number": "GP-77" });
+
+    // A GCC scheme needs the home country's rates.
+    let bad = person(
+        "Faisal",
+        "301",
+        "SA",
+        "2024-01-01",
+        "10000",
+        "0",
+        Some(json!({ "scheme": "gcc", "registered_on": "2024-01-01" })),
+    );
+    let (status, err) = ceo.call("POST", &p("employees"), Some(bad)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(
+        (err["fields"]["pension.country"].as_str(), err["fields"]["pension.employer_rate"].as_str()),
+        (Some("required"), Some("required"))
+    );
+
+    let mariam = ceo
+        .ok(
+            "POST",
+            &p("employees"),
+            Some(person("Mariam", "101", "AE", "2024-03-01", "10000", "0", Some(gpssa("2024-03-01")))),
+        )
+        .await;
+    let saeed = ceo
+        .ok(
+            "POST",
+            &p("employees"),
+            Some(person("Saeed", "102", "AE", "2015-05-01", "60000", "0", Some(gpssa("2015-05-01")))),
+        )
+        .await;
+    let gcc = json!({ "scheme": "gcc", "registered_on": "2024-01-01", "country": "SA", "employee_rate": "9", "employer_rate": "16" });
+    let faisal = ceo
+        .ok("POST", &p("employees"), Some(person("Faisal", "103", "SA", "2024-01-01", "10000", "0", Some(gcc))))
+        .await;
+    let ravi =
+        ceo.ok("POST", &p("employees"), Some(person("Ravi", "104", "IN", "2023-01-01", "6000", "2500", None))).await;
+    let mut hamad = person("Hamad", "105", "AE", "2025-01-01", "5500", "1000", Some(gpssa("2025-01-01")));
+    hamad["end_date"] = json!("2026-07-31");
+    let hamad = ceo.ok("POST", &p("employees"), Some(hamad)).await;
+    assert_eq!(mariam["pension"]["scheme"], "gpssa");
+
+    // --- July: an Emirati below AED 6,000 (basic) stops the approval unless overridden with a reason ---------------
+    let jul = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-07" }))).await;
+    let jul_id = jul["id"].as_str().unwrap().to_string();
+    let (i, _) = line_of(&jul, &hamad);
+    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{jul_id}/approve")), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert_eq!(err["fields"].as_object().unwrap().len(), 1, "only Hamad: {err}");
+    assert_eq!(err["fields"][format!("lines.{i}")], "below_emirati_minimum_wage");
+    let (status, err) = ceo
+        .call("POST", &p(&format!("payroll/runs/{jul_id}/approve")), Some(json!({ "minimum_wage_override": "x" })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["minimum_wage_override"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_short"))
+    );
+    let why = json!({ "minimum_wage_override": "Raised to AED 6,000 from August, signed addendum on file" });
+    let approved = ceo.ok("POST", &p(&format!("payroll/runs/{jul_id}/approve")), Some(why)).await;
+    assert_eq!(approved["minimum_wage_override"]["employees"], json!([hamad["id"]]));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'payroll.minimum_wage_override' \
+         AND details->'employees' ? $2",
+    )
+    .bind(&cid)
+    .bind(hamad["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    // --- November: contributions by scheme and cohort ---------------------------------------------------------
+    let nov = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let nov_id = nov["id"].as_str().unwrap().to_string();
+    assert_eq!(nov["lines"].as_array().unwrap().len(), 4, "Hamad left in July");
+    let shares =
+        |l: &Value| (dec(&l["pension"]["employee"]), dec(&l["pension"]["employer"]), dec(&l["pension"]["government"]));
+    // Decree-Law 57/2023: 11% deducted, 15% employer of which the government bears 2.5% below AED 20,000.
+    let (_, m) = line_of(&nov, &mariam);
+    assert_eq!(
+        (m["pension"]["scheme"].as_str(), shares(m)),
+        (Some("gpssa_2023"), (Decimal::from(1100), Decimal::from(1250), Decimal::from(250)))
+    );
+    assert_eq!((dec(&m["deductions"]), dec(&m["net"])), (Decimal::from(1100), Decimal::from(8900)));
+    // Federal Law 7/1999: 5% and 12.5% on a contribution salary capped at AED 50,000.
+    let (_, s) = line_of(&nov, &saeed);
+    assert_eq!(
+        (s["pension"]["scheme"].as_str(), dec(&s["pension"]["salary"]), shares(s)),
+        (Some("gpssa_1999"), Decimal::from(50000), (Decimal::from(2500), Decimal::from(6250), Decimal::from(1250)))
+    );
+    // A Saudi national: the employer bears 15% of the home scheme's 16%, he pays his 9% and the excess.
+    let (_, f) = line_of(&nov, &faisal);
+    assert_eq!(shares(f), (Decimal::from(1000), Decimal::from(1500), Decimal::ZERO));
+    assert!(line_of(&nov, &ravi).1.get("pension").is_none_or(Value::is_null), "no pension for an expatriate");
+    assert_eq!(
+        (
+            dec(&nov["totals"]["pension_employee"]),
+            dec(&nov["totals"]["pension_employer"]),
+            dec(&nov["totals"]["pension_government"])
+        ),
+        (Decimal::from(4600), Decimal::from(9000), Decimal::from(1500))
+    );
+
+    // Typed deductions: an ad-hoc deduction takes Ravi below 85% of his wage (Ministerial Resolution 340/2026).
+    let edit = json!({ "lines": [{ "employee_id": ravi["id"], "deduction_items": [{ "kind": "other", "amount": "2000", "note": "Uniform not returned" }] }] });
+    let edited = ceo.ok("PUT", &p(&format!("payroll/runs/{nov_id}")), Some(edit)).await;
+    assert_eq!(dec(&line_of(&edited, &ravi).1["net"]), Decimal::from(6500));
+    assert_eq!(edited["under_85"], json!([ravi["id"]]), "6,500 of 8,500");
+    let bad = json!({ "lines": [{ "employee_id": ravi["id"], "deduction_items": [{ "kind": "bonus", "amount": "1" }, { "kind": "loan", "amount": "5" }] }] });
+    let (status, err) = ceo.call("PUT", &p(&format!("payroll/runs/{nov_id}")), Some(bad)).await;
+    let (i, _) = line_of(&nov, &ravi);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (
+            err["fields"][format!("lines.{i}.deduction_items.0.kind")].as_str(),
+            err["fields"][format!("lines.{i}.deduction_items.1.loan_id")].as_str()
+        ),
+        (Some("invalid"), Some("required"))
+    );
+    let approved = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    assert_eq!(approved["warnings"], json!([{ "code": "under_85", "employee_id": ravi["id"] }]));
+    assert_eq!(approved["due_on"], "2026-12-01", "wages are due on the 1st of the next month");
+
+    // The SIF carries the net pay (pension shares and deductions off); the pension schedule what 2310 is owed.
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let sif = ceo.ok("GET", &p(&format!("payroll/runs/{nov_id}/sif")), None).await;
+    let scr =
+        sif["content"].as_str().unwrap().lines().last().unwrap().split(',').map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(scr[7].parse::<Decimal>().unwrap(), dec(&approved["totals"]["net"]));
+    let csv = ceo.ok("GET", &p(&format!("payroll/runs/{nov_id}/pension")), None).await;
+    let csv = csv.as_str().unwrap();
+    let payable: Decimal =
+        csv.lines().skip(1).map(|r| r.rsplit(',').next().unwrap().trim_matches('"').parse::<Decimal>().unwrap()).sum();
+    assert_eq!((csv.lines().count(), payable), (4, Decimal::from(13600)), "{csv}");
+    assert!(csv.contains("gpssa_1999") && csv.contains("GP-77"), "{csv}");
+
+    // Ledger: 6300 the gross pay, 6305 the employer's shares, 2310 both shares; a national's gratuity is the pension,
+    // the Saudi's provision stays 0 while insured, the expatriate's accrues.
+    let t = tb_of(&mut ceo, &base, "2026-11-30", "accrual").await;
+    let july: Decimal = approved_pension(&mut ceo, &base, &jul_id).await;
+    assert_eq!(t["2310"], -(Decimal::from(13600) + july));
+    assert_eq!(pl_of(&mut ceo, &base, "2026-11-01", "2026-11-30", "accrual", "6305").await, Decimal::from(9000));
+    // The gross (88,500) less Ravi's ad-hoc deduction; the pension shares are owed to the fund, not a saving.
+    assert_eq!(pl_of(&mut ceo, &base, "2026-11-01", "2026-11-30", "accrual", "6300").await, Decimal::from(86500));
+    let g = ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
+    let prov = |e: &Value| {
+        dec(&g["employees"].as_array().unwrap().iter().find(|x| x["employee_id"] == e["id"]).unwrap()["provision"])
+    };
+    assert_eq!((prov(&mariam), prov(&faisal)), (Decimal::ZERO, Decimal::ZERO));
+    assert!(prov(&ravi) > Decimal::ZERO);
+    assert_eq!(dec(&g["total_provision"]), -t["2300"], "2300 equals the gratuity accrued");
+
+    // Paid on 3 December: two days late.
+    let paid = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/paid")), Some(json!({ "date": "2026-12-03" }))).await;
+    assert_eq!(paid["late_days"], 2);
+    let wps = ceo.ok("GET", &p("payroll/wps-compliance?year=2026"), None).await;
+    let month = |m: &str| wps["months"].as_array().unwrap().iter().find(|x| x["month"] == m).unwrap().clone();
+    assert_eq!(
+        (month("2026-11")["late_days"].as_i64(), month("2026-11")["under_85"].clone()),
+        (Some(2), json!([ravi["id"]]))
+    );
+    assert!(month("2026-07")["overdue_days"].as_i64().unwrap() > 0, "July is approved, never marked paid");
+
+    // The contributions paid to the fund on 10 December: on the cash basis that is when they are a cost.
+    let acc = ceo.ok("POST", &p("bank/accounts"), Some(json!({ "name": "ENBD", "bank": "Emirates NBD", "iban": "AE070331234567890123456", "opening_balance": "0" }))).await;
+    let acc = acc["id"].as_str().unwrap().to_string();
+    let csv = "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n10/12/2026;\"GPSSA CONTRIBUTIONS NOV\";GP1;13,600.00;;-13,600.00\n";
+    ceo.ok(
+        "POST",
+        &p(&format!("bank/accounts/{acc}/import")),
+        Some(json!({ "content": csv, "format": null, "filename": "dec.csv" })),
+    )
+    .await;
+    let line = ceo.ok("GET", &p(&format!("bank/transactions?account_id={acc}")), None).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &p(&format!("bank/transactions/{line}/categorise")), Some(json!({ "account": "2310" }))).await;
+    assert_eq!(pl_of(&mut ceo, &base, "2026-12-01", "2026-12-31", "cash", "6305").await, Decimal::from(13600));
+    assert_eq!(pl_of(&mut ceo, &base, "2026-12-01", "2026-12-31", "accrual", "6305").await, Decimal::ZERO);
+    let t = tb_of(&mut ceo, &base, "2026-12-31", "accrual").await;
+    assert_eq!(t["2310"], -july, "November's contributions are paid");
+    tb_of(&mut ceo, &base, "2026-12-31", "cash").await;
+}
+
+/// What a run owes its pension fund (the employees' and the employer's shares).
+async fn approved_pension(b: &mut Browser, base: &str, run: &str) -> Decimal {
+    let r = b.ok("GET", &format!("{base}/payroll/runs/{run}"), None).await;
+    dec(&r["totals"]["pension_employee"]) + dec(&r["totals"]["pension_employer"])
+}
+
+fn consent_pdf() -> String {
+    use base64::Engine;
+    let body = "%PDF-1.7\nI agree to repay the salary advance from my salary, without interest.\n";
+    format!("data:application/pdf;base64,{}", base64::engine::general_purpose::STANDARD.encode(body))
+}
+
+/// Loans and advances recovered through payroll within the Labour Law (Art. 25), the final settlement (Arts. 13,
+/// 29, 43, 51, 53) with its off-cycle WPS file and statement, and the Art. 13(11) experience certificate.
+#[tokio::test]
+async fn loans_final_settlement_and_experience_certificate() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("settle-{run}@payroll.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let p = |t: &str| format!("{base}/{t}");
+    ceo.ok("PUT", &p("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    let mut lina = person("Lina", "201", "IN", "2023-01-01", "8000", "2000", None);
+    lina["transport"] = json!("0");
+    let lina = ceo.ok("POST", &p("employees"), Some(lina)).await;
+    let mut omar = person("Omar", "202", "EG", "2021-01-01", "10000", "4000", None);
+    omar["transport"] = json!("1000");
+    let omar = ceo.ok("POST", &p("employees"), Some(omar)).await;
+    let (lid, oid) = (lina["id"].as_str().unwrap().to_string(), omar["id"].as_str().unwrap().to_string());
+
+    // --- An advance: without the worker's written consent nothing is deducted (Art. 25(1)(a)) ---------------------
+    let advance = json!({ "employee_id": lid, "kind": "advance", "date": "2026-09-25", "amount": "3000", "instalment": "1000",
+                          "start_month": "2026-10", "note": "School fees" });
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &p("payroll/loans"),
+            Some(json!({ "employee_id": lid, "kind": "advance", "date": "2026-09-25",
+        "amount": "3000", "instalment": "3000.01", "start_month": "2026-08" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (err["fields"]["instalment"].as_str(), err["fields"]["start_month"].as_str()),
+        (Some("out_of_range"), Some("before_loan"))
+    );
+    let loan = ceo.ok("POST", &p("payroll/loans"), Some(advance.clone())).await;
+    let loan_id = loan["id"].as_str().unwrap().to_string();
+    assert_eq!((dec(&loan["balance"]), loan["paid_from"].as_str()), (Decimal::from(3000), Some("1010")));
+    let oct = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-10" }))).await;
+    let oct_id = oct["id"].as_str().unwrap().to_string();
+    let (i, l) = line_of(&oct, &lina);
+    assert!(
+        l.get("deduction_items").is_none_or(|d| d.as_array().unwrap().is_empty()),
+        "nothing suggested without consent"
+    );
+    let take = |amount: &str| json!({ "lines": [{ "employee_id": lid, "deduction_items": [{ "kind": "advance", "amount": amount, "loan_id": loan_id }] }] });
+    let (status, err) = ceo.call("PUT", &p(&format!("payroll/runs/{oct_id}")), Some(take("1000"))).await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.deduction_items.0.loan_id")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("consent_required"))
+    );
+    let file = ceo
+        .ok(
+            "POST",
+            &p("files"),
+            Some(json!({ "name": "Advance consent", "filename": "consent.pdf", "file": consent_pdf(),
+        "links": [{ "kind": "employee", "id": lid }] })),
+        )
+        .await;
+    let mut with_consent = advance.clone();
+    with_consent["consent_file"] = file["id"].clone();
+    ceo.ok("PUT", &p(&format!("payroll/loans/{loan_id}")), Some(with_consent.clone())).await;
+    let oct = ceo.ok("PUT", &p(&format!("payroll/runs/{oct_id}")), Some(take("1000"))).await;
+    assert_eq!(dec(&line_of(&oct, &lina).1["net"]), Decimal::from(9000));
+    // More than half the wage in deductions is refused at approval (Art. 25(2)): 50.01% of 10,000.
+    ceo.ok(
+        "PUT",
+        &p(&format!("payroll/runs/{oct_id}")),
+        Some(json!({ "lines": [{ "employee_id": lid, "deduction_items": [
+        { "kind": "advance", "amount": "1000", "loan_id": loan_id }, { "kind": "other", "amount": "4001" }] }] })),
+    )
+    .await;
+    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{oct_id}/approve")), None).await;
+    assert_eq!(
+        (status, err["fields"][format!("lines.{i}.deductions")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_legal_limit"))
+    );
+    ceo.ok(
+        "PUT",
+        &p(&format!("payroll/runs/{oct_id}")),
+        Some(json!({ "lines": [{ "employee_id": lid, "deduction_items": [
+        { "kind": "advance", "amount": "1000", "loan_id": loan_id }, { "kind": "other", "amount": "4000" }] }] })),
+    )
+    .await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{oct_id}/approve")), None).await;
+    // Its terms are fixed once an approved run recovered from it; the note is not.
+    let mut changed = with_consent.clone();
+    changed["instalment"] = json!("500");
+    let (status, err) = ceo.call("PUT", &p(&format!("payroll/loans/{loan_id}")), Some(changed)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("loan_recovered")));
+    let mut noted = with_consent.clone();
+    noted["note"] = json!("School fees, two children");
+    ceo.ok("PUT", &p(&format!("payroll/loans/{loan_id}")), Some(noted)).await;
+
+    // November suggests the next instalment; skipping it extends the schedule into December.
+    let nov = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let nov_id = nov["id"].as_str().unwrap().to_string();
+    let suggested = line_of(&nov, &lina).1["deduction_items"].clone();
+    assert_eq!(
+        (suggested[0]["loan_id"].as_str(), dec(&suggested[0]["amount"])),
+        (Some(loan_id.as_str()), Decimal::from(1000))
+    );
+    ceo.ok(
+        "PUT",
+        &p(&format!("payroll/runs/{nov_id}")),
+        Some(json!({ "lines": [{ "employee_id": lid, "deduction_items": [] }] })),
+    )
+    .await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    // Omar's advance starts in January: nothing before.
+    let mut omar_advance = advance.clone();
+    for (k, v) in [
+        ("employee_id", json!(oid)),
+        ("date", json!("2026-12-01")),
+        ("start_month", json!("2027-01")),
+        ("consent_file", file["id"].clone()),
+    ] {
+        omar_advance[k] = v;
+    }
+    let omar_loan = ceo.ok("POST", &p("payroll/loans"), Some(omar_advance)).await;
+    let dec_run = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let dec_id = dec_run["id"].as_str().unwrap().to_string();
+    assert_eq!(dec(&line_of(&dec_run, &lina).1["deduction_items"][0]["amount"]), Decimal::from(1000));
+    assert!(line_of(&dec_run, &omar).1.get("deduction_items").is_none(), "{dec_run}");
+    ceo.ok("POST", &p(&format!("payroll/runs/{dec_id}/approve")), None).await;
+    let statement = ceo.ok("GET", &p(&format!("payroll/loans?employee_id={lid}")), None).await;
+    assert_eq!(
+        (dec(&statement[0]["balance"]), statement[0]["recoveries"].as_array().unwrap().len()),
+        (Decimal::from(1000), 2)
+    );
+    // 1460 holds what is lent and not recovered; salary cost stays the gross pay.
+    let t = tb_of(&mut ceo, &base, "2026-12-31", "accrual").await;
+    assert_eq!(t["1460"], Decimal::from(1000 + 3000));
+    assert_eq!(
+        pl_of(&mut ceo, &base, "2026-10-01", "2026-10-31", "accrual", "6300").await,
+        Decimal::from(25000 - 4000),
+        "the ad-hoc deduction lowers the cost, the advance does not"
+    );
+
+    // --- Omar's final settlement: 12 days' leave, 30 days' notice paid in lieu, the advance deducted ---------------
+    let g = ceo.ok("GET", &p("payroll/gratuity?as_of=2026-12-31"), None).await;
+    let entitlement = dec(&g["employees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["employee_id"] == oid.as_str())
+        .unwrap()["entitlement"]);
+    let mut accountant = Browser::new(&app);
+    let invite = ceo
+        .ok("POST", &p("invitations"), Some(json!({ "email": format!("acc-{run}@settle.ae"), "role": "accountant" })))
+        .await;
+    accountant.register("Priya", &format!("acc-{run}@settle.ae"), "correct horse battery staple").await;
+    accountant.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let req = json!({ "employee_id": oid, "last_day": "2026-12-31", "reason": "termination", "notice_days": 30, "leave_days": "12" });
+    assert_eq!(accountant.call("POST", &p("payroll/settlements"), Some(req.clone())).await.0, StatusCode::FORBIDDEN);
+    let mut dismissal = req.clone();
+    (dismissal["reason"], dismissal["ticket"], dismissal["notice_days"]) =
+        (json!("dismissal"), json!("1500"), json!(0));
+    let (status, err) = ceo.call("POST", &p("payroll/settlements"), Some(dismissal)).await;
+    assert_eq!(
+        (status, err["fields"]["ticket"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_due")),
+        "Art. 13(12)"
+    );
+    let settlement = ceo.ok("POST", &p("payroll/settlements"), Some(req.clone())).await;
+    let sid = settlement["id"].as_str().unwrap().to_string();
+    let s = &settlement["settlement"];
+    assert_eq!(
+        (settlement["kind"].as_str(), settlement["due_on"].as_str()),
+        (Some("settlement"), Some("2027-01-14")),
+        "Art. 53"
+    );
+    assert_eq!(
+        (dec(&s["gratuity"]), dec(&s["leave_pay"]), dec(&s["notice_pay"])),
+        (entitlement, Decimal::from(4000), Decimal::from(15000))
+    );
+    let net = dec(&settlement["totals"]["net"]);
+    assert_eq!(net, entitlement + Decimal::from(4000 + 15000 - 3000));
+    assert_eq!(
+        ceo.call("POST", &p("payroll/settlements"), Some(req.clone())).await.0,
+        StatusCode::CONFLICT,
+        "one per employee"
+    );
+    ceo.ok("POST", &p(&format!("payroll/runs/{sid}/approve")), None).await;
+    let omar_now = ceo.ok("GET", &p(&format!("employees/{oid}")), None).await;
+    assert_eq!(omar_now["end_date"], "2026-12-31", "the settlement ends the employment");
+    // 2300 holds only the others' accrual: his provision was used, the difference is in 6310.
+    let t = tb_of(&mut ceo, &base, "2026-12-31", "accrual").await;
+    let g = ceo.ok("GET", &p("payroll/gratuity?as_of=2026-12-31"), None).await;
+    let mine = g["employees"].as_array().unwrap().iter().find(|e| e["employee_id"] == oid.as_str()).unwrap().clone();
+    assert_eq!((dec(&mine["provision"]), mine["settlement_id"].as_str()), (Decimal::ZERO, Some(sid.as_str())));
+    assert_eq!(dec(&g["total_provision"]), -t["2300"]);
+    assert_eq!(t["1460"], Decimal::from(1000), "the settlement took Omar's advance");
+    assert_eq!(
+        dec(&ceo.ok("GET", &p(&format!("payroll/loans/{}", omar_loan["id"].as_str().unwrap())), None).await["balance"]),
+        Decimal::ZERO
+    );
+    // Its own WPS file, one EDR; December's regular run stands.
+    let sif = ceo.ok("GET", &p(&format!("payroll/runs/{sid}/sif")), None).await;
+    let content = sif["content"].as_str().unwrap();
+    assert_eq!(content.lines().filter(|l| l.starts_with("EDR,")).count(), 1, "{content}");
+    assert!(content.lines().last().unwrap().ends_with(&format!(",122026,1,{net},AED,NONE")), "{content}");
+    assert_eq!(ceo.ok("GET", &p(&format!("payroll/runs/{dec_id}")), None).await["status"], "approved");
+    let pdf = ceo.ok("GET", &p(&format!("payroll/runs/{sid}/statement")), None).await;
+    assert!(pdf.as_str().unwrap().starts_with("%PDF"));
+    let paid = ceo.ok("POST", &p(&format!("payroll/runs/{sid}/paid")), Some(json!({ "date": "2027-01-10" }))).await;
+    assert_eq!(paid["late_days"], 0);
+    tb_of(&mut ceo, &base, "2027-01-31", "cash").await;
+
+    // January takes the last instalment of Lina's advance: 1460 is clear, and 6300 stays the gross pay.
+    let jan = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
+    let jan_id = jan["id"].as_str().unwrap().to_string();
+    assert_eq!(dec(&line_of(&jan, &lina).1["deduction_items"][0]["amount"]), Decimal::from(1000));
+    ceo.ok("POST", &p(&format!("payroll/runs/{jan_id}/approve")), None).await;
+    let t = tb_of(&mut ceo, &base, "2027-01-31", "accrual").await;
+    assert_eq!(t.get("1460").copied().unwrap_or_default(), Decimal::ZERO);
+    assert_eq!(
+        pl_of(&mut ceo, &base, "2027-01-01", "2027-01-31", "accrual", "6300").await,
+        dec(&jan["totals"]["gross"])
+    );
+
+    // A resignation before a year of service: no gratuity. Without Attendance the unused leave must be given.
+    let nour =
+        ceo.ok("POST", &p("employees"), Some(person("Nour", "203", "JO", "2026-03-01", "7000", "0", None))).await;
+    let no_leave = json!({ "employee_id": nour["id"], "last_day": "2026-12-15", "reason": "resignation" });
+    let (status, err) = ceo.call("POST", &p("payroll/settlements"), Some(no_leave)).await;
+    assert_eq!((status, err["fields"]["leave_days"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let short = ceo.ok("POST", &p("payroll/settlements"), Some(json!({ "employee_id": nour["id"], "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0" }))).await;
+    assert_eq!(dec(&short["settlement"]["gratuity"]), Decimal::ZERO);
+
+    // --- The experience certificate: numbered, audited, for those who reach payroll only (it shows the wage) -------
+    let path = p(&format!("people/{oid}/certificates"));
+    for n in 1..=2 {
+        let pdf = ceo.ok("POST", &path, Some(json!({ "kind": "experience" }))).await;
+        assert!(pdf.as_str().unwrap().starts_with("%PDF"));
+        assert_eq!(ceo.ok("GET", &path, None).await[0]["number"], n);
+    }
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = 'people.certificate_issued'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(issued, 2);
+    let (status, err) =
+        ceo.call("POST", &p(&format!("people/{lid}/certificates")), Some(json!({ "kind": "experience" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_settlement")));
+    let (mut hr, hr_id) = join(&app, &mut ceo, &base, &format!("hr-{run}@settle.ae"), "admin").await;
+    ceo.ok("PUT", &p(&format!("members/{hr_id}/access")), Some(json!({ "access": { "payroll": "none" } }))).await;
+    assert_eq!(hr.call("POST", &path, Some(json!({ "kind": "experience" }))).await.0, StatusCode::FORBIDDEN);
+
+    // A settlement in closed books is refused.
+    ceo.ok("PUT", &p("ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &p("payroll/settlements"),
+            Some(json!({ "employee_id": lid, "last_day": "2026-11-20", "reason": "resignation", "leave_days": "0" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}
+
+/// Wages unpaid after payday and a final settlement near its Art. 53 date show in the bell of those who reach
+/// payroll and are emailed once per stage, naming no one and no amount.
+#[tokio::test]
+async fn payroll_due_reminders_name_no_one() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("due-{run}@payroll.ae");
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &email, "correct horse battery staple").await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let base = company(&mut ceo).await;
+    let cid = base.rsplit('/').next().unwrap().to_string();
+    let p = |t: &str| format!("{base}/{t}");
+    let today = fiscenvo::invoices::today();
+    let this = today.replace_day(1).unwrap();
+    let prev = (this - time::Duration::days(1)).replace_day(1).unwrap();
+    let key = |d: time::Date| format!("{:04}-{:02}", d.year(), u8::from(d.month()));
+
+    // Last month's wages, approved but not paid; a leaver whose settlement is due in two days.
+    ceo.ok("POST", &p("employees"), Some(person("Zayed Staff", "301", "IN", "2025-01-01", "7000", "0", None))).await;
+    let leaver = ceo
+        .ok("POST", &p("employees"), Some(person("Zayed Leaver", "302", "IN", "2025-01-01", "7000", "0", None)))
+        .await;
+    let last = today - time::Duration::days(12);
+    let r = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": key(prev) }))).await;
+    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", r["id"].as_str().unwrap())), None).await;
+    let settlement = ceo
+        .ok("POST", &p("payroll/settlements"), Some(json!({ "employee_id": leaver["id"], "last_day": last.to_string(), "reason": "resignation", "leave_days": "3" })))
+        .await;
+    assert_eq!(settlement["due_on"], (last + time::Duration::days(14)).to_string());
+
+    let bell = ceo.ok("GET", &p("notifications?notices=true"), None).await;
+    let codes: Vec<&str> = bell["notices"].as_array().unwrap().iter().filter_map(|n| n["code"].as_str()).collect();
+    let wages = if today > this { "payroll_late" } else { "payroll_due" };
+    assert!(codes.contains(&wages) && codes.contains(&"settlement_due"), "{codes:?}");
+
+    let before = inbox.lock().unwrap().len();
+    assert!(fiscenvo::payroll::send_reminders(&state).await.unwrap() >= 1);
+    let stages: Vec<String> =
+        sqlx::query_scalar("SELECT stage FROM payroll_reminders WHERE company_id = $1::uuid ORDER BY stage")
+            .bind(&cid)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let id = settlement["id"].as_str().unwrap();
+    for stage in [format!("payday:{}:0", key(prev)), format!("payday:{}:3", key(prev)), format!("settlement:{id}")] {
+        assert!(stages.contains(&stage), "{stage} in {stages:?}");
+    }
+    fiscenvo::payroll::send_reminders(&state).await.unwrap();
+    let mut mail = None;
+    for _ in 0..100 {
+        mail = inbox.lock().unwrap()[before..].iter().find(|m| m.contains(&email)).cloned();
+        if mail.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let text = decode_mail(&mail.expect("reminder emailed"));
+    assert!(text.contains("Wage Protection System") && text.contains("final settlement"), "{text}");
+    assert!(
+        !text.contains("Zayed") && !text.contains("7000") && !text.contains("7,000"),
+        "no names or amounts: {text}"
+    );
+    let sent = inbox.lock().unwrap()[before..].iter().filter(|m| m.contains(&email)).count();
+    assert_eq!(sent, 1, "once per stage");
 }

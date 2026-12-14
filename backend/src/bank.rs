@@ -162,7 +162,8 @@ pub async fn income(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Income>> {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct Link {
-    /// "invoice", "expense" or "claim" (an approved expense claim this line reimburses).
+    /// "invoice", "expense" or "claim" (an approved expense claim this line reimburses); "payroll_run" (a run's
+    /// WPS transfer) or "payroll_return" (an employee's salary returned or paid again, `employee_id`).
     kind: String,
     id: Uuid,
     /// The payment recorded on the invoice by this match.
@@ -179,6 +180,9 @@ struct Link {
     /// restored by an undo; `None` for an imported bill, which had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<expenses::Paid>,
+    /// The employee of a `payroll_return`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    employee_id: Option<Uuid>,
 }
 
 impl TxData {
@@ -1332,6 +1336,9 @@ struct Candidate {
     score: u32,
     confidence: &'static str,
     reasons: Vec<&'static str>,
+    /// A `payroll_return`'s employee.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    employee_id: Option<Uuid>,
 }
 
 /// Ranks open documents for one line: amount, document number and name in the bank text, dates.
@@ -1480,7 +1487,7 @@ fn candidate(
     } else {
         "low"
     };
-    Candidate { kind, id, label, detail, amount, score, confidence, reasons }
+    Candidate { kind, id, label, detail, amount, score, confidence, reasons, employee_id: None }
 }
 
 /// A suggestion safe to accept without a person: a high-confidence top pick well ahead of the rest.
@@ -1510,7 +1517,11 @@ async fn suggestions(
     if a.card() {
         (book.invoices, book.payouts) = (Vec::new(), Vec::new()); // `card_money_in`
     }
-    Ok(Json(json!(suggest(&t.data, t.date, &a.currency, &book))))
+    let mut out = suggest(&t.data, t.date, &a.currency, &book);
+    out.extend(payroll_candidates(&st, &ctx, &t, &a).await?);
+    out.sort_by_key(|c| std::cmp::Reverse(c.score));
+    out.truncate(5);
+    Ok(Json(json!(out)))
 }
 
 // --- Reconcile --------------------------------------------------------------
@@ -1520,6 +1531,9 @@ struct LinkIn {
     kind: String,
     id: Uuid,
     amount: Option<Decimal>,
+    /// A `payroll_return`'s employee.
+    #[serde(default)]
+    employee_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -1554,6 +1568,17 @@ fn need_areas<'a>(ctx: &CompanyCtx, kinds: impl IntoIterator<Item = &'a str>) ->
         match kind {
             "invoice" | "payout" => ctx.need(Area::Sales, true)?,
             "expense" | "claim" | "batch" => ctx.need(Area::Purchases, true)?,
+            // A run's total is what payroll totals in the books show; one employee's salary is payroll's own.
+            // Either pays (or unpays) salaries as `paid` does: critical for API tokens.
+            "payroll_run" | "payroll_return" => {
+                crate::integrations::require_full_scope(&ctx.auth)?;
+                if kind == "payroll_return" {
+                    ctx.require(Role::Admin)?;
+                    ctx.need(Area::Payroll, true)?
+                } else if !ctx.payroll_totals {
+                    return Err(crate::access::restricted());
+                }
+            }
             _ => {}
         }
     }
@@ -1588,6 +1613,12 @@ async fn apply_match(
         return match links.as_slice() {
             [l] => match_payout(st, ctx, t, a, l.id).await,
             _ => Err(AppError::field("links", "payout_only")),
+        };
+    }
+    if links.iter().any(|l| l.kind.starts_with("payroll")) {
+        return match links.as_slice() {
+            [l] => match_payroll(st, ctx, t, a, l, by).await,
+            _ => Err(AppError::field("links", "payroll_only")),
         };
     }
     let lease = lock_line(st, t).await?;
@@ -1633,6 +1664,7 @@ async fn match_locked(
                 kind: "expense".into(),
                 id,
                 amount: Some(amount),
+                employee_id: None,
             }));
         }
     }
@@ -1798,6 +1830,7 @@ async fn match_locked(
                 settled: settle,
                 batch: batch.map(|i| i.batch_id),
                 before: (!settle && moved).then(|| expenses::Paid::of(&e.data)),
+                employee_id: None,
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
@@ -1975,6 +2008,15 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
     if !claims.is_empty() {
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
     }
+    for l in links {
+        match (l.kind.as_str(), l.employee_id) {
+            ("payroll_run", _) => crate::payroll::settle_bank(st, ctx, l.id, line, None).await?,
+            ("payroll_return", Some(e)) => {
+                crate::payroll::record_return(st, ctx, l.id, e, line, None).await?;
+            }
+            _ => {}
+        }
+    }
     for l in paid {
         let now = match expenses::load_one(st, ctx, l.id).await {
             Ok(e) => Some(e),
@@ -2102,6 +2144,111 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
     .await;
     lease.release().await;
     done
+}
+
+/// A payroll run's WPS transfer (`payroll_run`, money out: exactly the run's net pay in AED), or one employee's
+/// salary the bank returned (`payroll_return`, money in) or paid again (money out): the run records the payment
+/// (`payroll::settle_bank`, `payroll::record_return`) and the line is matched to it. A line is matched once.
+async fn match_payroll(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    t: &mut Tx,
+    a: &AccountData,
+    l: &LinkIn,
+    by: Option<&str>,
+) -> AppResult<()> {
+    require_open(t)?;
+    if a.card() {
+        return Err(AppError::field("links", "invalid"));
+    }
+    let aed = round2(t.data.amount * a.rate());
+    let lease = lock_line(st, t).await?;
+    let doc = match crate::try_lock(&st.db, &format!("bank-doc:{}", l.id)).await {
+        Ok(Some(d)) => d,
+        other => {
+            lease.release().await;
+            return Err(other.err().unwrap_or_else(|| {
+                AppError::conflict("already_reconciled", "This run is being matched right now; reload it")
+            }));
+        }
+    };
+    let done = async {
+        let link = match (l.kind.as_str(), l.employee_id) {
+            ("payroll_run", _) => {
+                if aed >= Decimal::ZERO {
+                    return Err(AppError::field("links", "money_in_matches_invoices"));
+                }
+                let (label, net) = crate::payroll::run_net(st, ctx, l.id).await?;
+                if net != -aed {
+                    return Err(AppError::field("links", "allocations_must_equal_amount"));
+                }
+                crate::payroll::settle_bank(st, ctx, l.id, t.id, Some((t.date, &a.ledger_code))).await?;
+                Link { kind: l.kind.clone(), id: l.id, amount: -aed, label, ..Default::default() }
+            }
+            ("payroll_return", Some(e)) => {
+                let entry = Some((t.date, a.ledger_code.as_str(), aed));
+                let label = crate::payroll::record_return(st, ctx, l.id, e, t.id, entry).await?;
+                Link {
+                    kind: l.kind.clone(),
+                    id: l.id,
+                    amount: aed.abs(),
+                    label,
+                    employee_id: Some(e),
+                    ..Default::default()
+                }
+            }
+            _ => return Err(AppError::field("links", "invalid")),
+        };
+        t.data.links = vec![link];
+        t.data.by = by.map(str::to_string);
+        if let Err(e) = save_tx(st, ctx, t, "unmatched").await {
+            // The line changed meanwhile: the run's record of it goes back.
+            let links = std::mem::take(&mut t.data.links);
+            if let Err(undo) = undo_links(st, ctx, t.id, &links).await {
+                tracing::warn!("bank: payroll match of line {} not undone: {undo:?}", t.id);
+            }
+            return Err(e);
+        }
+        ctx.audit(&st.db, "bank.matched", json!({ "transaction_id": t.id, "links": 1, "by": by })).await;
+        Ok(())
+    }
+    .await;
+    doc.release().await;
+    lease.release().await;
+    done
+}
+
+/// Payroll runs and returned salaries a line could be (`match_payroll`): a run whose net pay equals a payment out
+/// within 7 days of its payment or due date, or with WPS or SALARY in the bank text; for owners and admins who
+/// reach payroll, an employee's net pay coming back (or the return paid again) with such words in the text.
+async fn payroll_candidates(st: &AppState, ctx: &CompanyCtx, t: &Tx, a: &AccountData) -> AppResult<Vec<Candidate>> {
+    if a.card() || !ctx.payroll_totals {
+        return Ok(Vec::new());
+    }
+    let text = t.data.text().to_uppercase();
+    let wps = ["WPS", "SALAR", "PAYROLL"].iter().any(|w| text.contains(w));
+    let aed = round2(t.data.amount * a.rate());
+    let mut out = Vec::new();
+    if aed < Decimal::ZERO {
+        // A run a line paid already records it (`payable_runs` leaves it out).
+        for (id, label, date, net) in crate::payroll::payable_runs(st, ctx).await? {
+            let near = (t.date - date).whole_days().abs() <= 7;
+            if net == -aed && (near || wps) {
+                let score = 60 + if near { 20 } else { 0 } + if wps { 15 } else { 0 };
+                let reasons =
+                    [Some("amount"), near.then_some("date"), wps.then_some("name")].into_iter().flatten().collect();
+                out.push(candidate("payroll_run", id, label, date.to_string(), net, score, reasons));
+            }
+        }
+    }
+    if wps && ctx.role >= Role::Admin && ctx.reaches(Area::Payroll, true) {
+        for (run, employee, label, paid) in crate::payroll::returnable(st, ctx, aed).await? {
+            let mut c = candidate("payroll_return", run, label, paid, aed.abs(), 70, vec!["amount", "name"]);
+            c.employee_id = Some(employee);
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -2384,7 +2531,7 @@ async fn accept_clear(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>) ->
         let Some(a) = accounts.get(&t.account_id) else { continue };
         let cands = suggest(&t.data, t.date, &a.currency, &book);
         let Some(pick) = clear_winner(&cands).cloned() else { continue };
-        let link = LinkIn { kind: pick.kind.into(), id: pick.id, amount: None };
+        let link = LinkIn { kind: pick.kind.into(), id: pick.id, amount: None, employee_id: pick.employee_id };
         match apply_match(st, ctx, t, a, vec![link], Some("auto")).await {
             Ok(()) => {
                 n += 1;
@@ -2567,7 +2714,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let b = book.as_mut().expect("loaded above");
         let cands = suggest(&t.data, t.date, &a.currency, b);
         let Some(pick) = auto_pick(&cands).cloned() else { continue };
-        let link = LinkIn { kind: "invoice".into(), id: pick.id, amount: None };
+        let link = LinkIn { kind: "invoice".into(), id: pick.id, amount: None, employee_id: None };
         match apply_match(st, ctx, t, a, vec![link], Some("auto")).await {
             Ok(()) => {
                 invoices_matched += 1;
@@ -2677,7 +2824,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "reconcile_bank_transaction",
-        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions), or alone to a supplier payment batch the bank paid as one debit (kind batch, from the suggestions).",
+        description: "Match a bank line to invoices (records the payments; allocations must add up to the line amount), to existing expenses, (money out) to approved expense claims it reimburses, alone to a marketplace settlement payout of exactly its amount (kind payout, from the suggestions), or alone to a supplier payment batch the bank paid as one debit (kind batch, from the suggestions), or alone to a payroll run's WPS transfer of exactly its net pay (kind payroll_run, from the suggestions).",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2685,7 +2832,7 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "transaction_id": { "type": "string" },
                     "links": { "type": "array", "items": { "type": "object", "properties": {
-                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim", "payout", "batch"] },
+                        "kind": { "type": "string", "enum": ["invoice", "expense", "claim", "payout", "batch", "payroll_run"] },
                         "id": { "type": "string" },
                         "amount": { "type": "string", "description": "invoice allocation; default: the open balance" }
                     }, "required": ["kind", "id"] } }
@@ -2791,6 +2938,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             kind: str_arg(l, "kind").unwrap_or_default(),
                             id: uuid_arg(l, "id")?,
                             amount: decimal_arg(&l["amount"]),
+                            employee_id: None,
                         })
                     })
                     .collect::<AppResult<_>>()?;

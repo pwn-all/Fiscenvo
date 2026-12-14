@@ -597,3 +597,258 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
         fatima.fails(StatusCode::CONFLICT, "DELETE", &p(&format!("employees/{who}")), None).await;
     }
 }
+
+/// A POST with an API token instead of a browser session.
+async fn bearer(app: &axum::Router, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", crate::common::random_ip())
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// A statement with signed amounts (money out negative) and the running balance from `opening`.
+fn statement_signed(opening: Decimal, lines: &[(&str, &str, &str, Decimal)]) -> String {
+    let mut out = "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n".to_string();
+    let mut balance = opening;
+    for (date, text, reference, amount) in lines {
+        balance += *amount;
+        let (debit, credit) = if *amount < Decimal::ZERO {
+            (format!("{:.2}", -*amount), String::new())
+        } else {
+            (String::new(), format!("{amount:.2}"))
+        };
+        out += &format!("{date};\"{text}\";{reference};{debit};{credit};{balance:.2}\n");
+    }
+    out
+}
+
+/// Scenario 4b, the WPS bank lines (docs/BANK.md "Payroll runs and returned salaries"): the October transfer marks
+/// the approved run paid from the account it left (and an undo puts the run back); November's, marked paid on
+/// 30/11 from the other account, moves the payment to the line's account and date unless 30/11 is in closed books;
+/// a salary the bank returns is owed again in 2200 until it is paid again. After each phase both trial balances
+/// balance, 2200 is what is owed and the payroll account equals its statement.
+#[tokio::test]
+async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
+    let Some(mut co) = Co::start(
+        "Fatima Al Hashemi",
+        profile("Al Noor Facilities Management LLC", "النور لإدارة المرافق ذ.م.م", "100123456700003"),
+    )
+    .await
+    else {
+        return;
+    };
+    let (base, app) = (co.base.clone(), co.app.clone());
+    let p = |t: &str| format!("{base}/{t}");
+    let now = today().to_string();
+    let mut priya = co.member("Priya Nair", "accountant", Some(json!({ "payroll": "totals", "bank": "view" }))).await;
+    let mut raj = co.member("Rajesh Kumar", "employee", None).await;
+    let mut fatima = co.owner;
+    fatima
+        .put(
+            &p("payroll/settings"),
+            json!({ "employer_id": "1000000234567", "routing_code": "302620101", "payment_account": "1010" }),
+        )
+        .await;
+    fatima
+        .post(&p("bank/accounts"), json!({ "name": "ENBD Current", "bank": "Emirates NBD", "iban": "AE070331234567890123456", "opening_balance": "100000" }))
+        .await;
+    let wps = fatima
+        .post(&p("bank/accounts"), json!({ "name": "ENBD Payroll", "bank": "Emirates NBD", "iban": "AE950210000000693123456", "opening_balance": "300000" }))
+        .await;
+    let (wps_acc, wps_code) = (id(&wps), wps["ledger_code"].as_str().unwrap().to_string());
+    assert_eq!(wps_code, "1011", "the second bank account");
+    let opening = dec("300000");
+    fatima
+        .post(&p("ledger/journals"), json!({ "date": "2026-09-30", "memo": "Opening balances",
+            "lines": [{ "account": "1010", "debit": "100000" }, { "account": "1011", "debit": "300000" }, { "account": "3000", "credit": "400000" }] }))
+        .await;
+    let employee = |name: &str, person: &str, basic: &str, housing: &str| {
+        json!({ "name": name, "nationality": "IN", "person_id": person, "joining_date": "2022-03-01", "designation": "Technician",
+                "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": basic, "housing": housing,
+                "transport": "500", "other_allowances": "0" })
+    };
+    id(&fatima.post(&p("employees"), employee("Aisha Rahman", "10000011", "15000", "4500")).await);
+    let rajesh = id(&fatima.post(&p("employees"), employee("Rajesh Kumar", "12345678", "6000", "2500")).await);
+    let anil = id(&fatima.post(&p("employees"), employee("Anil Menon", "10000022", "5000", "1500")).await);
+    let net = dec("36000");
+    let import = |csv: String, name: &str| json!({ "content": csv, "format": null, "filename": name });
+    let line_id =
+        |lines: &Value, r: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap());
+
+    // --- October: approved, not marked paid; the WPS transfer on the payroll account pays it ---------------------
+    let oct = fatima.post(&p("payroll/runs"), json!({ "month": "2026-10" })).await;
+    let oct_id = id(&oct);
+    assert_eq!(d(&oct["totals"]["net"]), net);
+    // Rajesh's taxi claim is paid with the run, outside the WPS file: its own transfer is kept on the statement.
+    let claim = id(&raj.post(&p("claims"), json!({ "title": "Site visit taxis" })).await);
+    let receipt = json!({ "date": "2026-10-12", "supplier_name": "Dubai Taxi", "amount": "105", "vat_amount": "5",
+                          "vat_document": "simplified", "category": "travel" });
+    raj.post(&p(&format!("claims/{claim}/receipts")), receipt).await;
+    raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
+    fatima.post(&p(&format!("claims/{claim}/approve")), json!({})).await;
+    fatima.put(&p(&format!("claims/{claim}/payroll")), json!({ "run_id": oct_id, "employee_id": rajesh })).await;
+    fatima.post(&p(&format!("payroll/runs/{oct_id}/approve")), json!({})).await;
+    let claim_status =
+        |c: Value| (c["status"].as_str().map(str::to_string), c["reimbursement"]["date"].as_str().map(str::to_string));
+    let oct_lines = [
+        ("28/10/2026", "WPS SALARY TRANSFER OCT-2026 ALNOOR", "WPS1028", -net),
+        ("28/10/2026", "TRANSFER EXPENSE CLAIMS OCT", "CLM1028", dec("-105")),
+        ("29/10/2026", "DEWA BILL", "DEWA1", dec("-1250")),
+    ];
+    fatima
+        .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &oct_lines), "oct.csv"))
+        .await;
+    let lines = fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await;
+    let (wps_oct, dewa) = (line_id(&lines, "WPS1028"), line_id(&lines, "DEWA1"));
+    // The claims' transfer is booked by the run's payment (Cr 1011 from the claim): kept, not posted again.
+    fatima
+        .post(&p(&format!("bank/transactions/{}/ignore", line_id(&lines, "CLM1028"))), json!({ "ignored": true }))
+        .await;
+    let suggested = fatima.get(&p(&format!("bank/transactions/{wps_oct}/suggestions"))).await;
+    assert_eq!(
+        (suggested[0]["kind"].as_str(), suggested[0]["id"].as_str()),
+        (Some("payroll_run"), Some(oct_id.as_str())),
+        "{suggested}"
+    );
+    let pay = json!({ "links": [{ "kind": "payroll_run", "id": oct_id }] });
+    priya
+        .fails(StatusCode::FORBIDDEN, "POST", &p(&format!("bank/transactions/{wps_oct}/match")), Some(pay.clone()))
+        .await;
+    // Paying salaries is `paid`'s critical step: an API token with the write scope cannot do it through the bank.
+    fatima.put(&p("ai/enabled"), json!({ "enabled": true, "consent": true })).await;
+    let token = fatima.post(&p("tokens"), json!({ "name": "Books sync", "scope": "write", "expires_days": 30 })).await;
+    let (status, err) =
+        bearer(&app, token["token"].as_str().unwrap(), &p(&format!("bank/transactions/{wps_oct}/match")), pay.clone())
+            .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("insufficient_scope")));
+    let wrong = fatima
+        .fails(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POST",
+            &p(&format!("bank/transactions/{dewa}/match")),
+            Some(pay.clone()),
+        )
+        .await;
+    assert_eq!(wrong["fields"]["links"], "allocations_must_equal_amount");
+    fatima.post(&p(&format!("bank/transactions/{dewa}/categorise")), json!({ "account": "6200" })).await;
+    fatima.post(&p(&format!("bank/transactions/{wps_oct}/match")), pay.clone()).await;
+    let paid = fatima.get(&p(&format!("payroll/runs/{oct_id}"))).await;
+    assert_eq!(
+        (paid["status"].as_str(), paid["paid_on"].as_str(), paid["paid_from"].as_str()),
+        (Some("paid"), Some("2026-10-28"), Some("1011"))
+    );
+    let after_oct = opening - net - dec("105") - dec("1250");
+    // The claim paid with the run is reimbursed with it, on the line's date.
+    let reimbursed = claim_status(fatima.get(&p(&format!("claims/{claim}"))).await);
+    assert_eq!(reimbursed, (Some("reimbursed".into()), Some("2026-10-28".into())));
+    check_books(&mut fatima, &base, &now, "October matched", Expect { payroll_clear: true, ..Default::default() })
+        .await;
+    check_bank(&mut fatima, &base, &wps_acc, &now, after_oct, "October payroll account").await;
+    // Undone: the run is approved again and its net is owed.
+    fatima.post(&p(&format!("bank/transactions/{wps_oct}/reset")), json!({})).await;
+    assert_eq!(fatima.get(&p(&format!("payroll/runs/{oct_id}"))).await["status"], "approved");
+    let t = check_books(&mut fatima, &base, &now, "October undone", Expect::default()).await;
+    assert_eq!(t.get("2200"), -net);
+    assert_eq!(
+        claim_status(fatima.get(&p(&format!("claims/{claim}"))).await).0.as_deref(),
+        Some("approved"),
+        "owed again"
+    );
+    assert_eq!(t.get("2210"), dec("-105"));
+    fatima.post(&p(&format!("bank/transactions/{wps_oct}/match")), pay).await;
+    check_bank(&mut fatima, &base, &wps_acc, &now, after_oct, "October matched again").await;
+
+    // --- November: marked paid on 30/11 from the current account; the transfer left the payroll account on 01/12 ---
+    let nov = fatima.post(&p("payroll/runs"), json!({ "month": "2026-11" })).await;
+    let nov_id = id(&nov);
+    fatima.post(&p(&format!("payroll/runs/{nov_id}/approve")), json!({})).await;
+    fatima.post(&p(&format!("payroll/runs/{nov_id}/paid")), json!({ "date": "2026-11-30" })).await;
+    let mut all = oct_lines.to_vec();
+    all.push(("01/12/2026", "WPS SALARY TRANSFER NOV-2026 ALNOOR", "WPS1201", -net));
+    fatima
+        .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &all), "nov.csv"))
+        .await;
+    let lines = fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await;
+    let wps_nov = line_id(&lines, "WPS1201");
+    let pay = json!({ "links": [{ "kind": "payroll_run", "id": nov_id }] });
+    fatima.put(&p("ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let locked = fatima
+        .fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{wps_nov}/match")), Some(pay.clone()))
+        .await;
+    assert_eq!(locked["error"], "period_locked", "moving the payment changes 30/11");
+    fatima
+        .put(
+            &p("ledger/settings"),
+            json!({ "books_closed_until": null, "reason": "Payroll payment to move to its bank line" }),
+        )
+        .await;
+    fatima.post(&p(&format!("bank/transactions/{wps_nov}/match")), pay).await;
+    let moved = fatima.get(&p(&format!("payroll/runs/{nov_id}"))).await;
+    assert_eq!((moved["paid_on"].as_str(), moved["paid_from"].as_str()), (Some("2026-12-01"), Some("1011")));
+    let after_nov = after_oct - net;
+    let t =
+        check_books(&mut fatima, &base, &now, "November moved", Expect { payroll_clear: true, ..Default::default() })
+            .await;
+    assert_eq!(t.get("1010"), dec("100000"), "the current account paid no salaries");
+    check_bank(&mut fatima, &base, &wps_acc, &now, after_nov, "November payroll account").await;
+
+    // --- A salary returned by Anil's bank and paid again: owed in 2200 meanwhile --------------------------------
+    all.push(("03/12/2026", "WPS RETURN ACCOUNT CLOSED ANIL MENON", "RET1203", dec("7000")));
+    all.push(("05/12/2026", "SALARY TRANSFER ANIL MENON NEW IBAN", "SAL1205", dec("-7000")));
+    fatima
+        .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &all), "dec.csv"))
+        .await;
+    let lines = fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await;
+    let (back, again) = (line_id(&lines, "RET1203"), line_id(&lines, "SAL1205"));
+    let suggested = fatima.get(&p(&format!("bank/transactions/{back}/suggestions"))).await;
+    let pick = suggested.as_array().unwrap().iter().find(|c| c["kind"] == "payroll_return").unwrap().clone();
+    assert_eq!((pick["id"].as_str(), pick["employee_id"].as_str()), (Some(nov_id.as_str()), Some(anil.as_str())));
+    let returned = json!({ "links": [{ "kind": "payroll_return", "id": nov_id, "employee_id": anil }] });
+    priya
+        .fails(StatusCode::FORBIDDEN, "POST", &p(&format!("bank/transactions/{back}/match")), Some(returned.clone()))
+        .await;
+    fatima.post(&p(&format!("bank/transactions/{back}/match")), returned.clone()).await;
+    let t = check_books(&mut fatima, &base, &now, "salary returned", Expect::default()).await;
+    assert_eq!(t.get("2200"), dec("-7000"), "Anil is owed his November salary again");
+    fatima.post(&p(&format!("bank/transactions/{again}/match")), returned).await;
+    let t = check_books(
+        &mut fatima,
+        &base,
+        &now,
+        "returned salary paid again",
+        Expect { payroll_clear: true, ..Default::default() },
+    )
+    .await;
+    assert_eq!(t.get("2200"), Decimal::ZERO);
+    fatima.fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{back}/reset")), Some(json!({}))).await;
+    check_bank(&mut fatima, &base, &wps_acc, &now, after_nov, "December payroll account").await;
+
+    // A run the WPS line paid stays paid while a salary of it is returned: that return is undone first.
+    all.push(("07/12/2026", "WPS RETURN OCT ANIL MENON", "RET1207", dec("7000")));
+    fatima
+        .post(&p(&format!("bank/accounts/{wps_acc}/import")), import(statement_signed(opening, &all), "dec2.csv"))
+        .await;
+    let back_oct = line_id(&fatima.get(&p(&format!("bank/transactions?account_id={wps_acc}"))).await, "RET1207");
+    let oct_return = json!({ "links": [{ "kind": "payroll_return", "id": oct_id, "employee_id": anil }] });
+    fatima.post(&p(&format!("bank/transactions/{back_oct}/match")), oct_return).await;
+    let refused = fatima
+        .fails(StatusCode::CONFLICT, "POST", &p(&format!("bank/transactions/{wps_oct}/reset")), Some(json!({})))
+        .await;
+    assert_eq!(refused["error"], "salary_returned");
+    fatima.post(&p(&format!("bank/transactions/{back_oct}/reset")), json!({})).await;
+    fatima.post(&p(&format!("bank/transactions/{wps_oct}/reset")), json!({})).await;
+    assert_eq!(fatima.get(&p(&format!("payroll/runs/{oct_id}"))).await["status"], "approved");
+    check_books(&mut fatima, &base, &now, "October unpaid again", Expect::default()).await;
+    // The accountant with payroll totals sees the same books.
+    assert_eq!(tb(&mut priya, &base, &now).await.bal, tb(&mut fatima, &base, &now).await.bal);
+}

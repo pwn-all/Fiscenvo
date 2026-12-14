@@ -1,0 +1,288 @@
+//! When pay is due (docs/PAYROLL.md "WPS payday and the 85% rule"). Ministerial Resolution No. 340 of 2026 on the
+//! Wage Protection System (in force from 1 June 2026): a month's wages are due on the 1st of the next month, without
+//! a grace period, and a worker transferred less than 85% of the wage due counts as unpaid; a final settlement is
+//! due within 14 days of the contract's end (Federal Decree-Law No. 33 of 2021, Art. 53). Reminders in the bell
+//! (owners and admins who reach payroll) and by email from the hourly housekeeping, which holds no company key:
+//! those are built from the runs' plaintext month, kind, status and due date, and name no one and no amount.
+use std::collections::BTreeMap;
+
+use axum::extract::{Query, State};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, Month};
+use uuid::Uuid;
+
+use super::{Run, load_employees, load_runs, month_bounds, month_key};
+use crate::AppState;
+use crate::access::Area;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+
+/// Ministerial Resolution 340/2026: a month's wages are due on the 1st of the next month.
+pub fn payday(month: Date) -> Date {
+    month_bounds(month).1.next_day().expect("valid date")
+}
+
+/// Reminders start this many days before pay is due.
+const AHEAD: i64 = 3;
+
+/// The months whose payday is near or passed (`today` within 3 days of it, or after): the one that ended and this one.
+fn months_due(today: Date) -> Vec<Date> {
+    let this = month_bounds(today).0;
+    let previous = month_bounds(this.previous_day().expect("valid date")).0;
+    [previous, this].into_iter().filter(|m| today + Duration::days(AHEAD) >= payday(*m)).collect()
+}
+
+/// The bell: wages of a month whose regular run is not paid when payday is near or passed (once payroll runs here),
+/// and final settlements not paid near or after their due date.
+fn due_notices(cid: Uuid, runs: &[Run], employed: impl Fn(Date) -> bool, today: Date) -> Vec<Value> {
+    let mut out = Vec::new();
+    let notice = |code: &str, due: Date, key: String, n: i64| {
+        let late = today > due;
+        json!({ "code": format!("{code}{}", if late { "_late" } else { "_due" }), "date": due.to_string(), "n": n,
+                "key": format!("{key}:{}", if late { "late" } else { "due" }), "href": format!("/c/{cid}/payroll"),
+                "tone": if late { "danger" } else { "warn" } })
+    };
+    // A company that never ran payroll here pays salaries elsewhere: no reminder for a month without a run.
+    let uses = runs.iter().any(|r| r.kind == "regular");
+    for month in months_due(today) {
+        let run = runs.iter().find(|r| r.kind == "regular" && r.month == month);
+        if run.is_some_and(|r| r.status == "paid") || (run.is_none() && !(uses && employed(month))) {
+            continue;
+        }
+        let due = payday(month);
+        out.push(notice("payroll", due, format!("payroll:{}", month_key(month)), (today - due).whole_days().max(0)));
+    }
+    for r in runs.iter().filter(|r| r.kind == "settlement" && r.status != "paid") {
+        let due = r.due_on();
+        if today + Duration::days(AHEAD) >= due {
+            out.push(notice("settlement", due, format!("settlement:{}", r.id), (today - due).whole_days().max(0)));
+        }
+    }
+    out
+}
+
+pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if ctx.role < Role::Admin || !ctx.reaches(Area::Payroll, false) {
+        return Ok(Vec::new());
+    }
+    let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
+    let employed = |m: Date| {
+        let (from, to) = month_bounds(m);
+        employees.iter().any(|e| e.data.validate().is_ok() && e.data.active_in(from, to).is_some())
+    };
+    Ok(due_notices(ctx.id, &runs, employed, crate::invoices::today()))
+}
+
+#[derive(Deserialize)]
+struct YearQuery {
+    year: Option<i32>,
+}
+
+/// GET /payroll/wps-compliance?year=: per month, when the wages were due and paid, how late, and the workers paid
+/// below 85% of their wage; the final settlements of the year likewise.
+async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<YearQuery>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let today = crate::invoices::today();
+    let year = q.year.unwrap_or(today.year());
+    if !(2000..=2100).contains(&year) {
+        return Err(AppError::field("year", "out_of_range"));
+    }
+    let (runs, employees) = (load_runs(&st, &ctx).await?, load_employees(&st, &ctx).await?);
+    // Months before the first regular run were paid outside the app: not overdue here.
+    let first = runs.iter().filter(|r| r.kind == "regular").map(|r| r.month).min();
+    let mut months = Vec::new();
+    for m in Month::January as u8..=Month::December as u8 {
+        let month = Date::from_calendar_date(year, Month::try_from(m).expect("a month"), 1).expect("a date");
+        if month > today {
+            break;
+        }
+        let (from, to) = month_bounds(month);
+        let employed = employees.iter().filter(|e| e.data.active_in(from, to).is_some()).count();
+        let run = runs.iter().find(|r| r.kind == "regular" && r.month == month);
+        let due = payday(month);
+        let late = run.and_then(|r| r.data.paid_on.as_ref().map(|_| r.late_days()));
+        let open = run.map_or(employed > 0 && first.is_some_and(|f| month >= f), |r| r.status != "paid");
+        let overdue = open && today > due;
+        let (under, lawful) = run.map(Run::under_85).unwrap_or_default();
+        months.push(json!({
+            "month": month_key(month), "due_on": due.to_string(), "employees": employed, "run_id": run.map(|r| r.id),
+            "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
+            "late_days": late, "overdue_days": if overdue { (today - due).whole_days() } else { 0 },
+            "under_85": under, "under_85_lawful": lawful,
+        }));
+    }
+    let settlements: Vec<Value> = runs
+        .iter()
+        .filter(|r| r.data.settlement.is_some() && r.month.year() == year)
+        .map(|r| {
+            let s = r.data.settlement.as_ref().expect("filtered");
+            json!({ "run_id": r.id, "employee_id": s.employee_id, "name": r.data.lines.first().map(|l| &l.name),
+                    "last_day": s.last_day, "due_on": r.due_on().to_string(), "status": r.status, "paid_on": r.data.paid_on,
+                    "late_days": r.late_days() })
+        })
+        .collect();
+    Ok(Json(json!({ "year": year, "months": months, "settlements": settlements })))
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new().route("/api/companies/{cid}/payroll/wps-compliance", axum::routing::get(compliance))
+}
+
+/// Emails owners and admins (unless payroll is closed to them) once per stage: three days before payday and on
+/// payday while the month's regular run is not paid, for companies that ran payroll in the last three months; and
+/// once for each final settlement not paid three days before its Art. 53 date. Counts and dates only.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = crate::invoices::today();
+    let mut due: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
+    let since = months_due(today).first().map_or(today, |m| *m) - Duration::days(92);
+    let active: Vec<Uuid> =
+        sqlx::query_scalar("SELECT DISTINCT company_id FROM payroll_runs WHERE kind = 'regular' AND month >= $1")
+            .bind(since)
+            .fetch_all(&st.db)
+            .await?;
+    for company in active {
+        for month in months_due(today) {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM payroll_runs WHERE company_id = $1 AND kind = 'regular' AND month = $2",
+            )
+            .bind(company)
+            .bind(month)
+            .fetch_optional(&st.db)
+            .await?;
+            if status.as_deref() == Some("paid") {
+                continue;
+            }
+            let pay = payday(month);
+            let stage = if today >= pay { 0 } else { AHEAD };
+            let m = format!("{:02}/{}", u8::from(month.month()), month.year());
+            let text = format!(
+                "Under the Wage Protection System (Ministerial Resolution No. 340 of 2026), the wages of {} {} must be paid \
+                 on {pay}. The pay run is not marked as paid yet.\nبموجب نظام حماية الأجور (القرار الوزاري رقم 340 لعام 2026)، يجب دفع أجور {m} في {pay}. لم يتم بعد وضع علامة «مدفوع» على دفعة الأجور هذه.",
+                month.month(),
+                month.year(),
+            );
+            due.entry(company).or_default().push((format!("payday:{}:{stage}", month_key(month)), text));
+        }
+    }
+    let settlements = sqlx::query(
+        "SELECT id, company_id, due_on FROM payroll_runs WHERE kind = 'settlement' AND status <> 'paid' AND due_on <= $1",
+    )
+    .bind(today + Duration::days(AHEAD))
+    .fetch_all(&st.db)
+    .await?;
+    for r in &settlements {
+        let (id, on): (Uuid, Date) = (r.get("id"), r.get("due_on"));
+        let text = format!(
+            "A final settlement is due by {on} (Federal Decree-Law No. 33 of 2021, Art. 53) and is not marked as paid yet.\n\
+             من المقرر سداد التسوية النهائية بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 53)، ولم يتم الإشارة إلى أنها قد سُددت بعد."
+        );
+        due.entry(r.get("company_id")).or_default().push((format!("settlement:{id}"), text));
+    }
+    let mut sent = 0;
+    for (company, items) in due {
+        let done: Vec<String> = sqlx::query_scalar("SELECT stage FROM payroll_reminders WHERE company_id = $1")
+            .bind(company)
+            .fetch_all(&st.db)
+            .await?;
+        // A payday reminder on the day itself replaces the one three days before.
+        let fresh: Vec<&(String, String)> = items
+            .iter()
+            .filter(|(k, _)| {
+                !done.contains(k) && !(k.ends_with(":3") && done.contains(&format!("{}0", &k[..k.len() - 1])))
+            })
+            .collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'payroll' IS DISTINCT FROM 'none')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let body = format!(
+            "{}\n\nOpen Fiscenvo, then Payroll. / افتح برنامج «Fiscenvo»، ثم اختر «Payroll».{}",
+            fresh.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n"),
+            crate::mail::FOOTER
+        );
+        // Without a mail server (or anyone to tell) the stage is not spent: it goes out once mail is set up.
+        if to.is_empty() || !crate::mail::send_later(st, to, "Payroll due / موعد دفع الرواتب".into(), body)
+        {
+            continue;
+        }
+        sent += 1;
+        let keys: Vec<String> = fresh
+            .iter()
+            .flat_map(|(k, _)| {
+                // The day's reminder also spends the one before it.
+                let earlier = k.strip_suffix(":0").map(|m| format!("{m}:{AHEAD}"));
+                std::iter::once(k.clone()).chain(earlier)
+            })
+            .collect();
+        sqlx::query(
+            "INSERT INTO payroll_reminders (company_id, stage) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(company)
+        .bind(&keys)
+        .execute(&st.db)
+        .await?;
+        crate::audit(&st.db, Some(company), None, "payroll.due_reminder", json!({ "reminders": fresh.len() }), "")
+            .await;
+    }
+    Ok(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payroll::RunData;
+    use time::macros::date;
+
+    fn run(month: Date, status: &str) -> Run {
+        Run {
+            id: Uuid::nil(),
+            month,
+            status: status.into(),
+            kind: "regular".into(),
+            data: RunData::default(),
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn codes(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|n| n["code"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn payday_is_the_first_of_the_next_month() {
+        assert_eq!(payday(date!(2026 - 11 - 01)), date!(2026 - 12 - 01));
+        assert_eq!(payday(date!(2026 - 12 - 01)), date!(2027 - 01 - 01));
+        // October's wages were due on 1 November; November's four days before 1 December are not yet.
+        assert_eq!(months_due(date!(2026 - 11 - 27)), vec![date!(2026 - 10 - 01)]);
+        assert_eq!(months_due(date!(2026 - 11 - 28)), vec![date!(2026 - 10 - 01), date!(2026 - 11 - 01)]);
+        assert_eq!(months_due(date!(2026 - 12 - 03)), vec![date!(2026 - 11 - 01)]);
+    }
+
+    #[test]
+    fn the_bell_reminds_until_the_run_is_paid() {
+        let cid = Uuid::nil();
+        let (oct, nov) = (date!(2026 - 10 - 01), date!(2026 - 11 - 01));
+        // An approved November run still unpaid on 28 November: due on 1 December (October was paid).
+        let n = due_notices(cid, &[run(oct, "paid"), run(nov, "approved")], |_| true, date!(2026 - 11 - 28));
+        assert_eq!((codes(&n), n[0]["date"].as_str()), (vec!["payroll_due"], Some("2026-12-01")));
+        // Nobody employed in October: only November's.
+        let history = [run(date!(2026 - 09 - 01), "paid")];
+        assert_eq!(codes(&due_notices(cid, &history, |m| m >= nov, date!(2026 - 11 - 28))), vec!["payroll_due"]);
+        // No November run while people are employed; after payday it is late, by the days since.
+        let n = due_notices(cid, &[run(oct, "paid")], |_| true, date!(2026 - 12 - 03));
+        assert_eq!((codes(&n), n[0]["n"].as_i64()), (vec!["payroll_late"], Some(2)));
+        // Paid, nobody employed, or payroll never run here: nothing.
+        assert!(due_notices(cid, &[run(nov, "paid")], |_| true, date!(2026 - 12 - 03)).is_empty());
+        assert!(due_notices(cid, &[run(oct, "paid")], |_| false, date!(2026 - 12 - 03)).is_empty());
+        assert!(due_notices(cid, &[], |_| true, date!(2026 - 12 - 03)).is_empty());
+    }
+}

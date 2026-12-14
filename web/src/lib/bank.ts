@@ -24,7 +24,8 @@ export type LedgerAccount = { code: string; name: string };
 export type BankOverview = { accounts: BankAccount[]; ledger_accounts: LedgerAccount[] };
 
 export type BankStatus = 'unmatched' | 'matched' | 'categorised' | 'ignored';
-export type BankLink = { kind: 'invoice' | 'expense' | 'claim'; id: string; payment_id?: string | null; amount: string; label: string };
+/** `payroll_run`: a pay run's WPS transfer; `payroll_return`: an employee's salary returned or paid again. */
+export type BankLink = { kind: 'invoice' | 'expense' | 'claim' | 'payroll_run' | 'payroll_return'; id: string; payment_id?: string | null; amount: string; label: string; employee_id?: string | null };
 export type BankTx = {
 	id: string;
 	account_id: string;
@@ -46,8 +47,10 @@ export type BankTx = {
 export type BankSuggestion = {
 	/** `payout`: a marketplace settlement's payout; accepting it categorises the line to 1160. `batch`: a supplier
 	 * payment batch the bank paid as one debit; accepting it pays each of its bills. */
-	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch';
+	kind: 'invoice' | 'expense' | 'claim' | 'payout' | 'batch' | 'payroll_run' | 'payroll_return';
 	id: string;
+	/** A `payroll_return`'s employee. */
+	employee_id?: string;
 	label: string;
 	detail: string;
 	amount: string;
