@@ -16,7 +16,7 @@
 		excluded = null
 	}: {
 		status: 'draft' | 'issued';
-		payment: 'unpaid' | 'partial' | 'paid';
+		payment: 'unpaid' | 'partial' | 'paid' | 'written_off';
 		overdue?: boolean;
 		einvoice?: EinvoiceStatus;
 		/** A sandbox or test transmission is not a real one: said next to its status. */
@@ -51,10 +51,10 @@
 		{#if kind === 'self_billed' || deemed}
 			<!-- A purchase: paid through the expense it was booked as; a deemed supply: nobody pays it. -->
 		{:else if kind === 'invoice'}
-			{#if overdue && payment !== 'paid'}
+			{#if overdue && payment !== 'paid' && payment !== 'written_off'}
 				<span class="badge danger">{t('inv.overdue')}</span>
 			{:else}
-				<span class="badge {payment === 'paid' ? 'ok' : payment === 'partial' ? 'warn' : ''}">{tc('pay', payment)}</span>
+				<span class="badge {payment === 'paid' ? 'ok' : payment === 'partial' || payment === 'written_off' ? 'warn' : ''}">{tc('pay', payment)}</span>
 			{/if}
 		{:else}
 			<span class="badge {payment === 'paid' ? '' : 'accent'}">{tc('cr.state', payment)}</span>

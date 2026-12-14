@@ -68,6 +68,7 @@ import * as people from './modules/people.ts';
 import * as files from './modules/files.ts';
 import * as customize from './modules/customize.ts';
 import * as mandate from './modules/mandate.ts';
+import * as vatrules from './modules/vatrules.ts';
 
 export const en = {
 	...coreEn,
@@ -136,6 +137,7 @@ export const en = {
 	...files.en,
 	...customize.en,
 	...mandate.en,
+	...vatrules.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -209,4 +211,5 @@ export const ar: Record<Key, string> = {
 	...files.ar,
 	...customize.ar,
 	...mandate.ar,
+	...vatrules.ar,
 };

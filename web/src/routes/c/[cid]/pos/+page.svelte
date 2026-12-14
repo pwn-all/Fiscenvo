@@ -330,6 +330,8 @@
 
 	// --- Payment and receipt ---------------------------------------------------------------------------
 	let payOpen = $state(false);
+	/** A tourist's tax-free tag (Tax Refunds for Tourists Scheme); the server checks the scheme and its AED 250 minimum. */
+	let taxFree = $state('');
 	let card = $state('');
 	let cash = $state('');
 	let payError = $state('');
@@ -476,7 +478,8 @@
 			payments: given,
 			currency: cur,
 			device,
-			client_id: saleId
+			client_id: saleId,
+			tax_free_tag: taxFree.trim() || undefined
 		};
 		try {
 			// Waiting offline sales go first: the register's numbers stay in order.
@@ -532,6 +535,7 @@
 		}
 		approved = [];
 		saleId = null;
+		taxFree = '';
 		payOpen = false;
 		cartOpen = false;
 		clearCart();
@@ -999,6 +1003,10 @@
 		{:else if Number(pay.change) > 0}
 			<div class="row between change"><span>{t('pos.change')}</span><span class="num">{money(pay.change, cur)}</span></div>
 		{/if}
+		<details open={!!taxFree}>
+			<summary class="small">{t('tf.pos_toggle')}</summary>
+			<Field id="pay-tft" label={t('tf.tag')} bind:value={taxFree} optional dir="ltr" maxlength={50} hint={t('tf.tag_hint')} />
+		</details>
 		{#if payError}<div class="alert danger" role="alert">{payError}</div>{/if}
 		<button class="btn primary block big" disabled={busy || !!pay.error || Number(pay.left) > 0} onclick={complete}>{t('pos.complete')}</button>
 	</div>

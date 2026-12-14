@@ -445,6 +445,7 @@ const FIXED: &[(&str, &str)] = &[
     ("backup/jobs/{id}/parts/", "1"),
     // Not a valid LEI: the lookup is refused before it would call GLEIF.
     ("lookup/lei/", "5493001KJTIIGC8Y1R13"),
+    ("reports/vat-registers/", "exports"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -458,6 +459,7 @@ pub const UNSEEDED: &[&str] = &[
     "crm/import/jobs/",
     "hooks/",
     "invoices/{id}/refunds/",
+    "invoices/{id}/write-offs/",
     "messengers/links/",
     "migrate/",
     "notifications/",
@@ -528,6 +530,7 @@ pub const KEYS: &[&str] = &[
     "invoices/",
     "invoices/{id}/payments/",
     "invoices/{id}/refunds/",
+    "invoices/{id}/write-offs/",
     "items/",
     "ledger/fixed-assets/",
     "ledger/journals/",
@@ -559,6 +562,7 @@ pub const KEYS: &[&str] = &[
     "recruitment/jobs/",
     "recurring/",
     "report-packs/",
+    "reports/vat-registers/",
     "sales-orders/",
     "shares/",
     "stock/assemblies/",
@@ -656,6 +660,8 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "kind": "business", "name": format!("{m} Oasis"), "legal_name": format!("{m} Oasis LLC"),
                 "trn": "100765432100003", "email": "buyer@oasis.ae", "phone": "+971 50 123 4567", "address": addr,
                 "einvoicing_status": "on_peppol", "foreign_tax_id": "OM1100123456",
+                "designated_zone": format!("{m} zone"), "trn_verified_on": "2026-01-02",
+                "rc_declarations": [{ "goods_types": ["DL8.48.8.2"], "received_on": "2026-01-02", "valid_until": "2027-12-31" }],
                 "ship_to": [{ "party_name": format!("{m} site"), "party_id": "100222333400003",
                               "address": { "street": format!("{m} yard"), "city": "Sharjah", "emirate": "SHJ", "country": "AE" } }] })
     );

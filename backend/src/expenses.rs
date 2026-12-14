@@ -3578,6 +3578,7 @@ mod tests {
             reminders: false,
             ct_first: None,
             tourist_refunds: false,
+            rc_declarations: String::new(),
             holidays: Default::default(),
         };
         assert_eq!(crate::filings::vat_period(&quarters, reduced).start, day("2027-07-01"));

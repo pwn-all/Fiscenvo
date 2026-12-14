@@ -1395,6 +1395,8 @@ pub struct SaleIn {
     /// The till's id for this sale, the same on every retry (required offline): see `till_sale_id`.
     pub client_id: Option<Uuid>,
     pub offline: Option<OfflineIn>,
+    /// The tourist's tax-free tag (Tax Refunds for Tourists Scheme): `InvoiceInput::tax_free_tag`.
+    pub tax_free_tag: Option<String>,
 }
 
 /// Stores a sale or refund as a draft linked to the session, in a transaction that finds the session still
@@ -1836,6 +1838,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         lines,
         notes: req.notes,
         location_id: session.data.location_id, // the register's
+        tax_free_tag: req.tax_free_tag,
         ..Default::default()
     };
     invoices::normalize(&mut input);

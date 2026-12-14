@@ -81,6 +81,9 @@ The limit applies to the **combined discount of each line**. Line and order disc
   mirrors `calc.rs`): line net rounded per line, VAT per category on the category's total, half away from
   zero. So the screen, the receipt and the books always agree. A line's amount "incl. VAT" is its net plus
   its own VAT. The legal figures are the totals and the VAT per rate.
+- **Tax-free tags.** A retailer in the Tax Refunds for Tourists Scheme enters the tourist's tag when the sale is
+  paid (`tax_free_tag` on `POST /pos/sales`): at least AED 250 of standard-rated goods excluding VAT, items outside
+  the scheme left out ([TAX-FILING.md](TAX-FILING.md#tax-free-tags)).
 - **Discounts** reduce the value of the supply (Decree-Law Art. 39). The engine has no document-level
   allowance, so an order discount is applied to each line.
 - **Walk-in customer (default).** An individual with no TRN, TIN or Peppol endpoint, at the shop's

@@ -29,11 +29,12 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 ### Accounts reserved for a role
 
 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions
-payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits and 7150 Interest expense
-(`ledger::ROLE_ACCOUNTS`) are kept for a role: input VAT of bills unpaid six months after their due date or written off
-by their supplier ([below](#input-vat-of-unpaid-bills)), supplier advances and the `employee_benefits` category
-([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)), and interest, where journals
-and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6950 Bad debts and 7150
+Interest expense (`ledger::ROLE_ACCOUNTS`) are kept for a role: input VAT of bills unpaid six months after their due
+date or written off by their supplier ([below](#input-vat-of-unpaid-bills)), supplier advances and the
+`employee_benefits` category ([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)),
+receivables written off ([Bad debts](#bad-debts); the code is computed when written off and kept on the write-off),
+and interest, where journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
 that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
@@ -231,6 +232,18 @@ Accounting access ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
 - **Debit notes** are additional invoices (VAT Decree-Law Art. 62(1)): a sales debit note posts like
   any invoice on its own date (receivables, sales, output VAT) and a **supplier debit note** like any
   purchase. Both keep a reference to the invoice they raise ([E-INVOICING.md](E-INVOICING.md#debit-notes)).
+
+### Bad debts
+
+A receivable written off as a bad debt ([TAX-FILING.md](TAX-FILING.md#bad-debt-relief)) posts on the write-off's date
+(source `bad_debt`, FAF `AR Cancel`; `ledger::write_off_postings`, called by `invoice_postings`): Dr 6950 Bad debts the
+net share, Dr 2100 the VAT relieved (Decree-Law Art. 64(1)), Cr 1100 the amount. A payment received after it books as
+any payment (Dr bank, Cr 1100) and the part that recovers the write-off comes back (source `bad_debt_recovered`, FAF
+`AR`): Dr 1100, Cr 6950 its net share, Cr 2100 its VAT, due again. Amounts in AED at the document's rate; the VAT is the
+document's in proportion, rounded on the running total so the parts add up to it, and a recovery of everything left
+takes exactly what was relieved. Accrual basis only: the cash basis never booked the unpaid receivable or its VAT, and
+books a payment after a write-off like any receipt (sales and VAT when received). The return's reconciliation with the
+books counts these entries in the period of their own date, whichever return holds the invoice.
 
 ## PINT AE special scenarios
 

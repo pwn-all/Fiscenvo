@@ -24,7 +24,8 @@
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import PaymentTermsField from '#lib/components/PaymentTermsField.svelte';
-	import type { Address, PaymentTerms } from '#lib/types.ts';
+	import RcDeclarations from '#lib/components/RcDeclarations.svelte';
+	import type { Address, PaymentTerms, RcDeclaration } from '#lib/types.ts';
 	import type { Values } from '#lib/custom.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -49,7 +50,8 @@
 		licence: blankLicence(),
 		representative: blankRep(),
 		expected: '',
-		einvoicing_since: ''
+		einvoicing_since: '',
+		rc_declarations_given: [] as RcDeclaration[]
 	});
 	// The registered address takes the profile's country.
 	$effect(() => {
@@ -80,7 +82,8 @@
 				licence: { ...blankLicence(), ...(s.licence ?? {}) },
 				representative: { ...blankRep(), ...(s.representative ?? {}) },
 				expected: s.expected_annual_aed ?? '',
-				einvoicing_since: s.einvoicing_since ?? ''
+				einvoicing_since: s.einvoicing_since ?? '',
+				rc_declarations_given: (s.rc_declarations_given ?? []).map((d) => ({ ...d, valid_until: d.valid_until ?? '' }))
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -114,7 +117,8 @@
 				licence: blank(l.number) ? { number: l.number.trim(), authority: blank(l.authority), activities: blank(l.activities), expiry: blank(l.expiry) } : null,
 				representative: blank(r.name) || blank(r.id_number) ? { name: r.name.trim(), id_type: r.id_type, id_number: r.id_number.trim(), id_expiry: blank(r.id_expiry) } : null,
 				expected_annual_aed: blank(decimalInput(form.expected)),
-				einvoicing_since: form.einvoicing_since || null
+				einvoicing_since: form.einvoicing_since || null,
+				rc_declarations_given: $state.snapshot(form.rc_declarations_given).map((d) => ({ ...d, valid_until: d.valid_until || undefined }))
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -220,6 +224,13 @@
 				</fieldset>
 
 				<Field id="sup-expected" label={t('sup.expected')} bind:value={form.expected} optional inputmode="decimal" dir="ltr" hint={t('sup.expected_hint')} error={errors.expected_annual_aed} readonly={!write} />
+				{#if write || form.rc_declarations_given.length}
+					<details open={!!form.rc_declarations_given.length}>
+						<summary class="strong small">{t('rcd.given_title')}</summary>
+						<p class="small muted">{t('rcd.given_hint')}</p>
+						<RcDeclarations bind:list={form.rc_declarations_given} idp="sup-rcd" prefix="rc_declarations_given." scrap {errors} />
+					</details>
+				{/if}
 				{#if write}
 					<div class="row between">
 						<button type="button" class="btn ghost danger" onclick={remove}><Icon name="trash" size={16} />{t('common.delete')}</button>

@@ -259,6 +259,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["ledger" | "budgets", ..] => one(Accounting),
         // Purchases and how they were paid (cash_purchases.rs).
         ["reports", "cash-purchases"] => Some(Scope::In(Tax, &[Purchases])),
+        // The VAT registers list invoices and purchases one by one (docs/TAX-FILING.md "Registers").
+        ["reports", "vat-registers", ..] => Some(Scope::In(Tax, &[Sales, Purchases])),
         ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
         // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),

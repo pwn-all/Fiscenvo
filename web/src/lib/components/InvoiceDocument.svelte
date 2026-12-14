@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { bi, tc, type Key } from '#lib/i18n/index.svelte.ts';
+	import { fmtCents, parseDec } from '#lib/calc.ts';
 	import { display, fieldsOf, linkNames, loadFields, type FieldDef } from '#lib/custom.ts';
 	import type { Address, CompanyProfile, Invoice } from '#lib/types.ts';
 	import { en } from '#lib/i18n/en.ts';
@@ -86,6 +87,16 @@
 		a ? [a.building, a.street, a.additional, a.city, a.region, a.po_box ? `P.O. Box ${a.po_box}` : '', a.country !== 'AE' ? a.country : ''].filter(Boolean).join(', ') : '';
 	const rateLabel = (c: string) => (c === 'S' || c === 'AE' ? '5%' : c === 'Z' ? '0%' : tc('tax', c));
 	const principal = $derived(invoice.principal);
+	// Written off as a bad debt (docs/TAX-FILING.md "Bad debt relief"): what is neither paid nor still due.
+	const cents = (v: string) => {
+		const d = parseDec(v) ?? { v: 0n, s: 2 };
+		return d.v * 10n ** BigInt(Math.max(0, 2 - d.s));
+	};
+	const writtenOff = $derived.by(() => {
+		if (!invoice.write_offs?.length || invoice.deemed) return 0n;
+		const left = cents(invoice.totals.tax_inclusive) - cents(invoice.totals.paid) - cents(invoice.totals.due);
+		return left > 0n ? left : 0n;
+	});
 </script>
 
 {#snippet L(key: Key)}
@@ -243,8 +254,9 @@
 				<dt>{@render L('p.vat_aed')}</dt><dd>AED {amt(invoice.totals.tax_total_aed)}</dd>
 				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
 			{/if}
-			{#if invoice.kind === 'invoice' && Number(invoice.totals.paid) > 0}
-				<dt>{@render L('p.paid')}</dt><dd>{amt(invoice.totals.paid)}</dd>
+			{#if invoice.kind === 'invoice' && (Number(invoice.totals.paid) > 0 || writtenOff > 0n)}
+				{#if Number(invoice.totals.paid) > 0}<dt>{@render L('p.paid')}</dt><dd>{amt(invoice.totals.paid)}</dd>{/if}
+				{#if writtenOff > 0n}<dt>{@render L('p.written_off')}</dt><dd>{amt(fmtCents(writtenOff))}</dd>{/if}
 				<dt class="strong">{@render L('p.due')}</dt><dd class="strong">{amt(invoice.totals.due)}</dd>
 			{/if}
 		</dl>

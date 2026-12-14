@@ -37,7 +37,7 @@ pub const FLAG_MARGIN: usize = 2;
 pub const FLAG_SUMMARY: usize = 3;
 pub const FLAG_AGENT: usize = 5;
 const FLAG_ECOMMERCE: usize = 6;
-const FLAG_EXPORT: usize = 7;
+pub const FLAG_EXPORT: usize = 7;
 /// Flags a self-billed invoice may carry: summary invoice and continuous supply. The others describe sales we
 /// make (free zone, deemed supply, margin scheme, agent billing, e-commerce, exports).
 const SELF_BILLING_FLAGS: [usize; 2] = [3, 4];
@@ -625,6 +625,11 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
         x.leaf_attr("cbc:ID", &[("schemeID", "0160")], gtin);
         x.close("cac:StandardItemIdentification");
     }
+    if let Some(c) = &l.origin_country {
+        x.open("cac:OriginCountry");
+        x.leaf("cbc:IdentificationCode", c); // IBT-159
+        x.close("cac:OriginCountry");
+    }
     x.open("cac:CommodityClassification");
     x.leaf_opt("cbc:NatureCode", l.rc_goods_type.as_deref());
     x.leaf("cbc:CommodityCode", &l.item_type);
@@ -773,6 +778,12 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
             x.close("cac:BillingReference");
         }
     }
+    // An export's customs declaration (BTAE-21; MoF guidelines §12.2(11)): on invoices, where UBL puts it here.
+    if let Some(c) = input.customs_declaration.as_deref().filter(|_| !credit) {
+        x.open("cac:StatementDocumentReference");
+        x.leaf("cbc:ID", c);
+        x.close("cac:StatementDocumentReference");
+    }
     if cur != "AED" {
         x.open("cac:AdditionalDocumentReference");
         x.leaf("cbc:ID", "AED");
@@ -817,7 +828,8 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     let place = given
         .and_then(|d| d.address.as_ref())
         .or_else(|| (flag(doc, FLAG_EXPORT) && buyer.address.country != "AE").then_some(&buyer.address));
-    if place.is_some() || given.is_some_and(|d| d.date.is_some() || d.party_name.is_some()) {
+    if place.is_some() || given.is_some_and(|d| d.date.is_some() || d.party_name.is_some()) || input.incoterms.is_some()
+    {
         x.open("cac:Delivery");
         x.leaf_opt("cbc:ActualDeliveryDate", given.and_then(|d| d.date.as_deref())); // IBT-072
         if let Some(a) = place {
@@ -836,6 +848,12 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
             x.leaf("cbc:Name", name); // IBT-070
             x.close("cac:PartyName");
             x.close("cac:DeliveryParty");
+        }
+        // The Incoterms 2020 rule (BTAE-22), never without its code (ibr-196-ae).
+        if let Some(i) = &input.incoterms {
+            x.open("cac:DeliveryTerms");
+            x.leaf_attr("cbc:ID", &[("schemeID", "Incoterms")], i);
+            x.close("cac:DeliveryTerms");
         }
         x.close("cac:Delivery");
     }
@@ -1063,6 +1081,10 @@ pub mod tests {
             },
             ..Default::default()
         };
+        // Its customs declaration (BTAE-21), Incoterms rule (BTAE-22) and the goods' origin (IBT-159).
+        export.input.customs_declaration = Some("101-24681357-26".into());
+        export.input.incoterms = Some("FOB".into());
+        export.input.lines[0].origin_country = Some("AE".into());
         export.type_code = Some("380".into());
 
         // A used car and a watch under the profit margin scheme: every line N, no VAT on the document.
@@ -1368,6 +1390,14 @@ pub mod tests {
         assert!(rc.contains("<cbc:TaxExemptionReason>Reverse charge: the recipient is required to account for the VAT on this supply (Article 48(8) of Federal Decree-Law No. 8 of 2017).</cbc:TaxExemptionReason>"));
         let export = &all.iter().find(|(n, _)| *n == "export-invoice").unwrap().1;
         assert!(export.contains(">9900000099</cbc:EndpointID>"));
+        // BTAE-21 before the AED total's reference, BTAE-22 inside the delivery, IBT-159 before the classification.
+        assert!(export.contains(
+            "<cac:StatementDocumentReference><cbc:ID>101-24681357-26</cbc:ID></cac:StatementDocumentReference>"
+        ));
+        assert!(export.contains(
+            "<cac:DeliveryTerms><cbc:ID schemeID=\"Incoterms\">FOB</cbc:ID></cac:DeliveryTerms></cac:Delivery>"
+        ));
+        assert!(export.contains("<cac:OriginCountry><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:OriginCountry><cac:CommodityClassification>"));
         // Margin scheme: flag 3, category N at 5% with no VAT anywhere on the document (ibr-108/116-ae).
         let margin = &all.iter().find(|(n, _)| *n == "margin-scheme-invoice").unwrap().1;
         assert!(margin.contains("<cbc:ProfileExecutionID>00100000</cbc:ProfileExecutionID>"));

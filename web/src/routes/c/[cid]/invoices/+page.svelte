@@ -71,7 +71,8 @@
 				case 'draft':
 					return i.status === 'draft';
 				case 'unpaid':
-					return i.status === 'issued' && i.payment_status !== 'paid';
+					// Written off as a bad debt: no longer asked for.
+					return i.status === 'issued' && i.payment_status !== 'paid' && i.payment_status !== 'written_off';
 				case 'overdue':
 					return i.status === 'issued' && i.overdue && i.payment_status !== 'paid';
 				case 'paid':

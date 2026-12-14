@@ -12,6 +12,7 @@
 	import Icon from './Icon.svelte';
 	import CustomFields from './CustomFields.svelte';
 	import PaymentTermsField from './PaymentTermsField.svelte';
+	import RcDeclarations from './RcDeclarations.svelte';
 
 	let {
 		cid,
@@ -117,7 +118,11 @@
 			self_billing_agreed: opt(c.self_billing_agreed),
 			custom_fields: c.custom_fields,
 			payment_terms: c.payment_terms ?? null,
-			same_vat_group: c.kind !== 'individual' && !!c.same_vat_group
+			same_vat_group: c.kind !== 'individual' && !!c.same_vat_group,
+			designated_zone: opt(c.designated_zone),
+			trn_verified_on: opt(c.trn_verified_on),
+			trn_verification_file_id: c.trn_verification_file_id,
+			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) }))
 		};
 		busy = true;
 		error = '';
@@ -223,6 +228,20 @@
 			</span>
 		</label>
 	{/if}
+	<fieldset class="stack">
+		<legend class="section-title">{t('rcd.section')}</legend>
+		<div class="grid c2">
+			<Field id="cu-zone" label={t('dz.zone')} bind:value={c.designated_zone} optional maxlength={100} hint={t('dz.zone_hint')} error={errors.designated_zone} />
+			<Field id="cu-trn-verified" label={t('rcd.trn_verified_on')} type="date" bind:value={c.trn_verified_on} optional hint={t('rcd.trn_verified_hint')} error={errors.trn_verified_on} />
+		</div>
+		<details open={!!c.rc_declarations?.length}>
+			<summary class="strong small">{t('rcd.title')}</summary>
+			<div class="stack tight">
+				<p class="small muted">{t('rcd.hint')}</p>
+				<RcDeclarations bind:list={() => c.rc_declarations ?? [], (v) => (c.rc_declarations = v)} idp="cu-rcd" prefix="rc_declarations." {errors} />
+			</div>
+		</details>
+	</fieldset>
 
 	<fieldset class="stack tight">
 		<legend class="section-title">{t('cust.sb')}</legend>

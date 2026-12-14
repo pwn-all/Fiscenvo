@@ -395,7 +395,7 @@ export const en = {
 	'rc.DL8.48.3.1': 'Crude or refined oil',
 	'rc.DL8.48.3.2': 'Natural gas',
 	'rc.DL8.48.3.3': 'Pure hydrocarbons',
-	'rc.DL8.48.8.1': 'Gold and diamonds',
+	'rc.DL8.48.8.1': 'Precious metals and stones, jewellery',
 	'rc.DL8.48.8.2': 'Electronic devices',
 	'rc.DL8.48.8.3': 'Metal scrap',
 

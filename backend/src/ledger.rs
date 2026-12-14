@@ -94,6 +94,8 @@ pub mod acct {
     pub const PROFESSIONAL_FEES: &str = "6700";
     pub const SOFTWARE: &str = "6800";
     pub const MARKETING: &str = "6900";
+    /// Receivables written off as bad debts (`ledger::write_off_postings`, docs/LEDGER.md "Bad debts").
+    pub const BAD_DEBTS: &str = "6950";
     pub const OFFICE: &str = "7000";
     pub const BANK_CHARGES: &str = "7100";
     /// Interest paid on loans and facilities.
@@ -186,6 +188,7 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::INTEREST_INCOME, "Interest income", AccountType::Income),
     (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
     (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
+    (acct::BAD_DEBTS, "Bad debts", AccountType::Expense),
     (acct::INTEREST_EXPENSE, "Interest expense", AccountType::Expense),
 ];
 
@@ -674,7 +677,37 @@ pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     }
     let mut out = document_postings(s, basis);
     out.extend(overpayment_refunds(s, s.imported));
+    out.extend(write_off_postings(s, basis));
     out
+}
+
+/// Bad debts (docs/LEDGER.md "Bad debts"): a write-off takes the unpaid part out of receivables, its VAT out of 2100
+/// (the relief of Decree-Law Art. 64(1)) and the rest into bad debts; a payment received after it brings the
+/// recovered part back the same way, so the VAT is due again and the bad debt falls (with the payment's own entry:
+/// Dr bank, Cr bad debts and 2100). Accrual basis only: the cash basis booked neither the receivable nor its VAT, and
+/// books a late payment like any receipt.
+pub fn write_off_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    if basis == Basis::Cash || s.doc.write_offs.is_empty() {
+        return Vec::new();
+    }
+    let reference = s.number.clone().unwrap_or_default();
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let posting = |e: &crate::invoices::BadDebt| {
+        let lines = vec![
+            PostLine::debit(&e.account, e.aed - e.vat),
+            PostLine::debit(acct::VAT_OUTPUT, e.vat),
+            PostLine::credit(acct::RECEIVABLES, e.aed),
+        ];
+        match e.written_off {
+            true => entry(e.date, "bad_debt", s.id, &reference, &format!("Bad debt written off: {who}"), lines),
+            false => Posting {
+                source: "bad_debt_recovered",
+                memo: format!("Bad debt recovered: {who}"),
+                ..flipped(entry(e.date, "bad_debt", s.id, &reference, "", lines))
+            },
+        }
+    };
+    s.doc.bad_debts().events.iter().map(posting).collect()
 }
 
 /// A deemed supply (Decree-Law Art. 11, valued at cost by Art. 37: goods given away, put to private use or held when
@@ -3361,6 +3394,8 @@ mod tests {
             lots: Vec::new(),
             components: Vec::new(),
             attributes: Vec::new(),
+            origin_country: None,
+            margin_sources: Vec::new(),
         };
         Stored {
             id: Uuid::now_v7(),

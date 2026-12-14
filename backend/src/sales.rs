@@ -109,7 +109,7 @@ fn now() -> String {
     rfc3339(OffsetDateTime::now_utc())
 }
 
-fn email_off() -> AppError {
+pub(crate) fn email_off() -> AppError {
     AppError::conflict("email_disabled", "No SMTP server is configured for this company or this server")
 }
 
@@ -2034,6 +2034,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     // the commit leaves this date due, never claimed without its invoice.
     let mut input = data.template.clone();
     input.issue_date = date.to_string();
+    // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
+    (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
     // The schedule's own days, else the customer's payment terms, else the company's.
     let customer_terms = match (data.due_days, input.customer_id) {
         (None, Some(c)) => crate::customers::load(&st.db, ctx, c).await.ok().and_then(|c| c.data.payment_terms),

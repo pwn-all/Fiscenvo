@@ -89,6 +89,10 @@ pub struct ItemData {
     /// Custom fields (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// Outside the Tax Refunds for Tourists Scheme (Cabinet Decision 41/2018: a motor vehicle, goods used in the
+    /// State): a tax-free tag does not count it (`vat_records::tax_free_value`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tourist_refund_excluded: bool,
 }
 
 /// One stock item in a kit or a bill of materials, per unit of the parent.
@@ -233,6 +237,7 @@ impl Default for ItemData {
             components: Vec::new(),
             weight: None,
             custom_fields: Default::default(),
+            tourist_refund_excluded: false,
         }
     }
 }

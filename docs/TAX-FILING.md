@@ -120,7 +120,7 @@ filing reference stay encrypted.
 
 | Box | Source in the app |
 | --- | ----------------- |
-| 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
+| 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: the [bad debt relief](#bad-debt-relief) of write-offs dated in the period (VAT only, negative, added by the app) plus your own entry (negative values only); the VAT of a bad debt recovered is in the VAT column. |
 | 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`). |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
@@ -150,9 +150,9 @@ VAT falls in that delivery's period; delivered goods not invoiced within 14 days
 The return form asks whether the **profit margin scheme** was used in the period; that answer is how
 the FTA is told the scheme is applied (Decree-Law Art. 43(1); VATGPM1 section 6.1). When the period has
 margin-scheme sales or `margin_goods` purchases, the figures carry `profit_margin_scheme: true` and the
-return page says to answer *Yes*. Domestic reverse-charge supplies **you make** (gold, electronics) are shown
-as information only. Which box a supplier uses for them is not settled in the FTA guidance, so ask
-your adviser.
+return page says to answer *Yes*. Domestic reverse-charge supplies **you make** (precious metals, electronic devices,
+hydrocarbons, metal scrap) go in **no box**: the buyer accounts for the VAT in its box 3 ([Domestic reverse
+charge](#domestic-reverse-charge)).
 
 ### Credit and debit notes: their own period
 
@@ -340,7 +340,12 @@ with box 1 as a whole.
 | `credit_note_issued_late` | Tax credit notes issued more than 14 days after the event they record (the credit note's *date of the event*, else its own date): Decree-Law Art. 62(2), AED 2,500 a case (warning). |
 | `expense_reverse_charge_no_vat` | Reverse-charge purchases whose VAT is 0: the VAT you account for as the recipient is missing from boxes 3 and 10 (a received e-invoice converted before the recipient's VAT was computed shows the supplier's 0). Correct them while the period is open (warning). |
 | `einvoice_not_reported` | E-invoices handed to a live provider whose report of the tax data to the FTA (corner 5) is not confirmed yet ([E-INVOICING.md](E-INVOICING.md#transmission)): make sure the FTA has them before filing. |
-| `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies; check how to report them. |
+| `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies: they go in no box, the buyer accounts for the VAT (information; the reference is their net). |
+| `domestic_reverse_charge_conditions` | Reverse-charge supplies issued without the buyer's declarations or its verified TRN on the date of supply (issued while the company chose warnings, or before the check existed): they are standard rated, 5% in box 1 ([Domestic reverse charge](#domestic-reverse-charge); error). |
+| `bad_debt_candidates` | Issued invoices with VAT still unpaid more than six months after their supply by the period's end: their VAT can be relieved once written off and the customer told ([Bad debt relief](#bad-debt-relief); information). |
+| `bad_debt_recovered` | Payments received in the period on invoices written off: the VAT of what they recover is due again, in box 1 (information). |
+| `export_evidence_missing` | Exports of goods not shown to have left the UAE by their deadline (90 days, or the FTA's extension) by the period's end or today, whichever is earlier: taxed at 5% as supplies in the UAE (Executive Regulation Art. 30(9)) until the evidence is recorded or a debit note charges the VAT ([Exports](#exports); warning). |
+| `dz_goods_standard_rated` | Goods sold at 5% by a company in a designated zone to a customer in one: outside the scope while they stay under customs control ([Designated zones](#designated-zones); warning). |
 | `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
 | `bank_income` | Income booked straight from bank lines is in box 4 or 5: check its treatment (information). |
@@ -433,6 +438,148 @@ Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA 
 A correction of AED 10,000.00 exactly stays in the return; AED 10,000.01 goes to a voluntary disclosure. A box 4 or 5
 correction that comes with a tax difference (a standard-rated sale reported as zero-rated) is an ordinary correction.
 Returns approved before 14 December 2026 keep their approval.
+
+### Bad debt relief
+
+A supplier "may reduce the Output Tax in a current Tax Period to adjust the Output Tax paid for any previous Tax
+Period" when the supply was made and its tax charged and paid, the consideration is written off in its accounts in
+full or in part, more than six months have passed from the date of supply, and the recipient was told the amount
+written off (Federal Decree-Law 8/2017 Art. 64(1)); the reduction is the tax of the consideration written off
+(Art. 64(3)). The FTA reads "paid" as accounted for in its returns, takes a letter or an email as the notice, which
+gives the tax invoice's number and date and the amount written off, and puts the relief in the **adjustment column**
+of box 1, VAT only, in the box of the emirate the output tax was reported in (public clarification VATP024).
+
+On an issued invoice (not an advance, a deemed supply or an invoice billed as a disclosed agent):
+
+1. **Tell the customer** (`POST /invoices/:id/bad-debt-notice`): a letter in English and Arabic with those
+   particulars, kept in Files linked to the invoice and the customer, and emailed through the company's mail server
+   when asked.
+2. **Write off** (`POST /invoices/:id/write-offs`) what is still owed, or part of it, on a date that is also the
+   claim. Refused (422) on or before six months after the date of supply (supplied on 15 January: from 16 July,
+   `date: too_early`), without a notice dated on or before it (`notified_on`), above what is owed, or above what is
+   left once the invoice's own credit notes are counted, applied or not (`amount: credited`: their VAT already reduced
+   the output tax, Art. 61); a document brought over at a cut-over only after it (`date: before_cutover`); refused (409)
+   while the return holding the date of supply is not filed (`vat_not_reported`; documents brought over at a cut-over
+   were reported by the previous app), and in a filed period or closed books (`period_locked`).
+
+Each write-off relieves the document's VAT in proportion (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
+parts are rounded on the running total so they add up to the document's VAT), in the adjustment column of the
+emirate box of the invoice for the write-off's period (`figures.bad_debt_relief`). The ledger moves the amount out of
+1100 Receivables: its net share to 6950 Bad debts (an [account reserved for a role](LEDGER.md#accounts-reserved-for-a-role)),
+its VAT out of 2100 ([LEDGER.md](LEDGER.md#bad-debts)); the reconciliation with the books counts these entries in the
+return of their own date. What is written off is settled for the customer: the balance, the ageing, reminders, the
+portal statement (an entry `write_off`) and payment links no longer ask for it; nothing more can be written off, and
+a credit note is refused while part of the invoice is written off (`409 written_off`), as either would relieve the same
+VAT twice.
+
+**Paid after all.** A payment settles what is still open first; beyond it, it recovers what was written off: that
+part goes back to the receivable and from bad debts, and its VAT is due again in the period of the payment, in the
+**VAT column** of the same emirate box (the adjustment column takes no positive amount; the law has no clause for it,
+but the relief only covers consideration not paid), listed in the FTA Audit File as a standard-rated row of VAT only.
+A payment dated before a write-off it would have to recover is refused (`date: before_write_off`). A write-off entered
+by mistake is taken back (`DELETE /invoices/:id/write-offs/:wid`) while its period and the later payments' are open.
+
+The recipient's side (reducing its input tax on the notice, Art. 64(2)) is the purchases' ([PURCHASING.md](PURCHASING.md)).
+
+### Domestic reverse charge
+
+A supply of gold and other precious metals and stones (Cabinet Decision 127/2024), electronic devices, hydrocarbons
+(Decree-Law Art. 48(3)) or metal scrap (Cabinet Decision 153/2025, from 14 January 2026) to a registered buyer who buys
+to resell or to use in production is reverse charged: the supplier "shall not report such Tax in his Tax Return" (CD
+127/2024 and 153/2025 Art. 2(1)(a); FTA VATP034, VATP047). An `AE` line is therefore in no box; the return shows its net
+as information (`reverse_charge_sales`, check `domestic_reverse_charge_sales`) and the FTA Audit File lists it as `RC`
+with no VAT. The finding D3 of the FTA pack is closed with that ([fta/requirements.md](fta/requirements.md#findings)).
+
+It applies only when, **before the date of supply**, the buyer gave its written declarations that it is registered and
+buys for those purposes, and the supplier verified the registration with the FTA's TRN verification tool (Art. 2(3));
+otherwise the supply is standard rated and reported in box 1 (Art. 2(4); VATP047). The customer records:
+
+- `rc_declarations`: each declaration's goods (`RC_GOODS`), the day it was received, until when it holds; the signed
+  copy is a file linked to the customer;
+- `trn_verified_on`: the day the TRN was last verified (the result kept in Files).
+
+Metal scrap is declared for **each supply** (VATP047): the invoice records the day its declarations were received
+(`rc_declared_on`); a customer declaration naming metal scrap is refused (`per_supply`). Issuing an `AE` line whose
+goods no declaration dated on or before the date of supply covers, or without a verification by then, is refused
+(`422 lines.N.tax_category: rc_conditions_unmet`, `customer.trn_verified_on: required`), unless the company chose to
+be warned instead (*Settings → Tax*, `rc_declarations: warn`): the return then flags it
+(`domestic_reverse_charge_conditions`). The issued invoice keeps the buyer's declarations as they were when it was
+issued. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
+Decree-Law Art. 78(1)(j)); all of them are in the customers export and the backup.
+
+### Exports
+
+Goods are zero rated as a direct export when they leave the UAE (or enter a customs suspension) within 90 days of the
+date of supply and the exporter keeps a customs declaration with commercial evidence (an air, sea or land waybill or
+manifest), a shipping certificate with official evidence (UAE customs' exit or clearance certificate, or the
+destination's certified entry), or the customs declaration of the suspension; an indirect export needs the same, with
+the overseas customer's arrangement (Executive Regulation Art. 30(1)-(5), as amended by Cabinet Decision 100/2024). The
+FTA may extend the 90 days on a written application (30(7)); goods not exported in time are taxed as a supply in the
+UAE (30(9)). Goods moved into a designated zone are no export (30(3)). Services follow Art. 31 and are not checked.
+
+An issued invoice of zero-rated goods to a buyer abroad, or flagged as an export, has its **export evidence**
+(`PUT /invoices/:id/export-evidence`): direct or indirect, the day the goods left, the customs declaration, the
+transport document, the official evidence, a suspension, the FTA's extension (`extension_until`) and a note; the
+documents are files linked to the invoice. It changes no figure, so it is recorded after issue, also in a filed period,
+and kept in the record's history. Its deadline is the date of supply plus 90 days (supplied on 10 January 2027: by 10
+April), or the extension. Evidence counts when it is complete and the goods left by the deadline: goods that left later
+are taxed all the same (30(9)). The bell reminds from day 60 (and more urgently from day 80) while evidence is missing;
+the return flags exports past their deadline (`export_evidence_missing`) until such evidence is recorded or a debit note
+charges the VAT (*Charge 5%* on the invoice drafts one). The same evidence decides the **excise** deduction of exported
+excise goods ([EXCISE.md](EXCISE.md)). The export's customs declaration, Incoterms rule and the goods' origin can also be
+printed in the e-invoice ([E-INVOICING.md](E-INVOICING.md)).
+
+### Designated zones
+
+Goods supplied within or between designated zones are outside the scope while they stay under customs control and are
+not released or consumed; services in a zone are taxed as in the State; goods consumed in a zone are taxed (Decree-Law
+Art. 51; Executive Regulation Art. 51; FTA guide VATGDZ1). The company (its profile) and a customer record the zone they
+are established in (`designated_zone`), named as the FTA's published list names it (Cabinet Decision 59/2017 as
+amended): the app cannot keep the Cabinet's list current, so the user names the zone and the field stays empty for
+the mainland and for free zones that are not designated zones.
+
+The invoice editor suggests a line's category with the reason, and the user keeps the last word: goods between two
+zones out of scope (`O`; 5% if consumed in the zone); goods from the mainland into a zone 5% (no export); goods from a
+zone to the mainland 5%, or out of scope when the customer imports them (the importer of record decides); services 5%;
+goods abroad zero rated as an export. A supply by or to a party in a zone is a free-zone e-invoice: issuing sets
+transaction flag 1 with its beneficiary (MoF e-invoicing guidelines §10.4, scenario 1). The return flags goods sold at
+5% between two zones (`dz_goods_standard_rated`). Purchases from zone suppliers are entered with their treatment as
+before.
+
+### Profit margin scheme records
+
+The scheme's VAT is on the margin, the selling price less the purchase price, which includes the costs of buying the
+goods whose input tax was not recoverable (Executive Regulation Art. 29(4)-(5), as amended by Cabinet Decision
+149/2026). A margin-scheme line links the purchases its goods were bought with (`margin_sources`): the goods bought for
+the scheme (`margin_goods`) and the costs of buying them with no input tax recovered; issuing sets the purchase price
+from them (a car bought for 40,000 with a 1,000 fee from an agent who is not registered: 41,000; sold for 52,500, VAT
+547.62). A cost whose VAT was recovered is refused (`lines.N.margin_sources: input_tax_recovered`), a link without the
+goods' purchase too (`no_purchase`), and one purchase backs one sale (`already_sold`; free again once the sale's goods
+come back with a credit note). Lines without links keep the price typed.
+
+The **stock book** Art. 29(6)(a) asks for is the register `margin`: every good bought for the scheme with its cost and
+its sale, or on hand, and the sales typed without a link. For goods bought from a person who is not registered, the
+purchase invoice Art. 29(6)(b) has the buyer issue (its name, address and TRN, the seller's name and address, the date,
+the goods, the consideration and the seller's signature) is printed from the purchase
+(`GET /expenses/:id/margin-purchase-invoice`).
+
+### Tax-free tags
+
+A retailer in the Tax Refunds for Tourists Scheme (the setting above) records the tourist's **tax-free tag** on the
+sale (`tax_free_tag`, on invoices and at the point of sale). A tagged sale needs at least AED 250 of standard-rated
+goods excluding VAT (Cabinet Decision 41/2018; FTA): `422 tax_free_tag: below_minimum`; a catalogue item marked
+*outside the scheme* (`tourist_refund_excluded`, a motor vehicle for example) does not count; a company not in the scheme
+cannot tag (`not_in_scheme`). Box 2 takes the refunds as EmaraTax shows them (above); the register `tax_free` lists the
+tagged sales and their VAT to reconcile with the operator's statement. The refunds the operator is reimbursed are a
+bank line categorised as a VAT payment, as before.
+
+### Registers
+
+*Tax → VAT registers* (`GET /reports/vat-registers/:kind?from&to&format`) lists for the dates: `bad_debts` (write-offs
+and recoveries, with the VAT relieved and due again), `exports` (goods exports supplied, their deadline, evidence and
+status), `margin` (the stock book up to the end date) and `tax_free` (tagged sales); as CSV, XLSX or PDF with `format`.
+It needs the tax area and a view of sales and purchases.
+
 ## Partial exemption
 
 A company that also makes exempt supplies (residential rent, sales of residential buildings, bare land, local

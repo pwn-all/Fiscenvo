@@ -28,6 +28,8 @@ export type Supplier = {
 	verification?: VerificationState;
 	/** The day it issues tax invoices as e-invoices; absent: its first e-invoice received tells, else 1 July 2027. */
 	einvoicing_since?: string | null;
+	/** Reverse charge declarations the company gave this supplier (docs/TAX-FILING.md "Domestic reverse charge"). */
+	rc_declarations_given?: import('./types.ts').RcDeclaration[];
 	updated_at?: string;
 };
 

@@ -52,6 +52,7 @@
 			tracking: s.tracking ?? 'none',
 			components: s.components ?? [],
 			weight: s.weight ?? '',
+			tourist_refund_excluded: !!s.tourist_refund_excluded,
 			custom_fields: { ...s.custom_fields }
 		};
 	};
@@ -168,6 +169,7 @@
 			tracking: goods && d.track_stock ? (d.tracking ?? 'none') : 'none',
 			components: goods && !kitExcise ? (d.components ?? []).map((c) => ({ item_id: c.item_id, quantity: c.quantity.trim() })) : [],
 			weight: goods ? (opt(d.weight) ?? null) : null,
+			tourist_refund_excluded: goods && !!d.tourist_refund_excluded,
 			supplier: preferred(),
 			excise:
 				goods && isExcise && showExcise
@@ -229,6 +231,10 @@
 	</div>
 
 	{#if d.item_type !== 'S'}
+		<label class="check">
+			<input type="checkbox" bind:checked={d.tourist_refund_excluded} />
+			<span class="stack tiny"><span>{t('tf.excluded')}</span><span class="hint">{t('tf.excluded_hint')}</span></span>
+		</label>
 		<fieldset class="stack tight">
 			<label class="check">
 				<input type="checkbox" bind:checked={d.track_stock} />

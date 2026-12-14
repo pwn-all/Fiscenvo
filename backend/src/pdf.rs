@@ -38,6 +38,9 @@ const RULE: Rgb = (228, 228, 231);
 const SHADE: Rgb = (244, 244, 245);
 const RED: Rgb = (220, 38, 38);
 
+/// The label of what an invoice wrote off as a bad debt.
+const WRITTEN_OFF: (&str, &str) = ("Written off (bad debt)", "مشطوبة (ديون معدومة)");
+
 /// Everything one document needs, already decrypted (serialised only to fingerprint it, `portal.rs`).
 #[derive(Clone, serde::Serialize)]
 pub struct Doc {
@@ -570,8 +573,16 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             false,
         ));
     }
-    if d.kind == "invoice" && t.paid > Decimal::ZERO {
-        sums.push((bi("Paid", "المدفوع"), grouped(t.paid), false));
+    // Written off as a bad debt (docs/TAX-FILING.md "Bad debt relief"): what is neither paid nor still due. A deemed
+    // supply asks for nothing at all.
+    let written = if i.deemed() { Decimal::ZERO } else { (t.tax_inclusive - t.paid - t.due).max(Decimal::ZERO) };
+    if d.kind == "invoice" && (t.paid > Decimal::ZERO || written > Decimal::ZERO) {
+        if t.paid > Decimal::ZERO {
+            sums.push((bi("Paid", "المدفوع"), grouped(t.paid), false));
+        }
+        if written > Decimal::ZERO {
+            sums.push((bi(WRITTEN_OFF.0, WRITTEN_OFF.1), grouped(written), false));
+        }
         sums.push((bi("Balance due", "الرصيد المستحق"), format!("{} {}", i.currency, grouped(t.due)), true));
     }
     if y + sums.len() as f32 * 16.0 + 8.0 > BOTTOM {

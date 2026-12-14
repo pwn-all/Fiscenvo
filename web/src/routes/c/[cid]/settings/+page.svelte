@@ -144,7 +144,8 @@
 				reminders: tax.reminders,
 				ct_first_period_start: tax.ct_first_period_start || null,
 				ct_first_period_end: tax.ct_first_period_end || null,
-				tourist_refund_scheme: !!tax.tourist_refund_scheme
+				tourist_refund_scheme: !!tax.tourist_refund_scheme,
+				rc_declarations: tax.rc_declarations ?? 'refuse'
 			});
 			toast(t('ts.saved'));
 		} catch (err) {
@@ -340,6 +341,14 @@
 								<input type="checkbox" bind:checked={tax.tourist_refund_scheme} aria-describedby="ts-tourist-hint" />
 								<span class="stack tight">{t('ts.tourist_refunds')}<span class="hint" id="ts-tourist-hint">{t('ts.tourist_refunds_hint')}</span></span>
 							</label>
+							<Field
+								id="ts-rc"
+								label={t('rcd.policy')}
+								bind:value={() => tax!.rc_declarations ?? 'refuse', (v) => (tax!.rc_declarations = v)}
+								options={[{ value: 'refuse', label: t('rcd.policy.refuse') }, { value: 'warn', label: t('rcd.policy.warn') }]}
+								hint={t('rcd.policy_hint')}
+								error={taxErrs.rc_declarations}
+							/>
 							{#if app.me?.features && !app.me.features.email}<p class="small muted">{t('ts.no_email')}</p>{/if}
 						</fieldset>
 						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}

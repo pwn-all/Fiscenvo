@@ -70,6 +70,10 @@ pub struct SupplierData {
     /// e-invoices converted here tells, else 1 July 2027 (docs/TAX-FILING.md "Evidence of input tax").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub einvoicing_since: Option<String>,
+    /// The written declarations the company gave this supplier for the domestic reverse charge (Decree-Law Art.
+    /// 78(1)(j): records of such supplies "including any declarations provided"); metal scrap one per purchase.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rc_declarations_given: Vec<crate::customers::RcDeclaration>,
 }
 
 /// An office of a supplier, and the copy a purchase keeps of the address it was dealt with
@@ -192,6 +196,7 @@ impl SupplierData {
             e.decimal("expected_annual_aed", x, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
         }
         e.opt("einvoicing_since", &self.einvoicing_since, |d| v::parse_date(d).is_some(), "invalid_date");
+        crate::customers::RcDeclaration::validate(&self.rc_declarations_given, &mut e, "rc_declarations_given.", true);
         e.finish()
     }
 

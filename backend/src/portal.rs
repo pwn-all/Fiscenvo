@@ -69,7 +69,8 @@ pub fn public_routes() -> Router<AppState> {
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Entry {
     pub date: String,
-    /// "invoice", "credit_note", "payment" (received) or "refund" (credit paid back).
+    /// "invoice", "credit_note", "payment" (received), "refund" (credit paid back) or "write_off" (a bad debt the
+    /// company no longer asks for, docs/TAX-FILING.md "Bad debt relief").
     pub kind: &'static str,
     pub number: String,
     pub currency: String,
@@ -96,6 +97,11 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
         out.push(if cn { entry(&i.issue_date, "credit_note", -total) } else { entry(&i.issue_date, "invoice", total) });
         for p in s.doc.payments.iter().filter(|p| p.applied_with.is_none()) {
             out.push(if cn { entry(&p.date, "refund", p.amount) } else { entry(&p.date, "payment", -p.amount) });
+        }
+        // Written off: no longer asked for; what a later payment recovers is owed again (and paid, above).
+        for e in s.doc.bad_debts().events {
+            let amount = if e.written_off { -e.amount } else { e.amount };
+            out.push(entry(&e.date.to_string(), "write_off", amount));
         }
     }
     // By date; on the same day invoices, then credit notes, then the money that settles them.
@@ -772,6 +778,23 @@ mod tests {
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
         }
+    }
+
+    /// A bad debt written off is no longer asked for; what is paid after it still shows as a payment.
+    #[test]
+    fn a_bad_debt_written_off_leaves_the_balance() {
+        let mut inv = doc("invoice", "INV-9", "2026-01-10", "100", vec![("2026-08-01", "52.50", false)]);
+        inv.doc.write_offs.push(crate::invoices::WriteOff {
+            date: "2026-07-20".into(),
+            amount: "105".parse().unwrap(),
+            account: "6950".into(),
+            ..Default::default()
+        });
+        let lines = statement(&[&inv]);
+        let got: Vec<(&str, String)> = lines.iter().map(|e| (e.kind, e.amount.to_string())).collect();
+        let want = [("invoice", "105.00"), ("write_off", "-105"), ("payment", "-52.50"), ("write_off", "52.50")];
+        assert_eq!(got, want.map(|(k, a)| (k, a.to_string())));
+        assert!(lines.iter().map(|e| e.amount).sum::<Decimal>().is_zero(), "the customer owes nothing");
     }
 
     #[test]

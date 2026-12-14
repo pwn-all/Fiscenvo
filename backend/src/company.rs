@@ -397,6 +397,10 @@ pub struct CompanyProfile {
     /// first 10 digits of its own Corporate Tax TRN (MoF Mandatory Fields v1.1 §2; Guidelines §13.2).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub vat_group: bool,
+    /// The VAT designated zone its establishment is in (Decree-Law Art. 51; Cabinet Decision 59/2017 as amended), as
+    /// the FTA's list names it; `None`: the mainland (docs/TAX-FILING.md "Designated zones").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub designated_zone: Option<String>,
 }
 
 impl Default for CompanyProfile {
@@ -432,6 +436,7 @@ impl Default for CompanyProfile {
             tax_agent_name: None,
             taan: None,
             vat_group: false,
+            designated_zone: None,
         }
     }
 }
@@ -496,7 +501,7 @@ impl CompanyProfile {
             let from = self.ct_trn.as_deref().or(self.trn.as_deref().filter(|_| !self.vat_group));
             self.tin = from.and_then(|t| t.get(..10)).map(str::to_string);
         }
-        for name in [&mut self.tax_agency_name, &mut self.tax_agent_name] {
+        for name in [&mut self.tax_agency_name, &mut self.tax_agent_name, &mut self.designated_zone] {
             *name = name.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         }
         self.legal_id_type = self.legal_id_type.to_ascii_uppercase();
@@ -566,6 +571,7 @@ impl CompanyProfile {
         e.opt(&format!("{p}brand_color"), &self.brand_color, v::is_hex_color, "invalid");
         e.opt_text(&format!("{p}tax_agency_name"), &self.tax_agency_name, 100);
         e.opt_text(&format!("{p}tax_agent_name"), &self.tax_agent_name, 100);
+        e.opt_text(&format!("{p}designated_zone"), &self.designated_zone, 100);
         // FTA approval numbers, String[20] in the FAF.
         let number = |s: &str| s.len() <= 20 && s.bytes().all(|b| b.is_ascii_alphanumeric());
         e.opt(&format!("{p}tan"), &self.tan, number, "invalid");

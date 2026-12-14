@@ -264,6 +264,7 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
         reminders: false,
         ct_first: first,
         tourist_refunds: false,
+        rc_declarations: String::new(),
         holidays: Holidays::default(),
     };
     if first.is_some_and(|(_, end)| end > DECIDED_ON) {

@@ -87,6 +87,7 @@ pub mod transfer_pricing;
 pub mod trash;
 pub mod validate;
 pub mod verification;
+pub mod vat_records;
 pub mod version;
 pub mod voice;
 pub mod web;
@@ -343,6 +344,7 @@ pub fn app(state: AppState) -> Router {
         .merge(access::routes())
         .merge(customers::routes())
         .merge(invoices::routes())
+        .merge(vat_records::routes())
         .merge(expenses::routes())
         .merge(cash_purchases::routes())
         .merge(filings::routes())

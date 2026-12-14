@@ -71,6 +71,8 @@ export const RC_GOODS_TYPES = [
 	'DL8.48.8.2',
 	'DL8.48.8.3'
 ] as const;
+/** The Incoterms 2020 rules (BTAE-22). */
+export const INCOTERMS = ['EXW', 'FCA', 'CPT', 'CIP', 'DAP', 'DPU', 'DDP', 'FAS', 'FOB', 'CFR', 'CIF'] as const;
 export const CREDIT_REASONS = ['DL8.61.1.A', 'DL8.61.1.B', 'DL8.61.1.C', 'DL8.61.1.D', 'DL8.61.1.E', 'VD'] as const;
 export type CreditReason = (typeof CREDIT_REASONS)[number];
 /** Art. 61(1) cases that raise the tax on a supply: a debit note (an additional tax invoice, Art. 62(1)). */
@@ -159,6 +161,8 @@ export type CompanyProfile = {
 	taan?: string;
 	/** A member of a VAT Tax Group: the TRN is the group's, the TIN the company's own (its Corporate Tax TRN's). */
 	vat_group?: boolean;
+	/** The VAT designated zone its establishment is in, as the FTA's list names it; unset: the mainland. */
+	designated_zone?: string;
 };
 
 export type Company = {
@@ -211,7 +215,16 @@ export type Customer = {
 	payment_terms?: PaymentTerms | null;
 	/** A member of our VAT Tax Group: its invoices are excluded from e-invoicing until 31 December 2028. */
 	same_vat_group?: boolean;
+	/** Its written declarations for the domestic reverse charge (not metal scrap: declared on each invoice). */
+	rc_declarations?: RcDeclaration[];
+	/** When its TRN was last checked with the FTA's TRN verification tool. */
+	trn_verified_on?: string;
+	trn_verification_file_id?: string;
+	/** The VAT designated zone it is established in, as the FTA's list names it. */
+	designated_zone?: string;
 };
+/** A written declaration for the domestic reverse charge: the goods it covers, when received, until when. */
+export type RcDeclaration = { goods_types: string[]; received_on: string; valid_until?: string; file_id?: string };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
 /** Payment terms of a customer or a supplier: due `days` after the document's date, or after the end of its month. */
 export type PaymentTerms = { days: number; end_of_month: boolean };
@@ -251,6 +264,10 @@ export type Line = {
 	lots?: LotLine[];
 	/** The item's custom fields printed on the issued invoice (PINT AE item attributes); set by the server. */
 	attributes?: { name: string; name_ar?: string; value: string }[];
+	/** Country of origin of the goods (IBT-159), for an export's e-invoice. */
+	origin_country?: string;
+	/** Profit margin scheme: the purchase of the goods and the costs of buying them (their cost is the purchase price). */
+	margin_sources?: string[];
 };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
@@ -378,6 +395,28 @@ export type InvoiceInput = {
 	beneficiary?: { name?: string; id: string };
 	/** Why the transaction is excluded from e-invoicing (MD 243/2025 Art. 4(1)); set on issue when found. */
 	einvoice_excluded?: EinvoiceExclusion | null;
+	/** Metal scrap under the reverse charge: when the buyer's declarations for this supply were received. */
+	rc_declared_on?: string;
+	/** An export's customs declaration (BTAE-21) and Incoterms rule (BTAE-22). */
+	customs_declaration?: string;
+	incoterms?: string;
+	/** A tourist's tax-free tag (Tax Refunds for Tourists Scheme). */
+	tax_free_tag?: string;
+};
+/** A bad debt written off (Decree-Law Art. 64): the claim's date, the amount (VAT included) and the notice. */
+export type WriteOff = { id: string; date: string; amount: string; reason?: string | null; notified_on: string; notice_file_id?: string };
+/** An export's evidence (Executive Regulation Art. 30), recorded after issue. */
+export type ExportEvidence = {
+	kind: 'direct' | 'indirect';
+	exported_on?: string;
+	customs_declaration?: string;
+	transport_document?: string;
+	official_evidence?: string;
+	suspension?: boolean;
+	extension_until?: string;
+	files?: string[];
+	note?: string;
+	excise_deducted?: boolean;
 };
 
 /** Excluded Transactions (MD 243/2025 Art. 4(1) as replaced by MD 197/2026). */
@@ -401,7 +440,7 @@ export type Invoice = InvoiceInput & {
 	fx_source?: { provider: string; date: string };
 	id: string;
 	status: 'draft' | 'issued';
-	payment_status: 'unpaid' | 'partial' | 'paid';
+	payment_status: 'unpaid' | 'partial' | 'paid' | 'written_off';
 	number: string | null;
 	uuid: string | null;
 	type_code: string | null;
@@ -428,13 +467,20 @@ export type Invoice = InvoiceInput & {
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;
+	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
+	write_offs?: WriteOff[];
+	relief_from?: string | null;
+	bad_debts?: { id: string; date: string; written_off: boolean; aed: string; vat: string }[];
+	/** A goods export: its evidence, and the day it must have left by. */
+	export_evidence?: ExportEvidence | null;
+	export_deadline?: string | null;
 };
 
 export type InvoiceSummary = {
 	id: string;
 	kind: InvoiceKind;
 	status: 'draft' | 'issued';
-	payment_status: 'unpaid' | 'partial' | 'paid';
+	payment_status: 'unpaid' | 'partial' | 'paid' | 'written_off';
 	number: string | null;
 	issue_date: string;
 	due_date?: string;
@@ -707,6 +753,8 @@ export type TaxSettings = {
 	ct_first_period_end?: string | null;
 	/** In the Tax Refunds for Tourists Scheme: box 2 of the VAT return takes the refunds. */
 	tourist_refund_scheme?: boolean;
+	/** A domestic reverse-charge line without the buyer's declarations or a verified TRN: refused, or only flagged. */
+	rc_declarations?: 'refuse' | 'warn';
 };
 /** An official holiday of the Federal Government as this company's deadlines see it (`/tax-settings/holidays`). */
 export type PublicHoliday = { day: string; name: string; holiday: boolean; own: boolean; confirmed: boolean; source: string };
@@ -841,6 +889,8 @@ export type Filing = {
 		/** Bills whose input VAT changed after their tax point on a day of the period (in boxes 9 and 10's adjustment
 		 * columns), and the input VAT the cash limit took from the period's purchases. */
 		input_vat?: { box9: string; box10: string; changes: (InputVatChange & { expense_id: string })[]; cash_blocked_vat: string };
+		/** Bad-debt relief in the adjustment column of boxes 1a–1g (negative VAT), added by the server. */
+		bad_debt_relief?: Partial<Record<VatBoxId, string>>;
 		/** Box 6 shows customs' figure: the imports recorded here, and box 7 proposed as the difference. */
 		recorded_6?: BoxFigure;
 		box7_proposed?: BoxFigure;

@@ -75,7 +75,10 @@
 		// manual part only: the partial exemption and capital assets adjustments are added by the server.
 		const washUp = next.vat?.recovery?.adjustment;
 		const unpaid = next.vat?.input_vat;
-		const auto = (box: string) => (box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10));
+		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
+		const relief = next.vat?.bad_debt_relief ?? {};
+		const auto = (box: string) =>
+			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box];
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
 			const v = auto(b.box) ? '0.00' : b.adjustment;
@@ -361,6 +364,9 @@
 													{@render adjInput(id, t('fw.col_adjustment'))}
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_plus', { amount: money(washUp) })}</span>{/if}
 													{#if billsAdj(id)}<span class="hint block">{t('ivat.box_plus', { amount: money(billsAdj(id)) })}</span>{/if}
+													{#if f.vat?.bad_debt_relief?.[id]}<span class="hint block">{t('bd.box_plus', { amount: money(f.vat.bad_debt_relief[id]) })}</span>{/if}
+												{:else if f.vat?.bad_debt_relief?.[id]}
+													{money(b.adjustment)}<span class="hint block">{t('bd.box_includes', { amount: money(f.vat.bad_debt_relief[id]) })}</span>
 												{:else if (id === '9' && washUp) || billsAdj(id)}
 													{money(b.adjustment)}
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_includes', { amount: money(washUp) })}</span>{/if}
@@ -466,7 +472,7 @@
 							<li class="stack tight check-row">
 								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.code === 'input_tax_supplier_unverified' && f.unverified_input_tax}<span class="small muted">{t('vf.return_at_risk', { amount: money(f.unverified_input_tax) })}</span>{/if}
-								{#if c.refs.length && !c.code.startsWith('ct_')}
+								{#if c.refs.length && !c.code.startsWith('ct_') && c.code !== 'domestic_reverse_charge_sales'}
 									<span class="row refs">
 										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 									</span>

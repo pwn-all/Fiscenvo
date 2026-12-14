@@ -49,7 +49,7 @@ The law needs some decisions the software cannot make. Fiscenvo asks for them in
 
 | Question | Where | Why |
 | -------- | ----- | --- |
-| Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Off: exports are listed in the return checks, not deducted. |
+| Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Invoices issued from 14 December 2026 on are decided one by one by their own export evidence (below); the switch decides only for invoices issued before, so filed returns keep their figures. Off: those exports are listed in the return checks, not deducted. |
 | Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a natural loss; destruction needs FTA approval (Executive Regulation Art. 12). A stock count difference in a zone is recorded as `lost`: record an excused shortage as a `destroyed` adjustment before approving the count. |
 | Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
 | How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
@@ -117,7 +117,7 @@ of the EX200 return.
 | Destroyed with approval, notified or natural shortage | Adjustment, event `destroyed` | None | – |
 | Transfer between zones | Transfer zone → zone | Suspended (Law Art. 14) | – |
 | Export from a zone | Invoice from the zone to a customer outside the UAE | Suspended | – |
-| Export of duty-paid goods | Invoice from a duty-paid location to a customer outside the UAE (proof of export on) | Deductible (Law Art. 16(1)(a)) | 7 |
+| Export of duty-paid goods | Invoice from a duty-paid location to a customer outside the UAE, with its own complete export evidence (invoices issued before 14 December 2026: proof of export on) | Deductible (Law Art. 16(1)(a)), on the invoice's date | 7 |
 | Duty-paid goods used to make other excise goods | Adjustment, event `input`, at a duty-paid location | Deductible (Law Art. 16(1)(b)) | 7 |
 | Duty-paid goods brought into a zone | Transfer duty-paid location → zone, on the received date | Deductible (EX202A "Enter DZ") | 7 |
 | Purchase of duty-paid goods from a registered supplier | Receipt with no excise event | Nothing more; excise is in the price | – |
@@ -127,6 +127,11 @@ of the EX200 return.
 Notes:
 
 - A customer outside the UAE makes an invoice an export; no customer is a UAE sale.
+- An export's evidence is the VAT one ([TAX-FILING.md](TAX-FILING.md#exports)), recorded on the invoice after issue.
+  It counts for excise when it is complete while the excise period of the invoice's date and the books on that day are
+  open (`export_evidence.excise_deducted`): two identical exports, one with its evidence, deduct only that one.
+  Evidence completed after that period was filed deducts nothing there: claim it in box 7 of a later return. Removing
+  the evidence of a deduction already in a filed period is refused (`409 period_locked`).
 - A deduction equals the tax previously paid (Executive Regulation Art. 16). Fiscenvo computes it at the
   rate and price of the deduction date. **Limit:** when the rate or price changed between payment and
   deduction, correct box 7 on the return: the entered amount may be negative, as long as box 7 stays at

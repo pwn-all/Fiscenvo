@@ -221,6 +221,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "adjusting_entries_only",
     "tourist_refund_scheme",
     "einvoicing_enc",
+    "rc_declarations",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";

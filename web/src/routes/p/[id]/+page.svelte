@@ -54,6 +54,7 @@
 	function badge(d: PortalDoc): [string, string] {
 		if (d.kind === 'credit_note') return [Number(d.due) > 0 ? 'info' : '', t(Number(d.due) > 0 ? 'portal.credit_left' : 'portal.settled')];
 		if (d.overdue) return ['danger', t('portal.overdue')];
+		if (d.status === 'written_off') return ['', t('pay.written_off')]; // a bad debt no longer asked for
 		return d.status === 'paid' ? ['ok', t('portal.paid')] : d.status === 'partial' ? ['warn', t('portal.partial')] : ['', t('portal.unpaid')];
 	}
 

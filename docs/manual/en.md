@@ -1123,7 +1123,8 @@ credit note takes its invoice's emirate. The emirate is fixed when the invoice i
 
 You can enter adjustments while the return is **Open** or **In review**:
 
-- boxes 1a to 1g: negative amounts only (for example bad debt relief);
+- boxes 1a to 1g: negative amounts only (for example a real estate adjustment); bad debts you write off on their
+  invoices are added by Fiscenvo (6.9), and the box shows what it includes;
 - boxes 9 and 10: any sign. Fiscenvo adds what unpaid bills and cash payments change on top of yours (5.8), and
   shows it under the box.
 
@@ -1183,7 +1184,12 @@ Fiscenvo checks the period's data and lists what it finds:
 | Issued invoices not yet sent as e-invoices | Send them to your ASP (from 1 January 2027). |
 | Foreign-currency documents without an exchange rate | Add the rate. |
 | Expenses pending approval in the period | Approve or reject them. |
-| Domestic reverse-charge supplies made | Check with your adviser how to report them. |
+| Domestic reverse-charge supplies made | Nothing: they go in no box, the buyer accounts for the VAT (6.10). |
+| Reverse-charge supplies without the buyer's declarations | They are standard rated: charge 5% with a debit note, or record the evidence if you have it (6.10). |
+| Invoices unpaid more than six months after their supply | You can write them off and claim their VAT back (6.9). |
+| Payments received on invoices written off | Nothing: their VAT is due again and already in box 1 (6.9). |
+| Exports not shown to have left within 90 days | Record the export evidence, or charge 5% with a debit note (6.11). |
+| Goods sold at 5% between designated zones | Check the category: such goods are outside the scope while under customs control (6.12). |
 | Shared-cost VAT, but the percentage cannot be worked out | Choose what the period's purchases are used for (6.8). Nothing is recovered until the yearly correction. |
 | Imports under customs suspension or in a designated zone | Record the release when the goods enter the UAE (5.7). |
 | Income booked by manual journals | Each journal crediting an income account in the period is listed: a standard-rated sale needs a tax invoice. |
@@ -1324,6 +1330,65 @@ books it on the same day. The rules and sources are in TAX-FILING.md, "Partial e
 scheme".
 
 ---
+
+### 6.9 Bad debts
+
+When a customer does not pay, you can write the invoice off as a bad debt and take its VAT back (Federal Decree-Law
+No. 8 of 2017, Art. 64). Open the issued invoice; the **Bad debt** card shows from when this is possible: more than six
+months after the date of supply, and only once the return of that supply's period is filed.
+
+1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
+   makes a notice in English and Arabic with the invoice number and date and the amount written off, keeps it in
+   **Files** with the invoice and emails it through your mail server.
+2. **Write off.** Choose **2. Write off and claim the VAT**, give the date (also the date of the claim), the amount
+   (all that is owed, or part of it), the day you told the customer (on or before the write-off) and a reason. What a
+   credit note of the invoice credits cannot be written off: its VAT was already reduced; apply the credit note to the
+   invoice first.
+
+The VAT share of the amount goes into the adjustment column of the invoice's emirate box (1a to 1g) of the return for
+that date, and your books move the amount out of receivables into **6950 Bad debts**. The customer no longer sees it
+as owed, and no reminders go out. If the customer pays later, record the payment as usual: what the payment brings back
+beyond any part still open makes its VAT due again in that period. **Cancel write-off** takes a mistake back while its
+period is open. *Tax → VAT registers → Bad debts* lists every write-off and recovery.
+
+### 6.10 Domestic reverse charge
+
+Precious metals and stones, electronic devices, hydrocarbons and metal scrap sold to a registered buyer who resells
+them or uses them in production are reverse charged: you show no VAT, report them in no box, and the buyer accounts for
+the VAT. This only applies when, before the date of supply, the buyer gave you its written declarations and you checked
+its TRN with the FTA's TRN verification tool. On the customer, under **VAT rules**, record **Tax registration number
+verified on** and the **Reverse charge declarations received** (the goods, the date, until when); attach the signed
+copies to the customer in Files. Metal scrap is declared for each supply: the invoice asks for the date its declarations
+were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax → Reverse
+charge sales without declarations** is set to flag them in the VAT return. Record the declarations you give your own
+suppliers on the supplier.
+
+### 6.11 Exports
+
+A zero-rated export of goods must leave the UAE within 90 days of the supply, and you keep the proof: the customs
+declaration with the waybill or manifest, a shipping certificate with official evidence of exit, or the customs
+declaration of a customs suspension. On the issued export invoice, the **Export evidence** card shows the deadline;
+**Add evidence** records the date the goods left and the documents (attach the files to the invoice), and an extension
+the FTA allowed; goods that left after the deadline are taxed all the same. The bell reminds you from day 60. Past the
+deadline without evidence, the VAT return flags the export:
+it is taxed at 5% (**Charge 5%** drafts a debit note). For excise goods the same evidence makes the export's excise
+deductible. In the invoice editor, an export can also carry its customs declaration, its Incoterms rule and each good's
+country of origin for the e-invoice.
+
+### 6.12 Designated zones, margin scheme records and tax-free tags
+
+- **Designated zones.** If your establishment is in a VAT designated zone, name it under **Settings → Company → Tax**;
+  name a customer's under **VAT rules**. The invoice editor then suggests each line's category with the reason (goods
+  between zones outside the scope, goods into a zone at 5%, services at 5%), which you can apply or ignore, and the
+  e-invoice is marked as a free-zone transaction.
+- **Profit margin scheme.** On a margin-scheme line, **Bought with** links the purchase of the goods and the costs of
+  buying them whose VAT you did not recover; issuing sets the purchase price from them. *Tax → VAT registers → Margin
+  scheme stock book* lists every good bought and sold or on hand. For goods bought from someone not registered, open the
+  purchase and choose **Purchase invoice (margin scheme)** to print the invoice the seller signs.
+- **Tax-free tags.** A retailer in the Tax Refunds for Tourists Scheme enters the tourist's **Tax-free tag** on the
+  invoice (more options) or at the point of sale (when paying). A tagged sale needs at least AED 250 of goods excluding
+  VAT; items marked **Outside the Tax Refunds for Tourists Scheme** do not count. *Tax → VAT registers → Tax-free sales*
+  lists them for the operator's statement.
 
 ## 7. Corporate Tax
 

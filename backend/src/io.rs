@@ -190,11 +190,23 @@ async fn export_csv(
                         "region",
                         "country",
                         "postal_code",
+                        "designated_zone",
+                        "trn_verified_on",
+                        "rc_declarations",
                     ],
                     &extra,
                 ),
                 rows.into_iter().map(|c| {
                     let d = c.data;
+                    // Reverse-charge declarations as `goods types received[..until]`, one after the other.
+                    let declarations: Vec<String> = d
+                        .rc_declarations
+                        .iter()
+                        .map(|r| {
+                            let until = r.valid_until.as_deref().map(|u| format!("..{u}")).unwrap_or_default();
+                            format!("{} {}{until}", r.goods_types.join("+"), r.received_on)
+                        })
+                        .collect();
                     let a = d.address;
                     let more = cells(&extra, &d.custom_fields);
                     [
@@ -211,6 +223,9 @@ async fn export_csv(
                             json!(a.region),
                             json!(a.country),
                             json!(a.postal_code),
+                            json!(d.designated_zone),
+                            json!(d.trn_verified_on),
+                            json!(declarations.join("; ")),
                         ],
                         more,
                     ]
@@ -1079,6 +1094,25 @@ async fn import_backup(
                 r => r?,
             }
             restored_payments(&doc, status == "issued", &filed)?;
+            // Bad debts written off (`vat_records`): only on issued invoices, each within what was open and booked to
+            // the bad-debts account's ten codes (`ledger::role_code`).
+            let fair = |w: &invoices::WriteOff| {
+                w.amount > rust_decimal::Decimal::ZERO
+                    && w.amount.scale() <= 2
+                    && v::parse_date(&w.date).is_some()
+                    && w.account.parse::<u32>().is_ok_and(|c| {
+                        let role: u32 = crate::ledger::acct::BAD_DEBTS.parse().unwrap_or_default();
+                        (role..role + 10).contains(&c)
+                    })
+            };
+            if !doc.write_offs.is_empty()
+                && (status != "issued"
+                    || kind != "invoice"
+                    || !doc.write_offs.iter().all(fair)
+                    || !doc.bad_debts().consistent)
+            {
+                return Err(AppError::field("write_offs", "invalid"));
+            }
             if status == "issued" {
                 let n = number.clone().ok_or_else(|| AppError::field("number", "required"))?;
                 if doc.uuid.is_none() || doc.customer.is_none() || doc.seller.is_none() {

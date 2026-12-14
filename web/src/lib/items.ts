@@ -35,6 +35,8 @@ export type ItemData = {
 	components?: Component[];
 	/** Kilograms per unit (landed costs by weight). */
 	weight?: string | null;
+	/** Outside the Tax Refunds for Tourists Scheme: a tax-free tag does not count it. */
+	tourist_refund_excluded?: boolean;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };

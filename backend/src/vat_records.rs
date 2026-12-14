@@ -1,0 +1,1020 @@
+//! Records the VAT law asks a supplier to keep beside its tax invoices, and their registers (docs/TAX-FILING.md):
+//! bad debts written off with the notice to the customer (Decree-Law Art. 64), evidence of exports (Executive
+//! Regulation Art. 30), the profit margin scheme's stock book and purchase invoices (Art. 29(6)) and tax-free tags of
+//! the Tax Refunds for Tourists Scheme.
+
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::Date;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, Stored, WriteOff};
+use crate::validate::{self as v, Errors, Input};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/invoices/{id}/write-offs", post(write_off))
+        .route("/api/companies/{cid}/invoices/{id}/write-offs/{wid}", delete(cancel_write_off))
+        .route("/api/companies/{cid}/invoices/{id}/bad-debt-notice", post(notice))
+        .route("/api/companies/{cid}/invoices/{id}/export-evidence", put(export_evidence))
+        .route("/api/companies/{cid}/expenses/{id}/margin-purchase-invoice", get(margin_purchase_invoice))
+        .route("/api/companies/{cid}/reports/vat-registers/{kind}", get(register))
+}
+
+// ---------------------------------------------------------------------------
+// Bad debts (Decree-Law Art. 64(1); FTA public clarification VATP024)
+// ---------------------------------------------------------------------------
+
+/// An invoice whose unpaid part can be written off: an issued sale of ours that asks for payment. A disclosed agent's
+/// invoice is the principal's debt, an advance invoice is credited instead, a deemed supply is owed by nobody.
+pub(crate) fn writable(s: &Stored) -> AppResult<()> {
+    let i = &s.doc.input;
+    if !s.issued() || s.kind != "invoice" || i.agent() || i.deposit || s.doc.deemed {
+        return Err(AppError::conflict(
+            "not_writable",
+            "Only an issued invoice of our own sale, not an advance or a deemed supply, can be written off",
+        ));
+    }
+    Ok(())
+}
+
+/// The day after which a supply's unpaid consideration may be written off for VAT: six months after its date of
+/// supply (Art. 64(1)(c), "more than 6 months"; supplied on 15 January, the relief starts on 16 July).
+pub fn relief_from(s: &Stored) -> Option<Date> {
+    crate::sales::add_months(crate::filings::tax_date(s)?, 6)
+}
+
+/// What the customer still owes of the consideration (Art. 64(3)): the balance due, less the credit of this invoice's
+/// own credit notes not applied to it. Their VAT already reduced the output tax (Art. 61), so writing that part off
+/// would relieve the same VAT twice.
+async fn open_consideration(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Decimal> {
+    let fx = s.doc.fx();
+    let credited: Decimal = invoices::load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|c| c.issued() && c.kind == "credit_note")
+        .filter(|c| c.doc.input.credit_note.as_ref().and_then(|r| r.original_invoice_id) == Some(s.id))
+        .map(|c| {
+            let applied: Decimal =
+                c.doc.payments.iter().filter(|p| p.applied_with == Some(s.id)).map(|p| p.amount).sum();
+            // A note in another currency, at its own rate (one in the invoice's currency has the invoice's rate).
+            round2((c.doc.totals().tax_inclusive - applied) * c.doc.fx() / fx)
+        })
+        .sum();
+    Ok((s.doc.totals().due - credited).max(Decimal::ZERO))
+}
+
+/// The amount `asked` (default: all that is still owed, `open`): more than nothing and at most what is due
+/// (`out_of_range`), and not what the invoice's own credit notes hold (`credited`: apply them first).
+fn amount_check(e: &mut Errors, asked: Option<Decimal>, due: Decimal, open: Decimal) -> Decimal {
+    let amount = asked.unwrap_or(open);
+    if due <= Decimal::ZERO || asked.is_some_and(|a| a <= Decimal::ZERO || a > due) {
+        e.add("amount", "out_of_range");
+    } else if amount <= Decimal::ZERO || amount > open {
+        e.add("amount", "credited");
+    } else {
+        e.decimal("amount", amount, Decimal::ZERO, open, 2);
+    }
+    amount
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WriteOffIn {
+    date: String,
+    /// Defaults to everything still owed.
+    amount: Option<Decimal>,
+    reason: Option<String>,
+    notified_on: String,
+    notice_file_id: Option<Uuid>,
+}
+
+/// Writes off what the customer still owes, or part of it, as a bad debt and claims the VAT on it back
+/// (docs/TAX-FILING.md "Bad debt relief"). Refused unless every condition of Art. 64(1) holds on its date: the VAT
+/// was charged and reported in a filed return (VATP024: "accounted for VAT to the FTA via its tax returns"), more
+/// than six months have passed since the date of supply, and the customer was told the amount on or before it.
+async fn write_off(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<WriteOffIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    writable(&s)?;
+    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let mut e = Errors::default();
+    let amount = amount_check(&mut e, req.amount, due, open);
+    let date = v::parse_date(&req.date);
+    let notified = v::parse_date(&req.notified_on);
+    match date {
+        None => e.add("date", "invalid_date"),
+        Some(d) if relief_from(&s).is_none_or(|from| d <= from) => e.add("date", "too_early"),
+        // The opening balance of a document brought over holds everything up to the cut-over (as for its payments).
+        Some(d) if s.imported.is_some_and(|c| d <= c) => e.add("date", "before_cutover"),
+        Some(_) => {}
+    }
+    match (notified, date) {
+        (None, _) => e.add("notified_on", if req.notified_on.is_empty() { "required" } else { "invalid_date" }),
+        (Some(n), Some(d)) if n > d || crate::filings::tax_date(&s).is_some_and(|t| n < t) => {
+            e.add("notified_on", "out_of_range")
+        }
+        _ => {}
+    }
+    e.opt_text("reason", &req.reason, 500);
+    e.finish()?;
+    let amount = round2(amount);
+    let date = date.expect("validated");
+    if let Some(f) = req.notice_file_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM files WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
+        )
+        .bind(f)
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+        if !exists {
+            return Err(AppError::field("notice_file_id", "invalid"));
+        }
+    }
+    ensure_reported(&st, &ctx, &s).await?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+    let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
+    let wid = Uuid::now_v7();
+    s.doc.write_offs.push(WriteOff {
+        id: wid,
+        date: date.to_string(),
+        amount,
+        reason: req.reason,
+        notified_on: req.notified_on,
+        notice_file_id: req.notice_file_id,
+        account,
+    });
+    let stale = crate::payments::retire_stale_link(&mut s);
+    invoices::save(&st, &ctx, &mut s).await?;
+    crate::payments::switch_off(&st, &ctx, stale).await;
+    ctx.audit(&st.db, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+/// `409 vat_not_reported` unless the return of the supply's period is filed: the relief adjusts output tax "paid for
+/// any previous Tax Period" (Art. 64(1)). A document brought over at a cut-over was reported in the previous app's
+/// returns (docs/MIGRATION.md).
+async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    if s.imported.is_some() {
+        return Ok(());
+    }
+    let not_reported =
+        || AppError::conflict("vat_not_reported", "The VAT return of this invoice's period is not filed yet");
+    let supplied = crate::filings::tax_date(s).ok_or_else(not_reported)?;
+    // By the dates of the return filed: the tax calendar may have changed since (monthly to quarterly).
+    let filed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start <= $2 \
+         AND $2 <= period_end AND status IN ('filed', 'submitted'))",
+    )
+    .bind(ctx.id)
+    .bind(supplied)
+    .fetch_one(&st.db)
+    .await?;
+    if filed { Ok(()) } else { Err(not_reported()) }
+}
+
+/// Takes a write-off back (entered by mistake): its own date and the dates of the payments that recovered it must be
+/// in open periods, as their entries and VAT go with it.
+async fn cancel_write_off(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, wid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    let w = s.doc.write_offs.iter().find(|w| w.id == wid).ok_or_else(AppError::not_found)?;
+    let from = v::parse_date(&w.date).unwrap_or(Date::MIN);
+    let dates = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).filter(|d| *d >= from).chain([from]);
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates.collect::<Vec<_>>()).await?;
+    s.doc.write_offs.retain(|w| w.id != wid);
+    let stale = crate::payments::retire_stale_link(&mut s);
+    invoices::save(&st, &ctx, &mut s).await?;
+    crate::payments::switch_off(&st, &ctx, stale).await;
+    ctx.audit(&st.db, "invoice.write_off_cancelled", json!({ "invoice_id": id, "write_off_id": wid })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NoticeIn {
+    /// Defaults to everything still owed.
+    amount: Option<Decimal>,
+    /// Email it to the customer (`to`, else the customer's address) through the company's mail server.
+    email: bool,
+    to: Vec<String>,
+}
+
+/// The notice to the customer of the amount written off (Art. 64(1)(d)), in English and Arabic with what VATP024
+/// asks for (the tax invoice's number and date, the consideration written off). Kept in Files, linked to the invoice
+/// and the customer, and emailed when asked; returns the file and the day it was given.
+async fn notice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<NoticeIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let s = invoices::load(&st, &ctx, id).await?;
+    writable(&s)?;
+    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let mut e = Errors::default();
+    let amount = amount_check(&mut e, req.amount, due, open);
+    if req.to.len() > 10 {
+        e.add("to", "too_long");
+    }
+    for (i, to) in req.to.iter().enumerate() {
+        if !v::is_email(to) {
+            e.add(format!("to.{i}"), "invalid_email");
+        }
+    }
+    e.finish()?;
+    let amount = round2(amount);
+    let today = invoices::today();
+    let pdf = notice_pdf(&s, amount, today).map_err(AppError::internal)?;
+    let number = s.number.clone().unwrap_or_default();
+    let name = format!("Bad debt notice {number}.pdf");
+    let customer = s.doc.customer.as_ref();
+    if req.email {
+        let to: Vec<String> = if req.to.is_empty() {
+            customer.and_then(|c| c.data.email.clone()).into_iter().collect()
+        } else {
+            req.to.clone()
+        };
+        if to.is_empty() {
+            return Err(AppError::field("to", "required"));
+        }
+        st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
+        let mailer = crate::smtp::mailer(&st, &ctx).await?.ok_or_else(crate::sales::email_off)?;
+        let seller = s.doc.seller.as_ref().map(|p| p.display_name().to_string()).unwrap_or_default();
+        let message = crate::mail::Outgoing {
+            to,
+            cc: Vec::new(),
+            reply_to: s.doc.seller.as_ref().and_then(|p| p.email.clone()).or_else(|| Some(ctx.auth.email.clone())),
+            from_name: Some(seller.clone()),
+            subject: format!("Bad debt written off: invoice {number} / الديون المعدومة المشطوبة: الفاتورة {number}"),
+            body: format!(
+                "Please find attached our notice of the amount of invoice {number} written off as a bad debt.\n\n\
+                 يرجى الاطلاع على الإشعار المرفق بشأن مبلغ الفاتورة رقم {number} الذي تم شطبه باعتباره دينًا معدومًا.\n\n{seller}"
+            ),
+            attachments: vec![(name.clone(), "application/pdf".into(), pdf.clone())],
+        };
+        mailer.send_full(&message).await.map_err(|e| {
+            tracing::warn!("bad debt notice for invoice {id} not sent: {e}");
+            AppError::new(
+                axum::http::StatusCode::FAILED_DEPENDENCY,
+                "email_failed",
+                "The mail server refused the email",
+            )
+        })?;
+    }
+    let mut links = vec![crate::files::RecordLink { kind: "invoice".into(), id, label: number.clone() }];
+    if let Some(c) = customer {
+        links.push(crate::files::RecordLink { kind: "customer".into(), id: c.id, label: c.data.name.clone() });
+    }
+    let file = crate::files::store_generated(&st, &ctx, &name, &pdf, "application/pdf", links).await?;
+    ctx.audit(&st.db, "invoice.bad_debt_notice", json!({ "invoice_id": id, "file_id": file, "emailed": req.email }))
+        .await;
+    Ok(Json(json!({ "file_id": file, "notified_on": today.to_string(), "amount": amount, "emailed": req.email })))
+}
+
+/// The notice as a bilingual letter.
+fn notice_pdf(s: &Stored, amount: Decimal, today: Date) -> Result<Vec<u8>, String> {
+    use crate::pdf::bi;
+    let d = &s.doc;
+    let (seller, buyer) = (d.seller.as_deref(), d.customer.as_ref().map(|c| &c.data));
+    let trn = |t: Option<&str>| t.map(|t| format!(" · TRN {t}")).unwrap_or_default();
+    let t = d.totals();
+    let vat = t.tax_total + t.margin_vat;
+    let included = if t.tax_inclusive.is_zero() { Decimal::ZERO } else { round2(amount * vat / t.tax_inclusive) };
+    let cur = &d.input.currency;
+    let intro = vec![
+        format!(
+            "{}{} · {today}",
+            seller.map(|p| p.legal_name.as_str()).unwrap_or_default(),
+            trn(seller.and_then(|p| p.trn.as_deref()))
+        ),
+        format!(
+            "{}: {}{}",
+            bi("To", "إلى"),
+            buyer.map(|b| b.legal_name()).unwrap_or_default(),
+            trn(buyer.and_then(|b| b.trn.as_deref()))
+        ),
+        NOTICE_TEXT.0.to_string(),
+        NOTICE_TEXT.1.to_string(),
+    ];
+    let rows = vec![
+        (bi("Tax invoice number", "رقم الفاتورة الضريبية"), s.number.clone().unwrap_or_default()),
+        (bi("Date of the tax invoice", "تاريخ الفاتورة الضريبية"), d.input.issue_date.clone()),
+        (bi("Invoice total", "إجمالي الفاتورة"), format!("{cur} {}", t.tax_inclusive)),
+        (bi("Amount written off", "المبلغ المشطوب"), format!("{cur} {amount}")),
+        (
+            bi("VAT included in the amount written off", "ضريبة القيمة المضافة مشمولة في المبلغ المشطوب"),
+            format!("{cur} {included}"),
+        ),
+    ];
+    let outro = vec![String::new(), format!("{}: ____________________", bi("Authorised signatory", "المفوض بالتوقيع"))];
+    crate::pdf::letter(&bi("Notice of a bad debt written off", "إشعار بشطب دين معدوم"), &intro, &rows, &outro)
+}
+
+/// What the notice says, in English and Arabic.
+const NOTICE_TEXT: (&str, &str) = (
+    "We have written off in our accounts, as a bad debt, the consideration below for our supply under this tax invoice, and reduce our output tax by the VAT it includes (Article 64(1) of Federal Decree-Law No. 8 of 2017 on Value Added Tax). If you deducted that VAT as input tax, Article 64(2) requires you to reduce your recoverable input tax by the same amount. Paying the amount later makes the tax due again.",
+    "لقد قمنا في حساباتنا بشطب المبلغ المذكور أدناه، باعتباره دينًا معدومًا، مقابل التوريد الذي قمنا به بموجب هذه الفاتورة الضريبية، وقمنا بخصم ضريبة القيمة المضافة الواردة فيه من ضريبة المخرجات (المادة 64(1) من المرسوم القانوني الاتحادي رقم 8 لعام 2017 بشأن ضريبة القيمة المضافة). وإذا كنت قد خصمت ضريبة القيمة المضافة تلك كضريبة مدخلة، فإن المادة 64(2) تقتضي منك خصم المبلغ نفسه من ضريبة المدخلات القابلة للاسترداد. ويؤدي دفع المبلغ لاحقًا إلى استحقاق الضريبة مرة أخرى.",
+);
+
+// ---------------------------------------------------------------------------
+// Exports (Executive Regulation Art. 30, as amended by Cabinet Decision 100/2024)
+// ---------------------------------------------------------------------------
+
+/// Records an export's evidence after issue (docs/TAX-FILING.md "Exports"). Nothing the invoice reports changes with
+/// it, so a filed period does not hold it back; but an export's excise is deducted once its evidence is complete
+/// (`excise::export_date`), so that deduction's excise period and books must be open when it comes or goes.
+async fn export_evidence(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut req): Input<invoices::ExportEvidence>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load(&st, &ctx, id).await?;
+    if !invoices::goods_export(&s) {
+        return Err(AppError::conflict(
+            "not_export",
+            "Only an issued invoice exporting zero-rated goods has export evidence",
+        ));
+    }
+    let trimmed = |x: &mut Option<String>| *x = x.take().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    for x in [
+        &mut req.exported_on,
+        &mut req.customs_declaration,
+        &mut req.transport_document,
+        &mut req.official_evidence,
+        &mut req.extension_until,
+        &mut req.note,
+    ] {
+        trimmed(x);
+    }
+    req.files.sort();
+    req.files.dedup();
+    let mut e = Errors::default();
+    if !["direct", "indirect"].contains(&req.kind.as_str()) {
+        e.add("kind", "invalid");
+    }
+    for (field, value) in [("exported_on", &req.exported_on), ("extension_until", &req.extension_until)] {
+        e.opt(field, value, |d| v::parse_date(d).is_some(), "invalid_date");
+    }
+    let supplied = crate::filings::tax_date(&s);
+    if req.exported_on.as_deref().and_then(v::parse_date).zip(supplied).is_some_and(|(x, s)| x < s) {
+        e.add("exported_on", "out_of_range");
+    }
+    for (field, value) in [
+        ("customs_declaration", &req.customs_declaration),
+        ("transport_document", &req.transport_document),
+        ("official_evidence", &req.official_evidence),
+    ] {
+        e.opt_text(field, value, 100);
+    }
+    e.opt_text("note", &req.note, 1000);
+    if req.files.len() > 20 {
+        e.add("files", "too_long");
+    }
+    e.finish()?;
+    let known: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM files WHERE id = ANY($1) AND company_id = $2 AND deleted_at IS NULL")
+            .bind(&req.files)
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    if known != req.files.len() as i64 {
+        return Err(AppError::field("files", "invalid"));
+    }
+    // The excise deduction (on the invoice's date) follows the evidence while that date's excise period and books are
+    // open; after, a deduction already counted stays, and one completed late is claimed in a later return's box 7.
+    let deducted = s.doc.export_evidence.as_ref().is_some_and(|b| b.excise_deducted);
+    req.excise_deducted = req.complete();
+    if req.excise_deducted != deducted {
+        let items: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
+        let issued = v::parse_date(&s.doc.input.issue_date).unwrap_or_else(invoices::today);
+        let mut open = crate::excise::ensure_open(&st, &ctx, issued, &items).await;
+        if open.is_ok() && !items.is_empty() {
+            open = crate::filings::ensure_unlocked(&st.db, ctx.id, issued).await;
+        }
+        match open {
+            Ok(()) => {}
+            Err(e) if deducted => return Err(e),
+            Err(_) => req.excise_deducted = false,
+        }
+    }
+    s.doc.export_evidence = Some(req);
+    invoices::save(&st, &ctx, &mut s).await?;
+    ctx.audit(&st.db, "invoice.export_evidence_updated", json!({ "invoice_id": id })).await;
+    Ok(Json(s.to_json(None)))
+}
+
+/// Day 60 and day 80 of the 90 an export has to leave (docs/TAX-FILING.md "Exports"): the exports still without
+/// complete evidence on `today`, `(count, earliest deadline, past day 80)`, for the notices.
+pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, bool)> {
+    let charged = charged_exports(all.iter());
+    let due: Vec<(Date, bool)> = all
+        .iter()
+        .filter(|s| invoices::goods_export(s) && !charged.contains(&s.id) && !invoices::export_evidenced(s))
+        .filter_map(|s| {
+            let day = (today - crate::filings::tax_date(s)?).whole_days();
+            (day >= 60).then(|| (invoices::export_deadline(s), day >= 80))
+        })
+        .filter_map(|(deadline, late)| Some((deadline?, late)))
+        .collect();
+    let first = due.iter().map(|d| d.0).min()?;
+    Some((due.len(), first, due.iter().any(|d| d.1)))
+}
+
+/// Exports a debit note charges VAT on after all (Art. 30(9)): an issued debit note of standard-rated lines referring
+/// to them.
+pub(crate) fn charged_exports<'a>(all: impl Iterator<Item = &'a Stored>) -> Vec<Uuid> {
+    all.filter(|n| n.issued() && n.doc.input.lines.iter().any(|l| l.tax_category == "S"))
+        .filter_map(|n| n.doc.input.debit_note.as_ref()?.original_invoice_id)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Profit margin scheme (Executive Regulation Art. 29(5)-(6))
+// ---------------------------------------------------------------------------
+
+/// Sets the purchase price of each margin-scheme line linked to its purchases (`Line::margin_sources`): the cost of
+/// the goods bought for the scheme (`margin_goods`) and of the costs of buying them whose input tax was not recovered
+/// (Art. 29(5), as amended by Cabinet Decision 149/2026), per unit in the document's currency. A cost whose VAT was
+/// recovered is refused. Lines without links keep the price typed (documents before links existed).
+pub(crate) async fn margin_prices(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
+    // The purchases' costs become the sale's purchase price: a member who cannot see purchases cannot link them.
+    if s.doc.input.lines.iter().any(|l| !l.margin_sources.is_empty()) {
+        ctx.need(crate::access::Area::Purchases, false)?;
+    }
+    let fx = s.doc.fx();
+    let mut e = Errors::default();
+    for (i, l) in s.doc.input.lines.iter_mut().enumerate().filter(|(_, l)| !l.margin_sources.is_empty()) {
+        let field = format!("lines.{i}.margin_sources");
+        let (mut cost, mut goods) = (Decimal::ZERO, false);
+        for id in &l.margin_sources {
+            let Ok(x) = crate::expenses::load_one(st, ctx, *id).await else {
+                e.add(field.clone(), "invalid");
+                continue;
+            };
+            let d = &x.data;
+            if d.reversal.is_some() || d.credit_note || x.approval.is_some() {
+                e.add(field.clone(), "invalid");
+            } else if d.parts().iter().all(|p| p.treatment == "margin_goods") {
+                (cost, goods) = (cost + d.totals().net_aed, true);
+            } else if !d.claimable_vat_aed().is_zero() {
+                e.add(field.clone(), "input_tax_recovered");
+            } else {
+                cost += d.totals().total_aed;
+            }
+        }
+        if !goods {
+            e.add(field, "no_purchase");
+        } else if !l.quantity.is_zero() && !fx.is_zero() {
+            l.purchase_price = Some((cost / fx / l.quantity).round_dp(4));
+        }
+    }
+    e.finish()
+}
+
+/// In the issuing transaction: the linked purchases are locked, then none may back a sale already issued, unless that
+/// sale's goods came back with a credit note (two invoices issuing at once wait for each other here).
+pub(crate) async fn margin_unique(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    s: &Stored,
+) -> AppResult<()> {
+    let ids: Vec<Uuid> = s.doc.input.lines.iter().flat_map(|l| l.margin_sources.iter().copied()).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    crate::expenses::lock_rows(&mut *tx, ctx, &ids).await?;
+    let all = invoices::load_all(st, ctx).await?;
+    let returned: Vec<Uuid> = all
+        .iter()
+        .filter(|n| n.issued() && invoices::goods_move(&n.kind, &n.doc.input) && n.kind == "credit_note")
+        .filter_map(|n| n.doc.input.credit_note.as_ref()?.original_invoice_id)
+        .collect();
+    let sold = |id: &Uuid| {
+        all.iter().any(|o| {
+            o.issued()
+                && o.id != s.id
+                && o.kind == "invoice"
+                && !returned.contains(&o.id)
+                && o.doc.input.lines.iter().any(|l| l.margin_sources.contains(id))
+        })
+    };
+    let mut e = Errors::default();
+    for (i, l) in s.doc.input.lines.iter().enumerate() {
+        if l.margin_sources.iter().any(sold) {
+            e.add(format!("lines.{i}.margin_sources"), "already_sold");
+        }
+    }
+    e.finish()
+}
+
+/// The invoice the company issues itself for goods bought for the scheme from a person who is not registered
+/// (Art. 29(6)(b)): its name, address and TRN, the seller's name and address, the date, the goods, the consideration,
+/// and a line for the seller's signature.
+async fn margin_purchase_invoice(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    use crate::pdf::bi;
+    let e = crate::expenses::load_one(&st, &ctx, id).await?;
+    let d = &e.data;
+    if !d.parts().iter().all(|p| p.treatment == "margin_goods") || d.credit_note {
+        return Err(AppError::conflict("not_margin_goods", "Only goods bought for the profit margin scheme have one"));
+    }
+    if d.supplier_trn.is_some() {
+        return Err(AppError::conflict("registered_seller", "A registered seller issues its own invoice"));
+    }
+    let us = ctx.profile(&st.db).await?;
+    let goods: Vec<String> = d.parts().iter().map(|p| p.description.clone()).collect();
+    let rows = vec![
+        (bi("Buyer", "المشتري"), us.legal_name.clone()),
+        (bi("Buyer's address", "عنوان المشتري"), crate::pdf::address(&us.address)),
+        (bi("Buyer's tax registration number", "رقم التسجيل الضريبي للمشتري"), us.trn.clone().unwrap_or_default()),
+        (bi("Seller", "البائع"), d.supplier_name.clone()),
+        // shortcut: purchases keep no seller address; the line is filled in by hand until supplier profiles have one.
+        (bi("Seller's address", "عنوان البائع"), String::new()),
+        (bi("Date of purchase", "تاريخ الشراء"), d.date.clone()),
+        (bi("Goods", "البضائع"), goods.join("; ")),
+        (
+            bi("Amount payable for the goods", "المبلغ المستحق الدفع مقابل البضائع"),
+            format!("{} {}", d.currency, round2(d.net_amount + d.vat_amount)),
+        ),
+        (bi("Reference", "مرجع"), d.document_number.clone().unwrap_or_default()),
+    ];
+    let intro = vec![MARGIN_INVOICE_TEXT.0.to_string(), MARGIN_INVOICE_TEXT.1.to_string()];
+    let outro = vec![
+        String::new(),
+        format!("{}: ____________________", bi("Signature of the seller", "توقيع البائع")),
+        String::new(),
+        format!(
+            "{}: ____________________",
+            bi("Authorised signatory of the buyer", "المفوض بالتوقيع نيابة عن المشتري")
+        ),
+    ];
+    let title = bi("Purchase invoice, profit margin scheme", "فاتورة الشراء، نظام هامش الربح");
+    let pdf = crate::pdf::letter(&title, &intro, &rows, &outro).map_err(AppError::internal)?;
+    ctx.audit(&st.db, "expense.margin_invoice_printed", json!({ "expense_id": id })).await;
+    let name = format!("margin-purchase-{}.pdf", d.document_number.clone().unwrap_or_else(|| id.to_string()));
+    Ok(crate::io::download("application/pdf", name, pdf))
+}
+
+const MARGIN_INVOICE_TEXT: (&str, &str) = (
+    "Invoice issued by the buyer for goods bought from a person who is not registered for VAT, to be supplied under the profit margin scheme (Article 29(6)(b) of the Executive Regulation of Federal Decree-Law No. 8 of 2017).",
+    "فاتورة صادرة عن المشتري بشأن بضائع تم شراؤها من شخص غير مسجل في ضريبة القيمة المضافة، على أن يتم توريدها بموجب نظام هامش الربح (المادة 29(6)(ب) من اللائحة التنفيذية للمرسوم القانوني الاتحادي رقم 8 لعام 2017).",
+);
+
+// ---------------------------------------------------------------------------
+// Tax-free tags (Tax Refunds for Tourists Scheme, Cabinet Decision 41/2018)
+// ---------------------------------------------------------------------------
+
+/// The least a tagged sale may be, excluding VAT.
+pub const TAX_FREE_MINIMUM: Decimal = Decimal::from_parts(250, 0, 0, false, 0);
+
+/// A sale tagged tax free (`InvoiceInput::tax_free_tag`): only by a retailer in the scheme (its tax setting), for
+/// standard-rated goods worth at least AED 250 excluding VAT, catalogue items the company marked as outside the
+/// scheme left out (`items::ItemData::tourist_refund_excluded`).
+pub(crate) async fn tax_free_check(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+    if s.doc.input.tax_free_tag.is_none() {
+        return Ok(());
+    }
+    if !crate::filings::settings(&st.db, ctx.id).await?.is_some_and(|c| c.tourist_refunds) {
+        return Err(AppError::field("tax_free_tag", "not_in_scheme"));
+    }
+    let excluded: Vec<Uuid> = crate::items::load_items(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|i| i.data.tourist_refund_excluded)
+        .map(|i| i.id)
+        .collect();
+    if tax_free_value(&s.doc, &excluded) < TAX_FREE_MINIMUM {
+        return Err(AppError::field("tax_free_tag", "below_minimum"));
+    }
+    Ok(())
+}
+
+/// What a tag covers in AED: the net of standard-rated goods lines but `excluded` items.
+pub fn tax_free_value(doc: &invoices::InvoiceDoc, excluded: &[Uuid]) -> Decimal {
+    let t = doc.totals();
+    doc.input
+        .lines
+        .iter()
+        .zip(&t.lines)
+        .filter(|(l, _)| l.tax_category == "S" && l.item_type != "S")
+        .filter(|(l, _)| !l.item_id.is_some_and(|i| excluded.contains(&i)))
+        .map(|(_, lt)| lt.net_aed)
+        .sum()
+}
+
+// ---------------------------------------------------------------------------
+// Registers (Tax > VAT registers)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RegisterQuery {
+    from: Option<String>,
+    to: Option<String>,
+    /// `csv`, `xlsx` or `pdf`: a download; else JSON.
+    format: Option<String>,
+}
+
+/// Column keys and their English headers (downloads; the web translates the keys).
+const COLUMNS: &[(&str, &str)] = &[
+    ("date", "Date"),
+    ("event", "Entry"),
+    ("invoice", "Invoice"),
+    ("customer", "Customer"),
+    ("country", "Country"),
+    ("amount_aed", "Amount (AED)"),
+    ("vat_aed", "VAT (AED)"),
+    ("notified_on", "Customer notified"),
+    ("supplied", "Date of supply"),
+    ("value_aed", "Value (AED)"),
+    ("deadline", "Export by"),
+    ("exported_on", "Exported on"),
+    ("customs_declaration", "Customs declaration"),
+    ("transport_document", "Transport document"),
+    ("official_evidence", "Official evidence"),
+    ("status", "Status"),
+    ("bought", "Bought on"),
+    ("supplier", "Seller"),
+    ("goods", "Goods"),
+    ("cost_aed", "Purchase price (AED)"),
+    ("sold", "Sold on"),
+    ("price_aed", "Selling price (AED)"),
+    ("margin_vat_aed", "VAT on the margin (AED)"),
+    ("tag", "Tax-free tag"),
+    ("eligible_aed", "Goods tagged (AED)"),
+];
+
+/// A register of the records above for `[from, to]` (default: this year): `bad_debts` (write-offs and recoveries),
+/// `exports` (goods exports supplied in the dates and their evidence), `margin` (the stock book: every good bought for
+/// the scheme up to `to`, and its sale) or `tax_free` (tagged sales).
+async fn register(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind)): Path<(Uuid, String)>,
+    Query(q): Query<RegisterQuery>,
+) -> AppResult<Response> {
+    ctx.require(Role::Viewer)?;
+    let today = invoices::today();
+    let day = |field: &'static str, raw: &Option<String>, default: Date| match raw.as_deref() {
+        None | Some("") => Ok(default),
+        Some(x) => v::parse_date(x).ok_or_else(|| AppError::field(field, "invalid_date")),
+    };
+    let from = day("from", &q.from, today.replace_ordinal(1).expect("day 1"))?;
+    let to = day("to", &q.to, today)?;
+    let all = invoices::load_all(&st, &ctx).await?;
+    let within = |d: Option<Date>| d.is_some_and(|d| from <= d && d <= to);
+    let name = |s: &Stored| s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
+    let opt = |x: &Option<String>| x.clone().unwrap_or_default();
+    let (keys, rows): (&[&str], Vec<Vec<String>>) = match kind.as_str() {
+        "bad_debts" => {
+            let mut rows = Vec::new();
+            for s in all.iter().filter(|s| s.issued()) {
+                for e in s.doc.bad_debts().events.iter().filter(|e| within(Some(e.date))) {
+                    let w = s.doc.write_offs.iter().find(|w| w.id == e.id);
+                    rows.push(vec![
+                        e.date.to_string(),
+                        if e.written_off { "written_off" } else { "recovered" }.into(),
+                        opt(&s.number),
+                        name(s),
+                        e.aed.to_string(),
+                        e.vat.to_string(),
+                        w.map(|w| w.notified_on.clone()).unwrap_or_default(),
+                    ]);
+                }
+            }
+            rows.sort();
+            (&["date", "event", "invoice", "customer", "amount_aed", "vat_aed", "notified_on"], rows)
+        }
+        "exports" => {
+            let charged = charged_exports(all.iter());
+            let mut rows = Vec::new();
+            for s in all.iter().filter(|s| invoices::goods_export(s) && within(crate::filings::tax_date(s))) {
+                let ev = s.doc.export_evidence.clone().unwrap_or_default();
+                let status = if invoices::export_evidenced(s) {
+                    "evidenced"
+                } else if charged.contains(&s.id) {
+                    "charged"
+                } else if invoices::export_overdue(s, today, false) {
+                    "overdue"
+                } else {
+                    "open"
+                };
+                let value: Decimal = s.doc.totals().lines.iter().map(|l| l.net_aed).sum();
+                rows.push(vec![
+                    crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
+                    opt(&s.number),
+                    name(s),
+                    s.doc.customer.as_ref().map(|c| c.data.address.country.clone()).unwrap_or_default(),
+                    value.to_string(),
+                    invoices::export_deadline(s).map(|d| d.to_string()).unwrap_or_default(),
+                    opt(&ev.exported_on),
+                    ev.customs_declaration.clone().or(s.doc.input.customs_declaration.clone()).unwrap_or_default(),
+                    opt(&ev.transport_document),
+                    opt(&ev.official_evidence),
+                    status.into(),
+                ]);
+            }
+            rows.sort();
+            let keys: &[&str] = &[
+                "supplied",
+                "invoice",
+                "customer",
+                "country",
+                "value_aed",
+                "deadline",
+                "exported_on",
+                "customs_declaration",
+                "transport_document",
+                "official_evidence",
+                "status",
+            ];
+            (keys, rows)
+        }
+        "margin" => (
+            &["bought", "supplier", "goods", "cost_aed", "sold", "invoice", "price_aed", "margin_vat_aed", "status"],
+            margin_book(&st, &ctx, &all, to).await?,
+        ),
+        "tax_free" => {
+            let excluded: Vec<Uuid> = crate::items::load_items(&st, &ctx)
+                .await?
+                .into_iter()
+                .filter(|i| i.data.tourist_refund_excluded)
+                .map(|i| i.id)
+                .collect();
+            let mut rows: Vec<Vec<String>> = all
+                .iter()
+                .filter(|s| s.issued() && s.doc.input.tax_free_tag.is_some() && within(crate::filings::tax_date(s)))
+                .map(|s| {
+                    let value = tax_free_value(&s.doc, &excluded);
+                    vec![
+                        crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
+                        opt(&s.number),
+                        opt(&s.doc.input.tax_free_tag),
+                        value.to_string(),
+                        round2(value * Decimal::new(5, 2)).to_string(),
+                    ]
+                })
+                .collect();
+            rows.sort();
+            (&["date", "invoice", "tag", "eligible_aed", "vat_aed"], rows)
+        }
+        _ => return Err(AppError::not_found()),
+    };
+    let notes = vec![format!("{from} – {to}")];
+    if let Some(format) = q.format.as_deref().filter(|f| !f.is_empty()) {
+        let header = keys.iter().map(|k| COLUMNS.iter().find(|c| c.0 == *k).map_or(*k, |c| c.1).to_string()).collect();
+        let title = format!("VAT register: {kind}");
+        ctx.audit(&st.db, "report.exported", json!({ "report": format!("vat_register_{kind}"), "format": format }))
+            .await;
+        return crate::io::table(format, &format!("vat-register-{kind}-{from}-{to}"), &title, notes, header, rows)
+            .await;
+    }
+    Ok(Json(json!({ "kind": kind, "from": from.to_string(), "to": to.to_string(), "columns": keys, "rows": rows }))
+        .into_response())
+}
+
+/// The stock book (Art. 29(6)(a)): every purchase of goods for the scheme dated up to `to`, with its linked costs, and
+/// the sale it backs (or on hand); then margin-scheme sales typed without a link.
+async fn margin_book(st: &AppState, ctx: &CompanyCtx, all: &[Stored], to: Date) -> AppResult<Vec<Vec<String>>> {
+    let purchases = crate::expenses::load_range(st, ctx, None, Some(to)).await?;
+    let mut rows = Vec::new();
+    let sales: Vec<(&Stored, usize)> = all
+        .iter()
+        .filter(|s| s.issued() && s.kind == "invoice" && s.doc.input.margin())
+        .flat_map(|s| (0..s.doc.input.lines.len()).map(move |i| (s, i)))
+        .collect();
+    let line_vat = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.margin_vat_aed).unwrap_or_default();
+    let price = |s: &Stored, i: usize| s.doc.totals().lines.get(i).map(|t| t.net_aed).unwrap_or_default();
+    for p in purchases.iter().filter(|p| p.data.reversal.is_none() && !p.data.credit_note) {
+        if !p.data.parts().iter().all(|x| x.treatment == "margin_goods") {
+            continue;
+        }
+        let sale = sales.iter().find(|(s, i)| s.doc.input.lines[*i].margin_sources.contains(&p.id));
+        let costs: Decimal = sale
+            .map(|(s, i)| {
+                s.doc.input.lines[*i].margin_sources.iter().filter(|c| **c != p.id).copied().collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| purchases.iter().find(|x| x.id == *c))
+            .map(|x| x.data.totals().total_aed)
+            .sum();
+        let mut row = vec![
+            p.data.date.clone(),
+            p.data.supplier_name.clone(),
+            p.data.description.clone(),
+            (p.data.totals().net_aed + costs).to_string(),
+        ];
+        row.extend(match sale {
+            Some((s, i)) => vec![
+                crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
+                s.number.clone().unwrap_or_default(),
+                price(s, *i).to_string(),
+                line_vat(s, *i).to_string(),
+                "sold".into(),
+            ],
+            None => vec![String::new(), String::new(), String::new(), String::new(), "on_hand".into()],
+        });
+        rows.push(row);
+    }
+    for (s, i) in sales.iter().filter(|(s, i)| s.doc.input.lines[*i].margin_sources.is_empty()) {
+        let l = &s.doc.input.lines[*i];
+        let typed = round2(l.quantity * l.purchase_price.unwrap_or_default() * s.doc.fx());
+        rows.push(vec![
+            String::new(),
+            String::new(),
+            l.description.clone(),
+            typed.to_string(),
+            crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
+            s.number.clone().unwrap_or_default(),
+            price(s, *i).to_string(),
+            line_vat(s, *i).to_string(),
+            "typed".into(),
+        ]);
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+    use time::macros::date;
+    use uuid::Uuid;
+
+    use crate::invoices::{ExportEvidence, InvoiceDoc, Line, Payment, Stored, WriteOff};
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn sale(price: &str, category: &str, item_type: &str) -> Stored {
+        let mut doc = InvoiceDoc::default();
+        doc.input.issue_date = "2027-01-10".into();
+        doc.input.lines = vec![Line {
+            quantity: Decimal::ONE,
+            unit_price: d(price),
+            tax_category: category.into(),
+            item_type: item_type.into(),
+            ..Default::default()
+        }];
+        let now = time::OffsetDateTime::now_utc();
+        Stored {
+            id: Uuid::nil(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-1".into()),
+            doc,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn off(date: &str, amount: &str) -> WriteOff {
+        WriteOff {
+            id: Uuid::new_v4(),
+            date: date.into(),
+            amount: d(amount),
+            account: "6950".into(),
+            ..Default::default()
+        }
+    }
+
+    fn paid(date: &str, amount: &str) -> Payment {
+        Payment { id: Uuid::new_v4(), date: date.into(), amount: d(amount), method: "30".into(), ..Default::default() }
+    }
+
+    /// VATP024's example and its rounding: parts of the relief add up to the document's VAT, a recovery brings back
+    /// its share, a payment dated before a write-off it would have settled is inconsistent.
+    #[test]
+    fn bad_debt_relief_is_the_vat_of_what_is_written_off() {
+        let mut s = sale("100", "S", "S"); // 105.00, VAT 5.00
+        s.doc.write_offs = vec![off("2027-07-20", "52.50"), off("2027-07-25", "52.50")];
+        let vat: Vec<String> = s.doc.bad_debts().events.iter().map(|e| e.vat.to_string()).collect();
+        assert_eq!(vat, ["2.50", "2.50"]);
+        assert_eq!((s.doc.totals().due.to_string(), s.payment_status(&s.doc.totals())), ("0.00".into(), "written_off"));
+        // Collected later: 52.50 brings back 2.50, the rest the other 2.50, and nothing stays relieved.
+        s.doc.payments = vec![paid("2027-09-01", "52.50"), paid("2027-10-01", "52.50")];
+        let b = s.doc.bad_debts();
+        let back: Vec<(bool, String, String)> =
+            b.events.iter().map(|e| (e.written_off, e.aed.to_string(), e.vat.to_string())).collect();
+        assert_eq!(back[2..], [(false, "52.50".into(), "2.50".into()), (false, "52.50".into(), "2.50".into())]);
+        assert!(b.unrecovered.is_zero() && b.consistent);
+        assert_eq!(s.payment_status(&s.doc.totals()), "paid");
+
+        // 95.25 + 4.76 VAT written off in thirds: 1.59 + 1.58 + 1.59 = 4.76, never a cent more or less.
+        let mut odd = sale("95.25", "S", "S");
+        odd.doc.write_offs = vec![off("2027-08-01", "33.34"), off("2027-08-02", "33.33"), off("2027-08-03", "33.34")];
+        let parts: Vec<Decimal> = odd.doc.bad_debts().events.iter().map(|e| e.vat).collect();
+        assert_eq!(parts, [d("1.59"), d("1.58"), d("1.59")]);
+
+        // Half paid first, then the rest written off: relief on the rest only; a payment backdated before the
+        // write-off that would need what was written off makes it inconsistent.
+        let mut half = sale("10000", "S", "S");
+        half.doc.payments = vec![paid("2027-03-01", "5250")];
+        half.doc.write_offs = vec![off("2027-07-15", "5250")];
+        assert_eq!(half.doc.bad_debts().events[0].vat, d("250.00"));
+        half.doc.payments.push(paid("2027-07-01", "100"));
+        assert!(!half.doc.bad_debts().consistent);
+
+        // In dollars: AED at the document's rate, the VAT of it in AED.
+        let mut usd = sale("100", "S", "S");
+        (usd.doc.input.currency, usd.doc.input.exchange_rate) = ("USD".into(), Some(d("3.6725")));
+        usd.doc.write_offs = vec![off("2027-08-01", "105")];
+        let e = &usd.doc.bad_debts().events[0];
+        assert_eq!((e.aed, e.vat), (d("385.61"), d("18.36")));
+    }
+
+    /// Executive Regulation Art. 30(1), (7), (9): supplied on 10 January 2027, the goods leave by 10 April; flagged
+    /// from the 11th; an extension defers it; complete evidence or a debit note charging the VAT clears it.
+    #[test]
+    fn an_export_has_90_days() {
+        let mut s = sale("1000", "Z", "G");
+        s.doc.input.transaction_flags = "00000001".into();
+        assert!(crate::invoices::goods_export(&s));
+        assert_eq!(crate::invoices::export_deadline(&s), Some(date!(2027 - 04 - 10)));
+        assert!(!crate::invoices::export_overdue(&s, date!(2027 - 04 - 10), false));
+        assert!(crate::invoices::export_overdue(&s, date!(2027 - 04 - 11), false));
+        assert!(!crate::invoices::export_overdue(&s, date!(2027 - 04 - 11), true), "charged by a debit note");
+        s.doc.export_evidence =
+            Some(ExportEvidence { extension_until: Some("2027-05-31".into()), ..Default::default() });
+        assert!(!crate::invoices::export_overdue(&s, date!(2027 - 05 - 31), false));
+        assert!(crate::invoices::export_overdue(&s, date!(2027 - 06 - 01), false));
+        let pairs = [
+            (Some("101-1"), Some("AWB 1"), None, false),
+            (None, Some("Shipping certificate"), Some("Exit certificate"), false),
+            (Some("101-2"), None, None, true),
+        ];
+        for (customs, transport, official, suspension) in pairs {
+            let e = ExportEvidence {
+                exported_on: Some("2027-02-01".into()),
+                customs_declaration: customs.map(Into::into),
+                transport_document: transport.map(Into::into),
+                official_evidence: official.map(Into::into),
+                suspension,
+                ..Default::default()
+            };
+            assert!(e.complete(), "{e:?}");
+            s.doc.export_evidence = Some(e);
+            assert!(!crate::invoices::export_overdue(&s, date!(2027 - 06 - 01), false));
+        }
+        // Every document, but the goods left on the 91st day (the extension above lapsed): taxed all the same (30(9)).
+        let late = ExportEvidence {
+            exported_on: Some("2027-04-11".into()),
+            customs_declaration: Some("101-1".into()),
+            transport_document: Some("AWB 1".into()),
+            ..Default::default()
+        };
+        assert!(late.complete());
+        s.doc.export_evidence = Some(late);
+        assert!(!crate::invoices::export_evidenced(&s));
+        assert!(crate::invoices::export_overdue(&s, date!(2027 - 04 - 11), false));
+        s.doc.export_evidence.as_mut().unwrap().exported_on = Some("2027-04-10".into());
+        assert!(crate::invoices::export_evidenced(&s), "on the 90th day");
+        let half = ExportEvidence {
+            exported_on: Some("2027-02-01".into()),
+            customs_declaration: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(!half.complete(), "a customs declaration alone proves no exit");
+        assert!(!crate::invoices::goods_export(&sale("1000", "Z", "S")), "services: Art. 31");
+    }
+
+    /// Cabinet Decision 41/2018: a tag covers standard-rated goods, an excluded catalogue item left out.
+    #[test]
+    fn a_tax_free_tag_counts_goods_excluding_vat() {
+        let mut s = sale("250", "S", "G");
+        assert_eq!(super::tax_free_value(&s.doc, &[]), d("250.00"));
+        let item = Uuid::new_v4();
+        s.doc.input.lines[0].item_id = Some(item);
+        assert!(super::tax_free_value(&s.doc, &[item]).is_zero());
+        assert!(super::tax_free_value(&sale("1000", "S", "S").doc, &[]).is_zero(), "services are not tagged");
+    }
+}

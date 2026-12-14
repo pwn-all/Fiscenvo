@@ -50,6 +50,7 @@
 			{#if multi}<a class="btn" href="/c/{cid}/tax/group"><Icon name="building" size={18} />{t('tx.tax_group')}</a>{/if}
 			<a class="btn" href="/c/{cid}/reports/vat"><Icon name="chart" size={18} />{t('tx.vat_summary')}</a>
 			<a class="btn" href="/c/{cid}/reports/cash"><Icon name="chart" size={18} />{t('cash.title')}</a>
+			<a class="btn" href="/c/{cid}/reports/vat-registers"><Icon name="file" size={18} />{t('vreg.title')}</a>
 		</div>
 	</div>
 
