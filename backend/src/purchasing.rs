@@ -81,6 +81,8 @@ pub(crate) fn grouped(d: Decimal) -> String {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Supplier {
+    pub lead_time_days: Option<u16>,
+    pub safety_days: Option<u16>,
     pub name: String,
     pub trn: Option<String>,
     pub email: Option<String>,

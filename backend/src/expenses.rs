@@ -346,6 +346,10 @@ pub struct ExpenseData {
     pub service_end: Option<String>,
     /// A capital purchase: booked as a fixed asset and depreciated over `useful_life_months`.
     pub capitalize: bool,
+    pub class_id: Option<Uuid>,
+    pub asset_class: Option<crate::ledger::Class>,
+    pub capitalize_residual: bool,
+    pub lease_id: Option<Uuid>,
     pub useful_life_months: Option<u32>,
     /// When the money left (cash basis uses it): the transfer date, the day a cheque cleared or the
     /// day the credit card bill was settled. Defaults to `date`.
@@ -469,6 +473,10 @@ impl Default for ExpenseData {
             service_start: None,
             service_end: None,
             capitalize: false,
+            class_id: None,
+            asset_class: None,
+            capitalize_residual: false,
+            lease_id: None,
             useful_life_months: None,
             paid_at: None,
             payment_method: None,
@@ -1057,7 +1065,7 @@ impl ExpenseData {
         e.opt_text("permit_no", &self.permit_no, 20); // FAF String[20]
         if self.capitalize {
             match self.useful_life_months {
-                None => e.add("useful_life_months", "required"),
+                None if self.class_id.is_none() => e.add("useful_life_months", "required"),
                 Some(m) if !(1..=600).contains(&m) => e.add("useful_life_months", "out_of_range"),
                 _ => {}
             }
@@ -1678,6 +1686,7 @@ pub(crate) async fn insert_row(
     approval: Option<String>,
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
+    data.capitalize_residual = data.capitalize;
     data.reversal = None; // a new purchase is in the books until `reverse` takes it out
     if data.corrects.is_none() {
         data.supply_check = None; // recorded by `verification` only; a correction keeps the corrected one's (`corrected`)
@@ -1791,6 +1800,7 @@ pub async fn update(
     }
     let date = data.validate()?;
     crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+    data.capitalize_residual = data.capitalize && (!e.data.capitalize || e.data.capitalize_residual);
     let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     (data.reversal, data.corrects, data.corrects_version) = (None, e.data.corrects, e.data.corrects_version.clone());
     // Without the client's version, at least nothing written since this request read the expense is lost.
@@ -1824,10 +1834,6 @@ pub async fn update(
     // Neither the old nor the new version may post into a filed period.
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     ensure_open(&st, &ctx, &data, e.imported).await?;
-    // An asset an invoice sold stays an asset while that sale stands.
-    if e.data.capitalize && !data.capitalize {
-        crate::ledger::ensure_not_sold_id(&st, &ctx, id).await?;
-    }
     // A change that would need approval sends the expense (back) to the approvers; a rejected one is resubmitted.
     // Not one booked from an approved claim: out of the books, 2210 would no longer clear.
     // Nor one kept as posted: what approvers decide on did not change.
@@ -1860,6 +1866,10 @@ pub async fn update(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
+    if e.data.capitalize || data.capitalize {
+        let kept = data.capitalize && approval.is_none();
+        crate::ledger::check_purchase_asset(&mut tx, &ctx, id, kept.then_some(&next)).await?;
+    }
     tx.commit().await?;
     ctx.audit(&st.db, "expense.updated", json!({ "expense_id": id, "approval": approval })).await;
     crate::rules::emit(&st, ctx.id, "expense", id, "updated", &fields_changed, &[]).await;
@@ -2489,9 +2499,6 @@ pub async fn remove(
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
     ensure_no_payments(&e)?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
-    if e.data.capitalize {
-        crate::ledger::ensure_not_sold_id(&st, &ctx, id).await?;
-    }
     crate::trash::move_to_trash(&st, &ctx, "expense", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2632,7 +2639,6 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
     if e.data.capitalize {
         filings::ensure_unlocked_all(&st.db, ctx.id, crate::ledger::register_dates(st, ctx, e).await?).await?;
         crate::ledger::ensure_scheme_kept(st, ctx, e.id, None).await?;
-        crate::ledger::ensure_not_sold_id(st, ctx, e.id).await?;
     }
     Ok(())
 }
@@ -2665,6 +2671,9 @@ pub(crate) async fn reverse_tx(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
+    if e.data.capitalize {
+        crate::ledger::ensure_not_sold_id(tx, ctx, e.id).await?;
+    }
     Ok(reversed)
 }
 

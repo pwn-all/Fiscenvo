@@ -70,6 +70,8 @@
 	type MoreKey =
 		| 'service_start'
 		| 'service_end'
+		| 'class_id'
+		| 'lease_id'
 		| 'capitalize'
 		| 'useful_life_months'
 		| 'paid_at'
@@ -187,10 +189,20 @@
 		if (!recTouched && x.category === 'employee_benefits') x.recoverable_percent = e === 'none' ? '0' : '100';
 	});
 	// The chart's own expense accounts, for a cost booked elsewhere than its category's account.
+	// svelte-ignore state_referenced_locally
+	let classId = $state(expense?.class_id ?? '');
+	// svelte-ignore state_referenced_locally
+	let leaseId = $state(expense?.lease_id ?? '');
+	let classes = $state<{ id: string; name: string; useful_life_months: number; }[]>([]);
+	let leases = $state<{ id: string; name: string; exemption?: string; }[]>([]);
 	let accounts = $state<{ value: string; label: string }[]>([]);
 	onMount(() => {
-		get<{ accounts: { code: string; name: string; type: string }[] }>(`/api/companies/${cid}/ledger/settings`).then(
-			(s) => (accounts = s.accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} ${a.name}` }))),
+		get<typeof classes>(`/api/companies/${cid}/ledger/asset-classes`).then(r => classes = r, () => { });
+		get<{ framework?: string; accounts: { code: string; name: string; type: string; }[]; }>(`/api/companies/${cid}/ledger/settings`).then(
+			(s) => {
+				if (s.framework === 'ifrs') get<typeof leases>(`/api/companies/${cid}/ledger/leases`).then(r => leases = r.filter(l => !l.exemption), () => { });
+				accounts = s.accounts.filter(a => a.type === 'expense').map(a => ({ value: a.code, label: `${a.code} ${a.name}` }));
+			},
 			() => {} // the account choice is optional
 		);
 	});
@@ -453,6 +465,8 @@
 			notes: opt(x.notes),
 			service_start: more.period && !more.capitalize && !release ? more.service_start : undefined,
 			service_end: more.period && !more.capitalize && !release ? more.service_end : undefined,
+			class_id: more.capitalize && classId ? classId : undefined,
+			lease_id: !more.capitalize && !split && x.category === 'rent' && leaseId ? leaseId : undefined,
 			capitalize: more.capitalize && more.doc !== 'credit_note' && !release,
 			useful_life_months: more.capitalize && more.doc !== 'credit_note' && !release ? Number(more.useful_life_months) : undefined,
 			paid_at: more.bill ? undefined : more.paid_at || undefined,
@@ -725,6 +739,9 @@
 				</div>
 			{/if}
 		</div>
+		{#if !split && x.category==='rent' && leases.length && !more.capitalize}
+			<Field id="ex-lease" label={t('fa.lease')} bind:value={leaseId} disabled={frozen} options={[{value:'',label:t('common.none')},...leases.map(l=>({value:l.id,label:l.name}))]} error={errors.lease_id}/>
+		{/if}
 		{#if !split && x.category === 'employee_benefits'}<BenefitFields id="ex-benefit" bind:value={benefit} disabled={frozen} />{/if}
 		{#if x.category === 'supplier_advance'}<p class="small muted">{t('bill.advance_hint')}</p>{/if}
 		{#if showAttribution && x.attribution === 'residual'}<p class="small muted">{t('vr.preview_residual')}</p>
@@ -777,6 +794,9 @@
 			{#if more.doc !== 'credit_note' && !release}
 				<label class="check"><input type="checkbox" bind:checked={more.capitalize} disabled={frozen} /><span>{t('lg.exp.capitalize')}</span></label>
 				{#if more.capitalize}
+					{#if classes.length}
+					<Field id="ex-class" label={t('fa.class')} bind:value={classId} disabled={frozen} options={[{value:'',label:t('fa.default')}, ...classes.map(c=>({value:c.id,label:c.name}))]} oninput={()=>queueMicrotask(()=>{const c=classes.find(c=>c.id===classId);if(c)more.useful_life_months=String(c.useful_life_months)})} error={errors.class_id}/>
+					{/if}
 					<Field id="ex-life" disabled={frozen} label={t('lg.exp.useful_life')} bind:value={more.useful_life_months} inputmode="numeric" dir="ltr" error={errors.useful_life_months} />
 				{/if}
 				<span class="hint">{t('lg.exp.capitalize_hint')}</span>

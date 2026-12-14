@@ -31,7 +31,8 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310
 Pension contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air
 ticket provision, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340
-Air tickets, 6950 Bad debts, 7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are
+Air tickets, 6950 Bad debts, 7150 Interest expense, 1520 Right-of-use assets, 1592 Accumulated depreciation on rights of use,
+2630 Current and 2640 Non-current lease liabilities, 7160 Lease interest, 7210 Right-of-use depreciation and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are
 kept for a role: cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
 bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
 revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
@@ -160,7 +161,7 @@ A company with exempt supplies says what each purchase is used for ([TAX-FILING.
 | -------- | --------- |
 | Taxable supplies | 1300, recovered |
 | Exempt supplies | Part of the purchase's cost (its expense account, or the asset) |
-| Both (residual) | 1300 with the purchase; at the end of its VAT period the part the period's percentage does not recover moves to **7260 Input VAT not recovered** |
+| Both (residual) | 1300 with the purchase; at the end of its VAT period the part the period's percentage does not recover moves to **7260 Input VAT not recovered** except the share in new capital purchases (below) |
 
 The yearly correction (Executive Regulation Art. 55(9)-(10)) and the actual-use adjustment (Art. 55(11)) post the
 difference between 1300 and 7260 on the first day of the next tax year (the year's last day after deregistration),
@@ -211,12 +212,63 @@ payable and payment line's amount in the document's currency (`fcy`).
 
 The register holds manual assets (cost, acquisition date, residual value, useful life in months,
 the account they were paid from) and every expense marked **Capital purchase**, whose cost, date and
-life come from the expense. Straight-line monthly depreciation from the month of acquisition, dated
+life come from the expense. The default class uses 1500/1590/7200 and straight-line monthly depreciation from the month of acquisition, dated
 at month ends; the last month takes the rounding. A disposal stops depreciation (months ending after
 the disposal date are not depreciated) and books the gain (4100) or loss (7900). Depreciation is
 derived, not run: a change to an asset is refused when it would alter any of its entries, on either
 basis, dated in a closed period (`409 period_locked`); recording the disposal of an asset bought in a
 closed period is fine as long as the disposal and the depreciation it stops fall after it.
+
+### Asset classes and changes in value
+
+An admin creates a class for tangible or intangible assets. Use separate custom asset accounts for cost and
+accumulated depreciation and expense accounts for depreciation and impairment, or the defaults (impairment
+uses 7900). The register snapshots the class. Omitting `class_id` keeps the historical default class and rounding.
+Purchases select their class on the expense. Set `in_use_from` to the date available for use (IAS 16.55),
+and optionally record `tag`, `location` and `custodian`. A blank method inherits the class method.
+
+- `straight_line` spreads depreciable cost over useful life. `declining_balance` applies annual percentage
+  `rate` to opening book value in twelve instalments, with the remaining depreciable balance in the last month.
+- `units_of_production` uses `total_units` and month-end `production` counts. Unused capacity carries no charge.
+- Enter `production`, `impairments` and `partial_disposals` as separate lists of `{date, amount}` in increasing
+  date order. Month-end depreciation precedes same-day changes. Positive impairment debits expense and credits
+  accumulated impairment. Negative amounts reverse losses up to the carrying amount without impairment
+  (IAS 36.117). For a partial retirement without proceeds, enter the component's original cost. Its share of
+  accumulated charges is released and its net carrying amount expensed. Future depreciation uses the revised base.
+- The [IAS 16](https://www.ifrs.org/issued-standards/list-of-standards/ias-16-property-plant-and-equipment/)
+  paragraph 73 roll-forward reconciles opening net book value, additions, disposals, depreciation and impairment
+  to closing book value by class. Compare dedicated class accounts against the accrual trial balance, excluding
+  unrelated journals. With [corrections by adjusting entries only](#corrections-by-adjusting-entries) on, the class,
+  method, rate, units and date available for use stay as posted and the entries already in the three lists stay as
+  they are; tag, location and custodian stay editable, and the next production month, impairment or partial
+  retirement is added after the last one, like a first disposal.
+
+New capital purchases include the unrecovered residual input VAT in depreciable cost at the acquisition VAT
+period's percentage (IAS 16.16(a)). AED 100,000 plus AED 5,000 VAT at 40% recovery gives cost AED 103,000
+and AED 2,000 recoverable. This reclassifies the period expense on accrual books. Box 9, subsequent annual
+wash-ups and capital-assets-scheme adjustments keep their existing treatment. Older purchases keep 7260.
+
+### Leases
+
+Select full IFRS in Accounting settings to enable the register. MD 114/2023 Art. 4 allows IFRS for SMEs
+where revenue does not exceed AED 50 million. Choose the framework actually used. Switching away is blocked
+once leases exist. An accountant records `name`, first-of-month `start`, `term_months` (1–600 including
+reasonably certain options), fixed AED `payment` excluding VAT in arrears, `annual_rate` as a percentage,
+optional `incentive` deducted from the first payment and `options` notes. Annual payments require whole
+years. With `monthly: true`, the monthly rate is the annual rate divided by twelve. An elected `exemption`
+of `short_term` (up to 12 months) or `low_value` leaves rent expensed. Check eligibility before electing.
+
+Under [IFRS 16](https://www.ifrs.org/issued-standards/list-of-standards/ifrs-16-leases/) paragraphs 26,
+36 and 45, accrual books recognise the present value as a right of use and a liability. The schedule shows
+contractual maturities and splits principal due within twelve months from later amounts. Each month's entries
+include straight-line depreciation and interest (annual interest spread over the payment year). Link the
+landlord's single rent purchase with `lease_id` to debit the current liability while preserving invoice VAT.
+Actual bills drive settlement, so reconcile their net amounts to the schedule. Cash books expense rent when paid.
+Remeasure on a later payment-period boundary with replacement terms for the remaining term. Earlier months
+stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered
+by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in a closed
+period and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
+`adjusting_entries_only`).
 
 ### Selling a fixed asset
 
@@ -250,7 +302,7 @@ stays on its day and its reversal (`Asset returned`) is posted on the credit not
 there, skipping the months it was away (the rest of its life follows). A partial credit note only reduces the
 income. A debit note adds to the proceeds' income only. An asset an invoice sold cannot be reversed, deleted or
 un-capitalised while the sale stands (`409 sold_on_invoice`); an asset taken back once is not sold on an invoice
-again (shortcut: enter it anew). Under the capital assets scheme the sale sets the disposal treatment: taxable for
+again. Record a zero-proceeds write-off after the return (IAS 16.67). Invoice issue and register changes lock the purchase before its asset row. Under the capital assets scheme the sale sets the disposal treatment: taxable for
 a standard-rated or zero-rated line, exempt for an exempt one ([TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)),
 kept with the sale (`sale.disposal`). A return clears the register's treatment; the years the sale settled stay in
 its return and their reversal is reported on the credit note's date. Any invoice or credit note with an asset line
@@ -525,7 +577,12 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/postings?from&to&basis` | viewer | `Posting[]` (every derived posting) |
 | GET | `/fixed-assets` | viewer | the register: assets with `accumulated_depreciation`, `net_book_value`, `monthly_depreciation`, `schedule`; then the reversed manual assets (`reversal` set); a corrected copy has `corrects` |
 | POST | `/fixed-assets` | accountant | `{ name, acquired, cost, residual, useful_life_months, paid_from, disposed?, proceeds?, notes?, capital_scheme? }` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) only `name`, `residual`, `disposed`, `proceeds`, `notes`, `capital_scheme` apply. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, a first disposal (with its capital assets scheme treatment) and the scheme's changes of use |
+| GET, POST | `/asset-classes` | viewer, admin | List or create a class with `name`, `intangible`, `cost_account`, `accumulated_account`, `expense_account`, `impairment_account`, `useful_life_months` and method fields above |
+| GET | `/fixed-assets/roll-forward?from=&to=&format=` | viewer | Inclusive dates, JSON, CSV, XLSX or PDF |
+| GET, POST | `/leases` | viewer, accountant | List with plans or create with the terms above, full IFRS only |
+| POST | `/leases/:id/modify` | accountant | Replacement terms with effective `start`, returns revised plan |
+| DELETE | `/leases/:id` | accountant | `204`; `409 lease_in_use` (rent purchases linked), `period_locked`, `adjusting_entries_only` |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) the purchase controls class, cost, acquisition date and life. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, the tag, location and custodian, a first disposal (with its capital assets scheme treatment), the scheme's changes of use and new `production`, `impairments` and `partial_disposals` entries after those recorded |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction. `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked`, `sold_on_invoice` |
 
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
@@ -581,6 +638,5 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
 - An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation
   records itself go to the line's account.
-- Residual input VAT that is not recovered goes to one account (7260), not to the cost of each purchase, so a
-  capital asset bought partly for exempt supplies does not carry that VAT in its depreciated cost; capital assets
-  scheme adjustments go to 7260 as well, not to the asset.
+- Closing books mid-period freezes the asset VAT share. Any later difference goes to 7260 at period end.
+  Reopening the acquisition date releases the freeze.

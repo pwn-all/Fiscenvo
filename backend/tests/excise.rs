@@ -1037,3 +1037,113 @@ async fn content_minimum_price_and_the_audit_file() {
     assert!(file["content"].as_str().unwrap().contains(",DZ-100,01-09-2026,"));
     assert!(!file["summary"]["warnings"].as_array().unwrap().contains(&json!("zone_transfer_reference_missing")));
 }
+
+#[tokio::test]
+async fn deductions_consume_original_duty_across_sugar_change() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@falcon.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Beverages LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT",&format!("{base}/excise/settings"),Some(json!({"registered":true,"trn":"100234567800003","registered_from":"2025-12-01","activities":["importer"],"export_evidence":true}))).await;
+    let locations = ceo.ok("GET", &format!("{base}/stock/locations"), None).await;
+    let main = locations["locations"][0]["id"].as_str().unwrap();
+    let juice = item(
+        &mut ceo,
+        &base,
+        "Juice",
+        "J1",
+        json!({"category":"sweetened","retail_price":"3","volume_l":"0.33","sugar_g":"9"}),
+    )
+    .await;
+    for (date, q) in [("2025-12-31", "1000"), ("2026-01-01", "100")] {
+        movement(
+            &mut ceo,
+            &base,
+            &juice,
+            json!({"kind":"receipt","quantity":q,"date":date,"unit_cost":"1","excise":"import"}),
+        )
+        .await;
+    }
+    movement(&mut ceo, &base, &juice, json!({"kind":"receipt","quantity":"1","date":"2026-01-02","unit_cost":"1"}))
+        .await;
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let evidence =
+        ceo.ok("POST", &format!("{base}/files"), Some(json!({"filename":"declaration.png","file":PNG}))).await;
+    let mut receipt = json!({"kind":"receipt","quantity":"2","date":"2026-01-03","unit_cost":"1",
+        "supplier_excise_declaration":{"per_unit":"0.3333","file":uuid::Uuid::nil()}});
+    let url = format!("{base}/items/{juice}/movements");
+    assert_eq!(ceo.call("POST", &url, Some(receipt.clone())).await.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    receipt["supplier_excise_declaration"]["file"] = evidence["id"].clone();
+    movement(&mut ceo, &base, &juice, receipt).await;
+    let customer = |name: &str, country: &str| {
+        let mut c = json!({ "kind": "business", "name": name, "legal_name": name, "address": { "street": "Main St", "city": "City", "country": country } });
+        if country == "AE" {
+            c["trn"] = json!("100765432100003");
+            c["address"]["emirate"] = json!("AUH");
+        } else {
+            c["address"]["region"] = json!("NY");
+        }
+        c
+    };
+
+    let globex = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Globex Inc", "US"))).await;
+    let draft = |c: &Value, date: &str, item: &str, qty: &str, location: &str, export: bool| {
+        let mut body = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": date, "currency": "AED",
+                               "payment_means": "30", "transaction_flags": "00000000", "location_id": location,
+                               "lines": [{ "description": "Goods", "item_type": "G", "hs_code": "240220", "quantity": qty, "unit_code": "H87",
+                                           "unit_price": "30", "tax_category": if export { "Z" } else { "S" }, "item_id": item }] });
+        if export {
+            body["currency"] = json!("USD");
+            body["exchange_rate"] = json!("3.6725");
+            body["transaction_flags"] = json!("00000001");
+        }
+        body
+    };
+
+    let jan = format!("{base}/filings/excise/2026-01-01");
+    for (date, q, want) in [
+        ("2026-01-03", "400", "400"),
+        ("2026-01-04", "600", "1000"),
+        ("2026-01-05", "100", "1035.97"),
+        ("2026-01-06", "1", "1035.97"),
+        ("2026-01-07", "2", "1036.64"),
+    ] {
+        let doc = ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&globex, date, &juice, q, main, true))).await;
+        let url = format!("{base}/invoices/{}", doc["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{url}/issue"), None).await;
+        ceo.ok("PUT",&format!("{url}/export-evidence"),Some(json!({"kind":"direct","exported_on":date,"customs_declaration":"101-1","transport_document":"AWB 176-1"}))).await;
+        let f = ceo.ok("GET", &jan, None).await;
+        assert_eq!(boxed(&f, "7").1, d(want));
+        assert_eq!(
+            f["checks"].as_array().unwrap().iter().any(|c| c["code"] == "excise_deduction_evidence_missing"),
+            matches!(q, "1" | "2")
+        );
+    }
+    // Opening stock brought in with the duty paid on it and its evidence supports a deduction like a purchase.
+    let opening = json!({"kind":"opening","quantity":"1","date":"2026-01-08","unit_cost":"1",
+        "supplier_excise_declaration":{"per_unit":"1.5","file":evidence["id"]}});
+    movement(&mut ceo, &base, &juice, opening).await;
+    let doc =
+        ceo.ok("POST", &format!("{base}/invoices"), Some(draft(&globex, "2026-01-09", &juice, "1", main, true))).await;
+    let url = format!("{base}/invoices/{}", doc["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{url}/issue"), None).await;
+    ceo.ok("PUT",&format!("{url}/export-evidence"),Some(json!({"kind":"direct","exported_on":"2026-01-09","customs_declaration":"101-1","transport_document":"AWB 176-1"}))).await;
+    assert_eq!(boxed(&ceo.ok("GET", &jan, None).await, "7").1, d("1038.14"));
+}

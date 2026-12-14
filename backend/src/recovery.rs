@@ -1018,6 +1018,17 @@ pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: D
 /// to 7260 (a cost); once a tax year has ended, its wash-up and actual-use adjustments, and the capital assets scheme
 /// adjustments, on the day they are reported on (`reported_on`).
 pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<Posting> {
+    postings_net_of_assets(s, cal, docs, today, &Default::default())
+}
+
+/// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)).
+pub(crate) fn postings_net_of_assets(
+    s: &Settings,
+    cal: &Calendar,
+    docs: &Docs,
+    today: Date,
+    capitalised: &std::collections::BTreeMap<Date, Decimal>,
+) -> Vec<Posting> {
     let entry = |date: Date, memo: String, amount: Decimal| {
         let (debit, credit) = if amount > Decimal::ZERO {
             (acct::VAT_NOT_RECOVERED, acct::VAT_INPUT)
@@ -1045,7 +1056,7 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
     for start in starts {
         let p = filings::vat_period(cal, start);
         let a = period(s, cal, docs, p.start, p.end);
-        let lost = a.not_recoverable();
+        let lost = a.not_recoverable() - capitalised.get(&p.end).copied().unwrap_or_default();
         if !lost.is_zero() {
             out.push(entry(p.end, format!("Residual input VAT not recovered ({}%)", a.percent), lost));
         }

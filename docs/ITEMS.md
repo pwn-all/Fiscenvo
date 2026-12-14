@@ -69,6 +69,8 @@ type ItemData = {
   hs_code?: string;             // 4–12 digits (dots and spaces are stripped)
   cost?: string;                // AED per unit: default for receipts, average before the first receipt
   track_stock: boolean;         // goods only
+  lead_time_days?: number;     // falls back to the preferred supplier
+  safety_days?: number;        // additional days, same fallback
   reorder_level?: string;       // overall reorder point on all stock
   reorder_quantity?: string;    // what to order there (default: the level)
   reorder?: { location_id: string; level: string; quantity?: string }[]; // per location; replace the overall point
@@ -91,17 +93,19 @@ type Item = ItemData & { id; created_at; updated_at;
            locations: Record<string, string>; in_transit: string;          // units per location id
            reserved: string; available: string;                            // held by confirmed sales orders
            lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
-type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move'; date: 'YYYY-MM-DD'; quantity: string;
+type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'value'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
   expense_id?: string;          // receipts: the purchase it came with
-  reason?: string;              // required for adjustments
+  reason?: string;              // required for adjustments and value changes
+  value?: string;               // signed AED change with kind value and quantity 0
+  supplier_excise_declaration?: { per_unit: string; file: string }; // duty-paid receipts and opening stock
   location_id?: string;         // default: the member's default location
   excise?: string;              // excise goods: 'import' | 'production' (receipts); 'input' | 'consumed' |
                                 // 'lost' | 'destroyed' (negative adjustments) — EXCISE.md "Taxable events"
   permit_no?: string;           // customs declaration of an import (≤ 20)
   lots?: LotLine[];             // batches, serials and bins (see "Batches, serials and bins")
   to_bin?: string };            // a move: the bin of the same location the units go to
-type Movement = { date; kind: 'opening' | 'receipt' | 'transfer' | 'move' | 'assembly' | 'excise' | 'stamps' | 'landed' |
+type Movement = { date; kind: 'value' | 'opening' | 'receipt' | 'transfer' | 'move' | 'assembly' | 'excise' | 'stamps' | 'landed' |
   'adjustment' | 'return' | 'sale' | 'delivery'; quantity /* signed */; unit_cost; value /* signed AED change of stock */; on_hand;
   average /* the company's, or the location's with per-location costing */; location_id;
   location_on_hand /* units at that location after it */; source_id; reference; lots?: LotLine[] };
@@ -118,6 +122,15 @@ instead), and turning it on or changing the cost is refused when it would change
 period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
 
 ## Valuation
+
+[IAS 2](https://www.ifrs.org/issued-standards/list-of-standards/ias-2-inventories/) paragraphs 9 and 28–33
+require the lower of cost and net realisable value. Estimate selling price less completion and selling costs.
+Post the difference via `POST /items/:id/movements` with `kind: "value"`, `quantity: "0"`, date, reason
+and signed AED `value`. A negative amount debits 5100 and credits 1200, reducing average cost without
+moving units. Ten units at 50 written down by 120 now cost 38 each. A positive reversal cannot exceed
+the write-down still attached to stock (`422 value: exceeds_writedown`). Sales consume it proportionally.
+With location costing, select the location whose units lost value. Earlier valuations stay intact. A value
+change comes after the other movements of its day, so it values the units left at the end of that day.
 
 Weighted moving average, in AED, per item: one average for the whole company, or one per location from the
 date set under [Costing per location](#costing-per-location) (IAS 2.25 and 2.27 allow a weighted average cost
@@ -279,6 +292,15 @@ invoice for them, at cost (Art. 37), instead of writing them off; only its VAT i
 
 ## Reorder points
 
+With a lead time on the item or its preferred supplier, suggestions also consider units issued over the
+90 days through today divided by 90. This includes sales, POS, deliveries and negative adjustments and
+excludes transfers. Item settings override supplier days. At each point compare on hand plus on order
+with daily demand times lead plus safety days. Below that amount, round the target up to whole units,
+subtract available and incoming stock and take the greater of this shortage and the ordinary suggestion.
+Order by the projected stock-out day less lead and safety days. Fractional days of cover round down.
+Zero issues give no forecast trigger. Leaving lead time unset retains the ordinary rule. The page and
+`get_reorder_suggestions` use the same calculation and draft order action.
+
 An item has an overall reorder point (`reorder_level`, on all its stock including transit) or points per
 location (`reorder`), which replace the overall one. An item is **low** when stock at the point's scope is
 at or below the level. The quantity to suggest is the point's quantity (default: the level itself), and at
@@ -293,7 +315,7 @@ usual ([PURCHASING.md](PURCHASING.md)).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
-| GET | `/stock/reorder` | viewer | `{ suggestions: [{ item_id, name, sku, unit_code, location_id (null: overall), on_hand, on_order, level, quantity, unit_cost, supplier }] }` |
+| GET | `/stock/reorder` | viewer | `{ suggestions: [{ item_id, name, sku, unit_code, location_id (null: overall), on_hand, on_order, level, quantity, unit_cost, supplier, daily_demand?, order_by?, stock_out? }] }` |
 | POST | `/stock/reorder/orders` | accountant | `{ lines: [{ item_id, location_id?, quantity, supplier? }] }` (supplier default: the item's preferred one, else `422 lines.<i>.supplier`) → `201 { purchase_orders: PoSummary[] }` |
 
 ## Valuation report

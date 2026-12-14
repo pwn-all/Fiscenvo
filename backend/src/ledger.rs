@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get, routing::post, routing::put};
+use axum::{Json, Router, routing::delete, routing::get, routing::post, routing::put};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +34,9 @@ use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, registry};
 
+mod assets;
+mod leases;
+pub use assets::Class;
 /// Standard account codes (UAE SME chart of accounts).
 pub mod acct {
     pub const CASH: &str = "1000";
@@ -195,6 +198,12 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
 /// here (not in `DEFAULT_ACCOUNTS`), its code at least ten from every other row's (`role_codes_stay_apart`): the ten
 /// codes a role may take are its own, so adding a row never moves another role's account.
 pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
+    ("1520", "Right-of-use assets", AccountType::Asset),
+    ("1592", "Accumulated depreciation of right-of-use assets", AccountType::Asset),
+    ("2630", "Current lease liabilities", AccountType::Liability),
+    ("2640", "Non-current lease liabilities", AccountType::Liability),
+    ("7160", "Lease interest", AccountType::Expense),
+    ("7210", "Right-of-use depreciation", AccountType::Expense),
     (acct::UNDEPOSITED_FUNDS, "Undeposited funds", AccountType::Asset),
     (acct::VAT_SUSPENDED, "Input VAT suspended", AccountType::Asset),
     (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
@@ -357,6 +366,10 @@ pub struct CustomAccount {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct LedgerSettings {
+    // A close within an open VAT period freezes the cost already depreciated.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    closed_capital_vat: BTreeMap<Uuid, Decimal>,
+    pub framework: Option<String>,
     pub basis: Basis,
     pub accounts: Vec<CustomAccount>,
 }
@@ -460,6 +473,16 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
 /// Checks the accounts a purchase names (each an expense account of the chart). A line of a role category without one
 /// books to the company's account of that role (`with_role_accounts`), which needs a code (`role_code_for`).
 pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
+    if let Some(id) = d.lease_id {
+        leases::check_bill(st, ctx, d, id).await?;
+    }
+    d.asset_class = assets::class(st, ctx, d.class_id.filter(|_| d.capitalize)).await?;
+    if !d.capitalize {
+        d.class_id = None;
+    }
+    if d.useful_life_months.is_none() {
+        d.useful_life_months = d.asset_class.as_ref().map(|c| c.useful_life_months);
+    }
     // An advance is held on the role's account only (a code stored with it, an asset, would fail the check below).
     if d.category == "supplier_advance" {
         d.account = None;
@@ -504,6 +527,9 @@ pub(crate) fn with_role_accounts(mut e: StoredExpense, custom: &[CustomAccount])
             *account = role_code(custom, code);
         }
     };
+    if e.data.lease_id.is_some() {
+        e.data.account = role_code(custom, "2630");
+    }
     set(&e.data.category, &mut e.data.account);
     for l in &mut e.data.lines {
         set(&l.category, &mut l.account);
@@ -905,8 +931,11 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
         .sum::<Decimal>();
     let accrual_revenue = if s.doc.input.deposit && !agent { acct::DEFERRED_REVENUE } else { revenue };
     // Lines selling a fixed asset: other income, which the disposal clears (`asset_postings`), never sales.
-    let asset_net: Decimal =
-        s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum();
+    let asset_net: Decimal = if s.doc.asset_only_net && s.doc.input.lines.iter().all(|l| l.asset_id.is_some()) {
+        net
+    } else {
+        s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum()
+    };
     let reference = s.number.clone().unwrap_or_default();
     let credit_note = s.kind == "credit_note";
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
@@ -1183,7 +1212,12 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     }
     let (Some(date), Some(paid)) = (d.tax_point(), d.paid_date()) else { return Vec::new() };
     let t = d.totals();
-    let costs = part_costs(d);
+    let mut costs = part_costs(d);
+    if basis == Basis::Cash && d.lease_id.is_some() {
+        for (account, _) in &mut costs {
+            *account = expense_account("rent").into();
+        }
+    }
     let cost: Decimal = costs.iter().map(|c| c.1).sum();
     let memo = format!("{}: {}", d.supplier_name, d.description);
     let money = paid_from(d);
@@ -1216,7 +1250,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
     let spread_over =
         d.service_period().filter(|(s, en)| !d.capitalize && !(same_month(*s, date) && same_month(*en, date)));
     if d.capitalize {
-        lines.push(PostLine::debit(acct::FIXED_ASSETS, cost));
+        lines.push(PostLine::debit(d.asset_class.as_ref().map_or(acct::FIXED_ASSETS, |c| &c.cost_account), cost));
     } else if let Some((start, end)) = spread_over {
         // Each account's cost over the period by days, one entry a month.
         let schedules: Vec<(&str, Vec<(Date, Decimal)>)> =
@@ -1353,6 +1387,8 @@ pub struct ExpenseTax {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AssetData {
+    #[serde(flatten)]
+    pub terms: assets::Terms,
     pub name: String,
     pub acquired: String,
     pub cost: Decimal,
@@ -1396,6 +1432,9 @@ pub struct AssetSale {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Asset {
+    #[serde(flatten)]
+    pub terms: assets::Terms,
+    pub capital_vat: Decimal,
     pub id: Uuid,
     /// "manual" or "expense" (a capitalised expense; `id` is the expense id).
     pub source: &'static str,
@@ -1427,32 +1466,8 @@ impl Asset {
     }
 }
 
-/// Straight-line monthly depreciation from the month of acquisition, dated at month ends; the last
-/// month takes the rounding. Months ending after a disposal are not depreciated; after a sale taken back by a
-/// credit note, the months it was away are skipped and the rest of its life follows.
 pub fn depreciation(a: &Asset) -> Vec<(Date, Decimal)> {
-    let base = a.cost - a.residual;
-    if a.useful_life_months == 0 || base <= Decimal::ZERO {
-        return Vec::new();
-    }
-    let monthly = round2(base / Decimal::from(a.useful_life_months));
-    let away = a.returned_sale();
-    let (mut out, mut left, mut month, mut i) = (Vec::new(), base, a.acquired.replace_day(1).expect("day 1"), 0);
-    while i < a.useful_life_months {
-        let end = month_end(month);
-        month = end + Duration::days(1);
-        if a.disposed.is_some_and(|d| end > d) {
-            break;
-        }
-        if away.is_some_and(|(sold, back)| sold < end && end <= back) {
-            continue;
-        }
-        i += 1;
-        let amount = if i == a.useful_life_months { left } else { monthly.min(left) };
-        left -= amount;
-        out.push((end, amount));
-    }
-    out
+    a.schedule().monthly
 }
 
 pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
@@ -1483,6 +1498,7 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
         }
         return out;
     }
+    let (cost, acc, expense, _) = a.terms.accounts();
     if let Some(from) = &a.paid_from {
         out.push(entry(
             a.acquired,
@@ -1490,10 +1506,12 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
             a.id,
             &reference,
             &format!("Asset acquired: {}", a.name),
-            vec![PostLine::debit(acct::FIXED_ASSETS, a.cost), PostLine::credit(from, a.cost)],
+            vec![PostLine::debit(cost, a.cost), PostLine::credit(from, a.cost)],
         ));
     }
-    let schedule = depreciation(a);
+    let plan = a.schedule();
+    let schedule = plan.monthly;
+    out.extend(plan.adjustments.iter().cloned());
     for (d, amount) in &schedule {
         out.push(entry(
             *d,
@@ -1501,10 +1519,7 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
             a.id,
             &reference,
             &format!("Depreciation: {}", a.name),
-            vec![
-                PostLine::debit(acct::DEPRECIATION, *amount),
-                PostLine::credit(acct::ACCUMULATED_DEPRECIATION, *amount),
-            ],
+            vec![PostLine::debit(expense, *amount), PostLine::credit(acc, *amount)],
         ));
     }
     // Sold on an invoice: the invoice credited the proceeds to other income and the receivable holds the money,
@@ -1512,7 +1527,18 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
     let sold = a.sale.as_ref().is_some_and(|x| x.returned.is_none());
     let disposal = |d: Date, proceeds: Decimal, proceeds_from: &str| {
         let accumulated: Decimal = schedule.iter().filter(|x| x.0 <= d).map(|x| x.1).sum();
-        let gain = proceeds - (a.cost - accumulated);
+        let delta = |code: &str| {
+            plan.adjustments
+                .iter()
+                .filter(|p| p.date <= d)
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == code)
+                .map(|l| l.debit - l.credit)
+                .sum::<Decimal>()
+        };
+        let accumulated = accumulated - delta(acc);
+        let gross = a.cost + delta(cost);
+        let gain = proceeds - (gross - accumulated);
         entry(
             d,
             "disposal",
@@ -1521,8 +1547,8 @@ pub fn asset_postings(a: &Asset, basis: Basis) -> Vec<Posting> {
             &format!("Asset disposed: {}", a.name),
             vec![
                 PostLine::debit(proceeds_from, proceeds),
-                PostLine::debit(acct::ACCUMULATED_DEPRECIATION, accumulated),
-                PostLine::credit(acct::FIXED_ASSETS, a.cost),
+                PostLine::debit(acc, accumulated),
+                PostLine::credit(cost, gross),
                 PostLine::credit(acct::OTHER_INCOME, gain.max(Decimal::ZERO)),
                 PostLine::debit(acct::OTHER_EXPENSES, (-gain).max(Decimal::ZERO)),
             ],
@@ -1691,6 +1717,8 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
     Some(with_sale(Asset {
         id,
         source: "manual",
+        terms: d.terms.clone(),
+        capital_vat: Decimal::ZERO,
         name: d.name.clone(),
         acquired: v::parse_date(&d.acquired)?,
         cost: d.cost,
@@ -1741,8 +1769,24 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
     let treated = recorded && before.capital_scheme.as_ref().is_some_and(|c| c.disposal.is_some());
     // So does a first transfer with a business (Art. 58(13)).
     let passed = before.capital_scheme.as_ref().is_some_and(|c| c.transferred.is_some());
+    // Tag, location and custodian post nothing; the next production month, impairment or partial retirement is a
+    // new entry, recorded like a first disposal, while those already there stay as they are.
+    let entered = |list: &[assets::Change], n: usize| {
+        list.iter().take(n).map(|c| assets::Change { date: c.date.clone(), amount: c.amount.normalize() }).collect()
+    };
     let keep = |a: &Asset| Asset {
         notes: None,
+        terms: assets::Terms {
+            tag: None,
+            location: None,
+            custodian: None,
+            rate: a.terms.rate.map(|r| r.normalize()),
+            total_units: a.terms.total_units.map(|u| u.normalize()),
+            production: entered(&a.terms.production, before.terms.production.len()),
+            impairments: entered(&a.terms.impairments, before.terms.impairments.len()),
+            partial_disposals: entered(&a.terms.partial_disposals, before.terms.partial_disposals.len()),
+            ..a.terms.clone()
+        },
         cost: a.cost.normalize(),
         residual: a.residual.normalize(),
         disposed: a.disposed.filter(|_| recorded),
@@ -1762,6 +1806,12 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
     Some(with_sale(Asset {
         id: e.id,
         source: "expense",
+        terms: assets::Terms {
+            class_id: e.data.class_id,
+            class: e.data.asset_class.clone(),
+            ..overlay.map(|o| o.terms.clone()).unwrap_or_default()
+        },
+        capital_vat: Decimal::ZERO,
         name: overlay
             .map(|o| o.name.clone())
             .filter(|n| !n.is_empty())
@@ -1943,6 +1993,7 @@ async fn insert_journal(st: &AppState, ctx: &CompanyCtx, data: &JournalData) -> 
 
 /// The source data the books are derived from, loaded once for any number of bases.
 pub struct Sources {
+    closed_capital_vat: BTreeMap<Uuid, Decimal>,
     invoices: Vec<Stored>,
     expenses: Vec<StoredExpense>,
     /// Reversed purchases: out of `expenses`, their entries and the reversal stay in the books.
@@ -1962,12 +2013,15 @@ pub struct Sources {
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
-    let custom = settings(st, ctx).await?.accounts;
+    let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
     let booked = |list: Vec<StoredExpense>| list.into_iter().map(|e| with_role_accounts(e, &custom)).collect();
     let runs = crate::fx::runs(st, ctx).await?;
     // A revaluation run reads the bank accounts' lines; without runs they are not loaded.
     let fx_accounts = if runs.is_empty() { Vec::new() } else { crate::bank::fx_accounts(st, ctx).await? };
+    let mut module = registry::module_postings(st, ctx).await?;
+    module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     Ok(Sources {
+        closed_capital_vat,
         runs,
         fx_accounts,
         invoices: invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect(),
@@ -1975,7 +2029,7 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
         reversed: booked(expenses::load_reversed(st, ctx).await?),
         assets: load_assets(st, ctx).await?,
         journals: load_journals(st, ctx).await?,
-        module: registry::module_postings(st, ctx).await?,
+        module,
         custom,
         // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
         recovery: Box::pin(async {
@@ -1992,6 +2046,39 @@ pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
     })
 }
 
+// IAS 16.16(a): only acquisition-period residual VAT is part of cost. Later scheme and wash-up entries stay on 7260.
+fn register(src: &Sources) -> Vec<Asset> {
+    let mut list = assets(&src.assets, &src.expenses);
+    let Some((cal, s, income)) = src.recovery.as_deref() else { return list };
+    let sales = disposals(&list);
+    let docs = crate::recovery::Docs {
+        invoices: src.invoices.iter().collect(),
+        expenses: &src.expenses,
+        disposals: &sales,
+        capital: &[],
+        income,
+    };
+    let mut percentages = BTreeMap::new();
+    for e in src.expenses.iter().filter(|e| e.data.capitalize && e.data.capitalize_residual && e.imported.is_none()) {
+        let residual = e.data.totals().residual_vat_aed;
+        if residual.is_zero() {
+            continue;
+        }
+        let Some(a) = list.iter_mut().find(|a| a.id == e.id) else { continue };
+        let p = crate::filings::vat_period(cal, a.acquired);
+        let percent = percentages
+            .entry(p.start)
+            .or_insert_with(|| crate::recovery::period(s, cal, &docs, p.start, p.end).percent);
+        a.capital_vat = src
+            .closed_capital_vat
+            .get(&e.id)
+            .copied()
+            .unwrap_or_else(|| residual - round2(residual * *percent / Decimal::ONE_HUNDRED));
+        a.cost += a.capital_vat;
+    }
+    list
+}
+
 /// Every posting on `basis`, sorted by date.
 pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     let mut out: Vec<Posting> = src.invoices.iter().flat_map(|s| invoice_postings(s, basis)).collect();
@@ -2005,7 +2092,27 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     };
     out.extend(src.expenses.iter().flat_map(with_vat));
     out.extend(src.reversed.iter().flat_map(|e| with_reversal(with_vat(e))));
-    let register = assets(&src.assets, &src.expenses);
+    let register = register(src);
+    let mut capitalised = BTreeMap::new();
+    if basis == Basis::Accrual
+        && let Some((cal, _, _)) = src.recovery.as_deref()
+    {
+        for a in register.iter().filter(|a| !a.capital_vat.is_zero()) {
+            let end = crate::filings::vat_period(cal, a.acquired).end;
+            out.push(entry(
+                a.acquired,
+                "capital_vat",
+                a.id,
+                &a.name,
+                "Non-recoverable purchase VAT",
+                vec![
+                    PostLine::debit(a.terms.accounts().0, a.capital_vat),
+                    PostLine::credit(acct::VAT_INPUT, a.capital_vat),
+                ],
+            ));
+            *capitalised.entry(end).or_insert(Decimal::ZERO) += a.capital_vat;
+        }
+    }
     out.extend(register.iter().flat_map(|a| asset_postings(a, basis)));
     let reversed = reversed_assets(&src.assets, &src.reversed);
     // Nothing after the reversal: a reversed asset is not depreciated for the months it is out of the register.
@@ -2025,7 +2132,7 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             capital: &capital,
             income,
         };
-        out.extend(crate::recovery::postings(s, cal, &docs, crate::filings::today()));
+        out.extend(crate::recovery::postings_net_of_assets(s, cal, &docs, crate::filings::today(), &capitalised));
     }
     // Unrealised exchange differences are an accrual measure (IAS 21.23): the cash basis books money only.
     if basis == Basis::Accrual {
@@ -2706,6 +2813,7 @@ fn general_ledger_of(postings: &[Posting], account: Account, from: Date, to: Dat
 
 #[derive(Deserialize, Default)]
 struct ReportQuery {
+    format: Option<String>,
     from: Option<String>,
     to: Option<String>,
     as_of: Option<String>,
@@ -2755,7 +2863,7 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
     let adjusting = crate::filings::adjusting_only(&st.db, ctx.id).await?;
     Ok(Json(
-        json!({ "basis": s.basis, "accounts": full_chart(&st, &ctx, &s).await?, "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
+        json!({ "basis": s.basis,"framework":s.framework, "accounts": full_chart(&st, &ctx, &s).await?, "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
                     "books_closed_until": closed.map(|d| d.to_string()), "adjusting_entries_only": adjusting }),
     ))
 }
@@ -2763,6 +2871,7 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SettingsIn {
+    framework: Option<String>,
     basis: Option<Basis>,
     /// Close the books up to this date; sent as `null`, reopens them all.
     books_closed_until: Option<String>,
@@ -2859,12 +2968,45 @@ async fn put_settings(
         Some(until) => close_books(&mut tx, &ctx, until, body.reason.as_deref()).await?,
         None => None,
     };
-    if let Some(basis) = body.basis {
+    if body.basis.is_some() || body.framework.is_some() || closed.is_some() {
         // Not over an account `add_account` saves meanwhile: the settings hold both.
         lock_chart(&mut tx, &ctx).await?;
         let mut s = settings(&st, &ctx).await?;
-        s.basis = basis;
-        save_settings(&mut tx, &ctx, &s).await?;
+        let previous = s.closed_capital_vat.clone();
+        if closed.is_some() {
+            if let Some(until) = close.flatten() {
+                let purchases = expenses::load_range(&st, &ctx, None, Some(until)).await?;
+                let ids: std::collections::BTreeSet<_> = purchases
+                    .iter()
+                    .filter(|e| e.data.capitalize_residual && !e.data.totals().residual_vat_aed.is_zero())
+                    .map(|e| e.id)
+                    .collect();
+                s.closed_capital_vat.retain(|id, _| ids.contains(id));
+                if ids.len() > s.closed_capital_vat.len() {
+                    let src = Box::pin(sources(&st, &ctx)).await?;
+                    for a in register(&src).into_iter().filter(|a| ids.contains(&a.id)) {
+                        s.closed_capital_vat.insert(a.id, a.capital_vat);
+                    }
+                }
+            } else {
+                s.closed_capital_vat.clear();
+            }
+        }
+        if let Some(basis) = body.basis {
+            s.basis = basis;
+        }
+        if let Some(f) = &body.framework {
+            if !matches!(f.as_str(), "ifrs" | "sme") {
+                return Err(AppError::field("framework", "invalid"));
+            }
+            if f != "ifrs" && !leases::load(&st, &ctx).await?.is_empty() {
+                return Err(AppError::conflict("leases_exist", "The lease register uses full IFRS"));
+            }
+            s.framework = Some(f.clone());
+        }
+        if body.basis.is_some() || body.framework.is_some() || previous != s.closed_capital_vat {
+            save_settings(&mut tx, &ctx, &s).await?;
+        }
     }
     let adjusting = match body.adjusting_entries_only {
         Some(on) => set_adjusting_only(&mut tx, &ctx, on).await?,
@@ -2876,6 +3018,9 @@ async fn put_settings(
     }
     if let Some(basis) = body.basis {
         ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": basis })).await;
+    }
+    if body.framework.is_some() {
+        ctx.audit(&st.db, "ledger.framework_updated", json!({})).await;
     }
     if let Some((action, details)) = closed {
         ctx.audit(&st.db, action, details).await;
@@ -3052,12 +3197,23 @@ async fn reverse_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, body: Reverse
 }
 
 fn asset_json(a: &Asset, today: Date) -> Value {
-    let schedule = depreciation(a);
-    let accumulated: Decimal = schedule.iter().filter(|(d, _)| *d <= today).map(|x| x.1).sum();
+    let plan = a.schedule();
+    let schedule = plan.monthly;
+    let (cost, acc, ..) = a.terms.accounts();
+    let delta = |code: &str| {
+        plan.adjustments
+            .iter()
+            .filter(|p| p.date <= today)
+            .flat_map(|p| &p.lines)
+            .filter(|l| l.account == code)
+            .map(|l| l.debit - l.credit)
+            .sum::<Decimal>()
+    };
+    let accumulated = schedule.iter().filter(|(d, _)| *d <= today).map(|x| x.1).sum::<Decimal>() - delta(acc);
     let mut out = serde_json::to_value(a).expect("asset serialises");
     out["accumulated_depreciation"] = json!(accumulated);
     out["net_book_value"] =
-        json!(if a.disposed.is_some_and(|d| d <= today) { Decimal::ZERO } else { a.cost - accumulated });
+        json!(if a.disposed.is_some_and(|d| d <= today) { Decimal::ZERO } else { a.cost + delta(cost) - accumulated });
     out["monthly_depreciation"] = json!(schedule.first().map(|x| x.1).unwrap_or_default());
     out["schedule"] =
         json!(schedule.iter().map(|(d, x)| json!({ "date": d.to_string(), "amount": x })).collect::<Vec<_>>());
@@ -3066,10 +3222,10 @@ fn asset_json(a: &Asset, today: Date) -> Value {
 
 /// The register, then the reversed manual assets (`reversal` set) the history keeps.
 async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let expenses = expenses::load_range(&st, &ctx, None, None).await?;
-    let (today, stored) = (invoices::today(), load_assets(&st, &ctx).await?);
-    let reversed = reversed_assets(&stored, &[]);
-    Ok(Json(assets(&stored, &expenses).iter().chain(&reversed).map(|a| asset_json(a, today)).collect()))
+    let src = Box::pin(sources(&st, &ctx)).await?;
+    let today = invoices::today();
+    let reversed = reversed_assets(&src.assets, &[]);
+    Ok(Json(register(&src).iter().chain(&reversed).map(|a| asset_json(a, today)).collect()))
 }
 
 /// `linked`: the acquisition date, cost and use (`ATTRIBUTIONS`) of the capitalised purchase an overlay belongs to.
@@ -3101,7 +3257,11 @@ fn validate_asset(a: &AssetData, chart: &Chart, linked: Option<(Date, Decimal, &
     if let Some(d) = &a.disposed {
         match (v::parse_date(d), acquired) {
             (None, _) => e.add("disposed", "invalid_date"),
-            (Some(d), Some(acq)) if d < acq => e.add("disposed", "out_of_range"),
+            (Some(d), Some(acq))
+                if d < acq || a.sale.as_ref().and_then(|s| opt_day(&s.returned)).is_some_and(|r| d < r) =>
+            {
+                e.add("disposed", "out_of_range")
+            }
             _ => {}
         }
         e.decimal("proceeds", a.proceeds.unwrap_or_default(), Decimal::ZERO, max, 2);
@@ -3139,10 +3299,48 @@ fn ensure_not_sold(data: &AssetData) -> AppResult<()> {
     Ok(())
 }
 
-/// `ensure_not_sold` for the register entry `id` (a manual asset or a capitalised purchase).
-pub(crate) async fn ensure_not_sold_id(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
-    let stored = load_assets(st, ctx).await?;
-    stored.iter().filter(|s| s.id == id || s.expense_id == Some(id)).try_for_each(|s| ensure_not_sold(&s.data))
+/// Lock the purchase even before its first overlay exists. Multi-line sales take both sets in ID order.
+async fn lock_assets(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    expenses::lock_rows(tx, ctx, ids).await?;
+    sqlx::query(
+        "SELECT id FROM fixed_assets WHERE company_id=$1 AND (id=ANY($2) OR expense_id=ANY($2)) ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_all(tx)
+    .await?;
+    Ok(())
+}
+
+/// The caller has already locked or updated the purchase in this transaction.
+pub(crate) async fn ensure_not_sold_id(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    check_purchase_asset(tx, ctx, id, None).await
+}
+
+pub(crate) async fn check_purchase_asset(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    next: Option<&StoredExpense>,
+) -> AppResult<()> {
+    let row: Option<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id,data FROM fixed_assets WHERE company_id=$1 AND expense_id=$2 FOR UPDATE")
+            .bind(ctx.id)
+            .bind(id)
+            .fetch_optional(tx)
+            .await?;
+    if let Some((rid, data)) = row {
+        let overlay = open_doc(&ctx.dek, "fixed_assets", rid, &data)?;
+        if let Some(a) = next.and_then(|e| expense_asset(e, Some(&overlay))) {
+            if a.residual > a.cost || a.disposed.is_some_and(|d| d < a.acquired) {
+                return Err(AppError::field("capitalize", "out_of_range"));
+            }
+            a.check_terms()?;
+        } else {
+            ensure_not_sold(&overlay)?;
+        }
+    }
+    Ok(())
 }
 
 async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -> AppResult<Uuid> {
@@ -3150,10 +3348,14 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
         a.paid_from = acct::BANK.into();
     }
     (a.reversal, a.corrects, a.sale) = (None, None, None);
+    a.prepare(st, ctx).await?;
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     ensure_scrapped(&a, None)?;
     let id = Uuid::now_v7();
     let asset = manual_asset(id, &a);
+    if let Some(x) = &asset {
+        x.check_terms()?;
+    }
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, asset.as_ref())).await?;
     if a.capital_scheme.is_some() {
         let expenses = expenses::load_range(st, ctx, None, None).await?;
@@ -3182,7 +3384,7 @@ async fn create_asset(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Inp
 /// The sale an invoice recorded stays as it is (server-only), and so do the disposal fields under it.
 fn kept_sale(a: &mut AssetData, stored: Option<&AssetData>) {
     a.sale = stored.and_then(|s| s.sale.clone());
-    if a.sale.is_some() {
+    if a.sale.as_ref().is_some_and(|s| s.returned.is_none()) {
         (a.disposed, a.proceeds) = stored.map(|s| (s.disposed.clone(), s.proceeds)).unwrap_or_default();
     }
 }
@@ -3199,7 +3401,9 @@ pub(crate) async fn sell_assets(
 ) -> AppResult<()> {
     let date = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     let t = s.doc.totals();
-    let expenses = expenses::load_range(st, ctx, None, None).await?;
+    let ids: Vec<_> = s.doc.input.lines.iter().filter_map(|l| l.asset_id).collect();
+    lock_assets(tx, ctx, &ids).await?;
+    let expenses = expenses::load_ids(st, ctx, &ids).await?;
     for (i, (l, lt)) in s.doc.input.lines.iter().zip(&t.lines).enumerate() {
         let Some(id) = l.asset_id else { continue };
         let invalid = || AppError::field(format!("lines.{i}.asset_id"), "invalid");
@@ -3233,7 +3437,12 @@ pub(crate) async fn sell_assets(
                         "This fixed asset is already sold or disposed of",
                     ));
                 }
-                if date < before.acquired {
+                if date < before.acquired
+                    || [&before.terms.impairments, &before.terms.partial_disposals, &before.terms.production]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| v::parse_date(&e.date).is_some_and(|d| d >= date))
+                {
                     return Err(AppError::field("issue_date", "out_of_range"));
                 }
                 // A taxable (5% or 0%) or exempt sale: what the capital assets scheme's remaining years count as.
@@ -3303,6 +3512,8 @@ async fn update_asset(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let chart = Chart::load(&st, &ctx).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_assets(&mut tx, &ctx, &[id]).await?;
     let stored = load_assets(&st, &ctx).await?;
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
     let (row_id, expense_id, after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none()) {
@@ -3314,6 +3525,7 @@ async fn update_asset(
         }
         (a.reversal, a.corrects) = (None, s.data.corrects);
         kept_sale(&mut a, Some(&s.data));
+        a.prepare(&st, &ctx).await?;
         validate_asset(&a, &chart, None)?;
         ensure_scrapped(&a, Some(&s.data))?;
         (s.id, None, manual_asset(id, &a))
@@ -3322,12 +3534,17 @@ async fn update_asset(
         (a.reversal, a.corrects) = (None, None);
         let overlay = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| &s.data);
         kept_sale(&mut a, overlay);
+        a.terms.class = None;
+        a.terms.class_id = None;
         let acquired = e.data.tax_point().ok_or_else(AppError::not_found)?;
         validate_asset(&a, &chart, Some((acquired, expense_cost(e), e.data.attribution.as_str())))?;
         ensure_scrapped(&a, overlay)?;
         let row = stored.iter().find(|s| s.expense_id == Some(id)).map(|s| s.id).unwrap_or_else(Uuid::now_v7);
         (row, Some(id), expense_asset(e, Some(&a)))
     };
+    if let Some(x) = &after {
+        x.check_terms()?;
+    }
     // Acquisition, depreciation and disposal dated in a filed VAT period or closed books stay as they were.
     let register = assets(&stored, &expenses);
     let before_asset = register.iter().find(|x| x.id == id).cloned();
@@ -3344,32 +3561,6 @@ async fn update_asset(
         ensure_recovery_unlocked(&st, &ctx, &expenses, &register, &next).await?;
     }
     let before = stored.iter().find(|s| s.id == row_id).map(|s| &s.data);
-    let mut tx = ctx.begin(&st.db).await?;
-    // Read again under the row lock: a reversal committed since the read above is not undone by this write.
-    if expense_id.is_none() {
-        let sealed: Vec<u8> =
-            sqlx::query_scalar("SELECT data FROM fixed_assets WHERE id = $1 AND company_id = $2 FOR UPDATE")
-                .bind(row_id)
-                .bind(ctx.id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let now: AssetData = open_doc(&ctx.dek, "fixed_assets", row_id, &sealed)?;
-        if now.reversal.is_some() {
-            return Err(already_reversed("asset"));
-        }
-    } else if let Some(eid) = expense_id {
-        // The overlay of a capitalised purchase: a reversal of the purchase since the read above leaves it as it is.
-        let sealed: Vec<u8> =
-            sqlx::query_scalar("SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE")
-                .bind(eid)
-                .bind(ctx.id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(AppError::not_found)?;
-        if open_doc::<expenses::ExpenseData>(&ctx.dek, "expenses", eid, &sealed)?.reversal.is_some() {
-            return Err(already_reversed("purchase"));
-        }
-    }
     // Under the asset id the register shows (the expense id for a capitalised expense).
     crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, before, &a).await?;
     sqlx::query(
@@ -3404,6 +3595,8 @@ async fn reverse_asset(
     Input(body): Input<ReverseAssetIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_assets(&mut tx, &ctx, &[id]).await?;
     let stored = load_assets(&st, &ctx).await?;
     let s = stored.iter().find(|s| s.id == id || s.expense_id == Some(id)).ok_or_else(AppError::not_found)?;
     if s.expense_id.is_some() {
@@ -3420,10 +3613,14 @@ async fn reverse_asset(
             if r.paid_from.is_empty() {
                 r.paid_from = s.data.paid_from.clone();
             }
-            (r.reversal, r.corrects) = (None, Some(id));
+            (r.reversal, r.corrects, r.sale) = (None, Some(id), None);
+            r.prepare(&st, &ctx).await?;
             validate_asset(&r, &Chart::load(&st, &ctx).await?, None)?;
             let rid = Uuid::now_v7();
-            dates.extend(changed_dates(None, manual_asset(rid, &r).as_ref()));
+            if let Some(x) = manual_asset(rid, &r) {
+                x.check_terms()?;
+                dates.extend(changed_dates(None, Some(&x)));
+            }
             Some((rid, r))
         }
         None => None,
@@ -3432,15 +3629,7 @@ async fn reverse_asset(
     // Its capital assets scheme adjustments, and the replacement's, may sit in a closed period of their own.
     let entered = replacement.as_ref().and_then(|(rid, r)| manual_asset(*rid, r));
     ensure_scheme_kept(&st, &ctx, id, entered).await?;
-    let mut tx = ctx.begin(&st.db).await?;
-    // Read again under the row lock: a second reversal at once finds this one.
-    let sealed: Vec<u8> =
-        sqlx::query_scalar("SELECT data FROM fixed_assets WHERE id = $1 AND company_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let before: AssetData = open_doc(&ctx.dek, "fixed_assets", id, &sealed)?;
+    let before = &s.data;
     if before.reversal.is_some() {
         return Err(already_reversed("asset"));
     }
@@ -3473,6 +3662,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/ledger/journals", get(list_journals).post(create_journal))
         .route("/api/companies/{cid}/ledger/journals/{id}/reverse", post(reverse_journal))
         .route("/api/companies/{cid}/ledger/postings", get(list_postings))
+        .route("/api/companies/{cid}/ledger/leases", get(leases::list).post(leases::create))
+        .route("/api/companies/{cid}/ledger/leases/{id}", delete(leases::remove))
+        .route("/api/companies/{cid}/ledger/leases/{id}/modify", post(leases::modify))
+        .route("/api/companies/{cid}/ledger/asset-classes", get(assets::classes).post(assets::add_class))
+        .route("/api/companies/{cid}/ledger/fixed-assets/roll-forward", get(assets::roll_forward))
         .route("/api/companies/{cid}/ledger/fixed-assets", get(list_assets).post(create_asset))
         .route("/api/companies/{cid}/ledger/fixed-assets/{id}", put(update_asset))
         .route("/api/companies/{cid}/ledger/fixed-assets/{id}/reverse", post(reverse_asset))
@@ -3494,6 +3688,18 @@ pub const ROTATED: &[Rotated] = &[
         aad: "journals",
         select: "SELECT id, data FROM journals WHERE company_id = $1",
         update: "UPDATE journals SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "asset_classes.data",
+        aad: "asset_classes",
+        select: "SELECT id,data FROM asset_classes WHERE company_id=$1",
+        update: "UPDATE asset_classes SET data=$2 WHERE id=$1",
+    },
+    Rotated {
+        column: "leases.data",
+        aad: "leases",
+        select: "SELECT id,data FROM leases WHERE company_id=$1",
+        update: "UPDATE leases SET data=$2 WHERE id=$1",
     },
     Rotated {
         column: "fixed_assets.data",
@@ -3613,6 +3819,7 @@ fn dec(v: &Value) -> Decimal {
 
 fn query_from(input: &Value) -> AppResult<ReportQuery> {
     Ok(ReportQuery {
+        format: None,
         from: text(input, "from"),
         to: text(input, "to"),
         as_of: text(input, "as_of"),
@@ -3676,9 +3883,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 ))
             }
             "list_fixed_assets" => {
-                let expenses = expenses::load_range(st, ctx, None, None).await?;
                 let today = invoices::today();
-                let list: Vec<Value> = assets(&load_assets(st, ctx).await?, &expenses)
+                let list: Vec<Value> = register(&Box::pin(sources(st, ctx)).await?)
                     .iter()
                     .map(|a| {
                         let mut j = asset_json(a, today);
@@ -3942,6 +4148,53 @@ mod tests {
         for p in ps {
             assert!(p.is_balanced(), "{p:?}");
         }
+    }
+
+    #[test]
+    fn asset_income_follows_receipts_and_keeps_currency_rounding() {
+        let mut inv =
+            invoice("invoice", "2026-01-01", "50000", None, &[("2026-02-01", "18900"), ("2026-03-01", "44100")]);
+        inv.doc.asset_only_net = true;
+        inv.doc.input.lines[0].asset_id = Some(Uuid::now_v7());
+        let sale = invoice("invoice", "2026-01-01", "10000", None, &[]);
+        inv.doc.input.lines.extend(sale.doc.input.lines);
+        let ps = invoice_postings(&inv, Basis::Cash);
+        all_balanced(&ps);
+        let net = |p: &Posting, code: &str| {
+            p.lines.iter().filter(|l| l.account == code).map(|l| l.credit - l.debit).sum::<Decimal>()
+        };
+        assert_eq!(
+            ps.iter().map(|p| (net(p, "4000"), net(p, "4100"))).collect::<Vec<_>>(),
+            [(d("3000"), d("15000")), (d("7000"), d("35000"))]
+        );
+        let mut eur = invoice("invoice", "2026-01-01", "1.01", None, &[("2026-01-02", "1.06")]);
+        eur.doc.input.currency = "EUR".into();
+        eur.doc.input.exchange_rate = Some(d("4.09"));
+        eur.doc.input.lines[0].asset_id = Some(Uuid::now_v7());
+        assert_eq!(eur.doc.booked_aed().0 - eur.doc.totals().lines[0].net_aed, d("0.01"));
+        eur.doc.asset_only_net = true;
+        assert!(eur.doc.revenue_aed().is_zero());
+        for basis in [Basis::Cash, Basis::Accrual] {
+            let ps = invoice_postings(&eur, basis);
+            all_balanced(&ps);
+            assert!(ps.iter().all(|p| net(p, "4000").is_zero()));
+            assert_eq!(ps.iter().map(|p| net(p, "4100")).sum::<Decimal>(), eur.doc.booked_aed().0);
+        }
+    }
+
+    #[test]
+    fn production_units_and_legacy_monthly_rounding() {
+        let data: AssetData = serde_json::from_value(
+            json!({"name":"Machine","acquired":"2026-01-01","cost":"100","useful_life_months":3}),
+        )
+        .unwrap();
+        let mut a = manual_asset(Uuid::nil(), &data).unwrap();
+        assert_eq!(depreciation(&a).iter().map(|p| p.1).collect::<Vec<_>>(), [d("33.33"), d("33.33"), d("33.34")]);
+        a.terms=serde_json::from_value(json!({"method":"units_of_production","total_units":"20","production":[{"date":"2026-01-31","amount":"5"},{"date":"2026-03-31","amount":"15"}]})).unwrap();
+        a.check_terms().unwrap();
+        assert_eq!(depreciation(&a).iter().map(|p| p.1).collect::<Vec<_>>(), [d("25"), d("0"), d("75")]);
+        a.terms.production[1].amount += d("0.0001");
+        assert!(a.check_terms().is_err());
     }
 
     #[test]
@@ -4299,6 +4552,8 @@ mod tests {
     #[test]
     fn depreciation_schedule_and_disposal() {
         let mut a = Asset {
+            terms: Default::default(),
+            capital_vat: Decimal::ZERO,
             id: Uuid::now_v7(),
             source: "manual",
             name: "Laptop".into(),
@@ -4329,6 +4584,17 @@ mod tests {
         assert_eq!(pl.account(acct::OTHER_INCOME), d("500")); // NBV 7,000 sold for 7,500
         let bs = balance_sheet_of(&ps, &ch, day("2027-12-31"), day("2027-01-01"), Basis::Accrual);
         assert!(bs.assets.iter().all(|l| l.code != acct::FIXED_ASSETS && l.code != acct::ACCUMULATED_DEPRECIATION));
+    }
+
+    #[test]
+    fn lease_purchase_expenses_rent_only_on_the_cash_basis() {
+        let e = expense("2026-03-31", "1000", "rent", |x| x.lease_id = Some(Uuid::now_v7()));
+        let e = with_role_accounts(e, &[]);
+        for (basis, code) in [(Basis::Accrual, "2630"), (Basis::Cash, expense_account("rent"))] {
+            let entries = expense_postings(&e, basis);
+            all_balanced(&entries);
+            assert_eq!(net(&entries, "expense", code), d("1000"));
+        }
     }
 
     #[test]
@@ -4678,6 +4944,7 @@ mod tests {
 
     fn sources_of(invoices: Vec<Stored>, expenses: Vec<StoredExpense>) -> Sources {
         Sources {
+            closed_capital_vat: BTreeMap::new(),
             invoices,
             expenses,
             reversed: vec![],

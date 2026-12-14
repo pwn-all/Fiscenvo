@@ -61,6 +61,10 @@
 	let error = $state('');
 	let busy = $state(false);
 	let locs = $state<Locations | null>(null);
+	// svelte-ignore state_referenced_locally
+	let lead = $state(String(item?.lead_time_days ?? ''));
+	// svelte-ignore state_referenced_locally
+	let safety = $state(String(item?.safety_days ?? ''));
 	let suppliers = $state<Supplier[]>([]);
 	let excise = $state<ExciseProfile | null>(null);
 	let catalogue = $state<Item[]>([]);
@@ -122,6 +126,8 @@
 			barcode: d.barcode?.trim() && !/^[\x21-\x7e]{1,64}$/.test(d.barcode.trim()) ? 'invalid' : null,
 			price: dec(d.price),
 			cost: dec(d.cost),
+			lead: lead && !/^\d{1,4}$/.test(lead) ? 'out_of_range' : null,
+			safety: safety && !/^\d{1,4}$/.test(safety) ? 'out_of_range' : null,
 			reorder_level: dec(d.reorder_level),
 			reorder_quantity: dec(d.reorder_quantity),
 			...Object.fromEntries((d.reorder ?? []).flatMap((r, i) => [[`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
@@ -163,6 +169,8 @@
 			cost: opt(d.cost),
 			exemption_code: d.tax_category === 'E' ? d.exemption_code : undefined,
 			track_stock: goods && d.track_stock,
+			lead_time_days: goods && d.track_stock && lead ? Number(lead) : undefined,
+			safety_days: goods && d.track_stock && safety ? Number(safety) : undefined,
 			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
 			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
 			reorder: goods && d.track_stock ? (d.reorder ?? []).filter((r) => r.location_id).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
@@ -244,6 +252,8 @@
 			{#if d.track_stock}
 				<Picker id="it-tracking" label={t('lot.tracking')} value={d.tracking ?? 'none'} options={trackingOpts} onchange={(v) => (d.tracking = v as Tracking)} error={errors.tracking} />
 				<div class="grid c2">
+					<Field id="it-lead" label={t('fa.lead')} bind:value={lead} optional inputmode="numeric" dir="ltr" error={errors.lead} placeholder={String(preferred()?.lead_time_days ?? '')} />
+					<Field id="it-safety" label={t('fa.safety')} bind:value={safety} optional inputmode="numeric" dir="ltr" error={errors.safety} placeholder={String(preferred()?.safety_days ?? '')} />
 					<Field id="it-reorder" label={t('items.reorder_level')} bind:value={d.reorder_level} optional inputmode="decimal" dir="ltr" error={errors.reorder_level} hint={d.reorder?.length ? t('stk.overall_replaced') : undefined} />
 					<Field id="it-reorder-qty" label={t('stk.reorder_quantity')} bind:value={d.reorder_quantity} optional inputmode="decimal" dir="ltr" hint={t('stk.reorder_quantity_hint')} error={errors.reorder_quantity} />
 				</div>

@@ -47,7 +47,7 @@
 			items = null;
 			await load(id, arch);
 			const want = page.url.searchParams.get('open'); // links from the assistant
-			if (want) open(want);
+			if (want) open(want, page.url.searchParams.get('tab') === 'stock' ? 'stock' : 'details');
 			else if (page.url.searchParams.has('new') && canWrite()) creating = true;
 		});
 	});

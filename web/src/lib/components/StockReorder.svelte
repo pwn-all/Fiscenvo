@@ -5,7 +5,7 @@
 	import { get, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { money, num } from '#lib/format.ts';
+	import { date, money, num } from '#lib/format.ts';
 	import { isDecimal } from '#lib/validators.ts';
 	import { bySupplier, locName, type Location, type Suggestion } from '#lib/inventory.ts';
 	import type { PoSummary, Supplier } from '#lib/purchasing.ts';
@@ -114,7 +114,12 @@
 									{#if canWrite()}
 										<td class="pick"><input type="checkbox" bind:checked={r.pick} aria-label={t('stk.order_item', { name: r.name })} /></td>
 									{/if}
-									<td><span class="stack tiny"><a href="/c/{cid}/items?open={r.item_id}&tab=stock">{r.name}</a><span class="small muted">{money(r.unit_cost)}</span></span></td>
+									<td><span class="stack tiny"><a href="/c/{cid}/items?open={r.item_id}&tab=stock">{r.name}</a><span class="small muted">{money(r.unit_cost)}</span>
+					{#if r.daily_demand}
+						<span class="small">{t('fa.demand')} {num(r.daily_demand)}</span>
+						{#if r.order_by}<strong class="small">{t('fa.order')} {date(r.order_by)}</strong>{/if}
+						{#if r.stock_out}<span class="small muted">{t('fa.out')} {date(r.stock_out)}</span>{/if}
+					{/if}</span></td>
 									<td>{where(r)}</td>
 									<td class="num warn-text">{num(r.on_hand)}</td>
 									<td class="num">{num(r.on_order)}</td>

@@ -132,11 +132,23 @@ Notes:
   open (`export_evidence.excise_deducted`): two identical exports, one with its evidence, deduct only that one.
   Evidence completed after that period was filed deducts nothing there: claim it in box 7 of a later return. Removing
   the evidence of a deduction already in a filed period is refused (`409 period_locked`).
-- A deduction equals the tax previously paid (Executive Regulation Art. 16). Fiscenvo computes it at the
-  rate and price of the deduction date. **Limit:** when the rate or price changed between payment and
-  deduction, correct box 7 on the return: the entered amount may be negative, as long as box 7 stays at
-  zero or more (`422 adjustments.7: out_of_range`). Approval checks it again on the live figures
-  (`409 deductible_negative`), as a derived deduction under the correction can disappear later.
+- [Excise Executive Regulation](https://mof.gov.ae/wp-content/uploads/2025/12/Cabinet-Decision-No-37-of-2017-on-the-Executive-Regulation-of-Federal-Decree-Law-No-7-of-2017-on-Excise-Tax-and-its-amendments-en.pdf)
+  Art. 16(1)–(4) limits relief to duty paid on the same goods, in the period of entitlement or the next.
+  New imports, production and releases into stock keep the unit duty at entry. The company key lets the
+  app reconstruct older sealed receipts on demand. Migration 0190 preserves the old calculation through
+  the last locked date. Filed returns retain their snapshots.
+- Ordinary issues and eligible deductions consume the named batch first, otherwise the item's earliest
+  duty-paid stock. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
+  receipt, lot, quantity, tax and declaration file. A thousand 330 ml cans taxed at AED 1 each in
+  December 2025 still support AED 1,000 on export after the 1 January 2026 sugar change (CD 197/2025).
+- For a duty-paid purchase from a registered supplier, record `supplier_excise_declaration` with AED
+  `per_unit` and `file` (an existing company file ID) on the receipt. Keep the invoice and evidence
+  identifying the same goods. Opening stock takes the same declaration for the duty paid on it before the books
+  started here. Unsupported units contribute zero and trigger `excise_deduction_evidence_missing`.
+  Check the declaration and continued availability of evidence before claiming.
+- Manual box 7 remains available for price or rate falls and the additional sugar transition relief
+  (FTA Decision 11/2025 Arts. 2–3, including the laboratory report and January–June 2026 window).
+  Check prior claims before entering adjustments. The resulting box cannot be negative.
 - Only documents that move goods count: invoices, and credit notes for a cancelled supply or returned
   goods (VAT Law Art. 61(1)(a) and (d)). Debit notes and credit notes that only change the price or the
   tax are no release, deduction, zone movement or stamp need. This is decided once when the document

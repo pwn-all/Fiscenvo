@@ -315,9 +315,125 @@ fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(d)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Declaration {
+    pub per_unit: Decimal,
+    pub file: Uuid,
+}
+
+impl Declaration {
+    pub async fn validate(
+        &self,
+        st: &AppState,
+        ctx: &CompanyCtx,
+        item: &Item,
+        m: &items::MovementData,
+    ) -> AppResult<()> {
+        // Opening stock carries the duty paid before the books started here, with its evidence, like a purchase.
+        if !matches!(m.kind.as_str(), "receipt" | "opening") || m.excise.is_some() || item.data.excise.is_none() {
+            return Err(AppError::field("supplier_excise_declaration", "invalid"));
+        }
+        let mut errors = Errors::default();
+        errors.decimal(
+            "supplier_excise_declaration.per_unit",
+            self.per_unit,
+            Decimal::new(1, 4),
+            Decimal::from(1_000_000_000),
+            4,
+        );
+        errors.finish()?;
+        if !crate::files::visible(st, ctx, self.file, false).await? {
+            return Err(AppError::field("supplier_excise_declaration.file", "invalid"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PaidLayer {
+    receipt: Uuid,
+    lot: Option<String>,
+    quantity: Decimal,
+    tax: Decimal,
+    file: Option<Uuid>,
+    supported: bool,
+}
+
+/// Excise ER Art. 16(2)-(4). Keep a balance in fils so split deductions never round up past the receipt.
+fn allocate(events: &mut Vec<Ev>, from: Option<Date>) {
+    let mut stock: HashMap<Uuid, Vec<PaidLayer>> = HashMap::new();
+    events.sort_by_key(|e| (e.date, !e.incoming(), e.source_id));
+    for e in events.iter_mut() {
+        let pool = stock.entry(e.item_id).or_default();
+        let incoming = e.incoming();
+        if !incoming && e.box_id != "7" && e.kind != "issue" {
+            continue;
+        }
+        let mut left = e.quantity;
+        let mut tax = e.tax;
+        let mut parts: Vec<_> = e.lots.iter().map(|l| (l.lot.clone(), l.quantity)).collect();
+        let rest = left - parts.iter().map(|l| l.1).sum::<Decimal>();
+        if rest > Decimal::ZERO {
+            parts.push((None, rest));
+        }
+        let mut paid = Decimal::ZERO;
+        for (lot, mut qty) in parts {
+            if incoming {
+                let part = if qty == left { tax } else { round2(tax * qty / left) };
+                pool.push(PaidLayer {
+                    receipt: e.source_id,
+                    lot,
+                    quantity: qty,
+                    tax: part,
+                    file: e.file,
+                    supported: e.kind != "purchase" || e.file.is_some(),
+                });
+                tax -= part;
+                left -= qty;
+            } else {
+                for layer in pool.iter_mut().filter(|l| lot.is_none() || l.lot == lot) {
+                    if qty <= Decimal::ZERO {
+                        break;
+                    }
+                    let n = qty.min(layer.quantity);
+                    let amount = if n == layer.quantity { layer.tax } else { round2(layer.tax * n / layer.quantity) };
+                    layer.tax -= amount;
+                    layer.quantity -= n;
+                    qty -= n;
+                    e.missing |= !layer.supported;
+                    paid += amount;
+                    e.paid.push(PaidLayer { tax: amount, quantity: n, ..layer.clone() });
+                }
+                pool.retain(|l| l.quantity > Decimal::ZERO);
+                e.missing |= qty > Decimal::ZERO;
+            }
+        }
+        if e.box_id == "7" {
+            if from.is_none_or(|d| e.date >= d) {
+                e.tax = -paid;
+            } else {
+                e.missing = false;
+            }
+        }
+    }
+    events.retain(|e| !e.box_id.is_empty());
+    events.sort_by_key(|e| (e.date, e.source_id));
+}
+
+impl Ev {
+    fn incoming(&self) -> bool {
+        self.kind == "purchase" || (self.capitalise && self.box_id != "7")
+    }
+}
+
 /// One excise event: tax due (`tax` ≥ 0, boxes 1–4 of the EX200 return) or deductible (`tax` ≤ 0, box 7).
 #[derive(Serialize, Clone, Debug)]
 pub struct Ev {
+    pub tax_paid_per_unit: Option<Decimal>,
+    lots: Vec<items::LotLine>,
+    paid: Vec<PaidLayer>,
+    file: Option<Uuid>,
+    missing: bool,
     #[serde(serialize_with = "ymd")]
     pub date: Date,
     pub item_id: Uuid,
@@ -351,6 +467,7 @@ pub struct Books {
     pub invoices: Vec<Stored>,
     /// From this day excise per unit rounds half away from zero (`unit_tax`); `None`: always (migration 0097).
     pub half_up_from: Option<Date>,
+    paid_from: Option<Date>,
 }
 
 impl Books {
@@ -382,6 +499,10 @@ impl Books {
             movements: items::load_movements(st, ctx).await?,
             transfers: inventory::load_transfers(st, ctx).await?,
             invoices,
+            paid_from: sqlx::query_scalar("SELECT excise_paid_from FROM companies WHERE id=$1")
+                .bind(ctx.id)
+                .fetch_one(&st.db)
+                .await?,
             half_up_from: sqlx::query_scalar("SELECT excise_half_up_from FROM companies WHERE id = $1")
                 .bind(ctx.id)
                 .fetch_one(&st.db)
@@ -461,30 +582,54 @@ pub fn export_deducted(b: &Books, s: &Stored) -> bool {
 pub fn derive(b: &Books) -> Vec<Ev> {
     let mut out = Vec::new();
     let main = b.main();
-    let mut push =
-        |date: Date, item: &ExciseItem, item_id, kind, box_id, qty: Decimal, loc, source, id, reference: &str| {
-            if !b.profile.active_on(date) || qty.is_zero() {
-                return;
+    let mut push = |date: Date,
+                    item: &ExciseItem,
+                    item_id,
+                    kind,
+                    box_id,
+                    qty: Decimal,
+                    loc,
+                    source,
+                    id,
+                    reference: &str,
+                    lots: &[items::LotLine],
+                    declaration: Option<&Declaration>,
+                    frozen: Option<Decimal>| {
+        if !b.profile.active_on(date) || qty.is_zero() {
+            return;
+        }
+        let (value, mut t) = tax(item, date, qty, b.half_up(date));
+        let per_unit = if kind == "purchase" {
+            let per = declaration.map(|d| d.per_unit);
+            t = round2(per.unwrap_or_default() * qty);
+            per
+        } else {
+            if let Some(rate) = frozen {
+                t = round2(rate * qty);
             }
-            // shortcut: a deduction uses the rate and price of its own date, not of the payment it reverses;
-            // the user corrects box 7 when they differ. Track the paid tax per batch to make it exact.
-            let (value, t) = tax(item, date, qty, b.half_up(date));
-            out.push(Ev {
-                date,
-                item_id,
-                kind,
-                box_id,
-                quantity: qty,
-                value,
-                tax: if box_id == "7" { -t } else { t },
-                location_id: loc,
-                source,
-                source_id: id,
-                reference: reference.to_string(),
-                capitalise: matches!(kind, "import" | "production" | "enter_zone")
-                    || (kind == "release" && source == "transfer"),
-            });
+            (box_id != "7").then(|| frozen.unwrap_or_else(|| unit_tax(item, date, b.half_up(date))))
         };
+        out.push(Ev {
+            tax_paid_per_unit: per_unit,
+            lots: lots.to_vec(),
+            file: declaration.map(|d| d.file),
+            paid: Vec::new(),
+            missing: false,
+            date,
+            item_id,
+            kind,
+            box_id,
+            quantity: qty,
+            value,
+            tax: if box_id == "7" { -t } else { t },
+            location_id: loc,
+            source,
+            source_id: id,
+            reference: reference.to_string(),
+            capitalise: matches!(kind, "import" | "production" | "enter_zone")
+                || (kind == "release" && source == "transfer"),
+        });
+    };
     for m in &b.movements {
         let Some((_, x)) = b.excise(m.item_id) else { continue };
         let Some(date) = v::parse_date(&m.data.date) else { continue };
@@ -503,10 +648,26 @@ pub fn derive(b: &Books) -> Vec<Ev> {
                 // Nothing crosses customs here, so box 3 even in a customs zone (EX202A, EX203B).
                 (if k == "lost" { "lost" } else { "consumed" }, "3")
             }
+            ("receipt" | "opening" | "adjustment", _, false) if m.data.quantity > Decimal::ZERO => ("purchase", ""),
+            ("adjustment", _, false) => ("issue", ""),
             _ => continue,
         };
         let reference = m.data.permit_no.clone().or_else(|| m.data.reason.clone()).unwrap_or_default();
-        push(date, x, m.item_id, kind, box_id, m.data.quantity.abs(), loc, "stock", m.id, &reference);
+        push(
+            date,
+            x,
+            m.item_id,
+            kind,
+            box_id,
+            m.data.quantity.abs(),
+            loc,
+            "stock",
+            m.id,
+            &reference,
+            &m.data.lots,
+            m.data.supplier_excise_declaration.as_ref(),
+            m.data.tax_paid_per_unit,
+        );
     }
     for t in b.transfers.iter().filter(|t| t.status == "sent" || t.status == "received") {
         let d = &t.doc;
@@ -525,22 +686,40 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         let Some(date) = date.as_deref().and_then(v::parse_date) else { continue };
         for l in &d.input.lines {
             let Some((_, x)) = b.excise(l.item_id) else { continue };
-            push(date, x, l.item_id, kind, box_id, l.quantity, loc, "transfer", t.id, &t.number);
+            push(
+                date,
+                x,
+                l.item_id,
+                kind,
+                box_id,
+                l.quantity,
+                loc,
+                "transfer",
+                t.id,
+                &t.number,
+                &l.lots,
+                None,
+                d.release_tax.get(&l.item_id).copied(),
+            );
         }
     }
     for s in &b.invoices {
         let Some(date) = v::parse_date(&s.doc.input.issue_date) else { continue };
-        let Some(kind) = invoice_kind(b, s) else { continue };
         let loc = s.doc.input.location_id.unwrap_or(main);
-        let box_id = if kind == "release" { b.release_box(loc) } else { "7" };
+        let (kind, box_id) = match invoice_kind(b, s) {
+            Some("release") => ("release", b.release_box(loc)),
+            Some(k) => (k, "7"),
+            None if s.kind == "invoice" && moves_goods(s) && b.zone(loc).is_none() => ("issue", ""),
+            _ => continue,
+        };
         let number = s.number.clone().unwrap_or_default();
         for l in &s.doc.input.lines {
             let Some(id) = l.item_id else { continue };
             let Some((_, x)) = b.excise(id) else { continue };
-            push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number);
+            push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number, &l.lots, None, None);
         }
     }
-    out.sort_by_key(|a| (a.date, a.source_id));
+    allocate(&mut out, b.paid_from);
     out
 }
 
@@ -580,7 +759,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
 // shortcut: reloads the items, movements and transfers the valuation already decrypted; pass them in when
 // valuations of excise-registered companies become a hot path.
 pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Event)>> {
-    let Some(b) = Books::load(st, ctx, false).await? else { return Ok(Vec::new()) };
+    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
     let mut out: Vec<(Uuid, Event)> = derive(&b)
         .into_iter()
         .filter(|e| e.capitalise && !e.tax.is_zero())
@@ -775,6 +954,7 @@ fn line(b: &Books, e: &Ev) -> Value {
     json!({
         "date": e.date.to_string(), "item_id": e.item_id, "item_code": code(i), "item_name": i.data.name,
         "designated_price": x.retail_price, "quantity": e.quantity, "value": e.value, "tax": e.tax.abs(),
+        "tax_paid_per_unit":e.tax_paid_per_unit,"paid_layers":e.paid,
         "kind": e.kind, "box": e.box_id, "zone": b.zone(e.location_id).and_then(|l| l.data.designated_zone.clone()),
         "source": e.source, "source_id": e.source_id, "reference": e.reference,
     })
@@ -912,6 +1092,11 @@ pub async fn figures(
             checks.push(filings::Check { code: code.into(), severity: severity.into(), count: refs.len(), refs });
         }
     };
+    check(
+        "excise_deduction_evidence_missing",
+        "warning",
+        events.iter().filter(|e| e.missing).map(|e| e.source_id.to_string()).collect(),
+    );
     let in_period = |d: &str| v::parse_date(d).is_some_and(|d| p.start <= d && d <= p.end);
     let has_excise = |s: &Stored| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some()));
     check(
@@ -1718,6 +1903,49 @@ mod tests {
         assert!(movement_event_ok("adjustment", d("-1"), "lost"));
         assert!(!movement_event_ok("adjustment", d("1"), "input"), "only units going out");
         assert!(!movement_event_ok("opening", d("1"), "import"));
+    }
+
+    #[test]
+    fn named_batches_split_declared_duty_to_the_last_fils() {
+        let file = Uuid::now_v7();
+        let event = |day, kind: &'static str, lot: Option<&str>, q: &str, tax: &str| {
+            let quantity = d(q);
+            Ev {
+                date: Date::from_calendar_date(2026, time::Month::January, day).unwrap(),
+                item_id: Uuid::nil(),
+                kind,
+                box_id: if kind == "purchase" { "" } else { "7" },
+                quantity,
+                value: Decimal::ZERO,
+                tax: d(tax),
+                location_id: Uuid::nil(),
+                source: "stock",
+                source_id: Uuid::now_v7(),
+                reference: String::new(),
+                capitalise: false,
+                missing: false,
+                paid: vec![],
+                file: Some(file),
+                tax_paid_per_unit: None,
+                lots: lot
+                    .map(|l| items::LotLine { lot: Some(l.into()), quantity, ..Default::default() })
+                    .into_iter()
+                    .collect(),
+            }
+        };
+        let mut events = vec![event(1, "purchase", Some("A"), "1", "3"), event(2, "purchase", Some("B"), "3", "1")];
+        for day in 3..=6 {
+            events.push(event(day, "export", Some("B"), "1", "-2"));
+        }
+        events.push(event(7, "export", None, "1", "-2"));
+        let mut legacy = events.clone();
+        let cut = events[3].date;
+        allocate(&mut legacy, Some(cut));
+        assert_eq!((legacy[0].tax, legacy[1].tax), (d("-2"), d("-0.34")));
+        allocate(&mut events, None);
+        assert_eq!(events.iter().map(|e| e.tax).collect::<Vec<_>>(), ["-0.33", "-0.34", "-0.33", "0", "-3"].map(d));
+        assert_eq!(events[0].paid[0].file, Some(file));
+        assert!(events[3].missing);
     }
 
     #[test]

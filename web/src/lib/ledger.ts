@@ -7,6 +7,7 @@ export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense
 /** `role`: kept for a role of the backend's ROLE_ACCOUNTS (interest income or expense), on its code or the next free one. */
 export type Account = { code: string; name: string; type: AccountType; custom: boolean; role?: string; balance?: string };
 export type LedgerSettings = {
+	framework?: string;
 	basis: Basis;
 	accounts: Account[];
 	cash_basis_limit: number;
@@ -99,7 +100,21 @@ export type FxReport = {
 	}[];
 };
 
+export type AssetClass = { id: string; name: string; useful_life_months: number; method: string; rate: string | null; total_units: string | null; };
+export type AssetChange = { date: string; amount: string; };
 export type FixedAsset = {
+	class_id?: string;
+	class?: AssetClass;
+	method: string;
+	rate?: string;
+	total_units?: string;
+	tag?: string;
+	location?: string;
+	custodian?: string;
+	in_use_from?: string;
+	impairments: AssetChange[];
+	production: AssetChange[];
+	partial_disposals: AssetChange[];
 	id: string;
 	source: 'manual' | 'expense';
 	name: string;

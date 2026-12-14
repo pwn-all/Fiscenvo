@@ -659,6 +659,8 @@ export type ExpenseInput = {
 	service_end?: string;
 	capitalize?: boolean;
 	useful_life_months?: number;
+	class_id?: string;
+	lease_id?: string;
 	paid_at?: string;
 	payment_method?: 'bank_transfer' | 'card' | 'credit_card' | 'cheque' | 'cash' | 'employee' | 'marketplace';
 	deductibility?: string;

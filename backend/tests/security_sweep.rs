@@ -532,6 +532,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/refunds/",
     "invoices/{id}/write-offs/",
     "items/",
+    "ledger/leases/",
     "ledger/fixed-assets/",
     "ledger/fx-revaluations/",
     "ledger/journals/",
@@ -829,6 +830,16 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "name": format!("{m} van"), "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })
     );
     ids.insert("ledger/fixed-assets/".into(), id_of(&asset));
+    b.ok("PUT", &url("ledger/settings"), Some(json!({"framework":"ifrs"}))).await;
+    post!(
+        "ledger/asset-classes",
+        json!({"name":format!("{m} assets"),"cost_account":"1500","accumulated_account":"1590","expense_account":"7200","useful_life_months":48})
+    );
+    let lease = post!(
+        "ledger/leases",
+        json!({"name":format!("{m} office"),"start":"2026-01-01","payment":"1000","annual_rate":"5","term_months":24})
+    );
+    ids.insert("ledger/leases/".into(), id_of(&lease));
     // A revaluation run (no foreign-currency balances yet: it restates nothing).
     let run = post!("ledger/fx-revaluations", json!({ "date": "2026-10-31" }));
     ids.insert("ledger/fx-revaluations/".into(), id_of(&run));

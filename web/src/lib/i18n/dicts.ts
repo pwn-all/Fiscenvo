@@ -3,6 +3,7 @@
 import { en as coreEn } from './en.ts';
 import { ar as coreAr } from './ar.ts';
 // Each feature keeps its strings in its own file.
+import * as assets from './modules/assets.ts';
 import * as ledger from './modules/ledger.ts';
 import * as items from './modules/items.ts';
 import * as inventory from './modules/inventory.ts';
@@ -74,6 +75,7 @@ import * as hrextras from './modules/hrextras.ts';
 
 export const en = {
 	...coreEn,
+	...assets.en,
 	...ledger.en,
 	...items.en,
 	...inventory.en,
@@ -150,6 +152,7 @@ export type Key = keyof typeof en;
 
 export const ar: Record<Key, string> = {
 	...coreAr,
+	...assets.ar,
 	...ledger.ar,
 	...items.ar,
 	...inventory.ar,

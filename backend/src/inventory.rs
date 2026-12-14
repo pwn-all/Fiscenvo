@@ -621,6 +621,8 @@ pub struct TransferInput {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct TransferDoc {
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub release_tax: HashMap<Uuid, Decimal>,
     #[serde(flatten)]
     pub input: TransferInput,
     /// Units leave the source on this date…
@@ -838,6 +840,19 @@ async fn transfer_action(
         crate::excise::check_stamps(&st, &ctx, &mut tx, t.id, crate::excise::Pending::Transfer(&t.doc)).await?;
         // The batches and serials leaving the source, frozen on the transfer.
         let date = day.expect("sent date");
+        if load_locations(&st, &ctx)
+            .await?
+            .iter()
+            .any(|l| l.id == t.doc.input.from_location_id && l.data.designated_zone.is_some())
+        {
+            for item in items::load_items(&st, &ctx).await? {
+                if ids.contains(&item.id)
+                    && let Some(x) = &item.data.excise
+                {
+                    t.doc.release_tax.insert(item.id, crate::excise::unit_tax(x, date, true));
+                }
+            }
+        }
         let wants = t
             .doc
             .input
@@ -1309,6 +1324,12 @@ async fn count_sheet(
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Suggestion {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_demand: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_out: Option<String>,
     pub item_id: Uuid,
     pub name: String,
     pub sku: Option<String>,
@@ -1337,19 +1358,65 @@ pub fn suggestions(
     let mut out = Vec::new();
     for item in catalogue {
         let Some(val) = vals.get(&item.id) else { continue };
-        for (location, level, quantity) in items::rules(item) {
+        let today = invoices::today();
+        let data = &item.data;
+        let supplier = data.supplier.as_ref();
+        let lead = data.lead_time_days.or_else(|| supplier?.lead_time_days);
+        let safety = data.safety_days.or_else(|| supplier?.safety_days).unwrap_or_default();
+        let mut rules = items::rules(item);
+        let forecast_only = rules.is_empty();
+        if forecast_only && lead.is_some() && data.track_stock && !data.archived {
+            rules.push((None, Decimal::ZERO, None));
+        }
+        for (location, level, quantity) in rules {
             let on_hand = items::on_hand_at(val, location);
-            if on_hand > level {
-                continue;
-            }
             let ordered: Decimal = on_order
                 .iter()
                 .filter(|((i, l), _)| *i == item.id && location.is_none_or(|x| x == *l))
                 .map(|(_, q)| *q)
                 .sum();
             let short = level - on_hand - ordered;
-            let quantity = if short < Decimal::ZERO { Decimal::ZERO } else { quantity.unwrap_or(level).max(short) };
+            let low = !forecast_only && on_hand <= level;
+            let mut quantity =
+                if low && short >= Decimal::ZERO { quantity.unwrap_or(level).max(short) } else { Decimal::ZERO };
+            let (mut daily_demand, mut order_by, mut stock_out) = (None, None, None);
+            if let Some(lead) = lead {
+                let issued: Decimal = val
+                    .history
+                    .iter()
+                    .filter(|a| {
+                        matches!(a.kind, EventKind::Sale | EventKind::Delivery | EventKind::Adjustment)
+                            && a.quantity < Decimal::ZERO
+                            && location.is_none_or(|l| l == a.location_id)
+                            && (0..90).contains(&(today - a.date).whole_days())
+                    })
+                    .map(|a| -a.quantity)
+                    .sum();
+                let horizon = i64::from(lead) + i64::from(safety);
+                let stock = on_hand + ordered;
+                daily_demand = Some((issued / Decimal::from(90)).round_dp(6));
+                if issued > Decimal::ZERO {
+                    let coverage = stock * Decimal::from(90);
+                    let need = issued * Decimal::from(horizon);
+                    if coverage < need {
+                        quantity = quantity.max((need / Decimal::from(90)).ceil() - stock);
+                    }
+                    if let Ok(days) = i64::try_from((coverage / issued).floor())
+                        && days.abs_diff(0) < 3_000_000
+                    {
+                        let on = |n| today.checked_add(time::Duration::days(n)).map(|d| d.to_string());
+                        order_by = on(days - horizon);
+                        stock_out = on(days);
+                    }
+                }
+            }
+            if !low && quantity <= Decimal::ZERO {
+                continue;
+            }
             out.push(Suggestion {
+                daily_demand,
+                order_by,
+                stock_out,
                 item_id: item.id,
                 name: item.data.name.clone(),
                 sku: item.data.sku.clone(),
@@ -1386,7 +1453,11 @@ async fn on_order(st: &AppState, ctx: &CompanyCtx, main: Uuid) -> AppResult<Hash
 
 pub async fn reorder_list(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Suggestion>> {
     let catalogue = items::load_items(st, ctx).await?;
-    if catalogue.iter().all(|i| items::rules(i).is_empty()) {
+    if catalogue.iter().all(|i| {
+        items::rules(i).is_empty()
+            && i.data.lead_time_days.is_none()
+            && i.data.supplier.as_ref().is_none_or(|s| s.lead_time_days.is_none())
+    }) {
         return Ok(Vec::new());
     }
     let vals = items::valuations(st, ctx, &catalogue).await?;
@@ -1893,6 +1964,59 @@ mod tests {
         assert_eq!(parts[0], (Some(a), d("3"), d("10.00")));
         assert_eq!(parts[1], (Some(b), d("6"), d("20.00")), "the largest part takes the rounding rest");
         assert_eq!(parts[2], (None, d("1"), d("3.33")));
+    }
+
+    #[test]
+    fn reorder_uses_ninety_days_and_open_orders() {
+        let location = Uuid::now_v7();
+        let mut item = Item {
+            id: Uuid::now_v7(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            data: ItemData {
+                track_stock: true,
+                reorder_level: Some(d("100")),
+                supplier: Some(Supplier { lead_time_days: Some(45), ..Default::default() }),
+                ..Default::default()
+            },
+        };
+        let today = invoices::today();
+        let event = |age, kind, quantity| Event {
+            date: today - time::Duration::days(age),
+            kind,
+            quantity: d(quantity),
+            unit_cost: None,
+            location,
+            source_id: Uuid::now_v7(),
+            reference: String::new(),
+            expense_linked: false,
+            lots: vec![],
+            receipt: None,
+        };
+        let mut events = vec![event(90, EventKind::Sale, "-1"), event(1, EventKind::Transfer, "-500")];
+        let run = |item: &Item, events: Vec<Event>, ordered: &str| {
+            let mut val = items::value(events, d("1"));
+            val.on_hand = d("300");
+            suggestions(
+                std::slice::from_ref(item),
+                &[(item.id, val)].into(),
+                &[((item.id, location), d(ordered))].into(),
+            )
+        };
+        assert!(run(&item, events.clone(), "0").is_empty());
+        events.extend([event(89, EventKind::Sale, "-800"), event(0, EventKind::Adjustment, "-100")]);
+        for (incoming, qty) in [("0", "150"), ("100", "50"), ("149", "1")] {
+            let list = run(&item, events.clone(), incoming);
+            assert_eq!((list[0].quantity, list[0].daily_demand), (d(qty), Some(d("10"))));
+            if incoming == "0" {
+                assert_eq!(list[0].order_by, Some((today - time::Duration::days(15)).to_string()));
+            }
+        }
+        assert!(run(&item, events.clone(), "150").is_empty());
+        item.data.lead_time_days = Some(30);
+        assert!(run(&item, events.clone(), "0").is_empty());
+        item.data.safety_days = Some(1);
+        assert_eq!(run(&item, events, "0")[0].quantity, d("10"));
     }
 
     #[test]
