@@ -641,6 +641,8 @@ pub struct InvoiceDoc {
     /// New asset-only sales keep currency rounding with disposal income.
     #[serde(default)]
     pub asset_only_net: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intra_group: bool,
     /// Set on issue when e-invoicing applies to it: the last day to issue and transmit it (`mandate::deadline`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub einvoice_due: Option<String>,
@@ -2092,8 +2094,8 @@ pub async fn issue_with(
         return Err(AppError::conflict("conflict", "Already issued"));
     }
     need_assets(ctx, &s.doc.input)?;
-    let seller = ctx.profile(&st.db).await?;
-    let customer = customers::load(
+    let mut seller = ctx.profile(&st.db).await?;
+    let mut customer = customers::load(
         &st.db,
         ctx,
         s.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?,
@@ -2127,6 +2129,7 @@ pub async fn issue_with(
     let mut inherited_b2c = None;
     let mut inherited_deemed = None;
     let mut inherited_exclusion = None;
+    let mut inherited_intra = None;
     let mut bill = None;
     if let Some(original) = original {
         let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
@@ -2165,6 +2168,7 @@ pub async fn issue_with(
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
+        inherited_intra = Some(o.doc.intra_group);
         // Its VAT was relieved as a bad debt: a credit note would reduce it a second time.
         if credit && o.doc.bad_debts().unrecovered > Decimal::ZERO {
             return Err(AppError::conflict(
@@ -2201,6 +2205,34 @@ pub async fn issue_with(
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
+    // A registered VAT group (docs/TAX-FILING.md "VAT groups"): a member's documents carry the group TRN, and a supply
+    // to another member is disregarded (Decree-Law Art. 14(4)): out of scope. A note follows the invoice it corrects.
+    if let Some(g) = crate::vat_group::load(st, ctx).await? {
+        let on = crate::filings::tax_date(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        let member = g.member(ctx.id).is_some_and(|m| m.covers(on));
+        if member {
+            seller.trn = Some(g.trn.clone());
+        }
+        s.doc.intra_group =
+            inherited_intra.unwrap_or_else(|| member && g.internal(ctx.id, customer.data.trn.as_deref(), on));
+        if member || s.doc.intra_group {
+            customer.data.same_vat_group = s.doc.intra_group;
+        }
+        if s.doc.intra_group {
+            if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
+                return Err(AppError::field("customer_id", "invalid"));
+            }
+            for l in &mut s.doc.input.lines {
+                l.tax_category = "O".into();
+                l.would_be_taxable = false;
+                l.exemption_code = None;
+            }
+            for a in &mut s.doc.input.adjustments {
+                a.tax_category = "O".into();
+                a.exemption_code = None;
+            }
+        }
+    }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(Box::new(seller));

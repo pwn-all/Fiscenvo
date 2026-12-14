@@ -1662,6 +1662,16 @@ struct Range {
     to: Option<String>,
 }
 
+// Derived from the sealed membership on the tax point, so the client cannot set the flag.
+fn tagged(mut value: Value, ctx: &CompanyCtx, data: &ExpenseData, group: Option<&crate::vat_group::Group>) -> Value {
+    if let (Some(g), Some(day)) = (group, data.tax_point())
+        && g.internal(ctx.id, data.supplier_trn.as_deref(), day)
+    {
+        value["intra_group"] = json!(true);
+    }
+    value
+}
+
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range>) -> AppResult<Json<Vec<Value>>> {
     let parse = |s: &Option<String>, f: &'static str| {
         s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(f, "invalid_date"))).transpose()
@@ -1671,7 +1681,8 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let all = load_range_all(&st, &ctx, from, to).await?;
     let locked = |e: &StoredExpense| locked_until.is_some_and(|l| e.data.tax_point().is_some_and(|d| d <= l));
-    Ok(Json(all.iter().map(|e| out(e, locked(e), frozen)).collect()))
+    let g = crate::vat_group::load(&st, &ctx).await?;
+    Ok(Json(all.iter().map(|e| tagged(out(e, locked(e), frozen), &ctx, &e.data, g.as_ref())).collect()))
 }
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
@@ -1693,7 +1704,8 @@ async fn read(
 ) -> AppResult<Json<Value>> {
     let e = load_one(&st, &ctx, id).await?;
     let locked = filings::is_locked(&st.db, ctx.id, e.data.tax_point()).await?;
-    Ok(Json(out(&e, locked, filings::adjusting_only(&st.db, ctx.id).await?)))
+    let v = out(&e, locked, filings::adjusting_only(&st.db, ctx.id).await?);
+    Ok(Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
 }
 
 /// Stores a validated expense, optionally with its source file (receipt photo or PDF) as attachment;
@@ -1847,7 +1859,11 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
         crate::aml::after_save(&st, &ctx, &ev).await?;
     }
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
-    Ok((StatusCode::CREATED, Json(out(&e, false, frozen))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(tagged(out(&e, false, frozen), &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())),
+    )
+        .into_response())
 }
 
 pub async fn update(
@@ -1985,7 +2001,7 @@ pub async fn update(
             crate::rules::emit(&st, ctx.id, "expense", id, "submitted", &[], &[]).await;
         }
     }
-    Ok(Json(out(&e, false, frozen)))
+    Ok(Json(tagged(out(&e, false, frozen), &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
 }
 
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
@@ -2111,6 +2127,13 @@ pub(crate) async fn ensure_open(
     data: &ExpenseData,
     imported: Option<Date>,
 ) -> AppResult<()> {
+    if let Some(day) = data.tax_point()
+        && data.supplier_trn.is_some()
+        && data.parts().iter().any(|d| d.treatment != "out_of_scope")
+        && crate::vat_group::load(st, ctx).await?.is_some_and(|g| g.internal(ctx.id, data.supplier_trn.as_deref(), day))
+    {
+        return Err(AppError::field("treatment", "out_of_scope"));
+    }
     filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(data, imported)).await
 }
 
@@ -3894,6 +3917,8 @@ mod tests {
         let quarters = crate::filings::Settings {
             vat_months: 3,
             vat_anchor: day("2027-01-01"),
+            vat_first_end: None,
+            vat_final: None,
             ct_year_end_month: 12,
             reminders: false,
             ct_first: None,

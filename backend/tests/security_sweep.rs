@@ -542,6 +542,7 @@ pub const KEYS: &[&str] = &[
     "filings/vat/",
     "filings/{kind}/",
     "groups/",
+    "groups/{id}/intercompany/",
     "history/",
     "history/{kind}/",
     "hooks/",
@@ -1133,6 +1134,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let group = json!({ "name": format!("{m} group"), "companies": [cid, id_of(&second["company"])] });
     let group = b.ok("POST", "/api/groups", Some(group)).await;
     ids.insert("groups/".into(), id_of(&group));
+    ids.insert("groups/{id}/intercompany/".into(), ids["invoices/"].clone());
     // A deleted customer for the trash.
     let gone = post!(
         "customers",
@@ -2149,6 +2151,27 @@ async fn query_parameters() {
 async fn request_size_limits() {
     let Some(w) = world().await else { return };
     let (mut owner, cid) = w.owner("Samir", "Sizes Trading LLC").await;
+    let second = owner.ok("POST", "/api/companies", Some(json!({"profile":profile("Sizes East LLC")}))).await;
+    let group = owner
+        .ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[cid,id_of(&second["company"])]})))
+        .await;
+    let group = format!("/api/groups/{}", id_of(&group));
+    let registration = format!("{group}/vat-group");
+    let (mut other, _) = w.owner("Zain", "Outside LLC").await;
+    for (method, path) in [
+        ("GET", registration.clone()),
+        ("GET", format!("{group}/intercompany?as_of=2026-03-31")),
+        ("POST", format!("{group}/intercompany/{cid}/mirror")),
+    ] {
+        assert_eq!(other.call(method, &path, None).await.0, StatusCode::NOT_FOUND);
+    }
+    let body = json!({"representative":cid,"trn":"' OR 1=1","members":[]});
+    assert_eq!(owner.call("PUT", &registration, Some(body.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(other.call("PUT", &registration, Some(body)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        owner.call("GET", &format!("{group}/intercompany?as_of=%27%20OR%201=1"), None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let base = format!("/api/companies/{cid}");
     let cust = id_of(
         &owner
@@ -2167,6 +2190,10 @@ async fn request_size_limits() {
     };
     // Beyond the body limit: refused (413 from the limit layer, or 400 from the signature check reading it).
     let big = format!("{{\"name\":\"{}\"}}", "A".repeat(9 * 1024 * 1024)).into_bytes();
+    for (method, path) in [("PUT", registration), ("POST", format!("{group}/intercompany/{cid}/mirror"))] {
+        let (res, _) = timed(method, &path, big.clone()).await;
+        assert!([StatusCode::PAYLOAD_TOO_LARGE, StatusCode::BAD_REQUEST].contains(&res.status));
+    }
     let (res, _) = timed("POST", &format!("{base}/customers"), big.clone()).await;
     assert!([StatusCode::PAYLOAD_TOO_LARGE, StatusCode::BAD_REQUEST].contains(&res.status), "9 MiB → {}", res.status);
     let res = anon(&w.app, "POST", "/api/auth/login", &big, "application/json").await;

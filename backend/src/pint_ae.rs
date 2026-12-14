@@ -36,7 +36,7 @@ pub const FLAG_DEEMED: usize = 1;
 pub const FLAG_MARGIN: usize = 2;
 pub const FLAG_SUMMARY: usize = 3;
 pub const FLAG_AGENT: usize = 5;
-const FLAG_ECOMMERCE: usize = 6;
+pub(crate) const FLAG_ECOMMERCE: usize = 6;
 pub const FLAG_EXPORT: usize = 7;
 /// Flags a self-billed invoice may carry: summary invoice and continuous supply. The others describe sales we
 /// make (free zone, deemed supply, margin scheme, agent billing, e-commerce, exports).

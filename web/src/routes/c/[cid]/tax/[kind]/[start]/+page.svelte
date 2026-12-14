@@ -7,6 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
@@ -46,6 +47,8 @@
 	let f = $state<Filing | null>(null);
 	let error = $state('');
 	let busy = $state<string | false>(false);
+	// EX203D rows of an excise return (box 5).
+	let stockpile = $state<NonNullable<Filing['stockpile']>>([]);
 	let adj = $state<Record<string, string>>({});
 	let adjErrors = $state<Record<string, string>>({});
 	let corrections = $state<VatCorrection[]>([]);
@@ -72,6 +75,7 @@
 	let filedErrors = $state<Record<string, string>>({});
 
 	function apply(next: Filing) {
+		stockpile = next.stockpile?.map((r) => ({ ...r })) ?? [];
 		f = next;
 		const a: Record<string, string> = { ...next.adjustments };
 		// Box 7 is entered in its VAT column: the form has no adjustment column there. Box 9's input is the
@@ -84,8 +88,11 @@
 			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box as VatBoxId];
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
-			const v = auto(b.box) ? '0.00' : b.adjustment;
+			const v = auto(b.box) || (next.vat?.emirate_split && /^1[a-g]$/.test(b.box)) ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
+		}
+		for (const row of next.vat?.emirate_split ?? []) {
+			if (row.box.endsWith('_online')) a[row.box] ??= '0.00';
 		}
 		adj = a;
 		pre2 = { ...blank(), ...next.prefilled?.['2'] };
@@ -164,7 +171,7 @@
 			if (!v?.trim()) continue;
 			// Excise box 7 may be corrected down (EXCISE.md); the server keeps the box at zero or more.
 			if (!isDecimal(v, 2, kind === 'vat' || (kind === 'excise' && k === '7'))) errs[k] = 'invalid_decimal';
-			else if (NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId) && Number(v) > 0) errs[k] = 'max_zero';
+			else if ((k.endsWith('_online') || NON_POSITIVE_ADJUSTMENT_BOXES.includes(k as VatBoxId)) && Number(v) > 0) errs[k] = 'max_zero';
 		}
 		return errs;
 	}
@@ -173,15 +180,16 @@
 		adjErrors = validateAdj();
 		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
 		const sent = Object.entries(adj).filter(([k]) =>
-			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
+			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
 		);
-		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, v?.trim() || '0']));
+		const adjustments = Object.fromEntries(sent.map(([k, v]) => [k, decimalInput(v?.trim() || '0')]));
 		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
 		if (kind === 'ct') {
 			body.sbr_elected = sbr;
 			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
 			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: x.increase.trim() || '0', description: x.description.trim() }));
 		}
+		if (kind === 'excise') body.stockpile = stockpile.map((r) => ({ ...r, previous_duty: decimalInput(r.previous_duty), excluded: decimalInput(r.excluded) }));
 		if (kind === 'excise') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
 		if (kind === 'vat') {
@@ -342,7 +350,8 @@
 
 				<section class="card flush">
 					<div class="table-wrap">
-						<table class="table vat">
+						<table class="table vat" class:split={!!f.vat.emirate_split}>
+							{#if f.vat?.group_trn}<caption>{t('vg.trn')} {f.vat.group_trn}</caption>{/if}
 							<thead>
 								<tr>
 									<th>{t('fw.col_box')}</th>
@@ -356,17 +365,20 @@
 									<tr class="group"><th colspan="4">{t(g.title)}</th></tr>
 									{#each g.ids as id (id)}
 										{@const b = boxes.get(id)}
+										{@const parts = f.vat?.emirate_split?.filter((r) => r.box.startsWith(id + '_')) ?? []}
 										<tr class:total={id === '8' || id === '11' || id === '14'}>
 											<td>
 												<span class="boxno">{id}</span>
 												{tc('box', id)}
 												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('vbx.prefilled_hint')}</span>{/if}
 											</td>
-											<td class="num">{show(b?.amount)}</td>
-											<td class="num">{show(b?.vat)}</td>
-											<td class="num">
+											<td class="num" data-label={t('fw.col_amount')}>{show(b?.amount)}</td>
+											<td class="num" data-label={t('fw.col_vat')}>{show(b?.vat)}</td>
+											<td class="num" data-label={t('fw.col_adjustment')}>
 												{#if !b || b.adjustment === null}
 													—
+												{:else if parts.length}
+													{money(b.adjustment)}
 												{:else if editable && VAT_ADJUSTABLE_BOXES.includes(id)}
 													{@render adjInput(id, t('fw.col_adjustment'))}
 													{#if id === '9' && washUp}<span class="hint block">{t('vr.box9_plus', { amount: money(washUp) })}</span>{/if}
@@ -383,6 +395,18 @@
 												{/if}
 											</td>
 										</tr>
+										<!-- E-commerce and other supplies of the emirate (Executive Regulation Art. 72(4)), as EmaraTax asks for them. -->
+										{#each parts as r (r.box)}
+											{@const online = r.box.endsWith('_online')}
+											<tr class="part small">
+												<td>{online ? t('vg.online') : t('vg.other')}</td>
+												<td class="num" data-label={t('fw.col_amount')}>{money(r.amount)}</td>
+												<td class="num" data-label={t('fw.col_vat')}>{money(r.vat)}</td>
+												<td class="num" data-label={t('fw.col_adjustment')}>
+													{#if editable}{@render adjInput(online ? r.box : id, t('fw.col_adjustment'))}{:else}{money(r.adjustment)}{/if}
+												</td>
+											</tr>
+										{/each}
 									{/each}
 								</tbody>
 							{/each}
@@ -457,7 +481,7 @@
 			{/if}
 
 			{#if f.excise}
-				<ExciseReturn {cid} ex={f.excise} {editable} bind:adj {adjErrors} />
+				<ExciseReturn {cid} start={f.period_start} bind:stockpile ex={f.excise} {editable} bind:adj {adjErrors} />
 			{/if}
 
 			{#if f.ct}
@@ -728,6 +752,60 @@
 		width: 9em;
 		min-height: 36px;
 		text-align: end;
+	}
+	.vat caption {
+		caption-side: top;
+		text-align: start;
+		padding: var(--s2) var(--s3) 0;
+		color: var(--muted);
+	}
+	.vat .part td {
+		vertical-align: middle;
+		color: var(--muted);
+	}
+	@media (min-width: 640px) {
+		.vat .part td:first-child {
+			padding-inline-start: calc(28px + 2.4em);
+		}
+	}
+	@media (max-width: 639px) {
+		.vat.split,
+		.split tbody,
+		.split tr,
+		.split caption,
+		.split .group th {
+			display: block;
+			min-width: 0;
+		}
+		.split thead {
+			position: absolute;
+			clip-path: inset(50%);
+		}
+		.split td:first-child {
+			min-width: 0;
+			font-weight: 600;
+		}
+		.split td {
+			display: block;
+			border: 0;
+			padding-block: 4px;
+		}
+		.split td[data-label] {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: var(--s2);
+			flex-wrap: wrap;
+		}
+		.split td[data-label]::before {
+			content: attr(data-label);
+			color: var(--muted);
+			font-size: 0.8rem;
+		}
+		.split tr {
+			padding-block: var(--s1);
+			border-block-end: 1px solid var(--border);
+		}
 	}
 	.block {
 		display: block;

@@ -141,6 +141,17 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(req): Input<GroupI
     Ok((StatusCode::CREATED, Json(group_json(id, &g))).into_response())
 }
 
+async fn protect_members(st: &AppState, auth: &Auth, id: Uuid, companies: &[Uuid]) -> AppResult<()> {
+    for &cid in companies {
+        if let Ok(c) = CompanyCtx::load(st, auth.clone(), cid).await
+            && crate::vat_group::load(st, &c).await?.is_some_and(|group| group.group_id == id)
+        {
+            return Err(AppError::conflict("vat_group_history", "Keep registered VAT members and their dates"));
+        }
+    }
+    Ok(())
+}
+
 async fn update(
     State(st): State<AppState>,
     auth: Auth,
@@ -150,12 +161,17 @@ async fn update(
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
     let g = validate(&st, &auth, req, old.tax_group).await?;
+    if old.companies != g.companies {
+        protect_members(&st, &auth, id, &old.companies).await?;
+    }
     store(&st, &auth, id, &g).await?;
     Ok(Json(group_json(id, &g)))
 }
 
 async fn delete(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
     session_only(&auth)?;
+    let old = load_group(&st, &auth, id).await?;
+    protect_members(&st, &auth, id, &old.companies).await?;
     let done = sqlx::query("DELETE FROM consolidation_groups WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(auth.user_id)
@@ -207,8 +223,6 @@ pub struct Mismatch {
     pub difference: Decimal,
 }
 
-// shortcut: the seller's stock cost (5000, 5150) on an intercompany sale goes with the sale, right while the
-// buyer holds the goods; eliminate unrealised profit instead once stock is tracked across members.
 fn eliminated(code: &str, kind: AccountType) -> bool {
     matches!(kind, AccountType::Income | AccountType::Expense) || INTERCOMPANY_BALANCES.contains(&code)
 }
@@ -513,6 +527,242 @@ async fn load_members(
     Ok(out)
 }
 
+#[derive(Deserialize)]
+struct AsOf {
+    as_of: String,
+}
+
+async fn reconcile(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Query(q): Query<AsOf>,
+) -> AppResult<Json<Value>> {
+    session_only(&auth)?;
+    let g = load_group(&st, &auth, id).await?;
+    let on = v::parse_date(&q.as_of).ok_or_else(|| AppError::field("as_of", "invalid_date"))?;
+    let mut drafts = HashMap::new();
+    for cid in &g.companies {
+        let ctx = CompanyCtx::load(&st, auth.clone(), *cid).await.map_err(|_| AppError::forbidden())?;
+        ctx.require(Role::Accountant)?;
+        ctx.need(crate::access::Area::Accounting, false)?;
+        ctx.need(crate::access::Area::Sales, false)?;
+        ctx.need(crate::access::Area::Purchases, false)?;
+        drafts.extend(crate::inbound::mirrored(&st, &ctx).await?);
+    }
+    let members = load_members(&st, &auth, id, &g, "intercompany", Basis::Accrual).await?;
+    let trns: Vec<_> = members.iter().map(|m| m.trn.clone()).collect();
+    let mut pairs = BTreeMap::<(usize, usize), (Decimal, Decimal)>::new();
+    let mut docs = BTreeMap::<(usize, usize, String, bool), Value>::new();
+    for (i, m) in members.iter().enumerate() {
+        let links = intercompany(&m.books, i, &trns);
+        for p in m.postings.iter().filter(|p| p.date <= on) {
+            let Some(&(j, sale)) = p.source_id.and_then(|id| links.get(&id)) else { continue };
+            let pair = pairs.entry(if sale { (i, j) } else { (j, i) }).or_default();
+            for l in &p.lines {
+                if sale && l.account == acct::RECEIVABLES {
+                    pair.0 += l.debit - l.credit
+                }
+                if !sale && l.account == acct::PAYABLES {
+                    pair.1 += l.credit - l.debit
+                }
+            }
+        }
+        for s in m
+            .books
+            .invoices()
+            .iter()
+            .filter(|s| s.issued() && v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= on))
+        {
+            if let Some(&(j, true)) = links.get(&s.id) {
+                let row = docs
+                    .entry((i, j, v::fold(s.number.as_deref().unwrap_or_default()), s.doc.input.credit()))
+                    .or_default();
+                row["sale"] = json!(s.id);
+                row["number"] = json!(s.number);
+                row["draft"] = json!(drafts.get(&s.id));
+                row["sales_aed"] = json!(s.doc.totals().tax_inclusive_aed.abs());
+                row["sent"] = json!(s.doc.einvoice.sent());
+            }
+        }
+        for e in m.books.expenses().iter().filter(|e| e.data.tax_point().is_some_and(|d| d <= on)) {
+            if let Some(&(j, false)) = links.get(&e.id) {
+                let n = e.data.document_number.clone().unwrap_or_else(|| e.id.to_string());
+                let row = docs.entry((j, i, v::fold(&n), e.data.credit_note)).or_default();
+                row["purchase"] = json!(e.id);
+                row["number"] = json!(n);
+                row["purchases_aed"] = json!(e.data.totals().total_aed.abs());
+            }
+        }
+    }
+    let balances: Vec<_> = pairs
+        .into_iter()
+        .map(|((i, j), (ar, ap))| json!({ "seller": i, "buyer": j, "receivable": ar, "payable": ap, "difference": ar - ap }))
+        .collect();
+    let documents: Vec<_> = docs
+        .into_iter()
+        .map(|((i, j, _, credit), mut row)| {
+            row["seller"] = json!(i);
+            row["buyer"] = json!(j);
+            row["credit"] = json!(credit);
+            row
+        })
+        .collect();
+    Ok(Json(json!({ "balances": balances, "documents": documents })))
+}
+
+async fn mirror(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path((id, invoice)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    session_only(&auth)?;
+    let g = load_group(&st, &auth, id).await?;
+    let mut companies = vec![];
+    for cid in g.companies {
+        let c = CompanyCtx::load(&st, auth.clone(), cid).await.map_err(|_| AppError::forbidden())?;
+        c.require(Role::Accountant)?;
+        c.need(crate::access::Area::Accounting, false)?;
+        companies.push((c.profile(&st.db).await?.trn, c));
+    }
+    for (_, seller) in &companies {
+        let sale = match invoices::load(&st, seller, invoice).await {
+            Err(AppError::Api { code: "not_found", .. }) => continue,
+            other => other?,
+        };
+        seller.need(crate::access::Area::Sales, false)?;
+        if !sale.issued() || sale.doc.einvoice.sent() || sale.doc.input.agent() {
+            return Err(AppError::field("invoice", "invalid"));
+        }
+        let trn = sale.doc.customer.as_ref().and_then(|b| b.data.trn.as_ref()).ok_or_else(AppError::not_found)?;
+        let mut buyers = companies.iter().filter(|(t, c)| c.id != seller.id && t.as_ref() == Some(trn));
+        let (_, buyer) = buyers.next().ok_or_else(AppError::not_found)?;
+        if buyers.next().is_some() {
+            return Err(AppError::field("buyer", "ambiguous"));
+        }
+        buyer.need(crate::access::Area::Purchases, true)?;
+        let Some(lease) = crate::try_lock(&st.db, &format!("einvoices-in:{}", buyer.id)).await? else {
+            return Err(AppError::conflict("inbox_busy", "The buyer's inbox is busy: try again in a moment"));
+        };
+        let result = crate::inbound::mirror(&st, buyer, seller.id, &sale).await;
+        lease.release().await;
+        let draft = result?;
+        seller.audit(&st.db, "intercompany.mirrored", json!({ "invoice_id": invoice, "buyer": buyer.id })).await;
+        return Ok(Json(draft));
+    }
+    Err(AppError::not_found())
+}
+
+// A billed receipt credits the buyer's cost again. Restore the seller's cost removed by
+// matrix(), then defer the remaining margin against inventory as units leave the average cost pool.
+#[derive(Default)]
+struct StockElimination {
+    events: Vec<(Date, Decimal, Decimal)>,
+}
+impl StockElimination {
+    fn apply(&self, m: &mut Matrix, n: usize, from: Option<Date>, to: Date) {
+        let mut add = |code: &str, x: Decimal| {
+            m.rows.entry(code.into()).or_insert_with(|| (vec![Decimal::ZERO; n], Decimal::ZERO)).1 += x;
+        };
+        for &(_, cost, margin) in self.events.iter().filter(|(d, _, _)| *d <= to && from.is_none_or(|f| *d >= f)) {
+            add(acct::COST_OF_SALES, cost + margin);
+            add(acct::INVENTORY, -margin);
+            add(DIFFERENCES, -cost);
+        }
+    }
+}
+async fn stock_eliminations(
+    st: &AppState,
+    auth: &Auth,
+    members: &[Member],
+    ic: &[HashMap<Uuid, (usize, bool)>],
+    to: Date,
+) -> AppResult<StockElimination> {
+    use crate::items::{self, EventKind};
+    let mut out = StockElimination::default();
+    for (i, buyer) in members.iter().enumerate() {
+        if !ic[i].values().any(|(_, sale)| !*sale) {
+            continue;
+        }
+        let c = CompanyCtx::load(st, auth.clone(), buyer.id).await?;
+        let links: HashMap<_, _> =
+            items::load_movements(st, &c).await?.into_iter().filter_map(|m| Some((m.id, m.data.expense_id?))).collect();
+        if links.is_empty() {
+            continue;
+        }
+        let vals = items::valuations_at(st, &c, &items::load_items(st, &c).await?, Some(to)).await?;
+        for e in buyer.books.expenses().iter().filter(|e| !e.data.credit_note) {
+            let Some(&(j, false)) = ic[i].get(&e.id) else { continue };
+            let Some(number) = e.data.document_number.as_deref() else { continue };
+            let seller = &members[j];
+            let Some(s) = seller.books.invoices().iter().find(|s| {
+                s.issued()
+                    && s.kind == "invoice"
+                    && ic[j].get(&s.id) == Some(&(i, true))
+                    && s.number.as_deref() == Some(number)
+            }) else {
+                continue;
+            };
+            let net = e.data.totals().net_aed;
+            let receipts: Decimal = vals
+                .values()
+                .flat_map(|v| &v.history)
+                .filter(|a| links.get(&a.source_id) == Some(&e.id) && a.kind == EventKind::Receipt)
+                .map(|a| a.value - a.variance)
+                .sum();
+            // shortcut: full bill receipts only, split mixed invoices before tracing their margin.
+            if receipts != net
+                || net <= Decimal::ZERO
+                || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
+            {
+                continue;
+            }
+            let cost: Decimal = seller
+                .postings
+                .iter()
+                .filter(|p| p.source_id == Some(s.id) && p.date <= to)
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.account == acct::COST_OF_SALES)
+                .map(|l| l.debit - l.credit)
+                .sum();
+            if cost <= Decimal::ZERO {
+                continue;
+            }
+            let (mut unallocated, mut remaining) = (cost, net);
+            let mut ids = vals.keys().collect::<Vec<_>>();
+            ids.sort();
+            for id in ids {
+                let val = &vals[id];
+                let mut held = Decimal::ZERO;
+                for a in &val.history {
+                    if a.kind == EventKind::Receipt && links.get(&a.source_id) == Some(&e.id) {
+                        let price = a.value - a.variance;
+                        remaining -= price;
+                        let part =
+                            if remaining.is_zero() { unallocated } else { crate::calc::round2(cost * price / net) };
+                        unallocated -= part;
+                        let margin = price - part;
+                        held += margin;
+                        out.events.push((a.date, part, margin));
+                    } else if matches!(a.kind, EventKind::Sale | EventKind::Delivery)
+                        && !ic[i].contains_key(&a.source_id)
+                        && !held.is_zero()
+                    {
+                        let release = if a.on_hand <= Decimal::ZERO {
+                            held
+                        } else {
+                            crate::calc::round2(held * (-a.quantity) / (a.on_hand - a.quantity))
+                        };
+                        held -= release;
+                        out.events.push((a.date, Decimal::ZERO, -release));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn report(
     State(st): State<AppState>,
     auth: Auth,
@@ -542,18 +792,28 @@ async fn report(
     let sides: Vec<Side> =
         members.iter().zip(&ic).map(|(m, ic)| Side { postings: &m.postings, intercompany: ic }).collect();
     let account_kind = |code: &str| kind_in(&members, code);
+    let adjustments = if basis == Basis::Accrual {
+        stock_eliminations(&st, &auth, &members, &ic, to).await?
+    } else {
+        StockElimination::default()
+    };
+    let consolidated = |from| {
+        let (mut m, mm) = matrix(&sides, account_kind, from, to);
+        adjustments.apply(&mut m, members.len(), from, to);
+        (m, mm)
+    };
     let (statement, mismatches) = match kind.as_str() {
         "pl" => {
-            let (m, mm) = matrix(&sides, account_kind, Some(from), to);
+            let (m, mm) = consolidated(Some(from));
             (profit_and_loss(&members, &m), mm)
         }
         "bs" => {
-            let (all, mm) = matrix(&sides, account_kind, None, to);
-            let (current, _) = matrix(&sides, account_kind, Some(year_start), to);
+            let (all, mm) = consolidated(None);
+            let (current, _) = consolidated(Some(year_start));
             (balance_sheet(&members, &all, &current), mm)
         }
         _ => {
-            let (m, mm) = matrix(&sides, account_kind, None, to);
+            let (m, mm) = consolidated(None);
             (trial_balance(&members, &m), mm)
         }
     };
@@ -573,6 +833,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/groups", get(list).post(create))
         .route("/api/groups/{id}", axum::routing::put(update).delete(delete))
         .route("/api/groups/{id}/report", get(report))
+        .route("/api/groups/{id}/intercompany", get(reconcile))
+        .route("/api/groups/{id}/intercompany/{invoice_id}/mirror", axum::routing::post(mirror))
+        .route("/api/groups/{id}/vat-group", get(crate::vat_group::get).put(crate::vat_group::put))
 }
 
 #[cfg(test)]

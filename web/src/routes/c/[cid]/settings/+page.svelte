@@ -143,6 +143,8 @@
 			tax = await put<TaxSettings>(`/api/companies/${cid}/tax-settings`, {
 				vat_period_months: Number(tax.vat_period_months),
 				vat_first_period_start: tax.vat_first_period_start,
+				vat_first_period_end: tax.vat_first_period_end || '',
+				vat_final_period_end: tax.vat_final_period_end || '',
 				ct_year_end_month: Number(tax.ct_year_end_month),
 				reminders: tax.reminders,
 				ct_first_period_start: tax.ct_first_period_start || null,
@@ -268,7 +270,8 @@
 	);
 	const periodOpts = $derived([
 		{ value: 3, label: t('ts.quarterly') },
-		{ value: 1, label: t('ts.monthly') }
+		{ value: 1, label: t('ts.monthly') },
+		{ value: 12, label: t('vg.annual') }
 	]);
 	// MFA is mandatory: the authenticator app cannot go while it is the only second factor.
 	const totpIsLast = $derived(!!app.me?.user.totp_enabled && (app.me?.user.passkeys ?? 0) === 0);
@@ -338,6 +341,8 @@
 									hint={t('ts.first_period_hint')}
 									error={taxErrs.vat_first_period_start}
 								/>
+								<Field id="ts-first-end" label={t('vg.first')} type="date" optional bind:value={tax.vat_first_period_end} hint={t('vg.first_hint')} error={taxErrs.vat_first_period_end} />
+								<Field id="ts-final" label={t('vg.final')} type="date" optional bind:value={tax.vat_final_period_end} hint={t('vg.final_hint')} error={taxErrs.vat_final_period_end} />
 								<Field id="ts-ct" label={t('ts.ct_year_end')} bind:value={tax.ct_year_end_month} options={monthOpts} hint={t('ts.ct_year_end_hint')} error={taxErrs.ct_year_end_month} />
 							</div>
 							<div class="grid c2">

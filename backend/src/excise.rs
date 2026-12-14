@@ -148,11 +148,45 @@ pub struct ExciseItem {
     pub volume_l: Option<Decimal>,
     /// Sugar and other sweeteners in grams per 100 ml of the ready-to-drink product (FTA Decision No. 10 of 2025).
     pub sugar_g: Option<Decimal>,
+    pub lab_report: Option<LabReport>,
+    #[serde(skip)]
+    pub evidence_from: Option<Date>,
     /// The goods must carry digital tax stamps (Cabinet Decision No. 42 of 2018; FTA Decision No. 3 of 2021).
     pub stamps: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LabReport {
+    pub file_id: Uuid,
+    pub version_id: Uuid,
+    pub accepted_on: String,
+    pub accredited: bool,
+}
+
 impl ExciseItem {
+    pub async fn check_report(&self, st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+        if let Some(r) = &self.lab_report {
+            let exists = crate::files::visible(st, ctx, r.file_id, false).await?
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM file_versions WHERE file_id = $1 AND id = $2 AND company_id = $3)",
+                )
+                .bind(r.file_id)
+                .bind(r.version_id)
+                .bind(ctx.id)
+                .fetch_one(&st.db)
+                .await?;
+            if !exists
+                || !r.accredited
+                || v::parse_date(&r.accepted_on).is_none()
+                || self.sugar_g.is_none()
+                || !matches!(self.category.as_str(), "sweetened" | "carbonated")
+            {
+                return Err(AppError::field("excise.lab_report", "invalid"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(&self, e: &mut Errors) {
         let max = Decimal::from(1_000_000_000);
         if !CATEGORIES.contains(&self.category.as_str()) {
@@ -232,8 +266,13 @@ pub fn rate(item: &ExciseItem, date: Date) -> Rate {
     match item.category.as_str() {
         "carbonated" | "sweetened" if date >= sugar_model_from() => {
             // Carbonated drinks are no longer a category: taxed only as sweetened drinks, by their sugar.
-            // No sugar entered means no accepted lab report: the highest band (CD 197/2025, Art. 13(4)).
-            let sugar = item.sugar_g.unwrap_or(Decimal::from(8));
+            // CD 197/2025 Art. 13(4). Protected pre-upgrade periods retain their recorded band.
+            let accepted = item.evidence_from.is_some_and(|from| date < from)
+                || item
+                    .lab_report
+                    .as_ref()
+                    .is_some_and(|r| r.accredited && v::parse_date(&r.accepted_on).is_some_and(|on| on <= date));
+            let sugar = item.sugar_g.filter(|_| accepted).unwrap_or(Decimal::from(8));
             Rate::PerLitre(if sugar >= Decimal::from(8) {
                 Decimal::new(109, 2)
             } else if sugar >= Decimal::from(5) {
@@ -481,11 +520,21 @@ impl Books {
     }
 
     async fn load_with(st: &AppState, ctx: &CompanyCtx, with_invoices: bool, profile: Profile) -> AppResult<Books> {
+        let evidence_from: Option<Date> =
+            sqlx::query_scalar("SELECT excise_evidence_from FROM companies WHERE id = $1")
+                .bind(ctx.id)
+                .fetch_one(&st.db)
+                .await?;
         let items = items::load_items(st, ctx)
             .await?
             .into_iter()
             .filter(|i| i.data.excise.is_some() && i.data.track_stock)
-            .map(|i| (i.id, i))
+            .map(|mut i| {
+                if let Some(x) = &mut i.data.excise {
+                    x.evidence_from = evidence_from;
+                }
+                (i.id, i)
+            })
             .collect();
         let invoices = if with_invoices {
             invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued() && s.imported.is_none()).collect()
@@ -598,6 +647,13 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         if !b.profile.active_on(date) || qty.is_zero() {
             return;
         }
+        // A report accepted after entry can reclassify an open receipt from its effective date.
+        // ensure_item_unchanged compares the resulting events before allowing a change.
+        let frozen = frozen.filter(|_| {
+            date < sugar_model_from()
+                || !matches!(item.category.as_str(), "sweetened" | "carbonated")
+                || item.evidence_from.is_some_and(|from| date < from)
+        });
         let (value, mut t) = tax(item, date, qty, b.half_up(date));
         let per_unit = if kind == "purchase" {
             let per = declaration.map(|d| d.per_unit);
@@ -882,7 +938,10 @@ pub async fn ensure_item_unchanged(
     let taxed = |x: &Option<ExciseItem>| x.clone().map(|x| ExciseItem { stamps: false, ..x });
     // The books only hold stock-tracked excise goods.
     let old = b.items.get(&item_id).and_then(|i| taxed(&i.data.excise));
-    let now = taxed(&new.excise).filter(|_| new.track_stock);
+    let mut now = taxed(&new.excise).filter(|_| new.track_stock);
+    if let Some(x) = &mut now {
+        x.evidence_from = old.as_ref().and_then(|o| o.evidence_from)
+    }
     if old == now {
         return Ok(());
     }
@@ -891,7 +950,11 @@ pub async fn ensure_item_unchanged(
     let completing = old.as_ref().zip(now.as_ref()).is_some_and(|(o, n)| {
         o.content.is_none() && n.content.is_some() && ExciseItem { content: None, ..n.clone() } == *o
     });
-    if completing {
+    let evidence = old
+        .as_ref()
+        .zip(now.as_ref())
+        .is_some_and(|(o, n)| ExciseItem { lab_report: o.lab_report.clone(), sugar_g: o.sugar_g, ..n.clone() } == *o);
+    if completing || evidence {
         let filed_events = |b: &Books| -> Vec<(Date, &'static str, Decimal, Decimal, Decimal)> {
             derive(b)
                 .into_iter()
@@ -902,6 +965,7 @@ pub async fn ensure_item_unchanged(
         let before = filed_events(&b);
         if let Some(i) = b.items.get_mut(&item_id) {
             i.data = new.clone();
+            i.data.excise = now;
         }
         if filed_events(&b) == before {
             return Ok(());
@@ -936,6 +1000,111 @@ pub async fn ensure_item_unchanged(
 // ---------------------------------------------------------------------------
 // Return (EX200) and declarations
 // ---------------------------------------------------------------------------
+
+/// EX203D change in liability per stock unit. Exclusions cover paid, exempt, returned or deferred
+/// stock and goods not for domestic resale. Designated zones are already outside the calculation.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Stockpile {
+    pub item_id: Uuid,
+    pub date: String,
+    pub previous_duty: Decimal,
+    #[serde(default)]
+    pub excluded: Decimal,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub audited: bool,
+}
+
+// Excise ER Art. 11(2)-(5): above two months of sales, that test supersedes average stock.
+fn excess(stock: Decimal, balances: Decimal, sales: Decimal, audited: bool) -> Decimal {
+    if !audited {
+        return stock;
+    }
+    let floor = if stock * Decimal::from(6) > sales { sales / Decimal::from(6) } else { balances / Decimal::from(12) };
+    (stock - floor).max(Decimal::ZERO)
+}
+
+#[derive(Default)]
+struct Schedule {
+    lines: Vec<Value>,
+    categories: std::collections::BTreeMap<String, (Decimal, Decimal)>,
+}
+
+async fn schedule(st: &AppState, ctx: &CompanyCtx, b: &Books, p: &Period, rows: &[Stockpile]) -> AppResult<Schedule> {
+    let mut schedule = Schedule::default();
+    if rows.is_empty() {
+        return Ok(schedule);
+    }
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if rows.len() > 200 {
+        return Err(AppError::field("stockpile", "too_long"));
+    }
+    for r in rows {
+        if !seen.insert((r.item_id, &r.date)) {
+            return Err(AppError::field("stockpile", "duplicate"));
+        }
+        let (i, _) = b.excise(r.item_id).ok_or_else(|| AppError::field("stockpile.item_id", "invalid"))?;
+        selected.push(i.clone());
+    }
+    let vals = items::valuations_at(st, ctx, &selected, Some(p.end)).await?;
+    for r in rows {
+        let date = v::parse_date(&r.date)
+            .filter(|d| *d >= p.start && *d <= p.end)
+            .ok_or_else(|| AppError::field("stockpile.date", "invalid_date"))?;
+        let (item, x) = b.excise(r.item_id).expect("checked above");
+        let duty = unit_tax(x, date, b.half_up(date));
+        let mut e = Errors::default();
+        e.decimal("stockpile.previous_duty", r.previous_duty, Decimal::ZERO, duty, 4);
+        e.text("stockpile.reason", r.reason.trim(), usize::from(!r.excluded.is_zero() || !r.audited), 300);
+        let history = &vals[&r.item_id].history;
+        let mut pool = Decimal::ZERO;
+        let mut balances = Decimal::ZERO;
+        let mut acquired = Decimal::ZERO;
+        let mut sold = Decimal::ZERO;
+        let cutoff = |n| {
+            let m = date.year() * 12 + date.month() as i32 - 1 - n;
+            let first = filings::first_of(m);
+            first.replace_day(date.day()).unwrap_or_else(|_| filings::last_of(m))
+        };
+        let mut moves = history.iter().filter(|a| a.date < date && b.zone(a.location_id).is_none()).peekable();
+        for n in (0..=12).rev() {
+            let until = cutoff(n);
+            while let Some(a) = moves.next_if(|a| a.date < until) {
+                pool += a.quantity;
+                if n < 12 {
+                    match a.kind {
+                        EventKind::Receipt | EventKind::Assembly if a.quantity > Decimal::ZERO => {
+                            acquired += a.quantity
+                        }
+                        EventKind::Sale | EventKind::Return | EventKind::Delivery => sold -= a.quantity,
+                        _ => {}
+                    }
+                }
+            }
+            if n < 12 {
+                balances += pool.max(Decimal::ZERO)
+            }
+        }
+        e.decimal("stockpile.excluded", r.excluded, Decimal::ZERO, pool, 4);
+        e.finish()?;
+        let qty = excess(pool - r.excluded, balances, sold.max(Decimal::ZERO), r.audited);
+        let net = round2(qty * x.retail_price);
+        let due = round2(qty * (duty - r.previous_duty));
+        let total = schedule.categories.entry(x.category.clone()).or_default();
+        total.0 += net;
+        total.1 += due;
+        schedule.lines.push(json!({
+            "date": r.date, "item_id": item.id, "item_name": item.data.name, "item_code": code(item), "kind": x.category,
+            "designated_price": x.retail_price, "on_hand": pool, "acquired": acquired, "sold": sold,
+            "average_stock": (balances / Decimal::from(12)).round_dp(4), "previous_duty": r.previous_duty,
+            "unit_duty": duty, "excluded": r.excluded, "reason": r.reason, "audited": r.audited, "quantity": qty,
+            "value": net, "tax": due,
+        }));
+    }
+    Ok(schedule)
+}
 
 /// Return rows the user enters: stockpiling (box 5, value and tax, from the EX203D computation) and
 /// deductible tax the app does not derive (box 7: a rate fall, tax paid in error, the 2026 sugar transition).
@@ -1051,6 +1220,7 @@ pub async fn figures(
     p: &Period,
     adj: &std::collections::BTreeMap<String, Decimal>,
     corrections: &[filings::Correction],
+    stockpile: &[Stockpile],
 ) -> AppResult<(Value, Vec<filings::Check>)> {
     let Some(b) = Books::load(st, ctx, true).await? else {
         return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first"));
@@ -1062,7 +1232,10 @@ pub async fn figures(
         let r = rows.get_mut(e.box_id).expect("known box");
         (r.0, r.1) = (r.0 + e.value, r.1 + e.tax.abs());
     }
-    rows.insert("5", (a("5_value"), a("5")));
+    let Schedule { lines, categories } = schedule(st, ctx, &b, p, stockpile).await?;
+    let value = categories.values().map(|t| t.0).sum::<Decimal>();
+    let tax = categories.values().map(|t| t.1).sum::<Decimal>();
+    rows.insert("5", (a("5_value") + value, a("5") + tax));
     // Errors of earlier months corrected here, in the box they belong to (B096; Executive Regulation of the Tax
     // Procedures Law Art. 10(1)(b): up to AED 10,000 of tax for one month, else a voluntary disclosure).
     let mut by_month: std::collections::BTreeMap<&str, Decimal> = std::collections::BTreeMap::new();
@@ -1178,23 +1351,30 @@ pub async fn figures(
             .collect(),
     );
 
-    Ok((
-        json!({
-            "boxes": boxes,
-            "payable": payable,
-            // Excess refundable tax is carried forward (Law Art. 20).
-            "carried_forward": (payable < Decimal::ZERO).then(|| -payable),
-            "excise_trn": b.profile.trn,
-            "declarations": {
-                "imports": pick(&|e| e.box_id == "1" || e.box_id == "4"),
-                "production": pick(&|e| e.box_id == "2"),
-                "releases": pick(&|e| e.box_id == "3"),
-                "deductible": pick(&|e| e.box_id == "7"),
-                "zone_movements": zone_movements(&b, p.start, p.end),
-            },
-        }),
-        checks,
-    ))
+    let mut figures = json!({
+        "boxes": boxes,
+        "payable": payable,
+        // Excess refundable tax is carried forward (Law Art. 20).
+        "carried_forward": (payable < Decimal::ZERO).then(|| -payable),
+        "excise_trn": b.profile.trn,
+        "declarations": {
+            "imports": pick(&|e| e.box_id == "1" || e.box_id == "4"),
+            "production": pick(&|e| e.box_id == "2"),
+            "releases": pick(&|e| e.box_id == "3"),
+            "deductible": pick(&|e| e.box_id == "7"),
+            "zone_movements": zone_movements(&b, p.start, p.end),
+        },
+    });
+    if !lines.is_empty() {
+        figures["stockpile_categories"] = json!(
+            categories
+                .into_iter()
+                .map(|(category, (value, tax))| json!({ "category": category, "value": value, "tax": tax }))
+                .collect::<Vec<_>>()
+        );
+        figures["declarations"]["stockpile"] = json!(lines)
+    }
+    Ok((figures, checks))
 }
 
 /// Deductible tax (box 7) is corrected down when a deduction exceeded the tax paid (Executive Regulation
@@ -1205,8 +1385,9 @@ pub async fn check_adjustments(
     p: &Period,
     adj: &std::collections::BTreeMap<String, Decimal>,
     corrections: &[filings::Correction],
+    stockpile: &[Stockpile],
 ) -> AppResult<()> {
-    let (fig, _) = figures(st, ctx, p, adj, corrections).await?;
+    let (fig, _) = figures(st, ctx, p, adj, corrections, stockpile).await?;
     if deductible_negative(&fig) {
         return Err(AppError::field("adjustments.7", "out_of_range"));
     }
@@ -1251,8 +1432,13 @@ pub fn return_table(period: &Period, figures: &Value) -> (Vec<String>, Vec<Strin
             ]
         })
         .collect();
-    for (key, form) in [("imports", "EX201"), ("production", "EX202B"), ("releases", "EX202A"), ("deductible", "EX203")]
-    {
+    for (key, form) in [
+        ("imports", "EX201"),
+        ("production", "EX202B"),
+        ("releases", "EX202A"),
+        ("deductible", "EX203"),
+        ("stockpile", "EX203D"),
+    ] {
         for l in figures["declarations"][key].as_array().into_iter().flatten() {
             rows.push(vec![
                 form.into(),
@@ -1822,10 +2008,38 @@ mod tests {
     }
 
     #[test]
+    fn stockpile_sales_override_and_audit() {
+        assert_eq!(excess(d("20"), d("180"), d("120"), true), d("5"));
+        assert_eq!(excess(d("20.01"), d("180"), d("120"), true), d("0.01"));
+        assert_eq!(excess(d("15"), d("180"), d("120"), true), d("0"));
+        assert_eq!(excess(d("15"), d("180"), d("120"), false), d("15"));
+    }
+    #[test]
     fn sweetened_drinks_pay_per_litre_by_sugar_band_from_2026() {
-        let drink =
-            |sugar: &str| ExciseItem { volume_l: Some(d("0.33")), sugar_g: Some(d(sugar)), ..good("sweetened", "3") };
+        let report = LabReport {
+            file_id: Uuid::nil(),
+            version_id: Uuid::nil(),
+            accredited: true,
+            accepted_on: "2026-01-01".into(),
+        };
+        let drink = |sugar: &str| ExciseItem {
+            volume_l: Some(d("0.33")),
+            sugar_g: Some(d(sugar)),
+            lab_report: Some(report.clone()),
+            ..good("sweetened", "3")
+        };
         let day = date!(2026 - 01 - 01);
+        let mut low = drink("4");
+        low.lab_report = None;
+        assert_eq!(rate(&low, day), Rate::PerLitre(d("1.09")));
+        low.lab_report = Some(LabReport { accepted_on: "2026-01-02".into(), ..report.clone() });
+        assert_eq!(rate(&low, day), Rate::PerLitre(d("1.09")));
+        assert_eq!(rate(&low, day.next_day().unwrap()), Rate::PerLitre(Decimal::ZERO));
+        // Days before the rule (filed or closed when it came: `excise_evidence_from`) keep the recorded band.
+        low.lab_report = None;
+        low.evidence_from = Some(date!(2026 - 02 - 01));
+        assert_eq!(rate(&low, date!(2026 - 01 - 31)), Rate::PerLitre(Decimal::ZERO));
+        assert_eq!(rate(&low, date!(2026 - 02 - 01)), Rate::PerLitre(d("1.09")));
         assert_eq!(rate(&drink("8"), day), Rate::PerLitre(d("1.09")), "8 g or more");
         assert_eq!(rate(&drink("7.99"), day), Rate::PerLitre(d("0.79")), "5 g to under 8 g");
         assert_eq!(rate(&drink("5"), day), Rate::PerLitre(d("0.79")));
@@ -1846,7 +2060,12 @@ mod tests {
         let unreported = ExciseItem { volume_l: Some(d("0.33")), ..good("carbonated", "3") };
         assert_eq!(rate(&unreported, day), Rate::PerLitre(d("1.09")));
         // Carbonated drinks are taxed as sweetened drinks only, by their sugar.
-        let cola = ExciseItem { volume_l: Some(d("1")), sugar_g: Some(d("6")), ..good("carbonated", "3") };
+        let cola = ExciseItem {
+            volume_l: Some(d("1")),
+            sugar_g: Some(d("6")),
+            lab_report: Some(report),
+            ..good("carbonated", "3")
+        };
         assert_eq!(rate(&cola, day), Rate::PerLitre(d("0.79")));
     }
 

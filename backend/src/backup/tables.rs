@@ -50,6 +50,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("budgets", "ledger"),
     ("fx_revaluations", "ledger"),
     ("filings", "tax"),
+    ("vat_group_periods", "tax"),
     ("disclosures", "tax"),
     ("tax_account_entries", "tax"),
     ("reminder_log", "tax"),
@@ -237,6 +238,9 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "payment_batch_seq",
     "vat_period_months",
     "vat_first_period_start",
+    "vat_first_period_end",
+    "vat_final_period_end",
+    "excise_evidence_from",
     "ct_year_end_month",
     "ct_first_period_start",
     "ct_first_period_end",
@@ -255,6 +259,8 @@ pub const COMPANY_COLUMNS: &[&str] = &[
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";
 const KEYS: &str = "The new company keeps its own identity, keys and recovery key";
+const VAT_GROUP: &str =
+    "The VAT group registration names its member companies: register the new company in its group again";
 
 /// Columns left out (written as `null`): `(table.column, group, reason)`.
 pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -291,6 +297,9 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.recovery_wrapped_dek", "keys", KEYS),
     ("companies.rotate_requested", "keys", KEYS),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
+    ("companies.vat_group_enc", "keys", VAT_GROUP),
+    ("companies.vat_group_from", "keys", VAT_GROUP),
+    ("companies.vat_group_until", "keys", VAT_GROUP),
     (
         "companies.einvoice_inbound_cursor",
         "transient",
@@ -508,6 +517,7 @@ mod tests {
         assert_eq!(key_column("SELECT id, data FROM customers WHERE company_id = $1"), "id");
         assert_eq!(key_column("SELECT company_id AS id, data FROM crm_settings WHERE company_id = $1"), "company_id");
         assert!(is_file("file_enc") && is_file("attachment_enc") && is_file("logo_enc") && !is_file("data"));
+        // `vat_group_enc` is left out of backups (`VAT_GROUP`), like the secrets.
         assert_eq!(encrypted("companies"), ["payroll_enc", "vat_recovery_enc", "einvoicing_enc", "data", "logo_enc"]);
         assert!(encrypted("plugin_installs").iter().all(|c| *c != "secrets_enc"));
         let row: Map<String, Value> =

@@ -100,6 +100,7 @@ pub mod transfer_pricing;
 pub mod trash;
 pub mod uaepass;
 pub mod validate;
+mod vat_group;
 pub mod vat_records;
 pub mod verification;
 pub mod version;

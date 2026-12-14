@@ -260,6 +260,8 @@ pub fn decisive_period(end_month: i32, first: Option<(Date, Date)>) -> (Date, Da
     let s = filings::Settings {
         vat_months: 1,
         vat_anchor: DECIDED_ON,
+        vat_first_end: None,
+        vat_final: None,
         ct_year_end_month: end_month,
         reminders: false,
         ct_first: first,
@@ -810,11 +812,13 @@ async fn readiness(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     let asp = crate::company::load_asp(&st, &ctx).await?;
     let live_provider = asp.provider != "none" && crate::asp::environment(&asp) == "live";
     // A VAT group member whose TIN is its (the group's) VAT TRN's, with no Corporate Tax TRN of its own: the
-    // representative's identifier, most likely (MoF Mandatory Fields v1.1 §2).
+    // representative's identifier, most likely (MoF Mandatory Fields v1.1 §2). A recorded registration names the
+    // group's TRN and refused that TIN already (`vat_group::put`).
     let group_tin = company.vat_group
         && company.ct_trn.is_none()
         && company.tin.is_some()
-        && company.tin.as_deref() == company.trn.as_deref().and_then(|t| t.get(..10));
+        && company.tin.as_deref() == company.trn.as_deref().and_then(|t| t.get(..10))
+        && crate::vat_group::load(&st, &ctx).await?.is_none();
     let tin_ok = company.tin.is_some() && !group_tin;
     // Books without any income in that year most likely do not hold it (the company moved here later): the phase is
     // known once its Revenue is entered.

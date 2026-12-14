@@ -502,9 +502,35 @@ fn range(q: &RangeIn) -> AppResult<(Date, Date)> {
 async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
     ctx.require(Role::Accountant)?;
     let (from, to) = range(q)?;
+    let group = crate::vat_group::participants(st, ctx, from, to).await?;
+    let mut summaries = Vec::new();
+    if let Some((_, members)) = &group {
+        for (i, c) in members.iter().enumerate() {
+            let part = Box::pin(build_for(st, c, from, to, None)).await?;
+            summaries.push(json!({ "company": c.id, "prefix": format!("M{}-", i + 1), "summary": part.summary }));
+        }
+    }
+    let mut result = build_for(st, ctx, from, to, group.as_ref()).await?;
+    if let Some((g, _)) = group {
+        result.summary["group_trn"] = json!(g.trn);
+        if summaries.iter().any(|m| m["summary"]["ok"] != true) {
+            result.summary["ok"] = json!(false)
+        }
+        result.summary["members"] = json!(summaries);
+    }
+    Ok(result)
+}
+async fn build_for(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+    group: Option<&(crate::vat_group::Group, Vec<CompanyCtx>)>,
+) -> AppResult<Built> {
     let profile = ctx.profile(&st.db).await?;
-    let snap: VatSnapshot = filings::vat_snapshot(st, ctx, from, to).await?;
-    let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
+    let snap = filings::snapshot(st, ctx, from, to, group).await?;
+    let trn = group.map(|(g, _)| g.trn.as_str()).or(profile.trn.as_deref());
+    let mut out = company_table(&profile, trn, from, to);
 
     // 2. Purchase listing: one line per purchase document line (RD Appendix 5 `LineNo`), by invoice date: the
     // supplier's date, whichever return claims it (`received_on`). An advance to a supplier is no purchase.
@@ -752,7 +778,8 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     out += &row(vec!["SuppDataEnd".into(), money(s_net), money(s_vat), s_count.to_string()]);
 
     // 4. General ledger.
-    let (gl, ledger, [accrual, postings]) = gl_table(st, ctx, from, to).await?;
+    let (gl, ledger, [accrual, postings]) =
+        gl_table(st, ctx, from, to, group.map(|(_, members)| members.as_slice())).await?;
     out += &gl;
 
     // Reconciliation with the VAT return of the same dates and with the trial balance.
@@ -877,50 +904,65 @@ async fn gl_table(
     ctx: &CompanyCtx,
     from: Date,
     to: Date,
+    members: Option<&[CompanyCtx]>,
 ) -> AppResult<(String, Value, [Vec<ledger::Posting>; 2])> {
-    let books = Books::load(st, ctx).await?;
-    let basis = ledger::settings(st, ctx).await?.basis;
-    let postings = books.postings(basis);
-    // Reversed purchases too: the General Ledger keeps their entries and the reversal.
-    let purchases = || books.expenses().iter().chain(books.reversed());
-    let supplier_credits: HashSet<Uuid> = purchases().filter(|e| e.data.credit_note).map(|e| e.id).collect();
-    let names: HashMap<Uuid, String> = books
-        .invoices()
-        .iter()
-        .filter_map(|s| Some((s.id, s.doc.customer.as_ref()?.data.name.clone())))
-        .chain(purchases().map(|e| (e.id, e.data.supplier_name.clone())))
-        .collect();
-    let mut balance: BTreeMap<String, Decimal> = BTreeMap::new();
     let (mut g_debit, mut g_credit, mut g_count) = (Decimal::ZERO, Decimal::ZERO, 0usize);
     let mut gl = Vec::new();
-    for (n, p) in postings.iter().enumerate().filter(|(_, p)| p.date <= to) {
-        for l in &p.lines {
-            let b = balance.entry(l.account.clone()).or_default();
-            *b += l.debit - l.credit;
-            if p.date < from {
-                continue;
+    let (mut all, mut held, mut balanced) = (vec![], vec![], true);
+    for (i, ctx) in members.unwrap_or(std::slice::from_ref(ctx)).iter().enumerate() {
+        let prefix = if members.is_some() { format!("M{}-", i + 1) } else { String::new() };
+        let books = Books::load(st, ctx).await?;
+        let basis = ledger::settings(st, ctx).await?.basis;
+        let postings = books.postings(basis);
+        // Reversed purchases too: the General Ledger keeps their entries and the reversal.
+        let purchases = || books.expenses().iter().chain(books.reversed());
+        let supplier_credits: HashSet<Uuid> = purchases().filter(|e| e.data.credit_note).map(|e| e.id).collect();
+        let names: HashMap<Uuid, String> = books
+            .invoices()
+            .iter()
+            .filter_map(|s| Some((s.id, s.doc.customer.as_ref()?.data.name.clone())))
+            .chain(purchases().map(|e| (e.id, e.data.supplier_name.clone())))
+            .collect();
+        let mut balance: BTreeMap<String, Decimal> = BTreeMap::new();
+        for (n, p) in postings.iter().enumerate().filter(|(_, p)| p.date <= to) {
+            for l in &p.lines {
+                let b = balance.entry(l.account.clone()).or_default();
+                *b += l.debit - l.credit;
+                if p.date < from {
+                    continue;
+                }
+                (g_debit, g_credit, g_count) = (g_debit + l.debit, g_credit + l.credit, g_count + 1);
+                let name = p.source_id.and_then(|id| names.get(&id)).map_or("", String::as_str);
+                gl.push((
+                    p.date,
+                    l.account.clone(),
+                    n,
+                    row(vec![
+                        date(p.date),
+                        text(&format!("{prefix}{}", l.account), 20),
+                        text(&books.account(&l.account).name, 100),
+                        text(&p.memo, 250),
+                        text(name, 100),
+                        format!("T{:06}", held.len() + n + 1),
+                        text(&p.reference, 50),
+                        source_type(p.source, p.source_id.is_some_and(|id| supplier_credits.contains(&id))).into(),
+                        money(l.debit),
+                        money(l.credit),
+                        money(*b),
+                    ]),
+                ));
             }
-            (g_debit, g_credit, g_count) = (g_debit + l.debit, g_credit + l.credit, g_count + 1);
-            let name = p.source_id.and_then(|id| names.get(&id)).map_or("", String::as_str);
-            gl.push((
-                p.date,
-                l.account.clone(),
-                n,
-                row(vec![
-                    date(p.date),
-                    text(&l.account, 20),
-                    text(&books.account(&l.account).name, 100),
-                    text(&p.memo, 250),
-                    text(name, 100),
-                    format!("T{:06}", n + 1),
-                    text(&p.reference, 50),
-                    source_type(p.source, p.source_id.is_some_and(|id| supplier_credits.contains(&id))).into(),
-                    money(l.debit),
-                    money(l.credit),
-                    money(*b),
-                ]),
-            ));
         }
+        let trial: BTreeMap<String, Decimal> =
+            postings.iter().filter(|p| p.date <= to).flat_map(|p| p.lines.iter()).fold(BTreeMap::new(), |mut m, l| {
+                *m.entry(l.account.clone()).or_default() += l.debit - l.credit;
+                m
+            });
+        balanced &= balance == trial;
+        let accrual =
+            if basis == ledger::Basis::Accrual { postings.clone() } else { books.postings(ledger::Basis::Accrual) };
+        all.extend(accrual);
+        held.extend(postings);
     }
     gl.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
     let mut out = "GLDataStart\r\n".to_string();
@@ -928,19 +970,8 @@ async fn gl_table(
         out += r;
     }
     out += &row(vec!["GLDataEnd".into(), money(g_debit), money(g_credit), g_count.to_string(), "AED".into()]);
-    let trial: BTreeMap<String, Decimal> =
-        postings.iter().filter(|p| p.date <= to).flat_map(|p| p.lines.iter()).fold(BTreeMap::new(), |mut m, l| {
-            *m.entry(l.account.clone()).or_default() += l.debit - l.credit;
-            m
-        });
-    let ok = g_debit == g_credit && balance == trial;
-    let accrual =
-        if basis == ledger::Basis::Accrual { postings.clone() } else { books.postings(ledger::Basis::Accrual) };
-    Ok((
-        out,
-        json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok }),
-        [accrual, postings],
-    ))
+    let ok = g_debit == g_credit && balanced;
+    Ok((out, json!({ "lines": g_count, "debit": round2(g_debit), "credit": round2(g_credit), "ok": ok }), [all, held]))
 }
 
 /// The VAT (or Excise) audit file of `[from, to]`, its name and its seal, for the tax archive (`return_file::archive`).
@@ -953,9 +984,13 @@ pub(crate) async fn file(
 ) -> AppResult<(String, String, String)> {
     let q = RangeIn { from: from.to_string(), to: to.to_string() };
     let b = if excise { build_excise(st, ctx, &q).await? } else { build(st, ctx, &q).await? };
-    let trn = if excise { excise::load_profile(st, ctx).await?.trn } else { None }
-        .or(ctx.profile(&st.db).await?.trn)
-        .unwrap_or_else(|| if excise { "EXCISE".into() } else { "FAF".into() });
+    let trn = if excise {
+        excise::load_profile(st, ctx).await?.trn
+    } else {
+        b.summary["group_trn"].as_str().map(String::from)
+    }
+    .or(ctx.profile(&st.db).await?.trn)
+    .unwrap_or_else(|| if excise { "EXCISE".into() } else { "FAF".into() });
     let name = format!("{trn}_{}_{from}_{to}.csv", if excise { "ExciseFAF" } else { "FAF" });
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
     Ok((name, b.csv, seal))
@@ -969,7 +1004,11 @@ async fn check(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rang
 /// The file and its summary. JSON (like the WPS file) so the browser gets the name with the content.
 async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<RangeIn>) -> AppResult<Json<Value>> {
     let b = build(&st, &ctx, &q).await?;
-    let trn = ctx.profile(&st.db).await?.trn.unwrap_or_else(|| "FAF".into());
+    let trn = b.summary["group_trn"]
+        .as_str()
+        .map(String::from)
+        .or(ctx.profile(&st.db).await?.trn)
+        .unwrap_or_else(|| "FAF".into());
     let name = format!("{trn}_FAF_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.exported", json!({ "from": q.from, "to": q.to, "ok": b.summary["ok"] })).await;
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
@@ -1318,7 +1357,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
             + corrected_supplies;
 
     // 4. General ledger.
-    let (gl, ledger, _) = gl_table(st, ctx, from, to).await?;
+    let (gl, ledger, _) = gl_table(st, ctx, from, to, None).await?;
     out += &gl;
 
     // 5. Stock File: per excise good and location, the balance at the start of the period, then every

@@ -2,11 +2,12 @@
 	// Partial exemption, step by step: exempt supplies or not, an FTA-approved percentage, tax years that end early
 	// and the actual use of a year, review (docs/TAX-FILING.md "Partial exemption"). Admins edit; everyone else reads
 	// the status.
+	import { decimalInput } from '#lib/calc.ts';
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
 	import { isDate } from '#lib/validators.ts';
 	import type { ActualUseMethod, VatRecoverySettings, VatYearEndReason } from '#lib/types.ts';
 	import Field from './Field.svelte';
@@ -26,6 +27,7 @@
 	let busy = $state(false);
 	let errs = $state<Record<string, string>>({});
 	let form = $state({ exempt: 'no', kind: 'none', reference: '', percent: '', from: '', until: '' });
+	let years = $state<NonNullable<VatRecoverySettings['ecommerce']>>([]);
 	let yearEnds = $state<VatRecoverySettings['year_ends']>([]);
 	let actualUse = $state<{ year_end: string; method: ActualUseMethod; percent: string }[]>([]);
 
@@ -38,6 +40,7 @@
 			from: s.special?.from ?? '',
 			until: s.special?.until ?? ''
 		};
+		years = (s.ecommerce ?? []).map((y) => ({ ...y }));
 		yearEnds = s.year_ends.map((y) => ({ ...y }));
 		actualUse = s.actual_use.map((a) => ({ ...a, percent: a.percent ?? '' }));
 	}
@@ -109,6 +112,7 @@
 		try {
 			const body: VatRecoverySettings = {
 				exempt_supplies: form.exempt === 'yes',
+				ecommerce: years.map((y) => ({ ...y, taxable: decimalInput(y.taxable) })),
 				special: special
 					? { kind: form.kind as 'specified' | 'alternative', reference: form.reference.trim(), percent: form.percent.trim(), from: form.from, until: form.until || null }
 					: null,
@@ -124,7 +128,8 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			toastError(e);
-			if (Object.keys(errs).some((k) => k.startsWith('special.'))) step = 2;
+			if (Object.keys(errs).some((k) => k.startsWith('ecommerce'))) step = 1;
+			else if (Object.keys(errs).some((k) => k.startsWith('special.'))) step = 2;
 			else if (Object.keys(errs).some((k) => k.startsWith('year_ends') || k.startsWith('actual_use'))) step = 3;
 		} finally {
 			busy = false;
@@ -150,6 +155,19 @@
 				{#if step === 1}
 					<Picker id="vr-exempt" label={t('vr.q_exempt')} bind:value={form.exempt} options={exemptOptions} hint={t('vr.q_exempt_hint')} />
 					<p class="small muted">{t('vr.how')}</p>
+					<h3>{t('vg.online')}</h3>
+					<p class="small muted">{t('vg.question')}</p>
+					{#each years as y, i (i)}
+						<fieldset class="stack tight">
+							<div class="grid c2">
+								<Field id="ec-date-{i}" type="date" label={t('vg.exceeded')} bind:value={y.exceeded_on} error={errs['ecommerce.exceeded_on']} />
+								<Field id="ec-value-{i}" label={t('vg.amount')} inputmode="decimal" dir="ltr" bind:value={y.taxable} error={errs['ecommerce.taxable']} />
+							</div>
+							<label class="check"><input type="checkbox" bind:checked={y.qualifying} /><span>{t('vg.qualify')}</span></label>
+							<div><button class="btn sm" type="button" onclick={() => years.splice(i, 1)}>{t('common.delete')}</button></div>
+						</fieldset>
+					{/each}
+					<div><button type="button" class="btn" onclick={() => years.push({ exceeded_on: '', taxable: '', qualifying: false })}>{t('vg.year')}</button></div>
 				{:else if step === 2}
 					<Picker id="vr-kind" label={t('vr.q_special')} bind:value={form.kind} options={kindOptions} />
 					{#if special}
@@ -210,6 +228,10 @@
 								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()} · {a.percent.trim()}%{/if}</dd>
 							{/each}
 						{/if}
+						{#each years as y, i (i)}
+							<dt>{t('vg.online')}</dt>
+							<dd>{date(y.exceeded_on)} · {money(decimalInput(y.taxable))}{#if y.qualifying} · {t('vg.qualifying')}{/if}</dd>
+						{/each}
 					</dl>
 				{/if}
 				<div class="row end">

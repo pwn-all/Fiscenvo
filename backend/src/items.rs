@@ -427,6 +427,9 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
     let fields = crate::custom_fields::load(st, ctx).await?;
     for (i, d) in list.iter_mut().enumerate() {
         d.normalize();
+        if let Some(x) = &d.excise {
+            x.check_report(st, ctx).await?
+        }
         let mut found = d.errors();
         let mode = crate::custom_fields::Mode::Create;
         match crate::custom_fields::check_values(st, ctx, &fields, "item", &mut d.custom_fields, mode).await {
@@ -1982,6 +1985,9 @@ async fn update(
     let mut data = body.data;
     data.normalize();
     data.validate()?;
+    if let Some(x) = &data.excise {
+        x.check_report(&st, &ctx).await?
+    }
     let changed = crate::custom_fields::check(&st, &ctx, "item", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;

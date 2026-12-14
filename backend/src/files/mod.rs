@@ -1165,6 +1165,13 @@ async fn remove(
     if let Some(until) = file_keep(&tree, &f).filter(|u| *u >= crate::invoices::today()) {
         return Err(retained(until));
     }
+    if crate::items::load_items(&st, &ctx)
+        .await?
+        .iter()
+        .any(|i| i.data.excise.as_ref().and_then(|x| x.lab_report.as_ref()).is_some_and(|r| r.file_id == id))
+    {
+        return Err(AppError::conflict("file_in_use", "An excise item relies on this laboratory report"));
+    }
     crate::trash::move_to_trash(&st, &ctx, "file", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

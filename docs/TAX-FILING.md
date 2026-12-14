@@ -83,11 +83,18 @@ current EmaraTax VAT 201 numbering.
 
 | Setting | Where to find it |
 | ------- | ---------------- |
-| VAT period length (monthly or quarterly) | VAT registration certificate |
+| VAT period length (monthly, quarterly or annual) | VAT registration certificate |
 | First day of any VAT period | Certificate. It fixes your FTA "stagger": e.g. stagger 1 = Feb–Apr, May–Jul, … |
+| Assigned first VAT period: last day (optional) | When the FTA assigned a first period that starts on the registration day (Executive Regulation Art. 62(2)): the first day above is then the registration day, this is the first period's last day (a month end) and the regular periods start the day after |
+| Last day of VAT registration (optional) | On deregistration: the final VAT period ends that day; no period after it |
 | Financial year end month | Corporate Tax registration (most companies: December) |
 | Email reminders | On by default; sent to owners, admins and accountants |
 | In the Tax Refunds for Tourists Scheme | Retailers registered with the scheme's operator (Cabinet Decision 41/2018): box 2 of the VAT return takes the refunds |
+
+Without an assigned first period, the first day only fixes the stagger, as before: periods before it exist too. A
+change of the period length, the first day or the first period's end is refused once a VAT period is filed or the
+books are closed, and while the company is in a VAT group (`409`/`422 period_locked`, `vat_group_history`); so is a
+last day of registration inside a closed period.
 
 Due dates:
 - **VAT:** 28 days after the period ends.
@@ -685,8 +692,13 @@ top of the 2,950,000 wash-up (`recovery.rs` tests). Under an FTA-approved altern
 adjustment ("the special method is based on actual use"). When the difference is not above the threshold the card
 still shows it with 0.
 
-**Not computed:** the year's periods filed before you used Fiscenvo are not in the correction; a first tax year that
-starts on registration is treated as a whole year for the threshold (record an `fta` year end if the FTA set one).
+A tax year shorter than 12 months (an assigned first period, a final one, a year ended by joining or leaving a VAT
+group) takes the threshold in proportion (Art. 55(12)): its whole months plus the part of each month it covers in
+days, over 12, in fils: a first tax year of 1 July to 31 December is AED 125,000.00 (only a difference above it is
+adjusted), one of 16 to 31 January AED 10,752.69 (`recovery.rs` test `assigned_periods_and_ecommerce_windows`). With
+annual VAT periods the tax year is the period (Art. 55(2)).
+
+**Not computed:** the year's periods filed before you used Fiscenvo are not in the correction.
 
 **Ledger.** Residual input tax is debited to 1300 with the purchase; at the end of each VAT period the part not
 recovered moves to **7260 Input VAT not recovered (partial exemption)**, a cost. The yearly correction and the
@@ -759,18 +771,77 @@ remaining years count as not for business, so nothing is deemed: the scheme carr
 | --- | ----------- |
 | The seller | On the asset: **Went with the business on** (`transferred`); record the sale in the register too (disposal date and price, no disposal treatment needed). The year of the scheme holding that day is adjusted on its own use up to that day (a year used for both takes its percentage up to the transfer only) in the return of the period holding it (58(15)); nothing after it, whatever tax group the seller joins or leaves later. If the day ends a VAT period, record a `business_transfer` year end too, so the tax year ends there (58(13)). |
 | The buyer | Add the asset by hand with **Received with a business: continues at year** (`continues`, 2 to 10 or 5), the first use the day after the transfer, and the seller's W and X from its register (58(4)-(5)): a transfer is not a supply, so the buyer's own purchase gives neither. The years from there are adjusted as usual. |
-| A member joining a VAT tax group | Record the `tax_group_joined` year end (the day before joining, Art. 55(4)(b)). The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
-| A member leaving it | Record the `tax_group_left` year end (the last day as a member, Art. 55(4)(c)); the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
+| A member joining a VAT tax group | The `tax_group_joined` year end (the day before joining, Art. 55(4)(b)) comes from the group's registration ([VAT groups](#vat-groups)); record it by hand only for a group not registered here. The member's business is then the representative member's (Art. 12(1)(a), (g)): the member adjusts the year ending that day in its last return, and the group the years after. An asset the member sold before joining keeps its remaining years in that sale's return. |
+| A member leaving it | The `tax_group_left` year end (the last day as a member, Art. 55(4)(c)), likewise; the member is a registrant again the next day (Art. 15(5)) and adjusts its scheme assets again from the next year. |
 
 Example (tests `capital_assets_go_with_a_business_or_into_a_tax_group`, `capital_asset_transferred_with_the_business`):
 the building above (W 1,000,000, X 100%, exempt from Year 3) goes with the business in Year 4. The seller adjusts Years
 3 and 4 (−100,000 each, Year 4 in the return of the transfer); the buyer, continuing at Year 5 with W 1,000,000 and
 X 100%, Years 5 to 10 (−600,000): −800,000 together, as if the seller had kept it.
 
-**Not modelled:** the representative member's side of a VAT tax group (Fiscenvo prepares one VAT return per company: the
-members' years in the group go in the group's return, entered by hand in box 9's adjustment); the years a member spends
-in a group are counted with its own VAT calendar; and a Year 1 in another app (enter W and X by hand; adjustments of
-years before you used Fiscenvo are booked in its ledger too, so add the asset with care).
+**Not modelled:** a Year 1 in another app (enter W and X by hand; adjustments of years before you used Fiscenvo are
+booked in its ledger too, so add the asset with care).
+
+### VAT groups
+
+Two or more companies registered with the FTA as one taxable person file one VAT return through their
+**representative member**, and supplies between members are disregarded (Decree-Law Art. 14; Executive Regulation
+Arts. 10-12; FTA Taxable Person Guide, tax groups).
+
+**Registering it.** On **Consolidation**, pick a group of your companies that holds exactly the VAT group's members
+(create one if needed) and open **VAT group**, with an owner of every member signed in: the representative member,
+the group TRN from the certificate, then each member's first day in the group and, when it leaves, its last day (the
+first and the last day of one of its VAT periods). Every member needs its tax calendar with the representative's
+period length and period ends, its VAT registration, and its own TIN in its company profile, which cannot be the
+group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each member keeps its own Peppol identifier).
+The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
+change of registered data to report to the FTA and the provider ([E-INVOICING.md](E-INVOICING.md)). Once saved, the
+representative, the group TRN and a member's first day stay, and a last day once entered stays; a first day on or
+before a filed period or closed books is refused, and the consolidation group's companies can no longer change.
+
+**Documents.** From a member's first day its invoices carry the group TRN with its own endpoint. A sale to another
+member (the customer's TRN is the group's or that member's own) is issued out of scope, without VAT, and kept out of
+e-invoicing until 31 December 2028 (MoF E-invoicing Guidelines §6.3.3); a purchase from another member is saved only
+as out of scope (`422 treatment: out_of_scope`). A credit or debit note follows the invoice it corrects, so one for a
+sale made before joining keeps its VAT; a supplier's note between members is taken by its own date, so input tax of
+a purchase made before joining is corrected by hand (box 9's adjustment). The day before a member joins and its last
+day end its tax year (Art. 55(4)(b)-(c)) for partial exemption and the capital assets scheme.
+
+**The return.** Only the representative prepares, approves and files the group's returns: a member's own return for
+a period in the group answers `409 vat_representative`, and its tax calendar and reminders skip those periods. The
+return pools the period's documents of every member without the supplies between them: box 1 by each member's
+emirate, input tax, the checks and the reconciliation with all members' ledgers. Residual input tax is apportioned
+over the whole group with the representative's partial exemption settings. Filing it closes the period in every
+member as if each had filed (`vat_group_periods`). The return file carries the group TRN.
+
+**FTA Audit File.** Exported from the representative for dates within one membership (otherwise
+`409 vat_group_membership_changed`: split them on the day a member joined or left), as [FAF.md](FAF.md#vat-group-export)
+describes.
+
+**Limits.** The group's return and audit file open with the keys of every member: they need a browser session of an
+owner of every member (`403 vat_group_owner` for API tokens and other roles). A backup restored into a new company
+leaves the registration out, because it names the other members: register the restored company again. A company
+that joins an existing group later is not modelled (the members are fixed when the group is registered); capital
+assets moved into or out of the group are entered as the table above says.
+
+### E-commerce supplies by emirate
+
+A registrant whose taxable supplies through e-commerce exceeded AED 100,000,000 in a calendar year reports them in
+box 1 of the emirate where the supply is received, not the one of its establishment, for two years from the first
+VAT period of the next calendar year (for 2022: 18 months from the first period starting on or after 1 July 2023)
+(Executive Regulation Art. 72(4)-(6), as amended by Cabinet Decision 99/2022; Ministerial Decision 26/2023; VATP033).
+
+In **Settings → Tax & filing → Input VAT recovery**, the first step records each such year as EmaraTax's e-commerce
+questionnaire asks for it (VAT 201 user manual for e-commerce reporting, July 2023): the day the threshold was
+exceeded, that year's taxable e-commerce supplies (AED 100,000,000.00 does not count, 100,000,000.01 does) and the
+"Qualifying Registrant" confirmation. A VAT group enters the group's total on its representative.
+
+Within the window, invoices flagged as e-commerce go to box 1a-1g of their UAE delivery address's emirate; other
+invoices are unchanged. Each emirate's box then shows its two rows as EmaraTax does: e-commerce supplies and other
+standard-rated supplies, each with amount, VAT and adjustment (entered per row), the box being their sum; bad-debt
+relief follows its invoice. The check `delivery_emirate_missing` lists e-commerce invoices without a UAE delivery
+emirate, which stay in the emirate of the establishment. The return's export and its JSON, CSV, XLSX and XML files
+carry the rows after the boxes (`emirate_split`: `1c_online`, `1c_other`, …).
 
 ## Imported goods
 

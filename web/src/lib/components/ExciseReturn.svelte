@@ -1,18 +1,37 @@
 <script lang="ts">
-	// The EX200 excise return: the boxes (stockpiling and other deductible tax entered by the user) and the
+	// The EX200 excise return: the boxes (including stockpiling and other deductible tax) and the
 	// declarations behind them, as they are filed on EmaraTax.
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num } from '#lib/format.ts';
-	import type { ExciseFigures } from '#lib/excise.ts';
+	import { onMount } from 'svelte';
+	import { get } from '#lib/api.ts';
+	import Field from './Field.svelte';
+	import Picker from './Picker.svelte';
+	import type { ExciseFigures, Stockpile } from '#lib/excise.ts';
 
 	let {
 		cid,
+		start,
+		stockpile = $bindable(),
 		ex,
 		editable,
 		adj = $bindable(),
 		adjErrors
-	}: { cid: string; ex: ExciseFigures; editable: boolean; adj: Record<string, string>; adjErrors: Record<string, string> } = $props();
+	}: { cid: string; start: string; stockpile: Stockpile[]; ex: ExciseFigures; editable: boolean; adj: Record<string, string>; adjErrors: Record<string, string> } = $props();
 
+	let goods = $state<{ value: string; label: string }[]>([]);
+	onMount(() => {
+		// Stock-tracked excise goods only: the schedule reads their stock history.
+		if (editable)
+			get<{ id: string; name: string; excise?: object | null; track_stock?: boolean }[]>(`/api/companies/${cid}/items`).then(
+				(rows) => (goods = rows.filter((x) => x.excise && x.track_stock).map((x) => ({ value: x.id, label: x.name }))),
+				() => {}
+			);
+	});
+	function addStockpile() {
+		adj['5'] = adj['5_value'] = '0';
+		stockpile.push({ item_id: '', date: start, previous_duty: '0', excluded: '0', audited: false, reason: '' });
+	}
 	const DECLS = ['imports', 'production', 'releases', 'deductible', 'zone_movements'] as const;
 	let decl = $state<(typeof DECLS)[number]>('imports');
 	const payable = $derived(Number(ex.payable));
@@ -51,7 +70,7 @@
 							{#if b.box === '7'}<span class="hint block">{t('ex.box7_hint')}</span>{/if}
 						</td>
 						<td class="num">
-							{#if b.box === '5' && editable}
+							{#if b.box === '5' && editable && !stockpile.length}
 								<input class="adj" aria-label="{t('ex.value_entered')} 5" inputmode="decimal" dir="ltr" bind:value={adj['5_value']} aria-invalid={!!adjErrors['5_value']} />
 								{#if adjErrors['5_value']}<span class="err block">{tc('v', adjErrors['5_value'])}</span>{/if}
 							{:else if b.box === '8'}
@@ -61,7 +80,7 @@
 							{/if}
 						</td>
 						<td class="num">
-							{#if (b.box === '5' || b.box === '7') && editable}
+							{#if ((b.box === '5' && !stockpile.length) || b.box === '7') && editable}
 								{#if b.box === '7'}<span class="small muted block">{money(String(Number(b.tax) - Number(b.adjustment ?? 0)))} +</span>{/if}
 								<input class="adj" aria-label="{t('ex.tax_entered')} {b.box}" inputmode="decimal" dir="ltr" bind:value={adj[b.box]} aria-invalid={!!adjErrors[b.box]} />
 								{#if adjErrors[b.box]}<span class="err block">{tc('v', adjErrors[b.box])}</span>{/if}
@@ -76,6 +95,41 @@
 	</div>
 </section>
 
+{#if editable || ex.declarations.stockpile?.length}
+<section class="card stack" id="stockpile">
+	<h2>{t('vg.stock')}</h2>
+	<p class="hint">{t('vg.stock_hint')}</p>
+	{#if editable}
+		{#each stockpile as r, i (i)}
+			<fieldset class="stack stockpile">
+				<div class="grid c2">
+					<Picker id="stock-item-{i}" label={t('ex.col_item')} bind:value={r.item_id} options={goods} error={adjErrors['stockpile.item_id']} />
+					<Field id="stock-date-{i}" type="date" label={t('vg.change')} bind:value={r.date} error={adjErrors['stockpile.date']} />
+					<Field id="stock-old-{i}" inputmode="decimal" dir="ltr" label={t('vg.previous')} bind:value={r.previous_duty} error={adjErrors['stockpile.previous_duty']} />
+					<Field id="stock-excluded-{i}" inputmode="decimal" dir="ltr" label={t('vg.excluded')} bind:value={r.excluded} error={adjErrors['stockpile.excluded']} />
+				</div>
+				<label class="check"><input type="checkbox" bind:checked={r.audited} /><span>{t('vg.audit')}</span></label>
+				<Field id="stock-note-{i}" label={t('vg.reason')} bind:value={r.reason} error={adjErrors['stockpile.reason']} />
+				<div><button type="button" class="btn sm" onclick={() => stockpile.splice(i, 1)}>{t('common.delete')}</button></div>
+			</fieldset>
+		{/each}
+		<div><button type="button" class="btn" onclick={addStockpile}>{t('vg.add')}</button></div>
+	{/if}
+	{#each ex.declarations.stockpile ?? [] as l, i (i)}
+		<div class="stack tight">
+			<strong>{l.item_name} · {tc('ex.cat', l.kind)}</strong>
+			<span class="small muted">{t('vg.history', { stock: num(l.on_hand), acquired: num(l.acquired), sold: num(l.sold), average: num(l.average_stock) })}</span>
+			<span>{t('vg.result', { units: num(l.quantity), value: money(l.value), tax: money(l.tax) })}</span>
+		</div>
+	{/each}
+	{#each ex.stockpile_categories ?? [] as total (total.category)}
+		<div class="row wrap between strong">
+			<span>EX203D · {tc('ex.cat', total.category)}</span>
+			<span>{money(total.value)} · {t('ex.col_tax')} {money(total.tax)}</span>
+		</div>
+	{/each}
+</section>
+{/if}
 <section class="card stack">
 	<h2>{t('ex.declarations')}</h2>
 	<div class="tabs seg scroll" role="tablist" aria-label={t('ex.declarations')}>
@@ -191,5 +245,10 @@
 	.scroll {
 		overflow-x: auto;
 		max-width: 100%;
+	}
+	/* One item of the EX203D schedule per block, divided like list rows. */
+	.stockpile {
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
 	}
 </style>

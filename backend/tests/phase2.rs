@@ -78,11 +78,13 @@ async fn expenses_filings_email_and_ai() {
             Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-02-15", "ct_year_end_month": 12 })),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "periods must start on the 1st");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "mid-month registration needs its assigned period end");
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-02-01", "ct_year_end_month": 12, "reminders": true }))).await;
     let settings = Settings {
         vat_months: 3,
         vat_anchor: time::macros::date!(2026 - 02 - 01),
+        vat_first_end: None,
+        vat_final: None,
         ct_year_end_month: 12,
         reminders: true,
         ct_first: None,

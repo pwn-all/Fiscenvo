@@ -865,6 +865,15 @@ async fn update(
         .fetch_one(&mut *tx)
         .await?;
     let before: CompanyProfile = open_doc(&ctx.dek, "companies", ctx.id, &before)?;
+    if (before.vat_registered != req.profile.vat_registered
+        || before.trn != req.profile.trn
+        || before.tin != req.profile.tin
+        || !req.profile.vat_group)
+        && before.vat_group
+        && crate::vat_group::load(&st, &ctx).await?.is_some()
+    {
+        return Err(AppError::field("profile.trn", "vat_group_history"));
+    }
     // Data registered with the FTA changed: reported to it and to the provider (docs/E-INVOICING.md).
     crate::mandate::on_profile_saved(&mut tx, &ctx, &before, &req.profile).await?;
     crate::revisions::track(&mut tx, &ctx, "companies", ctx.id, &req.profile).await?;

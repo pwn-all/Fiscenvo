@@ -390,3 +390,18 @@ summary lists them in `transfers_without_reference`; the file still generates).
 5. **Stock file scope**: Appendix 2 asks for records "for each designated zone (warehouse)". Fiscenvo
    lists every location that held excise goods, with its duty status, so producers and importers outside
    zones have a stock file too.
+
+## VAT group export
+
+A VAT group files one return, so its audit file covers every member ([TAX-FILING.md](TAX-FILING.md#vat-groups)). It
+is exported from the representative member, by an owner of every member signed in, for dates within one membership:
+dates across a day a member joined or left answer `409 vat_group_membership_changed`, so split them there (the
+requirement's "data residing in ... multiple sources", RD 3.1.3).
+
+- The company table carries the group TRN, and so does the file name.
+- The purchase and supply listings hold every member's documents of the dates without the supplies between members,
+  exactly as the group's return selects them.
+- The general ledger holds each member's postings, its accounts prefixed by the member (`M1-1100`, `M2-1100`, …, in
+  the order the summary lists the members), its totals over all members.
+- The summary reconciles each member on its own (`members`: its company, prefix and summary) and the group as a
+  whole; one member's failed check fails the group's.
