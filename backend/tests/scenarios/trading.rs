@@ -567,4 +567,25 @@ async fn trading_company_month() {
     // December's payments leave the filed November return as it was approved.
     let after = omar.get(&co.p("filings/vat/2026-11-01")).await;
     assert_eq!((after["vat"].clone(), after["changed_since_approval"].as_bool()), (f["vat"].clone(), Some(false)));
+
+    // --- Phase 11: chargers given away as trade samples, a deemed supply (Decree-Law Art. 11) at cost (Art. 37): ----
+    // the stock leaves at cost, only the VAT is booked, nothing is owed; its value and VAT are in this month's box 1.
+    let gift = omar
+        .post(
+            &co.p("invoices"),
+            json!({ "kind": "invoice", "customer_id": oasis, "issue_date": today, "transaction_flags": "01000000",
+                    "lines": [{ "description": "USB-C charger 45W, trade samples (at cost)", "item_type": "G", "hs_code": "850440",
+                                "quantity": "10", "unit_code": "H87", "unit_price": "20", "tax_category": "S", "item_id": charger }] }),
+        )
+        .await;
+    let gift = omar.post(&co.p(&format!("invoices/{}/issue", id(&gift))), json!({})).await;
+    assert_eq!((gift["deemed"].as_bool(), d(&gift["totals"]["due"])), (Some(true), Decimal::ZERO), "{gift}");
+    let given = check_books(&mut omar, &base, &today, "trade samples given away", Expect::default()).await;
+    let moved = |code: &str| given.get(code) - t.get(code);
+    assert_eq!((moved("7900"), moved("2100"), moved("1100")), (dec("10"), dec("-10"), Decimal::ZERO));
+    assert_eq!((moved("5000"), moved("1200"), moved("4000")), (dec("200"), dec("-200"), Decimal::ZERO));
+    let now = crate::support::today();
+    let (start, end) = (now.replace_day(1).unwrap(), now.replace_day(now.month().length(now.year())).unwrap());
+    let f = check_vat(&mut omar, &base, &start.to_string(), &end.to_string(), "deemed supply").await;
+    assert_eq!(vat_box(&f, "1b"), (dec("200"), dec("10"), Decimal::ZERO));
 }

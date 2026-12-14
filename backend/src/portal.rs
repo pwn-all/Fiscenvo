@@ -82,7 +82,8 @@ pub struct Entry {
 /// already count in full). The page adds up the lines before a period (opening) and within it.
 pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
     let mut out = Vec::new();
-    for s in docs.iter().filter(|s| s.issued()) {
+    // A deemed supply asks the customer for nothing (`InvoiceDoc::deemed`).
+    for s in docs.iter().filter(|s| s.issued() && !s.doc.deemed) {
         let (i, number, cn) = (&s.doc.input, s.number.clone().unwrap_or_default(), s.kind == "credit_note");
         let total = s.doc.totals().tax_inclusive;
         let entry = |date: &str, kind, amount| Entry {

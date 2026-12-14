@@ -435,6 +435,7 @@ async fn deposit_credit_deadline_closed_periods_portal_and_access() {
         (dec(&sdoc["totals"]["tax_exclusive"]), sdoc["supply_date"].as_str()),
         (Decimal::from(50), Some(late.to_string().as_str()))
     );
+    assert_eq!(sdoc["delivery"]["date"], late.to_string(), "the delivery date travels with it (IBT-072)");
     let paper_now = b.ok("GET", &format!("{base}/items/{paper}"), None).await;
     assert_eq!(dec(&paper_now["stock"]["on_hand"]), Decimal::from(95), "3 + 2 delivered, invoicing moved none");
     let (status, err) = b.call("POST", &format!("{base}/delivery-notes/{sid}/cancel"), None).await;

@@ -19,12 +19,15 @@
 		TX_FLAGS,
 		UNIT_CODES,
 		type Customer,
+		type Delivery,
 		type Emirate,
 		type Invoice,
 		type InvoiceInput,
 		type Line
 	} from '#lib/types.ts';
+	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import Field from './Field.svelte';
+	import AddressFields from './AddressFields.svelte';
 	import FxRate from './FxRate.svelte';
 	import Modal from './Modal.svelte';
 	import CustomerForm from './CustomerForm.svelte';
@@ -69,10 +72,13 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate'
+				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
-			return $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
+			const copy = $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
+			// Saved before the UAE payment means list: payment to bank account is a transfer, a bank card a credit card.
+			copy.payment_means = (({ '42': '30', '48': '54' }) as Record<string, InvoiceInput['payment_means']>)[copy.payment_means] ?? copy.payment_means;
+			return copy;
 		}
 		const issue = today();
 		const terms = app.company?.profile.payment_terms_days ?? 30;
@@ -83,8 +89,8 @@
 			due_date: kind !== 'credit_note' && mode !== 'order' ? addDays(issue, terms) : undefined, // an order's is "deliver by"
 			currency: 'AED',
 			transaction_flags: '00000000',
-			// We pay a self-billed invoice: a credit transfer would need the supplier's IBAN (ibr-192-ae).
-			payment_means: kind === 'self_billed' ? '42' : '30',
+			// A self-billed invoice's transfer pays the IBAN of the supplier's profile (ibr-192-ae).
+			payment_means: '30',
 			credit_note: kind === 'credit_note' ? { reason_code: 'DL8.61.1.C' } : undefined,
 			lines: [emptyLine()],
 			custom_fields: {}
@@ -95,8 +101,9 @@
 	let customers = $state<Customer[]>([]);
 	const consumerBuyer = $derived.by(() => {
 		const c = customers.find((x) => x.id === inv.customer_id);
-		return !!c && c.kind === 'individual' && !c.trn && !c.tin && !c.peppol_endpoint && inv.transaction_flags?.[1] !== '1';
+		return !!c && c.kind === 'individual' && !c.trn && !c.tin && !c.peppol_endpoint && !c.foreign_tax_id && inv.transaction_flags?.[1] !== '1';
 	});
+	const buyer = $derived(customers.find((x) => x.id === inv.customer_id));
 	let catalogue = $state<Item[]>([]);
 	let locs = $state<Locations | null>(null);
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
@@ -159,6 +166,8 @@
 		}
 		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
 		if (item.currency === inv.currency) line.unit_price = item.price;
+		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
+		if (flags[DEEMED] && item.cost) line.unit_price = item.cost;
 		onCategory(line);
 	}
 
@@ -229,9 +238,60 @@
 	const flags = $derived(inv.transaction_flags.split('').map((c) => c === '1'));
 	// Margin scheme (3) and agent billing (6) have their own section; a self-billed invoice may only be a summary
 	// or a continuous supply.
+	const FREE_ZONE = 0;
+	const DEEMED = 1;
 	const MARGIN = 2;
 	const AGENT = 5;
-	const generalFlags = $derived(TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT)));
+	const generalFlags = $derived(
+		TX_FLAGS.map((f, i) => ({ f, i })).filter(({ i }) => (selfBilled ? i === 3 || i === 4 : i !== MARGIN && i !== AGENT && i !== DEEMED))
+	);
+	// Deliver-to (IBG-13): e-commerce supplies (flag 7) and exports to a buyer with a UAE address (flag 8) need one.
+	const needsDelivery = $derived(flags[6] || (flags[7] && buyer?.address.country === 'AE'));
+	let deliveryChoice = $state(untrack(() => (invoice?.delivery?.address ? 'other' : '')));
+	const shipTos = $derived(buyer?.ship_to ?? []);
+	const deliveryOpts = $derived([
+		{ value: '', label: t('dv.none') },
+		{ value: 'buyer', label: t('dv.buyer') },
+		...shipTos.map((d, i) => ({ value: `ship${i}`, label: [d.party_name, d.address?.city].filter(Boolean).join(' · ') || t('pe.ship_to') })),
+		{ value: 'other', label: t('dv.other') }
+	]);
+
+	/** Fills the deliver-to from the choice: the buyer's address, one of its delivery addresses, or one to type. */
+	function chooseDelivery() {
+		const keep = { date: inv.delivery?.date };
+		const c = deliveryChoice;
+		if (!c) inv.delivery = keep.date ? keep : undefined;
+		else if (c === 'buyer' && buyer) inv.delivery = { ...keep, party_name: buyer.legal_name || buyer.name, address: { ...buyer.address } };
+		else if (c.startsWith('ship')) inv.delivery = { ...keep, ...$state.snapshot(shipTos[Number(c.slice(4))]) };
+		else inv.delivery = { ...keep, ...inv.delivery, address: inv.delivery?.address ?? emptyAddress() };
+	}
+
+	/** Deemed supply (flag 2): nothing is paid, so no due date, terms or payment means but 1 (the server's rule). */
+	function setDeemed(on: boolean) {
+		setFlag(DEEMED, on);
+		if (on) [inv.payment_means, inv.due_date, inv.terms, dueAuto] = ['1', undefined, undefined, false];
+		else {
+			inv.payment_means = '30';
+			dueAuto = true;
+			onIssueDate();
+		}
+	}
+
+	/** The company as the recipient of its own deemed supply (private use): its contact, made from the profile once. */
+	async function ourselves() {
+		const p = app.company?.profile;
+		if (!p) return;
+		const own = customers.find((c) => c.tin && c.tin === p.tin);
+		if (own) return void (inv.customer_id = own.id);
+		try {
+			const body = { kind: 'business', name: `${p.legal_name} (${t('dm.self_name')})`.slice(0, 200), legal_name: p.legal_name, trn: p.trn, tin: p.tin,
+				legal_id_type: p.legal_id_type, legal_id: p.legal_id, legal_id_authority: p.legal_id_authority, passport_country: p.passport_country,
+				address: p.address };
+			customerCreated(await post<Customer>(`/api/companies/${cid}/customers`, body));
+		} catch (err) {
+			error = errorText(err);
+		}
+	}
 
 	function setFlag(i: number, on: boolean) {
 		const f = inv.transaction_flags.padEnd(8, '0').split('');
@@ -255,7 +315,7 @@
 	}
 
 	function onIssueDate() {
-		if (dueAuto && !isCredit && isDate(inv.issue_date)) {
+		if (dueAuto && !isCredit && !flags[DEEMED] && isDate(inv.issue_date)) {
 			inv.due_date = addDays(inv.issue_date, app.company?.profile.payment_terms_days ?? 30);
 		}
 	}
@@ -284,7 +344,9 @@
 			period_start: flags[3] && !inv.period_start ? 'required' : null,
 			period_end: flags[3] && !inv.period_end ? 'required' : null,
 			lines: inv.lines.length ? null : 'min_one_line',
-			principal_id: flags[AGENT] && !inv.principal_id ? 'required' : null
+			principal_id: flags[AGENT] && !inv.principal_id ? 'required' : null,
+			'beneficiary.id': flags[FREE_ZONE] && inv.beneficiary?.name?.trim() && !inv.beneficiary.id?.trim() ? 'required' : null,
+			...(inv.delivery?.address ? validateAddress(inv.delivery.address, 'delivery.address.') : {})
 		};
 		if (isCredit && inv.credit_note) {
 			e['credit_note.original_number'] =
@@ -347,8 +409,22 @@
 			})),
 			principal_id: flags[AGENT] ? inv.principal_id || undefined : undefined,
 			// A self-billed invoice is the supplier's document: the company's sales fields are not on it.
-			custom_fields: inv.kind === 'self_billed' ? {} : inv.custom_fields
+			custom_fields: inv.kind === 'self_billed' ? {} : inv.custom_fields,
+			delivery: deliveryPayload(inv.delivery),
+			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined
 		};
+	}
+
+	function deliveryPayload(d?: Delivery): Delivery | undefined {
+		if (!d || selfBilled) return undefined;
+		const out = {
+			party_name: opt(d.party_name),
+			party_id: opt(d.party_id),
+			address: d.address ? normalizeAddress(d.address) : undefined,
+			// A template's invoices are delivered on their own days.
+			date: mode === 'template' ? undefined : opt(d.date)
+		};
+		return out.party_name || out.party_id || out.address || out.date ? out : undefined;
 	}
 
 	async function save(e: SubmitEvent) {
@@ -414,7 +490,7 @@
 
 			<div class="grid c3">
 				<Field id="inv-issue" label={mode === 'template' ? t('rec.start') : t('ed.issue_date')} type="date" bind:value={inv.issue_date} error={errors.issue_date} oninput={onIssueDate} />
-				{#if !isCredit && mode !== 'template'}
+				{#if !isCredit && mode !== 'template' && !flags[DEEMED]}
 					<Field id="inv-due" label={mode === 'quote' ? t('sq.valid_until') : mode === 'order' ? t('so.deliver_by') : t('ed.due_date')} type="date" bind:value={inv.due_date} error={errors.due_date} oninput={() => (dueAuto = false)} />
 				{/if}
 				{#if mode === 'invoice' && !isDebit && !isCredit}
@@ -429,7 +505,10 @@
 						<FxRate {cid} id="inv-fx" label={t('ed.exchange_rate')} currency={inv.currency} date={inv.supply_date || inv.issue_date} bind:value={inv.exchange_rate} error={errors.exchange_rate} />
 					{/if}
 				{/if}
-				<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS, 'pm')} />
+				{#if !flags[DEEMED]}
+					<!-- 1 "instrument not defined" is a deemed supply's: offered only to a draft that has it. -->
+					<Field id="inv-pm" label={t('ed.payment_means')} bind:value={inv.payment_means} options={opts(PAYMENT_MEANS.filter((m) => m !== '1' || inv.payment_means === '1'), 'pm')} error={errors.payment_means} />
+				{/if}
 				{#if askLocation}
 					<Field
 						id="inv-loc"
@@ -485,6 +564,19 @@
 						placeholder={t('ag.choose')}
 						error={errors.principal_id}
 					/>
+				{/if}
+				<hr class="divider" />
+				<label class="check">
+					<input type="checkbox" checked={flags[DEEMED]} onchange={(e) => setDeemed(e.currentTarget.checked)} />
+					<span class="strong">{t('dm.toggle')}</span>
+				</label>
+				<p class="small muted">{t('dm.intro')}</p>
+				{#if flags[DEEMED]}
+					<p class="hint">{t('dm.cost')}</p>
+					<div class="row wrap">
+						<button type="button" class="btn sm" onclick={ourselves}><Icon name="user" size={16} />{t('dm.self')}</button>
+						<span class="small muted">{t('dm.self_hint')}</span>
+					</div>
 				{/if}
 			</section>
 		{/if}
@@ -581,7 +673,7 @@
 							<div class="field">
 								<label for="l{i}-unit">{t('line.unit')}</label>
 								<select id="l{i}-unit" bind:value={line.unit_code}>
-									{#each UNIT_CODES as u (u)}<option value={u}>{tc('unit', u)}</option>{/each}
+									{#each [...new Set([...UNIT_CODES, line.unit_code])] as u (u)}<option value={u}>{tc('unit', u)}</option>{/each}
 								</select>
 							</div>
 							<div class="field">
@@ -682,7 +774,7 @@
 			<section class="card"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
 		{/if}
 
-		<details class="card more">
+		<details class="card more" open={needsDelivery || flags[FREE_ZONE] || !!inv.delivery}>
 			<summary class="strong">{t('ed.more_options')}</summary>
 			<div class="stack" style="margin-top: 16px">
 				<fieldset class="stack tight">
@@ -703,11 +795,42 @@
 						<Field id="inv-pe" label={t('ed.period_end')} type="date" bind:value={inv.period_end} error={errors.period_end} />
 					</div>
 				{/if}
+				{#if flags[FREE_ZONE] && !selfBilled}
+					<fieldset class="stack tight">
+						<legend class="label">{t('bn.title')}</legend>
+						<p class="hint">{t('bn.hint')}</p>
+						<div class="grid c2">
+							<Field id="inv-bn-name" label={t('bn.name')} bind:value={() => inv.beneficiary?.name, (v) => (inv.beneficiary = { id: '', ...inv.beneficiary, name: v })} optional />
+							<Field id="inv-bn-id" label={t('bn.id')} bind:value={() => inv.beneficiary?.id, (v) => (inv.beneficiary = { ...inv.beneficiary, id: v ?? '' })} optional dir="ltr" error={errors['beneficiary.id']} />
+						</div>
+					</fieldset>
+				{/if}
+				{#if !selfBilled}
+					<fieldset class="stack tight">
+						<legend class="label">{t('dv.title')}</legend>
+						<p class="hint">{t('dv.hint')}</p>
+						<div class="grid c2">
+							<Field id="inv-dl" label={t('dv.choose')} bind:value={deliveryChoice} options={deliveryOpts} oninput={chooseDelivery} error={needsDelivery && !inv.delivery?.address ? errors['delivery.address.street'] : undefined} />
+							{#if inv.delivery && mode !== 'template'}
+								<Field id="inv-dl-date" label={t('dv.date')} type="date" bind:value={inv.delivery.date} optional error={errors['delivery.date']} />
+							{/if}
+						</div>
+						{#if inv.delivery?.address}
+							<div class="stack">
+								<div class="grid c2">
+									<Field id="inv-dl-name" label={t('dv.party_name')} bind:value={inv.delivery.party_name} optional error={errors['delivery.party_name']} />
+									<Field id="inv-dl-id" label={t('dv.party_id')} bind:value={inv.delivery.party_id} optional dir="ltr" hint={t('dv.party_id_hint')} error={errors['delivery.party_id']} />
+								</div>
+								<AddressFields bind:address={inv.delivery.address} {errors} idp="inv-dl" prefix="delivery.address." />
+							</div>
+						{/if}
+					</fieldset>
+				{/if}
 				<div class="grid c2">
 					<Field id="inv-po" label={t('ed.po')} bind:value={inv.purchase_order} optional dir="ltr" />
 					<Field id="inv-br" label={t('ed.buyer_ref')} bind:value={inv.buyer_reference} optional dir="ltr" />
 				</div>
-				<Field id="inv-terms" label={t('ed.terms')} bind:value={inv.terms} optional />
+				{#if !flags[DEEMED]}<Field id="inv-terms" label={t('ed.terms')} bind:value={inv.terms} optional />{/if}
 				<Field id="inv-notes" label={t('ed.notes')} type="textarea" bind:value={inv.notes} optional rows={3} />
 			</div>
 		</details>

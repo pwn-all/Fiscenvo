@@ -51,26 +51,25 @@ GLDataStart
 05-11-2026,6500,Entertainment,Atlantis The Palm: Client dinner,Atlantis The Palm,T000009,ATL-3321,AP,840.00,0.00,840.00
 12-11-2026,1010,Bank,Ali Carpentry: Shelving,Ali Carpentry,T000010,AC-17,AP,0.00,1200.00,-25957.25
 12-11-2026,7000,Office and supplies,Ali Carpentry: Shelving,Ali Carpentry,T000010,AC-17,AP,1200.00,0.00,1200.00
-16-11-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,1260.00,0.00,80407.50
-16-11-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,60.00,-1503.36
-16-11-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,1200.00,-79922.50
+16-11-2026,2100,VAT payable (output),Deemed supply: Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,0.00,60.00,-1503.36
+16-11-2026,7900,Other expenses,Deemed supply: Oasis Retail LLC,Oasis Retail LLC,T000011,INV-00005,AR,60.00,0.00,60.00
 18-11-2026,1010,Bank,Gulf Trust Bank: Loan interest,Gulf Trust Bank,T000012,GTB-1101,AP,0.00,150.00,-26107.25
 18-11-2026,7100,Bank charges,Gulf Trust Bank: Loan interest,Gulf Trust Bank,T000012,GTB-1101,AP,150.00,0.00,150.00
-20-11-2026,1100,Accounts receivable,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,0.00,4200.00,76207.50
+20-11-2026,1100,Accounts receivable,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,0.00,4200.00,74947.50
 20-11-2026,2100,VAT payable (output),Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,200.00,0.00,-1303.36
-20-11-2026,4000,Sales,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,4000.00,0.00,-75922.50
+20-11-2026,4000,Sales,Credit note Oasis Retail LLC,Oasis Retail LLC,T000013,CN-00001,AR Credit Note,4000.00,0.00,-74722.50
 25-11-2026,1010,Bank,Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,0.00,3150.00,-29257.25
 25-11-2026,1300,VAT recoverable (input),Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,90.00,0.00,1158.36
 25-11-2026,7000,Office and supplies,Al Futtaim Facilities: Office maintenance,Al Futtaim Facilities,T000014,AFF-5521,AP,3060.00,0.00,4260.00
-03-12-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,525.00,0.00,76732.50
+03-12-2026,1100,Accounts receivable,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,525.00,0.00,75472.50
 03-12-2026,2100,VAT payable (output),Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,0.00,25.00,-1328.36
-03-12-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,0.00,500.00,-76422.50
+03-12-2026,4000,Sales,Invoice Oasis Retail LLC,Oasis Retail LLC,T000015,INV-00006,AR,0.00,500.00,-75222.50
 05-12-2026,1010,Bank,Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,210.00,0.00,-29047.25
 05-12-2026,1300,VAT recoverable (input),Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,0.00,10.00,1148.36
 05-12-2026,6200,Utilities,Dubai Electricity & Water Authority: Billing correction,Dubai Electricity & Water Authority,T000016,DEWA-CN-12,AP Credit Note,0.00,200.00,800.00
 10-12-2026,1010,Bank,Payment received: Oasis Retail LLC,Oasis Retail LLC,T000017,INV-00001,Cash Receipt,4725.00,0.00,-24322.25
-10-12-2026,1100,Accounts receivable,Payment received: Oasis Retail LLC,Oasis Retail LLC,T000017,INV-00001,Cash Receipt,0.00,4725.00,72007.50
+10-12-2026,1100,Accounts receivable,Payment received: Oasis Retail LLC,Oasis Retail LLC,T000017,INV-00001,Cash Receipt,0.00,4725.00,70747.50
 12-12-2026,1010,Bank,Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,0.00,525.00,-24847.25
 12-12-2026,1300,VAT recoverable (input),Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,15.00,0.00,1163.36
 12-12-2026,7000,Office and supplies,Al Futtaim Facilities: Extra maintenance hours,Al Futtaim Facilities,T000018,AFF-5521-D1,AP,510.00,0.00,4770.00
-GLDataEnd,120868.11,120868.11,48,AED
+GLDataEnd,119668.11,119668.11,47,AED

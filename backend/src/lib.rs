@@ -15,6 +15,7 @@ pub mod budgets;
 pub mod calc;
 pub mod calls;
 pub mod claims;
+pub mod codelists;
 pub mod company;
 pub mod config;
 pub mod consolidation;

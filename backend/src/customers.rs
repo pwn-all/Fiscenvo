@@ -2,7 +2,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, routing::get, routing::post};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -28,7 +28,21 @@ pub struct CustomerData {
     pub legal_id: Option<String>,
     pub legal_id_authority: Option<String>,
     pub passport_country: Option<String>,
+    /// Its Peppol participant id, when not its TIN (IBT-049, `pint_ae::participant`): ten digits under the UAE scheme
+    /// 0235, or `scheme:value` with another scheme of the Peppol EAS list (`0088:5790000435951`).
     pub peppol_endpoint: Option<String>,
+    /// Whether it receives e-invoices over Peppol (docs/E-INVOICING.md "Buyers not on Peppol"): `on_peppol`,
+    /// `not_onboarded` (not live yet: until `einvoicing_from` its e-invoices are reported to 9900000098 and it gets the
+    /// PDF tax invoice too) or `not_subject` (outside the UAE framework: always 9900000098). None: on Peppol with its TIN.
+    pub einvoicing_status: Option<String>,
+    /// The day a buyer `not_onboarded` goes live (its phase of MD 244/2025 as amended, or its own date).
+    pub einvoicing_from: Option<String>,
+    /// A tax number of its own country (a VAT number abroad): the buyer identifier (IBT-046) of a buyer without a UAE
+    /// TIN (MoF guidelines §18.2.2).
+    pub foreign_tax_id: Option<String>,
+    /// Delivery addresses the invoice editor offers for "Deliver to" (IBG-13).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ship_to: Vec<crate::invoices::Delivery>,
     pub email: Option<String>,
     pub phone: Option<String>,
     pub address: Address,
@@ -80,8 +94,22 @@ impl CustomerData {
         if self.kind.is_empty() {
             self.kind = "business".into();
         }
-        for id in [&mut self.trn, &mut self.tin, &mut self.peppol_endpoint] {
+        for id in [&mut self.trn, &mut self.tin, &mut self.foreign_tax_id] {
             *id = id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
+        }
+        // A participant id keeps its dashes (a German Leitweg-ID has them); the UAE scheme needs no prefix, nor does a
+        // pasted Peppol identifier its identifier scheme.
+        let pid = self.peppol_endpoint.take().map(|x| x.split_whitespace().collect::<String>().to_ascii_uppercase());
+        self.peppol_endpoint = pid
+            .map(|p| p.trim_start_matches("ISO6523-ACTORID-UPIS::").to_string())
+            .map(|p| p.strip_prefix("0235:").map(str::to_string).unwrap_or(p))
+            .filter(|p| !p.is_empty());
+        if self.einvoicing_status.as_deref() != Some("not_onboarded") {
+            self.einvoicing_from = None;
+        }
+        for d in &mut self.ship_to {
+            d.date = None;
+            d.normalize();
         }
         if self.tin.is_none() {
             self.tin = self.trn.as_deref().and_then(|t| t.get(..10)).map(str::to_string);
@@ -113,13 +141,24 @@ impl CustomerData {
             }
         }
         e.opt_text("legal_id", &self.legal_id, 50);
-        // Peppol endpoint override: a TIN or one of the MoF predefined endpoints (9900000097/98/99).
-        e.opt(
-            "peppol_endpoint",
-            &self.peppol_endpoint,
-            |s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_digit()),
-            "invalid",
-        );
+        e.opt("peppol_endpoint", &self.peppol_endpoint, crate::pint_ae::participant_ok, "invalid");
+        if let Some(s) = &self.einvoicing_status {
+            if !["on_peppol", "not_onboarded", "not_subject"].contains(&s.as_str()) {
+                e.add("einvoicing_status", "invalid");
+            }
+        }
+        e.opt("einvoicing_from", &self.einvoicing_from, |d| v::parse_date(d).is_some(), "invalid_date");
+        e.opt_text("foreign_tax_id", &self.foreign_tax_id, 50);
+        e.opt("foreign_tax_id", &self.foreign_tax_id, |t| t.bytes().all(|b| b.is_ascii_graphic()), "invalid");
+        if self.ship_to.len() > 20 {
+            e.add("ship_to", "too_long");
+        }
+        for (i, d) in self.ship_to.iter().enumerate() {
+            d.validate(&mut e, &format!("ship_to.{i}."));
+            if d.address.is_none() {
+                e.add(format!("ship_to.{i}.address.street"), "required");
+            }
+        }
         e.opt("email", &self.email, v::is_email, "invalid_email");
         e.opt("phone", &self.phone, v::is_phone, "invalid_phone");
         e.opt_text("notes", &self.notes, 2000);
@@ -149,6 +188,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/customers", get(list).post(create))
         .route("/api/companies/{cid}/customers/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/customers/{id}/peppol-check", post(peppol_check))
 }
 
 fn from_row(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Customer> {
@@ -268,8 +308,22 @@ pub async fn update(
     data.validate()?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
+    let saved = store(&st, &ctx, id, data, version).await?;
+    ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
+    crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
+    Ok(Json(saved))
+}
+
+/// Writes a customer, only over the version `version` (`409 customer_changed` otherwise), or over any without one.
+async fn store(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: CustomerData,
+    version: Option<OffsetDateTime>,
+) -> AppResult<Customer> {
     let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, &ctx, "customers", id, &data).await?;
+    crate::revisions::track(&mut tx, ctx, "customers", id, &data).await?;
     let r = sqlx::query(
         "UPDATE customers SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL AND ($4::timestamptz IS NULL OR updated_at = $4) \
@@ -286,9 +340,42 @@ pub async fn update(
         None => AppError::not_found(),
     })?;
     tx.commit().await?;
-    ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
-    crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
-    Ok(Json(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) }))
+    Ok(Customer { id, data, created_at: rfc3339(r.get("created_at")), updated_at: rfc3339(r.get("updated_at")) })
+}
+
+/// Asks the company's e-invoicing provider whether the customer is on Peppol (its participant id, else its TIN) and
+/// records the answer as its e-invoicing status: `on_peppol`, else `not_onboarded` (or `not_subject` as it was).
+/// Returns the customer and `registered`.
+async fn peppol_check(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Accountant)?;
+    let c = load(&st.db, &ctx, id).await?;
+    let participant = match (c.data.peppol_endpoint.as_deref().map(crate::pint_ae::participant), &c.data.tin) {
+        // A predefined endpoint is nobody's participant id.
+        (Some((crate::pint_ae::EAS_UAE_TIN, v)), _) if v.starts_with("99") => {
+            return Err(AppError::field("peppol_endpoint", "invalid"));
+        }
+        (Some((scheme, v)), _) => format!("{scheme}:{v}"),
+        (None, Some(tin)) => format!("{}:{tin}", crate::pint_ae::EAS_UAE_TIN),
+        (None, None) => return Err(AppError::field("tin", "required")),
+    };
+    let registered = crate::asp::lookup(&st, &crate::company::load_asp(&st, &ctx).await?, &participant).await?;
+    let mut data = c.data;
+    data.einvoicing_status = Some(match (registered, data.einvoicing_status.as_deref()) {
+        (true, _) => "on_peppol".into(),
+        (false, Some("not_subject")) => "not_subject".into(),
+        (false, _) => "not_onboarded".into(),
+    });
+    data.normalize();
+    // Over the version read: an edit saved while the provider answered is not overwritten (409).
+    let saved = store(&st, &ctx, id, data, v::version(&Some(c.updated_at))?).await?;
+    ctx.audit(&st.db, "customer.peppol_checked", json!({ "customer_id": id, "registered": registered })).await;
+    let mut out = json!(saved);
+    out["registered"] = json!(registered);
+    Ok(Json(out))
 }
 
 pub async fn remove(

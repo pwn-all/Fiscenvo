@@ -10,7 +10,8 @@
 		einvoiceEnv = 'live',
 		kind = 'invoice',
 		debitNote = false,
-		creditNote = false
+		creditNote = false,
+		deemed = false
 	}: {
 		status: 'draft' | 'issued';
 		payment: 'unpaid' | 'partial' | 'paid';
@@ -22,6 +23,8 @@
 		debitNote?: boolean;
 		/** A self-billed document that is a credit note. */
 		creditNote?: boolean;
+		/** A deemed supply: nothing is paid, so no payment state. */
+		deemed?: boolean;
 	} = $props();
 
 	const einvClass: Record<EinvoiceStatus, string> = {
@@ -40,8 +43,8 @@
 	{#if status === 'draft'}
 		<span class="badge">{t('status.draft')}</span>
 	{:else}
-		{#if kind === 'self_billed'}
-			<!-- A purchase: paid through the expense it was booked as. -->
+		{#if kind === 'self_billed' || deemed}
+			<!-- A purchase: paid through the expense it was booked as; a deemed supply: nobody pays it. -->
 		{:else if kind === 'invoice'}
 			{#if overdue && payment !== 'paid'}
 				<span class="badge danger">{t('inv.overdue')}</span>

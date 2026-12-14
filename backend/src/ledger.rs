@@ -602,9 +602,33 @@ pub fn advance_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> D
 }
 
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
+    if s.doc.deemed {
+        return deemed_postings(s);
+    }
     let mut out = document_postings(s, basis);
     out.extend(overpayment_refunds(s, s.imported));
     out
+}
+
+/// A deemed supply (Decree-Law Art. 11, valued at cost by Art. 37: goods given away, put to private use or held when
+/// the registration is cancelled) owes output VAT but is no sale: the tax is a cost of ours, or the owner's drawings
+/// when the company itself is the recipient; no revenue, no receivable (docs/LEDGER.md "Deemed supplies"). The same
+/// on either basis, on the issue date; a credit note of one takes it back. Billed for a principal (flag 6), the tax is
+/// the principal's (Decree-Law Art. 9(1)): nothing of ours, as `booked_aed` and the VAT return have it.
+fn deemed_postings(s: &Stored) -> Vec<Posting> {
+    let t = s.doc.totals();
+    let vat = if s.doc.input.agent() { Decimal::ZERO } else { t.tax_total_aed + t.margin_vat_aed };
+    let Some(issue) = v::parse_date(&s.doc.input.issue_date).filter(|_| !vat.is_zero()) else { return Vec::new() };
+    let ours = s.doc.seller.as_ref().and_then(|p| p.tin.as_deref()).filter(|t| !t.is_empty());
+    let own_use = ours.is_some() && s.doc.customer.as_ref().and_then(|c| c.data.tin.as_deref()) == ours;
+    let cost = if own_use { acct::OWNER_DRAWINGS } else { acct::OTHER_EXPENSES };
+    let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
+    let credit_note = s.kind == "credit_note";
+    let (source, memo) =
+        if credit_note { ("credit_note", "Credit note, deemed supply") } else { ("invoice", "Deemed supply") };
+    let lines = vec![PostLine::debit(cost, vat), PostLine::credit(acct::VAT_OUTPUT, vat)];
+    let p = entry(issue, source, s.id, &s.number.clone().unwrap_or_default(), &format!("{memo}: {who}"), lines);
+    vec![if credit_note { flipped(p) } else { p }]
 }
 
 fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
@@ -3493,6 +3517,21 @@ mod tests {
         all_balanced(&cash);
         let credited = |a: &str| cash.iter().flat_map(|p| &p.lines).filter(|l| l.account == a).map(|l| l.credit).sum();
         assert_eq!((credited(acct::SALES), credited(acct::VAT_OUTPUT)), (d("0.30"), d("0.02")));
+    }
+
+    #[test]
+    fn deemed_supplies_book_their_vat_only() {
+        let mut gift = invoice("invoice", "2027-01-20", "1000", None, &[]);
+        (gift.doc.input.transaction_flags, gift.doc.deemed) = ("01000000".into(), true);
+        for basis in [Basis::Accrual, Basis::Cash] {
+            let ps = invoice_postings(&gift, basis);
+            let lines: Vec<_> =
+                ps.iter().flat_map(|p| &p.lines).map(|l| (l.account.as_str(), l.debit - l.credit)).collect();
+            assert_eq!(lines, [(acct::OTHER_EXPENSES, d("50")), (acct::VAT_OUTPUT, d("-50"))], "{basis:?}");
+        }
+        // Billed for a principal, the supply and its tax are the principal's: nothing of ours.
+        gift.doc.input.transaction_flags = "01000100".into();
+        assert!(invoice_postings(&gift, Basis::Accrual).is_empty());
     }
 
     #[test]

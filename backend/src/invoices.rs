@@ -21,7 +21,10 @@ use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, pint_ae, rfc3339};
 
-pub const PAYMENT_MEANS: [&str; 7] = ["10", "30", "42", "48", "49", "54", "55"];
+/// The payment means of the UAE list (PINT AE 1.0.5 codelist/UNCL4461.gc, MoF guidelines §12.2(19)): instrument not
+/// defined (a deemed supply, nothing is paid), cash, cheque, banker's draft, credit transfer, direct debit, credit
+/// card, debit card, online payment service.
+pub const PAYMENT_MEANS: [&str; 9] = ["1", "10", "20", "21", "30", "49", "54", "55", "68"];
 pub const EXEMPTION_CODES: [&str; 4] = ["DL8.46.1", "DL8.46.2", "DL8.46.3", "DL8.46.4"];
 pub const RC_GOODS: [&str; 6] = ["DL8.48.3.1", "DL8.48.3.2", "DL8.48.3.3", "DL8.48.8.1", "DL8.48.8.2", "DL8.48.8.3"];
 pub const CREDIT_REASONS: [&str; 6] = ["DL8.61.1.A", "DL8.61.1.B", "DL8.61.1.C", "DL8.61.1.D", "DL8.61.1.E", "VD"];
@@ -120,6 +123,54 @@ pub struct CreditNoteRef {
     pub reason: Option<String>,
 }
 
+/// Where the goods go (IBG-13 "Deliver to", docs/E-INVOICING.md "Deliver to and free-zone beneficiaries"): an e-commerce supply
+/// names its delivery address (ibr-142-ae), an export to a buyer with a UAE address the place abroad (ibr-152-ae), and
+/// a triangular sale the recipient of the goods (MoF guidelines §12.2(12)). Also a customer's saved delivery addresses.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Delivery {
+    /// Deliver-to party name (IBT-070).
+    pub party_name: Option<String>,
+    /// The recipient's TRN or TIN, or its identifier abroad ("Delivery to Party ID").
+    pub party_id: Option<String>,
+    /// IBG-15: like every PINT AE address, with a street, a city and an emirate or region.
+    pub address: Option<crate::company::Address>,
+    /// Actual delivery date (IBT-072).
+    pub date: Option<String>,
+}
+
+impl Delivery {
+    pub(crate) fn normalize(&mut self) {
+        self.party_id = self.party_id.take().map(|x| v::compact_upper(&x)).filter(|x| !x.is_empty());
+        if let Some(a) = &mut self.address {
+            a.normalize();
+        }
+    }
+
+    pub fn validate(&self, e: &mut Errors, p: &str) {
+        e.opt_text(&format!("{p}party_name"), &self.party_name, 200);
+        e.opt_text(&format!("{p}party_id"), &self.party_id, 50);
+        // A deliver-to party has a name (PINT AE syntax: cac:DeliveryParty/cac:PartyName 1..1).
+        if self.party_id.is_some() && self.party_name.is_none() {
+            e.add(format!("{p}party_name"), "required");
+        }
+        if let Some(a) = &self.address {
+            a.validate(e, &format!("{p}address."));
+        }
+        opt_date(e, &format!("{p}date"), &self.date);
+    }
+}
+
+/// The beneficiary of a free-zone supply when it is not the buyer (BTAE-01): who ultimately uses, consumes or owns what
+/// is supplied (MoF guidelines §10.4 scenario 1, §12.2(26)), by its TRN or TIN, or abroad an identifier of its own
+/// jurisdiction (§18.3.4). Left out, the buyer is the beneficiary (`pint_ae::beneficiary_id`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Beneficiary {
+    pub name: Option<String>,
+    pub id: String,
+}
+
 /// The editable part of an invoice (`InvoiceInput` in docs/API.md).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -166,6 +217,12 @@ pub struct InvoiceInput {
     /// 1a-1g of its standard-rated lines. Set on issue when empty: its stock location's emirate, else the
     /// company's. Documents issued without it count in the company's emirate.
     pub emirate: Option<String>,
+    /// Deliver-to (IBG-13), see [`Delivery`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+    /// The free-zone beneficiary (BTAE-01) when it is not the buyer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beneficiary: Option<Beneficiary>,
 }
 
 impl Default for InvoiceInput {
@@ -196,6 +253,8 @@ impl Default for InvoiceInput {
             deposit: false,
             custom_fields: Default::default(),
             emirate: None,
+            delivery: None,
+            beneficiary: None,
         }
     }
 }
@@ -212,6 +271,10 @@ impl InvoiceInput {
     /// Billed as a disclosed agent for `principal_id` (flag 6): the principal's supply, not ours.
     pub fn agent(&self) -> bool {
         self.flag(pint_ae::FLAG_AGENT)
+    }
+    /// A deemed supply (flag 2, Decree-Law Art. 11): goods or services given away or put to private use.
+    pub fn deemed(&self) -> bool {
+        self.flag(pint_ae::FLAG_DEEMED)
     }
     /// A credit note: a sales one, or a self-billed one (`self_billed` with a credit-note reference, raised by us as
     /// the buyer: Executive Regulation Art. 60(4)).
@@ -422,6 +485,15 @@ pub struct InvoiceDoc {
     pub replaces: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reissued_as: Option<Uuid>,
+    /// A deemed supply booked as its VAT only (docs/LEDGER.md "Deemed supplies"): no revenue and nothing to collect.
+    /// Set on issue (a credit or debit note as the invoice it corrects); documents issued before it was recorded keep
+    /// their sale and receivable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deemed: bool,
+    /// The account a self-billed invoice's credit transfer pays (ibr-192-ae): the IBAN of the supplier's profile
+    /// (matched by TRN), frozen on issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplier_bank: Option<crate::company::Bank>,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -442,17 +514,27 @@ impl InvoiceDoc {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
     pub fn totals(&self) -> Totals {
-        calc::compute(&self.input.lines, &self.payments, self.fx())
+        let mut t = calc::compute(&self.input.lines, &self.payments, self.fx());
+        // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
+        if self.deemed {
+            t.due = round2(Decimal::ZERO);
+        }
+        t
     }
     /// Our revenue and output VAT in AED (unsigned) as the ledger books them, for reports that read documents:
     /// none on a disclosed agent's invoice (the principal's supply, Decree-Law Art. 9(1)); on a margin-scheme
-    /// sale the VAT is on its margins and the rest of the price is revenue (Executive Regulation Art. 29).
+    /// sale the VAT is on its margins and the rest of the price is revenue (Executive Regulation Art. 29); a deemed
+    /// supply books its VAT only.
     pub fn booked_aed(&self) -> (Decimal, Decimal) {
         if self.input.agent() {
             return (round2(Decimal::ZERO), round2(Decimal::ZERO));
         }
         let t = self.totals();
         let vat = t.tax_total_aed + t.margin_vat_aed;
+        // A deemed supply is no sale of ours: only its VAT is booked.
+        if self.deemed {
+            return (round2(Decimal::ZERO), vat);
+        }
         (t.tax_inclusive_aed - vat, vat)
     }
 }
@@ -506,10 +588,18 @@ impl Stored {
         if self.doc.customer.is_none() {
             obj.insert("customer".into(), json!(live_customer));
         }
-        if !self.issued() {
+        let b2c = if self.issued() {
+            self.doc.b2c
+        } else {
             // What issuing it to this customer would make (the issued value is frozen in the document).
             let b2c = live_customer.is_some_and(|c| pint_ae::consumer(&self.doc.input, &c.data));
             obj.insert("b2c".into(), json!(b2c));
+            b2c
+        };
+        // Where its e-invoice goes (IBT-049, `scheme:value`): on a predefined endpoint nobody receives it over Peppol.
+        let buyer = self.doc.customer.as_ref().or(live_customer).filter(|_| !b2c && self.kind != "self_billed");
+        if let Some((scheme, value)) = buyer.and_then(|c| pint_ae::buyer_endpoint(&self.doc, &c.data)) {
+            obj.insert("buyer_endpoint".into(), json!(format!("{scheme}:{value}")));
         }
         obj.insert("totals".into(), json!(totals));
         // Where its e-invoice went (`live`, `test`, `sandbox`) and when the automation run acts on it next.
@@ -742,6 +832,21 @@ fn opt_date(e: &mut Errors, field: &str, value: &Option<String>) -> Option<Date>
     d.flatten()
 }
 
+/// The payment fields a deemed supply and the UAE payment means list allow; issuing applies it again to drafts saved
+/// before them. Nothing is paid for a deemed supply: no due date or terms, means 1 "instrument not defined" (the
+/// official sample; ibr-127-ae and ibr-191-ae exempt it). Payment to bank account (42) is a credit transfer, a bank
+/// card (48) a credit card.
+pub fn payment_fields(input: &mut InvoiceInput) {
+    if input.deemed() {
+        (input.payment_means, input.due_date, input.terms) = ("1".into(), None, None);
+    }
+    match input.payment_means.as_str() {
+        "42" => input.payment_means = "30".into(),
+        "48" => input.payment_means = "54".into(),
+        _ => {}
+    }
+}
+
 pub fn normalize(input: &mut InvoiceInput) {
     input.currency = input.currency.to_ascii_uppercase();
     if input.kind != "invoice" {
@@ -753,9 +858,17 @@ pub fn normalize(input: &mut InvoiceInput) {
         input.location_id = None;
         input.sales_order_id = None;
         input.deposit = false;
+        input.delivery = None;
         for l in &mut input.lines {
             l.item_id = None;
         }
+    }
+    payment_fields(input);
+    if !input.flag(pint_ae::FLAG_FREE_ZONE) {
+        input.beneficiary = None;
+    }
+    if let Some(d) = &mut input.delivery {
+        d.normalize();
     }
     // An advance moves no goods and deducts nothing; a debit note bills no ordered quantity and deducts no
     // advance (it only raises the tax of its invoice).
@@ -826,9 +939,11 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         e.add("customer_id", "required");
     }
     // As `orders::request_deposit`: margin-scheme, agent and reverse-charge sales are not deposit-shaped.
+    // A deemed supply, as well: nothing is paid for it.
     if input.deposit
         && (input.margin()
             || input.agent()
+            || input.deemed()
             || input.lines.iter().any(|l| !["S", "Z", "E", "O"].contains(&l.tax_category.as_str())))
     {
         e.add("deposit", "invalid");
@@ -925,6 +1040,13 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         e.opt_text("debit_note.original_number", &dn.original_number, 100);
         e.opt_text("debit_note.reason", &dn.reason, 500);
     }
+    if let Some(d) = &input.delivery {
+        d.validate(&mut e, "delivery.");
+    }
+    if let Some(b) = &input.beneficiary {
+        e.opt_text("beneficiary.name", &b.name, 200);
+        e.text("beneficiary.id", &b.id, 1, 50);
+    }
     if input.lines.is_empty() {
         e.add("lines", "required");
     }
@@ -955,8 +1077,9 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         } else {
             e.decimal(&f("quantity"), quantity, Decimal::ZERO, max, 4);
         }
-        // An agent's or a margin-scheme sale books no revenue or VAT of its own to deduct an advance from.
-        if l.deposit_id.is_some() && (l.item_id.is_some() || l.order_line.is_some() || input.agent() || input.margin())
+        // An agent's, a margin-scheme or a deemed supply books no revenue or VAT of its own to deduct an advance from.
+        if l.deposit_id.is_some()
+            && (l.item_id.is_some() || l.order_line.is_some() || input.agent() || input.margin() || input.deemed())
         {
             e.add(f("deposit_id"), "invalid");
         }
@@ -969,6 +1092,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                 || input.agent()
                 || input.margin()
                 || input.deposit
+                || input.deemed()
                 || input.kind == "self_billed"
                 || input.lines[..i].iter().any(|x| x.asset_id == Some(a))
             {
@@ -986,8 +1110,8 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if let Some(d) = l.discount_percent {
             e.decimal(&f("discount_percent"), d, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
         }
-        if !(1..=3).contains(&l.unit_code.len()) || !l.unit_code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            e.add(f("unit_code"), "invalid");
+        if !v::is_unit(&l.unit_code) {
+            e.add(f("unit_code"), "invalid"); // ibr-cl-23
         }
         // `N` only on a margin-scheme invoice, where normalize puts every line in it.
         if !calc::CATEGORIES.contains(&l.tax_category.as_str()) && !(input.margin() && l.tax_category == calc::MARGIN) {
@@ -1317,7 +1441,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     .await
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
-    if !s.doc.input.credit() && s.doc.input.due_date.is_none() {
+    payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
+    if !s.doc.input.credit() && s.doc.input.due_date.is_none() && !s.doc.input.deemed() {
         let issue =
             v::parse_date(&s.doc.input.issue_date).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
         // The customer's payment terms, else the company's.
@@ -1339,6 +1464,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     let reference = if credit { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
     let original = reference.as_ref().and_then(|c| c.original_invoice_id);
     let mut inherited_b2c = None;
+    let mut inherited_deemed = None;
     let mut bill = None;
     if let Some(original) = original {
         let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
@@ -1366,6 +1492,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
             ));
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
+        inherited_deemed = Some(o.doc.deemed);
         // A credit note of a tax invoice for an advance gives the advance back (2400), whatever its draft said,
         // and like the advance moves no goods and deducts nothing (as `normalize` clears a deposit's lines).
         if credit {
@@ -1381,6 +1508,9 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     if credit {
         s.doc.input.supply_date = None;
     }
+    // Booked as its VAT only (a deemed supply), set before the dates it posts on are checked. A note books as the
+    // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
+    s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
@@ -1391,6 +1521,19 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.doc.principal = principal;
     if s.kind != "self_billed" {
         crate::custom_fields::freeze(st, ctx, &mut s.doc).await?;
+    }
+    // A self-billed invoice paid by credit transfer names the supplier's account (ibr-192-ae): its profile's IBAN.
+    if self_billed && !credit && s.doc.input.payment_means == "30" {
+        let profiles = crate::suppliers::load_all(st, ctx).await?;
+        let supplier = s.doc.customer.as_ref().map(|c| &c.data);
+        s.doc.supplier_bank = supplier
+            .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
+            .filter(|p| p.data.iban.is_some())
+            .map(|p| crate::company::Bank {
+                iban: p.data.iban.clone(),
+                swift: p.data.bic.clone(),
+                ..Default::default()
+            });
     }
     pint_ae::check(&s.doc)?;
     s.doc.moves_goods = Some(goods_move(&s.kind, &s.doc.input));
@@ -1756,6 +1899,9 @@ pub fn note_input(
         lines: lines.unwrap_or_else(|| o.lines.clone()),
         credit_note,
         debit_note,
+        // The same flags ask for the same deliver-to and beneficiary (ibr-142-ae, ibr-152-ae, ibr-007-ae).
+        delivery: o.delivery.clone(),
+        beneficiary: o.beneficiary.clone(),
         ..Default::default()
     }
 }

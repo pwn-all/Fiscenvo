@@ -716,12 +716,16 @@ mod small {
     fn fuzz_dates_and_identifiers() {
         fuzz(
             "dates and identifiers",
-            seeds(&["2026-12-01", "12:30", "AE070331234567890123456", "100111222333003"]),
+            seeds(&["2026-12-01", "12:30", "AE070331234567890123456", "100111222333003", "0088:5790000435951"]),
             DICT,
             nasty_texts(),
             5000,
             |b| {
                 let s = lossy(b);
+                // Peppol participant ids and code lists (customers' records, PINT AE).
+                let _ = crate::pint_ae::participant_ok(&s);
+                let _ = crate::validate::is_unit(&s);
+                let _ = crate::validate::is_country(&s);
                 let _ = crate::validate::parse_date(&s);
                 let _ = crate::attendance::calc::parse_time(&s);
                 let _ = crate::validate::is_iban(&s);

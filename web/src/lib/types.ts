@@ -29,7 +29,39 @@ export const LEGAL_FORMS = [
 export type LegalForm = (typeof LEGAL_FORMS)[number];
 export const TAX_CATEGORIES: TaxCategory[] = ['S', 'Z', 'E', 'O', 'AE'];
 export const ITEM_TYPES: ItemType[] = ['G', 'S', 'B'];
-export const UNIT_CODES = ['H87', 'C62', 'HUR', 'DAY', 'MON', 'KGM', 'MTR', 'LTR', 'E48'] as const;
+/** UN/ECE Rec 20 and Rec 21 units the editors offer (the server takes any code of those lists, items.rs UNIT_CODES). */
+export const UNIT_CODES = [
+	'H87',
+	'C62',
+	'HUR',
+	'DAY',
+	'MON',
+	'KGM',
+	'MTR',
+	'LTR',
+	'E48',
+	'MIN',
+	'WEE',
+	'ANN',
+	'GRM',
+	'TNE',
+	'CMT',
+	'MMT',
+	'KMT',
+	'MTK',
+	'MTQ',
+	'MLT',
+	'KWH',
+	'SET',
+	'PR',
+	'DZN',
+	'XBX',
+	'XCT',
+	'XPK',
+	'XBG',
+	'XPX',
+	'LS'
+] as const;
 export const EXEMPTION_CODES = ['DL8.46.1', 'DL8.46.2', 'DL8.46.3', 'DL8.46.4'] as const;
 export const RC_GOODS_TYPES = [
 	'DL8.48.3.1',
@@ -43,7 +75,8 @@ export const CREDIT_REASONS = ['DL8.61.1.A', 'DL8.61.1.B', 'DL8.61.1.C', 'DL8.61
 export type CreditReason = (typeof CREDIT_REASONS)[number];
 /** Art. 61(1) cases that raise the tax on a supply: a debit note (an additional tax invoice, Art. 62(1)). */
 export const DEBIT_REASONS = ['DL8.61.1.B', 'DL8.61.1.C', 'DL8.61.1.E'] as const;
-export const PAYMENT_MEANS = ['30', '42', '10', '48', '54', '55', '49'] as const;
+/** The UAE payment means (PINT AE UNCL 4461 list), most used first; 1 is a deemed supply's (nothing is paid). */
+export const PAYMENT_MEANS = ['30', '20', '10', '54', '55', '68', '49', '21', '1'] as const;
 export type PaymentMeans = (typeof PAYMENT_MEANS)[number];
 export const CURRENCIES = ['AED', 'USD', 'EUR', 'GBP', 'SAR', 'INR', 'CNY', 'OMR', 'QAR', 'KWD', 'BHD'];
 // BTAE-02 flag positions 1..8
@@ -154,7 +187,16 @@ export type Customer = {
 	legal_id?: string;
 	legal_id_authority?: string;
 	passport_country?: string;
+	/** Its Peppol participant id when not its TIN: 10 digits (scheme 0235), or `scheme:value` (`0088:5790000435951`). */
 	peppol_endpoint?: string;
+	/** Whether it receives e-invoices over Peppol (docs/E-INVOICING.md "Buyers not on Peppol"); unset: on Peppol with its TIN. */
+	einvoicing_status?: EinvoicingStatus;
+	/** The day a buyer `not_onboarded` goes live. */
+	einvoicing_from?: string;
+	/** A tax number of its own country (a VAT number abroad): its buyer identifier without a UAE TIN. */
+	foreign_tax_id?: string;
+	/** Delivery addresses the invoice editor offers. */
+	ship_to?: Delivery[];
 	email?: string;
 	phone?: string;
 	address: Address;
@@ -169,6 +211,10 @@ export type Customer = {
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
 /** Payment terms of a customer or a supplier: due `days` after the document's date, or after the end of its month. */
 export type PaymentTerms = { days: number; end_of_month: boolean };
+export type EinvoicingStatus = 'on_peppol' | 'not_onboarded' | 'not_subject';
+export const EINVOICING_STATUSES: EinvoicingStatus[] = ['on_peppol', 'not_onboarded', 'not_subject'];
+/** Deliver-to (IBG-13): who and where the goods go, and when they were delivered. */
+export type Delivery = { party_name?: string; party_id?: string; address?: Address; date?: string };
 
 export type Line = {
 	description: string;
@@ -318,9 +364,17 @@ export type InvoiceInput = {
 	deposit?: boolean;
 	/** Custom fields of sales documents (docs/CUSTOMIZATION.md); never in the PINT AE XML. */
 	custom_fields?: Record<string, unknown>;
+	/** Deliver-to (IBG-13): e-commerce supplies and exports to a buyer with a UAE address need its address. */
+	delivery?: Delivery;
+	/** The free-zone beneficiary (BTAE-01) when it is not the buyer (transaction flag 1). */
+	beneficiary?: { name?: string; id: string };
 };
 
 export type Invoice = InvoiceInput & {
+	/** Where its e-invoice goes, `scheme:value`: on a predefined endpoint (`0235:99000000…`) nobody receives it over Peppol. */
+	buyer_endpoint?: string;
+	/** A deemed supply booked as its VAT only: nothing to collect. */
+	deemed?: boolean;
 	/** Custom fields marked "print", frozen when issued (docs/CUSTOMIZATION.md). */
 	printed?: { name: string; name_ar?: string; value: string }[];
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */

@@ -236,7 +236,7 @@ async fn till_sells_refunds_and_closes_through_the_books() {
         )
         .await;
     assert_eq!((r3["document"]["number"].as_str(), r3["document"]["b2c"].as_bool()), (Some("POS-1-0003"), Some(false)));
-    assert_eq!(r3["document"]["payment_means"], "48");
+    assert_eq!(r3["document"]["payment_means"], "54", "a card sale: credit card, the UAE list has no bank card");
     let list = ceo.ok("GET", &format!("{base}/invoices"), None).await;
     assert_eq!(list.as_array().unwrap().len(), 3, "failed attempts left no drafts behind");
 

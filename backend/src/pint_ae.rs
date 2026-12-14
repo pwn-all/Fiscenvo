@@ -24,15 +24,19 @@ pub const SELF_BILLING_CUSTOMIZATION_ID: &str = "urn:peppol:pint:selfbilling-1@a
 pub const SELF_BILLING_PROFILE_ID: &str = "urn:peppol:bis:selfbilling";
 /// Peppol EAS code for the UAE Tax Identification Number.
 pub const EAS_UAE_TIN: &str = "0235";
-/// MoF predefined buyer endpoints (document is only reported to the FTA).
+/// MoF predefined buyer endpoints (MoF guidelines §10.4, §18.3.3): the document is only reported to the FTA.
 pub const ENDPOINT_DEEMED_SUPPLY: &str = "9900000097";
+/// A buyer not (yet) on e-invoicing, which gets the PDF tax invoice too (§10.2.2).
+pub const ENDPOINT_NOT_ON_PEPPOL: &str = "9900000098";
 pub const ENDPOINT_EXPORT: &str = "9900000099";
 
 // Positions in the transaction type flags (BTAE-02, PINT AE BIS 1.5.2 table 1).
-const FLAG_FREE_ZONE: usize = 0;
-const FLAG_DEEMED: usize = 1;
+pub const FLAG_FREE_ZONE: usize = 0;
+pub const FLAG_DEEMED: usize = 1;
 pub const FLAG_MARGIN: usize = 2;
+const FLAG_SUMMARY: usize = 3;
 pub const FLAG_AGENT: usize = 5;
+const FLAG_ECOMMERCE: usize = 6;
 const FLAG_EXPORT: usize = 7;
 /// Flags a self-billed invoice may carry: summary invoice and continuous supply. The others describe sales we
 /// make (free zone, deemed supply, margin scheme, agent billing, e-commerce, exports).
@@ -112,20 +116,106 @@ pub fn consumer(input: &InvoiceInput, buyer: &CustomerData) -> bool {
         && buyer.trn.is_none()
         && buyer.tin.is_none()
         && buyer.peppol_endpoint.is_none()
-        && input.transaction_flags.as_bytes().get(FLAG_DEEMED) != Some(&b'1')
+        && buyer.foreign_tax_id.is_none()
+        && !input.deemed()
 }
 
-/// Buyer Peppol endpoint (TIN, or a predefined endpoint for deemed supplies and exports).
-pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<String> {
-    buyer.peppol_endpoint.clone().or_else(|| buyer.tin.clone()).or_else(|| {
-        if flag(doc, FLAG_DEEMED) {
-            Some(ENDPOINT_DEEMED_SUPPLY.into())
-        } else if flag(doc, FLAG_EXPORT) {
-            Some(ENDPOINT_EXPORT.into())
-        } else {
-            None
+/// A customer's Peppol participant id (`CustomerData::peppol_endpoint`) as `(scheme, value)`: `scheme:value`, or a
+/// bare value under the UAE scheme 0235.
+pub fn participant(endpoint: &str) -> (&str, &str) {
+    endpoint.split_once(':').unwrap_or((EAS_UAE_TIN, endpoint))
+}
+
+/// A participant id the Schematron takes: ten digits under 0235 (a TIN, or a predefined endpoint), else a scheme of
+/// the EAS list (ibr-cl-25) and its value (at most 50 characters), a GLN as its 13 digits with the check digit
+/// (ibr-068).
+// shortcut: the other schemes' own check digits (ibr-069/070/113-116/120/127) are not checked; the ASP's validation
+// reports a mistyped one, add them if buyers of those countries become common.
+pub fn participant_ok(endpoint: &str) -> bool {
+    let (scheme, value) = participant(endpoint);
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    match scheme {
+        EAS_UAE_TIN => value.len() == 10 && digits,
+        "0088" => value.len() == 13 && digits && gln(value),
+        _ => {
+            crate::validate::listed(crate::codelists::EAS, scheme)
+                && value.len() <= 50
+                && !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
         }
-    })
+    }
+}
+
+/// GS1 check digit (weights 3 and 1 from the right), as the Schematron's `u:gln`.
+fn gln(digits: &str) -> bool {
+    let d: Vec<u32> = digits.bytes().map(|b| u32::from(b - b'0')).collect();
+    let Some((check, body)) = d.split_last() else { return false };
+    let sum: u32 = body.iter().rev().enumerate().map(|(i, x)| x * if i % 2 == 0 { 3 } else { 1 }).sum();
+    (10 - sum % 10) % 10 == *check
+}
+
+/// Whether the buyer receives e-invoices over Peppol on `date` (`CustomerData::einvoicing_status`): not when outside
+/// the UAE framework, nor before the day a buyer not yet onboarded goes live.
+pub fn on_peppol(buyer: &CustomerData, date: &str) -> bool {
+    match buyer.einvoicing_status.as_deref() {
+        Some("not_subject") => false,
+        Some("not_onboarded") => buyer.einvoicing_from.as_deref().is_some_and(|d| d <= date),
+        _ => true,
+    }
+}
+
+/// The buyer's electronic address (IBT-049) as `(scheme, value)`. A deemed supply always goes to 9900000097 (MoF
+/// guidelines §10.4 scenario 2). A buyer on Peppol gets it at its own participant id, else its TIN. Otherwise the
+/// document is only reported: an export to 9900000099 (§10.4 scenario 8), anything else to 9900000098 (§10.2.2,
+/// §18.2.2, §18.3.3). None: a UAE buyer without a TIN or a known status.
+pub fn buyer_endpoint(doc: &InvoiceDoc, buyer: &CustomerData) -> Option<(String, String)> {
+    let reported = |v: &str| Some((EAS_UAE_TIN.to_string(), v.to_string()));
+    if flag(doc, FLAG_DEEMED) {
+        return reported(ENDPOINT_DEEMED_SUPPLY);
+    }
+    let own = buyer.peppol_endpoint.as_deref().map(participant);
+    // A predefined endpoint typed as the buyer's before its e-invoicing status was kept stays as chosen.
+    if let Some((EAS_UAE_TIN, v)) = own.filter(|(_, v)| v.starts_with("99")) {
+        return reported(v);
+    }
+    if on_peppol(buyer, &doc.input.issue_date) {
+        if let Some((scheme, v)) = own.or(buyer.tin.as_deref().map(|t| (EAS_UAE_TIN, t))) {
+            return Some((scheme.into(), v.into()));
+        }
+    }
+    let off_peppol = matches!(buyer.einvoicing_status.as_deref(), Some("not_onboarded" | "not_subject"));
+    if flag(doc, FLAG_EXPORT) {
+        reported(ENDPOINT_EXPORT)
+    } else if off_peppol || buyer.address.country != "AE" {
+        reported(ENDPOINT_NOT_ON_PEPPOL)
+    } else {
+        None
+    }
+}
+
+/// The buyer identifier (IBT-046) and its scheme: the TIN, which every UAE buyer gives (MoF guidelines §18.2.1), else
+/// its tax number abroad (§18.2.2), else a person's Emirates ID (the recipient of a deemed supply).
+fn buyer_id(b: &CustomerData) -> Option<(&str, Option<&'static str>)> {
+    let eid = b.legal_id.as_deref().filter(|_| b.legal_id_type.as_deref() == Some("EID"));
+    match (b.tin.as_deref(), b.foreign_tax_id.as_deref()) {
+        (Some(tin), _) => Some((tin, Some(EAS_UAE_TIN))),
+        (None, Some(abroad)) => Some((abroad, None)),
+        (None, None) => eid.map(|id| (id, None)),
+    }
+}
+
+/// The free-zone beneficiary's identifier (BTAE-01): the one on the document, else the buyer's TRN, TIN or tax number
+/// abroad, or a buyer abroad's registration number (MoF guidelines §18.3.4).
+pub fn beneficiary_id<'a>(input: &'a InvoiceInput, buyer: &'a CustomerData) -> Option<&'a str> {
+    match &input.beneficiary {
+        Some(b) => Some(&b.id),
+        None => buyer
+            .trn
+            .as_deref()
+            .or(buyer.tin.as_deref())
+            .or(buyer.foreign_tax_id.as_deref())
+            .or(buyer.legal_id.as_deref().filter(|_| buyer.address.country != "AE")),
+    }
 }
 
 /// Pre-issue compliance check. Field names match the client form (`company.*`, `customer.*`, `lines.N.*`).
@@ -187,30 +277,50 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     }
     // A consumer's document is not an e-invoice: none of the PINT AE buyer and payment rules apply.
     if !doc.b2c {
+        let uae_buyer = buyer.address.country == "AE";
         match buyer_endpoint(doc, buyer) {
             None => e.add("customer.tin", "required"),
-            Some(ep) => {
-                let predefined = ep.starts_with("99");
-                // Buyers on a predefined endpoint must still be identifiable (ibr-135-ae), except exports.
-                if predefined && !flag(doc, FLAG_EXPORT) && buyer.trn.is_none() && buyer.legal_id.is_none() {
-                    e.add("customer.trn", "required");
+            Some((scheme, ep)) => {
+                let uae = scheme == EAS_UAE_TIN;
+                // A buyer reached through a predefined endpoint is still identified, by IBT-046 or IBT-048, except on
+                // an export (ibr-135-ae): a legal registration alone does not do.
+                if uae
+                    && !ep.starts_with('1')
+                    && !flag(doc, FLAG_EXPORT)
+                    && buyer.trn.is_none()
+                    && buyer_id(buyer).is_none()
+                {
+                    e.add(if uae_buyer { "customer.tin" } else { "customer.foreign_tax_id" }, "required");
                 }
-                if !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
+                if uae && !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
                     e.add("customer.legal_id", "required"); // ibr-149-ae
                 }
+                // The registration's UAE type (BTAE-16): for buyers in the UAE, and wherever ibr-180-ae asks for it
+                // (0235 endpoints but 9900000098/99); a company number abroad has none (MoF guidelines §18.2.1).
+                let reported = [ENDPOINT_NOT_ON_PEPPOL, ENDPOINT_EXPORT].contains(&ep.as_str());
+                if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() && (uae_buyer || (uae && !reported)) {
+                    e.add("customer.legal_id_type", "required");
+                }
             }
-        }
-        if buyer.legal_id.is_some() && buyer.legal_id_type.is_none() {
-            e.add("customer.legal_id_type", "required"); // ibr-180-ae
         }
         if !vat_document && buyer.legal_id.is_none() {
             e.add("customer.legal_id", "required"); // ibr-136-ae
         }
+        // A summary, deemed or margin-scheme document carries VAT: never all exempt or out of scope (ibr-157-ae).
+        if !vat_document && [FLAG_DEEMED, FLAG_MARGIN, FLAG_SUMMARY].into_iter().any(|f| flag(doc, f)) {
+            e.add("transaction_flags", "not_for_out_of_scope");
+        }
         if buyer.kind != "individual" && buyer.legal_name.is_none() {
             e.add("customer.legal_name", "required");
         }
-        if flag(doc, FLAG_FREE_ZONE) && buyer.trn.is_none() {
-            e.add("customer.trn", "required"); // beneficiary id, ibr-007-ae
+        if flag(doc, FLAG_FREE_ZONE) && beneficiary_id(&doc.input, buyer).is_none() {
+            e.add("beneficiary.id", "required"); // ibr-007-ae
+        }
+        // Deliver-to (IBG-13): an e-commerce supply names where the goods go (ibr-142-ae), and so does an export
+        // unless the buyer's own address is abroad (ibr-152-ae; it then stands for the delivery).
+        let delivered = doc.input.delivery.as_ref().is_some_and(|d| d.address.is_some());
+        if !delivered && (flag(doc, FLAG_ECOMMERCE) || (flag(doc, FLAG_EXPORT) && uae_buyer)) {
+            e.add("delivery.address.street", "required");
         }
         let has_iban = seller.bank.as_ref().is_some_and(|b| b.iban.is_some());
         if doc.input.kind == "invoice" && doc.input.payment_means == "30" && !has_iban {
@@ -260,13 +370,14 @@ fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerD
     if doc.input.transaction_flags.bytes().enumerate().any(|(i, b)| b == b'1' && !SELF_BILLING_FLAGS.contains(&i)) {
         e.add("transaction_flags", "not_for_self_billing");
     }
-    // A credit transfer names the payee's account (ibr-192-ae): on an invoice the supplier's, which the app does not
-    // keep; on a credit note ours, the supplier paying the credit back.
+    // A credit transfer names the payee's account (ibr-192-ae): on an invoice the supplier's, from its supplier
+    // profile (set on issue); on a credit note ours, the supplier paying the credit back.
     if doc.input.payment_means == "30" {
+        let iban = |b: Option<&crate::company::Bank>| b.is_some_and(|b| b.iban.is_some());
         match doc.input.credit() {
-            false => e.add("payment_means", "requires_supplier_iban"),
-            true if !us.bank.as_ref().is_some_and(|b| b.iban.is_some()) => e.add("payment_means", "requires_iban"),
-            true => {}
+            false if !iban(doc.supplier_bank.as_ref()) => e.add("payment_means", "no_supplier_iban"),
+            true if !iban(us.bank.as_ref()) => e.add("payment_means", "requires_iban"),
+            _ => {}
         }
     }
     for (i, l) in doc.input.lines.iter().enumerate() {
@@ -391,7 +502,10 @@ fn contact(x: &mut Xml, phone: Option<&str>, email: Option<&str>) {
 /// One party as PINT AE renders it, from our profile or from a contact: the same element order serves the
 /// seller (AccountingSupplierParty) and the buyer (AccountingCustomerParty), whichever side we are on.
 struct Party<'a> {
-    endpoint: String,
+    /// IBT-034/049: `(scheme, value)`.
+    endpoint: (String, String),
+    /// The buyer identifier (IBT-046) and its scheme.
+    id: Option<(&'a str, Option<&'static str>)>,
     trade_name: Option<&'a str>,
     address: &'a crate::company::Address,
     /// The TRN under the `VAT` scheme, or (a seller not registered for VAT) the TIN as IBT-032.
@@ -407,7 +521,8 @@ struct Party<'a> {
 
 fn company_party(s: &CompanyProfile) -> Party<'_> {
     Party {
-        endpoint: s.tin.clone().unwrap_or_default(),
+        endpoint: (EAS_UAE_TIN.into(), s.tin.clone().unwrap_or_default()),
+        id: None,
         trade_name: s.trade_name.as_deref(),
         address: &s.address,
         tax: match (&s.trn, s.vat_registered) {
@@ -424,9 +539,10 @@ fn company_party(s: &CompanyProfile) -> Party<'_> {
     }
 }
 
-fn contact_party(b: &CustomerData, endpoint: String) -> Party<'_> {
+fn contact_party(b: &CustomerData, endpoint: (String, String)) -> Party<'_> {
     Party {
         endpoint,
+        id: None,
         trade_name: Some(&b.name),
         address: &b.address,
         tax: b.trn.as_deref().map(|t| (t, "VAT")),
@@ -443,7 +559,12 @@ fn contact_party(b: &CustomerData, endpoint: String) -> Party<'_> {
 fn party(x: &mut Xml, tag: &str, p: &Party) {
     x.open(tag);
     x.open("cac:Party");
-    x.leaf_attr("cbc:EndpointID", &[("schemeID", EAS_UAE_TIN)], &p.endpoint);
+    x.leaf_attr("cbc:EndpointID", &[("schemeID", &p.endpoint.0)], &p.endpoint.1);
+    if let Some((id, scheme)) = p.id {
+        x.open("cac:PartyIdentification");
+        x.leaf_attr("cbc:ID", &scheme.map(|s| ("schemeID", s)).into_iter().collect::<Vec<_>>(), id);
+        x.close("cac:PartyIdentification");
+    }
     if let Some(t) = p.trade_name {
         x.open("cac:PartyName");
         x.leaf("cbc:Name", t);
@@ -661,22 +782,22 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     }
     if self_billed {
         // The supplier sells, we buy and issue (PINT AE Self-Billing BIS 1.1).
-        let endpoint = buyer.peppol_endpoint.clone().or_else(|| buyer.tin.clone()).unwrap_or_default();
+        let endpoint =
+            buyer.peppol_endpoint.as_deref().map(participant).or(buyer.tin.as_deref().map(|t| (EAS_UAE_TIN, t)));
+        let endpoint = endpoint.map(|(s, v)| (s.to_string(), v.to_string())).unwrap_or_default();
         party(&mut x, "cac:AccountingSupplierParty", &contact_party(buyer, endpoint));
-        party(&mut x, "cac:AccountingCustomerParty", &company_party(seller));
+        let us = Party { id: seller.tin.as_deref().map(|t| (t, Some(EAS_UAE_TIN))), ..company_party(seller) };
+        party(&mut x, "cac:AccountingCustomerParty", &us);
     } else {
         party(&mut x, "cac:AccountingSupplierParty", &company_party(seller));
-        party(
-            &mut x,
-            "cac:AccountingCustomerParty",
-            &contact_party(buyer, buyer_endpoint(doc, buyer).unwrap_or_default()),
-        );
+        let endpoint = buyer_endpoint(doc, buyer).unwrap_or_default();
+        party(&mut x, "cac:AccountingCustomerParty", &Party { id: buyer_id(buyer), ..contact_party(buyer, endpoint) });
     }
-    if flag(doc, FLAG_FREE_ZONE) {
+    if let Some(id) = beneficiary_id(input, buyer).filter(|_| flag(doc, FLAG_FREE_ZONE)) {
         x.open("cac:BuyerCustomerParty");
         x.open("cac:Party");
         x.open("cac:PartyIdentification");
-        x.leaf("cbc:ID", buyer.trn.as_deref().unwrap_or_default()); // BTAE-01 beneficiary
+        x.leaf("cbc:ID", id); // BTAE-01 beneficiary
         x.close("cac:PartyIdentification");
         x.close("cac:Party");
         x.close("cac:BuyerCustomerParty");
@@ -691,21 +812,40 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.close("cac:Party");
         x.close("cac:SellerSupplierParty");
     }
-    // Exports leaving the UAE must state where the goods are delivered (ibr-152-ae).
-    if flag(doc, FLAG_EXPORT) && buyer.address.country != "AE" {
+    // Deliver-to (IBG-13): the document's, else on an export the buyer's address abroad (ibr-152-ae).
+    let given = input.delivery.as_ref();
+    let place = given
+        .and_then(|d| d.address.as_ref())
+        .or_else(|| (flag(doc, FLAG_EXPORT) && buyer.address.country != "AE").then_some(&buyer.address));
+    if place.is_some() || given.is_some_and(|d| d.date.is_some() || d.party_name.is_some()) {
         x.open("cac:Delivery");
-        x.open("cac:DeliveryLocation");
-        address(&mut x, "cac:Address", &buyer.address);
-        x.close("cac:DeliveryLocation");
+        x.leaf_opt("cbc:ActualDeliveryDate", given.and_then(|d| d.date.as_deref())); // IBT-072
+        if let Some(a) = place {
+            x.open("cac:DeliveryLocation");
+            address(&mut x, "cac:Address", a);
+            x.close("cac:DeliveryLocation");
+        }
+        if let Some((name, id)) = given.and_then(|d| Some((d.party_name.as_deref()?, d.party_id.as_deref()))) {
+            x.open("cac:DeliveryParty");
+            if let Some(id) = id {
+                x.open("cac:PartyIdentification");
+                x.leaf("cbc:ID", id); // "Delivery to Party ID", MoF guidelines §12.2(12)
+                x.close("cac:PartyIdentification");
+            }
+            x.open("cac:PartyName");
+            x.leaf("cbc:Name", name); // IBT-070
+            x.close("cac:PartyName");
+            x.close("cac:DeliveryParty");
+        }
         x.close("cac:Delivery");
     }
     x.open("cac:PaymentMeans");
     x.leaf("cbc:PaymentMeansCode", &input.payment_means);
-    // Our account is where the buyer pays; on a self-billed invoice we are the one who pays, on a self-billed credit
-    // note the one paid back.
-    if let Some(bank) = seller.bank.as_ref().filter(|b| {
-        (!self_billed || credit) && b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str())
-    }) {
+    // The account a credit transfer pays: ours, where the buyer pays and where a supplier pays a self-billed credit
+    // note back; the supplier's on a self-billed invoice, which we pay. 42 stays for documents issued before the UAE
+    // list (their XML does not change).
+    let payee = if self_billed && !credit { doc.supplier_bank.as_ref() } else { seller.bank.as_ref() };
+    if let Some(bank) = payee.filter(|b| b.iban.is_some() && ["30", "42"].contains(&input.payment_means.as_str())) {
         x.open("cac:PayeeFinancialAccount");
         x.leaf("cbc:ID", bank.iban.as_deref().unwrap_or_default());
         x.leaf_opt("cbc:Name", bank.account_name.as_deref());
@@ -913,6 +1053,7 @@ pub mod tests {
             kind: "business".into(),
             name: "Riyadh Foods".into(),
             legal_name: Some("Riyadh Foods Co.".into()),
+            legal_id: Some("1010123456".into()), // a Saudi commercial registration: no UAE type (§18.2.1)
             address: Address {
                 street: "King Fahd Road".into(),
                 city: "Riyadh".into(),
@@ -960,7 +1101,8 @@ pub mod tests {
             base("self_billed", "AED", vec![l("Scrap copper collection (March)", "S", None, "1", "12000", None, "S")]);
         self_billed.input.kind = "self_billed".into();
         self_billed.input.due_date = Some("2027-02-14".into());
-        self_billed.input.payment_means = "42".into();
+        // Paid by credit transfer to the IBAN of the supplier's profile (ibr-192-ae).
+        self_billed.supplier_bank = Some(Bank { iban: Some("AE950210000000693123456".into()), ..Default::default() });
         self_billed.customer.as_mut().unwrap().data.self_billing_agreed = Some("2026-12-01".into());
         self_billed.type_code = Some(type_code(&self_billed.input).into());
 
@@ -992,6 +1134,177 @@ pub mod tests {
         );
         deposit_final.type_code = Some(type_code(&deposit_final.input).into());
 
+        // The scenarios of MoF guidelines §10.4 and the buyers of §18.2-18.3 (B017-B022).
+        let one = |desc: &str, cat: &str| vec![l(desc, "S", None, "1", "1000", None, cat)];
+        let typed = |mut d: InvoiceDoc| {
+            d.type_code = Some(type_code(&d.input).into());
+            d
+        };
+        let flagged = |flags: &str, lines: Vec<Line>| {
+            let mut d = base("invoice", "AED", lines);
+            d.input.transaction_flags = flags.into();
+            typed(d)
+        };
+        let with_buyer = |mut d: InvoiceDoc, data: CustomerData| {
+            d.customer.as_mut().unwrap().data = data;
+            d
+        };
+        // A buyer abroad: a German company, its VAT number as buyer identifier (IBT-046, §18.2.2).
+        let berlin = CustomerData {
+            kind: "business".into(),
+            name: "Berlin Optik".into(),
+            legal_name: Some("Berlin Optik GmbH".into()),
+            foreign_tax_id: Some("DE123456789".into()),
+            legal_id: Some("HRB 12345".into()),
+            address: Address {
+                street: "Unter den Linden 1".into(),
+                city: "Berlin".into(),
+                region: Some("Berlin".into()),
+                country: "DE".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Where an export to a buyer with a UAE address is delivered (ibr-152-ae).
+        let oman = crate::company::Address {
+            street: "Sultan Qaboos Street".into(),
+            city: "Muscat".into(),
+            region: Some("Muscat Governorate".into()),
+            country: "OM".into(),
+            ..Default::default()
+        };
+        let delivered = |name: Option<&str>, id: Option<&str>, address: Option<Address>| {
+            Some(crate::invoices::Delivery {
+                party_name: name.map(Into::into),
+                party_id: id.map(Into::into),
+                address,
+                date: Some("2027-01-12".into()),
+            })
+        };
+        // Free zone (flag 1): a buyer that is not VAT registered, identified by its TIN as beneficiary (BTAE-01).
+        let free_zone = with_buyer(
+            flagged("10000000", one("Warehouse handling (Jebel Ali Free Zone)", "S")),
+            CustomerData { trn: None, ..buyer().data },
+        );
+        // A free-zone supply whose end user is another company than the buyer.
+        let mut beneficiary = flagged("10000000", one("Fit-out works for the client's tenant", "S"));
+        beneficiary.input.beneficiary =
+            Some(crate::invoices::Beneficiary { name: Some("Dune Labs FZ-LLC".into()), id: "100999888700003".into() });
+        // An export from a free zone to an overseas beneficiary known by its registration abroad (§18.3.4).
+        let fz_export = with_buyer(
+            flagged("10000001", vec![l("Spare parts (export)", "G", Some("848180"), "10", "75", None, "Z")]),
+            CustomerData { foreign_tax_id: None, ..berlin.clone() },
+        );
+        // A deemed supply (flag 2): a gift to a business with a TIN goes to 9900000097, nothing to pay (§10.4 s. 2).
+        let mut deemed = with_buyer(
+            flagged("01000000", vec![l("Gift hampers (at cost)", "G", Some("210690"), "4", "250", None, "S")]),
+            CustomerData { trn: None, ..buyer().data },
+        );
+        (deemed.input.payment_means, deemed.input.due_date, deemed.input.terms) = ("1".into(), None, None);
+        // A gift to a person: an employee identified by Emirates ID (IBT-046).
+        let mut gift = with_buyer(
+            deemed.clone(),
+            CustomerData {
+                kind: "individual".into(),
+                name: "Omar Haddad".into(),
+                legal_name: None,
+                trn: None,
+                tin: None,
+                legal_id_type: Some("EID".into()),
+                legal_id: Some("784198012345678".into()),
+                legal_id_authority: None,
+                ..buyer().data
+            },
+        );
+        gift.input.lines = vec![l("Mobile phone (staff gift, at cost)", "G", Some("851713"), "1", "2400", None, "S")];
+        // A summary invoice of a month's supplies (flag 4) states its period (ibr-138-ae).
+        let mut summary = flagged("00010000", one("Card processing fees, January", "S"));
+        (summary.input.period_start, summary.input.period_end) = (Some("2027-01-01".into()), Some("2027-01-31".into()));
+        // Continuous supply (flag 5): a monthly retainer.
+        let continuous = flagged("00001000", one("Advisory retainer, January", "S"));
+        // E-commerce (flag 7): the deliver-to address is required (ibr-142-ae).
+        let mut ecommerce = flagged("00000010", vec![l("Office printer", "G", Some("844332"), "1", "1800", None, "S")]);
+        ecommerce.input.delivery = delivered(
+            Some("Oasis Retail, Al Reem branch"),
+            None,
+            Some(Address {
+                street: "Al Reem Island, Shams Boutik".into(),
+                city: "Abu Dhabi".into(),
+                emirate: Some("AUH".into()),
+                country: "AE".into(),
+                ..Default::default()
+            }),
+        );
+        // An export to a buyer with a UAE address, delivered to Oman (ibr-152-ae).
+        let mut export_uae =
+            flagged("00000001", vec![l("Dates (export)", "G", Some("080410"), "800", "12", None, "Z")]);
+        export_uae.input.delivery = delivered(None, None, Some(oman.clone()));
+        // A triangular sale: billed to the buyer, delivered to its customer, named by TRN (§12.2(12)).
+        let mut triangular =
+            base("invoice", "AED", vec![l("Steel beams", "G", Some("721633"), "12", "900", None, "S")]);
+        triangular.input.delivery = delivered(
+            Some("Gulf Build Contracting LLC"),
+            Some("100222333400003"),
+            Some(Address {
+                street: "Industrial Area 12".into(),
+                city: "Sharjah".into(),
+                emirate: Some("SHJ".into()),
+                country: "AE".into(),
+                ..Default::default()
+            }),
+        );
+        triangular = typed(triangular);
+        // A UAE buyer with a TRN that is not on e-invoicing yet: 9900000098 with its TIN and TRN (§10.2.2).
+        let not_onboarded = with_buyer(
+            base("invoice", "AED", one("Consulting", "S")),
+            CustomerData {
+                einvoicing_status: Some("not_onboarded".into()),
+                einvoicing_from: Some("2027-07-01".into()),
+                ..buyer().data
+            },
+        );
+        let not_onboarded = typed(not_onboarded);
+        // A foreign buyer with its own Peppol participant (German VAT scheme 9930) in a sale that is not an export.
+        let foreign_peppol = typed(with_buyer(
+            base("invoice", "AED", one("Software licence (used in the UAE)", "S")),
+            CustomerData { peppol_endpoint: Some("9930:DE123456789".into()), ..berlin.clone() },
+        ));
+        // A foreign buyer without one: 9900000098, identified by its VAT number abroad (§18.2.2, §18.3.3).
+        let foreign = typed(with_buyer(base("invoice", "AED", one("Trade fair stand in Dubai", "S")), berlin.clone()));
+        // A seller not registered for VAT: a commercial invoice (480) with its TIN as tax identifier (IBT-032).
+        let mut unregistered = base("invoice", "AED", one("Interior design (no VAT)", "O"));
+        let seller_tin = CompanyProfile { vat_registered: false, trn: None, ..seller() };
+        unregistered.seller = Some(Box::new(seller_tin));
+        unregistered = typed(unregistered);
+        // A credit note of an out-of-scope supply (81).
+        let mut credit_81 = base("credit_note", "AED", one("Residential lease (refund)", "E"));
+        credit_81.input.credit_note = Some(CreditNoteRef {
+            original_number: Some("INV-00002".into()),
+            original_issue_date: Some("2027-01-03".into()),
+            reason_code: "DL8.61.1.C".into(),
+            ..Default::default()
+        });
+        credit_81 = typed(credit_81);
+        // A volume discount credit note: no preceding invoice (ibr-055-ae).
+        let mut volume = base("credit_note", "AED", one("Volume rebate 2026", "S"));
+        volume.input.credit_note = Some(CreditNoteRef { reason_code: "VD".into(), ..Default::default() });
+        volume = typed(volume);
+        // A government buyer established by Cabinet decision (CD), paying by cheque (20).
+        let mut government = with_buyer(
+            base("invoice", "AED", one("Translation services", "S")),
+            CustomerData {
+                kind: "government".into(),
+                name: "Dubai Culture".into(),
+                legal_name: Some("Dubai Culture and Arts Authority".into()),
+                legal_id_type: Some("CD".into()),
+                legal_id: Some("CD-2008-21".into()),
+                legal_id_authority: None,
+                ..buyer().data
+            },
+        );
+        government.input.payment_means = "20".into();
+        government = typed(government);
+
         [
             ("standard-invoice", standard),
             ("deposit-final-invoice", deposit_final),
@@ -1005,6 +1318,23 @@ pub mod tests {
             ("disclosed-agent-invoice", agent),
             ("self-billed-invoice", self_billed),
             ("self-billed-credit-note", self_billed_credit),
+            ("free-zone-invoice", free_zone),
+            ("free-zone-beneficiary-invoice", beneficiary),
+            ("free-zone-export-invoice", fz_export),
+            ("deemed-supply-invoice", deemed),
+            ("deemed-supply-individual-invoice", gift),
+            ("summary-invoice", summary),
+            ("continuous-supply-invoice", continuous),
+            ("ecommerce-invoice", ecommerce),
+            ("export-uae-buyer-invoice", export_uae),
+            ("triangular-invoice", triangular),
+            ("buyer-not-onboarded-invoice", not_onboarded),
+            ("foreign-peppol-buyer-invoice", foreign_peppol),
+            ("foreign-buyer-invoice", foreign),
+            ("non-registered-seller-invoice", unregistered),
+            ("out-of-scope-credit-note", credit_81),
+            ("volume-discount-credit-note", volume),
+            ("government-buyer-invoice", government),
         ]
         .into_iter()
         .map(|(name, doc)| {
@@ -1061,7 +1391,9 @@ pub mod tests {
         assert!(sb.contains(
             "<cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID=\"0235\">1001234567</cbc:EndpointID>"
         ));
-        assert!(!sb.contains("PayeeFinancialAccount"));
+        // We pay it by credit transfer: the IBAN of the supplier's profile, never ours (ibr-192-ae).
+        assert!(sb.contains("<cac:PayeeFinancialAccount><cbc:ID>AE950210000000693123456</cbc:ID>"));
+        assert!(!sb.contains("AE070331234567890123456"));
         // A self-billed credit note: the same specification, a CreditNote 261 that names the self-billed invoice.
         let sbc = &all.iter().find(|(n, _)| *n == "self-billed-credit-note").unwrap().1;
         assert!(sbc.contains("<CreditNote ") && sbc.contains("<cbc:CreditNoteTypeCode>261</cbc:CreditNoteTypeCode>"));
@@ -1074,14 +1406,122 @@ pub mod tests {
         assert!(!sbc.contains("DueDate") && !sbc.contains("TaxPointDate"));
     }
 
-    /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples for scripts/validate-pint-ae.sh.
+    /// Every combination of the eight transaction type flags (BTAE-02) with each tax category, as an invoice and as a
+    /// credit note, to a buyer in the UAE (with a deliver-to address) and to one abroad (without): each one the draft
+    /// validation and the pre-issue check accept, as `matrix-<flags>-<category>-<kind>-<buyer>`. The Schematron must
+    /// accept them all (scripts/validate-pint-ae.sh): `check` never lets through what it refuses.
+    pub fn matrix() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let abroad = CustomerData {
+            kind: "business".into(),
+            name: "Muscat Traders".into(),
+            legal_name: Some("Muscat Traders LLC".into()),
+            foreign_tax_id: Some("OM1100123456".into()),
+            legal_id: Some("1234567".into()),
+            address: Address {
+                street: "Way 3015".into(),
+                city: "Muscat".into(),
+                region: Some("Muscat Governorate".into()),
+                country: "OM".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let principal =
+            Customer { data: CustomerData { trn: Some("100555666700003".into()), ..buyer().data }, ..buyer() };
+        for bits in 0u8..=255 {
+            let flags: String = (0..8).map(|i| if bits & (0x80 >> i) != 0 { '1' } else { '0' }).collect();
+            for cat in ["S", "Z", "E", "O", "AE"] {
+                for (kind, who) in [("invoice", "uae"), ("credit_note", "uae"), ("invoice", "abroad")] {
+                    let line = Line {
+                        rc_goods_type: Some("DL8.48.8.2".into()),
+                        gtin: Some("04012345123456".into()),
+                        purchase_price: Some(d("700")),
+                        ..l("Goods", "G", Some("851713"), "2", "500", Some("10"), cat)
+                    };
+                    let mut input = InvoiceInput {
+                        kind: kind.into(),
+                        customer_id: Some(uuid::Uuid::nil()),
+                        issue_date: "2027-01-15".into(),
+                        due_date: Some("2027-02-14".into()),
+                        transaction_flags: flags.clone(),
+                        period_start: Some("2027-01-01".into()),
+                        period_end: Some("2027-01-31".into()),
+                        principal_id: Some(uuid::Uuid::nil()),
+                        margin_confirmed: true,
+                        lines: vec![line],
+                        credit_note: (kind == "credit_note").then(|| CreditNoteRef {
+                            original_number: Some("INV-00001".into()),
+                            original_issue_date: Some("2027-01-10".into()),
+                            reason_code: "DL8.61.1.C".into(),
+                            ..Default::default()
+                        }),
+                        delivery: (who == "uae").then(|| crate::invoices::Delivery {
+                            party_name: Some("Site office".into()),
+                            address: Some(buyer().data.address),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    // Choosing a principal sets flag 6; only the flags of this combination stay.
+                    input.principal_id = input.flag(FLAG_AGENT).then_some(uuid::Uuid::nil());
+                    crate::invoices::normalize(&mut input);
+                    // The margin scheme puts every line in N: one variant is enough.
+                    if input.transaction_flags != flags || (input.margin() && cat != "S") {
+                        continue;
+                    }
+                    if crate::invoices::validate(&input).is_err() {
+                        continue;
+                    }
+                    let customer =
+                        Customer { data: if who == "uae" { buyer().data } else { abroad.clone() }, ..buyer() };
+                    let doc = InvoiceDoc {
+                        type_code: Some(type_code(&input).into()),
+                        uuid: Some(uuid::Uuid::from_u128(u128::from(bits) + 1)),
+                        issued_at: Some("2027-01-15T08:30:00Z".into()),
+                        seller: Some(Box::new(seller())),
+                        customer: Some(customer),
+                        principal: input.agent().then(|| Box::new(principal.clone())),
+                        deemed: input.deemed(),
+                        input,
+                        ..Default::default()
+                    };
+                    if check(&doc).is_ok() {
+                        let name = format!("matrix-{flags}-{cat}-{kind}-{who}");
+                        out.push((name.clone(), to_xml(&format!("T-{bits}"), &doc).unwrap()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `PINT_AE_OUT=dir cargo test write_samples` dumps the samples and the matrix for scripts/validate-pint-ae.sh.
     #[test]
     fn write_samples() {
         if let Ok(dir) = std::env::var("PINT_AE_OUT") {
             std::fs::create_dir_all(&dir).unwrap();
-            for (name, xml) in samples() {
+            let named = samples().into_iter().map(|(n, x)| (n.to_string(), x));
+            for (name, xml) in named.chain(matrix()) {
                 std::fs::write(format!("{dir}/{name}.xml"), xml).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn matrix_covers_every_flag_and_category() {
+        let m = matrix();
+        for i in 0..8 {
+            assert!(m.iter().any(|(n, _)| n.as_bytes()[7 + i] == b'1'), "flag {}", i + 1);
+        }
+        for cat in ["-S-", "-Z-", "-E-", "-O-", "-AE-"] {
+            assert!(m.iter().any(|(n, _)| n.contains(cat)), "{cat}");
+        }
+        // What the check refuses is never written: no summary, deemed or margin flag on an out-of-scope document.
+        for (name, xml) in &m {
+            let out_of_scope =
+                xml.contains(">480</cbc:InvoiceTypeCode>") || xml.contains(">81</cbc:CreditNoteTypeCode>");
+            assert!(!(out_of_scope && [8, 9, 10].iter().any(|&p| name.as_bytes()[p] == b'1')), "{name}");
         }
     }
 
@@ -1237,5 +1677,202 @@ pub mod tests {
         let AppError::Validation(fields) = check(&doc).unwrap_err() else { panic!() };
         let fields: Vec<String> = fields.into_iter().map(|(f, c)| format!("{f}={c}")).collect();
         assert_eq!(fields, ["company.trn=required", "customer.trn=required"]);
+    }
+
+    /// Fields and codes `check` reports, as `field=code`.
+    fn refused(doc: &InvoiceDoc) -> Vec<String> {
+        match check(doc) {
+            Ok(()) => Vec::new(),
+            Err(AppError::Validation(f)) => f.into_iter().map(|(f, c)| format!("{f}={c}")).collect(),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn doc_for(buyer: CustomerData, flags: &str, lines: Vec<Line>) -> InvoiceDoc {
+        let input = InvoiceInput {
+            transaction_flags: flags.into(),
+            issue_date: "2027-01-15".into(),
+            lines,
+            ..Default::default()
+        };
+        InvoiceDoc {
+            type_code: Some(type_code(&input).into()),
+            input,
+            seller: Some(Box::new(seller())),
+            customer: Some(Customer { data: buyer, ..super::tests::buyer() }),
+            ..Default::default()
+        }
+    }
+
+    fn endpoint(doc: &InvoiceDoc) -> String {
+        buyer_endpoint(doc, &doc.customer.as_ref().unwrap().data).map(|(s, v)| format!("{s}:{v}")).unwrap_or_default()
+    }
+
+    #[test]
+    fn buyers_not_on_peppol_and_abroad() {
+        let s = || vec![l("x", "S", None, "1", "100", None, "S")];
+        let mut uae = doc_for(buyer().data, "00000000", s());
+        assert_eq!(endpoint(&uae), "0235:1007654321", "a buyer with a TIN is on Peppol unless told otherwise");
+        // Not live yet: reported to 9900000098 until the day it goes live, from then on its TIN.
+        let data = &mut uae.customer.as_mut().unwrap().data;
+        data.einvoicing_status = Some("not_onboarded".into());
+        data.einvoicing_from = Some("2027-01-16".into());
+        assert_eq!(endpoint(&uae), "0235:9900000098");
+        uae.input.issue_date = "2027-01-16".into();
+        assert_eq!(endpoint(&uae), "0235:1007654321", "live from its go-live day");
+        uae.customer.as_mut().unwrap().data.einvoicing_from = None;
+        assert_eq!(endpoint(&uae), "0235:9900000098", "no go-live date: not live");
+        // Identified by TIN (IBT-046, scheme 0235) and TRN (IBT-048); a legal registration alone does not do
+        // (ibr-135-ae), the buyer's TIN is asked for.
+        let xml = to_xml("T-1", &InvoiceDoc { uuid: Some(uuid::Uuid::nil()), ..uae.clone() }).unwrap();
+        assert!(xml.contains("<cbc:EndpointID schemeID=\"0235\">9900000098</cbc:EndpointID><cac:PartyIdentification><cbc:ID schemeID=\"0235\">1007654321</cbc:ID>"), "{xml}");
+        assert!(refused(&uae).is_empty(), "{:?}", refused(&uae));
+        let data = &mut uae.customer.as_mut().unwrap().data;
+        (data.trn, data.tin) = (None, None);
+        assert_eq!(refused(&uae), ["customer.tin=required"]);
+        // Outside the UAE framework, or abroad with a VAT number of its own country: 9900000098 too.
+        let abroad = CustomerData {
+            foreign_tax_id: Some("DE123456789".into()),
+            trn: None,
+            tin: None,
+            legal_id_type: None,
+            legal_id: Some("HRB 12345".into()),
+            legal_id_authority: None,
+            address: Address {
+                street: "Unter den Linden 1".into(),
+                city: "Berlin".into(),
+                region: Some("Berlin".into()),
+                country: "DE".into(),
+                ..Default::default()
+            },
+            ..buyer().data
+        };
+        let mut foreign = doc_for(abroad.clone(), "00000000", s());
+        assert_eq!(endpoint(&foreign), "0235:9900000098");
+        assert!(refused(&foreign).is_empty(), "a company number abroad needs no UAE type: {:?}", refused(&foreign));
+        foreign.customer.as_mut().unwrap().data.foreign_tax_id = None;
+        assert_eq!(refused(&foreign), ["customer.foreign_tax_id=required"]);
+        // Its own Peppol participant wins, in any scheme; an export without one goes to 9900000099.
+        foreign.customer.as_mut().unwrap().data.peppol_endpoint = Some("9930:DE123456789".into());
+        assert_eq!(endpoint(&foreign), "9930:DE123456789");
+        assert!(refused(&foreign).is_empty(), "{:?}", refused(&foreign));
+        let export = doc_for(abroad.clone(), "00000001", vec![l("x", "G", Some("080410"), "1", "100", None, "Z")]);
+        assert_eq!(endpoint(&export), "0235:9900000099");
+        assert!(refused(&export).is_empty(), "{:?}", refused(&export));
+        // A UAE buyer still gives its registration's type (BTAE-16), even when reported only.
+        let mut no_type = doc_for(CustomerData { legal_id_type: None, ..buyer().data }, "00000000", s());
+        assert_eq!(refused(&no_type), ["customer.legal_id_type=required"]);
+        no_type.customer.as_mut().unwrap().data.einvoicing_status = Some("not_subject".into());
+        assert_eq!(endpoint(&no_type), "0235:9900000098");
+        assert_eq!(refused(&no_type), ["customer.legal_id_type=required"]);
+        // A predefined endpoint typed by hand before the status existed is kept.
+        let legacy =
+            doc_for(CustomerData { peppol_endpoint: Some("9900000099".into()), ..buyer().data }, "00000000", s());
+        assert_eq!(endpoint(&legacy), "0235:9900000099");
+    }
+
+    #[test]
+    fn participant_ids() {
+        assert_eq!(participant("1007654321"), ("0235", "1007654321"));
+        assert_eq!(participant("0088:5790000435951"), ("0088", "5790000435951"));
+        assert!(participant_ok("1007654321") && participant_ok("9900000098"));
+        assert!(!participant_ok("100765432") && !participant_ok("0235:12345678901"));
+        assert!(participant_ok("0088:5790000435951"), "a valid GLN");
+        assert!(!participant_ok("0088:5790000435952"), "GLN check digit");
+        assert!(!participant_ok(&format!("0088:{}5790000435951", "0".repeat(60))), "a GLN has 13 digits");
+        assert!(participant_ok("9930:DE123456789") && participant_ok("0204:04011000-12345-03"));
+        assert!(!participant_ok("0236:123") && !participant_ok("9930:") && !participant_ok("9930:DE 1"));
+    }
+
+    #[test]
+    fn deliver_to_beneficiary_and_deemed_supplies() {
+        let goods = || vec![l("Printer", "G", Some("844332"), "1", "1800", None, "S")];
+        // E-commerce: refused without a deliver-to address (ibr-142-ae).
+        let mut shop = doc_for(buyer().data, "00000010", goods());
+        assert_eq!(refused(&shop), ["delivery.address.street=required"]);
+        shop.input.delivery =
+            Some(crate::invoices::Delivery { address: Some(buyer().data.address), ..Default::default() });
+        assert!(refused(&shop).is_empty());
+        // An export to a buyer with a UAE address needs one too; to a buyer abroad its own address stands for it.
+        let mut export = doc_for(buyer().data, "00000001", goods());
+        assert_eq!(refused(&export), ["delivery.address.street=required"]);
+        let oman = Address {
+            street: "Way 1".into(),
+            city: "Muscat".into(),
+            region: Some("Muscat".into()),
+            country: "OM".into(),
+            ..Default::default()
+        };
+        export.input.delivery = Some(crate::invoices::Delivery {
+            address: Some(oman),
+            date: Some("2027-01-14".into()),
+            ..Default::default()
+        });
+        assert!(refused(&export).is_empty());
+        let xml = to_xml("T-2", &InvoiceDoc { uuid: Some(uuid::Uuid::nil()), ..export }).unwrap();
+        assert!(xml.contains("<cac:Delivery><cbc:ActualDeliveryDate>2027-01-14</cbc:ActualDeliveryDate><cac:DeliveryLocation><cac:Address><cbc:StreetName>Way 1</cbc:StreetName><cbc:CityName>Muscat</cbc:CityName><cbc:CountrySubentity>Muscat</cbc:CountrySubentity><cac:Country><cbc:IdentificationCode>OM</cbc:IdentificationCode>"), "{xml}");
+        // Free zone: the beneficiary is the buyer by its TRN, else its TIN (BTAE-01); without any identifier, refused.
+        let mut fz = doc_for(CustomerData { trn: None, ..buyer().data }, "10000000", goods());
+        assert!(refused(&fz).is_empty());
+        let xml = to_xml("T-3", &InvoiceDoc { uuid: Some(uuid::Uuid::nil()), ..fz.clone() }).unwrap();
+        assert!(
+            xml.contains("<cac:BuyerCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID>1007654321</cbc:ID>")
+        );
+        fz.input.beneficiary = Some(crate::invoices::Beneficiary { name: None, id: "100999888700003".into() });
+        let xml = to_xml("T-3", &InvoiceDoc { uuid: Some(uuid::Uuid::nil()), ..fz.clone() }).unwrap();
+        assert!(
+            xml.contains(
+                "<cac:BuyerCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID>100999888700003</cbc:ID>"
+            )
+        );
+        fz.input.beneficiary = None;
+        let data = &mut fz.customer.as_mut().unwrap().data;
+        (data.tin, data.legal_id) = (None, None);
+        assert!(refused(&fz).contains(&"beneficiary.id=required".to_string()), "{:?}", refused(&fz));
+        // Deemed supply: 9900000097 even for a buyer with a TIN or its own endpoint (§10.4 scenario 2); identified by
+        // TRN, TIN or Emirates ID, never by a trade licence alone (ibr-135-ae).
+        let mut gift =
+            doc_for(CustomerData { peppol_endpoint: Some("1007654321".into()), ..buyer().data }, "01000000", goods());
+        assert_eq!(endpoint(&gift), "0235:9900000097");
+        let data = &mut gift.customer.as_mut().unwrap().data;
+        (data.trn, data.tin, data.peppol_endpoint) = (None, None, None);
+        assert_eq!(refused(&gift), ["customer.tin=required"]);
+        let data = &mut gift.customer.as_mut().unwrap().data;
+        (data.kind, data.legal_id_type, data.legal_id, data.legal_id_authority) =
+            ("individual".into(), Some("EID".into()), Some("784198012345678".into()), None);
+        assert!(refused(&gift).is_empty(), "{:?}", refused(&gift));
+        // ibr-157-ae: summary, deemed and margin flags are not for a wholly exempt or out-of-scope document.
+        let exempt = || vec![l("Lease", "S", None, "1", "100", None, "E")];
+        for flags in ["00010000", "01000000"] {
+            let d = doc_for(buyer().data, flags, exempt());
+            assert_eq!(d.type_code.as_deref(), Some("480"));
+            assert!(refused(&d).contains(&"transaction_flags=not_for_out_of_scope".to_string()), "{flags}");
+        }
+        assert!(refused(&doc_for(buyer().data, "00001000", exempt())).is_empty(), "continuous supply is fine");
+    }
+
+    #[test]
+    fn self_billed_credit_transfer_needs_the_supplier_iban() {
+        let mut sb = InvoiceDoc {
+            input: InvoiceInput {
+                kind: "self_billed".into(),
+                issue_date: "2027-01-15".into(),
+                lines: vec![l("Copper", "S", None, "1", "100", None, "S")],
+                ..Default::default()
+            },
+            seller: Some(Box::new(seller())),
+            customer: Some(Customer {
+                data: CustomerData { self_billing_agreed: Some("2026-12-01".into()), ..buyer().data },
+                ..buyer()
+            }),
+            type_code: Some("389".into()),
+            ..Default::default()
+        };
+        assert_eq!(refused(&sb), ["payment_means=no_supplier_iban"]);
+        sb.supplier_bank = Some(Bank { iban: Some("AE950210000000693123456".into()), ..Default::default() });
+        assert!(refused(&sb).is_empty());
+        sb.input.payment_means = "20".into();
+        sb.supplier_bank = None;
+        assert!(refused(&sb).is_empty(), "a cheque names no account");
     }
 }

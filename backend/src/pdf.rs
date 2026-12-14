@@ -261,6 +261,27 @@ fn unit(code: &str) -> &str {
         "MTR" => "metre",
         "LTR" => "litre",
         "E48" => "service",
+        "MIN" => "min",
+        "WEE" => "week",
+        "ANN" => "year",
+        "GRM" => "g",
+        "TNE" => "tonne",
+        "CMT" => "cm",
+        "MMT" => "mm",
+        "KMT" => "km",
+        "MTK" => "m²",
+        "MTQ" => "m³",
+        "MLT" => "ml",
+        "KWH" => "kWh",
+        "SET" => "set",
+        "PR" => "pair",
+        "DZN" => "dozen",
+        "XBX" => "box",
+        "XCT" => "carton",
+        "XPK" => "package",
+        "XBG" => "bag",
+        "XPX" => "pallet",
+        "LS" => "lump sum",
         other => other,
     }
 }
@@ -363,6 +384,21 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
             by += 12.0;
         }
     }
+    // Where the goods go (IBG-13), under the buyer: the recipient of a triangular sale, an export's place abroad.
+    if let Some(dv) = i.delivery.as_ref().filter(|dv| !delivery && (dv.address.is_some() || dv.party_name.is_some())) {
+        by = l.para(by + 6.0, half, 7.5, true, MUTED, &bi("Deliver to", "التسليم إلى"));
+        if let Some(name) = dv.party_name.as_deref() {
+            by = l.para(by + 2.0, half, 9.0, true, INK, name);
+        }
+        if let Some(a) = dv.address.as_ref() {
+            by = l.para(by, half, 8.5, false, MUTED, &address(a));
+            by = l.para(by, half, 8.5, false, MUTED, &emirate(a.emirate.as_deref()));
+        }
+        if let Some(id) = dv.party_id.as_deref() {
+            l.pair(M, by, 8.5, &bi("ID", "رقم التعريف"), id);
+            by += 12.0;
+        }
+    }
     let mut facts: Vec<(String, String)> = vec![
         (bi("Number", "الرقم"), if d.number.is_empty() { "—".into() } else { d.number.clone() }),
         (bi("Date", "التاريخ"), day(&i.issue_date)),
@@ -384,6 +420,14 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     }
     if let Some(po) = i.purchase_order.as_deref() {
         facts.push((bi("PO", "أمر الشراء"), po.to_string()));
+    }
+    if let Some(date) = i.delivery.as_ref().and_then(|dv| dv.date.as_deref()).filter(|_| !delivery) {
+        facts.push((bi("Delivered", "تم التسليم"), day(date)));
+    }
+    // A free-zone beneficiary other than the buyer (BTAE-01, MoF guidelines §10.4 scenario 1).
+    if let Some(b) = i.beneficiary.as_ref().filter(|_| i.flag(crate::pint_ae::FLAG_FREE_ZONE)) {
+        let who = [b.name.as_deref(), Some(b.id.as_str())].into_iter().flatten().collect::<Vec<_>>();
+        facts.push((bi("Beneficiary", "المستفيد"), who.join(" · ")));
     }
     let reference = if i.credit() { &i.credit_note } else { &i.debit_note };
     if let Some(cn) = reference {
@@ -579,8 +623,13 @@ pub fn render(d: &Doc) -> Result<Vec<u8>, String> {
     if delivery {
         add(bi("Not a tax invoice", "ليست فاتورة ضريبية"), 8.5, true, INK);
     }
+    // Nothing is paid for a deemed supply (Decree-Law Art. 11): its tax is ours to pay.
+    if i.deemed() && tax_document {
+        add("Deemed supply: no payment is due".to_string(), 8.5, true, INK);
+        add("التوريد المفترض: لا يوجد مبلغ مستحق الدفع".to_string(), 8.5, true, INK);
+    }
     // An order is paid by us: our bank details would only confuse the supplier; nothing is paid on a delivery.
-    if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po && !delivery) {
+    if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po && !delivery && !i.deemed()) {
         add(bi("Bank details", "البيانات البنكية"), 7.5, true, MUTED);
         let name = [bank.bank_name.as_deref(), bank.account_name.as_deref()].into_iter().flatten().collect::<Vec<_>>();
         add(name.join(" · "), 8.5, false, INK);
@@ -664,6 +713,8 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
             ("Simplified Tax Invoice · Advance Payment", "فاتورة ضريبية مبسطة · دفعة مقدمة")
         }
         ("invoice", _) if d.input.deposit => ("Tax Invoice · Advance Payment", "فاتورة ضريبية · دفعة مقدمة"),
+        // A deemed supply (Decree-Law Art. 11, MoF guidelines §10.4 scenario 2): a tax invoice nobody pays.
+        ("invoice", _) if d.input.deemed() => ("Tax Invoice · Deemed Supply", "فاتورة ضريبية · توريد مفترض"),
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),

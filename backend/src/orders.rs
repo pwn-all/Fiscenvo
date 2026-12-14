@@ -1112,13 +1112,13 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
         return Err(AppError::conflict("nothing_to_invoice", "Nothing is delivered and not yet invoiced"));
     }
     let today = invoices::today();
-    let supply = book
-        .waiting(true)
-        .iter()
-        .filter(|w| book.notes.iter().any(|n| n.id == w.1 && n.order_id == Some(o.id)))
-        .map(|w| w.0)
-        .min()
-        .filter(|d| *d < today);
+    let waiting = book.waiting(true);
+    let delivered = || waiting.iter().filter(|w| book.notes.iter().any(|n| n.id == w.1 && n.order_id == Some(o.id)));
+    let supply = delivered().map(|w| w.0).min().filter(|d| *d < today);
+    // The order's deliver-to, dated by the last delivery billed (IBT-072).
+    let mut delivery = o.doc.input.delivery.clone().unwrap_or_default();
+    delivery.date = delivered().map(|w| w.0.to_string()).max().or(delivery.date);
+    let delivery = Some(delivery).filter(|d| *d != invoices::Delivery::default());
     let lines = with_deductions(&book.invoices, o, lines);
     let input = InvoiceInput {
         issue_date: today.to_string(),
@@ -1127,6 +1127,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
         sales_order_id: Some(o.id),
         deposit: false,
         lines,
+        delivery,
         // The order's sales fields, as a quote's carry to its invoice.
         custom_fields: cf::copied(&cf::load(st, ctx).await?, "sales", &o.doc.input.custom_fields),
         ..o.doc.input.clone()
@@ -2311,6 +2312,8 @@ pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> App
         purchase_order: n.doc.purchase_order.clone(),
         location_id: n.doc.location_id,
         lines,
+        // When the goods were delivered (IBT-072).
+        delivery: Some(invoices::Delivery { date: Some(n.doc.date.clone()), ..Default::default() }),
         ..Default::default()
     };
     let inv = invoices::insert_draft_in(ctx, &mut tx, input).await?;

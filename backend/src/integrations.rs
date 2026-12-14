@@ -367,6 +367,7 @@ const SETTINGS: &[&str] =
 // `override`: letting goods out without their digital tax stamps (excise) is a person's exceptional decision.
 // `refunds`: money back to a card through its payment provider; `resolve`: closing such a refund by hand.
 // `correct` hands a corrected e-invoice to the provider; `reissue` issues a credit note (docs/E-INVOICING.md).
+// A Peppol participant lookup (`customers/{id}/peppol-check`) calls out to the e-invoicing provider, as a submission.
 const CRITICAL_VERBS: &[&str] = &[
     "issue",
     "submit",
@@ -380,6 +381,7 @@ const CRITICAL_VERBS: &[&str] = &[
     "resolve",
     "correct",
     "reissue",
+    "peppol-check",
 ];
 
 fn insufficient(scope: Scope) -> AppError {
