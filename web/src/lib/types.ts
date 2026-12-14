@@ -701,6 +701,8 @@ export type ExpenseInput = {
 	intended_payment_method?: 'bank_transfer' | 'cheque' | 'cash' | 'card' | null;
 	/** Paid by an employee in cash (payment method "employee"). */
 	paid_in_cash?: boolean;
+	/** The ledger code of the cash float it was paid from (method "cash"); one a bank line set is kept by the server. */
+	paid_account?: string | null;
 };
 /** A change of a bill's input VAT after its tax point, in box 9 or 10's adjustment column of the return of `date`
  * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */

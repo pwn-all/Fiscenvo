@@ -4,8 +4,47 @@ import { b64uDecode } from './sales.ts';
 import type { Area } from './access.ts';
 
 export type RecordLink = { kind: LinkKind; id: string; label: string };
-export type LinkKind = 'customer' | 'invoice' | 'sales_order' | 'delivery_note' | 'expense' | 'supplier' | 'supplier_check' | 'employee' | 'applicant' | 'project' | 'deal' | 'contract';
-export const LINK_KINDS: LinkKind[] = ['customer', 'invoice', 'sales_order', 'delivery_note', 'expense', 'supplier', 'supplier_check', 'employee', 'applicant', 'project', 'deal', 'contract'];
+export type LinkKind =
+	| 'customer'
+	| 'invoice'
+	| 'sales_order'
+	| 'delivery_note'
+	| 'expense'
+	| 'supplier'
+	| 'supplier_check'
+	| 'employee'
+	| 'applicant'
+	| 'project'
+	| 'deal'
+	| 'contract'
+	| 'journal'
+	| 'fixed_asset'
+	| 'bank_transaction'
+	| 'bank_facility'
+	| 'purchase_order'
+	| 'payroll_run'
+	| 'payment_batch';
+export const LINK_KINDS: LinkKind[] = [
+	'customer',
+	'invoice',
+	'sales_order',
+	'delivery_note',
+	'expense',
+	'supplier',
+	'supplier_check',
+	'employee',
+	'applicant',
+	'project',
+	'deal',
+	'contract',
+	'journal',
+	'fixed_asset',
+	'bank_transaction',
+	'bank_facility',
+	'purchase_order',
+	'payroll_run',
+	'payment_batch'
+];
 /** The areas a link's records belong to and show (files::link_scope): seeing the link needs a view of each. */
 export const LINK_AREAS: Record<LinkKind, Area[]> = {
 	customer: ['sales'],
@@ -19,7 +58,15 @@ export const LINK_AREAS: Record<LinkKind, Area[]> = {
 	applicant: ['people'],
 	project: ['projects'],
 	deal: ['crm'],
-	contract: ['crm']
+	contract: ['crm'],
+	// The evidence behind entries (docs/FILES.md "Links to records").
+	journal: ['accounting'],
+	fixed_asset: ['accounting'],
+	bank_transaction: ['bank'],
+	bank_facility: ['bank'],
+	purchase_order: ['purchases'],
+	payroll_run: ['payroll'],
+	payment_batch: ['purchases', 'bank']
 };
 /** Whether a member sees files linked to this kind of record: Files and every area of the kind, where payroll,
  * People and attendance are for owners and admins only (their role's ceiling, not a restriction). */
@@ -176,6 +223,20 @@ export function recordHref(cid: string, l: Pick<RecordLink, 'kind' | 'id'>): str
 			return `${c}/crm?deal=${l.id}`;
 		case 'contract':
 			return `${c}/crm?tab=contracts`;
+		case 'journal':
+			return `${c}/accounting?tab=journal`;
+		case 'fixed_asset':
+			return `${c}/accounting?tab=assets`;
+		case 'bank_transaction':
+			return `${c}/bank?line=${l.id}`;
+		case 'bank_facility':
+			return `${c}/bank/facilities?open=${l.id}`;
+		case 'purchase_order':
+			return `${c}/purchase-orders/${l.id}`;
+		case 'payroll_run':
+			return `${c}/payroll`;
+		case 'payment_batch':
+			return `${c}/supplier-payments/${l.id}`;
 	}
 }
 

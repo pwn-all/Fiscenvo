@@ -1,0 +1,393 @@
+//! Bank reconciliation statements (B078): as at a statement date, the bank's balance against the ledger balance of the
+//! account's code, with the reconciling items in between: book entries the statement does not show yet (unpresented
+//! payments, outstanding receipts) and statement lines the books do not hold (unreconciled or ignored lines). Saved
+//! with a zero difference it is signed off and locks the account's lines up to its date until an owner reopens it.
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::Date;
+use uuid::Uuid;
+
+use super::{AED, Tx, load_account, load_txs};
+use crate::AppState;
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::ledger;
+use crate::validate::{self as v, Errors, Input};
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Statement {
+    account: String,
+    code: String,
+    date: String,
+    /// The first day the statement covers: the account's opening date, else its first line's. Book entries before it
+    /// are in the balance the statement starts from.
+    start: Option<String>,
+    statement_balance: Decimal,
+    ledger_balance: Decimal,
+    /// Book entries on the account's code the statement does not show (yet): positive a receipt, negative a payment.
+    outstanding: Vec<Item>,
+    /// Statement lines the books do not hold: to reconcile, or ignored.
+    unmatched: Vec<Item>,
+    /// What the statement should show: the ledger balance, less the outstanding entries, plus the unmatched lines.
+    expected: Decimal,
+    difference: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reopened_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reopened_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Item {
+    date: String,
+    /// The entry's source (`ledger::Posting::source`), or the line's status.
+    kind: String,
+    reference: String,
+    description: String,
+    amount: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Uuid>,
+}
+
+/// `409 reconciliation_locked` when a signed-off reconciliation of the account covers `date` (B078): its lines stay as
+/// they were signed off until an owner reopens it.
+pub(super) async fn ensure_open(st: &AppState, ctx: &CompanyCtx, account: Uuid, date: Date) -> AppResult<()> {
+    let until: Option<Date> = sqlx::query_scalar(
+        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
+    )
+    .bind(ctx.id)
+    .bind(account)
+    .fetch_one(&st.db)
+    .await?;
+    if until.is_some_and(|u| date <= u) {
+        return Err(AppError::conflict(
+            "reconciliation_locked",
+            "A signed-off bank reconciliation covers this date: an owner reopens it first",
+        ));
+    }
+    Ok(())
+}
+
+/// The reconciliation of account `id` as at `date` (AED accounts: the ledger is in dirhams).
+async fn compute(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    date: Date,
+    statement_balance: Decimal,
+) -> AppResult<Statement> {
+    let a = load_account(st, ctx, id).await?;
+    // shortcut: AED accounts only; a foreign-currency account needs the ledger in its currency on every bank code entry.
+    if a.currency != AED {
+        return Err(AppError::field("account", "aed_only"));
+    }
+    if a.cash() {
+        return Err(AppError::field("account", "cash_count")); // a float is counted, not reconciled
+    }
+    let lines = load_txs(st, ctx, Some(id), None).await?;
+    let start = a.opening_date.as_deref().and_then(v::parse_date).or_else(|| lines.iter().map(|t| t.date).min());
+    let covered = |t: &&Tx| t.date <= date && start.is_none_or(|s| t.date >= s);
+    let booked: Vec<&Tx> =
+        lines.iter().filter(covered).filter(|t| matches!(t.data.status(), "matched" | "categorised")).collect();
+    // What the booked lines stand for: the documents they paid, each with the line's day and whether the document's
+    // entry for it is dated that day (a payment a match recorded) rather than its own (an expense paid earlier).
+    let mut stands: HashMap<Uuid, Vec<(Date, bool)>> = HashMap::new();
+    for t in &booked {
+        stands.entry(t.id).or_default().push((t.date, false));
+        for l in &t.data.links {
+            let exact = matches!(l.kind.as_str(), "invoice" | "payment" | "payroll_return")
+                || (l.kind == "expense" && l.settled);
+            stands.entry(l.id).or_default().push((t.date, exact));
+        }
+    }
+    // This account's leg of a transfer whose other leg posts it (`build_postings`): the other account's code, the AED.
+    let legs: Vec<(&str, Decimal, Date)> = booked
+        .iter()
+        .filter_map(|t| {
+            Some((
+                t.data.account.as_deref().filter(|c| super::bank_code_ok(c))?,
+                round2(t.data.amount.abs() * t.rate(&a)),
+                t.date,
+            ))
+        })
+        .collect();
+    let basis = ledger::settings(st, ctx).await?.basis;
+    let code = a.ledger_code.as_str();
+    let (mut ledger_balance, mut outstanding) = (Decimal::ZERO, Vec::new());
+    for p in ledger::postings(st, ctx, basis).await?.iter().filter(|p| p.date <= date) {
+        let amount: Decimal = p.lines.iter().filter(|l| l.account == code).map(|l| l.debit - l.credit).sum();
+        if amount.is_zero() {
+            continue;
+        }
+        ledger_balance += amount;
+        let linked =
+            p.source_id.and_then(|i| stands.get(&i)).is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date));
+        let leg = p.source == "bank"
+            && legs.iter().any(|(other, aed, d)| {
+                (p.date - *d).whole_days().abs() <= 5
+                    && p.lines.iter().any(|l| {
+                        l.account == *other && ((l.debit + l.credit) - aed).abs() * Decimal::ONE_HUNDRED <= *aed
+                    })
+            });
+        if start.is_some_and(|s| p.date < s) || linked || leg {
+            continue;
+        }
+        outstanding.push(Item {
+            date: p.date.to_string(),
+            kind: p.source.into(),
+            reference: p.reference.clone(),
+            description: p.memo.clone(),
+            amount,
+            id: p.source_id,
+        });
+    }
+    let unmatched: Vec<Item> = lines
+        .iter()
+        .filter(covered)
+        .filter(|t| matches!(t.data.status(), "unmatched" | "ignored"))
+        .map(|t| Item {
+            date: t.date.to_string(),
+            kind: t.data.status().into(),
+            reference: t.data.reference.clone().unwrap_or_default(),
+            description: t.data.description.clone(),
+            amount: t.data.amount,
+            id: Some(t.id),
+        })
+        .collect();
+    let expected = ledger_balance - outstanding.iter().map(|i| i.amount).sum::<Decimal>()
+        + unmatched.iter().map(|i| i.amount).sum::<Decimal>();
+    Ok(Statement {
+        account: a.name,
+        code: a.ledger_code.clone(),
+        date: date.to_string(),
+        start: start.map(|s| s.to_string()),
+        statement_balance,
+        ledger_balance,
+        outstanding,
+        unmatched,
+        expected,
+        difference: statement_balance - expected,
+        ..Default::default()
+    })
+}
+
+#[derive(Deserialize)]
+struct AsAt {
+    date: String,
+    statement_balance: Decimal,
+}
+
+fn as_at(q: &AsAt) -> AppResult<Date> {
+    let mut e = Errors::default();
+    let date = v::parse_date(&q.date);
+    if date.is_none() {
+        e.add("date", "invalid_date");
+    }
+    let max = Decimal::from(1_000_000_000_000i64);
+    e.decimal("statement_balance", q.statement_balance, -max, max, 2);
+    e.finish()?;
+    Ok(date.expect("validated"))
+}
+
+/// GET /bank/accounts/:id/reconciliation?date&statement_balance: the statement as it would be signed off.
+async fn preview(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<AsAt>,
+) -> AppResult<Json<Value>> {
+    let date = as_at(&q)?;
+    Ok(Json(json!(compute(&st, &ctx, id, date, q.statement_balance).await?)))
+}
+
+fn row_json(id: Uuid, account: Uuid, status: &str, s: &Statement) -> Value {
+    let mut j = json!(s);
+    (j["id"], j["account_id"], j["status"]) = (json!(id), json!(account), json!(status));
+    j
+}
+
+/// POST /bank/accounts/:id/reconciliations {date, statement_balance}: signs the statement off; only with no difference.
+async fn save(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(q): Input<AsAt>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let date = as_at(&q)?;
+    let mut s = compute(&st, &ctx, id, date, q.statement_balance).await?;
+    if !s.difference.is_zero() {
+        return Err(AppError::field("statement_balance", "difference"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    // One sign-off at a time per account, each after the last.
+    sqlx::query("SELECT 1 FROM bank_accounts WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    let last: Option<Date> = sqlx::query_scalar(
+        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if last.is_some_and(|l| date <= l) {
+        return Err(AppError::field("date", "not_after_last"));
+    }
+    (s.by, s.at) = (Some(ctx.auth.name.clone()), Some(crate::rfc3339(time::OffsetDateTime::now_utc())));
+    let rid = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bank_reconciliations (id, company_id, account_id, statement_date, status, data) VALUES ($1, $2, $3, $4, 'locked', $5)",
+    )
+    .bind(rid)
+    .bind(ctx.id)
+    .bind(id)
+    .bind(date)
+    .bind(seal_doc(&ctx.dek, "bank_reconciliations", rid, &s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "bank.reconciliation_signed_off", json!({ "reconciliation_id": rid, "account_id": id })).await;
+    Ok(Json(row_json(rid, id, "locked", &s)))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    account_id: Option<Uuid>,
+}
+
+async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Value>> {
+    let rows = sqlx::query(
+        "SELECT id, account_id, status, data FROM bank_reconciliations WHERE company_id = $1 \
+         AND ($2::uuid IS NULL OR account_id = $2) ORDER BY statement_date DESC, created_at DESC LIMIT 200",
+    )
+    .bind(ctx.id)
+    .bind(q.account_id)
+    .fetch_all(&st.db)
+    .await?;
+    let list: AppResult<Vec<Value>> = rows
+        .iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let s: Statement = open_doc(&ctx.dek, "bank_reconciliations", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            let mut j = row_json(id, r.get("account_id"), r.get("status"), &s);
+            // The list is a summary; one reconciliation's items come with it alone.
+            (j["outstanding"], j["unmatched"]) = (json!(s.outstanding.len()), json!(s.unmatched.len()));
+            Ok(j)
+        })
+        .collect();
+    Ok(Json(json!(list?)))
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Uuid, String, Statement)> {
+    let r = sqlx::query("SELECT account_id, status, data FROM bank_reconciliations WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let s = open_doc(&ctx.dek, "bank_reconciliations", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    Ok((r.get("account_id"), r.get("status"), s))
+}
+
+#[derive(Deserialize)]
+struct FormatQuery {
+    format: Option<String>,
+}
+
+/// One reconciliation, or its statement for auditors (`format`: pdf, xlsx or csv).
+async fn one(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<FormatQuery>,
+) -> AppResult<Response> {
+    let (account, status, s) = load(&st, &ctx, id).await?;
+    let Some(format) = q.format else { return Ok(Json(row_json(id, account, &status, &s)).into_response()) };
+    let money = |d: Decimal| d.round_dp(2).to_string();
+    let row = |date: &str, what: &str, item: &Item| {
+        vec![date.into(), what.into(), item.reference.clone(), item.description.clone(), money(item.amount)]
+    };
+    let total =
+        |label: &str, amount: Decimal| vec![String::new(), label.into(), String::new(), String::new(), money(amount)];
+    let mut rows = vec![total("Balance per bank statement", s.statement_balance)];
+    rows.extend(
+        s.unmatched.iter().map(|i| {
+            row(&i.date, "Statement line not in the books (deducted)", &Item { amount: -i.amount, ..i.clone() })
+        }),
+    );
+    rows.extend(s.outstanding.iter().map(|i| row(&i.date, "Book entry not on the statement (added)", i)));
+    rows.push(total("Balance per ledger", s.ledger_balance));
+    rows.push(total("Difference", s.statement_balance - s.expected));
+    let mut notes = vec![format!("{} ({}) as at {}", s.account, s.code, s.date)];
+    if let (Some(by), Some(at)) = (&s.by, &s.at) {
+        notes.push(format!("Signed off by {by} at {at}"));
+    }
+    if let (Some(by), Some(at)) = (&s.reopened_by, &s.reopened_at) {
+        notes.push(format!("Reopened by {by} at {at}"));
+    }
+    let header = ["Date", "Item", "Reference", "Description", "Amount (AED)"].map(String::from).to_vec();
+    crate::io::table(
+        &format,
+        &format!("bank-reconciliation-{}-{}", s.code, s.date),
+        "Bank reconciliation",
+        notes,
+        header,
+        rows,
+    )
+    .await
+}
+
+/// POST /bank/reconciliations/:id/reopen: an owner unlocks the lines it covers (audited).
+async fn reopen(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Owner)?;
+    let (account, status, mut s) = load(&st, &ctx, id).await?;
+    if status != "locked" {
+        return Err(AppError::conflict("not_locked", "This reconciliation is already reopened"));
+    }
+    (s.reopened_by, s.reopened_at) =
+        (Some(ctx.auth.name.clone()), Some(crate::rfc3339(time::OffsetDateTime::now_utc())));
+    let n = sqlx::query(
+        "UPDATE bank_reconciliations SET status = 'reopened', data = $3 WHERE id = $1 AND company_id = $2 AND status = 'locked'",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "bank_reconciliations", id, &s))
+    .execute(&st.db)
+    .await?;
+    if n.rows_affected() == 0 {
+        return Err(AppError::conflict("not_locked", "This reconciliation is already reopened"));
+    }
+    ctx.audit(&st.db, "bank.reconciliation_reopened", json!({ "reconciliation_id": id, "account_id": account })).await;
+    Ok(Json(row_json(id, account, "reopened", &s)))
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    let p = "/api/companies/{cid}/bank";
+    Router::new()
+        .route(&format!("{p}/accounts/{{id}}/reconciliation"), get(preview))
+        .route(&format!("{p}/accounts/{{id}}/reconciliations"), post(save))
+        .route(&format!("{p}/reconciliations"), get(list))
+        .route(&format!("{p}/reconciliations/{{id}}"), get(one))
+        .route(&format!("{p}/reconciliations/{{id}}/reopen"), post(reopen))
+}

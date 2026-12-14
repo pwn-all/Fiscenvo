@@ -3,12 +3,12 @@
 	import { page } from '$app/state';
 	import { ApiError, del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { paginate } from '#lib/paging.ts';
-	import { CURRENCIES, EXPENSE_CATEGORIES, EXPENSE_TREATMENTS, type AiSettings } from '#lib/types.ts';
-	import type { BankAccount, BankImport, BankOverview, BankRule, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
+	import { CURRENCIES, type AiSettings } from '#lib/types.ts';
+	import type { BankAccount, BankImport, BankOverview, BankStatus, BankTx, ImportResult } from '#lib/bank.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
@@ -21,13 +21,16 @@
 	import BankReconcile from '#lib/components/BankReconcile.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import BankFeeds from '#lib/components/BankFeeds.svelte';
+	import BankRules from '#lib/components/BankRules.svelte';
+	import BankEntry from '#lib/components/BankEntry.svelte';
+	import CashCount from '#lib/components/CashCount.svelte';
+	import BankStatement from '#lib/components/BankStatement.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const api = $derived(`/api/companies/${cid}/bank`);
 	let overview = $state<BankOverview | null>(null);
 	let txs = $state<BankTx[] | null>(null);
 	let imports = $state<BankImport[]>([]);
-	let rules = $state<BankRule[]>([]);
 	let error = $state('');
 	let aiEnabled = $state(false);
 	let selected = $state(''); // '' = all accounts
@@ -43,6 +46,7 @@
 	let editing = $state<BankAccount | null>(null);
 	let form = $state({
 		name: '',
+		custodian: '',
 		kind: 'bank',
 		bank: '',
 		iban: '',
@@ -61,10 +65,13 @@
 	let importOpen = $state(false);
 	let importKey = $state(0);
 	let rulesOpen = $state(false);
-	let ruleForm = $state({ contains: '', direction: 'any', action: 'post', account: '', supplier: '', category: 'other', treatment: 'standard', auto: true });
-	let ruleErrors = $state<Record<string, string>>({});
 	let current = $state<BankTx | null>(null);
 	let reconcileOpen = $state(false);
+	// Entries by hand, cash counts and reconciliation statements of the selected account (docs/BANK.md).
+	let entryOpen = $state(false);
+	let countOpen = $state(false);
+	let statementOpen = $state(false);
+	const chosen = $derived(overview?.accounts.find((a) => a.id === selected) ?? null);
 
 	$effect(() => {
 		const id = cid;
@@ -90,6 +97,13 @@
 		if (status !== 'all') qs.set('status', status);
 		try {
 			txs = (await get<{ items: BankTx[] }>(`${api}/transactions?${qs}`)).items;
+			// A file's link to a line opens it (`?line=`).
+			const line = page.url.searchParams.get('line');
+			if (line && !current) {
+				const x = txs.find((y) => y.id === line);
+				if (x) open(x);
+				else if (status !== 'all') filter(selected, 'all');
+			}
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -119,6 +133,7 @@
 		editing = a;
 		form = {
 			name: a?.name ?? '',
+			custodian: a?.custodian ?? '',
 			kind: a?.kind ?? 'bank',
 			bank: a?.bank ?? '',
 			iban: a?.iban ?? '',
@@ -142,6 +157,7 @@
 		const clearing = form.kind === 'clearing';
 		const body = {
 			...form,
+			custodian: form.kind === 'cash' ? form.custodian || undefined : undefined,
 			exchange_rate: form.currency === 'AED' ? undefined : form.exchange_rate,
 			provider: clearing ? form.provider : undefined,
 			fee_vat: clearing ? form.fee_vat : undefined,
@@ -247,43 +263,8 @@
 	}
 
 	// --- Rules --------------------------------------------------------------------------------
-	async function openRules() {
+	function openRules() {
 		rulesOpen = true;
-		ruleErrors = {};
-		try {
-			rules = await get<BankRule[]>(`${api}/rules`);
-		} catch (err) {
-			toastError(err);
-		}
-	}
-
-	async function saveRule(e: SubmitEvent) {
-		e.preventDefault();
-		const f = ruleForm;
-		const body =
-			f.action === 'post'
-				? { contains: f.contains, direction: f.direction, account: f.account, auto: f.auto }
-				: { contains: f.contains, direction: f.direction, supplier: f.supplier, category: f.category, treatment: f.treatment, auto: f.auto };
-		try {
-			const r = await post<BankRule>(`${api}/rules`, body);
-			rules = [...rules, r];
-			ruleForm = { ...ruleForm, contains: '', supplier: '' };
-			ruleErrors = {};
-			toast(t('bank.rule_saved'));
-		} catch (err) {
-			ruleErrors = fieldErrors(err);
-			if (!Object.keys(ruleErrors).length) toastError(err);
-		}
-	}
-
-	async function deleteRule(r: BankRule) {
-		try {
-			await del(`${api}/rules/${r.id}`);
-			rules = rules.filter((x) => x.id !== r.id);
-			toast(t('bank.rule_deleted'));
-		} catch (err) {
-			toastError(err);
-		}
 	}
 
 	const ledgerName = (code?: string | null) => {
@@ -327,6 +308,7 @@
 		</div>
 		{#if canWrite()}
 			<div class="row">
+				<a class="btn" href="/c/{cid}/bank/facilities"><Icon name="chart" size={18} />{t('tr.f_title')}</a>
 				<button class="btn" onclick={openRules}><Icon name="sliders" size={18} />{t('bank.rules')}</button>
 				<button class="btn" onclick={() => editAccount(null)}><Icon name="plus" size={18} />{t('bank.add_account')}</button>
 				{#if active.length}<button class="btn primary" onclick={openImport}><Icon name="upload" size={18} />{t('bank.import')}</button>{/if}
@@ -359,7 +341,7 @@
 								<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
 							{/if}
 						</span>
-						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : null, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
+						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : a.kind === 'cash' ? t('tr.cash_badge') : null, a.custodian, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
 						{#if a.kind === 'card'}
 							<!-- A card's balance is negative while purchases are owed: shown as what is owed. -->
 							<span class="balance"><Amount value={String(-Number(a.balance))} currency={a.currency} /></span>
@@ -376,6 +358,19 @@
 				</div>
 			{/each}
 		</div>
+
+		{#if chosen && !chosen.archived && canWrite()}
+			<div class="row chosen">
+				<span class="strong">{chosen.name}</span>
+				<button class="btn sm" onclick={() => (entryOpen = true)}><Icon name="plus" size={16} />{t('tr.new_entry')}</button>
+				{#if chosen.kind === 'cash'}
+					<button class="btn sm" onclick={() => (countOpen = true)}><Icon name="check" size={16} />{t('tr.count')}</button>
+				{:else if chosen.currency === 'AED' && level('accounting') !== 'none'}
+					<!-- The statement lists ledger entries: the accounting area too (docs/BANK.md). -->
+					<button class="btn sm" onclick={() => (statementOpen = true)}><Icon name="file" size={16} />{t('tr.rec_open')}</button>
+				{/if}
+			</div>
+		{/if}
 
 		<div class="toolbar">
 			<div class="tabs" role="tablist">
@@ -398,7 +393,7 @@
 			{#if !txs}
 				<div class="stack" style="padding: 16px">{#each [1, 2, 3] as i (i)}<div class="skeleton" style="height: 48px"></div>{/each}</div>
 			{:else if !shown.length}
-				<div class="empty"><h3>{t('bank.empty')}</h3><p>{t('bank.empty_sub')}</p></div>
+				<div class="empty"><h3>{t('bank.empty')}</h3><p>{chosen?.kind === 'cash' ? t('tr.float_empty') : t('bank.empty_sub')}</p></div>
 			{:else}
 				<ul class="list">
 					{#each slice as x (x.id)}
@@ -450,6 +445,7 @@
 				options={[
 					{ value: 'bank', label: t('bank.acct_bank'), hint: t('bank.acct_bank_hint') },
 					{ value: 'card', label: t('bank.acct_card'), hint: t('bank.acct_card_hint') },
+					{ value: 'cash', label: t('tr.acct_cash'), hint: t('tr.acct_cash_hint') },
 					...(isAdmin() ? [{ value: 'clearing', label: t('mny.acct_clearing'), hint: t('mny.acct_clearing_hint') }] : [])
 				]}
 				error={formErrors.kind}
@@ -485,17 +481,20 @@
 				<label class="row"><input type="checkbox" bind:checked={form.fee_tax_invoice} />{t('mny.fee_tax_invoice')}</label>
 			{/if}
 		{/if}
+		{#if form.kind === 'cash'}
+			<Field id="ba-custodian" label={t('tr.custodian')} bind:value={form.custodian} optional maxlength={100} hint={t('tr.custodian_hint')} error={formErrors.custodian} />
+		{/if}
 		<div class="grid c2">
-			<Field id="ba-bank" label={t('bank.bank_name')} bind:value={form.bank} optional error={formErrors.bank} />
+			{#if form.kind !== 'cash'}<Field id="ba-bank" label={t('bank.bank_name')} bind:value={form.bank} optional error={formErrors.bank} />{/if}
 			{#if form.kind === 'bank'}
 				<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
 				<Field id="ba-bic" label={t('bank.bic')} bind:value={form.bic} optional dir="ltr" hint={t('bank.bic_hint')} error={formErrors.bic} />
 			{/if}
-			<Field id="ba-currency" label={t('bank.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} error={formErrors.currency} />
+			{#if form.kind !== 'cash'}<Field id="ba-currency" label={t('bank.currency')} bind:value={form.currency} options={CURRENCIES.map((c) => ({ value: c, label: c }))} error={formErrors.currency} />{/if}
 			{#if form.currency !== 'AED'}
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
-			<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />
+			{#if form.kind !== 'cash'}<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />{/if}
 			{#if form.kind === 'clearing'}
 				<Field id="ba-od" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
 			{:else}
@@ -527,68 +526,28 @@
 </Modal>
 
 <Modal bind:open={rulesOpen} title={t('bank.rules')} wide>
-	<div class="stack">
-		<p class="small muted">{t('bank.rules_sub')}</p>
-		{#if !rules.length}
-			<p class="muted">{t('bank.no_rules')}</p>
-		{:else}
-			<ul class="list">
-				{#each rules as r (r.id)}
-					<li class="stack tight rule">
-						<span class="row between">
-						<span class="stack tiny">
-							<span>
-								{r.account
-									? t('bank.rule.summary_post', { text: r.contains, account: ledgerName(r.account) })
-									: t('bank.rule.summary_expense', { text: r.contains, supplier: r.supplier ?? '', category: tc('cat', r.category) })}
-							</span>
-							<span class="row">
-								<span class="badge">{tc('bank.dir', r.direction)}</span>
-								{#if r.auto}<span class="badge ok">{t('bank.rule.auto')}</span>{/if}
-							</span>
-						</span>
-						{#if canWrite()}<button class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => deleteRule(r)}><Icon name="trash" size={16} /></button>{/if}
-						</span>
-						<History {cid} kind="bank_rules" id={r.id} />
-					</li>
-				{/each}
-			</ul>
-		{/if}
-		{#if canWrite() && overview}
-			<form class="stack add-rule" onsubmit={saveRule} novalidate>
-				<h3>{t('bank.add_rule')}</h3>
-				<div class="grid c3">
-					<Field id="rl-contains" label={t('bank.rule.contains')} bind:value={ruleForm.contains} error={ruleErrors.contains} />
-					<Field id="rl-dir" label={t('bank.rule.direction')} bind:value={ruleForm.direction} options={['any', 'in', 'out'].map((d) => ({ value: d, label: tc('bank.dir', d) }))} error={ruleErrors.direction} />
-					<Field
-						id="rl-action"
-						label={t('bank.rule.action')}
-						bind:value={ruleForm.action}
-						options={[{ value: 'post', label: t('bank.rule.post') }, { value: 'expense', label: t('bank.rule.expense') }]}
-					/>
-				</div>
-				{#if ruleForm.action === 'post'}
-					<Field
-						id="rl-account"
-						label={t('bank.account')}
-						bind:value={ruleForm.account}
-						options={[{ value: '', label: t('common.select') }, ...overview.ledger_accounts.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]}
-						error={ruleErrors.account}
-					/>
-				{:else}
-					<div class="grid c3">
-						<Field id="rl-sup" label={t('bank.rule.supplier')} bind:value={ruleForm.supplier} error={ruleErrors.supplier} />
-						<Field id="rl-cat" label={t('bank.rule.category')} bind:value={ruleForm.category} options={EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))} error={ruleErrors.category} />
-						<Field id="rl-treat" label={t('bank.rule.treatment')} bind:value={ruleForm.treatment} options={EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))} error={ruleErrors.treatment} />
-					</div>
-				{/if}
-				<div class="row between">
-					<label class="check"><input type="checkbox" bind:checked={ruleForm.auto} /><span>{t('bank.rule.auto')}</span></label>
-					<button type="submit" class="btn primary"><Icon name="plus" size={18} />{t('bank.add_rule')}</button>
-				</div>
-			</form>
-		{/if}
-	</div>
+	{#if overview && rulesOpen}<BankRules {cid} {overview} />{/if}
+</Modal>
+
+<Modal bind:open={entryOpen} title={t('tr.new_entry')}>
+	{#if chosen && overview && entryOpen}
+		<BankEntry
+			{cid}
+			account={chosen}
+			accounts={overview.accounts}
+			ledger={overview.ledger_accounts}
+			onsaved={() => ((entryOpen = false), toast(t('tr.entry_saved')), loadOverview(), loadTxs())}
+			oncancel={() => (entryOpen = false)}
+		/>
+	{/if}
+</Modal>
+
+<Modal bind:open={countOpen} title={t('tr.count')}>
+	{#if chosen && countOpen}<CashCount {cid} account={chosen} ondone={() => ((countOpen = false), loadOverview(), loadTxs())} />{/if}
+</Modal>
+
+<Modal bind:open={statementOpen} title={t('tr.rec_title')} wide>
+	{#if chosen && statementOpen}<BankStatement {cid} account={chosen} />{/if}
 </Modal>
 
 <Modal bind:open={reconcileOpen} title={t('bank.reconcile')} wide>
@@ -713,15 +672,14 @@
 		cursor: pointer;
 		margin-block-end: var(--s1);
 	}
-	.imp,
-	.rule {
+	.imp {
 		padding: 10px 0;
 		flex-wrap: nowrap;
 	}
-	.add-rule {
-		padding: var(--s2);
-		border-radius: var(--radius);
-		background: var(--surface-2);
+	.chosen {
+		gap: 8px;
+		margin-block-end: var(--s2);
+		flex-wrap: wrap;
 	}
 	@media (max-width: 639px) {
 		.when {

@@ -132,7 +132,13 @@
 		applicant: ['recruitment/applicants', (a) => String(a.name)],
 		project: ['projects', (p) => String(p.name)],
 		deal: ['crm/deals', (d) => String(d.title)],
-		contract: ['contracts', (c) => String(c.title)]
+		contract: ['contracts', (c) => String(c.title)],
+		journal: ['ledger/journals', (j) => `${date(String(j.date))} · ${j.memo}`],
+		fixed_asset: ['ledger/fixed-assets', (a) => String(a.name)],
+		bank_facility: ['bank/facilities', (f) => String(f.name)],
+		purchase_order: ['purchase-orders', (p) => `${p.number} · ${p.supplier_name ?? ''}`],
+		payment_batch: ['payment-batches', (b) => String(b.number)],
+		payroll_run: ['payroll/runs', (r) => String(r.month)]
 	};
 	const kinds = $derived(LINK_KINDS.filter((k) => SOURCES[k] && seesLink(k, level, isAdmin())));
 	let kind = $state<LinkKind | ''>('');
@@ -147,9 +153,10 @@
 		untrack(async () => {
 			const [path, label] = source;
 			try {
-				const r = await get<Raw[] | { projects: Raw[] }>(`/api/companies/${cid}/${path}`);
+				const r = await get<Raw[] | { projects?: Raw[]; batches?: Raw[] }>(`/api/companies/${cid}/${path}`);
 				// Suppliers of orders without a profile yet have no id: nothing to link.
-				if (kind === k) records = (Array.isArray(r) ? r : r.projects).filter((x) => x.id).map((x) => ({ id: x.id, label: label(x) }));
+				const list = Array.isArray(r) ? r : (r.projects ?? r.batches ?? []);
+				if (kind === k) records = list.filter((x) => x.id).map((x) => ({ id: x.id, label: label(x) }));
 			} catch (e) {
 				toastError(e);
 			}

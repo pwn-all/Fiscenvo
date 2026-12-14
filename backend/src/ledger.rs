@@ -45,6 +45,9 @@ pub mod acct {
     /// Cheques and cash received and not yet deposited in a bank account (a role, `ROLE_ACCOUNTS`; docs/BANK.md
     /// "Recorded receipts").
     pub const UNDEPOSITED_FUNDS: &str = "1170";
+    /// Cash a bank holds as margin for a letter of credit or a guarantee: restricted, not available (a role,
+    /// `ROLE_ACCOUNTS`; docs/FACILITIES.md).
+    pub const MARGIN_DEPOSITS: &str = "1190";
     pub const INVENTORY: &str = "1200";
     pub const VAT_INPUT: &str = "1300";
     /// Input VAT a bill recovered and took back while unpaid (Executive Regulation Art. 54(2), Decree-Law Art. 64(2)):
@@ -75,6 +78,10 @@ pub mod acct {
     pub const DEFERRED_REVENUE: &str = "2400";
     pub const ACCRUED_EXPENSES: &str = "2500";
     pub const CORPORATE_TAX_PAYABLE: &str = "2600";
+    /// Loans and trust receipts owed to banks, and their interest accrued and not paid (roles, `ROLE_ACCOUNTS`;
+    /// docs/FACILITIES.md).
+    pub const BORROWINGS: &str = "2610";
+    pub const ACCRUED_INTEREST: &str = "2620";
     pub const SHARE_CAPITAL: &str = "3000";
     pub const RETAINED_EARNINGS: &str = "3100";
     pub const OWNER_DRAWINGS: &str = "3200";
@@ -196,6 +203,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
 /// codes a role may take are its own, so adding a row never moves another role's account.
 pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::UNDEPOSITED_FUNDS, "Undeposited funds", AccountType::Asset),
+    (acct::MARGIN_DEPOSITS, "Margin deposits (restricted cash)", AccountType::Asset),
     (acct::VAT_SUSPENDED, "Input VAT suspended", AccountType::Asset),
     (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
     (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
@@ -203,6 +211,8 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::SCHEME_PAYABLE, "End-of-service scheme contributions payable", AccountType::Liability),
     (acct::LEAVE_PROVISION, "Leave salary provision", AccountType::Liability),
     (acct::TICKET_PROVISION, "Air ticket provision", AccountType::Liability),
+    (acct::BORROWINGS, "Bank borrowings", AccountType::Liability),
+    (acct::ACCRUED_INTEREST, "Accrued interest payable", AccountType::Liability),
     (acct::INTEREST_INCOME, "Interest income", AccountType::Income),
     (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
     (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
@@ -1563,6 +1573,15 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
         .collect()
 }
 
+/// The name of fixed asset `id` of the register (a manual one's id, or a capitalised purchase's): a file's link (B081).
+pub(crate) async fn asset_name(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    let custom = settings(st, ctx).await?.accounts;
+    let expenses: Vec<StoredExpense> =
+        expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| with_role_accounts(e, &custom)).collect();
+    let stored = load_assets(st, ctx).await?;
+    assets(&stored, &expenses).into_iter().find(|a| a.id == id).map(|a| a.name).ok_or_else(AppError::not_found)
+}
+
 /// Capital assets of the register sold, `(date, proceeds)` (the supplies-based recovery percentage leaves them out,
 /// `recovery.rs`).
 fn disposals(assets: &[Asset]) -> Vec<(Date, Decimal)> {
@@ -2039,6 +2058,8 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         cash_provision(&mut out, &role(acct::PENSION_PAYABLE), &role(acct::PENSION_EMPLOYER));
         // Savings-scheme contributions too: a gratuity cost when paid to the scheme out of 2320.
         cash_provision(&mut out, &role(acct::SCHEME_PAYABLE), acct::GRATUITY);
+        // Loan interest likewise: a cost when paid out of the accrued interest it is matched to (docs/FACILITIES.md).
+        cash_provision(&mut out, &role(acct::ACCRUED_INTEREST), &role(acct::INTEREST_EXPENSE));
     }
     out
 }

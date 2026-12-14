@@ -10,6 +10,7 @@
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { tone, type Batch } from '#lib/suppliers.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -170,6 +171,7 @@
 				{/each}
 			</ul>
 		</section>
+		<LinkedFiles {cid} kind="payment_batch" {id} />
 	{/if}
 </div>
 

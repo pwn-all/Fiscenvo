@@ -1,0 +1,191 @@
+<script lang="ts">
+	// Find and match (docs/BANK.md "Find and match"): every open document of the line's direction, searchable, several
+	// at once with their amounts; what they leave of the line can be written off to an account (bank charges, a
+	// discount), with no VAT effect.
+	import { onMount } from 'svelte';
+	import { get, post } from '#lib/api.ts';
+	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money } from '#lib/format.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
+	import type { BankAccount, BankSuggestion, BankTx, LedgerAccount } from '#lib/bank.ts';
+	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
+	import Amount from './Amount.svelte';
+
+	let {
+		cid,
+		tx,
+		account,
+		ledger,
+		onmatched,
+		oncancel
+	}: { cid: string; tx: BankTx; account: BankAccount; ledger: LedgerAccount[]; onmatched: (tx: BankTx) => void; oncancel: () => void } = $props();
+
+	const base = $derived(`/api/companies/${cid}/bank/transactions/${tx.id}`);
+	const incoming = $derived(Number(tx.amount) > 0);
+	const line = $derived(Math.abs(Number(tx.amount)).toFixed(2));
+	let q = $state('');
+	let kind = $state('');
+	let found = $state<BankSuggestion[] | null>(null);
+	let busy = $state(false);
+	/** Chosen documents by key, with the amount each takes. */
+	let chosen = $state<Record<string, { c: BankSuggestion; amount: string }>>({});
+	// What the documents leave goes to bank charges unless chosen otherwise: never VAT, a control account, income (4xxx)
+	// or a bank-module account (1001–1099, 2020–2049), as the server refuses them.
+	let writeOff = $state('7100');
+	const bankCode = (c: string) => (c >= '1001' && c <= '1099') || (c >= '2020' && c <= '2049');
+	const offAccounts = $derived(
+		ledger
+			.filter((a) => !bankCode(a.code) && !a.code.startsWith('4') && !['1100', '1160', '2000', '1300', '1310', '2100'].includes(a.code))
+			.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
+	);
+	const KINDS = $derived(incoming ? ['invoice', 'payment', 'expense', 'facility'] : ['expense', 'claim', 'batch', 'payment', 'facility']);
+	const key = (c: BankSuggestion) => `${c.kind}:${c.id}:${c.payment_id ?? ''}`;
+	const total = $derived(sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
+	// Signed as it moves the bank: less arrived (or more left) than the documents settle is negative.
+	const difference = $derived((Number(line) - Number(total)).toFixed(2));
+	const editable = (c: BankSuggestion) => c.kind === 'invoice' || c.kind === 'expense';
+	const isDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+	onMount(() => search());
+
+	async function search() {
+		const qs = new URLSearchParams();
+		if (q.trim()) qs.set('q', q.trim());
+		if (kind) qs.set('kind', kind);
+		try {
+			found = await get<BankSuggestion[]>(`${base}/candidates?${qs}`);
+		} catch (e) {
+			found = [];
+			toastError(e);
+		}
+	}
+
+	function toggle(c: BankSuggestion) {
+		const k = key(c);
+		if (chosen[k]) {
+			delete chosen[k];
+			return;
+		}
+		const left = Math.max(0, Number(line) - Number(total));
+		const amount = editable(c) && left > 0 ? Math.min(left, Number(c.amount)).toFixed(2) : c.amount;
+		chosen[k] = { c, amount };
+	}
+
+	async function submit(e: SubmitEvent) {
+		e.preventDefault();
+		const links = Object.values(chosen).map(({ c, amount }) => ({
+			kind: c.kind,
+			id: c.id,
+			payment_id: c.payment_id,
+			part: c.part,
+			amount: editable(c) ? decimalInput(amount) : undefined
+		}));
+		const off = Number(difference) !== 0;
+		busy = true;
+		try {
+			const r = await post<BankTx>(`${base}/match`, { links, difference: off ? { account: writeOff, amount: Math.abs(Number(difference)).toFixed(2) } : undefined });
+			onmatched(r);
+		} catch (err) {
+			// Say which allocation is wrong (`links: …`, `difference: …`) rather than only that something is.
+			const f = Object.values(fieldErrors(err));
+			if (f.length) toast(tc('v', f[0]), 'err');
+			else toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<form class="stack tight find" onsubmit={submit}>
+	<div class="row search">
+		<input type="search" class="grow" placeholder={t('tr.find_placeholder')} aria-label={t('tr.find_placeholder')} bind:value={q} onkeydown={(e) => e.key === 'Enter' && (e.preventDefault(), search())} />
+		<select aria-label={t('tr.find_kind')} bind:value={kind} onchange={search}>
+			<option value="">{t('tr.find_all')}</option>
+			{#each KINDS as k (k)}<option value={k}>{tc('tr.find_kinds', k)}</option>{/each}
+		</select>
+		<button type="button" class="btn" onclick={search}><Icon name="search" size={16} />{t('tr.find_go')}</button>
+	</div>
+	{#if !found}
+		<div class="skeleton" style="height: 120px"></div>
+	{:else if !found.length}
+		<p class="muted small">{t('tr.find_none')}</p>
+	{:else}
+		<ul class="list results">
+			{#each found as c (key(c))}
+				{@const on = !!chosen[key(c)]}
+				<li class="row">
+					<label class="check grow">
+						<input type="checkbox" checked={on} onchange={() => toggle(c)} />
+						<span class="stack tight">
+							<span class="strong">{c.label}</span>
+							<span class="small muted">
+								{c.kind === 'facility' ? tc('tr.part', c.part ?? '') : tc('tr.find_kinds', c.kind)} · {isDay(c.detail) ? date(c.detail) : c.detail}{#if c.reasons.includes('amount')}{' · '}{tc('bank.reason', 'amount')}{/if}
+							</span>
+						</span>
+					</label>
+					{#if on && editable(c)}
+						<input class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.amount')} bind:value={chosen[key(c)].amount} />
+					{:else}
+						<span class="num small"><Amount value={c.amount} currency={account.currency} /></span>
+					{/if}
+				</li>
+			{/each}
+		</ul>
+	{/if}
+	<div class="totals stack tight">
+		<span class="row between small"><span>{t('tr.find_line')}</span><Amount value={line} currency={account.currency} /></span>
+		<span class="row between small"><span>{t('tr.find_chosen')}</span><Amount value={total} currency={account.currency} /></span>
+		{#if Object.keys(chosen).length && Number(difference) !== 0}
+			<span class="row between small strong"><span>{t('tr.find_difference')}</span><Amount value={difference} currency={account.currency} /></span>
+			<Field id="bf-off" label={t('tr.write_off_to')} bind:value={writeOff} options={offAccounts} hint={t('tr.write_off_hint')} />
+		{/if}
+	</div>
+	<div class="row end">
+		<button type="button" class="btn ghost" onclick={oncancel}>{t('common.cancel')}</button>
+		<button type="submit" class="btn primary" disabled={busy || !Object.keys(chosen).length}>{t('tr.find_match', { n: Object.keys(chosen).length })}</button>
+	</div>
+</form>
+
+<style>
+	.find {
+		padding: var(--s2);
+		border-radius: var(--radius);
+		border: 1px solid var(--border);
+	}
+	.search {
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.search input {
+		flex: 1 1 220px;
+		width: auto;
+	}
+	.search select {
+		flex: 0 1 220px;
+		width: auto;
+	}
+	.results {
+		max-height: 320px;
+		overflow-y: auto;
+	}
+	.results li {
+		gap: 10px;
+		padding: 8px 0;
+		flex-wrap: nowrap;
+	}
+	.amt {
+		width: 120px;
+		text-align: end;
+	}
+	.totals {
+		padding-block-start: var(--s1);
+		border-block-start: 1px solid var(--border);
+	}
+	@media (max-width: 639px) {
+		.results li {
+			flex-wrap: wrap;
+		}
+	}
+</style>

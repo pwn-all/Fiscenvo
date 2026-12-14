@@ -646,13 +646,13 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         (s_net, s_count) = (s_net + i.aed, s_count + 1);
         let id = i.id.to_string();
         let number = text(if i.reference.is_empty() { &id } else { &i.reference }, 50);
-        listed.push(Listed { listing: "SUPP", number, line: 1, source: Some(i.id), invoice_line: None });
+        listed.push(Listed { listing: "SUPP", number, line: i.part as usize, source: Some(i.id), invoice_line: None });
         out += &row(vec![
             text(&i.counterparty, 100),
             String::new(),
             date(i.date),
             text(if i.reference.is_empty() { &id } else { &i.reference }, 50),
-            "1".into(),
+            i.part.to_string(),
             text(&i.description, 250),
             money(i.aed),
             money(Decimal::ZERO),

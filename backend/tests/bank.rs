@@ -1265,3 +1265,482 @@ async fn bank_matches_recorded_receipts_and_other_currencies() {
     let fcy: Vec<&Value> = gl["lines"].as_array().unwrap().iter().filter_map(|l| l.get("fcy")).collect();
     assert!(fcy.iter().any(|f| f["currency"] == "USD" && f["amount"] == "1000.00"), "{gl}");
 }
+
+/// An issued invoice of one service line at `price` (5% VAT) on `date`.
+async fn sale(b: &mut Browser, base: &str, customer: &Value, date: &str, price: &str) -> Value {
+    let body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": "AED", "payment_means": "30",
+                       "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] });
+    let d = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    b.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+}
+
+/// Imports `csv` (`Date;Description;Reference;Debit;Credit`) into account `acc`; the lines by reference.
+async fn statement(b: &mut Browser, base: &str, acc: &str, csv: &str) -> std::collections::HashMap<String, Value> {
+    let content = format!("Date;Description;Reference;Debit;Credit\n{csv}");
+    b.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({ "content": content }))).await;
+    lines_by_ref(&b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}&limit=500"), None).await)
+}
+
+/// B077: several documents for one line with what they leave written off (no VAT moves), a line split across accounts,
+/// money back on a supplier credit note suggested and settling it, the search over open documents; B079: a rule with
+/// conditions and a split, tried on past lines and applied.
+#[tokio::test]
+async fn bank_workspace_differences_splits_rules_and_refunds() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, customer, acc) = falcon(&app, "b077").await;
+    let bank = format!("{base}/bank");
+    let a = sale(&mut ceo, &base, &customer, "2026-12-01", "952.38").await;
+    let b = sale(&mut ceo, &base, &customer, "2026-12-01", "1904.76").await;
+    assert_eq!(
+        (a["totals"]["tax_inclusive"].as_str(), b["totals"]["tax_inclusive"].as_str()),
+        (Some("1000.00"), Some("2000.00"))
+    );
+    let credit = ceo
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": "2026-12-02", "supplier_name": "Gulf Office Supplies", "supplier_trn": "100222333444003",
+                         "document_number": "CN-77", "description": "Chairs returned", "category": "office", "currency": "AED",
+                         "net_amount": "200", "vat_amount": "10", "treatment": "standard", "credit_note": true, "due_date": "2026-12-31" })),
+        )
+        .await;
+    assert_eq!(credit["open_balance"], "210.00", "{credit}");
+    let lines = statement(
+        &mut ceo,
+        &base,
+        &acc,
+        "10/12/2026;TT OASIS RETAIL;W1;;2,985.00\n11/12/2026;LOAN INSTALMENT;W2;5,000.00;\n\
+         12/12/2026;REFUND GULF OFFICE CN77;W3;;210.00\n13/12/2026;DEWA BILL 1;W4;100.00;\n13/12/2026;DEWA BILL 2;W5;150.00;\n\
+         14/12/2026;CARD SETTLEMENT;W6;;1,000.00\n",
+    )
+    .await;
+    let id = |r: &str| lines[r]["id"].as_str().unwrap().to_string();
+    let vat_before = balance(&mut ceo, &base, "2026-12-31", "2100").await;
+
+    // 2,985 for invoices of 1,000 and 2,000: without a difference it does not add up; with 15 to bank charges, both are
+    // paid, the bank holds what arrived and the VAT stays.
+    let links = json!([{ "kind": "invoice", "id": a["id"], "amount": "1000" }, { "kind": "invoice", "id": b["id"], "amount": "2000" }]);
+    let m = format!("{bank}/transactions/{}/match", id("W1"));
+    let (status, err) = ceo.call("POST", &m, Some(json!({ "links": links }))).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    let (status, err) = ceo
+        .call("POST", &m, Some(json!({ "links": links, "difference": { "account": "7100", "amount": "14" } })))
+        .await;
+    assert_eq!((status, err["fields"]["difference"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("amount")));
+    let (status, err) = ceo
+        .call("POST", &m, Some(json!({ "links": links, "difference": { "account": "2100", "amount": "15" } })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["difference"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("account")),
+        "no VAT effect"
+    );
+    let (status, err) = ceo
+        .call("POST", &m, Some(json!({ "links": links, "difference": { "account": "4100", "amount": "15" } })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["difference"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("account")),
+        "income is consideration the return would not show"
+    );
+    let t =
+        ceo.ok("POST", &m, Some(json!({ "links": links, "difference": { "account": "7100", "amount": "15" } }))).await;
+    assert_eq!((t["status"].as_str(), t["difference"]["amount"].as_str()), (Some("matched"), Some("-15.00")));
+    for inv in [&a, &b] {
+        let i = ceo.ok("GET", &format!("{base}/invoices/{}", inv["id"].as_str().unwrap()), None).await;
+        assert_eq!(i["totals"]["due"], "0.00", "{i}");
+    }
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "7100").await, balance(&mut ceo, &base, "2026-12-31", "1010").await),
+        (dec("15.00"), dec("2985.00"))
+    );
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "2100").await, balance(&mut ceo, &base, "2026-12-31", "1100").await),
+        (vat_before, dec("0.00"))
+    );
+    // Undo takes back the payments and the write-off.
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("W1")), None).await;
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "7100").await, balance(&mut ceo, &base, "2026-12-31", "1100").await),
+        (dec("0"), dec("3000.00"))
+    );
+
+    // The search lists every open invoice for money in, by text.
+    let found = ceo.ok("GET", &format!("{bank}/transactions/{}/candidates?q=INV-00002", id("W1")), None).await;
+    assert_eq!(found.as_array().unwrap().iter().map(|c| c["id"].clone()).collect::<Vec<_>>(), [b["id"].clone()]);
+
+    // 5,000 split into 4,200 principal and 800 interest: two accounts, one entry.
+    let cat = format!("{bank}/transactions/{}/categorise", id("W2"));
+    let split =
+        |p: &str, i: &str| json!({ "lines": [{ "account": "2610", "amount": p }, { "account": "7150", "amount": i }] });
+    let (status, err) = ceo.call("POST", &cat, Some(split("4200", "799.99"))).await;
+    assert_eq!(
+        (status, err["fields"]["lines"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    let t = ceo.ok("POST", &cat, Some(split("4200", "800"))).await;
+    assert_eq!((t["status"].as_str(), t["splits"].as_array().map(Vec::len)), (Some("categorised"), Some(2)));
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "2610").await, balance(&mut ceo, &base, "2026-12-31", "7150").await),
+        (dec("4200.00"), dec("800.00"))
+    );
+
+    // Money back on the supplier's credit note: suggested, and accepting it settles the note.
+    let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", id("W3")), None).await;
+    assert_eq!((s[0]["kind"].as_str(), &s[0]["id"]), (Some("expense"), &credit["id"]), "{s}");
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{}/match", id("W3")),
+        Some(json!({ "links": [{ "kind": "expense", "id": credit["id"] }] })),
+    )
+    .await;
+    let note = ceo.ok("GET", &format!("{base}/expenses/{}", credit["id"].as_str().unwrap()), None).await;
+    assert_eq!(note["open_balance"], "0.00", "{note}");
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "2000").await, dec("0.00"), "the payable of the note is settled");
+
+    // B079: amount between 99 and 101 and DEWA in the text: the 100.00 line, not the 150.00 one. Tried first, then applied.
+    let rule = json!({ "direction": "out", "conditions": [{ "field": "amount", "op": "between", "value": "99", "to": "101" },
+                       { "field": "text", "op": "contains", "value": "dewa" }], "account": "6200", "auto": true });
+    let tried = ceo.ok("POST", &format!("{bank}/rules/test"), Some(rule.clone())).await;
+    assert_eq!(tried["matched"], 1, "{tried}");
+    // A settlement split: 2.5% fees, the rest the sales the provider collected; allocations must cover the line.
+    let (status, err) = ceo
+        .call("POST", &format!("{bank}/rules"), Some(json!({ "contains": "settlement", "splits": [{ "account": "1160", "percent": "60" }, { "account": "7100", "percent": "30" }] })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["splits"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("allocations_must_equal_amount"))
+    );
+    ceo.ok("POST", &format!("{bank}/rules"), Some(rule)).await;
+    let fees = json!({ "contains": "card settlement", "direction": "in", "priority": 10, "auto": true,
+                       "splits": [{ "account": "4100" }, { "account": "7100", "percent": "2.5" }] });
+    ceo.ok("POST", &format!("{bank}/rules"), Some(fees)).await;
+    ceo.ok("POST", &format!("{bank}/rules/apply"), None).await;
+    let now = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions?account_id={acc}"), None).await);
+    assert_eq!((now["W4"]["account"].as_str(), now["W5"]["status"].as_str()), (Some("6200"), Some("unmatched")));
+    let settled: Vec<&str> =
+        now["W6"]["splits"].as_array().unwrap().iter().map(|s| s["amount"].as_str().unwrap()).collect();
+    assert_eq!(settled, ["975.00", "25.00"], "{}", now["W6"]);
+    // The rules come back highest priority first.
+    let rules = ceo.ok("GET", &format!("{bank}/rules"), None).await;
+    assert_eq!(rules[0]["priority"], 10);
+}
+
+/// B080: a petty cash float (1001) with its keeper, topped up from the bank as one transfer, purchases paid from it
+/// (entered on it, and from the purchase form), a count posting the shortage to 7350, its balance from the books, its
+/// entries in the general ledger, and none in closed books.
+#[tokio::test]
+async fn bank_cash_floats_entries_and_counts() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, _customer, acc) = falcon(&app, "b080").await;
+    let bank = format!("{base}/bank");
+    let float = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/accounts"),
+            Some(json!({ "name": "Petty cash · Dubai office", "kind": "cash", "custodian": "Lina Haddad", "iban": "AE070331234567890123456", "opening_balance": "50" })),
+        )
+        .await;
+    assert_eq!(
+        (float["ledger_code"].as_str(), float["custodian"].as_str(), &float["iban"], float["opening_balance"].as_str()),
+        (Some("1001"), Some("Lina Haddad"), &Value::Null, Some("0")),
+        "{float}"
+    );
+    let fid = float["id"].as_str().unwrap().to_string();
+    let entries = format!("{bank}/accounts/{fid}/entries");
+    // Topped up from the bank: entered on the float, and the bank's statement shows it: one transfer.
+    let top = json!({ "date": "2026-12-01", "amount": "2000", "description": "Top-up", "transfer_account_id": acc });
+    let t = ceo.ok("POST", &entries, Some(top)).await;
+    assert_eq!(
+        (t["status"].as_str(), t["account"].as_str(), t["manual"].as_bool()),
+        (Some("categorised"), Some("1010"), Some(true))
+    );
+    let lines = statement(&mut ceo, &base, &acc, "01/12/2026;CASH WITHDRAWAL;C1;2,000.00;\n").await;
+    let c1 = lines["C1"]["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{bank}/transactions/{c1}/categorise"), Some(json!({ "account": "1001" }))).await;
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "1001").await, balance(&mut ceo, &base, "2026-12-31", "1010").await),
+        (dec("2000.00"), dec("-2000.00"))
+    );
+
+    // Three purchases out of it: two entered on the float (one with its 5% VAT), one from the purchase form.
+    let stationery = json!({ "date": "2026-12-02", "supplier_name": "Al Futtaim Stationery", "supplier_trn": "100333444555003",
+                             "description": "Stationery", "category": "office", "currency": "AED", "net_amount": "100",
+                             "vat_amount": "5", "treatment": "standard" });
+    let t = ceo
+        .ok(
+            "POST",
+            &entries,
+            Some(json!({ "date": "2026-12-02", "amount": "-105", "description": "Stationery", "expense": stationery })),
+        )
+        .await;
+    assert_eq!(t["status"], "matched");
+    ceo.ok(
+        "POST",
+        &entries,
+        Some(json!({ "date": "2026-12-03", "amount": "-50", "description": "Taxi", "account": "6400" })),
+    )
+    .await;
+    let (status, err) =
+        ceo.call("POST", &entries, Some(json!({ "date": "2026-12-03", "amount": "0", "description": "x" }))).await;
+    assert_eq!((status, err["fields"]["amount"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let wash = |code: &str| {
+        json!({ "date": "2026-12-04", "supplier_name": "Shine Car Wash", "description": "Van wash", "category": "vehicles",
+                "currency": "AED", "net_amount": "345", "vat_amount": "0", "treatment": "out_of_scope", "paid_account": code })
+    };
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses"), Some(wash("1002"))).await;
+    assert_eq!((status, err["fields"]["paid_account"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let e = ceo.ok("POST", &format!("{base}/expenses"), Some(wash("1001"))).await;
+    assert_eq!((e["paid_account"].as_str(), e["payment_method"].as_str()), (Some("1001"), Some("cash")), "{e}");
+    // The float holds what the books say: 2,000 less 105, 50 and 345.
+    let accounts = ceo.ok("GET", &format!("{bank}/accounts"), None).await;
+    let shown = accounts["accounts"].as_array().unwrap().iter().find(|a| a["id"] == fid.as_str()).unwrap().clone();
+    assert_eq!((shown["kind"].as_str(), shown["balance"].as_str()), (Some("cash"), Some("1500.00")), "{shown}");
+    // Not offered to bank lines: it never was on the bank.
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;SHINE CAR WASH;C2;345.00;\n").await;
+    let s =
+        ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", lines["C2"]["id"].as_str().unwrap()), None).await;
+    assert!(s.as_array().unwrap().iter().all(|c| c["id"] != e["id"]), "{s}");
+
+    // Counted 1,480 against 1,500 in the books: 20 short, to 7350.
+    let count = format!("{bank}/accounts/{fid}/count");
+    let c = ceo.ok("POST", &count, Some(json!({ "date": "2026-12-05", "counted": "1480" }))).await;
+    assert_eq!(
+        (c["book"].as_str(), c["difference"].as_str(), c["line"]["account"].as_str()),
+        (Some("1500.00"), Some("-20.00"), Some("7350"))
+    );
+    assert_eq!(
+        (balance(&mut ceo, &base, "2026-12-31", "7350").await, balance(&mut ceo, &base, "2026-12-31", "1001").await),
+        (dec("20.00"), dec("1480.00"))
+    );
+    let c = ceo.ok("POST", &count, Some(json!({ "date": "2026-12-05", "counted": "1480" }))).await;
+    assert_eq!((c["difference"].as_str(), &c["line"]), (Some("0.00"), &Value::Null), "counted again: nothing to post");
+    let (status, _) = ceo
+        .call("POST", &format!("{bank}/accounts/{acc}/count"), Some(json!({ "date": "2026-12-05", "counted": "1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "a bank account is not counted");
+    // The general ledger of the float lists each movement.
+    let gl = ceo
+        .ok("GET", &format!("{base}/ledger/reports/general-ledger?account=1001&from=2026-12-01&to=2026-12-31"), None)
+        .await;
+    assert_eq!(gl["lines"].as_array().map(Vec::len), Some(5), "{gl}");
+    // An entry nobody reconciled can be removed; one in closed books cannot be made.
+    let t = ceo
+        .ok("POST", &entries, Some(json!({ "date": "2026-12-06", "amount": "-10", "description": "To check" })))
+        .await;
+    assert_eq!(t["status"], "unmatched");
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/transactions/{c1}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a statement line is not removed by hand");
+    let (status, _) = ceo.call("DELETE", &format!("{bank}/transactions/{}", t["id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-12-06" }))).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &entries,
+            Some(json!({ "date": "2026-12-06", "amount": "-10", "description": "Late", "account": "6400" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}
+
+/// B078: as at a statement date, an uncleared cheque (in the books, not on the statement) and a bank fee (on the
+/// statement, not in the books) reconcile the ledger to the bank with no difference; signing off locks the lines it
+/// covers until an owner reopens it (audited); the statement comes as PDF and XLSX.
+#[tokio::test]
+async fn bank_reconciliation_statements_are_signed_off() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, _customer, acc) = falcon(&app, "b078").await;
+    let bank = format!("{base}/bank");
+    ceo.ok(
+        "PUT",
+        &format!("{bank}/accounts/{acc}"),
+        Some(json!({ "name": "Current", "iban": "AE070331234567890123456", "opening_balance": "10000", "opening_date": "2026-12-01" })),
+    )
+    .await;
+    let journal = json!({ "date": "2026-11-30", "memo": "Opening balance", "lines": [{ "account": "1010", "debit": "10000" }, { "account": "3000", "credit": "10000" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    // A cheque handed over on 3 December, not cleared yet.
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(json!({ "date": "2026-12-03", "supplier_name": "Al Noor Printing", "description": "Brochures", "category": "marketing",
+                     "currency": "AED", "net_amount": "500", "vat_amount": "0", "treatment": "out_of_scope", "payment_method": "cheque" })),
+    )
+    .await;
+    let lines = statement(&mut ceo, &base, &acc, "05/12/2026;ACCOUNT FEE;F1;25.00;\n").await;
+    let fee = lines["F1"]["id"].as_str().unwrap().to_string();
+    let preview =
+        |amount: &str| format!("{bank}/accounts/{acc}/reconciliation?date=2026-12-10&statement_balance={amount}");
+    let r = ceo.ok("GET", &preview("9975"), None).await;
+    assert_eq!((r["ledger_balance"].as_str(), r["difference"].as_str()), (Some("9500.00"), Some("0.00")), "{r}");
+    assert_eq!(
+        (r["outstanding"][0]["amount"].as_str(), r["unmatched"][0]["amount"].as_str()),
+        (Some("-500.00"), Some("-25.00"))
+    );
+    assert_eq!(ceo.ok("GET", &preview("9970"), None).await["difference"], "-5.00");
+    let save = format!("{bank}/accounts/{acc}/reconciliations");
+    let (status, err) =
+        ceo.call("POST", &save, Some(json!({ "date": "2026-12-10", "statement_balance": "9970" }))).await;
+    assert_eq!(
+        (status, err["fields"]["statement_balance"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("difference"))
+    );
+    let saved = ceo.ok("POST", &save, Some(json!({ "date": "2026-12-10", "statement_balance": "9975" }))).await;
+    assert_eq!((saved["status"].as_str(), saved["by"].as_str()), (Some("locked"), Some("Aisha")));
+    // It covers its own date, not the day after.
+    let entries = format!("{bank}/accounts/{acc}/entries");
+    let (status, err) = ceo
+        .call("POST", &entries, Some(json!({ "date": "2026-12-10", "amount": "-5", "description": "Late fee" })))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_locked")));
+    ceo.ok("POST", &entries, Some(json!({ "date": "2026-12-11", "amount": "-5", "description": "Next day's fee" })))
+        .await;
+    let (status, err) =
+        ceo.call("POST", &save, Some(json!({ "date": "2026-12-10", "statement_balance": "9975" }))).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_after_last")));
+    // The fee line it covers is locked: categorising (or ignoring) it needs the owner to reopen first.
+    let cat = format!("{bank}/transactions/{fee}/categorise");
+    let (status, err) = ceo.call("POST", &cat, Some(json!({ "account": "7100" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("reconciliation_locked")));
+    let (status, _) =
+        ceo.call("POST", &format!("{bank}/transactions/{fee}/ignore"), Some(json!({ "ignored": true }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for format in ["pdf", "xlsx"] {
+        let (status, _) = ceo
+            .call("GET", &format!("{bank}/reconciliations/{}?format={format}", saved["id"].as_str().unwrap()), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{format}");
+    }
+    let list = ceo.ok("GET", &format!("{bank}/reconciliations?account_id={acc}"), None).await;
+    assert_eq!((list[0]["outstanding"].as_u64(), list[0]["status"].as_str()), (Some(1), Some("locked")));
+    let reopen = format!("{bank}/reconciliations/{}/reopen", saved["id"].as_str().unwrap());
+    let r = ceo.ok("POST", &reopen, None).await;
+    assert_eq!((r["status"].as_str(), r["reopened_by"].as_str()), (Some("reopened"), Some("Aisha")));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'bank.reconciliation_reopened' AND company_id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    ceo.ok("POST", &cat, Some(json!({ "account": "7100" }))).await;
+    // With the fee in the books, the statement reconciles with only the cheque outstanding.
+    let r = ceo.ok("GET", &preview("9975"), None).await;
+    assert_eq!((r["difference"].as_str(), r["unmatched"].as_array().map(Vec::len)), (Some("0.00"), Some(0)));
+}
+
+/// B065: after the company's e-invoicing go-live, zero-rated income booked from a bank line needs an e-invoice:
+/// refused without a reason, booked and audited with one (a consumer), or the line becomes an issued, paid invoice.
+#[tokio::test]
+async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, customer, acc) = falcon(&app, "b065").await;
+    let bank = format!("{base}/bank");
+    let lines = statement(&mut ceo, &base, &acc, "30/06/2026;EXPORT SERVICES;Z0;;500.00\n10/12/2026;EXPORT SERVICES;Z1;;800.00\n11/12/2026;EXPORT SERVICES;Z2;;900.00\n12/12/2026;EXPORT SERVICES;Z3;;700.00\n01/07/2026;EXPORT SERVICES;Z4;;300.00\n").await;
+    let id = |r: &str| lines[r]["id"].as_str().unwrap().to_string();
+    let zero = json!({ "account": "4100", "vat": "zero" });
+    // Booked before the company's go-live was set: kept, and named by the return below.
+    ceo.ok("POST", &format!("{bank}/transactions/{}/categorise", id("Z3")), Some(zero.clone())).await;
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
+    // The day before the go-live: as before; the go-live day itself needs the e-invoice.
+    ceo.ok("POST", &format!("{bank}/transactions/{}/categorise", id("Z0")), Some(zero.clone())).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{bank}/transactions/{}/categorise", id("Z4")), Some(zero.clone())).await;
+    assert_eq!((status, err["fields"]["vat"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("needs_einvoice")));
+    let (status, err) =
+        ceo.call("POST", &format!("{bank}/transactions/{}/categorise", id("Z1")), Some(zero.clone())).await;
+    assert_eq!((status, err["fields"]["vat"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("needs_einvoice")));
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{}/categorise", id("Z1")),
+            Some(json!({ "account": "4100", "vat": "zero", "einvoice_reason": "nobody" })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["einvoice_reason"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    // Exempt income (deposit interest) needs none.
+    let t = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/categorise", id("Z1")),
+            Some(json!({ "account": "4100", "vat": "out_of_scope" })),
+        )
+        .await;
+    assert_eq!(t["status"], "categorised");
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z1")), None).await;
+    let t = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/categorise", id("Z1")),
+            Some(json!({ "account": "4100", "vat": "zero", "einvoice_reason": "consumer" })),
+        )
+        .await;
+    assert_eq!(t["einvoice_reason"], "consumer");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'bank.zero_rated_without_einvoice' AND company_id = $1",
+    )
+    .bind(uuid::Uuid::parse_str(base.rsplit('/').next().unwrap()).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // The VAT return names zero-rated income after the go-live that records no reason.
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let vat = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    let flagged = vat["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "bank_income_zero_rated")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(flagged["refs"], json!([id("Z3")]), "{}", vat["checks"]);
+    // Or the line becomes its invoice: issued, zero-rated, paid by the line, waiting for its e-invoice.
+    let r = ceo
+        .ok(
+            "POST",
+            &format!("{bank}/transactions/{}/invoice/issue", id("Z2")),
+            Some(json!({ "customer_id": customer["id"], "description": "Consulting for a client abroad" })),
+        )
+        .await;
+    assert_eq!(r["transaction"]["status"], "matched", "{r}");
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", r["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (inv["status"].as_str(), inv["totals"]["due"].as_str(), inv["totals"]["tax_inclusive"].as_str()),
+        (Some("issued"), Some("0.00"), Some("900.00"))
+    );
+    assert!(inv["einvoice_due"].is_string(), "queued for transmission: {inv}");
+}

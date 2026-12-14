@@ -256,6 +256,10 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["pos", ..] => one(Pos),
         ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
         ["time-entries" | "timer" | "timesheet", ..] => one(Projects),
+        // A reconciliation statement lists the ledger entries on the account's code, of whatever document (B078).
+        ["bank", "accounts", _, "reconciliation" | "reconciliations"] | ["bank", "reconciliations", ..] => {
+            Some(Scope::In(Bank, &[Accounting]))
+        }
         ["bank" | "bank-feeds", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         ["ledger" | "budgets", ..] => one(Accounting),
@@ -284,7 +288,7 @@ pub fn kind_area(kind: &str) -> Option<Area> {
         "purchasing_settings" | "payment_batch_settings" => Area::Purchases,
         "deal" | "note" | "task" | "contract" => Area::Crm,
         "file" | "folder" => Area::Files,
-        "bank_transactions" | "bank_rules" => Area::Bank,
+        "bank_transactions" | "bank_rules" | "bank_facilities" => Area::Bank,
         "fixed_assets" | "ledger_settings" => Area::Accounting,
         "ct_profiles" | "tax_settings" | "supplier_check_settings" => Area::Tax,
         "employees" => Area::Payroll,
@@ -601,6 +605,13 @@ mod tests {
         assert!(can(Role::Accountant, &no_stock, "list_sales_orders"));
         assert_eq!(route_scope(true, "sales-orders/x/deliver"), Some(Scope::In(Area::Sales, &[Area::Inventory])));
         assert_eq!(route_scope(true, "sales-orders/x/invoice"), Some(Scope::In(Area::Sales, &[])));
+        // A bank reconciliation statement shows ledger entries: the accounting area too (B078).
+        for tail in
+            ["bank/accounts/x/reconciliation", "bank/accounts/x/reconciliations", "bank/reconciliations/x/reopen"]
+        {
+            assert_eq!(route_scope(false, tail), Some(Scope::In(Area::Bank, &[Area::Accounting])), "{tail}");
+        }
+        assert_eq!(route_scope(true, "bank/accounts/x/entries"), Some(Scope::In(Area::Bank, &[])));
         let no_bank = limits_of(&[(Area::Bank, Level::None)]);
         assert!(
             !can(Role::Accountant, &no_bank, "list_payment_batches")

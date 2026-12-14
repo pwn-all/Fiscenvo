@@ -1016,3 +1016,74 @@ async fn links_follow_access_and_the_trash() {
     omar.ok("GET", &at("files/links"), None).await;
     assert_eq!(omar.ok("GET", &at(&format!("files/{png}")), None).await["versions"], 2);
 }
+
+/// B081: supporting documents on a journal, a bank line, a fixed asset, a purchase order, a pay run, a payment batch and
+/// a bank facility: linked like any record, listed on it, labelled; a member who cannot see payroll neither sees a pay
+/// run's link nor makes one.
+#[tokio::test]
+async fn evidence_links_to_entries_and_runs() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("evidence-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": false, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = |p: &str| format!("/api/companies/{cid}/{p}");
+    let journal = sid(&ceo
+        .ok("POST", &at("ledger/journals"), Some(json!({ "date": "2026-12-01", "memo": "Accrued audit fee", "lines": [{ "account": "6700", "debit": "5000" }, { "account": "2500", "credit": "5000" }] })))
+        .await);
+    let asset = sid(&ceo
+        .ok("POST", &at("ledger/fixed-assets"), Some(json!({ "name": "Delivery van", "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })))
+        .await);
+    let facility = sid(&ceo
+        .ok("POST", &at("bank/facilities"), Some(json!({ "kind": "line", "name": "Overdraft", "bank": "Mashreq", "amount": "100000", "start": "2026-01-01" })))
+        .await);
+    ceo.ok("PUT", &at("payroll/settings"), Some(json!({ "employer_id": "330894", "routing_code": "203526101" }))).await;
+    ceo.ok(
+        "POST",
+        &at("employees"),
+        Some(json!({ "name": "Ravi", "person_id": "104", "nationality": "IN", "designation": "Driver", "joining_date": "2025-01-01",
+                     "routing_code": "803320101", "iban": "AE070331234567890123456", "basic": "3000", "housing": "0", "transport": "0", "other_allowances": "0" })),
+    )
+    .await;
+    let pay_run = sid(&ceo.ok("POST", &at("payroll/runs"), Some(json!({ "month": "2026-11" }))).await);
+    let upload = |name: &str, kind: &str, id: &str| json!({ "filename": name, "file": data_url("image/png", PNG), "links": [{ "kind": kind, "id": id }] });
+    let f = ceo.ok("POST", &at("files"), Some(upload("audit-quote.png", "journal", &journal))).await;
+    assert_eq!(f["links"][0]["label"], "2026-12-01 · Accrued audit fee");
+    let listed = ceo.ok("GET", &at(&format!("files?link=journal:{journal}")), None).await;
+    assert_eq!(names(&listed), ["audit-quote.png"]);
+    for (name, kind, id, label) in [
+        ("van.png", "fixed_asset", &asset, "Delivery van"),
+        ("facility.png", "bank_facility", &facility, "Overdraft"),
+        ("wps.png", "payroll_run", &pay_run, "Payroll 2026-11"),
+    ] {
+        let f = ceo.ok("POST", &at("files"), Some(upload(name, kind, id))).await;
+        assert_eq!(f["links"][0]["label"], label, "{kind}");
+    }
+    let (status, err) = ceo.call("POST", &at("files"), Some(upload("x.png", "purchase_order", &journal))).await;
+    assert_eq!((status, err["fields"]["links.0"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_found")));
+    // An accountant reaches no payroll: the pay run's file shows without its link, and no new link to a run is made.
+    let email = format!("acc-evidence-{run}@falcon.ae");
+    let invite = ceo.ok("POST", &at("invitations"), Some(json!({ "email": email, "role": "accountant" }))).await;
+    let mut omar = Browser::new(&app);
+    omar.register("Omar", &email, PW).await;
+    omar.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let wps = ceo.ok("GET", &at(&format!("files?link=payroll_run:{pay_run}")), None).await;
+    let wps_id = wps[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(omar.ok("GET", &at(&format!("files/{wps_id}")), None).await["links"], json!([]));
+    let (status, _) = omar.call("POST", &at("files"), Some(upload("y.png", "payroll_run", &pay_run))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(names(&omar.ok("GET", &at(&format!("files?link=journal:{journal}")), None).await), ["audit-quote.png"]);
+}

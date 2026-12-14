@@ -38,6 +38,8 @@ Each module documents its own endpoints and behaviour:
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
 | Employee expense claims (`/claims`, receipts, approval, reimbursement by bank match or payroll) | [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#api) |
+| Bank reconciliation: find and match with a difference written off, split lines, rules with conditions, priority and splits (`/rules/test`), cash floats with entries by hand and counts, reconciliation statements signed off and reopened, zero-rated income after the e-invoicing go-live | [BANK.md](BANK.md#api) (`/bank/transactions/:id/candidates`, `/bank/transactions/:id/invoice/issue`, `/bank/accounts/:id/entries`, `/bank/accounts/:id/count`, `/bank/accounts/:id/reconciliation`, `/bank/accounts/:id/reconciliations`, `/bank/reconciliations[/:id[/reopen]]`) |
+| Bank facilities: loans with schedules and interest accrued, letters of credit and trust receipts, guarantees issued and received, credit lines, the commitments report | [FACILITIES.md](FACILITIES.md#api) (`/bank/facilities`, `/bank/facilities/:id`, `/bank/facilities/:id/events`, `/bank/facilities/:id/events/last`, `/bank/facilities/report`) |
 | Marketplace settlements: noon, Amazon.ae and other settlement reports booked as summary sales, fees and payouts | [MARKETPLACES.md](MARKETPLACES.md#api) (`GET /marketplaces`, `POST /marketplaces/preview`, `POST /marketplaces/import`; the import needs the `full` scope; payouts match bank lines with `{ links: [{ kind: "payout", id }] }`) |
 | Passkeys and email verification | [PASSKEYS.md](PASSKEYS.md) |
 | API tokens, OAuth 2.1, MCP | [INTEGRATIONS.md](INTEGRATIONS.md) |
@@ -1613,7 +1615,7 @@ reach the kind's area (an employee's history needs payroll: owners and admins).
 `kind` is `expenses`, `invoices` (drafts, and payments, applied credit and e-invoice status of issued
 documents), `customers`, `items`, `bank_transactions` (categorisation, matching, ignore, undo),
 `fixed_assets`, `suppliers` (profiles, bank details included), `supplier_checks`, `employees` (pay, bank details and WPS person ID, also as People changes them),
-`bank_rules` (made and deleted), `recurring`, `purchase_orders` (edits of drafts), or a company-wide one with `id` =
+`bank_rules` (made, edited and deleted), `bank_facilities` (made, edited, events, deleted), `recurring`, `purchase_orders` (edits of drafts), or a company-wide one with `id` =
 company id: `companies` (profile), `tax_settings`, `ct_profiles`, `ledger_settings`, `purchasing_settings` (purchase
 approvals), `payment_batch_settings` (supplier payment approvals and the CSV layout), `supplier_check_settings` (the
 supplier verification policy). Creating a record is not an amendment (the audit log records it), except a bank rule,

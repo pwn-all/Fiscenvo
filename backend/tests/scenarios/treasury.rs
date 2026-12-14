@@ -1,0 +1,165 @@
+//! Scenario: a trading company's treasury month, November 2026, monthly VAT. A customer's transfer short by the bank's
+//! fee (B077, the difference to bank charges), a petty cash float topped up from the bank and spent, with a cash count
+//! (B080), a term loan drawn and its first instalment split by the facility (B082), money back on a supplier's credit
+//! note, and the month's bank reconciliation signed off (B078). After each phase both trial balances
+//! balance, 1100 and 2000 equal their documents, the VAT return equals the ledger and the FAF, and at the end the bank
+//! equals its statement.
+
+use serde_json::json;
+
+use crate::support::*;
+
+#[tokio::test]
+async fn treasury_month_reconciles_to_the_books() {
+    let Some(mut co) =
+        Co::start("Omar Haddad", profile("Falcon Trading LLC", "فالكون للتجارة ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    u.put(
+        &p("tax-settings"),
+        json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    let bank = id(&u
+        .post(
+            &p("bank/accounts"),
+            json!({ "name": "ENBD Current", "opening_balance": "50000", "opening_date": "2026-11-01" }),
+        )
+        .await);
+    u.post(
+        &p("ledger/journals"),
+        json!({ "date": "2026-10-31", "memo": "Opening balance", "lines": [{ "account": "1010", "debit": "50000" }, { "account": "3000", "credit": "50000" }] }),
+    )
+    .await;
+    let customer = id(&u
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                    "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }),
+        )
+        .await);
+    let sale = async |u: &mut User, price: &str| {
+        let d = u
+            .post(
+                &p("invoices"),
+                json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-03", "currency": "AED", "payment_means": "30",
+                        "transaction_flags": "00000000", "lines": [{ "description": "Spare parts", "item_type": "S", "quantity": "1",
+                        "unit_code": "C62", "unit_price": price, "tax_category": "S" }] }),
+            )
+            .await;
+        u.post(&p(&format!("invoices/{}/issue", id(&d))), json!({})).await
+    };
+    let a = sale(u, "952.38").await;
+    let b = sale(u, "1904.76").await;
+    let csv = "Date;Description;Reference;Debit;Credit\n\
+               05/11/2026;TT OASIS RETAIL;R1;;2,985.00\n\
+               06/11/2026;CASH WITHDRAWAL PETTY;R2;2,000.00;\n\
+               08/11/2026;LOAN DISBURSEMENT TL-9;R3;;60,000.00\n\
+               10/11/2026;REFUND GULF SUPPLIES CN-12;R4;;315.00\n\
+               25/11/2026;ACCOUNT FEE;R5;26.25;\n";
+    u.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": csv })).await;
+    let lines = u.get(&p(&format!("bank/transactions?account_id={bank}"))).await;
+    let line = |r: &str| {
+        lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == r).map(id).unwrap_or_else(|| panic!("{r}"))
+    };
+
+    // --- 1. A customer's transfer 15 short: both invoices paid, the fee to 7100, VAT unchanged ----------------------
+    let links = json!([{ "kind": "invoice", "id": a["id"], "amount": "1000" }, { "kind": "invoice", "id": b["id"], "amount": "2000" }]);
+    u.post(
+        &p(&format!("bank/transactions/{}/match", line("R1"))),
+        json!({ "links": links, "difference": { "account": "7100", "amount": "15" } }),
+    )
+    .await;
+    let t = check_books(u, &base, "2026-11-30", "transfer short", Expect::default()).await;
+    assert_eq!((t.get("1100"), t.get("7100")), (dec("0"), dec("15.00")));
+
+    // --- 2. Petty cash: topped up from the bank, spent, counted ------------------------------------------------------
+    let float =
+        id(&u.post(&p("bank/accounts"), json!({ "name": "Petty cash", "kind": "cash", "custodian": "Lina" })).await);
+    let entries = p(&format!("bank/accounts/{float}/entries"));
+    u.post(
+        &entries,
+        json!({ "date": "2026-11-06", "amount": "2000", "description": "Top-up", "transfer_account_id": bank }),
+    )
+    .await;
+    u.post(&p(&format!("bank/transactions/{}/categorise", line("R2"))), json!({ "account": "1001" })).await;
+    let stationery = json!({ "date": "2026-11-07", "supplier_name": "Al Futtaim Stationery", "supplier_trn": "100333444555003",
+                             "document_number": "AF-71", "description": "Stationery", "category": "office", "currency": "AED",
+                             "net_amount": "200", "vat_amount": "10", "treatment": "standard" });
+    u.post(
+        &entries,
+        json!({ "date": "2026-11-07", "amount": "-210", "description": "Stationery", "expense": stationery }),
+    )
+    .await;
+    u.post(
+        &p("expenses"),
+        json!({ "date": "2026-11-12", "supplier_name": "Shine Car Wash", "description": "Van wash", "category": "vehicles",
+                "currency": "AED", "net_amount": "90", "vat_amount": "0", "treatment": "out_of_scope", "paid_account": "1001" }),
+    )
+    .await;
+    let c =
+        u.post(&p(&format!("bank/accounts/{float}/count")), json!({ "date": "2026-11-15", "counted": "1690" })).await;
+    assert_eq!(d(&c["difference"]), dec("-10.00"), "2,000 less 210 and 90 is 1,700: 10 short");
+    let t = check_books(u, &base, "2026-11-30", "petty cash", Expect::default()).await;
+    assert_eq!(
+        (t.get("1001"), t.get("7350"), t.get("1010") - dec("50000")),
+        (dec("1690.00"), dec("10.00"), dec("985.00"))
+    );
+
+    // --- 3. A 60,000 term loan drawn on 8 November, its first instalment split by the facility ------------------------
+    let loan = u
+        .post(
+            &p("bank/facilities"),
+            json!({ "kind": "loan", "name": "Working capital loan", "bank": "Emirates NBD", "reference": "TL-9", "account_id": bank,
+                    "amount": "60000", "start": "2026-11-08", "expiry": "2027-11-08",
+                    "loan": { "rate": "6", "method": "annuity", "every": 1, "day_count": "30/360" } }),
+        )
+        .await;
+    let drawdown = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "drawdown" }] });
+    u.post(&p(&format!("bank/transactions/{}/match", line("R3"))), drawdown).await;
+    let first = &loan["schedule"][0];
+    let instalment = d(&first["principal"]) + d(&first["interest"]);
+    let csv = format!("Date;Description;Reference;Debit;Credit\n08/12/2026;LOAN INSTALMENT TL-9;R6;{instalment};\n");
+    u.post(&p(&format!("bank/accounts/{bank}/import")), json!({ "content": csv })).await;
+    let all = u.get(&p(&format!("bank/transactions?account_id={bank}&limit=50"))).await;
+    let r6 = all["items"].as_array().unwrap().iter().find(|t| t["reference"] == "R6").map(id).unwrap();
+    let paid = json!({ "links": [{ "kind": "facility", "id": loan["id"], "part": "instalment" }] });
+    u.post(&p(&format!("bank/transactions/{r6}/match")), paid).await;
+    let t = check_books(u, &base, "2026-12-08", "loan", Expect::default()).await;
+    assert_eq!(t.get("2610"), -(dec("60000") - d(&first["principal"])), "the principal repaid");
+    assert_eq!(t.get("2620"), dec("0.00"), "the first instalment's interest accrued and paid");
+    assert_eq!(t.get("7150"), d(&first["interest"]));
+
+    // --- 4. Money back on a supplier's credit note settles it ---------------------------------------------------------
+    let note = u
+        .post(
+            &p("expenses"),
+            json!({ "date": "2026-11-09", "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100222333444003", "document_number": "CN-12",
+                    "description": "Returned shelves", "category": "office", "currency": "AED", "net_amount": "300", "vat_amount": "15",
+                    "treatment": "standard", "credit_note": true, "due_date": "2026-11-30" }),
+        )
+        .await;
+    let back = json!({ "links": [{ "kind": "expense", "id": note["id"] }] });
+    u.post(&p(&format!("bank/transactions/{}/match", line("R4"))), back).await;
+    check_books(u, &base, "2026-11-30", "credit note refunded", Expect::default()).await;
+
+    // --- 5. The month: VAT return = ledger = FAF; the bank reconciled and signed off -----------------------------------
+    check_vat(u, &base, "2026-11-01", "2026-11-30", "November").await;
+    u.post(&p(&format!("bank/transactions/{}/categorise", line("R5"))), json!({ "account": "7100" })).await;
+    // The statement: 50,000 + 2,985 − 2,000 + 60,000 + 315 − 26.25.
+    let statement = dec("111273.75");
+    let r =
+        u.get(&p(&format!("bank/accounts/{bank}/reconciliation?date=2026-11-30&statement_balance={statement}"))).await;
+    assert_eq!(d(&r["difference"]), dec("0"), "{r}");
+    u.post(
+        &p(&format!("bank/accounts/{bank}/reconciliations")),
+        json!({ "date": "2026-11-30", "statement_balance": statement }),
+    )
+    .await;
+    let t = tb(u, &base, "2026-11-30").await;
+    assert_eq!(t.get("1010"), statement, "the bank's code equals its statement");
+}
