@@ -414,8 +414,9 @@ async fn self_billed_credit(ceo: &mut Browser, base: &str, invoice: &str, day: &
 #[tokio::test]
 async fn self_billed_credit_notes_reverse_the_purchase() {
     let Some((app, mut ceo, base)) = company("selfcredit").await else { return };
-    // Dates around today: a bill is open only while its payment date is still ahead.
-    let today = time::OffsetDateTime::now_utc().date();
+    // Dates around today: a bill is open only while its payment date is still ahead. The server's today (UAE time):
+    // a credit note is applied on it, and from 20:00 UTC it is already tomorrow's date.
+    let today = fiscenvo::invoices::today();
     let (day, later) = (today.to_string(), (today + time::Duration::days(30)).to_string());
     let quarter = today
         .replace_day(1)
@@ -624,7 +625,8 @@ async fn deemed_supplies_owe_only_their_vat() {
     let mut cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
     assert_eq!((cn["transaction_flags"].as_str(), cn["payment_means"].as_str()), (Some("01000000"), Some("1")));
     let cn_url = format!("{base}/invoices/{}", cn["id"].as_str().unwrap());
-    cn["transaction_flags"] = json!("00000000");
+    // Dated in January: a draft is dated today, which the January books below miss once today is later.
+    (cn["transaction_flags"], cn["issue_date"]) = (json!("00000000"), json!("2027-01-27"));
     ceo.ok("PUT", &cn_url, Some(cn)).await;
     let cn = ceo.ok("POST", &format!("{cn_url}/issue"), None).await;
     assert_eq!((cn["deemed"].as_bool(), num(&cn["totals"]["due"])), (Some(true), dec("0")));
@@ -1098,8 +1100,9 @@ async fn an_e_invoice_is_dated_the_day_it_is_issued() {
     let Some((_app, mut ceo, base)) = company("issuedate").await else { return };
     let buyer = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
     // From the company's mandatory go-live (1 July 2027 for this one), an e-invoice is dated the day it is issued
-    // (IBT-002): a draft dated another day is refused.
-    let id = draft(&mut ceo, &base, invoice(&buyer, "2027-07-12", "00000000", work("100"))).await;
+    // (IBT-002): a draft dated another day is refused (after the go-live and never today).
+    let later = (fiscenvo::invoices::today() + time::Duration::days(1)).max(time::macros::date!(2027 - 07 - 12));
+    let id = draft(&mut ceo, &base, invoice(&buyer, &later.to_string(), "00000000", work("100"))).await;
     assert_eq!(refused(&mut ceo, &base, &id).await["issue_date"], "must_be_today");
     // With its reason (issued on paper while the system was down) it keeps its date, without an issue time of that day.
     let mut d = ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await;
@@ -1108,7 +1111,7 @@ async fn an_e_invoice_is_dated_the_day_it_is_issued() {
     let issued = ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
     assert!(issued["einvoice_due"].is_string(), "an e-invoice: {issued}");
     let xml = xml_of(&mut ceo, &base, &id).await;
-    assert!(xml.contains("<cbc:IssueDate>2027-07-12</cbc:IssueDate>") && !xml.contains("IssueTime"), "{xml}");
+    assert!(xml.contains(&format!("<cbc:IssueDate>{later}</cbc:IssueDate>")) && !xml.contains("IssueTime"), "{xml}");
     // Before the go-live (and for a voluntary adopter until then) the date is as given; a consumer's simplified tax
     // invoice is no e-invoice at all.
     let early = draft(&mut ceo, &base, invoice(&buyer, "2027-06-30", "00000000", work("100"))).await;

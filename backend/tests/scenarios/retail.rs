@@ -139,14 +139,16 @@ async fn a_dubai_shop_sells_at_the_till() {
         json!({ "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true }),
     );
     let cigs = acc.post(&co.p("items"), cigs).await["id"].as_str().unwrap().to_string();
-    // The import bill (Oman, reverse charge), unpaid: the receipts it brings in are billed by it.
+    // The import bill (Oman, reverse charge), unpaid: the receipts it brings in are billed by it. Due years ahead of
+    // today (a payment date already passed would make it a purchase paid then).
+    let due = (today() + time::Duration::days(1500)).to_string();
     let bill = acc
         .post(
             &co.p("expenses"),
             json!({ "date": "2026-10-02", "supplier_name": "Gulf Beverages LLC", "supplier_country": "OM",
                     "document_number": "GB-4471", "description": "48 Volt Energy, 20 Falcon Gold", "category": "cost_of_sales",
                     "currency": "AED", "net_amount": "312", "vat_amount": "15.60", "treatment": "import_goods",
-                    "customs": "reverse_charge", "permit_no": "IMP-2026-118", "paid_at": "2030-12-31" }),
+                    "customs": "reverse_charge", "permit_no": "IMP-2026-118", "paid_at": due }),
         )
         .await["id"]
         .as_str()

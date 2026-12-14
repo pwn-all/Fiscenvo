@@ -112,9 +112,10 @@ async fn expenses_filings_email_and_ai() {
         )
         .await;
     let line = |price: &str, cat: &str| json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": cat });
+    // Dated in the last ended period: from the company's e-invoicing go-live (2027) an earlier date needs its reason.
     for (lines, day) in [(vec![line("10000", "S"), line("2000", "Z")], 5), (vec![line("4000", "S")], 20)] {
         let inv = ceo
-            .ok("POST", &format!("{base}/invoices"), Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": d(day), "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": lines })))
+            .ok("POST", &format!("{base}/invoices"), Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": d(day), "issue_date_reason": "Entered after the period for this scenario", "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": lines })))
             .await;
         ceo.ok("POST", &format!("{base}/invoices/{}/issue", inv["id"].as_str().unwrap()), None).await;
     }

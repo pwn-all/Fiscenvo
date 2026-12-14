@@ -984,17 +984,19 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "date": "2026-10-01", "cheque_date": "2026-12-31", "security": true })
     );
     ids.insert("cheques/".into(), id_of(&cheque));
-    // A bill to pay from the supplier profile with an IBAN.
+    // A bill to pay from the supplier profile with an IBAN: due ahead of today (a payment date already passed is a
+    // purchase paid then) and paid in a batch executed from today on.
+    let ahead = |days| (fiscenvo::invoices::today() + time::Duration::days(days)).to_string();
     let bill = post!(
         "expenses",
         json!({ "date": "2026-11-21", "supplier_name": format!("{m} Gulf Paper"), "supplier_trn": "100222333444003",
                 "document_number": "GP-1", "description": format!("{m} paper"), "category": "office", "currency": "AED",
-                "net_amount": "200", "vat_amount": "10", "treatment": "standard", "paid_at": "2026-12-28",
+                "net_amount": "200", "vat_amount": "10", "treatment": "standard", "paid_at": ahead(14),
                 "payment_method": "bank_transfer" })
     );
     let batch = post!(
         "payment-batches",
-        json!({ "account_id": acc, "expense_ids": [id_of(&bill)], "execution_date": "2026-12-20" })
+        json!({ "account_id": acc, "expense_ids": [id_of(&bill)], "execution_date": ahead(6) })
     );
     ids.insert("payment-batches/".into(), id_of(&batch));
 

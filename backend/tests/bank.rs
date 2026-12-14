@@ -396,7 +396,7 @@ async fn bank_match_is_exact_and_once() {
             &format!("{base}/expenses"),
             Some(json!({ "date": "2026-11-25", "supplier_name": "Desert Ink", "document_number": "DI-9", "description": "Ink",
                          "category": "office", "currency": "AED", "net_amount": "95.24", "vat_amount": "4.76", "treatment": "standard",
-                         "paid_at": "2026-12-20", "payment_method": "bank_transfer" })),
+                         "paid_at": ahead(6), "payment_method": "bank_transfer" })),
         )
         .await;
     // An open bill brought over at a cut-over (docs/MIGRATION.md): the bank match is its payment.
@@ -1023,6 +1023,12 @@ async fn balance(b: &mut Browser, base: &str, as_of: &str, code: &str) -> rust_d
     tb["rows"].as_array().unwrap().iter().filter(|r| r["code"] == code).map(|r| d(&r["debit"]) - d(&r["credit"])).sum()
 }
 
+/// `days` after today (UAE time): a purchase saved with a payment date ahead is a bill due then, with one already
+/// passed a purchase paid that day.
+fn ahead(days: i64) -> String {
+    (fiscenvo::invoices::today() + time::Duration::days(days)).to_string()
+}
+
 fn dec(s: &str) -> rust_decimal::Decimal {
     s.parse().unwrap()
 }
@@ -1088,7 +1094,7 @@ async fn bank_writes_finish_when_the_client_disconnects() {
     let doc = |number: &str, credit: bool| {
         json!({ "date": "2026-12-01", "supplier_name": "Omicron Ltd", "document_number": number,
         "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
-        "treatment": "standard", "credit_note": credit, "paid_at": "2026-12-30", "payment_method": "bank_transfer" })
+        "treatment": "standard", "credit_note": credit, "paid_at": ahead(16), "payment_method": "bank_transfer" })
     };
     let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(doc("OM-1", false))).await;
     ceo.ok("POST", &format!("{base}/expenses"), Some(doc("OM-C1", true))).await;

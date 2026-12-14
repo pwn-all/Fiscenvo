@@ -308,11 +308,20 @@ pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError>
 
 /// `work` holding the lease on `key`, released once it ends whatever it returns: `None` when another holds the lease.
 /// A lease only dropped is released in the background, so a request right after could still find it held.
-pub async fn with_lease<T>(db: &PgPool, key: &str, work: impl std::future::Future<Output = T>) -> AppResult<Option<T>> {
-    let Some(lease) = try_lock(db, key).await? else { return Ok(None) };
-    let out = work.await;
-    lease.release().await;
-    Ok(Some(out))
+/// `work` waits on the heap: an async fn keeps its argument and a moved copy while awaiting it, so taken inline every
+/// wrapped future doubled (nested leases four times), and with it each unoptimised caller's stack frame.
+pub fn with_lease<T>(
+    db: &PgPool,
+    key: &str,
+    work: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = AppResult<Option<T>>> {
+    let work = Box::pin(work);
+    async move {
+        let Some(lease) = try_lock(db, key).await? else { return Ok(None) };
+        let out = work.await;
+        lease.release().await;
+        Ok(Some(out))
+    }
 }
 
 pub struct Lease {

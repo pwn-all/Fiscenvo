@@ -425,7 +425,8 @@ async fn exports_need_evidence_within_90_days() {
     owner.ok("PUT", &ev, Some(full.clone())).await;
     assert_eq!(refs(&owner.ok("GET", &q4, None).await, "export_evidence_missing"), vec![second.clone()]);
     // An extension the FTA allowed moves the deadline past today's evaluation.
-    let extended = json!({ "kind": "indirect", "extension_until": "2027-01-31" });
+    let until = (fiscenvo::invoices::today() + time::Duration::days(60)).to_string(); // the register reads it at today
+    let extended = json!({ "kind": "indirect", "extension_until": until });
     owner.ok("PUT", &format!("{base}/invoices/{second}/export-evidence"), Some(extended)).await;
     assert!(check(&owner.ok("GET", &q4, None).await, "export_evidence_missing").is_none());
     // Every document, but the goods left after their 90 days (by 1 October): taxed all the same (30(1)(a), (9)).
