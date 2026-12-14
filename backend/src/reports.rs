@@ -1279,7 +1279,7 @@ async fn remove(
 
 /// The builder's live preview of an unsaved definition.
 async fn preview(State(st): State<AppState>, ctx: CompanyCtx, Input(mut def): Input<Def>) -> AppResult<Json<Output>> {
-    ctx.require(Role::Accountant)?;
+    ctx.require(Role::Viewer)?;
     normalize(&mut def);
     Ok(Json(execute(&st, &ctx, &def, PREVIEW_ROWS).await?))
 }

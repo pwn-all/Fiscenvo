@@ -1897,7 +1897,10 @@ fn recurring_summary(r: &RecurringRow, customer: &str, runs: u32) -> Value {
             } else {
                 r.data.template.exchange_rate.unwrap_or(Decimal::ONE)
             };
-            (calc::compute_doc(&r.data.template.lines, &r.data.template.adjustments, &[], fx).tax_inclusive, r.data.template.currency.clone())
+            (
+                calc::compute_doc(&r.data.template.lines, &r.data.template.adjustments, &[], fx).tax_inclusive,
+                r.data.template.currency.clone(),
+            )
         }
     };
     json!({

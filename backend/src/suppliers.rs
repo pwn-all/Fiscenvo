@@ -508,6 +508,7 @@ async fn create(
         .await?;
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.created", json!({ "supplier_id": id, "bank_details": data.iban.is_some() })).await;
+        crate::sanctions::screen(&st, &ctx, "supplier", id, &data.name, None).await?;
         crate::rules::emit(&st, ctx.id, "supplier", id, "created", &[], &[]).await;
         Ok((StatusCode::CREATED, Json(Profile { id, data, created_at, updated_at }.to_json())).into_response())
     }
@@ -570,6 +571,7 @@ async fn update(
     .await;
     lease.release().await;
     let (fields, p) = done?;
+    crate::sanctions::screen(&st, &ctx, "supplier", id, &p.data.name, None).await?;
     crate::rules::emit(&st, ctx.id, "supplier", id, "updated", &fields, &[]).await;
     Ok(Json(p.to_json()))
 }

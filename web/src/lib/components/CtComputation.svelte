@@ -130,9 +130,12 @@
 		</dl>
 		{#if ct.entity !== 'natural_person'}
 			<label class="check">
-				<input type="checkbox" checked={inputs.loss_continuity ?? true} disabled={!editable} onchange={(e) => ((inputs.loss_continuity = e.currentTarget.checked), onchange())} />
+				<input type="checkbox" checked={inputs.loss_continuity ?? ct.loss_continuity?.holds ?? true} disabled={!editable} onchange={(e) => ((inputs.loss_continuity = e.currentTarget.checked), onchange())} />
 				<span>{t('ct.continuity')}</span>
 			</label>
+			{#if inputs.loss_continuity == null && ct.loss_continuity?.register}
+				<p class="small muted">{t(ct.loss_continuity.holds ? 'reg.ct_kept' : 'reg.ct_changed')}</p>
+			{/if}
 		{/if}
 
 		<h3>{t('ct.sbr')}</h3>

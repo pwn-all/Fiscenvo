@@ -345,6 +345,18 @@ async fn put_tax_group(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let mut g = load_group(&st, &auth, id).await?;
+    let loaded = members(&st, &auth, &g.companies).await?;
+    if let Some(parent) = loaded.iter().find(|m| m.id == tg.parent) {
+        let pname = parent.ctx.profile(&st.db).await?.legal_name;
+        for m in &loaded {
+            if m.id == tg.parent || tg.ownership.contains_key(&m.id) {
+                continue;
+            }
+            if let Some(pct) = crate::registers::held_by_name(&st, &m.ctx, &pname).await? {
+                tg.ownership.insert(m.id, pct);
+            }
+        }
+    }
     let mut e = Errors::default();
     validate(&st, &auth, &g.companies, &mut tg, &mut e).await;
     e.finish()?;

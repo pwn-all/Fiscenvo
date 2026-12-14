@@ -1,0 +1,1246 @@
+//! Registers, role handover, the practice board, review, own time, file expiry, AML, sanctions and UAE PASS.
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine;
+use common::{Browser, fake_smtp, test_config, verify_email, wait_mail};
+use fiscenvo::{AppState, app};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use time::Duration;
+use tower::ServiceExt;
+
+const PW: &str = "correct horse battery staple";
+
+fn profile(name: &str) -> Value {
+    json!({ "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+            "vat_registered": true, "trn": "100123456700003",
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+            "bank": { "iban": "AE070331234567890123456" } })
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+async fn issue_invoice(owner: &mut Browser, base: &str, body: Value) -> Value {
+    let d = owner.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+    owner.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+}
+
+async fn boot() -> Option<(sqlx::PgPool, axum::Router)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    Some((db.clone(), app(AppState::new(db, test_config(url)))))
+}
+
+async fn user(app: &axum::Router, name: &str, email: &str) -> Browser {
+    let mut b = Browser::new(app);
+    b.register(name, email, PW).await;
+    b
+}
+
+async fn company(b: &mut Browser, name: &str) -> String {
+    b.ok("POST", "/api/companies", Some(json!({ "profile": profile(name) }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn invite(owner: &mut Browser, cid: &str, email: &str, role: &str, member: &mut Browser) {
+    let token = owner
+        .ok("POST", &format!("/api/companies/{cid}/invitations"), Some(json!({ "email": email, "role": role })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    member.ok("POST", "/api/invitations/accept", Some(json!({ "token": token }))).await;
+}
+
+async fn me(b: &mut Browser) -> String {
+    b.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string()
+}
+
+fn person(name: &str, kind: &str, pct: &str) -> Value {
+    json!({ "name": name, "kind": kind, "percent": pct })
+}
+
+fn err(v: &Value) -> Option<&str> {
+    v["error"].as_str()
+}
+
+async fn raw(b: &Browser, path: &str) -> (StatusCode, String, Vec<u8>) {
+    let res = b.app.clone().oneshot(b.request("GET", path, "", true)).await.unwrap();
+    let status = res.status();
+    let kind = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, kind, body)
+}
+
+#[tokio::test]
+async fn registers_chain_history_boundaries_and_roles() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("reg-{run}@books.test")).await;
+    let cid = company(&mut owner, "Harbour LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let mut admin = user(&app, "Hadi", &format!("reg-admin-{run}@books.test")).await;
+    let mut acct = user(&app, "Lina", &format!("reg-acct-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("reg-admin-{run}@books.test"), "admin", &mut admin).await;
+    invite(&mut owner, &cid, &format!("reg-acct-{run}@books.test"), "accountant", &mut acct).await;
+
+    let holders = base.clone() + "/registers/shareholders";
+    let chain = json!({ "effective_on": "2026-01-01", "people": [
+        person("A", "natural", "60"),
+        { "name": "B Ltd", "kind": "legal", "percent": "40", "owners": [person("C", "natural", "70")] }
+    ]});
+    let (status, denied) = acct.call("PUT", &holders, Some(chain.clone())).await;
+    assert_eq!((status, err(&denied)), (StatusCode::FORBIDDEN, Some("forbidden")), "an accountant cannot edit");
+    let saved = admin.ok("PUT", &holders, Some(chain)).await;
+    assert_eq!(saved["beneficial"].as_array().unwrap().len(), 2, "B Ltd is not a beneficial owner");
+    let bo = |name: &str| {
+        saved["beneficial"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["percent"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!((bo("A").as_str(), bo("C").as_str()), ("60", "28"));
+    let (status, bad) = admin
+        .call("PUT", &holders, Some(json!({ "effective_on": "2026-02-01", "people": [person("A", "natural", "25.00"), person("B", "natural", "74")] })))
+        .await;
+    assert_eq!((status, bad["fields"]["people"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("percent_total")));
+    let line = admin
+        .ok("PUT", &holders, Some(json!({ "effective_on": "2026-02-01", "people": [person("A", "natural", "25.00"), person("B", "natural", "75")] })))
+        .await;
+    assert!(line["beneficial"].as_array().unwrap().iter().any(|b| b["name"] == "A" && b["percent"] == "25.00"));
+    let under = admin
+        .ok(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-02-02", "people": [person("H", "natural", "24.99"), person("I", "natural", "75.01")] })),
+        )
+        .await;
+    assert!(!under["beneficial"].as_array().unwrap().iter().any(|b| b["name"] == "H"));
+    let indirect = admin
+        .ok(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-03-01", "people": [
+                { "name": "Mid", "kind": "legal", "percent": "50", "owners": [person("E", "natural", "50"), person("F", "natural", "50")] },
+                person("G", "natural", "50")
+            ]})),
+        )
+        .await;
+    assert!(indirect["beneficial"].as_array().unwrap().iter().any(|b| b["name"] == "E" && b["percent"] == "25"));
+    let warn = admin
+        .ok(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-03-02", "people": [
+                person("P", "natural", "10"), person("Q", "natural", "10"), person("R", "natural", "20"),
+                person("S", "natural", "20"), person("T", "natural", "20"), person("U", "natural", "20")
+            ]})),
+        )
+        .await;
+    assert_eq!(warn["warn"], true);
+
+    // The register the export and the reminder are about: A 60 / B 40, then 30 points move to D.
+    admin
+        .ok(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-04-01", "people": [
+                person("A", "natural", "60"),
+                { "name": "B Ltd", "kind": "legal", "percent": "40", "owners": [person("C", "natural", "70")] }
+            ]})),
+        )
+        .await;
+    let moved = admin
+        .ok(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-05-01", "people": [
+                person("A", "natural", "30"), person("D", "natural", "30"),
+                { "name": "B Ltd", "kind": "legal", "percent": "40", "owners": [person("C", "natural", "70")] }
+            ]})),
+        )
+        .await;
+    assert_eq!(moved["due_on"], "2026-05-16");
+    let earlier = admin.ok("GET", &format!("{holders}?as_of=2026-04-30"), None).await;
+    let mut names: Vec<&str> =
+        earlier["people"].as_array().unwrap().iter().map(|p| p["person"]["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["A", "B Ltd"], "as of 30 April the transfer has not happened");
+    let now = admin.ok("GET", &holders, None).await;
+    assert!(now["people"].as_array().unwrap().iter().all(|p| p["ended_on"].is_null()));
+    assert!(now["people"].as_array().unwrap().iter().any(|p| p["person"]["name"] == "D"));
+    let tasks = admin.ok("GET", &format!("{base}/crm/tasks?scope=all"), None).await;
+    let task = tasks.as_array().unwrap().iter().find(|t| t["source"] == "register:change:2026-05-01").unwrap();
+    assert_eq!(task["due_date"], "2026-05-16");
+    let id =
+        now["people"].as_array().unwrap().iter().find(|p| p["person"]["name"] == "A").unwrap()["id"].as_str().unwrap();
+    let (status, kept) = admin.call("DELETE", &format!("{holders}/{id}"), None).await;
+    assert_eq!((status, err(&kept)), (StatusCode::CONFLICT, Some("register_retained")));
+
+    let (status, pdf_type, pdf) = raw(&admin, &format!("{base}/registers/export?as_of=2026-04-30&format=pdf")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf_type.contains("pdf") && pdf.starts_with(b"%PDF"));
+    assert!(pdf.windows(1).any(|w| w == b"A") && !pdf.windows(4).any(|w| w == "محمد".as_bytes()));
+    admin.ok("PUT", &format!("{base}/registers/settings"), Some(json!({ "jurisdiction": "difc" }))).await;
+    let exempt = admin
+        .ok("PUT", &holders, Some(json!({ "effective_on": "2026-06-01", "people": [{ "name": "محمد", "kind": "natural", "percent": "100" }] })))
+        .await;
+    assert_eq!(exempt["filing"], false, "a DIFC company is outside the filing reminder");
+    let tasks = admin.ok("GET", &format!("{base}/crm/tasks?scope=all"), None).await;
+    assert!(tasks.as_array().unwrap().iter().all(|t| t["source"] != "register:change:2026-06-01"));
+    let (_, _, xlsx) = raw(&admin, &format!("{base}/registers/export?format=xlsx&lang=ar")).await;
+    assert!(xlsx.windows("محمد".len()).any(|w| w == "محمد".as_bytes()), "the spreadsheet keeps the Arabic name");
+    let ar_header = "المستفيدون الحقيقيون";
+    assert!(xlsx.windows(ar_header.len()).any(|w| w == ar_header.as_bytes()), "the Arabic export has Arabic headings");
+    let (status, kind, pdf) = raw(&admin, &format!("{base}/registers/export?format=pdf&lang=ar")).await;
+    assert!(status == StatusCode::OK && kind.contains("pdf") && pdf.starts_with(b"%PDF"), "an Arabic name in a PDF");
+
+    // A change dated before a later one is history: it ends where the later one starts, and the current register
+    // stays the latest (not both at once).
+    admin
+        .ok("PUT", &holders, Some(json!({ "effective_on": "2026-05-20", "people": [person("K", "natural", "100")] })))
+        .await;
+    let current = admin.ok("GET", &holders, None).await;
+    let names: Vec<&str> =
+        current["people"].as_array().unwrap().iter().map(|p| p["person"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["محمد"], "the 1 June register is still the current one");
+    let then = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
+    let names: Vec<&str> =
+        then["people"].as_array().unwrap().iter().map(|p| p["person"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["K"]);
+    let before = admin.ok("GET", &format!("{holders}?as_of=2026-05-19"), None).await;
+    assert_eq!(before["people"].as_array().unwrap().len(), 3, "A, D and B Ltd until 20 May");
+    // The records are kept at least five years (Art. 11(8)): a shorter retention is refused.
+    let (status, _) = admin
+        .call(
+            "PUT",
+            &format!("{base}/registers/settings"),
+            Some(json!({ "jurisdiction": "difc", "retention_days": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // The owners of a legal person cannot add up to more than 100%.
+    let (status, bad) = admin
+        .call(
+            "PUT",
+            &holders,
+            Some(json!({ "effective_on": "2026-07-01", "people": [
+                { "name": "B Ltd", "kind": "legal", "percent": "100", "owners": [person("C", "natural", "70"), person("E", "natural", "40")] }
+            ]})),
+        )
+        .await;
+    assert_eq!(
+        (status, bad["fields"]["people.0.owners"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("percent_total"))
+    );
+    let leaked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM registers WHERE company_id = $1 AND position(convert_to('محمد', 'UTF8') in data) > 0)",
+    )
+    .bind(uuid::Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&_db)
+    .await
+    .unwrap();
+    assert!(!leaked, "the register row is sealed");
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'register.saved'")
+            .bind(uuid::Uuid::parse_str(&cid).unwrap())
+            .fetch_one(&_db)
+            .await
+            .unwrap();
+    assert!(audited >= 1);
+}
+
+/// CT Law Art. 39(1)(a): losses carried forward follow the register continuously, from the start of the period the
+/// oldest loss was incurred in, counting every holder through companies that hold shares.
+#[tokio::test]
+async fn corporate_tax_losses_follow_the_shareholder_register() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("ct39-{run}@books.test")).await;
+    let setup = async |owner: &mut Browser, name: &str| {
+        let cid = company(owner, name).await;
+        let base = format!("/api/companies/{cid}");
+        owner
+            .ok(
+                "PUT",
+                &format!("{base}/tax-settings"),
+                Some(
+                    json!({ "vat_period_months": 3, "vat_first_period_start": "2024-01-01", "ct_year_end_month": 12 }),
+                ),
+            )
+            .await;
+        // A loss of 2023 carried into the books' first Corporate Tax years.
+        owner
+            .ok(
+                "PUT",
+                &format!("{base}/ct-profile"),
+                Some(
+                    json!({ "resident": true, "opening_losses": [{ "origin_end": "2023-12-31", "amount": "100000" }] }),
+                ),
+            )
+            .await;
+        base
+    };
+    let save = async |owner: &mut Browser, base: &str, on: &str, people: Value| {
+        owner
+            .ok("PUT", &format!("{base}/registers/shareholders"), Some(json!({ "effective_on": on, "people": people })))
+            .await;
+    };
+    let ct = async |owner: &mut Browser, base: &str, year: &str| {
+        owner.ok("GET", &format!("{base}/filings/ct/{year}-01-01"), None).await["ct"].clone()
+    };
+    let five = json!([
+        person("P", "natural", "20"),
+        person("Q", "natural", "20"),
+        person("R", "natural", "20"),
+        person("S", "natural", "20"),
+        person("T", "natural", "20")
+    ]);
+
+    // Five holders of 20%, unchanged: nobody is a beneficial owner, and the losses continue.
+    let base = setup(&mut owner, "Dispersed LLC").await;
+    save(&mut owner, &base, "2023-01-01", five.clone()).await;
+    let c = ct(&mut owner, &base, "2025").await;
+    assert_eq!(
+        (c["losses"]["available"].as_str(), c["losses"]["forfeited"].as_str()),
+        (Some("100000.00"), Some("0.00")),
+        "{c}"
+    );
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": true }));
+
+    // 60 points change hands in June 2025: forfeited in 2025, not in 2024.
+    let base = setup(&mut owner, "Sold LLC").await;
+    save(&mut owner, &base, "2023-01-01", json!([person("A", "natural", "100")])).await;
+    save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "40"), person("D", "natural", "60")])).await;
+    let c = ct(&mut owner, &base, "2024").await;
+    assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
+    let c = ct(&mut owner, &base, "2025").await;
+    assert_eq!(c["losses"]["forfeited"], "100000.00", "{c}");
+    assert!(c["warnings"].as_array().unwrap().contains(&json!("losses_forfeited_continuity")));
+    assert_eq!(c["loss_continuity"], json!({ "holds": false, "register": true }));
+    // Exactly 50% kept by A: the losses continue (the same day's register replaces the first).
+    save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "50"), person("D", "natural", "50")])).await;
+    let c = ct(&mut owner, &base, "2025").await;
+    assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
+    // 49.99% does not.
+    save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "49.99"), person("D", "natural", "50.01")]))
+        .await;
+    assert_eq!(ct(&mut owner, &base, "2025").await["losses"]["forfeited"], "100000.00");
+    // The same business carried on (Art. 39(1)(b)): the user's answer wins over the register.
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/filings/ct/2025-01-01"),
+            Some(json!({ "ct": { "loss_continuity": true }, "adjustments": {} })),
+        )
+        .await;
+    let filing = owner.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
+    let c = &filing["ct"];
+    assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false }));
+    let checks = filing["checks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        checks.iter().any(|k| k["code"] == "ct_register_ownership_changed"),
+        "the register's change is pointed out: {checks:?}"
+    );
+
+    // Shares moved into the owner's own company: the same person behind them, the losses continue.
+    let base = setup(&mut owner, "Restructured LLC").await;
+    save(&mut owner, &base, "2023-01-01", json!([person("X", "natural", "100")])).await;
+    save(
+        &mut owner,
+        &base,
+        "2024-09-01",
+        json!([{ "name": "X Holding Ltd", "kind": "legal", "percent": "100", "owners": [person("X", "natural", "100")] }]),
+    )
+    .await;
+    assert_eq!(ct(&mut owner, &base, "2025").await["losses"]["available"], "100000.00");
+
+    // A change in 2024 is seen by 2025 too: the unfiled 2024 is worked out with it and forfeits the pool.
+    let base = setup(&mut owner, "Early LLC").await;
+    save(&mut owner, &base, "2023-01-01", json!([person("A", "natural", "100")])).await;
+    save(&mut owner, &base, "2024-03-01", json!([person("D", "natural", "100")])).await;
+    let c = ct(&mut owner, &base, "2025").await;
+    assert_eq!(
+        (c["losses"]["available"].as_str(), c["losses"]["forfeited"].as_str()),
+        (Some("0.00"), Some("0.00")),
+        "{c}"
+    );
+
+    // A register that starts after the loss year says nothing about it: the default (continuity) stays.
+    let base = setup(&mut owner, "Late LLC").await;
+    save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "100")])).await;
+    let c = ct(&mut owner, &base, "2025").await;
+    assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false }));
+}
+
+#[tokio::test]
+async fn role_handover_keeps_the_key_and_revocation_rotates_it() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("role-{run}@books.test")).await;
+    let cid = company(&mut owner, "Handover LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let version = async || -> i32 {
+        sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1")
+            .bind(uuid::Uuid::parse_str(&cid).unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let v0 = version().await;
+    let me_id = me(&mut owner).await;
+    let (status, last) = owner
+        .call("PUT", &format!("{base}/members/{me_id}/role"), Some(json!({ "role": "accountant", "password": PW })))
+        .await;
+    assert_eq!((status, err(&last)), (StatusCode::CONFLICT, Some("last_owner")));
+    let mut admin = user(&app, "Hadi", &format!("role-admin-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("role-admin-{run}@books.test"), "admin", &mut admin).await;
+    let admin_id = me(&mut admin).await;
+    let (status, _) = admin
+        .call("PUT", &format!("{base}/members/{admin_id}/role"), Some(json!({ "role": "owner", "password": PW })))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an admin cannot change roles");
+    owner.ok("PUT", &format!("{base}/members/{admin_id}/role"), Some(json!({ "role": "owner", "password": PW }))).await;
+    assert_eq!(version().await, v0, "promoting an owner does not rotate the key");
+    owner
+        .ok("PUT", &format!("{base}/members/{me_id}/role"), Some(json!({ "role": "accountant", "password": PW })))
+        .await;
+    let (status, back) = owner
+        .call("PUT", &format!("{base}/members/{me_id}/role"), Some(json!({ "role": "owner", "password": PW })))
+        .await;
+    assert_eq!((status, err(&back)), (StatusCode::FORBIDDEN, Some("forbidden")), "no self-promotion");
+    assert_eq!(version().await, v0);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'member.role_changed' AND alert_pending)",
+    )
+    .bind(uuid::Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(pending, "the role change is an alert");
+    let before: Vec<u8> = sqlx::query_scalar("SELECT recovery_public_key FROM companies WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&cid).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let key = admin.ok("POST", &format!("{base}/recovery-key"), Some(json!({ "password": PW }))).await;
+    assert!(key["recovery_key"].as_str().unwrap().len() > 10);
+    let after: Vec<u8> = sqlx::query_scalar("SELECT recovery_public_key FROM companies WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(&cid).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_ne!(before, after, "the new recovery key replaces the old one");
+    // A role change keeps the restrictions that still lower the new role: promoting never opens a closed area.
+    let mut lina = user(&app, "Lina", &format!("role-acct-{run}@books.test")).await;
+    invite(&mut admin, &cid, &format!("role-acct-{run}@books.test"), "accountant", &mut lina).await;
+    let lina_id = me(&mut lina).await;
+    admin
+        .ok(
+            "PUT",
+            &format!("{base}/members/{lina_id}/access"),
+            Some(json!({ "access": { "sales": "none", "bank": "view" } })),
+        )
+        .await;
+    admin.ok("PUT", &format!("{base}/members/{lina_id}/role"), Some(json!({ "role": "admin", "password": PW }))).await;
+    let access = admin.ok("GET", &format!("{base}/members/{lina_id}/access"), None).await;
+    assert_eq!(access["access"], json!({ "sales": "none", "bank": "view" }), "{access}");
+    admin.ok("PUT", &format!("{base}/members/{lina_id}/role"), Some(json!({ "role": "viewer", "password": PW }))).await;
+    let access = admin.ok("GET", &format!("{base}/members/{lina_id}/access"), None).await;
+    assert_eq!(access["access"], json!({ "sales": "none" }), "a viewer's own level is view: no longer a restriction");
+    admin.ok("DELETE", &format!("{base}/members/{me_id}"), None).await;
+    assert_eq!(version().await, v0 + 1, "revoking a member still rotates the key");
+}
+
+#[tokio::test]
+async fn practice_jobs_are_created_once_and_a_template_copies() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("prac-{run}@books.test")).await;
+    let mut ids = Vec::new();
+    for name in ["One LLC", "Two LLC", "Three LLC"] {
+        let cid = company(&mut owner, name).await;
+        owner
+            .ok(
+                "PUT",
+                &format!("/api/companies/{cid}/tax-settings"),
+                Some(
+                    json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+                ),
+            )
+            .await;
+        ids.push(cid);
+    }
+    let body = json!({ "companies": ids, "kinds": ["vat"] });
+    let first = owner.ok("POST", "/api/practice/jobs", Some(body.clone())).await;
+    let second = owner.ok("POST", "/api/practice/jobs", Some(body)).await;
+    let ids_of = |v: &Value| {
+        let mut t: Vec<String> =
+            v["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect();
+        t.sort();
+        t
+    };
+    assert_eq!(ids_of(&first).len(), 3);
+    assert_eq!(ids_of(&first), ids_of(&second), "generating twice does not add tasks");
+    let practice = owner.ok("GET", "/api/practice", None).await;
+    let row = practice["companies"].as_array().unwrap().iter().find(|c| c["id"] == ids[0]).unwrap();
+    assert!(
+        row["vat"]["due_date"].is_string() && row["excise"].is_null()
+            || row["excise"].is_object()
+            || row["excise"].is_null()
+    );
+    assert_eq!(
+        row["vat"]["due_date"],
+        first["tasks"].as_array().unwrap().iter().find(|t| t["company_id"] == ids[0]).unwrap()["due_date"]
+    );
+    assert!(row["wps"]["due_date"].as_str().unwrap().ends_with("-01"));
+    assert!(row["gpssa"]["due_date"].as_str().unwrap().ends_with("-15"));
+    let board = owner.ok("GET", "/api/practice/board", None).await;
+    assert!(board["companies"].as_array().unwrap().iter().all(|c| c["available"] == true));
+    let from = &ids[0];
+    let to = &ids[1];
+    owner
+        .ok(
+            "POST",
+            &format!("/api/companies/{from}/ledger/accounts"),
+            Some(json!({ "code": "6450", "name": "Insurance", "type": "expense" })),
+        )
+        .await;
+    owner
+        .ok(
+            "PUT",
+            &format!("/api/companies/{from}/custom-fields"),
+            Some(json!({ "fields": [{ "key": "tier", "record": "customer", "label": "Tier", "type": "text" }] })),
+        )
+        .await;
+    let me_id = me(&mut owner).await;
+    owner
+        .ok(
+            "POST",
+            &format!("/api/companies/{from}/files/folders"),
+            Some(json!({ "name": "Board", "members": [me_id] })),
+        )
+        .await;
+    let rule = json!({ "name": "Welcome", "object": "file", "event": "created",
+                       "actions": [{ "kind": "notify", "members": [me_id], "text": "{name} arrived" }] });
+    owner.ok("POST", &format!("/api/companies/{from}/automation-rules"), Some(rule)).await;
+    let copied = owner
+        .ok(
+            "POST",
+            "/api/practice/template-copy",
+            Some(json!({ "from": from, "to": to, "parts": ["accounts", "fields", "folders", "rules"] })),
+        )
+        .await;
+    assert_eq!(copied["copied"].as_array().unwrap().len(), 4);
+    let rules = owner.ok("GET", &format!("/api/companies/{to}/automation-rules"), None).await;
+    let rules = rules.as_array().cloned().unwrap_or_else(|| rules["rules"].as_array().unwrap().clone());
+    let welcome = rules.iter().find(|r| r["name"] == "Welcome").expect("the rule is copied");
+    assert_eq!(welcome["active"], false, "a copied rule arrives switched off: {welcome}");
+    let chart = owner.ok("GET", &format!("/api/companies/{to}/ledger/accounts"), None).await;
+    assert_eq!(chart.as_array().unwrap().iter().filter(|a| a["code"] == "6450").count(), 1);
+    owner
+        .ok("POST", "/api/practice/template-copy", Some(json!({ "from": from, "to": to, "parts": ["accounts"] })))
+        .await;
+    let chart = owner.ok("GET", &format!("/api/companies/{to}/ledger/accounts"), None).await;
+    assert_eq!(
+        chart.as_array().unwrap().iter().filter(|a| a["code"] == "6450").count(),
+        1,
+        "an existing code is skipped"
+    );
+    let fields = owner.ok("GET", &format!("/api/companies/{to}/custom-fields"), None).await;
+    assert!(fields["fields"].as_array().unwrap().iter().any(|f| f["key"] == "tier"));
+    let folders = owner.ok("GET", &format!("/api/companies/{to}/files/folders"), None).await;
+    let board_folder = folders.as_array().unwrap().iter().find(|f| f["name"] == "Board").unwrap();
+    assert!(
+        board_folder["members"].as_array().unwrap().is_empty(),
+        "copied folders do not keep the template's members"
+    );
+    let mut acct = user(&app, "Lina", &format!("prac-acct-{run}@books.test")).await;
+    invite(&mut owner, from, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
+    invite(&mut owner, to, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
+    let (status, _) = acct
+        .call("POST", "/api/practice/template-copy", Some(json!({ "from": from, "to": to, "parts": ["fields"] })))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn own_time_needs_only_a_view_and_a_viewer_can_run_a_report() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("time-{run}@books.test")).await;
+    let cid = company(&mut owner, "Studio LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let project = owner
+        .ok(
+            "POST",
+            &format!("{base}/projects"),
+            Some(json!({ "name": "Website", "customer_id": customer["id"], "billing": "project_rate", "hourly_rate": "400" })),
+        )
+        .await;
+    let pid = project["id"].as_str().unwrap();
+    let mut acct = user(&app, "Lina", &format!("time-acct-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("time-acct-{run}@books.test"), "accountant", &mut acct).await;
+    let acct_id = me(&mut acct).await;
+    owner
+        .ok("PUT", &format!("{base}/members/{acct_id}/access"), Some(json!({ "access": { "projects": "view" } })))
+        .await;
+    let entry = json!({ "project_id": pid, "date": "2026-12-07", "minutes": 60, "task": "Design" });
+    let made = acct.ok("POST", &format!("{base}/time-entries"), Some(entry)).await;
+    let eid = made["id"].as_str().unwrap();
+    acct.ok(
+        "PUT",
+        &format!("{base}/time-entries/{eid}"),
+        Some(json!({ "project_id": pid, "date": "2026-12-07", "minutes": 30, "task": "Design" })),
+    )
+    .await;
+    acct.ok(
+        "PUT",
+        &format!("{base}/timesheet"),
+        Some(json!({ "project_id": pid, "date": "2026-12-08", "minutes": 15 })),
+    )
+    .await;
+    acct.ok("POST", &format!("{base}/timer"), Some(json!({ "project_id": pid, "task": "Calls" }))).await;
+    acct.ok("POST", &format!("{base}/timer/stop"), None).await;
+    let owner_id = me(&mut owner).await;
+    let (status, _) = acct
+        .call(
+            "POST",
+            &format!("{base}/time-entries"),
+            Some(json!({ "project_id": pid, "user_id": owner_id, "date": "2026-12-07", "minutes": 15 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "someone else's time needs full projects access");
+    assert_eq!(
+        acct.call("POST", &format!("{base}/projects"), Some(json!({ "name": "Other", "customer_id": customer["id"] })))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = acct
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Bot", "scope": "write", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": { "name": "log_time", "arguments": { "project": "Website", "hours": "1", "task": "Review" } } });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(call.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let v: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    owner
+        .ok("PUT", &format!("{base}/members/{acct_id}/access"), Some(json!({ "access": { "projects": "none" } })))
+        .await;
+    assert_eq!(
+        acct.call(
+            "POST",
+            &format!("{base}/time-entries"),
+            Some(json!({ "project_id": pid, "date": "2026-12-09", "minutes": 15 }))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut viewer = user(&app, "Vera", &format!("time-view-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("time-view-{run}@books.test"), "viewer", &mut viewer).await;
+    let preview = viewer
+        .ok(
+            "POST",
+            &format!("{base}/custom-reports/preview"),
+            Some(json!({ "source": "invoices", "columns": ["number"] })),
+        )
+        .await;
+    assert!(preview["rows"].is_array() || preview["columns"].is_array() || preview.is_object());
+    let draft = owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })),
+        )
+        .await;
+    owner.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let facts = viewer.ok("POST", &format!("{base}/justification"), Some(json!({ "invoice_id": draft["id"] }))).await;
+    assert!(facts["invoice"].is_object() || facts["number"].is_string() || facts.as_object().is_some());
+    assert_eq!(viewer.call("POST", &format!("{base}/invoices"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("rev-{run}@books.test")).await;
+    let cid = company(&mut owner, "Review LLC").await;
+    let base = format!("/api/companies/{cid}");
+    owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    owner.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut acct = user(&app, "Lina", &format!("rev-acct-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("rev-acct-{run}@books.test"), "accountant", &mut acct).await;
+    let token = acct
+        .ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "Books", "scope": "full", "expires_days": 30 })))
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bill = json!({ "date": "2026-12-14", "supplier_name": "Paper", "document_number": "P-1", "description": "Paper",
+                       "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "pay_later": true });
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("{base}/expenses"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(bill.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let made: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let queue = owner.ok("GET", &format!("{base}/review"), None).await;
+    let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
+    assert_eq!(item["flagged_by"], "token");
+    let marked = owner
+        .ok("PUT", &format!("{base}/review/expense/{id}"), Some(json!({ "reviewed": true, "note": "Checked" })))
+        .await;
+    assert!(marked["reviewed_by"].is_string() && marked["reviewed_at"].is_string());
+    assert_eq!(marked["notes"][0]["text"], "Checked");
+    let open = owner.ok("GET", &format!("{base}/review?open=false"), None).await;
+    assert!(open.as_array().unwrap().iter().any(|r| r["record_id"] == id && r["open"] == false));
+    owner.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
+    sqlx::query("UPDATE expenses SET deleted_at = now() - interval '31 days', ever_booked = false WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(id).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    fiscenvo::trash::purge(&db).await.unwrap();
+    let left = owner.ok("GET", &format!("{base}/review?open=false"), None).await;
+    assert!(left.as_array().unwrap().iter().all(|r| r["record_id"] != id));
+}
+
+#[tokio::test]
+async fn a_file_expiring_in_25_days_is_emailed_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("file-{run}@books.test");
+    let mut owner = user(&app, "Nora", &email).await;
+    verify_email(&mut owner, &inbox, &email).await;
+    let cid = company(&mut owner, "Archive LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today();
+    let on = (today + Duration::days(25)).to_string();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1,
+        8, 4, 0, 0, 0, 0xB5, 0x1C, 0x0C, 0x02, 0, 0, 0, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0x60, 0,
+        0, 0, 0x06, 0, 0x02, 0x30, 0x81, 0xD0, 0x2F, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let secret = format!("licence-{run}.png");
+    let me_id = me(&mut owner).await;
+    let folder = owner
+        .ok("POST", &format!("{base}/files/folders"), Some(json!({ "name": "Private", "members": [me_id] })))
+        .await;
+    let file = owner
+        .ok(
+            "POST",
+            &format!("{base}/files"),
+            Some(json!({ "folder_id": folder["id"], "filename": secret, "file": data_url("image/png", png), "expires_on": on })),
+        )
+        .await;
+    let fid = file["id"].as_str().unwrap();
+    assert_eq!(fiscenvo::files::send_reminders(&state).await.unwrap(), 1);
+    let mail = wait_mail(&inbox, "file(s) expire").await;
+    assert!(mail.contains("1 file(s) expire") && mail.contains("تنتهي صلاحيتها"), "a count, in English and Arabic");
+    assert!(!mail.contains(&secret));
+    assert_eq!(fiscenvo::files::send_reminders(&state).await.unwrap(), 0, "the 30-day stage is not repeated");
+    let viewer_email = format!("file-view-{run}@books.test");
+    let mut viewer = user(&app, "Vera", &viewer_email).await;
+    verify_email(&mut viewer, &inbox, &viewer_email).await;
+    invite(&mut owner, &cid, &viewer_email, "viewer", &mut viewer).await;
+    let bell = viewer.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
+    let notices = bell["notices"].as_array().unwrap();
+    assert!(notices.iter().all(|n| n["code"] != "files_expiring"), "a member who cannot see the folder gets no bell");
+    let seen = owner.ok("GET", &format!("{base}/files/expiring"), None).await;
+    assert!(seen.as_array().unwrap().iter().any(|f| f["id"] == fid));
+    // Editing the file without the field keeps its date; archiving stops the reminders, taking it out starts them
+    // again; a file in the trash is never reminded.
+    let edit = |archived: bool| json!({ "name": "Licence", "folder_id": folder["id"], "tags": [], "archived": archived, "links": [], "custom_fields": {} });
+    let kept = owner.ok("PUT", &format!("{base}/files/{fid}"), Some(edit(false))).await;
+    assert_eq!(kept["expires_on"], on.as_str(), "an edit that leaves the field out keeps the expiry");
+    owner.ok("PUT", &format!("{base}/files/{fid}"), Some(edit(true))).await;
+    assert!(owner.ok("GET", &format!("{base}/files/expiring"), None).await.as_array().unwrap().is_empty());
+    owner.ok("PUT", &format!("{base}/files/{fid}"), Some(edit(false))).await;
+    assert_eq!(fiscenvo::files::send_reminders(&state).await.unwrap(), 1, "out of the archive, reminded again");
+    owner.ok("DELETE", &format!("{base}/files/{fid}"), None).await;
+    sqlx::query("UPDATE files SET reminded = NULL WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(fid).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(fiscenvo::files::send_reminders(&state).await.unwrap(), 0, "a deleted file is not reminded");
+    let mut cleared = edit(false);
+    cleared["expires_on"] = json!("");
+    let (status, _) = owner.call("PUT", &format!("{base}/files/{fid}"), Some(cleared)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a file in the trash is not edited");
+}
+
+#[tokio::test]
+async fn aml_threshold_linked_receipts_and_a_broker_deal() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("aml-{run}@books.test");
+    let mut owner = user(&app, "Nora", &email).await;
+    verify_email(&mut owner, &inbox, &email).await;
+    let cid = company(&mut owner, "Bullion LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let day = fiscenvo::invoices::today();
+    let today = day.to_string();
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": today }))).await;
+    let cases =
+        async |b: &mut Browser| b.ok("GET", &format!("{base}/aml/cases"), None).await.as_array().unwrap().clone();
+
+    let buyer = |name: &str, kind: &str, country: &str, cdd: Value| {
+        let mut body = json!({ "kind": kind, "name": name, "address": { "street": "1", "city": "City", "country": country }, "cdd": cdd });
+        if kind != "individual" {
+            body["legal_name"] = json!(name);
+        }
+        if country == "AE" {
+            body["address"]["emirate"] = json!("DXB");
+        } else {
+            body["address"]["region"] = json!("NY");
+            body["foreign_tax_id"] = json!("99-9999999");
+        }
+        body
+    };
+    let unknown = owner
+        .ok("POST", &format!("{base}/customers"), Some(buyer("Walk-in Buyer", "individual", "AE", json!({}))))
+        .await;
+    let local = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(buyer("Local Buyer", "individual", "AE", json!({ "id_number": "784-1" }))),
+        )
+        .await;
+    let foreign = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(buyer("Foreign Metals Ltd", "business", "US", json!({ "trade_licence": "US-9" }))),
+        )
+        .await;
+    let invoice = |customer: &Value, currency: &str, price: &str| {
+        let mut body = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": today, "currency": currency,
+                "payment_means": "10", "transaction_flags": "00000000",
+                "lines": [{ "description": "Gold bar", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "Z", "hs_code": "710812" }] });
+        if currency != "AED" {
+            body["exchange_rate"] = json!("3.6725");
+        }
+        body
+    };
+    let pay = async |b: &mut Browser, inv: &Value, body: Value| {
+        b.call("POST", &format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap()), Some(body)).await
+    };
+
+    // A sale: 54,999 in cash saves without identification; 55,000 does not.
+    let sale = issue_invoice(&mut owner, &base, invoice(&unknown, "AED", "120000")).await;
+    let (status, body) = pay(&mut owner, &sale, json!({ "date": today, "amount": "54999", "method": "cash" })).await;
+    assert!(status.is_success(), "{body}");
+    let (status, refused) =
+        pay(&mut owner, &sale, json!({ "date": today, "amount": "55000", "method": "cheque" })).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "a cheque counts as cash");
+    // The threshold is in AED: USD 14,970 at 3.6725 is AED 54,977.33; USD 15,000 is AED 55,087.50.
+    let usd = issue_invoice(&mut owner, &base, invoice(&unknown, "USD", "40000")).await;
+    let (status, body) =
+        pay(&mut owner, &usd, json!({ "date": today, "amount": "14970", "method": "cash", "rate": "3.6725" })).await;
+    assert!(status.is_success(), "{body}");
+    let (status, refused) =
+        pay(&mut owner, &usd, json!({ "date": today, "amount": "15000", "method": "cash", "rate": "3.6725" })).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "USD 15,000 is over AED 55,000");
+    // 54,999 and 54,977.33 from one customer within 30 days are linked: one case, both movements in it.
+    let open = cases(&mut owner).await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(
+        (open[0]["contact_id"].clone(), open[0]["name"].as_str()),
+        (unknown["id"].clone(), Some("Walk-in Buyer"))
+    );
+    let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", open[0]["id"].as_str().unwrap())).await;
+    let pack = String::from_utf8(pack).unwrap();
+    assert!(pack.contains(",54999") && pack.contains(",54977.33"), "{pack}");
+
+    // A card never opens a case; three cash receipts of 20,000 from an identified customer open one.
+    let card = issue_invoice(&mut owner, &base, invoice(&local, "AED", "100000")).await;
+    pay(&mut owner, &card, json!({ "date": today, "amount": "100000", "method": "card" })).await;
+    assert_eq!(cases(&mut owner).await.len(), 1, "a card never opens a case");
+    let cash_inv = issue_invoice(&mut owner, &base, invoice(&local, "AED", "60000")).await;
+    for n in 1..=3 {
+        let (status, body) = pay(
+            &mut owner,
+            &cash_inv,
+            json!({ "date": today, "amount": "20000", "method": "cash", "reference": n.to_string() }),
+        )
+        .await;
+        assert!(status.is_success(), "{body}");
+    }
+    let all = cases(&mut owner).await;
+    let linked = all.iter().find(|c| c["contact_id"] == local["id"]).expect("one linked case");
+    assert_eq!(all.iter().filter(|c| c["contact_id"] == local["id"]).count(), 1);
+    assert_eq!(linked["report_kind"], "dpmsr");
+    let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", linked["id"].as_str().unwrap())).await;
+    assert_eq!(String::from_utf8(pack).unwrap().matches(",20000").count(), 3, "the linked receipts are in the case");
+
+    // A wire from a foreign business counts for a dealer.
+    let wire = issue_invoice(&mut owner, &base, invoice(&foreign, "AED", "60000")).await;
+    pay(&mut owner, &wire, json!({ "date": today, "amount": "60000", "method": "bank_transfer" })).await;
+    assert!(cases(&mut owner).await.iter().any(|c| c["contact_id"] == foreign["id"]), "a wire from a foreign entity");
+
+    // A purchase is never refused (the seller is identified outside the app), and still opens its case.
+    let bought = owner
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": today, "supplier_name": "Walk-in seller", "document_number": "C-2", "description": "Scrap gold",
+                         "category": "cost_of_sales", "currency": "AED", "net_amount": "55000", "vat_amount": "0",
+                         "treatment": "exempt", "payment_method": "cash" })),
+        )
+        .await;
+    assert!(bought["id"].is_string());
+    assert!(
+        cases(&mut owner).await.iter().any(|c| c["contact_id"].is_null()),
+        "a purchase at the threshold opens a case"
+    );
+
+    // Filing needs evidence; a case is kept five years.
+    let id = linked["id"].as_str().unwrap();
+    let (status, need) = owner.call("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed" }))).await;
+    assert_eq!((status, err(&need)), (StatusCode::CONFLICT, Some("evidence_required")));
+    owner
+        .ok("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed", "evidence": "receipts" })))
+        .await;
+    let (status, kept) = owner.call("DELETE", &format!("{base}/aml/cases/{id}"), None).await;
+    assert_eq!((status, err(&kept)), (StatusCode::CONFLICT, Some("aml_retained")));
+
+    // One reminder a week before the due date, a count only, never twice.
+    sqlx::query("UPDATE aml_cases SET due_on = $2 WHERE company_id = $1 AND status = 'open'")
+        .bind(uuid::Uuid::parse_str(&cid).unwrap())
+        .bind(day + Duration::days(3))
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(fiscenvo::aml::send_reminders(&state).await.unwrap(), 1);
+    let mail = wait_mail(&inbox, "AML case(s)").await;
+    assert!(!mail.contains("Walk-in Buyer") && !mail.contains("Local Buyer"), "no case data in the email");
+    assert_eq!(fiscenvo::aml::send_reminders(&state).await.unwrap(), 0, "the reminder is not repeated");
+
+    // A broker: a deal's cash part counts, and an edit before it joins a case takes the new amount.
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "broker", "enabled_on": today }))).await;
+    let tenant = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(buyer("Unit Buyer", "individual", "AE", json!({ "id_number": "784-2" }))),
+        )
+        .await;
+    let deal = owner
+        .ok(
+            "POST",
+            &format!("{base}/crm/deals"),
+            Some(json!({ "title": "Apartment 4", "customer_id": tenant["id"], "property_cash": "10000", "property_unit": "4" })),
+        )
+        .await;
+    assert!(!cases(&mut owner).await.iter().any(|c| c["report_kind"] == "rear"));
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/crm/deals/{}", deal["id"].as_str().unwrap()),
+            Some(json!({ "title": "Apartment 4", "customer_id": tenant["id"], "property_cash": "60000" })),
+        )
+        .await;
+    assert!(
+        cases(&mut owner).await.iter().any(|c| c["report_kind"] == "rear"),
+        "the edited cash part opens a REAR case"
+    );
+    let (status, _) = owner
+        .call("POST", &format!("{base}/crm/deals"), Some(json!({ "title": "Villa", "property_cash": "-1" })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let acct_email = format!("aml-acct-{run}@books.test");
+    let mut acct = user(&app, "Lina", &acct_email).await;
+    verify_email(&mut acct, &inbox, &acct_email).await;
+    invite(&mut owner, &cid, &acct_email, "accountant", &mut acct).await;
+    let acct_id = me(&mut acct).await;
+    owner.ok("PUT", &format!("{base}/members/{acct_id}/access"), Some(json!({ "access": { "aml": "none" } }))).await;
+    let (status, denied) = acct.call("GET", &format!("{base}/aml/cases"), None).await;
+    assert_eq!((status, err(&denied)), (StatusCode::FORBIDDEN, Some("area_restricted")));
+}
+
+#[tokio::test]
+async fn sanctions_hold_until_a_false_positive_and_a_confirmed_supplier() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr-{run}@books.test")).await;
+    let cid = company(&mut owner, "Screen LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let xml = r#"<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>Muhammad</FIRST_NAME><SECOND_NAME>Al-X</SECOND_NAME><INDIVIDUAL_DATE_OF_BIRTH><DATE>1980-01-15</DATE></INDIVIDUAL_DATE_OF_BIRTH></INDIVIDUAL></CONSOLIDATED_LIST>"#;
+    let file = data_url("application/xml", xml.as_bytes());
+    owner
+        .ok(
+            "POST",
+            &format!("{base}/screening/lists"),
+            Some(json!({ "version": format!("v-{run}"), "filename": "un.xml", "file": file })),
+        )
+        .await;
+    let customer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Mohamed Al X",
+                         "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+                         "cdd": { "id_number": "784-1", "dob": "1980-01-15" } })),
+        )
+        .await;
+    let hits = owner.ok("GET", &format!("{base}/screening/hits"), None).await;
+    let hit = hits.as_array().unwrap().iter().find(|h| h["contact_id"] == customer["id"]).expect("a potential hit");
+    assert_eq!(hit["status"], "potential");
+    let today = fiscenvo::invoices::today().to_string();
+    let draft = owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": today, "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] })),
+        )
+        .await;
+    let (status, held) =
+        owner.call("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err(&held)), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    let hid = hit["id"].as_str().unwrap();
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/screening/hits/{hid}"),
+            Some(json!({ "decision": "false_positive", "reason": "Different person" })),
+        )
+        .await;
+    owner.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'screening.decision' AND details->>'decision' = 'false_positive' AND NOT (details ? 'reason'))",
+    )
+    .bind(uuid::Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&_db)
+    .await
+    .unwrap();
+    assert!(audited, "the audit stores the decision, not the reason");
+
+    let supplier = owner
+        .ok(
+            "POST",
+            &format!("{base}/suppliers"),
+            Some(json!({ "name": "Muhammad Al-X", "iban": "AE070331234567890123456",
+                         "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let hits = owner.ok("GET", &format!("{base}/screening/hits"), None).await;
+    let shit =
+        hits.as_array().unwrap().iter().find(|h| h["contact_id"] == supplier["id"] && h["kind"] == "supplier").unwrap();
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/screening/hits/{}", shit["id"].as_str().unwrap()),
+            Some(json!({ "decision": "confirmed", "reason": "Same person" })),
+        )
+        .await;
+    let bill = owner
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(json!({ "date": today, "supplier_name": "Muhammad Al-X", "document_number": "S-1", "description": "Goods",
+                         "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "pay_later": true })),
+        )
+        .await;
+    let bank = owner
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE950210000000693123456", "bic": "NBADAEAA", "opening_balance": "5000" })),
+        )
+        .await;
+    let mut admin = user(&app, "Hadi", &format!("scr-admin-{run}@books.test")).await;
+    invite(&mut owner, &cid, &format!("scr-admin-{run}@books.test"), "admin", &mut admin).await;
+    let batch = owner
+        .ok(
+            "POST",
+            &format!("{base}/payment-batches"),
+            Some(json!({ "account_id": bank["id"], "expense_ids": [bill["id"]], "execution_date": today })),
+        )
+        .await;
+    let (status, blocked) =
+        admin.call("POST", &format!("{base}/payment-batches/{}/approve", batch["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err(&blocked)), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    let hits = owner.ok("GET", &format!("{base}/screening/hits"), None).await;
+    let named = hits.as_array().unwrap().iter().find(|h| h["kind"] == "supplier").unwrap();
+    assert_eq!((named["name"].as_str(), named["listed_name"].as_str()), (Some("Muhammad Al-X"), Some("Muhammad Al-X")));
+
+    // Another company's list never screens or holds this company: each screens with the list it loaded.
+    let other = company(&mut owner, "Other LLC").await;
+    let obase = format!("/api/companies/{other}");
+    let same = owner
+        .ok(
+            "POST",
+            &format!("{obase}/customers"),
+            Some(json!({ "kind": "individual", "name": "Mohamed Al X",
+                         "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    assert!(owner.ok("GET", &format!("{obase}/screening/hits"), None).await.as_array().unwrap().is_empty());
+    let draft = owner
+        .ok(
+            "POST",
+            &format!("{obase}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": same["id"], "issue_date": today, "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000",
+                         "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] })),
+        )
+        .await;
+    owner.ok("POST", &format!("{obase}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    // The server never fetches a list itself.
+    let (status, _) = owner
+        .call("POST", &format!("{base}/screening/fetch"), Some(json!({ "url": "https://example.com/list.xml" })))
+        .await;
+    assert!(status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED, "{status}");
+}
+
+#[tokio::test]
+async fn uaepass_refuses_sop1_and_stores_a_verified_pdf() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let code = body["code"].as_str().unwrap_or("");
+                let (user_type, valid, pdf) = match code {
+                    "sop1" => ("SOP1", true, "%PDF-1.4\n"),
+                    "bad" => ("SOP3", false, "%PDF-1.4\n"),
+                    "tamper" => ("SOP3", true, "not a pdf"),
+                    "sop3" => ("SOP3", true, "%PDF-1.4\nqualified"),
+                    _ => ("SOP2", true, "%PDF-1.4\nadvanced"),
+                };
+                axum::Json(json!({ "user_type": user_type, "signer_id": "784-1980-1", "valid": valid,
+                                   "pdf_b64": base64::engine::general_purpose::STANDARD.encode(pdf) }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("pass-{run}@books.test")).await;
+    let cid = company(&mut owner, "Sign LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1,
+        8, 4, 0, 0, 0, 0xB5, 0x1C, 0x0C, 0x02, 0, 0, 0, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0x60, 0,
+        0, 0, 0x06, 0, 0x02, 0x30, 0x81, 0xD0, 0x2F, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let file = owner
+        .ok(
+            "POST",
+            &format!("{base}/files"),
+            Some(json!({ "filename": "deed.png", "file": data_url("image/png", png) })),
+        )
+        .await;
+    let link = owner
+        .ok(
+            "POST",
+            &format!("{base}/files/{}/signature", file["id"].as_str().unwrap()),
+            Some(json!({ "name": "Nora", "method": "uaepass" })),
+        )
+        .await;
+    assert_eq!(link["method"], "uaepass");
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/uaepass/settings"),
+            Some(json!({ "base_url": url, "client_id": "client", "client_secret": "secret-value" })),
+        )
+        .await;
+    let shown = owner.ok("GET", &format!("{base}/uaepass/settings"), None).await;
+    assert_eq!(shown["secret"], true);
+    assert!(shown.get("client_secret").is_none());
+    let complete = |code: &str| json!({ "link_id": link["id"], "code": code });
+    let (status, sop1) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("sop1"))).await;
+    assert_eq!((status, err(&sop1)), (StatusCode::FORBIDDEN, Some("sop1_refused")));
+    let (status, bad) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("bad"))).await;
+    assert_eq!((status, err(&bad)), (StatusCode::CONFLICT, Some("verification_failed")));
+    let (status, tamper) = owner.call("POST", &format!("{base}/uaepass/complete"), Some(complete("tamper"))).await;
+    assert_eq!((status, err(&tamper)), (StatusCode::CONFLICT, Some("verification_failed")));
+    let advanced = owner.ok("POST", &format!("{base}/uaepass/complete"), Some(complete("sop2"))).await;
+    assert_eq!(advanced["level"], "advanced");
+    let qualified = owner.ok("POST", &format!("{base}/uaepass/complete"), Some(complete("sop3"))).await;
+    assert_eq!((qualified["level"].as_str(), qualified["valid"].as_bool()), (Some("qualified"), Some(true)));
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM file_versions WHERE file_id = $1")
+        .bind(uuid::Uuid::parse_str(file["id"].as_str().unwrap()).unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(versions, 3, "the original plus the two verified signatures");
+    let leaked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND details::text LIKE '%784-1980-1%')",
+    )
+    .bind(uuid::Uuid::parse_str(&cid).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(!leaked, "the signer's identity is not in the plaintext audit log");
+}

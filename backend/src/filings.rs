@@ -1508,6 +1508,23 @@ async fn vat_accounts_of(st: &AppState, ctx: &CompanyCtx, f: &Ctx, shown: &Value
 /// return's choices, after replaying earlier Tax Periods for the loss pool and the relief test.
 /// Filed or approved earlier periods use their approved snapshot, so later corrections to the books
 /// do not change what was already filed.
+/// CT Law Art. 39(1)(a) from the shareholder register, for a period whose return has no answer of its own: the same
+/// persons must have held at least 50% from the start of the Tax Period in which the oldest loss carried in was
+/// incurred to the end of this one. `None` (the return's default, losses continue) without losses to carry, without
+/// a register on that first day, or when the user answered: the same or a similar business carried on after the
+/// change (Art. 39(1)(b)) is the user's judgement, not the register's.
+async fn register_continuity(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    answer: &corporate_tax::PeriodInputs,
+    input: &corporate_tax::Input,
+) -> AppResult<Option<bool>> {
+    let oldest = input.losses.iter().filter(|l| l.amount > Decimal::ZERO).map(|l| l.origin_end).min();
+    let (None, Some(oldest)) = (answer.loss_continuity, oldest) else { return Ok(None) };
+    crate::registers::continuity_keep(st, ctx, ct_period(s, oldest).start, input.end).await
+}
+
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
     let s = settings(&st.db, ctx.id)
         .await?
@@ -1554,7 +1571,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             Some(r) => r,
             None => {
                 let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
-                let (input, _) = corporate_tax::period_input(
+                let (mut input, _) = corporate_tax::period_input(
                     &books,
                     &profile,
                     q.start,
@@ -1566,6 +1583,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                     losses.clone(),
                     prior.clone(),
                 );
+                if let Some(keep) = register_continuity(st, ctx, &s, &past.data.ct, &input).await? {
+                    input.loss_continuity = keep;
+                }
                 corporate_tax::compute(&input)
             }
         };
@@ -1625,7 +1645,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if !errors_total.is_zero() {
         adjustments.insert("prior_period_errors".into(), errors_total);
     }
-    let (input, pl) = corporate_tax::period_input(
+    let (mut input, pl) = corporate_tax::period_input(
         &books,
         &profile,
         f.period.start,
@@ -1637,6 +1657,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         losses,
         prior,
     );
+    // A filed or approved return is not rewritten (it keeps its snapshot).
+    let mut from_register = false;
+    // A return that says the losses continue while the register shows more than 50% changed hands: the answer
+    // stands (the same business may have carried on, Art. 39(1)(b)), and a data check points at the register.
+    let mut register_disagrees = false;
+    if f.status != "filed" && f.status != "approved" {
+        if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, &input).await? {
+            input.loss_continuity = keep;
+            from_register = true;
+        } else if f.data.ct.loss_continuity == Some(true) {
+            let unanswered = corporate_tax::PeriodInputs::default();
+            register_disagrees = register_continuity(st, ctx, &s, &unanswered, &input).await? == Some(false);
+        }
+    }
     let mut r = corporate_tax::compute(&input);
 
     // Transfer pricing disclosure from the tagged counterparties (docs/CORPORATE-TAX.md).
@@ -1682,6 +1716,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
+    if register_disagrees {
+        check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
+    }
     for w in &r.warnings {
         let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold", "exemption_pending"]
             .contains(&w.as_str())
@@ -1784,6 +1821,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "payable": r.payable,
         "warnings": r.warnings,
         "inputs": f.data.ct,
+        // What Art. 39 continuity was taken as, and whether the shareholder register said so (no answer stored).
+        "loss_continuity": { "holds": input.loss_continuity, "register": from_register },
         // The full result, so later periods can carry losses forward from what was filed.
         "ct_result": r,
     });

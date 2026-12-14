@@ -1184,6 +1184,9 @@ async fn approve(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let mut b = load_batch(&st, &ctx, id).await?;
+    for supplier in b.data.items.iter().filter_map(|i| i.supplier_id) {
+        crate::sanctions::hold_supplier_confirmed(&st, &ctx, supplier).await?;
+    }
     if b.status == "pending" && !can_approve(&ctx, &b) {
         return Err(AppError::conflict("own_batch", "Another admin or the owner must approve a batch you made"));
     }

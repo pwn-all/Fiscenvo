@@ -306,6 +306,7 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
         total += ids.len() as u64;
         crate::revisions::forget(db, &ids).await?; // their amendment history goes with them
+        crate::review::forget(db, &ids).await?;
     }
     Ok(total)
 }

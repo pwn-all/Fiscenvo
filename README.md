@@ -513,7 +513,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   Everything runs through a clearing account. A report is booked once, overlapping periods are flagged,
   and next to the Amazon.ae plugin only fees and payouts are booked ([details](docs/MARKETPLACES.md)).
 - **A practice view** for accountants: every client company with its VAT and Corporate Tax deadlines,
-  filing status, receivables, approvals and drafts on one page.
+  filing status, receivables, approvals and drafts on one page, plus the next excise return, the WPS
+  payday and a GPSSA date, and a work board of those jobs.
+- **Registers, review, AML and sanctions**: registers of beneficial owners and of partners or shareholders
+  (Cabinet Decision 109/2023), which also feed Corporate Tax loss continuity (Art. 39); a review queue for
+  records made by API tokens or members below accountant; an optional AML profile for dealers in precious
+  metals and stones and for real-estate brokers (AED 55,000 cash threshold, linked payments, cases); and
+  local sanctions screening against a list the company loads ([details](docs/COMPLIANCE.md#registers-review-aml-sanctions-and-uae-pass)).
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read

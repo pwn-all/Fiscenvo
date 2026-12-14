@@ -70,7 +70,7 @@
 	}
 
 	async function remove(id: string) {
-		if (!(await ask({ title: t('fa.remove'), danger: true }))) return;
+		if (!(await ask({ title: t('ftaa.remove'), danger: true }))) return;
 		try {
 			acc = await del<TaxAccount>(`${url}/entries/${id}`);
 			toast(t('fa.removed'));
@@ -88,7 +88,7 @@
 		<div class="row between wrap">
 			<div class="stack tight grow">
 				<h2>{t('fa.title')}</h2>
-				<p class="small muted">{t('fa.hint')}</p>
+				<p class="small muted">{t('ftaa.hint')}</p>
 			</div>
 			{#if isAdmin()}<button class="btn primary" onclick={() => start()}><Icon name="plus" size={18} />{t('fa.record')}</button>{/if}
 		</div>
@@ -220,7 +220,7 @@
 							<span class="small muted">{date(e.on_date)} · {kindLabel(e.kind)}{e.period_start ? ` · ${date(e.period_start)}` : ''}{e.reference ? ` · ${e.reference}` : ''}</span>
 						</span>
 						{#if isAdmin() && e.entry !== 'assessed' && !e.bank_tx_id}
-							<button class="btn ghost sm" onclick={() => remove(e.id)}>{t('fa.remove')}</button>
+							<button class="btn ghost sm" onclick={() => remove(e.id)}>{t('ftaa.remove')}</button>
 						{/if}
 					</li>
 				{/each}

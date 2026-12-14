@@ -97,6 +97,32 @@ pub struct CustomerData {
     /// Payment reminders stopped for it (a dispute, a promise to pay).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dunning_pause: Option<DunningPause>,
+    /// Customer due diligence for a DPMS or a broker (docs/COMPLIANCE.md "AML"). Absent on every customer saved before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cdd: Option<Cdd>,
+}
+
+/// Identification kept on the customer for a cash or wire movement at the AML threshold.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Cdd {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nationality: Option<String>,
+    /// ISO date. Screening uses it when the list names a date of birth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dob: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_licence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub representative: Option<String>,
 }
 
 /// Payment reminders stopped for a customer or an invoice (docs/SALES.md "Payment reminders"): until the day given
@@ -350,6 +376,20 @@ impl CustomerData {
         if let Some(p) = &self.dunning_pause {
             p.validate(&mut e, "dunning_pause.");
         }
+        if let Some(c) = &self.cdd {
+            for (field, value, max) in [
+                ("cdd.id_number", &c.id_number, 50),
+                ("cdd.nationality", &c.nationality, 100),
+                ("cdd.address", &c.address, 500),
+                ("cdd.purpose", &c.purpose, 1000),
+                ("cdd.trade_licence", &c.trade_licence, 100),
+                ("cdd.representative", &c.representative, 200),
+            ] {
+                e.opt_text(field, value, max);
+            }
+            e.opt("cdd.expiry", &c.expiry, |d| v::parse_date(d).is_some(), "invalid_date");
+            e.opt("cdd.dob", &c.dob, |d| v::parse_date(d).is_some(), "invalid_date");
+        }
         e.finish()
     }
 }
@@ -458,6 +498,8 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     tx.commit().await?;
     ctx.audit(&st.db, "customer.created", json!({ "customer_id": id })).await;
     crate::webhooks::emit(st, ctx.id, "customer.created", json!({ "object": "customer", "id": id })).await;
+    let dob = data.cdd.as_ref().and_then(|c| c.dob.as_deref()).and_then(v::parse_date);
+    crate::sanctions::screen(st, ctx, "customer", id, &data.name, dob).await?;
     Ok(Customer { id, data, created_at: rfc3339(now), updated_at: rfc3339(now) })
 }
 
@@ -526,6 +568,8 @@ pub async fn update(
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     let saved = store(&st, &ctx, id, data, version).await?;
+    let dob = saved.data.cdd.as_ref().and_then(|c| c.dob.as_deref()).and_then(v::parse_date);
+    crate::sanctions::screen(&st, &ctx, "customer", id, &saved.data.name, dob).await?;
     ctx.audit(&st.db, "customer.updated", json!({ "customer_id": id })).await;
     crate::rules::emit(&st, ctx.id, "customer", id, "updated", &changed, &[]).await;
     Ok(Json(saved))

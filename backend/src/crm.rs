@@ -93,6 +93,15 @@ pub struct DealData {
     /// Custom fields (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
+    /// A broker's property deal (docs/COMPLIANCE.md "AML"). Absent on every other deal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_price: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_cash: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_virtual_asset: Option<Decimal>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -376,6 +385,11 @@ pub struct DealIn {
     pub notes: Option<String>,
     /// Absent: an edit keeps the deal's values.
     pub custom_fields: Option<crate::custom_fields::Values>,
+    /// shortcut: omitted property fields stay as they are; a stage change never clears them.
+    pub property_price: Option<Decimal>,
+    pub property_unit: Option<String>,
+    pub property_cash: Option<Decimal>,
+    pub property_virtual_asset: Option<Decimal>,
 }
 
 /// Applies and validates an edit (or a new deal when `d` is the default).
@@ -398,6 +412,29 @@ async fn apply_deal(st: &AppState, ctx: &CompanyCtx, s: &Settings, d: &mut DealD
     }
     d.notes = req.notes.filter(|x| !x.trim().is_empty());
     e.opt_text("notes", &d.notes, 5000);
+    if req.property_price.is_some() {
+        d.property_price = req.property_price;
+    }
+    if req.property_unit.is_some() {
+        d.property_unit = req.property_unit.filter(|s| !s.trim().is_empty());
+    }
+    if req.property_cash.is_some() {
+        d.property_cash = req.property_cash;
+    }
+    if req.property_virtual_asset.is_some() {
+        d.property_virtual_asset = req.property_virtual_asset;
+    }
+    // AED amounts of a broker's property deal (the AML threshold is in AED).
+    e.opt_text("property_unit", &d.property_unit, 200);
+    for (field, value) in [
+        ("property_price", d.property_price),
+        ("property_cash", d.property_cash),
+        ("property_virtual_asset", d.property_virtual_asset),
+    ] {
+        if let Some(v) = value {
+            e.decimal(field, v, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
+        }
+    }
     let stage = req.stage.unwrap_or_else(|| d.stage.clone());
     let stage = if stage.is_empty() {
         s.stages.iter().find(|x| x.kind == "open").map(|x| x.id.clone()).unwrap_or_default()
@@ -574,7 +611,9 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
     apply_deal(st, ctx, &s, &mut d, req).await?;
     crate::custom_fields::check(st, ctx, "deal", None, &mut d.custom_fields).await?;
     let id = Uuid::now_v7();
+    deal_aml(st, ctx, id, &d, true).await?;
     save_deal(st, ctx, id, &d, true).await?;
+    deal_aml(st, ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
     crate::rules::emit(st, ctx.id, "deal", id, "created", &[], &[]).await;
     one_deal(st, ctx, id).await
@@ -613,7 +652,9 @@ async fn update_deal(
     let stage = d.stage.clone();
     apply_deal(&st, &ctx, &s, &mut d, req).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "deal", Some(id), &mut d.custom_fields).await?;
+    deal_aml(&st, &ctx, id, &d, true).await?;
     save_deal(&st, &ctx, id, &d, false).await?;
+    deal_aml(&st, &ctx, id, &d, false).await?;
     ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
     crate::rules::emit(&st, ctx.id, "deal", id, "updated", &changed, &[]).await;
     if d.stage != stage {
@@ -643,6 +684,7 @@ pub async fn set_stage_by(st: &AppState, ctx: &CompanyCtx, id: Uuid, stage: &str
         probability: d.probability,
         notes: d.notes.clone(),
         custom_fields: None,
+        ..Default::default()
     };
     let (mut d, was) = (d.clone(), d.stage);
     apply_deal(st, ctx, &s, &mut d, req).await?;
@@ -964,6 +1006,68 @@ pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppRes
     task_out(st, ctx, id).await
 }
 
+/// Inserts a task with `source` once. A second call with the same source returns the existing id.
+pub async fn ensure_task(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    source: &str,
+    title: &str,
+    due: Date,
+    assignee: Option<Uuid>,
+) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    if let Some(t) = load_tasks(st, ctx).await?.into_iter().find(|t| t.data.source.as_deref() == Some(source)) {
+        return Ok(t.id);
+    }
+    let assignee = assignee.unwrap_or(ctx.auth.user_id);
+    if !is_member(st, ctx, assignee).await? {
+        return Err(AppError::field("assignee_id", "invalid"));
+    }
+    let id = Uuid::now_v7();
+    let data = TaskData { title: title.into(), source: Some(source.into()), ..Default::default() };
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data) \
+         VALUES ($1, $2, $3, $4, NULL, false, $5)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(assignee)
+    .bind(due)
+    .bind(seal_doc(&ctx.dek, "crm_tasks", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "crm.task_created", json!({ "task_id": id })).await;
+    Ok(id)
+}
+
+/// A broker property deal's cash or virtual-asset portion, checked before the save and recorded after it.
+async fn deal_aml(st: &AppState, ctx: &CompanyCtx, id: Uuid, d: &DealData, before: bool) -> AppResult<()> {
+    let on = crate::invoices::today();
+    for (kind, method, amount) in
+        [("deal_cash", "cash", d.property_cash), ("deal_va", "virtual_asset", d.property_virtual_asset)]
+    {
+        let Some(amount) = amount.filter(|a| *a > Decimal::ZERO) else { continue };
+        let ev = crate::aml::Event {
+            contact_id: d.customer_id,
+            amount,
+            method: method.into(),
+            source_kind: kind.into(),
+            source_id: id,
+            on,
+            entity: false,
+            foreign: false,
+        };
+        if before {
+            crate::aml::before_save(st, ctx, &ev).await?;
+        } else {
+            crate::aml::after_save(st, ctx, &ev).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn task_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let names = members(st, ctx).await?;
     let t = load_tasks(st, ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
@@ -1114,6 +1218,11 @@ async fn notifications(
         body["hr_documents"] = crate::people::bell(&st, &ctx).await?;
         // Cheques to deposit or fund this week, stale and bounced ones (cheques.rs).
         body["cheques"] = crate::cheques::bell(&st, &ctx).await?;
+        // Records waiting for a review, and files near their expiry date (a count; the member sees only their areas).
+        if let Some(list) = body["notices"].as_array_mut() {
+            list.extend(crate::review::bell(&st, &ctx).await?);
+            list.extend(crate::files::expiry_notices(&st, &ctx).await?);
+        }
         // Documents requested from this member, and their own requests and signatures (files/links.rs).
         let files = crate::files::links::notices(&st, &ctx).await?;
         match body["notices"].as_array_mut() {

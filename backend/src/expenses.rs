@@ -1827,6 +1827,21 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
+    crate::review::consider(&st, &ctx, "expense", e.id, None).await?;
+    // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
+    if let Some(m) = e.data.payment_method.as_deref() {
+        let ev = crate::aml::Event {
+            contact_id: e.data.supplier_id,
+            amount: round2(e.data.gross() * e.data.fx()),
+            method: crate::aml::money_method(m),
+            source_kind: "expense".into(),
+            source_id: e.id,
+            on: date,
+            entity: false,
+            foreign: false,
+        };
+        crate::aml::after_save(&st, &ctx, &ev).await?;
+    }
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     Ok((StatusCode::CREATED, Json(out(&e, false, frozen))).into_response())
 }
@@ -2384,6 +2399,16 @@ async fn add_payment(
     }
     .filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();
+    let pay = crate::aml::Event {
+        contact_id: bill.data.supplier_id,
+        amount: round2(req.amount * rate.unwrap_or_else(|| bill.data.fx())),
+        method: crate::aml::money_method(&method),
+        source_kind: "expense_payment".into(),
+        source_id: pid,
+        on: date,
+        entity: false,
+        foreign: false,
+    };
     let mut tx = ctx.begin(&st.db).await?;
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
         ensure_payable(b)?;
@@ -2407,6 +2432,7 @@ async fn add_payment(
     })
     .await?;
     tx.commit().await?;
+    crate::aml::after_save(&st, &ctx, &pay).await?;
     ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
@@ -2453,6 +2479,7 @@ async fn delete_payment(
         .await?;
     }
     tx.commit().await?;
+    crate::aml::forget(&st, &ctx, pid).await?;
     ctx.audit(&st.db, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await;
     Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
 }

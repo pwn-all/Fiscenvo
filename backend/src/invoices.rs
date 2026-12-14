@@ -2093,6 +2093,7 @@ pub async fn issue_with(
     )
     .await
     .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    crate::sanctions::hold_customer(st, ctx, customer.id).await?;
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
     if !s.doc.input.credit() && s.doc.input.due_date.is_none() && !s.doc.input.deemed() {
@@ -3031,6 +3032,9 @@ pub async fn record_payment_replacing(
 ) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
     let mut s = load(st, ctx, id).await?;
+    if let Some(cid) = s.doc.input.customer_id {
+        crate::sanctions::hold_customer(st, ctx, cid).await?;
+    }
     let before = s.doc.payments.len();
     if let Some(old) = replacing {
         s.doc.payments.retain(|p| p.id != old || p.applied_with.is_some());
@@ -3082,6 +3086,17 @@ pub async fn record_payment_replacing(
         }
     }
     let pid = Uuid::now_v7();
+    let pay = crate::aml::Event {
+        contact_id: s.doc.input.customer_id,
+        // The AED threshold, at the rate the money is worth.
+        amount: round2(req.amount * rate.unwrap_or_else(|| s.doc.fx())),
+        method: crate::aml::money_method(&req.method),
+        source_kind: "invoice_payment".into(),
+        source_id: pid,
+        on: v::parse_date(&req.date).unwrap_or_else(crate::invoices::today),
+        entity: false,
+        foreign: false,
+    };
     s.doc.payments.push(Payment {
         id: pid,
         date: req.date,
@@ -3105,10 +3120,13 @@ pub async fn record_payment_replacing(
         return Err(AppError::field("date", "before_write_off"));
     }
     let stale = crate::payments::retire_stale_link(&mut s);
+    crate::aml::before_save(st, ctx, &pay).await?;
     save(st, ctx, &mut s).await?;
+    crate::aml::after_save(st, ctx, &pay).await?;
     let action = if s.kind == "credit_note" { "invoice.refund_recorded" } else { "invoice.payment_recorded" };
     ctx.audit(&st.db, action, json!({ "invoice_id": id, "payment_id": pid })).await;
     if let Some(old) = replaced {
+        crate::aml::forget(st, ctx, old).await?;
         // As if it had been deleted first: the audit trail and webhook consumers see both changes.
         ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": old })).await;
         let status = s.payment_status(&s.doc.totals());
@@ -3312,6 +3330,7 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
         }
         None => save(st, ctx, &mut s).await?,
     }
+    crate::aml::forget(st, ctx, pid).await?;
     ctx.audit(&st.db, "invoice.payment_removed", json!({ "invoice_id": id, "payment_id": pid })).await;
     let status = s.payment_status(&s.doc.totals());
     let data = json!({ "object": s.kind, "id": s.id, "number": s.number, "status": status, "payment_id": pid });

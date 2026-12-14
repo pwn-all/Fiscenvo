@@ -20,6 +20,7 @@
 	import FxSettings from './FxSettings.svelte';
 	import MigrateWizard from './MigrateWizard.svelte';
 	import MigrationApps from './MigrationApps.svelte';
+	import UaepassSettings from './UaepassSettings.svelte';
 
 	let { cid, focus = null, onfinish }: { cid: string; focus?: SetupStep | null; onfinish: () => void } = $props();
 	const url = $derived(`/api/companies/${cid}/setup`);
@@ -39,6 +40,7 @@
 		fx: 'globe',
 		migrate: 'database',
 		crm: 'kanban',
+		uaepass: 'key',
 		team: 'users'
 	};
 
@@ -162,7 +164,9 @@
 									<p class="small grow">{t('onb.crm.note')}</p>
 									<a class="btn" href="/c/{cid}/crm"><Icon name="kanban" size={18} />{t('onb.crm.open')}</a>
 								</div>
-							{:else}
+							{:else if id === 'uaepass'}
+								<UaepassSettings {cid} />
+							{:else if id === 'team'}
 								<div class="row between link">
 									<p class="small grow">{t('onb.team.note')}</p>
 									<a class="btn" href="/c/{cid}/team"><Icon name="user-plus" size={18} />{t('onb.team.open')}</a>

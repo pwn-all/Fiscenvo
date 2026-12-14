@@ -78,6 +78,7 @@ import * as treasury from './modules/treasury.ts';
 import * as receivables from './modules/receivables.ts';
 import * as cheques from './modules/cheques.ts';
 import * as workflows from './modules/workflows.ts';
+import * as compliance from './modules/compliance.ts';
 
 export const en = {
 	...coreEn,
@@ -156,6 +157,7 @@ export const en = {
 	...receivables.en,
 	...cheques.en,
 	...workflows.en,
+	...compliance.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -239,4 +241,5 @@ export const ar: Record<Key, string> = {
 	...receivables.ar,
 	...cheques.ar,
 	...workflows.ar,
+	...compliance.ar,
 };

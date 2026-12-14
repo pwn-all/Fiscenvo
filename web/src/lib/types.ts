@@ -239,6 +239,18 @@ export type Customer = {
 	dunning_pause?: { until?: string | null; reason?: string | null } | null;
 	/** On GET: its limit and hold with what it owes and has on order (AED). */
 	credit?: import('./receivables.ts').Credit;
+	/** Customer due diligence for a dealer in precious metals and stones or a real-estate broker (docs/COMPLIANCE.md "AML"). */
+	cdd?: Cdd;
+};
+export type Cdd = {
+	id_number?: string;
+	expiry?: string;
+	nationality?: string;
+	dob?: string;
+	address?: string;
+	purpose?: string;
+	trade_licence?: string;
+	representative?: string;
 };
 /** A self-billing agreement: from when, until when (none: open-ended), and whether it leaves credit notes out. */
 export type SelfBillingAgreement = { agreed_on: string; valid_until?: string | null; invoices_only?: boolean };
@@ -1177,6 +1189,8 @@ export type CtFigures = {
 	payable: string;
 	warnings: string[];
 	inputs: CtInputs;
+	/** What Art. 39 continuity was taken as; `register`: the shareholder register said so (no answer stored). */
+	loss_continuity?: { holds: boolean; register: boolean };
 	transfer_pricing?: TpSchedule;
 	/** Present for a Qualifying Free Zone Person. */
 	qfzp?: QfzpResult | null;

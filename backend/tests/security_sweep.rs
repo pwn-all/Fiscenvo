@@ -450,6 +450,11 @@ const FIXED: &[(&str, &str)] = &[
     // Closing the books to before anything the seed records (`closing.rs`).
     ("close/", "2025-12-31"),
     ("cheques/{id}/", "deposit"),
+    ("aml/cases/", "00000000-0000-0000-0000-000000000000"),
+    ("registers/shareholders/", "00000000-0000-0000-0000-000000000000"),
+    ("review/", "invoice"),
+    ("review/{kind}/", "00000000-0000-0000-0000-000000000000"),
+    ("screening/hits/", "00000000-0000-0000-0000-000000000000"),
 ];
 
 /// Record kinds this sweep cannot create without an outside service (a bank bridge, Twilio, a CRM, a
@@ -482,6 +487,7 @@ pub const UNSEEDED: &[&str] = &[
 
 /// Every key the routes need (`route_inventory` checks this list against the source).
 pub const KEYS: &[&str] = &[
+    "aml/cases/",
     "attendance/leave/",
     "attendance/me/leave/",
     "attendance/people/",
@@ -584,9 +590,13 @@ pub const KEYS: &[&str] = &[
     "recruitment/jobs/",
     "recurring/",
     "recurring-bills/",
+    "registers/shareholders/",
     "report-packs/",
     "reports/vat-registers/",
+    "review/",
+    "review/{kind}/",
     "sales-orders/",
+    "screening/hits/",
     "shares/",
     "stock/assemblies/",
     "stock/counts/",
@@ -1392,6 +1402,7 @@ mod ladder {
         "time-entries",
         "timer",
         "timesheet",
+        "custom-reports/preview",
         "attendance/me",
         "people/me",
         "chats",
@@ -1405,10 +1416,19 @@ mod ladder {
 
     /// Exact routes a viewer writes: their own expense claims (as any member) and their own API tokens, which
     /// act with the viewer's role (never another member's: `tokens/{id}` stays refused).
-    const VIEWER_WRITES_EXACT: &[&str] = &["claims", "claims/{id}", "claims/{id}/submit", "tokens"];
+    /// A payment justification is read with a POST (not its AI draft, which spends the company's AI budget).
+    const VIEWER_WRITES_EXACT: &[&str] = &[
+        "claims",
+        "claims/{id}",
+        "claims/{id}/submit",
+        "tokens",
+        "justification",
+        "justification/pdf",
+        "justification/zip",
+    ];
 
     /// Routes only an owner reaches (an admin is refused): key rotation and the recovery key.
-    const OWNER_ONLY: &[&str] = &["rotate-key", "recovery-key"];
+    const OWNER_ONLY: &[&str] = &["rotate-key", "recovery-key", "members/{uid}/role"];
 
     /// Why `role` must be refused `method` on a route (`template`: its tail with `{param}`s; `concrete`: with
     /// the values sent, which the area map reads for history, trash and custom field values), if it must.

@@ -1,6 +1,6 @@
 //! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
 //! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices, bulk
-//! e-invoice submission and open items at a cut-over.
+//! e-invoice submission, open items at a cut-over and sanctions lists.
 //! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
 //! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
 //! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
@@ -282,6 +282,12 @@ async fn fuzz_api_imports() {
             "opening items",
             format!("{base}/opening-items/preview"),
             json!({ "cutover": "2026-06-30", "kind": "invoices", "rows": open_rows }),
+        ),
+        (
+            "sanctions list",
+            format!("{base}/screening/lists"),
+            json!({ "version": format!("fuzz-{run}"), "filename": "un.xml",
+                "file": "PENPTlNPTElEQVRFRF9MSVNUPjxJTkRJVklEVUFMPjxGSVJTVF9OQU1FPk11aGFtbWFkPC9GSVJTVF9OQU1FPjxTRUNPTkRfTkFNRT5BbC1YPC9TRUNPTkRfTkFNRT48L0lORElWSURVQUw+PC9DT05TT0xJREFURURfTElTVD4=" }),
         ),
     ];
     let puts: Vec<(&str, String, Value)> = vec![

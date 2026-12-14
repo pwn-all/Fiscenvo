@@ -2370,3 +2370,15 @@ mod cheques {
         });
     }
 }
+
+#[test]
+fn fuzz_sanctions_list() {
+    let xml = r#"<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>Muhammad</FIRST_NAME><SECOND_NAME>Al-X</SECOND_NAME><INDIVIDUAL_DATE_OF_BIRTH><DATE>1980-01-15</DATE></INDIVIDUAL_DATE_OF_BIRTH></INDIVIDUAL></CONSOLIDATED_LIST>"#;
+    const D: &[&[u8]] = &[b"<", b">", b"PK"];
+    fuzz("sanctions list", seeds(&[xml]), D, nasty_texts(), 800, |b| {
+        let _ = crate::sanctions::parse_list(b, "list.xml");
+        let _ = crate::sanctions::parse_list(b, "list.xlsx");
+    });
+    assert_eq!(crate::sanctions::parse_list(xml.as_bytes(), "un.xml").len(), 1);
+    assert!(crate::sanctions::parse_list(b"not a list", "list.xml").is_empty());
+}

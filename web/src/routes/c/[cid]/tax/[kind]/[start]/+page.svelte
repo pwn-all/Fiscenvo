@@ -53,7 +53,7 @@
 	let corrErrors = $state<Record<string, string>>({});
 	let notes = $state('');
 	let sbr = $state(false);
-	let ctIn = $state<CtInputs>({ basis: 'accrual', cash_basis_approved: false, loss_continuity: true, turnover: '' });
+	let ctIn = $state<CtInputs>({ basis: 'accrual', cash_basis_approved: false, loss_continuity: null, turnover: '' });
 	let refund = $state(false);
 	// Boxes 2 and 6 as EmaraTax prefills them, and box 7 (sent only once edited: older returns keep a VAT-only box 7).
 	const blank = () => ({ amount: '', vat: '' });
@@ -81,7 +81,7 @@
 		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
 		const relief: Record<string, string | undefined> = next.vat?.bad_debt_relief ?? {};
 		const auto = (box: string) =>
-			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box];
+			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box as VatBoxId];
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
 			const v = auto(b.box) ? '0.00' : b.adjustment;
@@ -103,7 +103,7 @@
 			ctIn = {
 				basis: next.ct.inputs.basis ?? next.ct.basis_requested,
 				cash_basis_approved: !!next.ct.inputs.cash_basis_approved,
-				loss_continuity: next.ct.inputs.loss_continuity ?? true,
+				loss_continuity: next.ct.inputs.loss_continuity ?? null,
 				turnover: next.ct.inputs.turnover ?? '',
 				qfzp_conditions: { ...(next.ct.inputs.qfzp_conditions ?? {}) }
 			};

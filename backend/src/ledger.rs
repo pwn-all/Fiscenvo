@@ -417,7 +417,7 @@ pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettin
     row.map(|d| open_doc(&ctx.dek, "ledger_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
 }
 
-async fn save_settings(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
+pub(crate) async fn save_settings(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &LedgerSettings) -> AppResult<()> {
     crate::revisions::track(&mut *db, ctx, "ledger_settings", ctx.id, s).await?;
     sqlx::query(
         "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \

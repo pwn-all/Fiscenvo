@@ -1127,7 +1127,7 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(choices('sales', 'none'), ['none']);
 	assert.deepEqual(choices('payroll', 'full'), ['full', 'view', 'none'], 'an admin has no totals level');
 	assert.deepEqual(choices('payroll', 'none'), ['totals', 'none'], 'the one grant: payroll totals');
-	assert.equal(AREAS.length, 16);
+	assert.equal(AREAS.length, 17);
 	assert.equal(areaOf(`${c}/time`), null, 'everyone keeps their own clock');
 	assert.equal(seesAll(levels0({ payroll: 'none', attendance: 'none' }), false), true, 'closed by an accountant role');
 	assert.equal(seesAll(levels0({ attendance: 'none' }), true), false, 'an admin without attendance');

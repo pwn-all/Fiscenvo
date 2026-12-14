@@ -1,8 +1,8 @@
 <script lang="ts">
 	// The practice view: every company of the signed-in person, with what needs attention.
 	import { onMount } from 'svelte';
-	import { get } from '#lib/api.ts';
-	import { errorText } from '#lib/state.svelte.ts';
+	import { get, post } from '#lib/api.ts';
+	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import Icon from '#lib/components/Icon.svelte';
@@ -23,7 +23,11 @@
 		ct?: Due;
 		approvals?: number;
 		last_bank_import?: string | null;
+		excise?: Due;
+		wps?: { due_date: string } | null;
+		gpssa?: { due_date: string } | null;
 	};
+	type Job = { id: string; title: string; due_date: string | null; source: string; done: boolean; company: string };
 	type View = { companies: Row[]; total: number; truncated: boolean };
 	type Filter = 'all' | 'soon' | 'overdue' | 'review';
 	type Sort = 'deadline' | 'overdue' | 'name';
@@ -32,14 +36,43 @@
 	let error = $state('');
 	let filter = $state<Filter>('all');
 	let sort = $state<Sort>('deadline');
+	let board = $state<Job[] | null>(null);
+	let boardKind = $state('all');
+	let busy = $state(false);
+
+	async function loadBoard() {
+		const res = await get<{ companies: { name: string; available: boolean; tasks?: { id: string; title: string; due_date: string | null; source: string; done: boolean }[] }[] }>('/api/practice/board');
+		board = res.companies.flatMap((c) => (c.tasks ?? []).map((task) => ({ ...task, company: c.name })));
+	}
 
 	onMount(async () => {
 		try {
 			view = await get<View>('/api/practice');
+			await loadBoard();
 		} catch (e) {
 			error = errorText(e);
 		}
 	});
+
+	async function createJobs() {
+		const companies = (view?.companies ?? []).filter((c) => c.available).map((c) => c.id);
+		if (!companies.length) return;
+		busy = true;
+		try {
+			await post('/api/practice/jobs', { companies, kinds: JOBS });
+			await loadBoard();
+			toast(t('pr.jobs_done'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	const JOBS = ['vat', 'ct', 'excise', 'wps', 'gpssa', 'reconciliation', 'close', 'pack'];
+	// `practice:<kind>:<period>`: the kind and the period the job is for.
+	const jobOf = (j: Job) => (j.source ?? '').split(':');
+	const shownJobs = $derived((board ?? []).filter((j) => boardKind === 'all' || jobOf(j)[1] === boardKind));
 
 	const next = (r: Row): Due => [r.vat, r.ct].filter((d): d is NonNullable<Due> => !!d).sort((a, b) => a.due_date.localeCompare(b.due_date))[0] ?? null;
 	const late = (r: Row) => [r.vat, r.ct].some((d) => d && d.days_left < 0);
@@ -128,6 +161,9 @@
 								<span dir="ltr" class:late={owing(r)}>{money(r.overdue)}{#if r.overdue_count} · {r.overdue_count}{/if}</span>
 							</div>
 							<div class="stack tiny"><span class="small muted">{t('pr.drafts')}</span><span>{r.draft_count ?? 0}</span></div>
+							{@render deadline(t('pr.excise'), r.excise ?? null)}
+							<div class="stack tiny"><span class="small muted">{t('pr.wps')}</span><span>{r.wps?.due_date ? date(r.wps.due_date) : '—'}</span></div>
+							<div class="stack tiny"><span class="small muted">{t('pr.gpssa')}</span><span>{r.gpssa?.due_date ? date(r.gpssa.due_date) : '—'}</span></div>
 							{#if r.role === 'owner' || r.role === 'admin'}
 								<div class="stack tiny"><span class="small muted">{t('pr.approvals')}</span><span class:late={(r.approvals ?? 0) > 0}>{r.approvals ?? 0}</span></div>
 							{/if}
@@ -146,10 +182,39 @@
 				</li>
 			{/each}
 		</ul>
+		<section class="stack board" aria-labelledby="pr-board">
+			<div class="row between wrap">
+				<h2 id="pr-board">{t('pr.board')}</h2>
+				<button class="btn primary" type="button" disabled={busy} onclick={createJobs}>{t('pr.jobs')}</button>
+			</div>
+			<label class="row sort">
+				<span class="small muted">{t('pr.board_kind')}</span>
+				<select bind:value={boardKind}>
+					{#each ['all', ...JOBS] as k (k)}
+						<option value={k}>{k === 'all' ? tc('pr.filter', 'all') : tc('pr.job', k)}</option>
+					{/each}
+				</select>
+			</label>
+			{#if !shownJobs.length}
+				<p class="muted">{t('pr.board_empty')}</p>
+			{:else}
+				<ul class="companies">
+					{#each shownJobs as j (j.id)}
+						<li class="card row between wrap">
+							<span><strong>{j.company}</strong> · {jobOf(j)[1] ? tc('pr.job', jobOf(j)[1]) : j.title}</span>
+							<span>{j.due_date ? date(j.due_date) : '—'}{#if j.done} · ✓{/if}</span>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
 	{/if}
 </div>
 
 <style>
+	.board {
+		margin-block-start: 28px;
+	}
 	.controls {
 		gap: 10px;
 		margin-bottom: 12px;

@@ -10,7 +10,7 @@
 
 <section class="card stack">
 	<div class="row between wrap">
-		<h2>{t('reg.title')}</h2>
+		<h2>{t('regt.title')}</h2>
 		<span class="badge {r.status ? tone[r.status] : 'ok'}">{r.status ? t(`reg.st.${r.status}`, { date: date(r.apply_by ?? '') }) : t('reg.st.none')}</span>
 	</div>
 	<p class="small muted">{t('reg.hint')}</p>

@@ -114,6 +114,14 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("plugin_installs", "plugins"),
     ("migration_records", "history"),
     ("revisions", "history"),
+    ("registers", "registers"),
+    ("register_settings", "registers"),
+    ("review_items", "review"),
+    ("aml_settings", "aml"),
+    ("aml_events", "aml"),
+    ("aml_cases", "aml"),
+    ("screening_settings", "screening"),
+    ("screening_hits", "screening"),
 ];
 
 /// Company tables left out: `(table, group, reason)`. Groups: `secrets` (enter them again), `members`
@@ -152,6 +160,7 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
         "links",
         "Share, signature and upload links of files: create them again (signed copies and received files are in the files)",
     ),
+    ("uaepass_settings", "secrets", "UAE PASS client credentials: enter them again"),
     ("audit_log", "logs", "The audit log stays on the server that wrote it; an imported log could not be trusted"),
     ("webhook_events", "transient", "Webhook events waiting for delivery"),
     ("payroll_reminders", "transient", "Payroll due reminders already emailed: the current ones are sent again"),
@@ -196,6 +205,8 @@ pub const NOT_COMPANY_DATA: &[(&str, &str)] = &[
     ("backup_chunks", "backup parts in transit"),
     ("fx_rates", "public exchange rates, fetched again when needed"),
     ("public_holidays", "public data: the official holidays of the Federal Government, kept by the operator"),
+    ("sanctions_lists", "public sanctions lists, loaded again by an admin"),
+    ("sanctions_entries", "rows of a public sanctions list"),
 ];
 
 /// Columns of the `companies` row a restore brings back. The rest are listed in `SKIPPED_COLUMNS`.

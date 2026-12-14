@@ -30,6 +30,7 @@ pub const STEPS: &[&str] = &[
     "fx",
     "migrate",
     "crm",
+    "uaepass",
     "team",
 ];
 const MARKS: &[&str] = &["done", "skipped"];
@@ -83,6 +84,7 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
         ("fx", r.get("fx")),
         ("migrate", r.get("migrate")),
         ("crm", r.get("crm")),
+        ("uaepass", crate::uaepass::configured(st, ctx.id).await?),
         ("team", r.get("team")),
     ];
     Ok(on.into_iter().filter(|(_, yes)| *yes).map(|(step, _)| step).collect())

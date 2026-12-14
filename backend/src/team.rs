@@ -35,6 +35,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/members", get(list))
         .route("/api/companies/{cid}/members/{uid}", delete(revoke))
+        .route("/api/companies/{cid}/members/{uid}/role", axum::routing::put(change_role))
         .route("/api/companies/{cid}/members/{uid}/regrant", post(regrant))
         .route("/api/companies/{cid}/members/{uid}/require-password-change", post(require_password_change))
         .route("/api/companies/{cid}/invitations", post(invite))
@@ -307,6 +308,64 @@ async fn accept(
     )
     .await;
     Ok(Json(json!({ "company_id": inv.company_id })))
+}
+
+#[derive(Deserialize)]
+struct RoleIn {
+    role: String,
+    password: String,
+}
+
+/// Owners change a member's role. No self-promotion. The last owner cannot be demoted (`409 last_owner`). The
+/// member's area restrictions that still lower the new role stay (`access::revalidate`); nothing is granted by a
+/// role change. The company key is not rotated (the member already holds it); revoking a member still rotates it.
+async fn change_role(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, uid)): Path<(Uuid, Uuid)>,
+    Input(req): Input<RoleIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    ctx.require(Role::Owner)?;
+    auth::confirm_password(&st, ctx.auth.user_id, &req.password).await?;
+    let new = Role::parse(&req.role).ok_or_else(|| AppError::field("role", "invalid"))?;
+    let mut tx = st.db.begin().await?;
+    // Locked first, as revocation does: two owners stepping down at once are counted one after the other.
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+    let current: Option<(String, String)> =
+        sqlx::query_as("SELECT role, access::text FROM memberships WHERE company_id = $1 AND user_id = $2")
+            .bind(ctx.id)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (current, stored) = current.ok_or_else(AppError::not_found)?;
+    let current = Role::parse(&current).ok_or_else(AppError::not_found)?;
+    if uid == ctx.auth.user_id && new > current {
+        return Err(AppError::forbidden());
+    }
+    if current == Role::Owner && new != Role::Owner {
+        let owners: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memberships WHERE company_id = $1 AND role = 'owner'")
+                .bind(ctx.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if owners <= 1 {
+            return Err(AppError::conflict(
+                "last_owner",
+                "The company needs another owner before this one can step down",
+            ));
+        }
+    }
+    let access = crate::access::revalidate(new, crate::access::limits(current, &stored)?);
+    sqlx::query("UPDATE memberships SET role = $3, access = $4::jsonb WHERE company_id = $1 AND user_id = $2")
+        .bind(ctx.id)
+        .bind(uid)
+        .bind(new.as_str())
+        .bind(json!(access).to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "member.role_changed", json!({ "user_id": uid, "role": new.as_str() })).await;
+    Ok(Json(json!({ "user_id": uid, "role": new.as_str() })))
 }
 
 async fn revoke(

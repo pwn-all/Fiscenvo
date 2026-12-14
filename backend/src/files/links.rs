@@ -332,6 +332,8 @@ struct SignIn {
     days: Option<u32>,
     /// Email the link to the signer.
     send: bool,
+    /// `simple` (the typed acceptance) or `uaepass`. Existing links stay `simple`.
+    method: Option<String>,
 }
 
 /// Asks an outside person to accept a PDF or an image: they read it, type their name and accept. A member's
@@ -400,6 +402,16 @@ async fn sign(
         items: vec![(item, bytes)],
     };
     let mut out = create(&st, &ctx, n).await?;
+    if req.method.as_deref() == Some("uaepass") {
+        if let Some(link) = out["id"].as_str().and_then(|s| s.parse::<Uuid>().ok()) {
+            sqlx::query("UPDATE file_links SET sign_method = 'uaepass' WHERE id = $1 AND company_id = $2")
+                .bind(link)
+                .bind(ctx.id)
+                .execute(&st.db)
+                .await?;
+            out["method"] = json!("uaepass");
+        }
+    }
     if let (true, Some(to)) = (req.send, email) {
         let (subject, body) = mail_sign(&company, &f.data.name, out["url"].as_str().unwrap_or_default());
         out["emailed"] = json!(send(&st, &ctx, to, subject, body).await?);
