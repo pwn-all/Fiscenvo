@@ -981,8 +981,17 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
         (false, None) => below.iter().for_each(|(i, _)| e.add(format!("lines.{i}"), "below_emirati_minimum_wage")),
     }
     e.finish()?;
-    // The accounts the run books to, moved off codes the company's own accounts already hold.
-    crate::ledger::claim_roles(st, ctx, ROLES).await?;
+    // The role accounts the run books to need a code of their own (`ledger::role_code`).
+    let custom = crate::ledger::settings(st, ctx).await?.accounts;
+    let pension = run.data.lines.iter().any(|l| l.pension.is_some());
+    let recovered = run.data.lines.iter().any(|l| !l.recovered().is_zero());
+    for (books, code) in
+        [(pension, acct::PENSION_PAYABLE), (pension, acct::PENSION_EMPLOYER), (recovered, acct::EMPLOYEE_ADVANCES)]
+    {
+        if books {
+            crate::ledger::role_code_for(&custom, code)?;
+        }
+    }
     run.status = "approved".into();
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
@@ -1011,9 +1020,6 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
     }
     Ok(run)
 }
-
-/// The accounts payroll adds to the default chart (`ledger::claim_roles`).
-const ROLES: &[&str] = &[acct::EMPLOYEE_ADVANCES, acct::PENSION_PAYABLE, acct::PENSION_EMPLOYER];
 
 /// MOHRE's minimum monthly wage for UAE nationals in the private sector, AED 6,000 from 1 January 2026: for work
 /// permits issued from then (joiners here), and for everyone from 1 July 2026 (earlier contracts had until 30 June).
@@ -1141,13 +1147,13 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
     let settings = load_settings(st, ctx).await?;
     let pay_account = settings.payment_account.unwrap_or_else(|| acct::BANK.into());
     let employees = load_employees(st, ctx).await?;
-    let roles = Roles::of(&crate::ledger::settings(st, ctx).await?);
+    let roles = Roles::of(&crate::ledger::settings(st, ctx).await?.accounts);
     let mut out = run_postings(&runs, &employees, &pay_account, &roles);
     out.extend(loans::postings(&loans::load(st, ctx, None).await?, &roles).into_iter().map(|p| (None, p)));
     Ok(out)
 }
 
-/// The codes of the accounts payroll adds to the default chart, where the company has them (`ledger::role`).
+/// The company's codes of the role accounts payroll books to (`ledger::role_code`).
 pub(crate) struct Roles {
     advances: String,
     pension: String,
@@ -1155,8 +1161,8 @@ pub(crate) struct Roles {
 }
 
 impl Roles {
-    fn of(s: &crate::ledger::LedgerSettings) -> Self {
-        let role = |c: &str| crate::ledger::role(s, c).to_string();
+    fn of(custom: &[crate::ledger::CustomAccount]) -> Self {
+        let role = |c: &str| crate::ledger::role_code(custom, c).unwrap_or_else(|| c.into());
         Roles {
             advances: role(acct::EMPLOYEE_ADVANCES),
             pension: role(acct::PENSION_PAYABLE),
@@ -2256,7 +2262,7 @@ mod tests {
     }
 
     fn roles() -> Roles {
-        Roles::of(&crate::ledger::LedgerSettings::default())
+        Roles::of(&[])
     }
 
     fn item(kind: &str, amount: &str) -> Deduction {

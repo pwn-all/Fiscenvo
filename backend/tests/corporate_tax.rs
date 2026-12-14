@@ -483,7 +483,7 @@ async fn exempt_person_and_net_interest() {
     assert_eq!((status.as_u16(), err["fields"]["code"].as_str()), (422, Some("taken")));
     let accounts = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
     let role = |code: &str| accounts.as_array().unwrap().iter().find(|a| a["code"] == code).map(|a| a["role"].clone());
-    assert_eq!((role("4150"), role("7150")), (Some(json!("interest_income")), Some(json!("interest_expense"))));
+    assert_eq!((role("4150"), role("7150")), (Some(json!("4150")), Some(json!("7150"))));
     let journal = |date: &str, debit: &str, credit: &str, amount: &str| json!({ "date": date, "memo": "Interest", "lines": [{ "account": debit, "debit": amount }, { "account": credit, "credit": amount }] });
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-06-30", "7150", "1010", "12000000"))).await;
     let limited = |f: &Value| has_check(f, "ct_interest_limitation_applies");

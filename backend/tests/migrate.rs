@@ -672,3 +672,64 @@ async fn moving_from_other_apps() {
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
     assert_eq!((tb["total_debit"].as_str(), tb["total_credit"].as_str()), (Some("5000.00"), Some("5000.00")), "{tb}");
 }
+
+/// An account added while an import waits to write the chart: the code the import planned is taken, so the import is
+/// refused instead of giving the code twice; run again, it takes the next free code.
+#[tokio::test]
+async fn an_import_never_gives_a_code_twice() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("codes-{run}@migrate.ae"), PW).await;
+    let cid = company(&mut ceo, "Falcon Codes LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let xml = "<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA>\
+        <TALLYMESSAGE><LEDGER NAME=\"Petty cash box\"><PARENT>Bank Accounts</PARENT><OPENINGBALANCE>-100.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>\
+        <TALLYMESSAGE><LEDGER NAME=\"Partner\"><PARENT>Capital Account</PARENT><OPENINGBALANCE>100.00</OPENINGBALANCE></LEDGER></TALLYMESSAGE>\
+        </REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>";
+    let started =
+        ceo.ok("POST", &format!("{base}/migrate"), Some(json!({ "source": "tally", "cutover": "2026-06-30" }))).await;
+    let id = started["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": xml }))).await;
+    let mapping = json!({ "accounts": { "Petty cash box": "new", "Partner": "new" } });
+
+    // Both wait for the chart: the account first, then the import, which planned 1600 before it waited.
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("bank_accounts:{cid}"))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (mut a, accounts) = (ceo.clone(), format!("{base}/ledger/accounts"));
+    let added = tokio::spawn(async move {
+        a.call("POST", &accounts, Some(json!({ "code": "1600", "name": "Deposits", "type": "asset" }))).await.0
+    });
+    common::wait_blocked(&db, 1, "pg_advisory_xact_lock").await;
+    let (mut b, import, body) = (ceo.clone(), format!("{base}/migrate/{id}/import"), mapping.clone());
+    let imported = tokio::spawn(async move { b.call("POST", &import, Some(body)).await });
+    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    hold.commit().await.unwrap();
+    let (added, (status, err)) = (added.await.unwrap(), imported.await.unwrap());
+    if added == StatusCode::CREATED {
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("chart_changed")), "{err}");
+        ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(mapping)).await;
+    } else {
+        assert_eq!((added, status), (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::OK), "{err}");
+    }
+    let chart = ceo.ok("GET", &format!("{base}/ledger/accounts"), None).await;
+    let mut codes: Vec<&str> =
+        chart.as_array().unwrap().iter().filter(|a| a["custom"] == true).filter_map(|a| a["code"].as_str()).collect();
+    codes.sort();
+    let all = codes.len();
+    codes.dedup();
+    assert_eq!((codes.len(), all), (all, 2 + usize::from(added == StatusCode::CREATED)), "{chart}");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    let petty = if added == StatusCode::CREATED { "1601" } else { "1600" };
+    assert_eq!((tb_row(&tb, petty), tb_row(&tb, "3300")), ((d("100"), Decimal::ZERO), (Decimal::ZERO, d("100"))));
+}

@@ -91,6 +91,8 @@ pub struct Co {
     pub owner: User,
     /// Random per run: emails and references never collide between runs.
     pub run: String,
+    /// Shown once when the company was created: it opens the company key.
+    pub recovery_key: String,
 }
 
 /// A UAE company profile (Dubai, VAT registered).
@@ -122,11 +124,10 @@ impl Co {
         let app = app(AppState::new(db.clone(), cfg));
         let run = crypto::hex(&crypto::random_bytes::<4>());
         let mut owner = new_user(&app, owner, &format!("owner-{run}@scenario.ae")).await;
-        let cid = owner.post("/api/companies", json!({ "profile": profile })).await["company"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        Some(Co { app, db, base: format!("/api/companies/{cid}"), cid, owner, run })
+        let created = owner.post("/api/companies", json!({ "profile": profile })).await;
+        let cid = created["company"]["id"].as_str().unwrap().to_string();
+        let recovery_key = created["recovery_key"].as_str().unwrap().to_string();
+        Some(Co { app, db, base: format!("/api/companies/{cid}"), cid, owner, run, recovery_key })
     }
 
     /// `base/path`.

@@ -1389,9 +1389,14 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         HashMap::new()
     };
     if !links.is_empty() {
-        // Approved purchases still in the books only: a pending or deleted one leaves the receipt owed.
-        let bills: HashMap<Uuid, StoredExpense> =
-            expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
+        // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the
+        // receipt owed.
+        let custom = ledger::settings(st, ctx).await?.accounts;
+        let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
+            .await?
+            .into_iter()
+            .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
+            .collect();
         for i in &items {
             if let Some(v) = vals.get(&i.id) {
                 out.extend(billed_receipts(i, v, &links, &bills));

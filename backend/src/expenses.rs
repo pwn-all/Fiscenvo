@@ -1887,13 +1887,20 @@ async fn apply_credit(
     if amount <= Decimal::ZERO || amount > most {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }
+    // The advance leaves the company's supplier advances account, as the advance's own entry booked it.
+    let account = if advance {
+        let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+        Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::SUPPLIER_ADVANCES)?)
+    } else {
+        None
+    };
     let on_bill = BillPayment {
         id: pid,
         date: today.clone(),
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
         reference: c.document_number.clone(),
-        account: advance.then(|| c.cost_account()),
+        account,
         applied_with: Some(credit_id),
         by: None,
     };

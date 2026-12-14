@@ -1584,7 +1584,7 @@ sessions get `403`.
 | POST | `…/migrate/:id/callback` | `{state, code?, error?, realm_id?, accounts_server?}` | `{id, status: "fetching"}`; reading continues in the background. `409 invalid_state` (wrong, used or expired state, another user), `409 access_denied`, `502 source_error` |
 | POST | `…/migrate/:id/tally` | `{xml}` | `MoveStatus`; `422 xml: invalid` |
 | GET / DELETE | `…/migrate/:id` | – | `MoveStatus` / `204` |
-| POST | `…/migrate/:id/import` | `{dry_run?, accounts?: {source_id: code \| "new"}, taxes?: {label: "S"\|"Z"\|"E"\|"O"}}` | dry run: `{dry_run: true, report}`; otherwise `{dry_run: false, result: counts}`; `409 cannot_import` while the report has blocking problems, `409 not_ready` before the data is read |
+| POST | `…/migrate/:id/import` | `{dry_run?, accounts?: {source_id: code \| "new"}, taxes?: {label: "S"\|"Z"\|"E"\|"O"}}` | dry run: `{dry_run: true, report}`; otherwise `{dry_run: false, result: counts}`; `409 cannot_import` while the report has blocking problems, `409 not_ready` before the data is read, `409 chart_changed` when an account added meanwhile holds a code the import planned for a new account (run it again) |
 | GET | `/api/companies/:cid/archive?q=&from=&to=` | – | Settled documents from the old app, newest first, up to 200: `[{id, source, kind, number, date, contact, currency, total, tax, balance, status, lines}]` |
 
 ```ts

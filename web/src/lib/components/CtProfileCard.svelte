@@ -29,7 +29,8 @@
 		get<Account[]>(`/api/companies/${cid}/ledger/accounts`).then((a) => (accounts = a), () => {});
 	});
 
-	const roleAccounts = $derived(accounts.filter((a) => a.role?.startsWith('interest_')));
+	// The interest roles (4150, 7150) at the company's codes of them.
+	const roleAccounts = $derived(accounts.filter((a) => a.role === '4150' || a.role === '7150'));
 	const taggable = $derived(accounts.filter((a) => (a.type === 'income' || a.type === 'expense') && !a.role && !p?.interest_accounts.includes(a.code)));
 	const label = (code: string) => {
 		const a = accounts.find((x) => x.code === code);

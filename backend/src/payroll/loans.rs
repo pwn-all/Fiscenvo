@@ -14,7 +14,7 @@ use sqlx::Row;
 use time::Date;
 use uuid::Uuid;
 
-use super::{Deduction, ROLES, Roles, Run, month_key, parse_month};
+use super::{Deduction, Roles, Run, month_key, parse_month};
 use crate::AppState;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -287,7 +287,9 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData) -> AppResult
             e.add("consent_file", "not_found");
         }
     }
-    e.finish()
+    e.finish()?;
+    // Lent into 1460, which needs a code of its own (`ledger::role_code`).
+    crate::ledger::role_code_for(&ledger.accounts, crate::ledger::acct::EMPLOYEE_ADVANCES).map(drop)
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<LoanIn>) -> AppResult<Response> {
@@ -296,7 +298,6 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     super::load_employee(&st, &ctx, employee).await.map_err(|_| AppError::field("employee_id", "not_found"))?;
     checked(&st, &ctx, &mut req.data).await?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&req.data.date).expect("checked")).await?;
-    crate::ledger::claim_roles(&st, &ctx, ROLES).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO employee_loans (id, company_id, employee_id, data) VALUES ($1, $2, $3, $4)")

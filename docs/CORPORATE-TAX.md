@@ -159,10 +159,11 @@ The return asks for interest expenditure and income (section 9.2; CTGTXR1 §9.2)
 P&L of the period, on the basis the return uses:
 
 - **The accounts.** 4150 Interest income and 7150 Interest expense are kept for these roles in every chart
-  ([LEDGER.md](LEDGER.md#chart-of-accounts); on the next free code when a company's own account already holds
-  one), and the CT profile can name other accounts of the company that hold interest (`interest_accounts`, e.g.
-  a "Loan interest" account brought over from another app). Book loan interest, bank charges for borrowing and
-  deposit interest there (journals or bank lines).
+  ([LEDGER.md](LEDGER.md#accounts-reserved-for-a-role); on a free code after it when a company's own account
+  already held the code: that account counts as interest only if the profile names it), and the CT profile can name
+  other accounts of the company that hold interest (`interest_accounts`, e.g. a "Loan interest" account brought over
+  from another app). Book loan interest, bank charges for borrowing and deposit interest there (journals or bank
+  lines).
 - **Net interest expenditure** (Art. 30(2)) is the expenditure, less interest another rule disallows (the Art. 31
   add-back, Art. 30(5)), less the income; it is shown in the return (`ct.interest`).
 - **The de minimis** (Art. 30(3); MD126 Art. 8): the limitation does not apply while net interest is at most

@@ -712,9 +712,14 @@ pub async fn postings(
     if posted.is_empty() {
         return Ok(out);
     }
-    // Approved purchases still in the books only: a pending or deleted one leaves the cost owed.
-    let bills: HashMap<Uuid, StoredExpense> =
-        expenses::load_range(st, ctx, None, None).await?.into_iter().map(|e| (e.id, e)).collect();
+    // Approved purchases still in the books only (as the books read them): a pending or deleted one leaves the cost
+    // owed.
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let bills: HashMap<Uuid, StoredExpense> = expenses::load_range(st, ctx, None, None)
+        .await?
+        .into_iter()
+        .map(|e| (e.id, ledger::with_role_accounts(e, &custom)))
+        .collect();
     for l in posted {
         let (Some(e), Some(date)) = (bills.get(&l.doc.expense_id), v::parse_date(&l.doc.date)) else { continue };
         let amount: Decimal = l.doc.lines.iter().map(|x| x.amount).sum();
