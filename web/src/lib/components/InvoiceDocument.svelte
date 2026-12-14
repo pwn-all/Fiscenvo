@@ -55,7 +55,7 @@
 				? bi(invoice.b2c ? 'p.deposit_simplified' : 'p.deposit') // still a tax invoice (Decree-Law Art. 25(7))
 			: deemed && invoice.kind === 'invoice'
 				? bi('p.deemed') // Decree-Law Art. 11, MoF guidelines §10.4 scenario 2
-			: selfBilled
+			: selfBilled || invoice.type_code === '389' || invoice.type_code === '261' // also our sale a customer raised
 				? bi(invoice.credit_note ? 'p.self_billed_credit' : 'p.self_billed') // Executive Regulation Art. 60(4)(d), 59(9)(d)
 				: invoice.kind === 'credit_note'
 				? bi(invoice.type_code === '81' ? 'p.credit_note_out_of_scope' : 'p.credit_note')
@@ -154,8 +154,16 @@
 			{#if invoice.delivery?.date}<dt>{@render L('p.delivered')}</dt><dd>{day(invoice.delivery.date)}</dd>{/if}
 			{#if beneficiary}<dt>{@render L('p.beneficiary')}</dt><dd>{[beneficiary.name, beneficiary.id].filter(Boolean).join(' · ')}</dd>{/if}
 			{#if ref?.original_number}
-				<dt>{@render L('p.original_invoice')}</dt>
-				<dd class="mono">{ref.original_number} {day(ref.original_issue_date)}</dd>
+				<!-- A credit note for several invoices names each (MoF e-invoicing guidelines §12.2(3)). -->
+				<dt>{@render L(ref.references?.length ? 'p.original_invoices' : 'p.original_invoice')}</dt>
+				<dd class="mono">
+					{ref.original_number} {day(ref.original_issue_date)}
+					{#each ref.references ?? [] as r, k (k)}<br />{r.number} {day(r.issue_date)}{/each}
+				</dd>
+			{/if}
+			{#if invoice.advances?.length}
+				<dt>{@render L('p.advance_invoices')}</dt>
+				<dd class="mono">{#each invoice.advances as a, k (k)}{#if k}<br />{/if}{a.number} {day(a.issue_date)}{/each}</dd>
 			{/if}
 			{#if ref}
 				<dt>{@render L('p.reason')}</dt>
@@ -241,6 +249,14 @@
 			{#if margin}
 				<dt class="grand">{@render L('p.total_margin')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
 			{:else}
+				{#if invoice.adjustments?.length}
+					<!-- Discounts and charges on the whole document, between the lines and the total before VAT. -->
+					<dt>{@render L('p.lines_total')}</dt><dd>{amt(invoice.totals.line_total)}</dd>
+					{#each invoice.adjustments as a, k (k)}
+						<dt class="small">{@render L(a.charge ? 'p.doc_charge' : 'p.doc_discount')}{a.percent ? ` ${a.percent}%` : ''}{a.reason ? ` · ${a.reason}` : ''}</dt>
+						<dd class="small">{a.charge ? '' : '−'}{amt(invoice.totals.adjustments?.[k]?.amount)}</dd>
+					{/each}
+				{/if}
 				<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
 				{#each invoice.totals.breakdown as b (b.category + b.rate)}
 					<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>

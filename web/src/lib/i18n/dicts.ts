@@ -72,6 +72,7 @@ import * as customize from './modules/customize.ts';
 import * as mandate from './modules/mandate.ts';
 import * as vatrules from './modules/vatrules.ts';
 import * as hrextras from './modules/hrextras.ts';
+import * as einvextras from './modules/einvextras.ts';
 
 export const en = {
 	...coreEn,
@@ -144,6 +145,7 @@ export const en = {
 	...mandate.en,
 	...vatrules.en,
 	...hrextras.en,
+	...einvextras.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -221,4 +223,5 @@ export const ar: Record<Key, string> = {
 	...mandate.ar,
 	...vatrules.ar,
 	...hrextras.ar,
+	...einvextras.ar,
 };

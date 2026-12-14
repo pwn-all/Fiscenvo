@@ -2,7 +2,7 @@
 //! applied per line and per VAT category, exactly as PINT AE / EN 16931 expect.
 
 use rust_decimal::{Decimal, RoundingStrategy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::invoices::{Line, Payment};
 
@@ -46,6 +46,42 @@ pub struct LineTotals {
     pub margin_vat_aed: Decimal,
 }
 
+/// A document-level allowance (a discount on the whole document, IBG-20) or charge (a surcharge, fee or freight,
+/// IBG-21) in one VAT category (MoF e-invoicing guidelines §12.2(7), (8) and (13); docs/E-INVOICING.md "Discounts
+/// and charges on the whole document"). It changes its category's taxable amount, and so its VAT: VAT is due on the
+/// consideration after the discount (Decree-Law Art. 36).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Adjustment {
+    /// A charge; otherwise an allowance.
+    pub charge: bool,
+    /// UNCL 5189 for an allowance, UNCL 7161 for a charge; this code or `reason` is required (ibr-033/038).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A fixed amount in the document's currency, or (`percent`) a share of the lines of its category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<Decimal>,
+    pub tax_category: String,
+    /// Why an exempt (`E`) one is exempt (ibr-168/169-ae).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exemption_code: Option<String>,
+    /// A charge collected for someone else, such as the Tourism Dirham a hotel collects for the government: not our
+    /// revenue (IFRS 15.47), it waits in 2050 until paid over (docs/LEDGER.md "Charges collected for others").
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_behalf: bool,
+}
+
+/// What an adjustment comes to: its amount (positive) and, for a percentage, the lines' total it is taken of.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AdjustmentTotals {
+    pub amount: Decimal,
+    pub base: Option<Decimal>,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Breakdown {
     pub category: String,
@@ -56,7 +92,10 @@ pub struct Breakdown {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Totals {
+    /// The lines' nets (IBT-106); `tax_exclusive` is it less the allowances plus the charges (ibr-co-13).
     pub line_total: Decimal,
+    pub allowance_total: Decimal,
+    pub charge_total: Decimal,
     pub tax_exclusive: Decimal,
     pub tax_total: Decimal,
     pub tax_inclusive: Decimal,
@@ -70,6 +109,11 @@ pub struct Totals {
     pub margin_vat: Decimal,
     pub margin_vat_aed: Decimal,
     pub lines: Vec<LineTotals>,
+    /// Each document-level allowance and charge, in order.
+    pub adjustments: Vec<AdjustmentTotals>,
+    /// The charges collected for others (`Adjustment::on_behalf`), net, in the document's currency and in AED.
+    pub on_behalf: Decimal,
+    pub on_behalf_aed: Decimal,
 }
 
 /// VAT on the profit margin of one margin-scheme line: the margin is the selling price less the purchase price
@@ -82,6 +126,13 @@ pub fn margin_vat(net: Decimal, quantity: Decimal, purchase_price: Option<Decima
 }
 
 pub fn compute(lines: &[Line], payments: &[Payment], fx: Decimal) -> Totals {
+    compute_doc(lines, &[], payments, fx)
+}
+
+/// `compute` with document-level allowances and charges: each is added to (or taken from) its category's taxable
+/// amount before the category's VAT is rounded, so a 5% discount on AED 1,000 of standard-rated lines leaves 950.00
+/// taxed 47.50.
+pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payment], fx: Decimal) -> Totals {
     let aed = |d: Decimal| round2(d * fx);
     let line_totals: Vec<LineTotals> = lines
         .iter()
@@ -105,23 +156,47 @@ pub fn compute(lines: &[Line], payments: &[Payment], fx: Decimal) -> Totals {
         })
         .collect();
 
+    let lines_of = |cat: &str| -> Decimal {
+        lines.iter().zip(&line_totals).filter(|(l, _)| l.tax_category == cat).map(|(_, t)| t.net).sum()
+    };
+    let adjusted: Vec<AdjustmentTotals> = adjustments
+        .iter()
+        .map(|a| match (a.amount, a.percent) {
+            (Some(x), _) => AdjustmentTotals { amount: round2(x), base: None },
+            (None, p) => {
+                let base = round2(lines_of(&a.tax_category));
+                AdjustmentTotals { amount: round2(base * p.unwrap_or_default() / HUNDRED), base: Some(base) }
+            }
+        })
+        .collect();
+    let signed = |a: &Adjustment, t: &AdjustmentTotals| if a.charge { t.amount } else { -t.amount };
+
     let mut breakdown: Vec<Breakdown> = Vec::new();
     for cat in CATEGORIES.into_iter().chain([MARGIN]) {
-        let taxable: Decimal =
-            lines.iter().zip(&line_totals).filter(|(l, _)| l.tax_category == cat).map(|(_, t)| t.net).sum();
-        if lines.iter().any(|l| l.tax_category == cat) {
+        let of_cat = || adjustments.iter().zip(&adjusted).filter(|(a, _)| a.tax_category == cat);
+        let taxable = lines_of(cat) + of_cat().map(|(a, t)| signed(a, t)).sum::<Decimal>();
+        if lines.iter().any(|l| l.tax_category == cat) || of_cat().next().is_some() {
             let tax = round2(taxable * charged_rate(cat) / HUNDRED);
             breakdown.push(Breakdown { category: cat.into(), rate: display_rate(cat), taxable: round2(taxable), tax });
         }
     }
 
     let line_total = round2(line_totals.iter().map(|t| t.net).sum());
+    let total_of = |charge: bool| -> Decimal {
+        round2(adjustments.iter().zip(&adjusted).filter(|(a, _)| a.charge == charge).map(|(_, t)| t.amount).sum())
+    };
+    let (allowance_total, charge_total) = (total_of(false), total_of(true));
+    let on_behalf: Decimal =
+        adjustments.iter().zip(&adjusted).filter(|(a, _)| a.charge && a.on_behalf).map(|(_, t)| t.amount).sum();
+    let tax_exclusive = line_total - allowance_total + charge_total;
     let tax_total = round2(breakdown.iter().map(|b| b.tax).sum());
-    let tax_inclusive = line_total + tax_total;
+    let tax_inclusive = tax_exclusive + tax_total;
     let paid = round2(payments.iter().map(|p| p.amount).sum());
     Totals {
         line_total,
-        tax_exclusive: line_total,
+        allowance_total,
+        charge_total,
+        tax_exclusive,
         tax_total,
         tax_inclusive,
         paid,
@@ -132,6 +207,9 @@ pub fn compute(lines: &[Line], payments: &[Payment], fx: Decimal) -> Totals {
         margin_vat: line_totals.iter().map(|t| t.margin_vat).sum(),
         margin_vat_aed: line_totals.iter().map(|t| t.margin_vat_aed).sum(),
         lines: line_totals,
+        adjustments: adjusted,
+        on_behalf: round2(on_behalf),
+        on_behalf_aed: aed(on_behalf),
     }
 }
 
@@ -207,6 +285,51 @@ mod tests {
         assert_eq!((t.breakdown[0].category.as_str(), t.breakdown[0].rate), ("N", Some(d("5"))));
         // AED 1,710 sold, 1,500 bought: margin 210, VAT 10 (VATGPM1 section 6.3).
         assert_eq!(margin_vat(d("1710"), Decimal::ONE, Some(d("1500"))), d("10.00"));
+    }
+
+    fn adj(charge: bool, amount: Option<&str>, percent: Option<&str>, cat: &str) -> Adjustment {
+        Adjustment {
+            charge,
+            amount: amount.map(d),
+            percent: percent.map(d),
+            tax_category: cat.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn document_discounts_and_charges_change_their_category_before_its_vat_is_rounded() {
+        // A 5% discount on AED 1,000 of standard-rated lines: 950.00 taxed 47.50 (not 1,000 × 5% − 5% of 50).
+        let five = compute_doc(&[line("10", "100", None, "S")], &[adj(false, None, Some("5"), "S")], &[], Decimal::ONE);
+        assert_eq!(
+            (five.line_total, five.allowance_total, five.tax_exclusive),
+            (d("1000.00"), d("50.00"), d("950.00"))
+        );
+        assert_eq!((five.tax_total, five.tax_inclusive), (d("47.50"), d("997.50")));
+        assert_eq!(five.adjustments[0], AdjustmentTotals { amount: d("50.00"), base: Some(d("1000.00")) });
+        assert_eq!((five.breakdown[0].taxable, five.breakdown[0].tax), (d("950.00"), d("47.50")));
+        // An AED 10 tourism fee out of scope, collected for the government: a category of its own, no VAT, not revenue.
+        let fee = Adjustment { on_behalf: true, ..adj(true, Some("10"), None, "O") };
+        let t = compute_doc(&[line("1", "500", None, "S")], &[fee], &[], d("3.6725"));
+        assert_eq!(
+            (t.charge_total, t.tax_exclusive, t.tax_total, t.tax_inclusive),
+            (d("10.00"), d("510.00"), d("25.00"), d("535.00"))
+        );
+        let cats: Vec<_> = t.breakdown.iter().map(|b| (b.category.as_str(), b.taxable, b.tax)).collect();
+        assert_eq!(cats, [("S", d("500.00"), d("25.00")), ("O", d("10.00"), d("0.00"))]);
+        assert_eq!((t.on_behalf, t.on_behalf_aed), (d("10.00"), d("36.73")));
+        // Rounding at the boundary: 3 × 33.335 = 100.01 (100.005 rounded away from zero); 10% of it is 10.00 (10.001).
+        let edge =
+            compute_doc(&[line("3", "33.335", None, "S")], &[adj(false, None, Some("10"), "S")], &[], Decimal::ONE);
+        assert_eq!(
+            (edge.line_total, edge.allowance_total, edge.tax_exclusive, edge.tax_total),
+            (d("100.01"), d("10.00"), d("90.01"), d("4.50"))
+        );
+        // Without adjustments nothing changes.
+        assert_eq!(
+            compute_doc(&[line("1", "10", None, "S")], &[], &[], Decimal::ONE),
+            compute(&[line("1", "10", None, "S")], &[], Decimal::ONE)
+        );
     }
 
     #[test]

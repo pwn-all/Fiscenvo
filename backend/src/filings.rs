@@ -2286,6 +2286,10 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     }
     // E-invoicing: the provider and go-live dates of the company's phase, and changes of registered data to report.
     notices.extend(crate::mandate::notices(st, ctx, today).await?);
+    // Self-billing agreements ending within 30 days (FTA Requirements Document §3.1).
+    if ctx.reaches(crate::access::Area::Sales, false) || ctx.reaches(crate::access::Area::Purchases, false) {
+        notices.extend(crate::customers::notices(st, ctx, today).await?);
+    }
     // Exports at day 60 and day 80 of their 90 without complete evidence (Executive Regulation Art. 30(1)); a member who
     // does not reach sales records is not told about them.
     if ctx.reaches(crate::access::Area::Sales, false) {

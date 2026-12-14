@@ -1888,8 +1888,10 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
         payments: payments(&tenders, &foreign, &date, &clearing),
         input,
         created_by: Some(ctx.auth.user_id),
-        // Sold without the network: batches and serials gone meanwhile are left unassigned, not refused.
+        // Sold without the network: batches and serials gone meanwhile are left unassigned, not refused; it was
+        // issued when it was sold (its e-invoice's IssueTime, `invoices::issue_in_series`).
         offline: req.offline.is_some(),
+        issued_at: req.offline.is_some().then(|| rfc3339(sold_at)),
         ..Default::default()
     };
     let sale = SaleData {

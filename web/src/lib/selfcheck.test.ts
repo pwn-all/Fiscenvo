@@ -75,6 +75,24 @@ test('totals: breakdown per category, VAT on group, AED conversion', () => {
 	assert.equal(t.lines[0].tax, '50.00');
 });
 
+test('document discounts and charges change their category before its VAT (calc::compute_doc)', () => {
+	// 5% off AED 1,000 of standard-rated lines: 950.00 taxed 47.50; an AED 10 fee out of scope.
+	const t = computeTotals([line({ quantity: '10', unit_price: '100' })], [], undefined, 'AED', [
+		{ charge: false, percent: '5', tax_category: 'S' },
+		{ charge: true, amount: '10', tax_category: 'O', on_behalf: true }
+	]);
+	assert.equal(t.allowance_total, '50.00');
+	assert.equal(t.charge_total, '10.00');
+	assert.equal(t.tax_exclusive, '960.00');
+	assert.equal(t.tax_total, '47.50');
+	assert.equal(t.tax_inclusive, '1007.50');
+	assert.deepEqual(t.adjustments, [{ amount: '50.00', base: '1000.00' }, { amount: '10.00', base: null }]);
+	assert.deepEqual(t.breakdown.map((b) => [b.category, b.taxable, b.tax]), [['S', '950.00', '47.50'], ['O', '10.00', '0.00']]);
+	// 10% of 100.01 (3 × 33.335) is 10.00: 90.01 taxed 4.50, as the server rounds it.
+	const edge = computeTotals([line({ quantity: '3', unit_price: '33.335' })], [], undefined, 'AED', [{ charge: false, percent: '10', tax_category: 'S' }]);
+	assert.deepEqual([edge.tax_exclusive, edge.tax_total], ['90.01', '4.50']);
+});
+
 test('due never negative; AED ignores exchange rate', () => {
 	const t = computeTotals([line({ unit_price: '10' })], [{ amount: '20' }], '9', 'AED');
 	assert.equal(t.due, '0.00');

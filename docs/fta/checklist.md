@@ -465,7 +465,9 @@ the numbers used elsewhere stay valid.
    owed (credit applied on both, so it follows the bill however and whenever the bill is paid), otherwise a
    refund; box 9 falls in its period. Payment batches set supplier credit notes off against the bills of the same
    supplier, a larger one in part (the rest stays to come back). *Closed 14 December 2026:* both leftovers
-   (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)).
+   (B010; [PURCHASING.md](../PURCHASING.md#bills-and-payments)). The agreement's "period of approval" (RD 3.1): its
+   optional last day and whether it covers credit notes are recorded and checked, and documents a customer
+   self-bills for the company are booked as its sales (B105, B112; [E-INVOICING.md](../E-INVOICING.md#self-billed-by-your-customers)).
 4. *Closed 12 December 2026:* duplicate purchases (2.17). Manual entry, received e-invoices and CSV imports
    apply one rule (folded supplier and number, any date); the import preview lists such rows, including
    repeats within the file, and imports only those the user ticks. A restore keeps every purchase: the full

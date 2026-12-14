@@ -79,8 +79,12 @@
 			passport_country: c.legal_id_type === 'PAS' && c.legal_id && !/^[A-Z]{2}$/.test(c.passport_country ?? '') ? 'invalid' : null,
 			email: optEmail(c.email),
 			phone: optPhone(c.phone),
-			// Self-billing is for VAT-registered suppliers only (Executive Regulation Art. 59(9)).
-			trn: c.self_billing_agreed && !opt(c.trn) ? 'required' : optTrn(c.trn),
+			// Self-billing is between VAT registrants only (Executive Regulation Art. 59(9)).
+			trn: (c.self_billing_agreed || c.self_billed_by) && !opt(c.trn) ? 'required' : optTrn(c.trn),
+			self_billing_until: c.self_billing_agreed && c.self_billing_until && c.self_billing_until < c.self_billing_agreed ? 'out_of_range' : null,
+			'self_billed_by.agreed_on': c.self_billed_by && !c.self_billed_by.agreed_on ? 'required' : null,
+			'self_billed_by.valid_until':
+				c.self_billed_by?.valid_until && c.self_billed_by.agreed_on && c.self_billed_by.valid_until < c.self_billed_by.agreed_on ? 'out_of_range' : null,
 			...validateAddress(c.address),
 			...Object.assign({}, ...(c.ship_to ?? []).map((d, i) => validateAddress(d.address ?? emptyAddress(), `ship_to.${i}.address.`)))
 		});
@@ -116,6 +120,11 @@
 			address: normalizeAddress(c.address),
 			notes: opt(c.notes),
 			self_billing_agreed: opt(c.self_billing_agreed),
+			self_billing_until: c.self_billing_agreed ? opt(c.self_billing_until ?? undefined) : undefined,
+			self_billing_invoices_only: !!c.self_billing_agreed && !!c.self_billing_invoices_only,
+			self_billed_by: c.self_billed_by?.agreed_on
+				? { agreed_on: c.self_billed_by.agreed_on, valid_until: opt(c.self_billed_by.valid_until ?? undefined), invoices_only: !!c.self_billed_by.invoices_only }
+				: undefined,
 			custom_fields: c.custom_fields,
 			payment_terms: c.payment_terms ?? null,
 			same_vat_group: c.kind !== 'individual' && !!c.same_vat_group,
@@ -248,7 +257,25 @@
 		<p class="small muted">{t('cust.sb_hint')}</p>
 		<div class="grid c2">
 			<Field id="cu-sb" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
+			{#if c.self_billing_agreed}
+				<Field id="cu-sb-until" label={t('ei.sb_until')} type="date" bind:value={() => c.self_billing_until ?? '', (v) => (c.self_billing_until = v || null)} optional hint={t('ei.sb_until_hint')} error={errors.self_billing_until} />
+			{/if}
 		</div>
+		{#if c.self_billing_agreed}
+			<label class="check"><input type="checkbox" bind:checked={c.self_billing_invoices_only} /><span>{t('ei.sb_invoices_only')}</span></label>
+		{/if}
+		<hr class="divider" />
+		<label class="check">
+			<input type="checkbox" checked={!!c.self_billed_by} onchange={(e) => (c.self_billed_by = e.currentTarget.checked ? { agreed_on: '' } : null)} />
+			<span class="stack tight"><span class="strong">{t('ei.sbb_toggle')}</span><span class="small muted">{t('ei.sbb_hint')}</span></span>
+		</label>
+		{#if c.self_billed_by}
+			<div class="grid c2">
+				<Field id="cu-sbb-from" label={t('ei.sbb_from')} type="date" bind:value={c.self_billed_by.agreed_on} error={errors['self_billed_by.agreed_on']} />
+				<Field id="cu-sbb-until" label={t('ei.sbb_until')} type="date" bind:value={() => c.self_billed_by?.valid_until ?? '', (v) => c.self_billed_by && (c.self_billed_by.valid_until = v || null)} optional error={errors['self_billed_by.valid_until']} />
+			</div>
+			<label class="check"><input type="checkbox" bind:checked={c.self_billed_by.invoices_only} /><span>{t('ei.sbb_invoices_only')}</span></label>
+		{/if}
 	</fieldset>
 
 	<PaymentTermsField id="cu-terms" section bind:value={c.payment_terms} hint={t('terms.customer_hint')} error={errors['payment_terms.days']} />

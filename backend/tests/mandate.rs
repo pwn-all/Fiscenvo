@@ -323,8 +323,11 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
         (&json!("tax_group"), &json!("not_sent")),
         "{cn}"
     );
-    // From 1 January 2029 the same sale is in scope; choosing the exclusion then is refused.
-    let later = issue(&mut ceo, &a, draft(&group, "2029-01-01", None, service("1000"))).await;
+    // From 1 January 2029 the same sale is in scope; choosing the exclusion then is refused. (Dated ahead, so with the
+    // reason an e-invoice dated another day than it is issued needs.)
+    let mut d = draft(&group, "2029-01-01", None, service("1000"));
+    d["issue_date_reason"] = json!("Dated as the scenario needs");
+    let later = issue(&mut ceo, &a, d).await;
     assert_eq!(later["einvoice_excluded"], Value::Null);
     let mut d = draft(&other, "2029-01-02", None, service("1000"));
     d["einvoice_excluded"] = json!("tax_group");

@@ -308,6 +308,10 @@ fn changed_quote() -> AppError {
 async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput) -> AppResult<InvoiceInput> {
     input.kind = "invoice".into();
     input.credit_note = None;
+    // What only an invoice carries: its document-level discounts and charges, its e-invoice's attachments, why it keeps
+    // another date.
+    (input.adjustments, input.attachments, input.embed_pdf, input.issue_date_reason) =
+        (Vec::new(), Vec::new(), false, None);
     invoices::normalize(&mut input);
     invoices::validate(&input)?;
     customers::load(&st.db, ctx, input.customer_id.unwrap())
@@ -822,6 +826,9 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
         "custom_fields",
         "replaces",
         "reissued_as",
+        "embedded",
+        "issue_date_reason",
+        "raised_by_buyer",
     ] {
         o.remove(k);
     }
@@ -1796,7 +1803,7 @@ fn recurring_summary(r: &RecurringRow, customer: &str, runs: u32) -> Value {
     } else {
         r.data.template.exchange_rate.unwrap_or(Decimal::ONE)
     };
-    let t = calc::compute(&r.data.template.lines, &[], fx);
+    let t = calc::compute_doc(&r.data.template.lines, &r.data.template.adjustments, &[], fx);
     json!({
         "id": r.id, "name": r.data.name, "customer_name": customer, "frequency": r.data.frequency, "interval": r.data.interval,
         "next_run": r.next_run.map(|d| d.to_string()), "paused": r.paused, "runs": runs, "currency": r.data.template.currency,
@@ -2064,12 +2071,15 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     input.issue_date = date.to_string();
     // Facts of one supply never repeat: a scrap buyer's declarations, a customs declaration, a tax-free tag.
     (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
+    input.issue_date_reason = None; // why one document kept another date
     // The schedule's own days, else the customer's payment terms, else the company's.
     let customer_terms = match (data.due_days, input.customer_id) {
         (None, Some(c)) => crate::customers::load(&st.db, ctx, c).await.ok().and_then(|c| c.data.payment_terms),
         _ => None,
     };
-    let due = customer_terms.map_or(date + Duration::days(data.due_days.unwrap_or(terms).into()), |t| t.due(date));
+    let due_from =
+        |day: Date| customer_terms.map_or(day + Duration::days(data.due_days.unwrap_or(terms).into()), |t| t.due(day));
+    let due = due_from(date);
     input.due_date = Some(due.to_string());
     let inv = match invoices::insert_draft_in(ctx, &mut tx, input).await {
         Ok(id) => id,
@@ -2097,7 +2107,23 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     )
     .await;
     if data.auto_issue {
-        if let Err(e) = invoices::issue_one(st, ctx, inv).await {
+        let mut issued = invoices::issue_one(st, ctx, inv).await;
+        // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
+        // issued today, its own day the date of supply (the VAT period stays the schedule's), due by the terms from today.
+        if let Err(AppError::Validation(f)) = &issued
+            && f.iter().any(|(field, code)| field == "issue_date" && *code == "must_be_today")
+            && date < today
+        {
+            let mut draft = invoices::load(st, ctx, inv).await?;
+            let i = &mut draft.doc.input;
+            if i.supply_date.is_none() {
+                i.supply_date = Some(date.to_string());
+            }
+            (i.issue_date, i.due_date) = (today.to_string(), Some(due_from(today).to_string()));
+            invoices::save(st, ctx, &mut draft).await?;
+            issued = invoices::issue_one(st, ctx, inv).await;
+        }
+        if let Err(e) = issued {
             // The draft stays (linked to this run); pause so someone fixes and issues it.
             let next: Option<Date> =
                 sqlx::query_scalar("SELECT next_run FROM recurring WHERE id = $1").bind(rid).fetch_one(&st.db).await?;

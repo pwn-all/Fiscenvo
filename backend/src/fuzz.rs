@@ -544,6 +544,13 @@ mod xml {
             assert!(p.lines.len() <= text.len());
             let _ = (crate::inbound::suggest_treatment(&p), crate::inbound::suggest_category(&p));
             let _ = crate::inbound::checks(&p, &crate::inbound::Us::default());
+            // As a sale a customer raised for us (self-billing): booked from it, or refused with a field error.
+            let us = crate::inbound::Us { trn: Some("100123456700003".into()), ..Default::default() };
+            let _ = (crate::inbound::raised_by_buyer(&p, &us), crate::inbound::checks(&p, &us));
+            if let Ok(input) = crate::invoices::received_input(&p, uuid::Uuid::nil(), None) {
+                let t = crate::calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE);
+                assert!(input.lines.len() <= 500 && t.breakdown.iter().all(|b| b.taxable >= Decimal::ZERO), "{t:?}");
+            }
             // Line by line: never a panic, never more lines than a purchase holds.
             let e = crate::inbound::expense_from(&p, None, None, None, None);
             assert!(e.lines.len() <= crate::expenses::MAX_LINES, "{}", e.lines.len());
@@ -573,7 +580,9 @@ mod xml {
              <cac:Item><cbc:Name>Gold</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>AE</cbc:ID><cbc:Percent>5</cbc:Percent>\
              </cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine></Invoice>",
         );
-        fuzz("inbound ubl", seeds(&[UBL, &cn, &sbd, &mixed]), DICT, nasty_texts(), 3000, ubl_target);
+        // A tax invoice a customer raised for us under self-billing (389, the supplier party is the company).
+        let raised = UBL.replace(">380<", ">389<").replace("100111222333003", "100123456700003");
+        fuzz("inbound ubl", seeds(&[UBL, &cn, &sbd, &mixed, &raised]), DICT, nasty_texts(), 3000, ubl_target);
     }
 
     fn tally_target(b: &[u8]) {

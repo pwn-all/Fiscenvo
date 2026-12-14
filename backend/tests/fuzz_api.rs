@@ -238,6 +238,16 @@ async fn fuzz_api_imports() {
         // A bill exported a row per line (grouped into one purchase with lines) and a one-line purchase.
         ("purchases", format!("{base}/import/expenses"), json!({ "dry_run": true, "rows": purchase_rows() })),
         ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
+        // Discounts and charges on the whole document, attachments and the issue date's reason (E-INVOICING.md).
+        (
+            "invoice adjustments",
+            format!("{base}/invoices"),
+            json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }],
+                "adjustments": [{ "percent": "5", "reason": "Discount", "tax_category": "S" },
+                                { "charge": true, "amount": "10", "reason_code": "ABK", "tax_category": "O", "on_behalf": true }],
+                "embed_pdf": true, "issue_date_reason": "Issued on paper" }),
+        ),
     ];
     let puts: Vec<(&str, String, Value)> = vec![
         (

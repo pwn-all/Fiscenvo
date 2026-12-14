@@ -675,6 +675,39 @@ rate. Check monthly balances and maturities. Select the lease on each rent purch
 Use **Remeasure** for revised terms starting at a later payment period. Keep expensing exempt leases.
 A lease entered by mistake can be deleted while no rent purchase is linked to it and its months are open.
 
+#### Discounts and charges, attachments, several invoices on one credit note
+
+- **A discount or a charge on the whole invoice.** Under the lines choose **Add discount** or **Add charge**:
+  an amount or a percentage of the lines, the VAT category and what it is for (for example *Early payment
+  discount*, *Freight*, *Municipality fee 7%*). VAT is worked out after it: 5% off AED 1,000 of standard-rated
+  goods is 950 with VAT 47.50. Tick **Collected for someone else** on a fee you only collect and pay over, such as
+  the Tourism Dirham: it is not your revenue (it waits in account 2050 until you pay it over).
+- **Supporting documents.** Under **Supporting documents in the e-invoice** add up to five files you uploaded in
+  **Files** (a delivery note, a timesheet, a signed copy: PDF, image, CSV or Excel, 5 MB in all), and tick **Embed
+  this invoice's PDF too** if your buyer wants it. They travel inside the e-invoice as they were when you issued it.
+- **One credit note for several invoices.** In a credit note, **Also credits** lists the customer's other issued
+  invoices: tick those the credit note corrects too. The credit settles the original invoice first, then the others.
+- **The issue date.** Once e-invoicing is mandatory for you, an e-invoice is dated the day you issue it. If a draft
+  carries another date, **Issue** offers **Date it today** (the old date becomes the date of supply, so the VAT
+  period does not change) or, for an invoice you issued on paper while the system was down, keeping the date with
+  the reason.
+- **Batch numbers.** A line sold from one batch shows its batch number in the e-invoice. Tick **E-invoices: one
+  line per batch** in **Settings → Company → Branding & invoicing** to split a line of several batches into one line
+  per batch.
+- **A sale paid at the till** to a business: the e-invoice says it is paid, with nothing left due.
+
+#### When your customer issues your invoices (self-billing)
+
+Some customers issue the tax invoices for what you sell them. Open the customer, tick **We have a self-billing
+agreement with this customer** and enter the date (and the end, if the agreement has one). When its e-invoice
+arrives in **Purchases → Incoming e-invoices** it is marked **Raised by buyer**: choose **Book as a sale**. It
+becomes your invoice (or credit note) with the customer's number, in your sales, receivables and VAT return, and is
+never sent from Fiscenvo (your customer sends it). Without a recorded agreement it is held for review. The
+dashboard reminds you 30 days before any self-billing agreement ends; on the supplier's side you can also record
+the agreement's last day and whether it covers credit notes (**Self-billing agreement**).
+
+Details: [E-INVOICING.md](../E-INVOICING.md#discounts-and-charges-on-the-whole-document).
+
 ### 4.4.1 Selling a fixed asset
 
 A sale of equipment, a vehicle or a building you used in the business is a supply with VAT, like any sale.

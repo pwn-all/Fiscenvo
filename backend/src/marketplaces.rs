@@ -815,6 +815,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                             reason_code: "DL8.61.1.D".into(),
                             reason: Some(format!("Refunds to {} customers", label(&s.marketplace))),
                             event_date: None,
+                            references: Vec::new(),
                         });
                     }
                     let mut tx = ctx.begin(&st.db).await?;

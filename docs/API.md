@@ -425,6 +425,8 @@ type CompanyProfile = {
   bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string }; // iban: ISO 13616 mod-97
   invoice_footer?: string;
   brand_color?: string;            // #rrggbb
+  einvoice_batch_lines?: boolean;  // e-invoices write a line of several batches once per batch (BTAE-24; frozen
+                                   // with the seller on issue; E-INVOICING.md "Batch numbers")
   tax_agency_name?: string;        // the tax agency filing for the company, with its TAN (letters/digits, ≤ 20)
   tan?: string;                    // each name requires its number and the other way round (422 …: required)
   tax_agent_name?: string;         // the tax agent, with the TAAN; both pairs head the FAF (FAF.md)
@@ -492,6 +494,13 @@ type Customer = {
   notes?: string;
   self_billing_agreed?: string;    // YYYY-MM-DD: the written self-billing agreement with this supplier (needs trn,
                                    // 422 trn: required); self-billed invoices need it (E-INVOICING.md "Self-billing")
+  self_billing_until?: string;     // its last day (422 self_billing_until: out_of_range before the agreement); none:
+                                   // open-ended. Self-billed documents after it: 422 customer.self_billing_until
+  self_billing_invoices_only?: boolean; // tax invoices only: a self-billed credit note is refused
+                                   // (422 customer.self_billing_invoices_only: not_covered)
+  self_billed_by?: { agreed_on: string; valid_until?: string; invoices_only?: boolean }; // this customer raises our
+                                   // tax invoices (and credit notes) under self-billing: its 389/261 e-invoices are
+                                   // booked as our sales (needs trn; E-INVOICING.md "Self-billed by your customers")
   same_vat_group?: boolean;        // a member of our VAT group: its invoices until 31 Dec 2028 are excluded from
                                    // e-invoicing on issue (tax_group)
   custom_fields?: Record<string, string | boolean | string[]>; // the company's custom fields (CUSTOMIZATION.md),
@@ -728,7 +737,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | GET | `/api/companies/:cid/invoices/:id` | – | `Invoice` |
 | PUT | `/api/companies/:cid/invoices/:id` | `InvoiceInput & { updated_at? }` | `Invoice` (drafts only); `409 invoice_changed` when it changed since the `updated_at` the editor read (the app's editor and the assistant always send it; without it the last write wins) |
 | DELETE | `/api/companies/:cid/invoices/:id` | – | `204` (drafts only) |
-| POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied |
+| POST | `/api/companies/:cid/invoices/:id/issue` | – | `Invoice` (422 lists PINT AE problems). A credit note with `original_invoice_id` is applied at once to what is still due on that invoice, which must be an issued invoice of the same customer (`422 credit_note.original_invoice_id: invalid`; ignored on an invoice). A debit note's `original_invoice_id` must be an issued invoice of the same customer too (`422 debit_note.original_invoice_id: invalid`); nothing is applied. A note correcting a sale the customer raised under self-billing while its agreement covers such notes: `409 self_billed_by_buyer` (the customer issues them) |
 | POST | `/api/companies/:cid/invoices/:id/credit-note` | – | `201 Invoice` (draft credit note copied from an issued invoice, without its service period unless it is a summary invoice, which must state one: the note's revenue is of its own date, [LEDGER.md](LEDGER.md#revenue-and-expense-schedules); the assistant and plugins use `create_credit_note_draft`, which can also take lines and a reason and only sales invoices; `…/debit-note` the same). From an issued self-billed invoice: a self-billed credit note draft (`kind: "self_billed"` with `credit_note`, below; purchases access). `409 conflict` from a draft or a credit note |
 | POST | `/api/companies/:cid/invoices/:id/debit-note` | – | `201 Invoice` (draft debit note from an issued invoice: its customer, currency, rate and lines, reason `DL8.61.1.C`; cut the lines down to the increase, then issue it). `409 conflict` unless the source is an issued invoice |
 | POST | `/api/companies/:cid/invoices/:id/payments` | `{date, amount, method, reference?, account?, rate?}` | `Invoice` (a payment on an invoice; a refund on a credit note; up to `due`). `account`: where the money went, one of `GET /invoices/deposit-accounts` (`422 account: invalid`; docs/BANK.md "Recorded receipts"). `rate`: AED per unit of a foreign-currency document's currency when paid (default: the day's rate of the company's provider, else the document's; `422 rate: invalid` on an AED document, `rate: out_of_range \| invalid_decimal` above 100,000 or with more than six decimals); the difference from the document's rate is a realised exchange difference (docs/LEDGER.md "Exchange differences") |
@@ -737,7 +746,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only): the exact XML handed to the provider when it was sent live, else generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit[?voluntary=true]` | – | `Invoice` (sends the XML to the configured ASP); `409 excluded` for an excluded transaction unless `voluntary=true` (then sent, `einvoice_voluntary`, audited `einvoice.voluntary`), `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), `409 einvoice_busy` while another hand-over of it runs. `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
+| POST | `/api/companies/:cid/invoices/:id/submit[?voluntary=true]` | – | `Invoice` (sends the XML to the configured ASP); `409 excluded` for an excluded transaction unless `voluntary=true` (then sent, `einvoice_voluntary`, audited `einvoice.voluntary`), `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), `409 einvoice_busy` while another hand-over of it runs, `409 self_billed_by_buyer` for a sale a customer raised for us (it transmits it). `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider or environment than the one set up now |
 | POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit` (an excluded one: `excluded`); after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
 | GET | `/api/companies/:cid/einvoices/worklist` | – | `{phase, live_from, mandatory_from, counts: {to_send, late, refused, unconfirmed}, documents: [{id, kind, number, issue_date, einvoice_due, einvoice_status, state}], exposure: {total_aed, months: [{month, invoices, invoices_aed, credit_notes, credit_notes_aed}]}}`: issued e-invoices dated from the go-live (self-billed ones with purchases access); penalties (Cabinet Decision 173/2026: AED 100 each, AED 5,000 a month for each kind) only from the mandatory date. E-INVOICING.md "Deadlines and penalties" |
@@ -752,7 +761,36 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?,
 currency, exchange_rate?, transaction_flags, purchase_order?, buyer_reference?, period_start?,
 period_end?, payment_means, credit_note?, debit_note?, lines, notes?, terms?, principal_id?, margin_confirmed?,
-emirate?, delivery?, beneficiary?, rc_declared_on?, customs_declaration?, incoterms?, tax_free_tag?`.
+emirate?, delivery?, beneficiary?, rc_declared_on?, customs_declaration?, incoterms?, tax_free_tag?, adjustments?,
+attachments?, embed_pdf?, issue_date_reason?`.
+
+- `adjustments`: up to 20 discounts and charges on the whole document ([E-INVOICING.md](E-INVOICING.md#discounts-and-charges-on-the-whole-document)):
+  `{ charge, amount? | percent?, reason?, reason_code?, tax_category, exemption_code?, on_behalf? }`; `422
+  adjustments.N.amount: required` (neither or both of amount and percent), `adjustments.N.reason: required` (no
+  reason or code), `adjustments.N.reason_code: invalid` (not UNCL 5189 / 7161), `adjustments.N.tax_category: invalid`
+  (`N`; on issue `AE` without reverse-charge lines, or a taxed one on an e-invoice whose lines are all exempt or out of
+  scope) or `requires_vat_registration` (a taxed one, seller not registered), `adjustments.N.exemption_code: required`,
+  `adjustments.N.amount: out_of_range` (a discount taking its category below zero), `adjustments: invalid` (a
+  margin-scheme invoice, an advance or a document deducting one). `on_behalf` (charges): collected for someone else,
+  booked to 2050. Quotes and sales orders drop them.
+- `attachments`: up to 5 file ids of Files embedded in the e-invoice (IBG-24), `embed_pdf` its own PDF too (both
+  count, `422 attachments: too_long`); checked and frozen on issue (`embedded`): `422 attachments.N: invalid |
+  file_type`, `attachments: too_large` (over 5 MB). `GET …/xml` then embeds them (`409 attachment_missing` when a
+  frozen version is gone).
+- `credit_note.references`: the other issued invoices a credit note also credits, `[{ invoice_id }]` (up to 50;
+  number and date taken from the invoices); `422 credit_note.references.N.invoice_id: required | invalid |
+  duplicate`, `credit_note.references: invalid` with asset or advance lines. Issuing settles the original first,
+  then these in order.
+- `issue_date_reason`: why an e-invoice is dated another day than it is issued (up to 500). From the company's
+  mandatory e-invoicing go-live an e-invoice dated another day without it is `422 issue_date: must_be_today`
+  ([E-INVOICING.md](E-INVOICING.md#issue-date)).
+
+Set on issue and returned with the invoice: `advances` (`[{ invoice_id, number, issue_date }]`, the advance tax
+invoices a final invoice references), `prepaid` (what was paid when it was issued: the e-invoice's `PrepaidAmount`),
+`embedded` (`[{ file_id, version_id, filename, mime, size, sha256 }]`) and, on a sale a customer raised for us,
+`raised_by_buyer: { number, inbound_id }` (submitting it: `409 self_billed_by_buyer`; its XML is the one received).
+`totals` adds `allowance_total`, `charge_total`, `adjustments: [{ amount, base }]`, `on_behalf`, `on_behalf_aed`;
+the invoice list's summaries `raised_by_buyer`.
 
 Issuing a domestic reverse-charge (`AE`) line needs the buyer's declarations covering its goods on or before the date of
 supply (metal scrap: `rc_declared_on`) and its TRN verified by then: `422 lines.N.tax_category: rc_conditions_unmet`,
@@ -802,10 +840,13 @@ Rounding is half away from zero to 2 decimals (`round2`).
 
 1. `gross = round2(quantity × unit_price)`, `discount = round2(gross × discount_percent / 100)`, `net = gross − discount`.
 2. `line tax = round2(net × rate / 100)` where rate is 5 for `S`, otherwise 0 (reverse charge `AE` shows 0 VAT; the buyer accounts for it; `N` shows 0 VAT, and `margin_vat = round2(max(net − round2(quantity × purchase_price), 0) × 5 / 105)` per line).
-3. Breakdown: group lines by (category, rate); `taxable = Σ net`; `tax = round2(taxable × rate / 100)`.
-4. `line_total = tax_exclusive = Σ net`, `tax_total = Σ breakdown.tax`, `tax_inclusive = tax_exclusive + tax_total`.
-5. `paid = Σ payments`, `due = max(tax_inclusive − paid, 0)`.
-6. AED values: `x_aed = round2(x × exchange_rate)` (rate 1 for AED).
+3. Adjustments: `amount = round2(amount)`, or `round2(base × percent / 100)` where `base` is the category's `Σ net`.
+4. Breakdown: group lines by (category, rate); `taxable = Σ net + Σ charges − Σ allowances` of the category (a category
+   only an adjustment uses is one too); `tax = round2(taxable × rate / 100)`.
+5. `line_total = Σ net`, `tax_exclusive = line_total − allowance_total + charge_total`, `tax_total = Σ breakdown.tax`,
+   `tax_inclusive = tax_exclusive + tax_total`.
+6. `paid = Σ payments`, `due = max(tax_inclusive − paid, 0)`.
+7. AED values: `x_aed = round2(x × exchange_rate)` (rate 1 for AED).
 
 ### AI outreach (session only; no API token reaches these)
 
@@ -1378,7 +1419,10 @@ type FilingSummary = {
 // GET /api/companies/:cid/filings
 type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise: FilingSummary[];
   notices: { code: "vat_credit_refund_deadline" | "einvoicing_asp_deadline" | "einvoicing_golive"
-    | "einvoicing_fta_update" | "einvoicing_asp_update"; date: string; tone?: "warn" }[] };
+    | "einvoicing_fta_update" | "einvoicing_asp_update" | "self_billing_ending"; date: string; tone?: "warn";
+    n?: number }[] };
+// self_billing_ending: self-billing agreements (either way) whose last day is within 30 days, `n` of them, `date` the
+// first (members reaching sales or purchases).
 // The e-invoicing notices follow the company's profile (E-INVOICING.md "Your phase and go-live"): the provider and
 // go-live dates of its phase until they pass (none for a company selling only to consumers), and the next deadline
 // of each change of registered data not reported yet.

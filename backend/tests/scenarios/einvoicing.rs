@@ -132,6 +132,41 @@ async fn einvoices_through_an_asp() {
     assert_eq!(stock(&mut sara).await, dec("85"), "a correction moves no goods");
     check_books(&mut sara, &base, &today, "corrected", Expect::default()).await;
 
+    // --- A bulk order: 5% off the whole invoice, the courier's charge, the signed delivery note embedded (IBG-20/21/24)
+    let note = sara
+        .post(
+            &p("files"),
+            json!({ "filename": "delivery-note.pdf", "file": "data:application/pdf;base64,JVBERi0xLjQKJXNpZ25lZAo=" }),
+        )
+        .await;
+    let mut bulk = sale(&gulf, "20");
+    bulk["adjustments"] = json!([{ "percent": "5", "reason": "Bulk order", "tax_category": "S" },
+                                 { "charge": true, "amount": "25", "reason": "Courier", "tax_category": "S" }]);
+    bulk["attachments"] = json!([id(&note)]);
+    let draft = sara.post(&p("invoices"), bulk).await;
+    let sent = sara.post(&p(&format!("invoices/{}/issue", id(&draft))), json!({})).await;
+    // 20 × 45 = 900, less 45, plus 25: 880 taxed 44.
+    assert_eq!(
+        (
+            sent["einvoice"]["status"].as_str(),
+            sent["totals"]["tax_exclusive"].as_str(),
+            sent["totals"]["tax_total"].as_str()
+        ),
+        (Some("accepted"), Some("880.00"), Some("44.00"))
+    );
+    assert_eq!(stock(&mut sara).await, dec("65"));
+    // The XML handed over is kept as it was, the delivery note inside it.
+    let xml = sara.get(&p(&format!("invoices/{}/xml", id(&sent)))).await;
+    let xml = xml.as_str().unwrap();
+    assert!(
+        xml.contains("filename=\"delivery-note.pdf\">JVBERi0xLjQKJXNpZ25lZAo=</cbc:EmbeddedDocumentBinaryObject>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<cbc:AllowanceTotalAmount currencyID=\"AED\">45.00</cbc:AllowanceTotalAmount><cbc:ChargeTotalAmount currencyID=\"AED\">25.00</cbc:ChargeTotalAmount>"));
+    let record = sara.get(&p(&format!("invoices/{}/einvoice", id(&sent)))).await;
+    assert!(record.to_string().contains("\"sent\""), "archived as handed over: {record}");
+    check_books(&mut sara, &base, &today, "discounted and charged", Expect::default()).await;
+
     // --- A supplier's e-invoice received: fittings at the standard rate and gold under the domestic reverse charge,
     // converted line by line; the gold's VAT is the recipient's to account for (boxes 3 and 10) ----------------------
     let up = sara.post(&p("inbound"), json!({ "xml": supplier_einvoice(&today) })).await;
@@ -146,6 +181,9 @@ async fn einvoices_through_an_asp() {
     let end = format!("{}-12-31", &today[..4]);
     let start = format!("{}-10-01", &today[..4]);
     check_vat(&mut sara, &base, &start, &end, "e-invoices").await;
+    // The FTA Audit File lists the discount and the charge as rows of their own and agrees with the return.
+    let faf = sara.get(&p(&format!("faf/check?from={start}&to={end}"))).await;
+    assert_eq!(faf["supplies"]["ok"], true, "{faf}");
 }
 
 /// A supplier's PINT AE invoice to Falcon Electronics dated `date`: fittings 1,000 at 5% and gold bars 2,000 under the

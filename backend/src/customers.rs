@@ -50,6 +50,18 @@ pub struct CustomerData {
     /// Date of the written agreement with this contact, as our supplier, that we raise the tax invoices for its
     /// supplies to us and it does not (Executive Regulation Art. 59(9)(b)): self-billed invoices need it.
     pub self_billing_agreed: Option<String>,
+    /// The agreement's last day when it has one ("a period of approval effective until a given date", FTA
+    /// Requirements Document §3.1); none: open-ended (Art. 59(9) asks only for a written agreement).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_billing_until: Option<String>,
+    /// The agreement covers tax invoices only: the supplier issues its own tax credit notes (Art. 60(4) is agreed apart).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub self_billing_invoices_only: bool,
+    /// The other way round: this customer raises our tax invoices (and credit notes) for what we sell it, under a
+    /// self-billing agreement (Art. 59(9), 60(4); MD 243/2025 Art. 9): received as e-invoices and booked as our sales
+    /// (docs/E-INVOICING.md "Self-billed by your customers").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_billed_by: Option<Agreement>,
     /// Custom fields (docs/CUSTOMIZATION.md), checked by `custom_fields::check` where people enter them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_fields: crate::custom_fields::Values,
@@ -129,6 +141,38 @@ impl RcDeclaration {
     }
 }
 
+/// A self-billing agreement: from when, until when (none: open-ended) and whether it covers credit notes.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Agreement {
+    pub agreed_on: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invoices_only: bool,
+}
+
+impl Agreement {
+    /// It covers a document dated `date` (`credit`: a credit note): within its days, and of a kind it covers.
+    pub fn covers(&self, date: &str, credit: bool) -> bool {
+        self.agreed_on.as_str() <= date
+            && self.valid_until.as_deref().is_none_or(|u| date <= u)
+            && !(credit && self.invoices_only)
+    }
+
+    fn validate(&self, e: &mut Errors, p: &str) {
+        let from = v::parse_date(&self.agreed_on);
+        if from.is_none() {
+            e.add(format!("{p}agreed_on"), if self.agreed_on.is_empty() { "required" } else { "invalid_date" });
+        }
+        match self.valid_until.as_deref().map(v::parse_date) {
+            Some(None) => e.add(format!("{p}valid_until"), "invalid_date"),
+            Some(Some(u)) if from.is_some_and(|f| u < f) => e.add(format!("{p}valid_until"), "out_of_range"),
+            _ => {}
+        }
+    }
+}
+
 /// Payment terms agreed with a customer or a supplier (docs/SUPPLIERS.md "Payment terms"): due `days` after the
 /// document's date, or after the end of its month.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -195,6 +239,9 @@ impl CustomerData {
             d.goods_types.sort();
             d.goods_types.dedup();
         }
+        if self.self_billing_agreed.is_none() {
+            (self.self_billing_until, self.self_billing_invoices_only) = (None, false);
+        }
     }
 
     pub fn validate(&self) -> AppResult<()> {
@@ -239,8 +286,18 @@ impl CustomerData {
         e.opt("phone", &self.phone, v::is_phone, "invalid_phone");
         e.opt_text("notes", &self.notes, 2000);
         e.opt("self_billing_agreed", &self.self_billing_agreed, |d| v::parse_date(d).is_some(), "invalid_date");
-        // Self-billing is for VAT-registered suppliers only (Art. 59(9): a "Registrant Supplier").
-        if self.self_billing_agreed.is_some() && self.trn.is_none() {
+        let agreed = self.self_billing_agreed.as_deref().and_then(v::parse_date);
+        match self.self_billing_until.as_deref().map(v::parse_date) {
+            Some(None) => e.add("self_billing_until", "invalid_date"),
+            Some(Some(u)) if agreed.is_some_and(|a| u < a) => e.add("self_billing_until", "out_of_range"),
+            _ => {}
+        }
+        if let Some(a) = &self.self_billed_by {
+            a.validate(&mut e, "self_billed_by.");
+        }
+        // Self-billing is between VAT registrants only (Art. 59(9)(a): the recipient is a Registrant, the supplier a
+        // "Registrant Supplier").
+        if (self.self_billing_agreed.is_some() || self.self_billed_by.is_some()) && self.trn.is_none() {
             e.add("trn", "required");
         }
         self.address.validate(&mut e, "address.");
@@ -256,6 +313,24 @@ impl CustomerData {
         e.opt_text("designated_zone", &self.designated_zone, 100);
         e.finish()
     }
+}
+
+/// The dashboard's notice of self-billing agreements (either way) ending within 30 days (`filings::overview_data`):
+/// how many, from the first end. Renewed or recorded as ended, it goes; its key changes with the date.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx, today: time::Date) -> AppResult<Vec<serde_json::Value>> {
+    let soon = today + time::Duration::days(30);
+    let ends: Vec<time::Date> = load_all(&st.db, ctx)
+        .await?
+        .iter()
+        .flat_map(|c| {
+            [c.data.self_billing_until.clone(), c.data.self_billed_by.as_ref().and_then(|a| a.valid_until.clone())]
+        })
+        .filter_map(|u| u.as_deref().and_then(v::parse_date))
+        .filter(|u| today <= *u && *u <= soon)
+        .collect();
+    let Some(first) = ends.iter().min() else { return Ok(Vec::new()) };
+    Ok(vec![json!({ "code": "self_billing_ending", "date": first.to_string(), "n": ends.len(),
+                    "key": format!("self_billing_ending:{first}:{}", ends.len()), "href": format!("/c/{}/customers", ctx.id) })])
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -49,7 +49,9 @@ fn flag(doc: &InvoiceDoc, i: usize) -> bool {
 /// 380/381 for documents with taxable lines, 480/81 when every line is exempt or out of scope; a self-billed
 /// invoice is 389 and a self-billed credit note 261 (UNTDID 1001, PINT AE BIS 1.5.1; Self-Billing rule ibr-cl-01).
 pub fn type_code(input: &InvoiceInput) -> &'static str {
-    let out_of_scope = input.lines.iter().all(|l| l.tax_category == "E" || l.tax_category == "O");
+    let none = |c: &str| c == "E" || c == "O";
+    let out_of_scope =
+        input.lines.iter().all(|l| none(&l.tax_category)) && input.adjustments.iter().all(|a| none(&a.tax_category));
     match (input.kind == "self_billed", input.credit(), out_of_scope) {
         (true, true, false) => "261",
         (true, false, false) => "389",
@@ -275,6 +277,21 @@ pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
     if doc.input.lines.iter().any(|l| l.tax_category == "AE") && buyer.trn.is_none() {
         e.add("customer.trn", "required"); // ibr-103-ae
     }
+    // A discount or charge in a taxed category needs what a line of it needs: a registered seller; reverse-charge goods
+    // (their type, BTAE-09, is on the lines); and on an e-invoice a taxed line (ibr-151-ae: a 380/381 must have one,
+    // ibr-122-ae: a 480/81 has only exempt and out-of-scope adjustments), so a taxed supply goes on a line of its own.
+    let untaxed = |c: &str| c == "E" || c == "O";
+    let all_untaxed = doc.input.lines.iter().all(|l| untaxed(&l.tax_category));
+    for (i, a) in doc.input.adjustments.iter().enumerate().filter(|(_, a)| !untaxed(&a.tax_category)) {
+        let field = format!("adjustments.{i}.tax_category");
+        if !seller.vat_registered {
+            e.add(field, "requires_vat_registration");
+        } else if (a.tax_category == "AE" && !doc.input.lines.iter().any(|l| l.tax_category == "AE"))
+            || (all_untaxed && !doc.b2c)
+        {
+            e.add(field, "invalid");
+        }
+    }
     // A consumer's document is not an e-invoice: none of the PINT AE buyer and payment rules apply.
     if !doc.b2c {
         let uae_buyer = buyer.address.country == "AE";
@@ -351,9 +368,18 @@ fn check_self_billed(doc: &InvoiceDoc, us: &CompanyProfile, supplier: &CustomerD
     if supplier.peppol_endpoint.is_none() && supplier.tin.is_none() {
         e.add("customer.tin", "required"); // seller endpoint, IBT-034
     }
+    // Within the agreement's days (FTA Requirements Document §3.1: "a period of approval effective until a given date";
+    // an agreement with no end keeps working), and a credit note only when it covers credit notes (Art. 60(4)).
+    let date = doc.input.issue_date.as_str();
     match supplier.self_billing_agreed.as_deref() {
         None => e.add("customer.self_billing_agreed", "required"),
-        Some(d) if d > doc.input.issue_date.as_str() => e.add("customer.self_billing_agreed", "out_of_range"),
+        Some(d) if d > date => e.add("customer.self_billing_agreed", "out_of_range"),
+        Some(_) if supplier.self_billing_until.as_deref().is_some_and(|u| u < date) => {
+            e.add("customer.self_billing_until", "out_of_range")
+        }
+        Some(_) if doc.input.credit() && supplier.self_billing_invoices_only => {
+            e.add("customer.self_billing_invoices_only", "not_covered")
+        }
         Some(_) => {}
     }
     if supplier.legal_id.is_none() {
@@ -596,7 +622,86 @@ fn tax_category(x: &mut Xml, tag: &str, category: &str, exemption: Option<&str>,
     x.close(tag);
 }
 
-fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur: &str) {
+/// A document-level allowance (IBG-20) or charge (IBG-21) with its VAT category: an exempt one states a rate of 0 there
+/// (aligned-ibrp-e-06/07) and its exemption code (ibr-168/169-ae), an out-of-scope one no rate (aligned-ibrp-o-06/07).
+fn allowance_charge(x: &mut Xml, a: &calc::Adjustment, t: &calc::AdjustmentTotals, cur: &str) {
+    x.open("cac:AllowanceCharge");
+    x.leaf("cbc:ChargeIndicator", if a.charge { "true" } else { "false" });
+    x.leaf_opt("cbc:AllowanceChargeReasonCode", a.reason_code.as_deref());
+    x.leaf_opt("cbc:AllowanceChargeReason", a.reason.as_deref());
+    if let (Some(p), Some(_)) = (a.percent, t.base) {
+        x.leaf("cbc:MultiplierFactorNumeric", &p.normalize().to_string());
+    }
+    x.amount("cbc:Amount", cur, t.amount);
+    if let (Some(base), Some(_)) = (t.base, a.percent) {
+        x.amount("cbc:BaseAmount", cur, base);
+    }
+    x.open("cac:TaxCategory");
+    x.leaf("cbc:ID", &a.tax_category);
+    match a.tax_category.as_str() {
+        "E" => x.leaf("cbc:Percent", "0"),
+        c => x.leaf_opt("cbc:Percent", calc::display_rate(c).map(|r| r.to_string()).as_deref()),
+    }
+    x.leaf_opt("cbc:TaxExemptionReasonCode", a.exemption_code.as_deref());
+    x.open("cac:TaxScheme");
+    x.leaf("cbc:ID", "VAT");
+    x.close("cac:TaxScheme");
+    x.close("cac:TaxCategory");
+    x.close("cac:AllowanceCharge");
+}
+
+/// A file embedded in an e-invoice (IBG-24): its name, type and bytes (`einvoices::xml` reads them).
+pub struct Attachment {
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The lines as the e-invoice writes them, each with its batch number (BTAE-24): a line of one batch (all its units
+/// named under one batch or serial number) carries it; with `split` (`CompanyProfile::einvoice_batch_lines`) a line of
+/// several is written once per batch, at the same price and discount, when those parts add up to its own net to the
+/// cent; otherwise it is written whole, without one.
+fn xml_lines<'a>(
+    lines: &'a [Line],
+    totals: &[calc::LineTotals],
+    fx: Decimal,
+    split: bool,
+) -> Vec<(Line, calc::LineTotals, Option<&'a str>)> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (l, t) in lines.iter().zip(totals) {
+        let mut batches: Vec<(&str, Decimal)> = Vec::new();
+        for lot in &l.lots {
+            let Some(code) = lot.lot.as_deref() else { continue };
+            match batches.iter_mut().find(|(c, _)| *c == code) {
+                Some(b) => b.1 += lot.quantity,
+                None => batches.push((code, lot.quantity)),
+            }
+        }
+        let whole = batches.iter().map(|b| b.1).sum::<Decimal>() == l.quantity.abs() && l.quantity > Decimal::ZERO;
+        match batches.as_slice() {
+            [(code, _)] if whole => out.push((l.clone(), t.clone(), Some(*code))),
+            [_, _, ..] if whole && split => {
+                let parts: Vec<(Line, calc::LineTotals, Option<&str>)> = batches
+                    .iter()
+                    .map(|(code, q)| {
+                        let part = Line { quantity: *q, ..l.clone() };
+                        let pt = calc::compute(std::slice::from_ref(&part), &[], fx).lines.remove(0);
+                        (part, pt, Some(*code))
+                    })
+                    .collect();
+                if parts.iter().map(|p| p.1.net).sum::<Decimal>() == t.net {
+                    out.extend(parts);
+                } else {
+                    out.push((l.clone(), t.clone(), None));
+                }
+            }
+            _ => out.push((l.clone(), t.clone(), None)),
+        }
+    }
+    out
+}
+
+fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur: &str, lot: Option<&str>) {
     let (tag, qty_tag) = if credit {
         ("cac:CreditNoteLine", "cbc:CreditedQuantity")
     } else {
@@ -648,6 +753,14 @@ fn line(x: &mut Xml, credit: bool, i: usize, l: &Line, t: &calc::LineTotals, cur
         x.leaf("cbc:Value", &a.value);
         x.close("cac:AdditionalItemProperty");
     }
+    // The batch number (BTAE-24).
+    if let Some(lot) = lot {
+        x.open("cac:ItemInstance");
+        x.open("cac:LotIdentification");
+        x.leaf("cbc:LotNumberID", lot);
+        x.close("cac:LotIdentification");
+        x.close("cac:ItemInstance");
+    }
     x.close("cac:Item");
     x.open("cac:Price");
     x.amount("cbc:PriceAmount", cur, l.unit_price.normalize());
@@ -698,6 +811,11 @@ fn exchange_rate(x: &mut Xml, cur: &str, rate: Decimal) {
 
 /// Renders an issued document as PINT AE UBL 2.1 XML.
 pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
+    to_xml_with(number, doc, &[])
+}
+
+/// `to_xml` with the files it embeds (IBG-24: `InvoiceDoc::embedded`, the invoice's PDF).
+pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppResult<String> {
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("not issued"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("not issued"))?.data;
     let input = &doc.input;
@@ -724,23 +842,36 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
     x.leaf("cbc:ID", number);
     x.leaf("cbc:UUID", &doc.uuid.map(|u| u.to_string()).unwrap_or_default()); // BTAE-07
     x.leaf("cbc:IssueDate", &input.issue_date);
-    if let Some(at) = doc
+    // The moment it was issued (IBT-168), only when it falls on its issue date in Gulf time: a document dated another
+    // day has no issue time of its own (documents issued before the issue date had to be today kept another date).
+    if let Some(gst) = doc
         .issued_at
         .as_deref()
         .and_then(|t| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+        .map(|at| at.to_offset(time::macros::offset!(+4)))
+        .filter(|gst| gst.date().to_string() == input.issue_date)
     {
-        let gst = at.to_offset(time::macros::offset!(+4));
         x.leaf("cbc:IssueTime", &format!("{:02}:{:02}:{:02}+04:00", gst.hour(), gst.minute(), gst.second()));
     }
+    // What is left to pay (IBT-115): the total less what was paid when it was issued (IBT-113, MoF guidelines
+    // §12.2(10)); nothing to pay, no due date (ibr-127-ae).
+    let prepaid = doc.prepaid.filter(|p| !credit && *p > Decimal::ZERO);
+    let payable = totals.tax_inclusive - prepaid.unwrap_or_default();
     // The tax point date must be strictly before the issue date (ibr-141-ae) and is not allowed on credit notes.
     let tax_point = input.supply_date.as_deref().filter(|d| !credit && *d < input.issue_date.as_str());
     if credit {
         x.leaf("cbc:CreditNoteTypeCode", doc.type_code.as_deref().unwrap_or("381"));
     } else {
-        x.leaf_opt("cbc:DueDate", input.due_date.as_deref());
+        x.leaf_opt("cbc:DueDate", input.due_date.as_deref().filter(|_| payable > Decimal::ZERO));
         x.leaf("cbc:InvoiceTypeCode", doc.type_code.as_deref().unwrap_or("380"));
     }
-    x.leaf_opt("cbc:Note", input.notes.as_deref());
+    // One note (IBT-022 occurs once, ibr-sr-51): the document's, and a final invoice's advances (App. 5 §17.1).
+    let advance_note = (!doc.advances.is_empty()).then(|| {
+        let list: Vec<String> = doc.advances.iter().map(|a| format!("{} of {}", a.number, a.issue_date)).collect();
+        format!("Final invoice for the amount after the advance payments invoiced on {}", list.join(", "))
+    });
+    let note: Vec<&str> = input.notes.as_deref().into_iter().chain(advance_note.as_deref()).collect();
+    x.leaf_opt("cbc:Note", (!note.is_empty()).then(|| note.join("\n")).as_deref());
     if !credit {
         x.leaf_opt("cbc:TaxPointDate", tax_point);
     }
@@ -766,17 +897,23 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.leaf("cbc:ID", po);
         x.close("cac:OrderReference");
     }
-    // Preceding invoice reference (IBG-03): the invoice a credit note corrects or a debit note adds to.
+    // Preceding invoice references (IBG-03, 0..n): the invoice a credit note corrects (and the others it credits, MoF
+    // guidelines §12.2(3)) or a debit note adds to, and the tax invoices of the advances a final invoice deducts
+    // (App. 5 §17.1.1: "the final eInvoice shall reference the eInvoice(s) issued for the advance payment").
     let preceding = if credit { input.credit_note.as_ref() } else { input.debit_note.as_ref() };
+    let mut refs: Vec<(&str, Option<&str>)> = Vec::new();
     if let Some(cn) = preceding {
-        if let Some(n) = &cn.original_number {
-            x.open("cac:BillingReference");
-            x.open("cac:InvoiceDocumentReference");
-            x.leaf("cbc:ID", n);
-            x.leaf_opt("cbc:IssueDate", cn.original_issue_date.as_deref());
-            x.close("cac:InvoiceDocumentReference");
-            x.close("cac:BillingReference");
-        }
+        refs.extend(cn.original_number.as_deref().map(|n| (n, cn.original_issue_date.as_deref())));
+        refs.extend(cn.references.iter().filter(|_| credit).map(|r| (r.number.as_str(), Some(r.issue_date.as_str()))));
+    }
+    refs.extend(doc.advances.iter().filter(|_| !credit).map(|a| (a.number.as_str(), Some(a.issue_date.as_str()))));
+    for (n, date) in refs {
+        x.open("cac:BillingReference");
+        x.open("cac:InvoiceDocumentReference");
+        x.leaf("cbc:ID", n);
+        x.leaf_opt("cbc:IssueDate", date);
+        x.close("cac:InvoiceDocumentReference");
+        x.close("cac:BillingReference");
     }
     // An export's customs declaration (BTAE-21; MoF guidelines §12.2(11)): on invoices, where UBL puts it here.
     if let Some(c) = input.customs_declaration.as_deref().filter(|_| !credit) {
@@ -789,6 +926,18 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.leaf("cbc:ID", "AED");
         x.leaf("cbc:DocumentTypeCode", "aedtotal-incl-vat");
         x.leaf("cbc:DocumentDescription", &totals.tax_inclusive_aed.to_string()); // BTAE-20
+        x.close("cac:AdditionalDocumentReference");
+    }
+    // Supporting documents (IBG-24): each embedded with its type (ibr-cl-24) and name.
+    for (k, f) in files.iter().enumerate() {
+        use base64::Engine as _;
+        x.open("cac:AdditionalDocumentReference");
+        x.leaf("cbc:ID", &format!("ATT-{}", k + 1));
+        x.leaf("cbc:DocumentDescription", &f.filename);
+        x.open("cac:Attachment");
+        let data = base64::engine::general_purpose::STANDARD.encode(&f.bytes);
+        x.leaf_attr("cbc:EmbeddedDocumentBinaryObject", &[("mimeCode", &f.mime), ("filename", &f.filename)], &data);
+        x.close("cac:Attachment");
         x.close("cac:AdditionalDocumentReference");
     }
     if self_billed {
@@ -880,19 +1029,41 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
         x.leaf("cbc:Note", terms);
         x.close("cac:PaymentTerms");
     }
-    // UBL places the exchange rate before tax totals in invoices, and before allowances in credit notes.
+    // Document-level allowances and charges (IBG-20/21) come before the exchange rate in an invoice and after it in a
+    // credit note (UBL 2.1 element order).
+    let adjustments = |x: &mut Xml| {
+        for (a, t) in input.adjustments.iter().zip(&totals.adjustments) {
+            allowance_charge(x, a, t, cur);
+        }
+    };
+    if !credit {
+        adjustments(&mut x);
+    }
     if cur != "AED" {
         exchange_rate(&mut x, cur, doc.fx());
+    }
+    if credit {
+        adjustments(&mut x);
     }
     tax_totals(&mut x, &totals, cur);
     x.open("cac:LegalMonetaryTotal");
     x.amount("cbc:LineExtensionAmount", cur, totals.line_total);
     x.amount("cbc:TaxExclusiveAmount", cur, totals.tax_exclusive);
     x.amount("cbc:TaxInclusiveAmount", cur, totals.tax_inclusive);
-    x.amount("cbc:PayableAmount", cur, totals.tax_inclusive);
+    if input.adjustments.iter().any(|a| !a.charge) {
+        x.amount("cbc:AllowanceTotalAmount", cur, totals.allowance_total); // ibr-co-11
+    }
+    if input.adjustments.iter().any(|a| a.charge) {
+        x.amount("cbc:ChargeTotalAmount", cur, totals.charge_total); // ibr-co-12
+    }
+    if let Some(p) = prepaid {
+        x.amount("cbc:PrepaidAmount", cur, p);
+    }
+    x.amount("cbc:PayableAmount", cur, payable); // ibr-co-16
     x.close("cac:LegalMonetaryTotal");
-    for (i, (l, t)) in input.lines.iter().zip(&totals.lines).enumerate() {
-        line(&mut x, credit, i, l, t, cur);
+    let split = seller.einvoice_batch_lines;
+    for (i, (l, t, lot)) in xml_lines(&input.lines, &totals.lines, doc.fx(), split).iter().enumerate() {
+        line(&mut x, credit, i, l, t, cur, *lot);
     }
     x.0 += &format!("</{root}>\n");
     Ok(x.0)
@@ -903,9 +1074,10 @@ pub mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::calc::Adjustment;
     use crate::company::{Address, Bank};
     use crate::customers::Customer;
-    use crate::invoices::{CreditNoteRef, InvoiceInput};
+    use crate::invoices::{CreditNoteRef, InvoiceInput, InvoiceRef};
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
@@ -1155,6 +1327,110 @@ pub mod tests {
             ],
         );
         deposit_final.type_code = Some(type_code(&deposit_final.input).into());
+        // It references the advance's tax invoice (IBG-03) and says so in its note (MoF guidelines App. 5 §17.1).
+        deposit_final.advances =
+            vec![InvoiceRef { invoice_id: None, number: "INV-00007".into(), issue_date: "2027-01-02".into() }];
+
+        // Discounts and charges on the whole document (IBG-20/21, MoF guidelines §12.2(7), (13)).
+        let adjustment =
+            |charge: bool, amount: Option<&str>, percent: Option<&str>, cat: &str, reason: &str| Adjustment {
+                charge,
+                amount: amount.map(d),
+                percent: percent.map(d),
+                tax_category: cat.into(),
+                reason: Some(reason.into()),
+                exemption_code: (cat == "E").then(|| "DL8.46.2".into()),
+                ..Default::default()
+            };
+        // 5% off AED 1,000 of standard-rated goods: 950.00 taxed 47.50.
+        let mut header_discount =
+            base("invoice", "AED", vec![l("Office desks", "G", Some("940330"), "2", "500", None, "S")]);
+        header_discount.input.adjustments =
+            vec![Adjustment { reason_code: Some("95".into()), ..adjustment(false, None, Some("5"), "S", "Discount") }];
+        header_discount.type_code = Some(type_code(&header_discount.input).into());
+        // 10% off the standard-rated lines, an AED 10 Tourism Dirham fee out of scope, a 7% municipality fee in S.
+        let mut hotel = base(
+            "invoice",
+            "AED",
+            vec![
+                l("Room, 2 nights", "S", None, "2", "450", None, "S"),
+                l("Breakfast", "S", None, "2", "60", Some("10"), "S"),
+            ],
+        );
+        hotel.input.adjustments = vec![
+            adjustment(false, None, Some("10"), "S", "Corporate rate"),
+            Adjustment { on_behalf: true, ..adjustment(true, Some("10"), None, "O", "Tourism Dirham") },
+            Adjustment {
+                reason_code: Some("ABK".into()),
+                ..adjustment(true, Some("71.40"), None, "S", "Municipality fee 7%")
+            },
+        ];
+        hotel.type_code = Some(type_code(&hotel.input).into());
+        // An exempt allowance with its exemption code (ibr-168-ae), next to exempt lines.
+        let mut exempt_allowance =
+            base("invoice", "AED", vec![l("Apartment rent, January", "S", None, "1", "6000", None, "E")]);
+        exempt_allowance.input.adjustments = vec![adjustment(false, Some("500"), None, "E", "Early payment rebate")];
+        exempt_allowance.type_code = Some(type_code(&exempt_allowance.input).into());
+        // A credit note in another currency with a discount on the whole document: the allowance after the exchange rate.
+        let mut usd_credit =
+            base("credit_note", "USD", vec![l("Consulting (credited)", "S", None, "4", "150", None, "S")]);
+        usd_credit.input.adjustments = vec![adjustment(false, Some("60"), None, "S", "Discount as invoiced")];
+        usd_credit.input.credit_note = Some(CreditNoteRef {
+            original_number: Some("INV-00003".into()),
+            original_issue_date: Some("2027-01-05".into()),
+            reason_code: "DL8.61.1.C".into(),
+            ..Default::default()
+        });
+        usd_credit.type_code = Some(type_code(&usd_credit.input).into());
+        // One credit note for two invoices (MoF guidelines §12.2(3)): a BillingReference each.
+        let mut multi_credit =
+            base("credit_note", "AED", vec![l("Volume rebate, January", "S", None, "1", "300", None, "S")]);
+        multi_credit.input.credit_note = Some(CreditNoteRef {
+            original_number: Some("INV-00001".into()),
+            original_issue_date: Some("2027-01-10".into()),
+            reason_code: "DL8.61.1.C".into(),
+            references: vec![InvoiceRef {
+                invoice_id: None,
+                number: "INV-00002".into(),
+                issue_date: "2027-01-12".into(),
+            }],
+            ..Default::default()
+        });
+        multi_credit.type_code = Some(type_code(&multi_credit.input).into());
+        // Batch numbers (BTAE-24): a line of one batch carries it; with one line per batch, a line of two is two.
+        let lots = |list: &[(&str, &str)]| -> Vec<crate::items::LotLine> {
+            list.iter()
+                .map(|(lot, q)| crate::items::LotLine {
+                    lot: Some((*lot).into()),
+                    quantity: d(q),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let mut batch = base(
+            "invoice",
+            "AED",
+            vec![
+                Line {
+                    lots: lots(&[("B123", "6")]),
+                    ..l("Paracetamol 500mg (box)", "G", Some("300490"), "6", "12.50", None, "S")
+                },
+                Line {
+                    lots: lots(&[("C1", "4"), ("C2", "6")]),
+                    ..l("Bandages (box)", "G", Some("300590"), "10", "7.25", Some("10"), "S")
+                },
+            ],
+        );
+        batch.type_code = Some(type_code(&batch.input).into());
+        let mut batch_split = batch.clone();
+        batch_split.seller.as_mut().unwrap().einvoice_batch_lines = true;
+        // A self-billed invoice with a discount on the whole document (PINT AE Self-Billing has IBG-20 too).
+        let mut self_billed_discount = self_billed.clone();
+        self_billed_discount.input.adjustments = vec![adjustment(false, Some("600"), None, "S", "Volume rebate")];
+        // A sale to a business paid in full at the till: Paid amount (IBT-113) the total, nothing due, no due date.
+        let mut prepaid = base("invoice", "AED", vec![l("Printer toner", "G", Some("844399"), "2", "180", None, "S")]);
+        prepaid.prepaid = Some(d("378.00"));
+        prepaid.type_code = Some(type_code(&prepaid.input).into());
 
         // The scenarios of MoF guidelines §10.4 and the buyers of §18.2-18.3 (B017-B022).
         let one = |desc: &str, cat: &str| vec![l(desc, "S", None, "1", "1000", None, cat)];
@@ -1357,12 +1633,37 @@ pub mod tests {
             ("out-of-scope-credit-note", credit_81),
             ("volume-discount-credit-note", volume),
             ("government-buyer-invoice", government),
+            ("header-discount-invoice", header_discount),
+            ("discount-and-charges-invoice", hotel),
+            ("exempt-allowance-invoice", exempt_allowance),
+            ("foreign-currency-allowance-credit-note", usd_credit),
+            ("multi-invoice-credit-note", multi_credit),
+            ("batch-invoice", batch),
+            ("batch-lines-invoice", batch_split),
+            ("prepaid-invoice", prepaid.clone()),
+            ("self-billed-discount-invoice", self_billed_discount),
         ]
         .into_iter()
         .map(|(name, doc)| {
             check(&doc).unwrap_or_else(|e| panic!("{name} fails pre-issue check: {e:?}"));
             (name, to_xml(&format!("T-{name}"), &doc).unwrap())
         })
+        .chain(std::iter::once({
+            // Supporting documents embedded (IBG-24): a delivery note as PDF and a signed copy as PNG.
+            let files = [
+                Attachment {
+                    filename: "delivery-note.pdf".into(),
+                    mime: "application/pdf".into(),
+                    bytes: b"%PDF-1.4\n%sample\n".to_vec(),
+                },
+                Attachment {
+                    filename: "signed.png".into(),
+                    mime: "image/png".into(),
+                    bytes: crate::pdf::tests_png(2, 2),
+                },
+            ];
+            ("attachments-invoice", to_xml_with("T-attachments-invoice", &prepaid, &files).unwrap())
+        }))
         .collect()
     }
 
@@ -1434,6 +1735,103 @@ pub mod tests {
         ));
         assert!(sbc.contains("<cac:PayeeFinancialAccount><cbc:ID>AE070331234567890123456</cbc:ID>"));
         assert!(!sbc.contains("DueDate") && !sbc.contains("TaxPointDate"));
+    }
+
+    #[test]
+    fn document_allowances_charges_references_batches_and_prepaid() {
+        let all = samples();
+        let get = |n: &str| all.iter().find(|(name, _)| *name == n).unwrap().1.clone();
+        // 5% off AED 1,000: the allowance with its percentage and base, 950.00 taxed 47.50, the totals add up.
+        let x = get("header-discount-invoice");
+        assert!(x.contains("<cac:AllowanceCharge><cbc:ChargeIndicator>false</cbc:ChargeIndicator><cbc:AllowanceChargeReasonCode>95</cbc:AllowanceChargeReasonCode><cbc:AllowanceChargeReason>Discount</cbc:AllowanceChargeReason><cbc:MultiplierFactorNumeric>5</cbc:MultiplierFactorNumeric><cbc:Amount currencyID=\"AED\">50.00</cbc:Amount><cbc:BaseAmount currencyID=\"AED\">1000.00</cbc:BaseAmount><cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent>"), "{x}");
+        assert!(x.contains("<cac:TaxSubtotal><cbc:TaxableAmount currencyID=\"AED\">950.00</cbc:TaxableAmount><cbc:TaxAmount currencyID=\"AED\">47.50</cbc:TaxAmount>"));
+        assert!(x.contains("<cbc:LineExtensionAmount currencyID=\"AED\">1000.00</cbc:LineExtensionAmount><cbc:TaxExclusiveAmount currencyID=\"AED\">950.00</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID=\"AED\">997.50</cbc:TaxInclusiveAmount><cbc:AllowanceTotalAmount currencyID=\"AED\">50.00</cbc:AllowanceTotalAmount><cbc:PayableAmount currencyID=\"AED\">997.50</cbc:PayableAmount>"), "{x}");
+        // Allowances before the tax totals, after the payment terms; the line keeps its own amounts (BTAE-10 1,050).
+        assert!(x.find("</cac:PaymentTerms><cac:AllowanceCharge>").is_some() && x.contains(">1050.00</cbc:Amount>"));
+        // A charge out of scope has no rate (aligned-ibrp-o-07); the exempt allowance has 0 and its code.
+        let hotel = get("discount-and-charges-invoice");
+        assert!(hotel.contains("<cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:AllowanceChargeReason>Tourism Dirham</cbc:AllowanceChargeReason><cbc:Amount currencyID=\"AED\">10.00</cbc:Amount><cac:TaxCategory><cbc:ID>O</cbc:ID><cac:TaxScheme>"), "{hotel}");
+        assert!(hotel.contains("<cbc:AllowanceTotalAmount currencyID=\"AED\">100.80</cbc:AllowanceTotalAmount><cbc:ChargeTotalAmount currencyID=\"AED\">81.40</cbc:ChargeTotalAmount>"), "{hotel}");
+        assert!(hotel.contains("<cbc:TaxableAmount currencyID=\"AED\">978.60</cbc:TaxableAmount><cbc:TaxAmount currencyID=\"AED\">48.93</cbc:TaxAmount>"), "{hotel}");
+        let e = get("exempt-allowance-invoice");
+        assert!(e.contains("<cac:TaxCategory><cbc:ID>E</cbc:ID><cbc:Percent>0</cbc:Percent><cbc:TaxExemptionReasonCode>DL8.46.2</cbc:TaxExemptionReasonCode>"), "{e}");
+        // In a credit note the allowance follows the exchange rate (UBL 2.1 order).
+        let cn = get("foreign-currency-allowance-credit-note");
+        assert!(cn.contains("</cac:TaxExchangeRate><cac:AllowanceCharge>"), "{cn}");
+        // One credit note for two invoices: two references.
+        let multi = get("multi-invoice-credit-note");
+        assert_eq!(multi.matches("<cac:BillingReference>").count(), 2);
+        assert!(multi.contains("<cbc:ID>INV-00002</cbc:ID><cbc:IssueDate>2027-01-12</cbc:IssueDate>"));
+        // A final invoice references the advance's tax invoice and says so in its one note (ibr-sr-51).
+        let fin = get("deposit-final-invoice");
+        assert!(fin.contains("<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>INV-00007</cbc:ID><cbc:IssueDate>2027-01-02</cbc:IssueDate>"), "{fin}");
+        assert!(fin.contains("<cbc:Note>Thank you for your business\nFinal invoice for the amount after the advance payments invoiced on INV-00007 of 2027-01-02</cbc:Note>"), "{fin}");
+        assert_eq!(fin.matches("<cbc:Note>").count(), 2, "the document's note and the payment terms' (IBT-020)");
+        // Batch numbers: one batch written, two batches only as two lines whose totals are the line's (10 × 7.25 − 10%).
+        let one = get("batch-invoice");
+        assert!(one.contains("<cac:ItemInstance><cac:LotIdentification><cbc:LotNumberID>B123</cbc:LotNumberID></cac:LotIdentification></cac:ItemInstance></cac:Item>"));
+        assert!(!one.contains("C1") && one.matches("<cac:InvoiceLine>").count() == 2);
+        let split = get("batch-lines-invoice");
+        assert_eq!(split.matches("<cac:InvoiceLine>").count(), 3);
+        assert!(split.contains("<cbc:InvoicedQuantity unitCode=\"H87\">4</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID=\"AED\">26.10</cbc:LineExtensionAmount>"), "{split}");
+        assert!(split.contains("<cbc:InvoicedQuantity unitCode=\"H87\">6</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID=\"AED\">39.15</cbc:LineExtensionAmount>"), "{split}");
+        assert!(
+            split.contains("<cbc:LineExtensionAmount currencyID=\"AED\">140.25</cbc:LineExtensionAmount>"),
+            "75.00 + 65.25 as before"
+        );
+        // Paid at the till: the paid amount, nothing due and no due date (ibr-127-ae).
+        let paid = get("prepaid-invoice");
+        assert!(paid.contains("<cbc:PrepaidAmount currencyID=\"AED\">378.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID=\"AED\">0.00</cbc:PayableAmount>"), "{paid}");
+        assert!(!paid.contains("DueDate"));
+        // Attachments: base64 with their type and name.
+        let att = get("attachments-invoice");
+        assert!(att.contains("<cac:Attachment><cbc:EmbeddedDocumentBinaryObject mimeCode=\"application/pdf\" filename=\"delivery-note.pdf\">JVBERi0xLjQKJXNhbXBsZQo=</cbc:EmbeddedDocumentBinaryObject>"), "{att}");
+    }
+
+    #[test]
+    fn issue_time_only_on_the_issue_date_and_split_only_when_exact() {
+        let mut doc = InvoiceDoc {
+            input: InvoiceInput {
+                issue_date: "2027-01-15".into(),
+                lines: vec![l("x", "S", None, "1", "100", None, "S")],
+                ..Default::default()
+            },
+            uuid: Some(uuid::Uuid::nil()),
+            issued_at: Some("2027-01-15T06:15:00Z".into()),
+            seller: Some(Box::new(seller())),
+            customer: Some(buyer()),
+            ..Default::default()
+        };
+        assert!(to_xml("T", &doc).unwrap().contains("<cbc:IssueTime>10:15:00+04:00</cbc:IssueTime>"));
+        // Issued at 22:30 UTC on the 14th: the 15th in Gulf time, its date.
+        doc.issued_at = Some("2027-01-14T22:30:00Z".into());
+        assert!(to_xml("T", &doc).unwrap().contains("<cbc:IssueTime>02:30:00+04:00</cbc:IssueTime>"));
+        // A document dated another day than it was issued carries no issue time.
+        doc.issued_at = Some("2027-01-17T08:00:00Z".into());
+        assert!(!to_xml("T", &doc).unwrap().contains("IssueTime"));
+        // Three units at 33.335 split 1 + 2: 33.34 + 66.67 = 100.01, the line's net to the cent: split.
+        let lot = |code: &str, q: &str| crate::items::LotLine {
+            lot: Some(code.into()),
+            quantity: d(q),
+            ..Default::default()
+        };
+        let tricky =
+            Line { lots: vec![lot("A", "1"), lot("B", "2")], ..l("x", "G", Some("300490"), "3", "33.335", None, "S") };
+        let t = calc::compute(std::slice::from_ref(&tricky), &[], Decimal::ONE);
+        let split = xml_lines(std::slice::from_ref(&tricky), &t.lines, Decimal::ONE, true);
+        assert_eq!(split.iter().map(|x| x.1.net).collect::<Vec<_>>(), [d("33.34"), d("66.67")]);
+        // 1.5 + 1.5 at 0.335: 0.50 + 0.50 is not the line's 1.01: written whole, without a batch.
+        let odd = Line {
+            lots: vec![lot("A", "1.5"), lot("B", "1.5")],
+            ..l("x", "G", Some("300490"), "3", "0.335", None, "S")
+        };
+        let t = calc::compute(std::slice::from_ref(&odd), &[], Decimal::ONE);
+        let whole = xml_lines(std::slice::from_ref(&odd), &t.lines, Decimal::ONE, true);
+        assert_eq!((whole.len(), whole[0].2), (1, None));
+        // Part of the units unnamed: no batch either.
+        let part = Line { lots: vec![lot("A", "2")], ..l("x", "G", Some("300490"), "3", "1", None, "S") };
+        let t = calc::compute(std::slice::from_ref(&part), &[], Decimal::ONE);
+        assert_eq!(xml_lines(std::slice::from_ref(&part), &t.lines, Decimal::ONE, true)[0].2, None);
     }
 
     /// Every combination of the eight transaction type flags (BTAE-02) with each tax category, as an invoice and as a
@@ -1657,9 +2055,51 @@ pub mod tests {
         sbc.seller.as_mut().unwrap().bank = None;
         sbc.customer.as_mut().unwrap().data.self_billing_agreed = Some("2027-02-01".into());
         assert_eq!(fields(&sbc), ["customer.self_billing_agreed=out_of_range", "payment_means=requires_iban"]);
+        // An agreement that ended, or that covers invoices only, authorises nothing after its end or no credit note
+        // (FTA Requirements Document §3.1; Executive Regulation Art. 60(4)); an open-ended one keeps working.
+        sbc.seller.as_mut().unwrap().bank = seller().bank;
+        let data = &mut sbc.customer.as_mut().unwrap().data;
+        (data.self_billing_agreed, data.self_billing_until) = (Some("2026-01-01".into()), Some("2027-01-14".into()));
+        assert_eq!(fields(&sbc), ["customer.self_billing_until=out_of_range"]);
+        sbc.customer.as_mut().unwrap().data.self_billing_until = Some("2027-01-15".into());
+        assert!(fields(&sbc).is_empty(), "its last day is still within");
+        sbc.customer.as_mut().unwrap().data.self_billing_invoices_only = true;
+        assert_eq!(fields(&sbc), ["customer.self_billing_invoices_only=not_covered"]);
+        let mut only = sb.clone();
+        only.customer.as_mut().unwrap().data.self_billing_invoices_only = true;
+        assert!(fields(&only).is_empty(), "an invoice it covers");
         sb.customer.as_mut().unwrap().data.trn = None;
         sb.type_code = Some("480".into());
         assert_eq!(fields(&sb), ["customer.trn=required", "lines=not_taxable"]);
+        // A taxed charge on exempt rent alone would be a 380 without a taxed line (ibr-151-ae) or a 480 with a taxed
+        // charge (ibr-122-ae): refused, the charge goes on a line. Next to a taxed line, or exempt, it is fine; a seller
+        // not registered for VAT charges none.
+        let fee = |cat: &str| Adjustment {
+            charge: true,
+            amount: Some(d("100")),
+            reason: Some("Admin fee".into()),
+            tax_category: cat.into(),
+            ..Default::default()
+        };
+        let mut rent = InvoiceDoc {
+            input: InvoiceInput {
+                lines: vec![l("Apartment rent", "S", None, "1", "6000", None, "E")],
+                adjustments: vec![fee("S")],
+                ..Default::default()
+            },
+            ..base.clone()
+        };
+        rent.type_code = Some(type_code(&rent.input).into());
+        assert_eq!(fields(&rent), ["adjustments.0.tax_category=invalid"]);
+        rent.b2c = true;
+        assert!(fields(&rent).is_empty(), "a consumer's simplified tax invoice is no e-invoice");
+        rent.b2c = false;
+        rent.input.lines.push(l("Cleaning", "S", None, "1", "200", None, "S"));
+        assert!(fields(&rent).is_empty());
+        rent.seller.as_mut().unwrap().vat_registered = false;
+        rent.input.lines.pop();
+        rent.input.adjustments.push(fee("O"));
+        assert_eq!(fields(&rent), ["adjustments.0.tax_category=requires_vat_registration"]);
     }
 
     #[test]

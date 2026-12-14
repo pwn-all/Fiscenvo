@@ -90,8 +90,9 @@
 	);
 
 	// E-invoices (docs/E-INVOICING.md "Transmission"): issued, not to a consumer, not brought over from another app, not
-	// excluded (MD 243/2025 Art. 4; sent voluntarily, it is one again).
-	const einvoice = (i: InvoiceSummary) => i.status === 'issued' && !i.b2c && !i.imported_cutover && !i.einvoice_excluded;
+	// excluded (MD 243/2025 Art. 4; sent voluntarily, it is one again), not a sale our customer raised (it transmits it).
+	const einvoice = (i: InvoiceSummary) =>
+		i.status === 'issued' && !i.b2c && !i.imported_cutover && !i.einvoice_excluded && !i.raised_by_buyer;
 
 	// What is left to do about e-invoices and the penalties at stake (Cabinet Decision 173/2026), with the e-invoice filters.
 	type Worklist = { live_from: string | null; counts: Record<'to_send' | 'late' | 'refused' | 'unconfirmed', number>; exposure: { total_aed: string } };

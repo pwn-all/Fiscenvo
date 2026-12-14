@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -85,8 +85,8 @@
 		}
 	}
 
-	async function issue() {
-		const ok = await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') });
+	async function issue(confirm = true) {
+		const ok = !confirm || (await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') }));
 		if (!ok) return;
 		busy = 'issue';
 		problems = [];
@@ -99,6 +99,38 @@
 		} finally {
 			busy = null;
 		}
+	}
+
+	// An e-invoice is dated the day it is issued (docs/E-INVOICING.md "Issue date"): the server refuses another date
+	// (`issue_date: must_be_today`). Fixed here: today, with the draft's date as the date of supply (its VAT period
+	// stays), or the draft's date kept with the reason (a tax invoice issued on paper during an outage).
+	const mustBeToday = $derived(problems.some(([f, c]) => f === 'issue_date' && c === 'must_be_today'));
+	let keepReason = $state('');
+	let keepOpen = $state(false);
+	async function redate(keep: boolean) {
+		if (!inv) return;
+		const old = inv.issue_date;
+		const body = keep
+			? { ...inv, issue_date_reason: keepReason.trim(), updated_at: inv.updated_at }
+			: {
+					...inv,
+					issue_date: today(),
+					supply_date: inv.supply_date || (old < today() ? old : undefined),
+					due_date: undefined, // the payment terms again, from today
+					updated_at: inv.updated_at
+				};
+		busy = 'redate';
+		try {
+			inv = await put<Invoice>(base, body);
+			problems = [];
+			keepOpen = false;
+		} catch (e) {
+			toastError(e);
+			return;
+		} finally {
+			busy = null;
+		}
+		await issue(false);
 	}
 
 	async function remove() {
@@ -479,6 +511,7 @@
 			inv.status === 'issued' &&
 			!inv.imported_cutover &&
 			!inv.b2c &&
+			!inv.raised_by_buyer && // our customer raised it and transmits it
 			!excluded &&
 			(['not_sent', 'queued', 'failed', 'rejected'].includes(inv.einvoice.status) ||
 				(inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()) ||
@@ -516,6 +549,7 @@
 					{#if inv.deposit}<span class="badge accent">{t('dep.badge')}</span>{/if}
 					{#if inv.deemed || inv.transaction_flags?.[1] === '1'}<span class="badge accent">{t('dm.badge')}</span>{/if}
 					{#if inv.imported_cutover}<span class="badge info" title={date(inv.imported_cutover)}>{t('mig.imported_badge')}</span>{/if}
+					{#if inv.raised_by_buyer}<span class="badge accent">{t('ei.raised_badge')}</span>{/if}
 				</div>
 				<p class="muted small">{inv.customer?.name ?? ''} · {money(inv.totals.tax_inclusive, inv.currency)}{#if inv.principal} · {t('ag.principal')}: {inv.principal.name}{/if}{#if inv.sales_order_id} · <a href="/c/{cid}/orders/{inv.sales_order_id}">{t('so.view_order')}</a>{/if}</p>
 			</div>
@@ -523,7 +557,7 @@
 				{#if inv.status === 'draft' && canWrite()}
 					<button class="btn danger" onclick={remove} disabled={!!busy}><Icon name="trash" size={18} />{t('common.delete')}</button>
 					<a class="btn" href="/c/{cid}/invoices/{inv.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>
-					<button class="btn primary" onclick={issue} disabled={!!busy}><Icon name="check" size={18} />{busy === 'issue' ? t('common.loading') : t('view.issue')}</button>
+					<button class="btn primary" onclick={() => issue()} disabled={!!busy}><Icon name="check" size={18} />{busy === 'issue' ? t('common.loading') : t('view.issue')}</button>
 				{:else if inv.status === 'issued'}
 					<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
 					<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
@@ -556,13 +590,32 @@
 			</div>
 		</div>
 
-		{#if problems.length}
+		{#if mustBeToday}
+			<section class="card stack tight no-print today" role="alert" style="margin-bottom: 16px">
+				<h2>{t('ei.today_title')}</h2>
+				<p class="small muted">{t('ei.today_body', { date: date(inv.issue_date) })}</p>
+				<div class="row wrap">
+					<button class="btn primary" onclick={() => redate(false)} disabled={!!busy}><Icon name="check" size={18} />{inv.issue_date < today() ? t('ei.today_fix', { date: date(inv.issue_date) }) : t('ei.today_plain')}</button>
+					<button class="btn" onclick={() => (keepOpen = !keepOpen)} aria-expanded={keepOpen}>{t('ei.today_keep')}</button>
+				</div>
+				{#if keepOpen}
+					<div class="row wrap end">
+						<div class="grow"><Field id="keep-reason" label={t('ei.reason_label')} bind:value={keepReason} maxlength={500} placeholder={t('ei.reason_ph')} /></div>
+						<button class="btn" onclick={() => redate(true)} disabled={!!busy || !keepReason.trim()}>{t('view.issue')}</button>
+					</div>
+				{/if}
+			</section>
+		{/if}
+		{#if problems.filter(([f, c]) => !(f === 'issue_date' && c === 'must_be_today')).length}
 			<div class="alert danger stack tight no-print" role="alert" style="margin-bottom: 16px">
 				<strong>{t('view.problems')}</strong>
 				<ul>
-					{#each problems as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
+					{#each problems.filter(([f, c]) => !(f === 'issue_date' && c === 'must_be_today')) as [field, code] (field)}<li><code>{fieldLabel(field)}</code> — {tc('v', code)}</li>{/each}
 				</ul>
 			</div>
+		{/if}
+		{#if inv.raised_by_buyer}
+			<p class="alert info no-print" style="margin-bottom: 16px">{t('ei.raised_note')}</p>
 		{/if}
 
 		{#if inv.b2c && inv.status === 'draft'}
@@ -588,6 +641,9 @@
 						</div>
 						{#if inv.b2c}
 							<p class="small muted">{t('b2c.issued')}</p>
+						{:else if inv.raised_by_buyer}
+							<!-- Our customer raised it under self-billing: its e-invoice is the one received, sent by the customer. -->
+							<p class="row wrap small"><span class="badge accent">{t('ei.raised_badge')}</span><span class="muted mono">{inv.raised_by_buyer.number}</span></p>
 						{:else}
 							{@const e = inv.einvoice}
 							<p class="row wrap small">
@@ -805,6 +861,18 @@
 					<BadDebtCard {cid} {inv} onchange={(x) => (inv = x)} />
 				{/if}
 				{#if inv.export_deadline !== undefined}<ExportEvidenceCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
+				{#if inv.embedded?.length || inv.embed_pdf}
+					<!-- Supporting documents its e-invoice carries (IBG-24), as frozen on issue. -->
+					<section class="card stack tight">
+						<h2>{t('ei.embedded')}</h2>
+						<ul class="plain stack tight">
+							{#each inv.embedded ?? [] as f (f.file_id)}
+								<li class="row between small"><a href="/c/{cid}/files?open={f.file_id}" class="ellipsis">{f.filename}</a><span class="muted num">{Math.ceil(f.size / 1024)} KB</span></li>
+							{/each}
+							{#if inv.embed_pdf}<li class="small muted">{t('ei.att_pdf')}</li>{/if}
+						</ul>
+					</section>
+				{/if}
 				<LinkedFiles {cid} kind="invoice" id={inv.id} />
 				<History {cid} kind="invoices" id={inv.id} />
 			</aside>

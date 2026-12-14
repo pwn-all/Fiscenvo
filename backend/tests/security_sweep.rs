@@ -700,8 +700,11 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
 
     let line = json!([{ "description": format!("{m} consulting"), "item_type": "S", "quantity": "1", "unit_code": "C62",
                         "unit_price": "1000", "tax_category": "S" }]);
+    // With a discount on the whole document and the reason for its date (E-INVOICING.md), so they are swept too.
     let invoice = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2026-12-01", "currency": "AED",
-                          "payment_means": "30", "transaction_flags": "00000000", "lines": line, "note": format!("{m} note") });
+                          "payment_means": "30", "transaction_flags": "00000000", "lines": line, "note": format!("{m} note"),
+                          "adjustments": [{ "percent": "5", "reason": format!("{m} discount"), "tax_category": "S" }],
+                          "issue_date_reason": format!("{m} issued on paper") });
     let inv = id_of(&post!("invoices", invoice.clone()));
     let issued = b.ok("POST", &url(&format!("invoices/{inv}/issue")), None).await;
     let paid = post!(

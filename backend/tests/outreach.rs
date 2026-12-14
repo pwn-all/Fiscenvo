@@ -265,6 +265,7 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
                 "POST",
                 &format!("{base}/invoices"),
                 Some(json!({ "kind": "invoice", "customer_id": c, "issue_date": (today - Duration::days(60)).to_string(),
+                             "issue_date_reason": "Issued 60 days ago for the reminder scenario",
                              "due_date": (today - Duration::days(30)).to_string(), "currency": "AED",
                              "payment_means": "30", "transaction_flags": "00000000",
                              "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "2", "unit_code": "C62",
@@ -678,6 +679,7 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
                 &format!("{base}/invoices"),
                 Some(
                     json!({ "kind": "invoice", "customer_id": c, "issue_date": (today - Duration::days(60)).to_string(),
+                             "issue_date_reason": "Issued 60 days ago for the reminder scenario",
                              "due_date": (today - Duration::days(30)).to_string(), "currency": "AED",
                              "payment_means": "30", "transaction_flags": "00000000",
                              "lines": [{ "description": "Design", "item_type": "S", "quantity": "1", "unit_code": "C62",

@@ -1175,6 +1175,8 @@ async fn checked_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput)
     input.debit_note = None;
     input.deposit = false;
     input.sales_order_id = None;
+    (input.adjustments, input.attachments, input.embed_pdf, input.issue_date_reason) =
+        (Vec::new(), Vec::new(), false, None); // invoices only
     for l in &mut input.lines {
         l.order_line = None;
         l.deposit_id = None;

@@ -128,10 +128,38 @@ async fn stored_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Op
 /// Art. 11 as replaced by MD 197/2026: retained and producible; MoF E-invoicing Guidelines §5.4: integrity), else
 /// generated now. Documents handed over before the archive existed have no copy and are generated.
 pub async fn xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<String> {
+    // A sale our customer raised under self-billing: its e-invoice is the one the customer sent.
+    if let Some(r) = &s.doc.raised_by_buyer {
+        return crate::inbound::received_xml(st, ctx, r.inbound_id).await;
+    }
     match stored_xml(st, ctx, s).await? {
         Some(x) => Ok(x),
-        None => pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc),
+        None => pint_ae::to_xml_with(s.number.as_deref().unwrap_or_default(), &s.doc, &attachments(st, ctx, s).await?),
     }
+}
+
+/// The files an issued document's e-invoice embeds (IBG-24): the versions frozen on issue, checked against their
+/// SHA-256, then its own PDF when asked for. Read for the company's e-invoice whoever generates it (the members
+/// who attached them could see them).
+async fn attachments(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Vec<pint_ae::Attachment>> {
+    let mut out = Vec::with_capacity(s.doc.embedded.len() + 1);
+    for e in &s.doc.embedded {
+        let missing = || {
+            AppError::conflict("attachment_missing", format!("The attached file {} is no longer in Files", e.filename))
+        };
+        let (_, _, _, bytes) =
+            crate::files::version_bytes(st, ctx, e.file_id, Some(e.version_id)).await.map_err(|_| missing())?;
+        if crate::crypto::hex(&crate::crypto::sha256(&bytes)) != e.sha256 {
+            return Err(missing());
+        }
+        out.push(pint_ae::Attachment { filename: e.filename.clone(), mime: e.mime.clone(), bytes });
+    }
+    if s.doc.input.embed_pdf {
+        let bytes = crate::sales::invoice_pdf_bytes(st, ctx, s).await?;
+        let filename = format!("{}.pdf", s.number.as_deref().unwrap_or("invoice"));
+        out.push(pint_ae::Attachment { filename, mime: "application/pdf".into(), bytes });
+    }
+    Ok(out)
 }
 
 /// The archive of a document, newest last, without the XML itself (GET …/xml serves the copy that was sent).
@@ -179,6 +207,12 @@ fn sendable(s: &Stored) -> AppResult<()> {
         return Err(AppError::conflict(
             "excluded",
             "An excluded transaction (MD 243/2025 Art. 4) is not sent unless you choose to send it voluntarily",
+        ));
+    }
+    if s.doc.raised_by_buyer.is_some() {
+        return Err(AppError::conflict(
+            "self_billed_by_buyer",
+            "Your customer raised this document under self-billing and transmits it; it is not sent from here",
         ));
     }
     Ok(())
@@ -464,7 +498,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             match send(st, ctx, id, &settings).await {
                 Ok(_) => submitted += 1,
                 // Not an e-invoice to send (any more): it leaves the queue.
-                Err(AppError::Api { code: "excluded" | "not_einvoice" | "imported", .. }) => {
+                Err(AppError::Api {
+                    code: "excluded" | "not_einvoice" | "imported" | "self_billed_by_buyer", ..
+                }) => {
                     sqlx::query("UPDATE invoices SET einvoice_next_at = NULL WHERE id = $1 AND company_id = $2")
                         .bind(id)
                         .bind(ctx.id)
@@ -725,6 +761,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     // The copy first: were it refused after the credit note, a retry would credit the invoice a second time.
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
+    input.issue_date_reason = None; // dated today: no other date to explain
     let (mut copy, customer) = invoices::insert_draft(st, ctx, input).await?;
     copy.doc.replaces = Some(id);
     invoices::save(st, ctx, &mut copy).await?;

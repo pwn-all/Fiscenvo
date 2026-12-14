@@ -125,8 +125,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   the VAT return but never sent to the ASP ([details](docs/E-INVOICING.md#sales-to-consumers-b2c)).
 - **Profit margin scheme, disclosed agent billing and self-billing**: VAT on the margin of second-hand goods
   with no VAT shown, invoices issued for a principal (its TRN as Principal ID, kept out of your sales and VAT),
-  and tax invoices raised as the buyer under a recorded agreement and booked as purchases
+  and tax invoices raised as the buyer under a recorded agreement (with its end and scope) and booked as purchases
   ([details](docs/E-INVOICING.md#profit-margin-scheme)).
+- **Self-billed by your customers**: a tax invoice or credit note a customer raises for you arrives as an e-invoice
+  and is booked as your sale (never sent twice, never a purchase), checked against the agreement on the customer
+  ([details](docs/E-INVOICING.md#self-billed-by-your-customers)).
+- **Discounts and charges on the whole invoice** (a percentage or an amount, in its VAT category; fees collected for
+  others such as the Tourism Dirham kept out of revenue), **supporting documents embedded** in the e-invoice, **one
+  credit note for several invoices**, final invoices that reference their advance invoices, batch numbers, the paid
+  amount of sales paid at the till, and e-invoices dated the day they are issued
+  ([details](docs/E-INVOICING.md#discounts-and-charges-on-the-whole-document)).
 - **Buyers not on Peppol and abroad**: a customer's e-invoicing status (with a participant lookup through your
   ASP) sends the e-invoice to its TIN or to the MoF predefined endpoints, with its TIN or its tax number abroad as
   buyer identifier; deliver-to addresses for e-commerce, exports and triangular sales; free-zone beneficiaries

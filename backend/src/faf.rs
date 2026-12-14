@@ -581,10 +581,26 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
         let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let foreign = doc.input.currency != "AED";
         let customer = doc.customer.as_ref().map(|c| &c.data);
+        // Rows: the lines, then the document-level allowances and charges (each its own row, after the lines, an
+        // allowance negative), all of one category sharing out its total as the return rounds it.
+        let n = doc.input.lines.len();
         let mut by_category: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (i, l) in doc.input.lines.iter().enumerate() {
             by_category.entry(l.tax_category.as_str()).or_default().push(i);
         }
+        for (k, a) in doc.input.adjustments.iter().enumerate() {
+            by_category.entry(a.tax_category.as_str()).or_default().push(n + k);
+        }
+        let adjustment = |k: usize| -> (Decimal, Decimal) {
+            let (a, at) = (&doc.input.adjustments[k], &t.adjustments[k]);
+            let signed = if a.charge { at.amount } else { -at.amount };
+            let vat = round2(signed * crate::calc::charged_rate(&a.tax_category) / Decimal::ONE_HUNDRED);
+            (signed, vat)
+        };
+        let estimate = |i: usize| match i.checked_sub(n) {
+            None => (t.lines[i].net_aed, t.lines[i].tax_aed),
+            Some(k) => (round2(adjustment(k).0 * fx), round2(adjustment(k).1 * fx)),
+        };
         let mut cells: BTreeMap<usize, (Decimal, Decimal)> = BTreeMap::new();
         for (category, idx) in &by_category {
             let (taxable, tax) = t
@@ -592,11 +608,44 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                 .iter()
                 .filter(|b| b.category == *category)
                 .fold((Decimal::ZERO, Decimal::ZERO), |(a, b), x| (a + x.taxable, b + x.tax));
-            let nets = allocate(round2(taxable * fx), &idx.iter().map(|&i| t.lines[i].net_aed).collect::<Vec<_>>());
-            let vats = allocate(round2(tax * fx), &idx.iter().map(|&i| t.lines[i].tax_aed).collect::<Vec<_>>());
+            let nets = allocate(round2(taxable * fx), &idx.iter().map(|&i| estimate(i).0).collect::<Vec<_>>());
+            let vats = allocate(round2(tax * fx), &idx.iter().map(|&i| estimate(i).1).collect::<Vec<_>>());
             for (k, &i) in idx.iter().enumerate() {
                 cells.insert(i, (sign * nets[k], sign * vats[k]));
             }
+        }
+        let mut extra: Vec<(Listed, String)> = Vec::new();
+        for (k, a) in doc.input.adjustments.iter().enumerate() {
+            let (net, vat) = cells.get(&(n + k)).copied().unwrap_or_default();
+            let (fcy_net, fcy_vat) = adjustment(k);
+            (s_net, s_vat, s_count) = (s_net + net, s_vat + vat, s_count + 1);
+            if ["S", "Z", "E"].contains(&a.tax_category.as_str()) {
+                reported_net += net;
+            }
+            if a.tax_category == "S" {
+                reported_vat += vat;
+            }
+            let number = text(s.number.as_deref().unwrap_or(""), 50);
+            let listing = Listed { listing: "SUPP", number, line: n + k + 1, source: Some(s.id), invoice_line: None };
+            let what = a.reason.clone().unwrap_or_else(|| (if a.charge { "Charge" } else { "Discount" }).into());
+            extra.push((
+                listing,
+                row(vec![
+                    text(customer.map_or("", |c| c.legal_name.as_deref().unwrap_or(&c.name)), 100),
+                    text(customer.and_then(|c| c.trn.as_deref()).unwrap_or(""), 15),
+                    filings::tax_date(s).map(date).unwrap_or_else(|| "31-12-9999".into()),
+                    text(s.number.as_deref().unwrap_or(""), 50),
+                    (n + k + 1).to_string(),
+                    text(&what, 250),
+                    money(net),
+                    money(vat),
+                    supply_code(&a.tax_category).into(),
+                    String::new(),
+                    if foreign { text(&doc.input.currency, 3) } else { "XXX".into() },
+                    money(if foreign { sign * fcy_net } else { Decimal::ZERO }),
+                    money(if foreign { sign * fcy_vat } else { Decimal::ZERO }),
+                ]),
+            ));
         }
         for (i, l) in doc.input.lines.iter().enumerate() {
             let (mut net, mut vat) = cells.get(&i).copied().unwrap_or_default();
@@ -631,6 +680,10 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
                 money(if foreign { fcy_net } else { Decimal::ZERO }),
                 money(if foreign { fcy_vat } else { Decimal::ZERO }),
             ]);
+        }
+        for (listing, r) in extra {
+            listed.push(listing);
+            out += &r;
         }
     }
     // Income booked straight from bank lines, by its treatment (docs/TAX-FILING.md "Income outside invoices").

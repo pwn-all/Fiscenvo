@@ -936,6 +936,9 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     } else {
         s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum()
     };
+    // Charges collected for others (the Tourism Dirham a hotel collects): owed to them in 2050, never revenue
+    // (IFRS 15.47; docs/LEDGER.md "Charges collected for others"). An agent's document owes all of it there already.
+    let held = if agent { Decimal::ZERO } else { t.on_behalf_aed };
     let reference = s.number.clone().unwrap_or_default();
     let credit_note = s.kind == "credit_note";
     let who = s.doc.customer.as_ref().map(|c| c.data.name.as_str()).unwrap_or_default();
@@ -970,7 +973,8 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 }
                 None => doc.push(PostLine::credit(acct::OTHER_INCOME, asset_net)),
             }
-            let net = net + advance - asset_net;
+            doc.push(PostLine::credit(acct::DUE_TO_PRINCIPALS, held));
+            let net = net + advance - asset_net - held;
             match revenue_schedule(s, booked, net).filter(|_| !agent && !s.doc.input.deposit) {
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
@@ -1041,6 +1045,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
             // Sales follow the running total received, so each receipt's part stays within it and the parts add
             // up to the sales of the whole.
             let (mut received, mut booked, mut other_booked) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+            let mut held_booked = Decimal::ZERO;
             for m in receipts {
                 let aed = m.aed;
                 let earned = aed.min(open);
@@ -1052,6 +1057,9 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 let other =
                     if gross.is_zero() { Decimal::ZERO } else { round2(received * asset_net / gross) - other_booked };
                 other_booked += other;
+                // What it collected for others, in the same share.
+                let owed = if gross.is_zero() { Decimal::ZERO } else { round2(received * held / gross) - held_booked };
+                held_booked += owed;
                 let p = entry(
                     m.date,
                     kind,
@@ -1060,8 +1068,9 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                     &format!("{memo}: {who}"),
                     vec![
                         PostLine::debit(m.account, m.money).fcy(currency, m.amount),
-                        PostLine::credit(revenue, sales - other),
+                        PostLine::credit(revenue, sales - other - owed),
                         PostLine::credit(acct::OTHER_INCOME, other),
+                        PostLine::credit(acct::DUE_TO_PRINCIPALS, owed),
                         PostLine::credit(acct::VAT_OUTPUT, earned - sales),
                         PostLine::credit(acct::RECEIVABLES, aed - earned),
                         m.fx_line(true),
