@@ -53,6 +53,8 @@ import * as notify from './modules/notify.ts';
 import * as access from './modules/access.ts';
 import * as backup from './modules/backup.ts';
 import * as vatrecovery from './modules/vatrecovery.ts';
+import * as vatreturn from './modules/vatreturn.ts';
+import * as audittrail from './modules/audittrail.ts';
 import * as local from './modules/local.ts';
 import * as fx from './modules/fx.ts';
 import * as orders from './modules/orders.ts';
@@ -117,6 +119,8 @@ export const en = {
 	...access.en,
 	...backup.en,
 	...vatrecovery.en,
+	...vatreturn.en,
+	...audittrail.en,
 	...fx.en,
 	...orders.en,
 	...asp.en,
@@ -185,6 +189,8 @@ export const ar: Record<Key, string> = {
 	...access.ar,
 	...backup.ar,
 	...vatrecovery.ar,
+	...vatreturn.ar,
+	...audittrail.ar,
 	...fx.ar,
 	...orders.ar,
 	...asp.ar,

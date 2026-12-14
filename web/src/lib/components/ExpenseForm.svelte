@@ -32,6 +32,7 @@
 	import LinkedFiles from './LinkedFiles.svelte';
 	import BenefitFields from './BenefitFields.svelte';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
+	import AttachmentVersions from './AttachmentVersions.svelte';
 
 	let {
 		cid,
@@ -793,6 +794,7 @@
 </form>
 
 {#if expense?.id}<div class="linked-files"><LinkedFiles {cid} kind="expense" id={expense.id} /></div>{/if}
+{#if expense?.id && !save}<AttachmentVersions {cid} id={expense.id} />{/if}
 
 <style>
 	.linked-files {

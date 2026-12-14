@@ -12,10 +12,10 @@ return is filed and Q4 2026 (1 October to 31 December) is approved. Figures belo
 
 | Case | Subject | Result |
 | ---- | ------- | ------ |
-| [1](#case-1-vat-return-data-elements) | VAT return data elements | Met; items 2, 4, 6 and 12 not applicable in the UAE today; items 11 and 14 partly |
+| [1](#case-1-vat-return-data-elements) | VAT return data elements | Met; items 2, 4, 6 and 12 not applicable in the UAE today |
 | [2](#case-2-encrypted-vat-return-file-automatically) | Encrypted VAT return file, automatically | Partly: automatic, not encrypted |
-| [3](#case-3-vat-return-file-in-the-fta-format) | VAT return file in the FTA format | Partly: EmaraTax VAT 201 boxes, `.xlsx`, JSON and CSV, not `.xml` |
-| [4](#case-4-credentials-in-the-encrypted-vat-return-file) | Credentials in the encrypted file | Partly: software name, version and TRN; no vendor number or encryption |
+| [3](#case-3-vat-return-file-in-the-fta-format) | VAT return file in the FTA format | Partly: EmaraTax VAT 201 boxes (not the 2017 layout), `.xlsx`, `.xml`, JSON and CSV |
+| [4](#case-4-credentials-in-the-encrypted-vat-return-file) | Credentials in the encrypted file | Partly: software name and version, TRN, vendor name and registration once set; sealed, not encrypted |
 | [5](#case-5-automatic-filing-on-the-e-tax-portal) | Automatic filing on the e-Tax portal | Not met (no public FTA API) |
 | [6](#case-6-vat-faf-data-elements) | VAT FAF data elements | Met |
 | [7](#case-7-excise-faf-data-elements) | Excise FAF data elements | Met (with stated interpretations) |
@@ -283,7 +283,7 @@ as a record of attempts. The evidence generator makes those attempts through the
 | `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal, issuing an invoice, adding a fixed asset and running payroll in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense and a journal refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
 | `amendments/expense-history.json`, `amendments/journals.json` | Data Security Controls | An expense amended by the admin (who, when, before, after); a journal on the wrong account, reversed and posted again |
 | `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 11 expenses, all present after the restore |
-| `audit-log.json` | Audit trail | The audit entries of all of the above |
+| `audit-log.json` | Audit trail | Every audit entry of all of the above, as the sealed export of Team → Audit trail writes it (Tax → Check a return file verifies it) |
 | `build.json` | Processing Logic | The build that produced the set |
 
 ## Screens

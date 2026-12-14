@@ -345,8 +345,13 @@ pub async fn check_vat(u: &mut User, base: &str, start: &str, end: &str, phase: 
     let input = after.get("1300") - before.get("1300");
     assert_eq!(vat_box(&f, "12").1, output, "{phase}: box 12 equals the VAT payable booked in {start}..{end}");
     assert_eq!(vat_box(&f, "13").1, input, "{phase}: box 13 equals the VAT recoverable booked in {start}..{end}");
+    // The return's own reconciliation with the books says so too (TAX-FILING.md "Reconciliation with the books").
+    let acc = &f["vat_accounts"];
+    assert_eq!(acc["ok"], true, "{phase}: the return reconciles with its VAT accounts: {acc}");
+    assert_eq!((d(&acc["output"]["books"]), d(&acc["input"]["books"])), (output, input), "{phase}: {acc}");
     let faf = u.get(&format!("{base}/faf/check?from={start}&to={end}")).await;
     assert_eq!(faf["ok"], true, "{phase}: the FAF self-check passes: {faf}");
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{phase}: the FAF reconciles the VAT accounts: {faf}");
     f
 }
 

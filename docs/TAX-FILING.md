@@ -87,12 +87,30 @@ current EmaraTax VAT 201 numbering.
 | First day of any VAT period | Certificate. It fixes your FTA "stagger": e.g. stagger 1 = Feb–Apr, May–Jul, … |
 | Financial year end month | Corporate Tax registration (most companies: December) |
 | Email reminders | On by default; sent to owners, admins and accountants |
+| In the Tax Refunds for Tourists Scheme | Retailers registered with the scheme's operator (Cabinet Decision 41/2018): box 2 of the VAT return takes the refunds |
 
 Due dates:
 - **VAT:** 28 days after the period ends.
 - **Corporate Tax:** the last day of the 9th month after the year end.
+- **Excise:** the 15th day after the month ([EXCISE.md](EXCISE.md#return)).
 
-Both move to Monday when they fall on the UAE weekend. Public holidays are not taken into account yet.
+A deadline that falls on a day that is not a Business Day moves to the next one: "where the due date ... falls on a
+weekend or a national holiday, the deadline ... is extended to the first business day thereafter" (FTA VAT Returns
+User Guide 2.1; Tax Procedures Law Art. 49). A Business Day is "any day of the week, except weekends and official
+holidays of the Federal Government" (VAT Executive Regulation Art. 1; Ministerial Decision 243/2025 Art. 1); the UAE
+weekend is Saturday and Sunday.
+
+**Official holidays.** The server keeps the official holidays of the Federal Government (`public_holidays`,
+migration 0115): 2026 as the Federal Authority for Government Human Resources announced them for ministries and
+federal entities, and 2027 with the fixed dates and the expected Islamic ones (moon sighting: marked *expected*
+until announced). The operator adds later years and announced dates (a later release, or SQL:
+`INSERT INTO public_holidays (day, name, source, confirmed) VALUES ('2027-03-10', 'Eid Al Fitr', 'FAHR circular', true)`).
+When a date is announced or moved before the server's list is updated, an owner or admin corrects it for their own
+company in *Settings → Tax & filing → Official holidays for tax deadlines*: add the announced day, or mark an expected
+one as not a holiday. A correction applies to that company's deadlines only, because the list on a shared server is
+every company's. Holidays recorded for attendance (*Time*) are the company's working calendar and do not move tax
+deadlines. A return already filed keeps the due date it was filed with; open deadlines move. The same calendar counts
+periods of Business Days (`filings::business_days_after`), such as the 20 Business Days of a voluntary disclosure.
 
 The calendar (period lengths and dates) and the filing **status** are the only tax data stored
 unencrypted, so reminders can be sent while nobody is logged in. Figures, adjustments, notes and the
@@ -103,12 +121,12 @@ filing reference stay encrypted.
 | Box | Source in the app |
 | --- | ----------------- |
 | 1a–1g | Standard-rated (`S`) sales and credit notes, each in the box of the emirate of the establishment that made the supply ([Emirate of each sale](#emirate-of-each-sale)), sales of fixed assets on an invoice line included ([LEDGER.md](LEDGER.md#selling-a-fixed-asset); zero-rated ones in box 4, exempt ones in box 5). Credit notes reduce the amounts. Profit margin scheme sales (`N`): the selling price less the VAT on the margin in the amount column, that VAT in the VAT column (FTA guide VATGPM1, January 2026, section 6.2). Adjustment column: negative values only (bad debt relief and similar). |
-| 2 | Tourist refunds. **Filled by the FTA** on EmaraTax; shown as 0. |
+| 2 | Tourist refunds. **Prefilled by EmaraTax** from the scheme's operator. A retailer in the Tax Refunds for Tourists Scheme (setting above) enters the amount and VAT as the portal shows them, zero or negative (`prefilled["2"]`); they lower boxes 8, 12 and 14. Without the setting box 2 is 0 and an entry is refused (`422 prefilled.2: invalid`). |
 | 3 | Expenses with treatment *reverse charge* (imported services, domestic reverse-charge purchases): self-assessed VAT. |
 | 4 | Zero-rated (`Z`) sales, and income booked from a bank line as zero-rated ([Income outside invoices](#income-outside-invoices)). |
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
-| 6 | Imported goods whose VAT you declare in the return (reverse charge). **The FTA prefills this from customs**; our figure is for reconciliation. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
-| 7 | Manual adjustment to imports. |
+| 6 | Imported goods whose VAT you declare in the return (reverse charge). **EmaraTax prefills this from customs.** It shows the imports recorded here, or, once entered (`prefilled["6"]`), customs' figure as the portal shows it, with the recorded one kept beside it (`recorded_6`) and the check `box6_differs_from_customs` listing the imports. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
+| 7 | Adjustments to goods imported: "adjust the net amount field and/or the VAT amount field" where box 6 is incomplete or wrong (FTA VAT Returns User Guide, box 7). A signed net amount and a signed VAT, with the customs declaration and the reason (`box7`). When box 6 shows customs' figure, the recorded imports less it are proposed (`box7_proposed`) for you to accept. Returns saved before 14 December 2026 kept box 7 as a VAT figure only and are shown as they were. |
 | 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
 | 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
@@ -202,7 +220,13 @@ with box 1 as a whole.
 | `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |
 | `bank_income` | Income booked straight from bank lines is in box 4 or 5: check its treatment (information). |
-| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period change its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (warning; the reference is the period). |
+| `correction_needs_voluntary_disclosure` | The [corrections](#corrections-of-earlier-returns) of one earlier period raise its payable tax by more than AED 10,000: that period needs a voluntary disclosure instead (error: approval is refused; the reference is the period). |
+| `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
+| `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax: a voluntary disclosure is optional (information). |
+| `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
+| `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
+| `income_outside_documents` | Manual journals (a member's, the assistant's or MCP's) credit an income account in the period: no box reads them. A standard-rated sale needs a tax invoice; opening balances, accruals and reclassifications are fine (warning; the references are the journals). |
+| `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers). A warning until box 7 makes up the difference, then information. |
 
 ### Income outside invoices
 
@@ -229,6 +253,28 @@ cannot be categorised to 1300 (`422 account: vat_account`). VAT paid to or refun
 categorised to 2100. A VAT balance brought over from before the company used Fiscenvo goes on an account of its
 own (for example a custom liability "VAT of earlier periods"), not on 2100.
 
+Income booked by a manual journal to an income account (a member's, the assistant's or MCP's) reaches no box. It is
+not refused, since opening balances, accruals and reclassifications credit income legitimately, but the return
+lists those journals (`income_outside_documents`): a standard-rated sale needs a tax invoice.
+
+### Reconciliation with the books
+
+Each VAT return shows its VAT against the books (`vat_accounts`; FTA RD 3.2.2-3.2.3, "reconcile the information in
+the tax and returns with the accounting records"): what entries dated in the period credit to **2100** (output VAT)
+against box 12, and debit to **1300** (input VAT) against box 13, on the company's accounting basis. VAT paid to or
+refunded by the FTA (bank lines on 2100) is left out; the move of residual input tax to 7260 at the period's end
+stays in, so 1300 holds what is recovered. The difference is split by cause:
+
+| Column | What it holds |
+| ------ | ------------- |
+| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, and corrections of earlier returns |
+| Timing | The VAT of this return's documents booked in another period (a date of supply in an earlier period than the invoice; on the cash basis, a sale or purchase not paid yet), less other returns' documents booked in this period |
+| Unexplained | What is left; *Reconciled* when it is 0.00 |
+
+The FTA Audit File's summary carries the same reconciliation for its dates (`vat_accounts`), the reverse charge listed
+(rows `RC` and corrections of boxes 3 and 6) against boxes 3 and 6 (`reverse_charge`), and the warning
+`box7_not_in_faf` when a return of the dates has a box 7 figure, which no row of the file carries.
+
 ### Corrections of earlier returns
 
 An error found in a return already filed is corrected in the return of the period it is found in, when it
@@ -241,14 +287,28 @@ box 9 may be positive or negative. Fiscenvo follows that: the box 1 adjustment c
 values.
 
 A return's **corrections** (`corrections` on `PUT /filings/vat/:start`) are rows of `{ period, box, amount, vat,
-note }`: the first day of the return corrected (earlier than this one), the box (1a–1g, 3, 4, 5, 6 for output
-figures, the RD's code `OA`; 9 or 10 for input tax, `IA`), the signed net amount and VAT (none for boxes 4 and
-5), and what was wrong. They add to the box's Amount and VAT columns, appear in the FTA Audit File's supply
-listing (`OA`, boxes 1a–1g, 4, 5) or purchase listing (`IA`, and `OA` for boxes 3 and 6), dated on the last day
-of the reporting return, and the check `correction_needs_voluntary_disclosure` warns when the corrections of one
-earlier period change its payable tax (output VAT less input VAT) by more than AED 10,000 either way. A
-correction books nothing: the books were right and the return was not (a document missing from the books is
-recorded instead, dated in an open period, and lands in its box by itself).
+note, found_on }`: the first day of the return corrected (earlier than this one), the box (1a–1g, 3, 4, 5, 6 for
+output figures, the RD's code `OA`; 9 or 10 for input tax, `IA`), the signed net amount and VAT (none for boxes 4
+and 5), what was wrong, and optionally the day the error was found. They add to the box's Amount and VAT columns,
+appear in the FTA Audit File's supply listing (`OA`, boxes 1a–1g, 4, 5) or purchase listing (`IA`, and `OA` for
+boxes 3 and 6), dated on the last day of the reporting return. A correction books nothing: the books were right and
+the return was not (a document missing from the books is recorded instead, dated in an open period, and lands in its
+box by itself).
+
+The corrections of each earlier period are routed as the law says (checks above; Executive Regulation of the Tax
+Procedures Law, Cabinet Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA Decision 8/2024 Art. 1-2):
+
+| Corrections of one earlier period | Route | Check | Approval |
+| --------------------------------- | ----- | ----- | -------- |
+| Raise its payable tax (output VAT less input VAT) by AED 10,000.00 or less | This return (Art. 10(1)(b)(1)) | none | allowed |
+| Raise it by more than AED 10,000.00 | A voluntary disclosure within 20 Business Days of finding the error (Art. 10(1)(a)) | `correction_needs_voluntary_disclosure` | refused (`409 voluntary_disclosure_required`) |
+| No tax difference, but supplies moved between emirates (1a–1g), or zero-rated or exempt supplies under- or overstated (boxes 4, 5) | A voluntary disclosure (FTA Decision 8/2024 Art. 1-2) | `correction_no_tax_difference` | refused |
+| Lower its payable tax | A voluntary disclosure is optional (Tax Procedures Law Art. 10(3)); the regulation names no return for it | `correction_in_taxpayers_favour` | allowed |
+| Found (`found_on`) while an earlier return was not due yet | That return, or the one of the period it was found in, whichever is earlier (Art. 10(1)(b)(1)) | `correction_later_than_required` | allowed |
+
+A correction of AED 10,000.00 exactly stays in the return; AED 10,000.01 goes to a voluntary disclosure. A box 4 or 5
+correction that comes with a tax difference (a standard-rated sale reported as zero-rated) is an ordinary correction.
+Returns approved before 14 December 2026 keep their approval.
 ## Partial exemption
 
 A company that also makes exempt supplies (residential rent, sales of residential buildings, bare land, local
@@ -470,7 +530,15 @@ stateDiagram-v2
   later rejection; the submission's reference stays in the audit trail (`filing.reopened`, `submission`),
   because the FTA may still file it. Approving it again sends a new submission.
 - **Approval** (owner or admin) freezes a snapshot of the figures. If data changes afterwards, the
-  filing shows *changed since approval*, so you can reopen before filing.
+  filing shows *changed since approval*, so you can reopen before filing. Approval is refused while a correction
+  needs a voluntary disclosure ([Corrections of earlier returns](#corrections-of-earlier-returns)).
+- **Marking a VAT or Excise return filed** closes its period, and is serialised with every write: it holds the
+  company record while it commits and counts the filing (`filed_seq`), so a write that checked the period before it
+  is refused (`409 period_locked`) and nothing is booked into the period after the filing began. Under that lock the
+  figures are computed again: when the books changed after approval, marking filed is refused
+  (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed on EmaraTax
+  (`accept_changes: true`, recorded in the audit trail); the difference then goes into a later return. A return filed
+  through an integrator is recorded as filed as the FTA has it.
 - **AI review (optional).** The configured assistant reads the figures, the checks and an anonymised
   document list. Counterparty names and addresses are removed; amounts, dates, treatments and
   descriptions are sent. It returns findings for the accountant. It never approves or files anything,

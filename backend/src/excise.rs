@@ -606,8 +606,8 @@ pub async fn cost_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
 // ---------------------------------------------------------------------------
 
 /// The excise tax period containing `d`: a calendar month, the return and payment due on the 15th day
-/// after it ends (docs/EXCISE.md "Return"), moved to the next working day.
-pub fn period(d: Date) -> Period {
+/// after it ends (docs/EXCISE.md "Return"), moved to the next Business Day.
+pub fn period(d: Date, h: &filings::Holidays) -> Period {
     let start = d.replace_day(1).expect("valid date");
     let next = if start.month() == Month::December {
         day(start.year() + 1, Month::January, 1)
@@ -615,7 +615,7 @@ pub fn period(d: Date) -> Period {
         day(start.year(), start.month().next(), 1)
     };
     let end = next - Duration::days(1);
-    Period { start, end, due: filings::business_day(end + Duration::days(15)) }
+    Period { start, end, due: filings::business_day(h, end + Duration::days(15)) }
 }
 
 /// Filed excise periods and, as one range, closed books: excise events post to the ledger (`postings`).
@@ -1605,10 +1605,13 @@ mod tests {
 
     #[test]
     fn monthly_periods_due_on_the_15th() {
-        let p = period(date!(2026 - 02 - 10));
+        let none = filings::Holidays::default();
+        let p = period(date!(2026 - 02 - 10), &none);
         assert_eq!((p.start, p.end), (date!(2026 - 02 - 01), date!(2026 - 02 - 28)));
         assert_eq!(p.due, date!(2026 - 03 - 16), "15 March 2026 is a Sunday");
-        let dec = period(date!(2026 - 12 - 31));
+        let holiday = filings::Holidays::of([date!(2026 - 03 - 16)]);
+        assert_eq!(period(date!(2026 - 02 - 10), &holiday).due, date!(2026 - 03 - 17), "and the Monday a holiday");
+        let dec = period(date!(2026 - 12 - 31), &none);
         assert_eq!(
             (dec.start, dec.end, dec.due),
             (date!(2026 - 12 - 01), date!(2026 - 12 - 31), date!(2027 - 01 - 15))

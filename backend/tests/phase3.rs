@@ -239,3 +239,100 @@ async fn trash_documents_import_export() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ceo.ok("GET", &format!("{base}/documents"), None).await[0]["status"], "converted");
 }
+
+/// A grey `w` × `h` PNG.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    use std::io::Write;
+    let chunk = |out: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend(kind);
+        out.extend(data);
+        out.extend(crc.sum().to_be_bytes());
+    };
+    let mut header = [w.to_be_bytes(), h.to_be_bytes()].concat();
+    header.extend([8, 0, 0, 0, 0]);
+    let rows: Vec<u8> = (0..h).flat_map(|_| std::iter::once(0).chain(std::iter::repeat_n(128, w as usize))).collect();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&rows).unwrap();
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &z.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// B005 (FTA Decision 4/2026 Art. 2): photos of the pages of one paper document become one PDF, every page in the order
+/// taken, with its page count; it converts to a purchase whose file is that PDF and whose versions show the pages.
+#[tokio::test]
+async fn pages_photographed_one_by_one_make_one_document() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pages-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile("Falcon Trading LLC") }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let docs = format!("/api/companies/{cid}/documents");
+    let page = |w: u32| {
+        format!(
+            "data:image/png;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png(w, 4))
+        )
+    };
+    let doc =
+        ceo.ok("POST", &docs, Some(json!({ "filename": "IMG_0001.jpg", "pages": [page(7), page(9), page(8)] }))).await;
+    assert_eq!(
+        (&doc["mime"], &doc["pages"], &doc["filename"]),
+        (&json!("application/pdf"), &json!(3), &json!("IMG_0001.pdf"))
+    );
+    let res = tower::ServiceExt::oneshot(
+        app.clone(),
+        ceo.request("GET", &format!("{docs}/{}/file", doc["id"].as_str().unwrap()), "", true),
+    )
+    .await
+    .unwrap();
+    let pdf = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/Type/Page").count() - text.matches("/Type/Pages").count(), 3);
+    let at = |w: u32| text.find(&format!("/Width {w}")).unwrap();
+    assert!(at(7) < at(9) && at(9) < at(8), "in the order photographed");
+
+    // Each page is checked like a file, the count too; a PDF is not a page.
+    let pdf_page = "data:application/pdf;base64,JVBERi0xLjQK";
+    for (body, field, want) in [
+        (json!({ "filename": "x.jpg", "pages": [page(7), pdf_page] }), "pages.1", "invalid_image"),
+        (json!({ "filename": "x.jpg", "pages": [page(7), "data:image/png;base64,AAAA"] }), "pages.1", "invalid_image"),
+        (json!({ "filename": "x.jpg", "pages": vec![page(1); 31] }), "pages", "too_long"),
+        (json!({ "filename": "x.jpg", "pages": [page(7)], "file": PNG }), "file", "invalid"),
+    ] {
+        let (status, err) = ceo.call("POST", &docs, Some(body)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(want)), "{err}");
+    }
+
+    // Saved as a purchase: the PDF is its file, the first version, with its pages.
+    let expense = json!({ "date": "2026-11-12", "supplier_name": "Office Mart", "supplier_trn": "100765432100003",
+        "description": "Office supplies", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+        "treatment": "standard", "recoverable_percent": "100" });
+    let converted = ceo
+        .ok("POST", &format!("{docs}/{}/convert", doc["id"].as_str().unwrap()), Some(json!({ "expense": expense })))
+        .await;
+    let eid = converted["expense"]["id"].as_str().unwrap();
+    let versions = ceo.ok("GET", &format!("/api/companies/{cid}/expenses/{eid}/attachments"), None).await;
+    assert_eq!(versions.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&versions[0]["pages"], &versions[0]["type"], &versions[0]["current"]),
+        (&json!(3), &json!("application/pdf"), &json!(true))
+    );
+    let sha = fiscenvo::crypto::hex(&fiscenvo::crypto::sha256(&pdf));
+    assert_eq!(versions[0]["sha256"], sha, "the same PDF, byte for byte");
+}

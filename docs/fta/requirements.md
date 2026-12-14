@@ -3,7 +3,8 @@
 Fiscenvo checked line by line against the FTA *Requirements Document for Tax Accounting Software* (October
 2017, "RD"): sections 3 to 5, Appendix 7 (which transactions go in which VAT return box), both parts of
 Appendix 8 (the VAT and Excise Tax returns) and Appendices 1 and 2 (key data elements). The RD was read
-again on 13 December 2026, and the code is as of the same day. The checklist answers are in
+again on 13 December 2026, and the code is as of 14 December 2026. `backend/tests/fta_pack.rs` checks that the
+code lists, the functions and the tests this pack names exist (code is named by function, never by line). The checklist answers are in
 [checklist.md](checklist.md) and the test cases in [test-cases.md](test-cases.md).
 
 Answers: **Yes**, **Partly**, **No**, **N/A** (not for the software, or no longer in UAE law or on
@@ -27,8 +28,8 @@ The RD's return is the 2017 ITAS form. Fiscenvo fills and exports the current Em
 | 3 Zero rated supplies | 4 | 4 |
 | 4 Supplies to registered customers in other GCC implementing states | None | N/A: no other GCC state applies VAT, so these are exports (box 4) |
 | 5 Exempt supplies | 5 | 5 |
-| 6 Import VAT accounted through UAE customs | 6 Goods imported into the UAE (prefilled by EmaraTax from customs) | 6, for reconciliation |
-| 7 Amendments or corrections to output figures | No box. Corrections go in the box amounts, reductions in the adjustment column of 1a–1g. **Box 7 is now "Adjustments to goods imported into the UAE".** | 7 = import adjustments (VAT only) |
+| 6 Import VAT accounted through UAE customs | 6 Goods imported into the UAE (prefilled by EmaraTax from customs) | 6: the imports recorded, or customs' figure as EmaraTax shows it, with the recorded figure kept beside it and the check `box6_differs_from_customs` |
+| 7 Amendments or corrections to output figures | No box. Corrections go in the box amounts, reductions in the adjustment column of 1a–1g. **Box 7 is now "Adjustments to goods imported into the UAE".** | 7 = adjustments to imports: a net amount and its VAT with the customs declaration and the reason, proposed as the recorded imports less box 6 |
 | 8 Totals | 8 | 8 |
 | 9 Standard rated expenses | 9 | 9 |
 | 10 Supplies subject to the reverse charge (inputs) | 10 | 10 |
@@ -36,9 +37,9 @@ The RD's return is the 2017 ITAS form. Fiscenvo fills and exports the current Em
 | 12 Totals (inputs) | 11 | 11 |
 | 12, 13, 14 Due, recoverable, net VAT | 12, 13, 14 | 12, 13, 14 |
 | 15 Refund request Y/N | Refund question | `refund_requested` |
-| Profit margin scheme Y/N | Same question | `profit_margin_scheme` (`filings.rs:568`) |
+| Profit margin scheme Y/N | Same question | `profit_margin_scheme` (`filings.rs` `vat_figures`) |
 | Goods transferred to GCC states; VAT paid on personal imports via agents; own goods moved to GCC states; recoverable VAT paid in GCC states | None | N/A (no GCC implementing state) |
-| Tax refunds for tourists, by emirate (negative in 1a–1g) | 2, prefilled by the FTA | 2, shown as 0 (`filings.rs:448`) |
+| Tax refunds for tourists, by emirate (negative in 1a–1g) | 2, prefilled by the FTA | 2: for a retailer in the Tax Refunds for Tourists Scheme (setting), the refunds as EmaraTax shows them (zero or negative), in boxes 8, 12 and 14; 0 otherwise (`filings.rs` `vat_figures`) |
 | Declaration: user, declarant, Emirates ID, mobile, email | Entered on EmaraTax | N/A |
 
 ### 1.2 Appendix 7: transaction types, boxes and code
@@ -47,24 +48,24 @@ Invoice line categories: `S` standard, `N` profit margin scheme, `Z` zero, `E` e
 charge, `O` out of scope. Purchase treatments: `standard`, `zero`, `exempt`, `out_of_scope`, `reverse_charge`,
 `import_goods` (customs: `reverse_charge`, `paid_at_customs`, `suspended`), `margin_goods`, each with an
 attribution (`taxable`, `exempt`, `residual`). All the code is in `filings.rs` `vat_figures` unless another
-file is named, and the FAF codes are in `faf.rs` `supply_code` and `purchase_code` (lines 60, 74).
+file is named, and the FAF codes are in `faf.rs` `supply_code` and `purchase_code`.
 
 | RD Appendix 7 box: description (code) | EmaraTax | Fiscenvo treatment (FAF code) | Code | Test | Answer |
 | ------------------------------------- | -------- | ----------------------------- | ---- | ---- | ------ |
-| Standard rated supplies: "Net outputs, output tax including credit notes thereof, domestic sales in Abu Dhabi/ Ajman/ Fujairah/ Ras al-Khaimah/ Sharjah/ Umm al-Quwain" (`SR`; the RD leaves out Dubai) | 1a–1g | `S` and `N` lines, net of credit notes, plus debit notes, deposits and deemed supplies, all in the box of the company's emirate (`SR`). For `N` the amount column holds the price less the VAT on the margin. | `:375`, `:384`, `:387` | `fta_faf.rs` `faf_matches_the_fta_test_cases` (1b); `pintae_scenarios.rs` `profit_margin_scheme_taxes_the_margin_and_shows_no_vat` | Partly: one emirate only (D2); a fixed-asset sale is in no box (D1) |
-| Supplies subject to the reverse charge (outputs): "Net outputs, output tax including credit notes thereof, imported goods and services from foreign suppliers" (`RC`) | 3, and 6 for goods through customs (as Appendix 8 box 2 says) | `reverse_charge` purchases (imported services, domestic reverse-charge purchases): full net and VAT in 3. `import_goods` + `reverse_charge`: 6. Supplier credit notes are negative. (`RC`) | `:410`, `:415` | `fta_faf.rs` (3, 6); `vat_recovery.rs` `imported_goods_by_customs_treatment` | Yes |
-| Zero rated supplies: "Net outputs and credit notes thereof, Zero rated sales in UAE" (`ZR`) | 4 | `Z` lines, exports included (`ZR`) | `:392` | `fta_faf.rs` (4) | Yes |
-| Supplies to registered customers in other GCC implementing states (`IG`) | None | `Z` export in box 4 (`ZR`); `IG` is not used | `:392` | `fta_faf.rs` (Saudi export in 4) | N/A |
+| Standard rated supplies: "Net outputs, output tax including credit notes thereof, domestic sales in Abu Dhabi/ Ajman/ Fujairah/ Ras al-Khaimah/ Sharjah/ Umm al-Quwain" (`SR`; the RD leaves out Dubai) | 1a–1g | `S` and `N` lines, net of credit notes, plus debit notes, deposits and deemed supplies, all in the box of the company's emirate (`SR`). For `N` the amount column holds the price less the VAT on the margin. | `filings.rs` `emirate_box` | `fta_faf.rs` `faf_matches_the_fta_test_cases` (1b); `pintae_scenarios.rs` `profit_margin_scheme_taxes_the_margin_and_shows_no_vat`; `fta_gaps.rs` `standard_rated_supplies_go_in_the_emirate_of_the_establishment` | Yes (D1, D2 fixed) |
+| Supplies subject to the reverse charge (outputs): "Net outputs, output tax including credit notes thereof, imported goods and services from foreign suppliers" (`RC`) | 3, and 6 for goods through customs (as Appendix 8 box 2 says) | `reverse_charge` purchases (imported services, domestic reverse-charge purchases): full net and VAT in 3. `import_goods` + `reverse_charge`: 6. Supplier credit notes are negative. (`RC`) | `vat_figures` | `fta_faf.rs` (3, 6); `vat_recovery.rs` `imported_goods_by_customs_treatment` | Yes |
+| Zero rated supplies: "Net outputs and credit notes thereof, Zero rated sales in UAE" (`ZR`) | 4 | `Z` lines, exports included (`ZR`) | `vat_figures` | `fta_faf.rs` (4) | Yes |
+| Supplies to registered customers in other GCC implementing states (`IG`) | None | `Z` export in box 4 (`ZR`); `IG` is not used | `vat_figures` | `fta_faf.rs` (Saudi export in 4) | N/A |
 | Exempt supplies: "Net outputs and credit notes thereof" (`EX`) | 5 | `E` lines and bank-line income treated as exempt (`EX`) | `filings.rs` | `fta_faf.rs` (5), `fta_gaps.rs` `income_from_bank_lines_reaches_the_return` | Yes |
-| Amendments or corrections to output figures, tax not above AED 10,000 (`OA`) | Amount and VAT columns of 1a–1g, 3, 4, 5, 6 | Corrections of earlier returns reported on the return (`corrections`), FAF `OA`; warning `correction_needs_voluntary_disclosure` above AED 10,000 of payable tax per period (Tax Procedures Executive Regulation Art. 10). The 1a–1g adjustment column stays negative-only (FTA VAT User Guide, Returns, 2021) | `filings.rs` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal` | Yes |
-| Standard rated purchase: "Net inputs, input tax including credit notes thereof, including domestic purchase and other purchases for which VAT has been paid" (`SR`) | 9 | `standard` with recoverable VAT, and `import_goods` + `paid_at_customs`: recoverable share in 9. Blocked or exempt-use VAT is left out. Residual VAT is recovered at the period's percentage. `margin_goods`: amount only (VATGPM1 6.3). (`SR`) | `:407`, `:421`, `:430`; `recovery.rs` `boxes` | `fta_faf.rs` (9); `vat_recovery.rs` | Yes (VAT paid in GCC states: N/A) |
-| Supplies subject to the reverse charge (inputs): "Net inputs, input tax including credit notes thereof ... including imports of goods and services" (`RC`) | 10 | Recoverable share of 3 and 6, with residual at the period's percentage (`RC`) | `:410`–`:419`, `:430` | `fta_faf.rs` (10); `vat_recovery.rs` | Yes |
-| Amendments or corrections to input figures, not above AED 10,000 (`IA`) | Amount and VAT columns of 9 and 10 | Corrections of earlier returns (`corrections`), FAF `IA`, with the same AED 10,000 warning | `filings.rs` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal` | Yes |
+| Amendments or corrections to output figures, tax not above AED 10,000 (`OA`) | Amount and VAT columns of 1a–1g, 3, 4, 5, 6 | Corrections of earlier returns reported on the return (`corrections`), FAF `OA`. Routed as the law says (`filings.rs` `correction_checks`): payable tax raised by more than AED 10,000 for one period, or supplies moved between emirates or zero-rated or exempt supplies misreported with no tax difference (FTA Decision 8/2024), are errors that block approval (a voluntary disclosure, Tax Procedures Executive Regulation Art. 10(1)(a)); a lower tax is information (a voluntary disclosure is optional); a correction found when an earlier return was not due yet belongs in that one (Art. 10(1)(b)(1), `found_on`). The 1a–1g adjustment column stays negative-only (FTA VAT User Guide, Returns, 2021) | `correction_checks` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal`, `corrections_the_law_routes_to_a_voluntary_disclosure` | Yes |
+| Standard rated purchase: "Net inputs, input tax including credit notes thereof, including domestic purchase and other purchases for which VAT has been paid" (`SR`) | 9 | `standard` with recoverable VAT, and `import_goods` + `paid_at_customs`: recoverable share in 9. Blocked or exempt-use VAT is left out. Residual VAT is recovered at the period's percentage. `margin_goods`: amount only (VATGPM1 6.3). (`SR`) | `vat_figures`; `recovery.rs` `boxes` | `fta_faf.rs` (9); `vat_recovery.rs` | Yes (VAT paid in GCC states: N/A) |
+| Supplies subject to the reverse charge (inputs): "Net inputs, input tax including credit notes thereof ... including imports of goods and services" (`RC`) | 10 | Recoverable share of 3 and 6, with residual at the period's percentage (`RC`) | `vat_figures` | `fta_faf.rs` (10); `vat_recovery.rs` | Yes |
+| Amendments or corrections to input figures, not above AED 10,000 (`IA`) | Amount and VAT columns of 9 and 10 | Corrections of earlier returns (`corrections`), FAF `IA`, routed as for `OA` | `correction_checks` | `fta_gaps.rs` `corrections_of_earlier_returns_and_the_faf_seal` | Yes |
 
 Not reported, on purpose: `O` lines (`OS`); `zero`, `exempt` and `out_of_scope` purchases, and imports under a
 customs suspension (`OS`, until released: TAX-FILING.md "Imported goods"); documents billed as a disclosed agent
-or brought over at a cut-over (`in_returns`, `:280`); purchases waiting for approval (warning
-`expense_pending_approval`). The tax point is the date of supply, else the issue date (`tax_date`, `:273`).
+or brought over at a cut-over (`in_returns`); purchases waiting for approval (warning
+`expense_pending_approval`). The tax point is the date of supply, else the issue date (`tax_date`).
 
 ### Findings
 
@@ -72,8 +73,8 @@ or brought over at a cut-over (`in_returns`, `:280`); purchases waiting for appr
 | - | -------- | ---- | -------- |
 | D1 | Fixed | *Fixed 13 December 2026.* **Sale of a fixed asset is an invoice line.** A line naming the asset (`asset_id`, S/Z/E) puts the sale and its VAT in box 1 (4, 5) and the FAF; on issue the register disposes of the asset at the tax date with the line's net as proceeds, the invoice credits 4100 (not sales) and the disposal clears it (only the gain or loss remains); a credit note for the whole sale returns the asset. The register refuses a disposal with proceeds (`invoice_required`) except a transfer with the business (Decree-Law Art. 7(2)); disposals recorded with proceeds before this change are kept. `ledger.rs` `sell_assets`; test `vat_recovery.rs` `selling_a_fixed_asset_on_an_invoice`. |
 | D2 | Fixed | *Fixed 13 December 2026.* Each invoice records the emirate of the establishment making the supply (Executive Regulation Art. 72(2)). It is set on issue from its stock location's emirate, else the company's, can be chosen in the editor when establishments span several emirates, and is copied to credit and debit notes. Boxes 1a–1g and the VAT summary split by it; invoices issued earlier count in the company's emirate. The FAF has no column for it. `invoices.rs` (issue), `filings.rs` `emirate_box`; test `fta_gaps.rs` `standard_rated_supplies_go_in_the_emirate_of_the_establishment`. |
-| D3 | Open | **Domestic reverse-charge supplies made (`AE`) are in no box.** The return shows them only as the check `domestic_reverse_charge_sales`, while the FAF lists them as `RC`. The RD predates domestic reverse charge, and FTA guidance on the supplier's box is not settled (TAX-FILING.md). | `filings.rs:394`, `:544`; `faf.rs:66` |
-| D4 | Fixed | *Fixed 13 December 2026.* Bank-line income carries a VAT treatment (box 5 exempt by default, 4 zero-rated, or none) and is in the FAF and the supplies-based recovery ratio; manual journals on the VAT accounts 1300/2100 are refused. Left: income booked by a manual journal to an income account reaches no box. |
+| D3 | Open | **Domestic reverse-charge supplies made (`AE`) are in no box.** The return shows them only as the check `domestic_reverse_charge_sales`, while the FAF lists them as `RC`. The RD predates domestic reverse charge, and FTA guidance on the supplier's box is not settled (TAX-FILING.md). | `filings.rs` `vat_figures`; `faf.rs` `supply_code` |
+| D4 | Fixed | *Fixed 13 December 2026.* Bank-line income carries a VAT treatment (box 5 exempt by default, 4 zero-rated, or none) and is in the FAF and the supplies-based recovery ratio; manual journals on the VAT accounts 1300/2100 are refused. *14 December 2026:* income a manual journal (a member's, the assistant's or MCP's) credits to an income account in the period is flagged (`income_outside_documents`: opening balances, accruals and reclassifications credit income legitimately, so it is not refused), and the return reconciles the VAT accounts with boxes 12 and 13 (`vat_accounts`). Test `fta_gaps.rs` `the_return_reconciles_with_the_vat_accounts`. |
 | D5 | Fixed | *Fixed 13 December 2026.* Excise per unit rounds half away from zero, like VAT; movements up to each company's last approved excise return keep the earlier rounding so filed months do not move (migration 0097). |
 | D6 | Fixed | *Fixed 13 December 2026.* Decree-Law Art. 63 and FTA VATG001 §12.4: a credit note reduces output tax in the period of the adjustment (its issue), and input tax in the period received. Credit notes no longer keep a date of supply; filed periods keep their snapshots, and older credit notes keep the period they were reported in. A received e-credit note dated in a filed period is recorded on its receipt date. Test `fta_gaps.rs` `credit_notes_count_in_the_period_they_are_issued`. |
 
@@ -84,14 +85,14 @@ D1, D2, D4, D5 and D6 are fixed; D3 is an open legal question.
 | RD Appendix 8 (2017) | EmaraTax EX200 | Fiscenvo | Code | Answer |
 | -------------------- | -------------- | -------- | ---- | ------ |
 | Main, taxable person details (agent, TAAN, agency, TAN, TRN, names, address) | Prefilled by EmaraTax | Return JSON: legal name and excise TRN | `filings.rs` `export_json` | N/A |
-| Importation of excise goods from outside the UAE (value, tax) | 1 | Receipts with event `import` at a duty-paid location | `excise.rs:453` | Yes |
-| Production of excise goods within the UAE | 2 | Receipts with event `production` | `excise.rs:455` | Yes |
-| Release of excise goods from a designated zone | 3 (without customs clearance), 4 (with) | Transfers out of a zone, UAE sales from a zone, consumption or loss in a zone | `excise.rs:380` (`release_box`), `:460`, `:478`, `:492` | Yes |
-| Stockpiling, split into tobacco, carbonated drinks and energy drinks | 5 | Entered on the return (value and tax), one figure | `excise.rs:682` (`ADJUSTABLE`) | Partly: no split by category (EmaraTax has one row) |
+| Importation of excise goods from outside the UAE (value, tax) | 1 | Receipts with event `import` at a duty-paid location | `excise.rs` `figures` | Yes |
+| Production of excise goods within the UAE | 2 | Receipts with event `production` | `excise.rs` `figures` | Yes |
+| Release of excise goods from a designated zone | 3 (without customs clearance), 4 (with) | Transfers out of a zone, UAE sales from a zone, consumption or loss in a zone | `excise.rs` `release_box`, `figures` | Yes |
+| Stockpiling, split into tobacco, carbonated drinks and energy drinks | 5 | Entered on the return (value and tax), one figure | `excise.rs` `ADJUSTABLE` | Partly: no split by category (EmaraTax has one row) |
 | A: total value of excise goods / due tax | 6 | 1 to 5 | `excise.rs` `figures` | Yes |
 | B (±): tax declared in error and identified in the same month | None | Correct the movement before the return is approved: the return is derived | – | N/A |
 | C (−): deductible tax for tax paid in error, below AED 10,000 | 7 | Entered in box 7 | `filings.rs` `update`, `excise.rs` `check_adjustments` | Yes |
-| D (−): other deductible tax | 7 | Derived: exports of duty-paid goods (with proof), goods used to make other excise goods, goods entering a zone. A rate fall and the 2026 sugar transition are entered. | `excise.rs:457`, `:480` | Yes |
+| D (−): other deductible tax | 7 | Derived: exports of duty-paid goods (with proof), goods used to make other excise goods, goods entering a zone. A rate fall and the 2026 sugar transition are entered. | `excise.rs` `figures` | Yes |
 | E (+): under-declared tax of the previous period, above AED 10,000 | None (voluntary disclosure on EmaraTax) | Not on the return | – | No (not on EmaraTax) |
 | F: total payable (excess refundable) | 8; excess carried forward | 8; `carried_forward` | `excise.rs` `figures` | Yes |
 | Declaration | Entered on EmaraTax | – | – | N/A |
@@ -107,7 +108,7 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 
 | Element | Answer | Where |
 | ------- | ------ | ----- |
-| Taxable person name (English, Arabic), TRN, tax agency name, TAN, tax agent name, TAAN | Yes | FAF company information (`faf.rs:496`–`502`) |
+| Taxable person name (English, Arabic), TRN, tax agency name, TAN, tax agent name, TAAN | Yes | FAF company information (`faf.rs` `company_table`) |
 | Supplier: name, TRN | Yes | Purchase listing `SupplierName`, `SupplierTIN/TRN` |
 | Supplier: GL/ID (internal identifier) | Partly | Supplier profile id (`suppliers.rs`); the FAF has the name only (GL `Name`) |
 | Supplier: location (country or emirate) | Partly | Country on the supplier profile and on each purchase, but no emirate; not a FAF column (FAF.md open point 2) |
@@ -126,7 +127,7 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 | GL: customer and supplier GL/ID, source document ID | Partly | `Name` and `SourceDocumentID`; no ids |
 | GL: debit and credit in actual currency and AED; VAT amounts | Partly | AED only; VAT as postings to 1300/2100 |
 | Product file: product/service reference, description, VAT code | Partly | Items have SKU, description and tax category; the FAF has `ProductDescription` and `TaxCode` per line, but no product reference column |
-| VAT rounding statement | Yes | [checklist.md → VAT rounding](checklist.md#requirements-document-section-3-summary); `calc.rs:16` |
+| VAT rounding statement | Yes | [checklist.md → VAT rounding](checklist.md#requirements-document-section-3-summary); `calc.rs` `round2` |
 
 ## 4. Key data elements: Excise (Appendix 2)
 
@@ -168,7 +169,7 @@ answer covers it.
 | 3.1 | "reporting facility for the efficient generation of information necessary to prepare tax and returns" | Yes | VAT 201, EX200, CT pack, VAT summary report ([TAX-FILING.md](../TAX-FILING.md)) | table |
 | 3.1 | "comprehensive user-guide documentation" | Yes | [manual/en.md](../manual/en.md), [manual/ar.md](../manual/ar.md) | 2.9 |
 | 3.1 | "adequate internal controls and tax protection controls" | Yes | Section 3.2.2 rows below | 2.11–2.27, table (1)–(5) |
-| 3.1 | "adequate audit trails" | Yes | Record history, audit log (`revisions.rs`) | 2.24, table (7) |
+| 3.1 | "adequate audit trails" | Yes | Record history, the audit trail (paged, filtered, exported sealed) and the amendments of a period (`team.rs`, `revisions.rs`) | 2.24, table (7) |
 | 3.1 | "archival and restoration of archived data mechanisms" | Yes | [BACKUP.md](../BACKUP.md); `full_backup.rs` | 2.25, 2.26, table (9) |
 | 3.1 | "captures key data elements necessary for the generation of a VAT return file" | Yes | Section 1.2; test case 1 | None (test case 1) |
 | 3.1 | "helps the taxpayer in filing VAT returns automatically" | Partly | Prefill, checks, review, sealed files, integrator bridge; no EmaraTax API | table, Gap 2 |
@@ -189,7 +190,7 @@ answer covers it.
 | 3.1.3 | FAF does not remove the duty to keep records | N/A | The taxpayer's duty; source files are kept (manual §12) | – |
 | 3.2.1 | "user manual (printed and/or web-based) and thorough system-based help files" | Yes | Manual on the web and as PDF, in English and Arabic, opened from the app (account menu → **User manual**, Arabic in the Arabic interface); field hints, inline explanations and error messages throughout the app. |
 | 3.2.2 | Controls to "prevent, detect, reverse and correct errors" | Yes | Validation, period lock, adjusting entries | 2.15–2.23 |
-| 3.2.2 | "there should not be any unrecorded assets, liabilities, entries or events, or undisclosed items" | Partly | Every posting comes from a stored document or journal, and the FAF ledger reconciles with the trial balance. The VAT return reads documents only (D1, D4). | None |
+| 3.2.2 | "there should not be any unrecorded assets, liabilities, entries or events, or undisclosed items" | Yes | Every posting comes from a stored document or journal, and the FAF ledger reconciles with the trial balance. The VAT return reads documents: income a manual journal books is flagged (`income_outside_documents`), and the VAT accounts reconcile with boxes 12 and 13 (`vat_accounts`, D4). | 2.21 |
 | 3.2.2 | System access, password controls | Yes | | 2.11–2.14 |
 | 3.2.2 | Data capture: invalid, incomplete, duplicate data; "sequence checks" | Yes | Gapless numbering, duplicate purchase check | 2.15–2.17 |
 | 3.2.2 | Data processing: "prevent concurrent file update" | Yes | | 2.20 |
@@ -197,7 +198,7 @@ answer covers it.
 | 3.2.2 | Data security: no editing or deleting of entries; changes by adjusting entries with person, date, previous and current entry | Yes | | 2.22–2.24 |
 | 3.2.2 | Backup controls for AP, AR, GL and fixed assets, with verification | Yes | | 2.25, 2.26 |
 | 3.2.2 | Processing logic: changes restricted | Yes, with a remark | Signed releases | 2.27, Gap 12 |
-| 3.2.3 | "reconcile the information in the tax and returns with the accounting records" | Yes | FAF summary: supplies and purchases against the return, GL against the trial balance | 2.21 |
+| 3.2.3 | "reconcile the information in the tax and returns with the accounting records" | Yes | The return: its VAT accounts (2100, 1300) against boxes 12 and 13, the difference split into figures entered in the return and timing (`filings.rs` `vat_accounts`). FAF summary: supplies and purchases against the return, the reverse charge listed against boxes 3 and 6, the VAT accounts, GL against the trial balance | 2.21 |
 | 3.2.3 | "must not allow anyone to amend the records without creating the necessary audit trails" | Yes | | 2.24 |
 | 3.2.4 | FAF "not only for the current year, but also for past years" | Yes | Any past period; nothing booked is purged | 2.26 |
 | 3.2.4 | "restore the archived data and verify that the restoration process is complete" | Yes | Restore report; manual §11.4 | 2.25 |
@@ -205,8 +206,8 @@ answer covers it.
 | 4 | Businesses "should be able to generate the FAF" | Yes | As 3.1 | 2.3 |
 | 5 | "generate a VAT return file as per the FTA format" to fill in the return on the portal | Partly | EmaraTax VAT 201 order (section 1.1); EmaraTax takes no vendor file | table, Gap 1 |
 | 5 | "generate the VAT return file in both excel (.xlsx) and .xml formats" | Yes | `return_file.rs` `xlsx_file`, `xml`; unit tests `every_format_round_trips_and_shows_a_change`, `xml_is_well_formed_with_the_boxes` | table |
-| 5 | Credentials: vendor's TRN; vendor's company name; TAS name; TAS version; taxpayer's TRN | Partly | `FTA_VENDOR_REGISTRATION` (empty until certification); vendor name not written; name, version and TRN written | Gap 1 |
+| 5 | Credentials: vendor's TRN; vendor's company name; TAS name; TAS version; taxpayer's TRN | Partly | `FTA_VENDOR_REGISTRATION` (empty until certification) and `FTA_VENDOR_NAME` written once set (`filings.rs` `export_json`); TAS name, version and the taxpayer's TRN always written | Gap 1 |
 | 5 | Option 1, step 1: "generate the encrypted VAT return file" | No | No FTA scheme is published | Gap 1 |
 | 5 | Option 1, steps 3–10; option 2, steps 4–9 | N/A | The FTA's systems | – |
 | 5 | Option 2: "TAS will call the ITAS API to upload this file" | No | No public API; "not an immediate need" (p. 13) | Gap 2 |
-| 5 | "generate the non-editable tax return files in the required format" | Partly | Sealed, not encrypted; Excise and CT files not sealed | table, Gap 1 |
+| 5 | "generate the non-editable tax return files in the required format" | Partly | Every VAT, Excise and Corporate Tax return file sealed (`return_file.rs`), not encrypted | table, Gap 1 |

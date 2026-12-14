@@ -399,6 +399,9 @@ async fn full_backup_round_trip() {
             .await;
         expense_ids.push(id);
     }
+    // DW-1's file replaced: the first stays as version 1 (docs/FILES.md "Purchase files").
+    ceo.ok("PUT", &put(&format!("expenses/{}/attachment", expense_ids[0])), Some(json!({ "file": pdf(1000, 21) })))
+        .await;
     // The same supplier document on another date, confirmed as another bill (FTA checklist 2.17).
     let again = json!({ "date": "2026-10-20", "supplier_name": "DEWA", "document_number": "DW-1", "description": "Water",
                         "category": "utilities", "currency": "AED", "net_amount": "200", "vat_amount": "10",
@@ -859,6 +862,18 @@ async fn full_backup_round_trip() {
         bytes(&ceo, &format!("{target}/expenses/{dw1}/attachment")).await.1,
         bytes(&ceo, &format!("{base}/expenses/{}/attachment", expense_ids[0])).await.1,
         "attachments byte for byte"
+    );
+    // Every version of a purchase's file comes back, byte for byte.
+    let hashes = |v: &Value| v.as_array().unwrap().iter().map(|x| x["sha256"].clone()).collect::<Vec<_>>();
+    let (before, after) = (
+        ceo.ok("GET", &format!("{base}/expenses/{}/attachments", expense_ids[0]), None).await,
+        ceo.ok("GET", &format!("{target}/expenses/{dw1}/attachments"), None).await,
+    );
+    assert_eq!((hashes(&after), hashes(&before).len()), (hashes(&before), 2), "{after}");
+    assert_eq!(
+        bytes(&ceo, &format!("{target}/expenses/{dw1}/attachments/1")).await.1,
+        bytes(&ceo, &format!("{base}/expenses/{}/attachments/1", expense_ids[0])).await.1,
+        "the replaced file, byte for byte"
     );
     let found = ceo.ok("GET", &format!("{target}/files?q=lease"), None).await;
     let lease = &found[0];

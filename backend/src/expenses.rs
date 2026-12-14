@@ -1217,6 +1217,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
         .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
         .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
+        .route("/api/companies/{cid}/expenses/{id}/attachments", get(list_versions))
+        .route("/api/companies/{cid}/expenses/{id}/attachments/{version}", get(get_version))
 }
 
 #[derive(Deserialize)]
@@ -2056,11 +2058,11 @@ async fn reverse(
         Some(c) if c.approval.is_some() => None,
         _ => Some(reverse_tx(&st, &ctx, &mut tx, &e, version, copy.as_ref().map(|c| c.id)).await?),
     };
-    tx.commit().await?;
     if reversed.is_some() {
         let replaced_by = copy.as_ref().map(|c| c.id);
-        ctx.audit(&st.db, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await;
+        ctx.audit_tx(&mut tx, "expense.reversed", json!({ "expense_id": id, "replaced_by": replaced_by })).await?;
     }
+    tx.commit().await?;
     if let Some(c) = &copy {
         inserted(&st, &ctx, c).await;
     }
@@ -2231,6 +2233,10 @@ struct FileIn {
     file: Option<String>,
 }
 
+/// Replaces (`file`) or removes (`null`) a purchase's source file. The file it had is kept as a version (`expense_files`,
+/// FTA RD 3.2.2: no entry edited or deleted without the previous one), its SHA-256 and the new one's go into the
+/// purchase's history and the audit trail, and under "corrections by adjusting entries only" a booked purchase can
+/// gain a file but never lose one (`409 adjusting_entries_only`).
 async fn put_attachment(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -2243,18 +2249,44 @@ async fn put_attachment(
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     let file = req.file.as_deref().map(parse_file).transpose()?;
+    if file.is_none() && e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
+        return Err(AppError::conflict(
+            "adjusting_entries_only",
+            "Corrections by adjusting entries only is on: a booked purchase keeps its file; add a new version instead",
+        ));
+    }
     let mut tx = ctx.begin(&st.db).await?;
     // Read under the row lock: a reversal committed since `load_one` is seen here, one after it waits.
-    let sealed: Vec<u8> = sqlx::query_scalar(
-        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    let row = sqlx::query(
+        "SELECT data, attachment_enc, attachment_type FROM expenses WHERE id = $1 AND company_id = $2 \
+         AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
+    let (sealed, old_enc, old_type): (Vec<u8>, Option<Vec<u8>>, Option<String>) =
+        (row.get("data"), row.get("attachment_enc"), row.get("attachment_type"));
     if open_doc::<ExpenseData>(&ctx.dek, "expenses", id, &sealed)?.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
+    }
+    let old = match (old_enc, old_type) {
+        (Some(enc), Some(mime)) => {
+            Some((crypto::decrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), &enc)?, mime))
+        }
+        _ => None,
+    };
+    let hash = |b: &[u8]| crypto::hex(&crypto::sha256(b));
+    let (old_hash, new_hash) = (old.as_ref().map(|(b, _)| hash(b)), file.as_ref().map(|(b, _)| hash(b)));
+    if old_hash == new_hash {
+        return Ok(StatusCode::NO_CONTENT); // the same file again: nothing to keep
+    }
+    if let Some((bytes, mime)) = &old {
+        retire_version(&mut tx, &ctx, &e, bytes, mime).await?;
+    }
+    if let Some((bytes, mime)) = &file {
+        add_version(&mut tx, &ctx, id, bytes, mime, None).await?;
     }
     sqlx::query("UPDATE expenses SET attachment_enc = $3, attachment_type = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -2263,9 +2295,175 @@ async fn put_attachment(
         .bind(file.as_ref().map(|(_, m)| *m))
         .execute(&mut *tx)
         .await?;
+    let side = |h: &Option<String>, m: Option<&str>| h.as_ref().map(|h| json!({ "sha256": h, "type": m }));
+    let before = json!({ "attachment": side(&old_hash, old.as_ref().map(|(_, m)| m.as_str())) });
+    let after = json!({ "attachment": side(&new_hash, file.as_ref().map(|(_, m)| *m)) });
+    crate::revisions::record(&mut tx, &ctx, "expenses", id, Some(&before), &after).await?;
+    let details = json!({ "expense_id": id, "old_sha256": old_hash, "new_sha256": new_hash });
+    ctx.audit_tx(&mut tx, "expense.attachment_updated", details).await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "expense.attachment_updated", json!({ "expense_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The next version number of purchase `id`'s files.
+async fn next_version(tx: &mut sqlx::PgConnection, id: Uuid) -> AppResult<i32> {
+    let max: Option<i32> = sqlx::query_scalar("SELECT max(version) FROM expense_files WHERE expense_id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(max.unwrap_or(0) + 1)
+}
+
+/// Records the file purchase `id` now has as its current version (its bytes stay on the purchase); `pages` when known.
+pub(crate) async fn add_version(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    bytes: &[u8],
+    mime: &str,
+    pages: Option<i32>,
+) -> AppResult<()> {
+    let version = next_version(tx, id).await?;
+    sqlx::query(
+        "INSERT INTO expense_files (id, company_id, expense_id, version, sha256, mime, size, pages, added_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ctx.id)
+    .bind(id)
+    .bind(version)
+    .bind(crypto::hex(&crypto::sha256(bytes)))
+    .bind(mime)
+    .bind(bytes.len() as i32)
+    .bind(pages)
+    .bind(ctx.auth.user_id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Moves purchase `e`'s current file (`bytes`) into its version row, marked replaced or removed by this member now. A
+/// file from before versions existed gets its row here, added when the purchase was.
+async fn retire_version(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<()> {
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM expense_files WHERE expense_id = $1 AND file_enc IS NULL AND removed_at IS NULL",
+    )
+    .bind(e.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = match current {
+        Some(row) => row,
+        None => {
+            let (row, version) = (Uuid::now_v7(), next_version(tx, e.id).await?);
+            sqlx::query(
+                "INSERT INTO expense_files (id, company_id, expense_id, version, sha256, mime, size, added_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(row)
+            .bind(ctx.id)
+            .bind(e.id)
+            .bind(version)
+            .bind(crypto::hex(&crypto::sha256(bytes)))
+            .bind(mime)
+            .bind(bytes.len() as i32)
+            .bind(e.created_at)
+            .execute(&mut *tx)
+            .await?;
+            row
+        }
+    };
+    sqlx::query("UPDATE expense_files SET file_enc = $2, removed_by = $3, removed_at = now() WHERE id = $1")
+        .bind(row)
+        .bind(crypto::encrypt(&ctx.dek, format!("expense-files:{row}").as_bytes(), bytes))
+        .bind(ctx.auth.user_id)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// Every version of a purchase's source file, oldest first: number, SHA-256, type, size, pages, who added it and when,
+/// who replaced or removed it and when, and which one is current.
+async fn list_versions(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Vec<Value>>> {
+    let e = load_one(&st, &ctx, id).await?;
+    let rows = sqlx::query(
+        "SELECT f.version, f.sha256, f.mime, f.size, f.pages, f.added_at, f.removed_at, \
+                f.file_enc IS NULL AND f.removed_at IS NULL AS current, a.name AS added_by, r.name AS removed_by \
+         FROM expense_files f LEFT JOIN users a ON a.id = f.added_by LEFT JOIN users r ON r.id = f.removed_by \
+         WHERE f.expense_id = $1 AND f.company_id = $2 ORDER BY f.version",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({ "version": r.get::<i32, _>("version"), "sha256": r.get::<String, _>("sha256"),
+                    "type": r.get::<String, _>("mime"), "size": r.get::<i32, _>("size"), "pages": r.get::<Option<i32>, _>("pages"),
+                    "added_by": r.get::<Option<String>, _>("added_by"), "added_at": rfc3339(r.get("added_at")),
+                    "removed_by": r.get::<Option<String>, _>("removed_by"),
+                    "removed_at": r.get::<Option<time::OffsetDateTime>, _>("removed_at").map(rfc3339),
+                    "current": r.get::<bool, _>("current") })
+        })
+        .collect();
+    // A file from before versions existed has no row until it is first replaced: listed from the purchase itself.
+    if !out.iter().any(|v| v["current"] == true) {
+        if let Some((bytes, mime)) = attachment(&st, &ctx, id).await? {
+            out.push(json!({ "version": out.len() + 1, "sha256": crypto::hex(&crypto::sha256(&bytes)), "type": mime,
+                             "size": bytes.len(), "pages": null, "added_by": null, "added_at": rfc3339(e.created_at),
+                             "removed_by": null, "removed_at": null, "current": true }));
+        }
+    }
+    Ok(Json(out))
+}
+
+/// One version of a purchase's source file, as it was.
+async fn get_version(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, version)): Path<(Uuid, Uuid, i32)>,
+) -> AppResult<Response> {
+    load_one(&st, &ctx, id).await?;
+    let row: Option<(Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id, mime, file_enc FROM expense_files WHERE expense_id = $1 AND company_id = $2 AND version = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(version)
+    .fetch_optional(&st.db)
+    .await?;
+    let (bytes, mime) = match row {
+        Some((row, mime, Some(enc))) => {
+            (crypto::decrypt(&ctx.dek, format!("expense-files:{row}").as_bytes(), &enc)?.to_vec(), mime)
+        }
+        // The current version: its bytes are the purchase's file.
+        _ => {
+            let listed = list_versions(State(st.clone()), ctx.clone(), Path((ctx.id, id))).await?.0;
+            if !listed.iter().any(|v| v["version"] == version && v["current"] == true) {
+                return Err(AppError::not_found());
+            }
+            attachment(&st, &ctx, id).await?.ok_or_else(AppError::not_found)?
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+            (header::CONTENT_DISPOSITION, "inline".into()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn get_attachment(

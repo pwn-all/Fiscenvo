@@ -31,9 +31,10 @@ requirements titled Requirements Document for Tax Accounting Software?"**
 - **Answer: No, not all.** It meets the FAF principles (RD 3.1.2, 3.1.3), the reporting facility for VAT
   returns (RD 3.1.1, first part), tax invoices and credit/debit notes (RD 3.1), the user manual (RD 3.2.1),
   the internal controls of RD 3.2.2 (with the partial answers below), audit trails (RD 3.2.3) and
-  archival (RD 3.2.4, partly). It exports the VAT return as `.xlsx`, JSON and CSV, but not as the
-  encrypted, non-editable file with vendor credentials, nor as `.xml` (RD 3.1 and section 5), does not file
-  returns on the FTA portal automatically (RD 3.1.1, section 5). Self-billed invoices and credit notes
+  archival (RD 3.2.4, partly). It exports the VAT return as `.xlsx`, `.xml`, JSON and CSV, each sealed and
+  naming the vendor once its name and registration are set, but not as the encrypted file the RD describes
+  (RD 3.1 and section 5, no scheme published), and does not file returns on the FTA portal automatically
+  (RD 3.1.1, section 5). Self-billed invoices and credit notes
   (RD 3.1) are issued ([Gap 3](#gaps), closed). See
   [Gaps](#gaps) 1–2 and the RD summary table [below](#requirements-document-section-3-summary).
 - **Where:** [test-cases.md](test-cases.md) cases 2–5; [TAX-FILING.md](../TAX-FILING.md) "Can it file on
@@ -80,10 +81,10 @@ titled Requirements Document for Tax Accounting Software?"**
 
 - **Answer: Partly.** The RD gives tax codes "by example" in its Appendices 3 and 4 (the guidelines'
   "Appendix 1 and/or 2" follow an older numbering). Fiscenvo uses `SR`, `ZR`, `EX` and `RC` as given,
-  and the excise codes `T` and `D`. It does not use `IG` (intra-GCC: no GCC state is an implementing
-  state for UAE VAT yet, so those supplies are exports, `ZR`) or `OA`/`IA` (corrections of earlier
-  returns are entered as adjustments of the return, not as coded transactions). It adds `OS` (out of
-  scope) and the excise codes `S` (duty suspended) and `P` (duty paid earlier).
+  and the excise codes `T` and `D`, and `OA` and `IA` for corrections of earlier returns reported in a later
+  return. It does not use `IG` (intra-GCC: no GCC state is an implementing state for UAE VAT yet, so those
+  supplies are exports, `ZR`). It adds `OS` (out of scope) and the excise codes `S` (duty suspended) and `P`
+  (duty paid earlier).
 
 **2.6 "If no, have you attached a full list of all the tax codes used, including a description of each
 tax code?"**
@@ -97,12 +98,16 @@ tax code?"**
   | `EX` | VAT | Exempt supplies and purchases |
   | `RC` | VAT | Reverse charge: imported services, domestic reverse charge (gold, electronic devices, hydrocarbons), and imports of goods through customs |
   | `OS` | VAT | Out of scope supplies and purchases (also purchases from suppliers not registered for VAT) |
+  | `OA` | VAT | Correction of an earlier return's output figures (boxes 1a–1g, 3, 4, 5, 6) reported in a later return |
+  | `IA` | VAT | Correction of an earlier return's input tax (boxes 9, 10) reported in a later return |
   | `T` | Excise | Excise due: an import, a release from a designated zone |
   | `D` | Excise | Deductible: an export of duty-paid goods |
   | `S` | Excise | Duty suspended: imported into, or exported from, a designated zone |
   | `P` | Excise | Duty paid earlier: bought from a registered supplier or sold from a duty-paid location |
 
-- **Where:** [FAF.md → Tax codes](../FAF.md#tax-codes) and [Excise tax codes](../FAF.md#tax-codes-1).
+- **Where:** [FAF.md → Tax codes](../FAF.md#tax-codes) and [Excise tax codes](../FAF.md#tax-codes-1); the list is
+  `faf.rs` `TAX_CODES` and `EXCISE_CODES`, and test `checklist_codes_are_the_codes_the_faf_writes` keeps it and
+  this table equal.
 
 ### Foreign Currency Transactions
 
@@ -265,8 +270,11 @@ simultaneous data editing)?"**
 - **Answer: Yes.** Every FAF is read back against RD Appendix 5 (markers, number of fields, data types and
   lengths, footer totals and counts) and reconciled with the VAT return and the trial balance. Problems
   are listed in red by file line and FTA field, the page tells the user not to send the file, and the
-  audit entry of the download records `ok: false`. The VAT return also warns when corrections of an earlier return
-  change its payable tax by more than AED 10,000 (a voluntary disclosure is needed instead).
+  audit entry of the download records `ok: false`. The FAF summary also reconciles the reverse charge listed
+  with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
+  box 7 figure has no row in the file. The VAT return refuses approval while corrections of an earlier return
+  need a voluntary disclosure (more than AED 10,000 of payable tax, or no tax difference under FTA Decision
+  8/2024), and flags income booked by a manual journal that no box reads.
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
   Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`),
   test `backend/tests/fta_faf.rs`.
@@ -284,10 +292,14 @@ change of amount, deletion of an entry)?"**
   and refunds, bank reconciliation, stock movements and counts, fixed assets (acquisition, depreciation,
   disposal) and payroll (runs, approval, payment) (`409 period_locked`). A filed return cannot be
   reopened; closed books are reopened only by the owner, with a reason kept in the accounting settings'
-  history and the change in the audit log. Issued documents are immutable even before.
+  history and the change in the audit log. Issued documents are immutable even before. Marking a VAT or
+  Excise return filed holds the company record while it commits: a write that checked the period before is
+  refused once the filing commits (`409 period_locked`), and a filing whose books changed after approval is
+  refused (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed.
 - **Where:** manual [§10](../manual/en.md#10-period-lock); [LEDGER.md → Closing the books](../LEDGER.md#closing-the-books);
   Screen 11; Evidence `period-lock.md`, `vat-return/2026Q3-filed.json`; tests `backend/tests/fta_gaps.rs`
-  (`closing_the_books_locks_every_module`), `amendments.rs`, `phase2.rs`, `inventory.rs`, `excise.rs`.
+  (`closing_the_books_locks_every_module`), `amendments.rs`, `phase2.rs`, `inventory.rs`, `excise.rs`; test
+  `filing_a_return_and_writes_into_its_period_never_interleave`.
 
 **2.23 "Does the software have the capability to ensure that amendments to recorded entries can only be
 made through adjusting the journal entries?"**
@@ -310,15 +322,18 @@ adjusting the journal entries:"**
 
 | Detail (verbatim) | Answer | Where it is kept |
 | ----------------- | ------ | ---------------- |
-| "Person making modification" | Yes | Each journal, reversal and document records its creator in the audit log; each in-place amendment records the user in the record's History. |
+| "Person making modification" | Yes | Each journal, reversal and document records its creator in the audit log (issuing an invoice or credit note, posting or reversing a journal, reversing a purchase, and approving, submitting or filing a return write it in the same transaction as the action); each in-place amendment records the user in the record's History. |
 | "Date of modification" | Yes | Creation time of every journal and document; time of every amendment in History; time of every audit entry. |
-| "Details of previous entry" | Yes | A reversal names the journal it reverses (`reverses`) and copies its lines; a credit or debit note names the original invoice; History keeps each field's previous value. |
+| "Details of previous entry" | Yes | A reversal names the journal it reverses (`reverses`) and copies its lines; a credit or debit note names the original invoice; History keeps each field's previous value, and a purchase keeps every file it has had, with its SHA-256. |
 | "Details of current entry" | Yes | The new journal or note itself; History keeps each field's new value. |
 | "Any other details (please specify)" | Yes | The API token or connector that made a change; the IP address in the audit log; the reason code and explanation of credit and debit notes. |
 
-- **Where:** History on each record (Screens 07, 10); Team → Audit log (Screen 03); manual
-  [§9](../manual/en.md#9-audit-trail-and-history); Evidence `amendments/expense-history.json`,
-  `amendments/journals.json`, `audit-log.json`; `backend/src/revisions.rs`, test `backend/tests/amendments.rs`.
+- **Where:** History on each record (Screens 07, 10); Team → Audit trail (Screen 03): every entry, filtered by
+  dates, member, action and record, paged on the server, and exported as a sealed CSV or JSON; its Amendments
+  tab lists the amendments of a period across records (kind, record, who, when, each field before and after),
+  also as a sealed file; manual [§9](../manual/en.md#9-audit-trail-and-history); Evidence
+  `amendments/expense-history.json`, `amendments/journals.json`, `audit-log.json`; `backend/src/revisions.rs`,
+  tests `audit_trail_pages_filters_exports_and_commits_with_the_action`, `purchase_files_keep_every_version`.
 
 ### Backup Controls
 
@@ -361,9 +376,11 @@ vendor (e.g., source codes are not provided to users)?"**
 
 - **Answer: Yes, for the accredited product, with a remark.** Fiscenvo's source code is public. The
   accredited product is the vendor's official release, built only by the vendor's release workflow and
-  signed (Sigstore), and the vendor's hosted service, which runs only those releases. A copy built or
-  changed by anyone else reports itself as a community build in the app, the FAF and every export, and
-  its program checksum cannot match the signed release ([Gap 12](#gaps)).
+  signed (Sigstore), and the vendor's hosted service, which runs only those releases. A build made without
+  the release workflow's flag reports itself as a community build in the app, the FAF and every export; the
+  flag is a label anyone building the code could set, so the proof is the program's SHA-256, shown in
+  Settings → Preferences → About, which matches the signed release's checksums only for the release itself
+  ([Gap 12](#gaps)).
 - **Where:** Settings → Preferences → About (Screen 19); manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product);
   [RELEASES.md](../RELEASES.md); Evidence `build.json`; `backend/src/version.rs`.
 
@@ -397,7 +414,7 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | (5) Prevent concurrent file update | Yes | 2.20 |
 | (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
 | (7) Audit trail: date, person, previous and current entry | Yes | 2.24 |
-| (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; the audit log is never purged |
+| (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; inbox documents that became purchases, a purchase's earlier files and the audit log are never purged |
 | (9) Data archival and backup | Yes | 2.25, 2.26: complete in-app backup and restore, checked by SHA-256 and HMAC |
 | (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
 | (11) Multiple user profiles with different access rights | Yes | 2.12 |

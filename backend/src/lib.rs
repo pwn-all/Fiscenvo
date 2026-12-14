@@ -99,7 +99,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -197,7 +197,7 @@ pub fn rfc3339(t: OffsetDateTime) -> String {
 
 /// Appends to the audit log and to the `security` log target (for a SIEM). Actions listed in
 /// `alerts::ALERTS` are flagged for a security email. Failures are logged, never surfaced: auditing
-/// must not block work.
+/// must not block work. Posting actions use [`audit_tx`] instead.
 pub async fn audit(
     db: &PgPool,
     company: Option<Uuid>,
@@ -206,6 +206,33 @@ pub async fn audit(
     details: serde_json::Value,
     ip: &str,
 ) {
+    if let Err(e) = write_audit(db, company, user, action, details, ip).await {
+        tracing::warn!("audit log write failed for {action}: {e}");
+    }
+}
+
+/// [`audit`] in the transaction of the action it records, for the actions that post (issue, approve, post, reverse,
+/// file): the entry commits with the action, and an entry that cannot be written fails it, so no posting exists
+/// without its trail (FTA Requirements Document 3.2.3).
+pub async fn audit_tx(
+    db: &mut sqlx::PgConnection,
+    company: Option<Uuid>,
+    user: Option<Uuid>,
+    action: &str,
+    details: serde_json::Value,
+    ip: &str,
+) -> AppResult<()> {
+    Ok(write_audit(db, company, user, action, details, ip).await?)
+}
+
+async fn write_audit<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    company: Option<Uuid>,
+    user: Option<Uuid>,
+    action: &str,
+    details: serde_json::Value,
+    ip: &str,
+) -> Result<(), sqlx::Error> {
     // Identifiers only: details can hold names or document numbers.
     tracing::info!(
         target: "security",
@@ -215,7 +242,7 @@ pub async fn audit(
         ip,
         outcome = alerts::outcome(action),
     );
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO audit_log (company_id, user_id, action, details, ip, alert_pending) \
          VALUES ($1, $2, $3, $4::jsonb, $5, $6)",
     )
@@ -226,10 +253,8 @@ pub async fn audit(
     .bind(ip)
     .bind(alerts::find(action).is_some())
     .execute(db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("audit log write failed for {action}: {e}");
-    }
+    .await?;
+    Ok(())
 }
 
 /// A lease on `key` for up to 10 minutes: `None` when another instance (or request) holds it. Keep the

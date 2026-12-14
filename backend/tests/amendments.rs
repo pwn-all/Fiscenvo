@@ -1203,3 +1203,310 @@ async fn reversal_dates_and_overlay_race() {
     let (status, err) = ceo.call("POST", &format!("{l}/fixed-assets/{van_id}/reverse"), Some(json!({}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }
+
+/// A company of its own with a verified owner: `(app, inbox, owner, base, company id, run)`.
+async fn company_with_owner(prefix: &str) -> Option<(Router, common::Inbox, Browser, String, String, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    let email = format!("{prefix}-{run}@falcon.ae");
+    ceo.register("Aisha Owner", &email, PW).await;
+    verify_email(&mut ceo, &inbox, &email).await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("/api/companies/{cid}/tax-settings"), Some(calendar)).await;
+    Some((app, inbox, ceo, format!("/api/companies/{cid}"), cid, run))
+}
+
+/// The bytes of a GET (a file).
+async fn file_of(b: &Browser, path: &str) -> (StatusCode, Vec<u8>) {
+    let res = b.app.clone().oneshot(b.request("GET", path, "", true)).await.unwrap();
+    let status = res.status();
+    (status, res.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
+}
+
+/// B029: the audit trail pages through every entry once, in a stable order, filters exactly by dates (UAE days),
+/// member, action and record, exports a sealed file "Check a return file" verifies, lists the amendments of a period,
+/// and an issue whose audit entry cannot be written is not issued (FTA RD 3.2.3; checklist 2.24).
+#[tokio::test]
+async fn audit_trail_pages_filters_exports_and_commits_with_the_action() {
+    let Some((app, inbox, mut ceo, base, cid, run)) = company_with_owner("audit").await else { return };
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
+    // 2,500 entries over January and February 2026, every 30 minutes from New Year in the UAE; ten by nobody.
+    sqlx::query(
+        "INSERT INTO audit_log (company_id, user_id, action, details, ip, created_at) \
+         SELECT $1::uuid, CASE WHEN g <= 2500 THEN $2::uuid END, \
+                CASE WHEN g % 2 = 0 THEN 'invoice.issued' ELSE 'expense.created' END, jsonb_build_object('n', g), \
+                '127.0.0.1', timestamptz '2026-01-01 00:00:00+04' + g * interval '30 minutes' \
+         FROM generate_series(1, 2510) g",
+    )
+    .bind(&cid)
+    .bind(&me)
+    .execute(&db)
+    .await
+    .unwrap();
+    let record = uuid::Uuid::new_v4().to_string();
+    for (at, details) in
+        [("2026-01-31 23:59:59+04", json!({})), ("2026-02-01 00:00:00+04", json!({ "expense_id": record }))]
+    {
+        sqlx::query(
+            "INSERT INTO audit_log (company_id, user_id, action, details, created_at) VALUES ($1::uuid, $2::uuid, 'test.boundary', $3, $4::timestamptz)",
+        )
+        .bind(&cid)
+        .bind(&me)
+        .bind(&details)
+        .bind(at)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let audit = format!("{base}/audit");
+    let range = "from=2026-01-01&to=2026-02-28";
+    let (mut seen, mut before) = (Vec::new(), None::<i64>);
+    loop {
+        let cursor = before.map(|b| format!("&before={b}")).unwrap_or_default();
+        let page = ceo.ok("GET", &format!("{audit}?{range}&limit=500{cursor}"), None).await;
+        let ids: Vec<i64> = page.as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect();
+        if ids.is_empty() {
+            break;
+        }
+        before = ids.last().copied();
+        seen.extend(ids);
+    }
+    assert_eq!(seen.len(), 2512, "every entry of the two months");
+    assert!(seen.windows(2).all(|w| w[0] > w[1]), "newest first, each once");
+    let count = async |b: &mut Browser, q: &str| {
+        b.ok("GET", &format!("{audit}?{q}&limit=500"), None).await.as_array().unwrap().len()
+    };
+    assert_eq!(count(&mut ceo, &format!("{range}&action=invoice.issued&before=999999999999")).await, 500);
+    let all = async |b: &mut Browser, q: &str| {
+        let (mut n, mut before) = (0, i64::MAX);
+        loop {
+            let page = b.ok("GET", &format!("{audit}?{q}&limit=500&before={before}"), None).await;
+            let page = page.as_array().unwrap();
+            if page.is_empty() {
+                return n;
+            }
+            n += page.len();
+            before = page.last().unwrap()["id"].as_i64().unwrap();
+        }
+    };
+    assert_eq!(all(&mut ceo, &format!("{range}&action=invoice.issued")).await, 1255);
+    assert_eq!(all(&mut ceo, &format!("{range}&action=invoice.")).await, 1255, "every action of a kind");
+    assert_eq!(all(&mut ceo, &format!("{range}&user_id={me}")).await, 2502, "not the ten by nobody");
+    assert_eq!(all(&mut ceo, &format!("{range}&record={record}")).await, 1);
+    // UAE days: 23:59:59 on 31 January is January's, midnight is February's.
+    assert_eq!(count(&mut ceo, "from=2026-01-31&to=2026-01-31&action=test.boundary").await, 1);
+    assert_eq!(count(&mut ceo, "from=2026-02-01&to=2026-02-01&action=test.boundary").await, 1);
+    for (q, field) in [
+        ("from=2026-13-01", "from"),
+        ("to=2026-01-01&from=2026-02-01", "to"),
+        ("limit=501", "limit"),
+        ("user_id=nobody", "user_id"),
+        ("action=DROP%20TABLE", "action"),
+    ] {
+        let (status, err) = ceo.call("GET", &format!("{audit}?{q}"), None).await;
+        assert_eq!((status, err["fields"][field].is_string()), (StatusCode::UNPROCESSABLE_ENTITY, true), "{q}: {err}");
+    }
+
+    // January as a sealed CSV: exactly its entries, verified unchanged; one byte edited is a change.
+    let january: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND created_at >= '2026-01-01 00:00+04' \
+         AND created_at < '2026-02-01 00:00+04'",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let (status, csv) = file_of(&ceo, &format!("{audit}/export?from=2026-01-01&to=2026-01-31&format=csv")).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(csv.clone()).unwrap();
+    assert_eq!(text.lines().count() as i64, january + 2, "a header, the entries and the seal");
+    assert!(text.lines().nth(1).unwrap().contains("2025-12-31T20:30:00Z"), "oldest first, 00:30 in the UAE");
+    let check = format!("{base}/filings/check-file");
+    let verdict = async |b: &mut Browser, mime: &str, bytes: &[u8]| {
+        b.ok("POST", &check, Some(json!({ "file": data_url(mime, bytes) }))).await["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(verdict(&mut ceo, "text/csv", &csv).await, "unchanged");
+    let edited = text.replacen("expense.created", "expense.createe", 1);
+    assert_eq!(verdict(&mut ceo, "text/csv", edited.as_bytes()).await, "changed");
+    let (_, json_file) = file_of(&ceo, &format!("{audit}/export?from=2026-02-01&to=2026-02-28&format=json")).await;
+    assert_eq!(verdict(&mut ceo, "application/json", &json_file).await, "unchanged");
+    let doc: Value = serde_json::from_slice(&json_file).unwrap();
+    assert_eq!(
+        (&doc["list"], &doc["from"], &doc["to"]),
+        (&json!("audit_log"), &json!("2026-02-01"), &json!("2026-02-28"))
+    );
+
+    // Viewers and accountants see none of it.
+    for (role, who) in [("viewer", "v"), ("accountant", "a")] {
+        let mut m = member(&app, &inbox, &mut ceo, &base, &format!("{who}-{run}@falcon.ae"), role).await;
+        for path in [audit.clone(), format!("{audit}/export"), format!("{audit}/amendments")] {
+            assert_eq!(m.call("GET", &path, None).await.0, StatusCode::FORBIDDEN, "{role} {path}");
+        }
+    }
+
+    // The amendments of the period: an edited purchase and a customer's new TRN, before and after.
+    let purchase = json!({ "date": "2026-11-10", "supplier_name": "DEWA", "supplier_trn": "100111222333003",
+        "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+        "treatment": "standard" });
+    let p = ceo.ok("POST", &format!("{base}/expenses"), Some(purchase)).await;
+    let mut edit = p.clone();
+    edit["description"] = json!("Electricity and water");
+    ceo.ok("PUT", &format!("{base}/expenses/{}", p["id"].as_str().unwrap()), Some(edit)).await;
+    let c = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let mut moved = c.clone();
+    moved["trn"] = json!("100765432200003");
+    ceo.ok("PUT", &format!("{base}/customers/{}", c["id"].as_str().unwrap()), Some(moved)).await;
+    let today = ceo.ok("GET", &format!("{base}/audit/amendments?from=2026-01-01"), None).await;
+    let change = |kind: &str, field: &str| {
+        today.as_array().unwrap().iter().filter(|a| a["kind"] == kind).find_map(|a| {
+            a["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["field"] == field)
+                .map(|x| (x["old"].clone(), x["new"].clone()))
+        })
+    };
+    assert_eq!(change("expenses", "description"), Some((json!("Electricity"), json!("Electricity and water"))));
+    assert_eq!(change("customers", "trn"), Some((json!("100765432100003"), json!("100765432200003"))));
+    let only = ceo.ok("GET", &format!("{base}/audit/amendments?kind=customers"), None).await;
+    assert!(only.as_array().unwrap().iter().all(|a| a["kind"] == "customers"));
+    let (_, csv) = file_of(&ceo, &format!("{base}/audit/amendments?format=csv&kind=customers")).await;
+    assert!(String::from_utf8(csv.clone()).unwrap().contains("\"trn\",\"100765432100003\",\"100765432200003\""));
+    assert_eq!(verdict(&mut ceo, "text/csv", &csv).await, "unchanged");
+    assert_eq!(
+        ceo.call("GET", &format!("{base}/audit/amendments?kind=passwords"), None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // An issue whose audit entry cannot be written is rolled back with it.
+    let line = json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" });
+    let draft = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": "2026-11-11",
+            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": [line] })),
+        )
+        .await;
+    let f = format!("fail_audit_{run}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.company_id = '{cid}' AND NEW.action = 'invoice.issued' THEN RAISE EXCEPTION 'audit store down'; END IF; \
+         RETURN NEW; END $$; CREATE TRIGGER {f} BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION {f}();"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    let issue = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+    let status = ceo.call("POST", &issue, None).await.0;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER {f} ON audit_log; DROP FUNCTION {f}();")))
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", draft["id"].as_str().unwrap()), None).await;
+    assert_eq!((&inv["status"], &inv["number"]), (&json!("draft"), &Value::Null), "not issued without its audit entry");
+    assert_eq!(ceo.ok("POST", &issue, None).await["status"], "issued");
+}
+
+/// B004: a purchase's source file is never lost: replacing or removing it keeps it as a version with its SHA-256, who
+/// and when; history and the audit trail name both hashes; under adjusting entries only a booked purchase can gain a
+/// file but not lose one; a filed period takes no change.
+#[tokio::test]
+async fn purchase_files_keep_every_version() {
+    let Some((_, _, mut ceo, base, _, _)) = company_with_owner("files").await else { return };
+    let e = format!("{base}/expenses");
+    let purchase = json!({ "date": "2026-11-10", "supplier_name": "DEWA", "supplier_trn": "100111222333003",
+        "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+        "treatment": "standard" });
+    let id = ceo.ok("POST", &e, Some(purchase.clone())).await["id"].as_str().unwrap().to_string();
+    let (a, b2) = (b"%PDF-1.4\n% first tax invoice\n".to_vec(), b"%PDF-1.4\n% corrected tax invoice\n".to_vec());
+    let sha = |x: &[u8]| fiscenvo::crypto::hex(&fiscenvo::crypto::sha256(x));
+    let put = async |b: &mut Browser, file: Option<&[u8]>| {
+        b.call(
+            "PUT",
+            &format!("{e}/{id}/attachment"),
+            Some(json!({ "file": file.map(|f| data_url("application/pdf", f)) })),
+        )
+        .await
+    };
+    assert_eq!(put(&mut ceo, Some(&a)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put(&mut ceo, Some(&b2)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachment")).await.1, b2, "the newest is the purchase's file");
+    let versions = ceo.ok("GET", &format!("{e}/{id}/attachments"), None).await;
+    let v = versions.as_array().unwrap();
+    assert_eq!(v.len(), 2);
+    assert_eq!(
+        (&v[0]["sha256"], &v[0]["current"], &v[0]["removed_by"]),
+        (&json!(sha(&a)), &json!(false), &json!("Aisha Owner"))
+    );
+    assert_eq!(
+        (&v[1]["sha256"], &v[1]["current"], &v[1]["added_by"]),
+        (&json!(sha(&b2)), &json!(true), &json!("Aisha Owner"))
+    );
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachments/1")).await.1, a, "the first one, byte for byte");
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachments/2")).await.1, b2);
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachments/3")).await.0, StatusCode::NOT_FOUND);
+    let h = ceo.ok("GET", &format!("{base}/history/expenses/{id}"), None).await;
+    assert_eq!(newest(&h, "attachment.sha256"), (json!(sha(&a)), json!(sha(&b2))));
+    let audit = ceo.ok("GET", &format!("{base}/audit?action=expense.attachment_updated"), None).await;
+    assert_eq!(
+        (&audit[0]["details"]["old_sha256"], &audit[0]["details"]["new_sha256"]),
+        (&json!(sha(&a)), &json!(sha(&b2)))
+    );
+    // Removed: no file on the purchase, both kept.
+    assert_eq!(put(&mut ceo, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachment")).await.0, StatusCode::NOT_FOUND);
+    let versions = ceo.ok("GET", &format!("{e}/{id}/attachments"), None).await;
+    assert!(versions.as_array().unwrap().iter().all(|v| v["current"] == false && v["removed_at"].is_string()));
+    assert_eq!(file_of(&ceo, &format!("{e}/{id}/attachments/2")).await.1, b2);
+
+    // Adjusting entries only: a booked purchase gains a file, never loses one.
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    assert_eq!(put(&mut ceo, Some(&a)).await.0, StatusCode::NO_CONTENT);
+    let (status, err) = put(&mut ceo, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("adjusting_entries_only")));
+    assert_eq!(put(&mut ceo, Some(&b2)).await.0, StatusCode::NO_CONTENT, "a new version is still allowed");
+    assert_eq!(ceo.ok("GET", &format!("{e}/{id}/attachments"), None).await.as_array().unwrap().len(), 4);
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": false }))).await;
+
+    // A filed period takes no new file.
+    let q4 = format!("{base}/filings/vat/2026-10-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q4}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{q4}/approve"), None).await;
+    ceo.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2026-12-01" }))).await;
+    let (status, err) = put(&mut ceo, Some(&a)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+}

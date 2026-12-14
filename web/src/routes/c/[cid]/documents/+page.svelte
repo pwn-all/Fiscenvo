@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { ApiError, del, get, getBlob, post, put } from '#lib/api.ts';
 	import { readReceipt, ReceiptError } from '#lib/receipts/reader.ts';
+	import { statedPages } from '#lib/receipts/parse.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -100,10 +101,13 @@
 		return new Blob([bytes], { type: head.slice(5, head.indexOf(';')) });
 	}
 
-	/** Reads an image on this device and stores the validated result on the document. */
-	async function readLocal(doc: DocumentItem, blob: Blob): Promise<DocumentItem> {
+	/** Reads an image on this device and stores the validated result on the document; `pages` were photographed. */
+	async function readLocal(doc: DocumentItem, blob: Blob, pages = 1): Promise<DocumentItem> {
 		const res = await readReceipt(blob);
-		const notes = res.issues.map((i) => t(`rcpt.issue.${i}`)).join(' ');
+		// "Page 1 of 3" on a document of fewer pages: possibly incomplete (FTA Decision 4/2026 Art. 2).
+		const stated = statedPages(res.text);
+		const issues = stated && stated > pages ? [...res.issues, 'pages_missing' as const] : res.issues;
+		const notes = issues.map((i) => t(`rcpt.issue.${i}`)).join(' ');
 		return put<DocumentItem>(`/api/companies/${cid}/documents/${doc.id}/parsed`, { raw: { ...res.raw, notes }, engine: res.engine });
 	}
 
@@ -137,6 +141,62 @@
 				job.state = 'error';
 				job.error = e instanceof ApiError ? errorText(e) : (e as Error).message;
 			}
+		}
+	}
+
+	// Photographed page by page --------------------------------------------------------------------
+	// `id`: the same photo can be taken twice, so it cannot key the list.
+	type Page = { id: number; name: string; dataUrl: string };
+	let pageSeq = 0;
+	let scanOpen = $state(false);
+	let scanPages = $state<Page[]>([]);
+	let scanBusy = $state(false);
+	let scanError = $state('');
+
+	async function addPages(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const files = [...(input.files ?? [])];
+		input.value = '';
+		scanError = '';
+		for (const f of files) {
+			try {
+				if (f.type === 'application/pdf') throw new Error(t('v.invalid_file'));
+				const p = await prepare(f);
+				scanPages.push({ id: ++pageSeq, name: p.filename, dataUrl: p.file });
+			} catch (err) {
+				scanError = (err as Error).message;
+			}
+		}
+	}
+
+	function movePage(i: number, by: number) {
+		const j = i + by;
+		if (j < 0 || j >= scanPages.length) return;
+		[scanPages[i], scanPages[j]] = [scanPages[j], scanPages[i]];
+	}
+
+	/** One PDF of every page, in this order (the server assembles it); read like any upload. */
+	async function saveScan() {
+		if (!scanPages.length) return;
+		scanBusy = true;
+		scanError = '';
+		try {
+			let doc = await post<DocumentItem>(`/api/companies/${cid}/documents`, { filename: scanPages[0].name, pages: scanPages.map((p) => p.dataUrl) });
+			items = [doc, ...(items ?? [])];
+			const first = scanPages[0].dataUrl;
+			const count = scanPages.length;
+			scanPages = [];
+			scanOpen = false;
+			if (aiEnabled) {
+				doc = await post<DocumentItem>(`/api/companies/${cid}/documents/${doc.id}/parse`);
+				replace(doc);
+			} else {
+				replace(await readLocal(doc, dataUrlToBlob(first), count).catch(() => doc));
+			}
+		} catch (err) {
+			scanError = err instanceof ApiError ? errorText(err) : (err as Error).message;
+		} finally {
+			scanBusy = false;
 		}
 	}
 
@@ -263,6 +323,7 @@
 					<Icon name="camera" size={18} />{t('doc.photo')}
 					<input class="sr-only" type="file" accept="image/*" capture="environment" onchange={pick} />
 				</label>
+				<button type="button" class="btn" onclick={() => (scanOpen = true)}><Icon name="file" size={18} />{t('scan.pages')}</button>
 			</div>
 			<p class="small muted">{t('doc.hint')}</p>
 			{#if !aiEnabled}<p class="small muted">{t('doc.no_ai')} <a href="/c/{cid}/settings?tab=ai">{t('exp.ai_setup')}</a></p>{/if}
@@ -312,6 +373,7 @@
 								<span class="row badges">
 									<span class="badge {badge[d.status]}">{tc('doc.status', d.status)}</span>
 									{#if d.parsed}<span class="badge">{t('exp.confidence', { level: tc('conf', d.parsed.confidence) })}</span>{/if}
+									{#if d.pages}<span class="badge">{t('scan.count', { n: d.pages })}</span>{/if}
 								</span>
 							</span>
 							<Icon name="chevron" size={18} />
@@ -322,6 +384,39 @@
 		{/if}
 	</section>
 </div>
+
+<Modal bind:open={scanOpen} title={t('scan.title')}>
+	<div class="stack">
+		<p class="small muted">{t('scan.hint')}</p>
+		{#if scanPages.length}
+			<ol class="list pages">
+				{#each scanPages as p, i (p.id)}
+					<li class="row between page-row">
+						<span class="row">
+							<img class="page-thumb" src={p.dataUrl} alt={t('scan.page', { n: i + 1 })} />
+							<span class="strong">{t('scan.page', { n: i + 1 })}</span>
+						</span>
+						<span class="row tight">
+							<button type="button" class="btn sm ghost" onclick={() => movePage(i, -1)} disabled={i === 0} aria-label={t('scan.up')} title={t('scan.up')}>↑</button>
+							<button type="button" class="btn sm ghost" onclick={() => movePage(i, 1)} disabled={i === scanPages.length - 1} aria-label={t('scan.down')} title={t('scan.down')}>↓</button>
+							<button type="button" class="btn sm ghost" onclick={() => scanPages.splice(i, 1)} aria-label={t('scan.remove')} title={t('scan.remove')}><Icon name="trash" size={16} /></button>
+						</span>
+					</li>
+				{/each}
+			</ol>
+		{/if}
+		{#if scanError}<p class="err" role="alert">{scanError}</p>{/if}
+		<div class="row between wrap">
+			<label class="btn">
+				<Icon name="camera" size={18} />{t('scan.add')}
+				<input class="sr-only" type="file" accept="image/*" capture="environment" multiple onchange={addPages} />
+			</label>
+			<button type="button" class="btn primary" onclick={saveScan} disabled={scanBusy || !scanPages.length}>
+				{scanBusy ? t('common.loading') : scanPages.length ? `${t('scan.save')} · ${t('scan.count', { n: scanPages.length })}` : t('scan.save')}
+			</button>
+		</div>
+	</div>
+</Modal>
 
 <Modal bind:open title={t('doc.review')} wide onclose={() => (reviewing = null)}>
 	{#if reviewing}
@@ -482,5 +577,20 @@
 		border-radius: var(--radius);
 		background: var(--surface-2);
 		color: var(--muted);
+	}
+	.pages {
+		max-height: 50vh;
+		overflow-y: auto;
+	}
+	.page-row {
+		padding-block: 6px;
+		gap: var(--s1);
+	}
+	.page-thumb {
+		width: 48px;
+		height: 64px;
+		object-fit: cover;
+		border-radius: 6px;
+		border: 1px solid var(--border);
 	}
 </style>

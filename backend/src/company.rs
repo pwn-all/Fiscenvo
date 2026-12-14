@@ -110,6 +110,10 @@ pub struct CompanyCtx {
     /// The "close the books" date when the request started: `begin` refuses once it has moved later, so no write
     /// that passed a period-lock check before the books were closed commits into them.
     pub books_closed_until: Option<time::Date>,
+    /// How many VAT and Excise returns were marked filed when the request started (`companies.filed_seq`):
+    /// `begin` refuses once it has grown, so no write that passed a period-lock check before a return was filed
+    /// commits into its period.
+    pub filed_seq: i64,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -181,7 +185,7 @@ impl CompanyCtx {
     async fn open(st: &AppState, auth: Auth, id: Uuid) -> AppResult<Self> {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
-            "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, \
+            "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, c.filed_seq, \
                     CASE WHEN $3::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped \
              FROM memberships m JOIN companies c ON c.id = m.company_id \
              LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 \
@@ -209,8 +213,8 @@ impl CompanyCtx {
             return Err(AppError::not_found());
         }
         let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, row.get("access"))?);
-        let books_closed_until = row.get("books_closed_until");
-        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals, books_closed_until })
+        let (books_closed_until, filed_seq) = (row.get("books_closed_until"), row.get("filed_seq"));
+        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals, books_closed_until, filed_seq })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {
@@ -232,16 +236,16 @@ impl CompanyCtx {
         self.begin_locked(db, "FOR KEY SHARE").await
     }
 
-    /// `begin` holding the company row `FOR UPDATE`, for closing the books: two requests upgrading `begin`'s
-    /// shared lock would deadlock.
+    /// `begin` holding the company row `FOR UPDATE`, for closing the books and marking a VAT or Excise return
+    /// filed: two requests upgrading `begin`'s shared lock would deadlock.
     pub async fn begin_exclusive(&self, db: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
         self.begin_locked(db, "FOR UPDATE").await
     }
 
     async fn begin_locked(&self, db: &PgPool, lock: &'static str) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = db.begin().await?;
-        let (version, closed): (i32, Option<time::Date>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT key_version, books_closed_until FROM companies WHERE id = $1 {lock}"
+        let (version, filed, closed): (i32, i64, Option<time::Date>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT key_version, filed_seq, books_closed_until FROM companies WHERE id = $1 {lock}"
         )))
         .bind(self.id)
         .fetch_one(&mut *tx)
@@ -249,20 +253,39 @@ impl CompanyCtx {
         if version != self.key_version {
             return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
         }
-        // The period-lock checks of this request ran before the books were closed (`filings::ensure_unlocked_all`).
-        // shortcut: filing a VAT return is not serialised so; add a filed-periods counter here if that race matters.
+        // The period-lock checks of this request ran before the books were closed or a return was filed
+        // (`filings::ensure_unlocked_all`, `excise::ensure_open`); both take this row `FOR UPDATE`, so they wait for
+        // every write that holds it and every write after them sees the new value here (FTA checklist 2.22).
         if closed > self.books_closed_until {
             return Err(AppError::conflict("conflict", "The books were closed meanwhile; reload and retry"));
+        }
+        if filed != self.filed_seq {
+            return Err(AppError::conflict("period_locked", "A tax return was filed meanwhile; reload and retry"));
         }
         Ok(tx)
     }
 
-    pub async fn audit(&self, db: &PgPool, action: &str, mut details: serde_json::Value) {
-        // Actions taken through an API token or AI connector name it in the audit trail.
+    pub async fn audit(&self, db: &PgPool, action: &str, details: serde_json::Value) {
+        audit(db, Some(self.id), Some(self.auth.user_id), action, self.via(details), &self.auth.ip).await;
+    }
+
+    /// [`audit`] in the action's own transaction (`crate::audit_tx`): for issuing, approving, posting, reversing
+    /// and filing.
+    pub async fn audit_tx(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        action: &str,
+        details: serde_json::Value,
+    ) -> AppResult<()> {
+        crate::audit_tx(tx, Some(self.id), Some(self.auth.user_id), action, self.via(details), &self.auth.ip).await
+    }
+
+    /// Actions taken through an API token or AI connector name it in the audit trail.
+    fn via(&self, mut details: serde_json::Value) -> serde_json::Value {
         if let (Some(t), Some(d)) = (&self.auth.token, details.as_object_mut()) {
             d.insert("via_token".into(), serde_json::Value::String(t.name.clone()));
         }
-        audit(db, Some(self.id), Some(self.auth.user_id), action, details, &self.auth.ip).await;
+        details
     }
 
     pub async fn profile(&self, db: &PgPool) -> AppResult<CompanyProfile> {

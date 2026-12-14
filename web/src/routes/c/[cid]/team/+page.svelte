@@ -5,11 +5,10 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, isAdmin, isOwner, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime } from '#lib/format.ts';
+	import { date } from '#lib/format.ts';
 	import { isEmail } from '#lib/validators.ts';
-	import type { AuditEntry, Company, Invitation, Member, Role } from '#lib/types.ts';
-	import { paginate } from '#lib/paging.ts';
-	import Pager from '#lib/components/Pager.svelte';
+	import type { Company, Invitation, Member, Role } from '#lib/types.ts';
+	import AuditTrail from '#lib/components/AuditTrail.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import RecoveryKit from '#lib/components/RecoveryKit.svelte';
@@ -19,14 +18,6 @@
 	const cid = $derived(page.params.cid!);
 	let members = $state<Member[] | null>(null);
 	let invitations = $state<Invitation[]>([]);
-	let audit = $state<AuditEntry[] | null>(null);
-	const AUDIT_SIZE_KEY = 'audit_page_size';
-	let auditPage = $state(1);
-	let auditSize = $state([10, 25, 50].includes(Number(localStorage.getItem(AUDIT_SIZE_KEY))) ? Number(localStorage.getItem(AUDIT_SIZE_KEY)) : 10);
-	const auditSlice = $derived.by(() => {
-		const { start, end } = paginate(audit?.length ?? 0, auditPage, auditSize);
-		return (audit ?? []).slice(start, end);
-	});
 	let error = $state('');
 	let busy = $state(false);
 
@@ -43,7 +34,6 @@
 			const res = await get<{ members: Member[]; invitations: Invitation[] }>(`/api/companies/${cid}/members`);
 			members = res.members;
 			invitations = res.invitations;
-			if (isAdmin()) audit = await get<AuditEntry[]>(`/api/companies/${cid}/audit`);
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -168,7 +158,6 @@
 		}
 	}
 
-	const details = (d: unknown) => (d == null ? '' : typeof d === 'string' ? d : JSON.stringify(d));
 	const roleBadge: Record<Role, string> = { owner: 'accent', admin: 'info', accountant: '', viewer: '', cashier: '', employee: '' };
 </script>
 
@@ -262,32 +251,7 @@
 		{/if}
 
 		{#if isAdmin()}
-			<section class="card flush">
-				<div class="card-title pad"><h2>{t('team.audit')}</h2></div>
-				{#if !audit}
-					<div class="skeleton" style="height: 120px; margin: 16px"></div>
-				{:else if !audit.length}
-					<p class="empty">{t('team.audit_empty')}</p>
-				{:else}
-					<div class="table-wrap">
-						<table class="table">
-							<thead><tr><th>{t('audit.at')}</th><th>{t('audit.actor')}</th><th>{t('audit.action')}</th><th>{t('audit.ip')}</th></tr></thead>
-							<tbody>
-								{#each auditSlice as a (a.id)}
-									<tr>
-										<td class="nowrap">{dateTime(a.at)}</td>
-										<td>{a.actor}</td>
-										<td><code>{a.action}</code>{#if details(a.details)}<div class="small muted mono">{details(a.details)}</div>{/if}</td>
-										<td class="mono small" style="overflow-wrap: normal; white-space: nowrap">{a.ip}</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
-					</div>
-					<Pager total={audit.length} bind:page={auditPage} bind:size={auditSize} storageKey={AUDIT_SIZE_KEY} />
-					<p class="small muted pad">{t('team.audit_limit')}</p>
-				{/if}
-			</section>
+			<AuditTrail {cid} members={members ?? []} />
 		{/if}
 	</div>
 </div>

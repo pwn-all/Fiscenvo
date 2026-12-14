@@ -165,7 +165,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   requests with deadlines and reminders ([details](docs/FILES.md)).
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
-  approval freezes a snapshot; *Mark as filed* locks the period. Excel (XLSX), JSON and CSV exports.
+  approval freezes a snapshot; *Mark as filed* locks the period, serialised with every write into it. Excel (XLSX),
+  XML, JSON and CSV exports, sealed against changes.
+  - Boxes 2, 6 and 7 as EmaraTax shows them: tourist refunds for scheme retailers, customs' import figure beside
+    the imports recorded, and box 7 as a net amount and VAT proposed from the difference.
+  - Corrections of earlier returns routed as the law says: above AED 10,000, or with no tax difference (supplies
+    moved between emirates, zero-rated or exempt supplies misreported), approval is refused in favour of a voluntary
+    disclosure.
+  - **Reconciliation with the books**: the VAT accounts against boxes 12 and 13, split into entered figures and
+    timing; income booked by manual journals is flagged.
+  - Due dates skip weekends and the official UAE holidays, with announced dates corrected per company.
 - A **Corporate Tax computation** built on the ledger ([rules and sources](docs/CORPORATE-TAX.md)):
   - Accrual or cash basis per return. Prepayments are deducted over the period they cover (accrual) or when
     paid (cash, revenue up to AED 3M).
@@ -434,7 +443,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   TLS required and the password encrypted with the company key.
 - **Passkeys** (Face ID, Touch ID, security keys) that also unlock your encryption keys through the WebAuthn
   PRF extension, plus email verification ([details](docs/PASSKEYS.md)).
-- An audit log of every sensitive action, and a **History** on every accounting record and tax setting:
+- An **audit trail** of every sensitive action, filtered by dates, member, action and record, paged and exported as a
+  sealed file, with the **amendments of a period** across records; posting actions write their entry in the same
+  transaction. A purchase keeps **every version of its file** with its SHA-256, and multi-page paper documents are
+  photographed page by page into one ordered PDF. A **History** on every accounting record and tax setting:
   who changed what and when, with the values before and after, encrypted like the record. A filed VAT
   period is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
   corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).

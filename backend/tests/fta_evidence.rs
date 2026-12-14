@@ -1002,9 +1002,9 @@ async fn fta_evidence_pack() {
     );
     pack.json(
         "audit-log.json",
-        &owner.ok("GET", &format!("{base}/audit"), None).await,
+        &owner.ok("GET", &format!("{base}/audit/export?format=json"), None).await,
         "A2 Principles (audit trail)",
-        "The company's audit log after all of the above (the 100 most recent entries): action, person, IP address, time",
+        "The company's whole audit trail after all of the above, as Team → Audit trail → Export JSON writes it (sealed): action, person, IP address, time",
     );
     let health = viewer.ok("GET", "/api/health", None).await;
     pack.json(

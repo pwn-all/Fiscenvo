@@ -219,6 +219,12 @@ const CORE_ROTATED: &[Rotated] = &[
         update: "UPDATE expenses SET attachment_enc = $2 WHERE id = $1",
     },
     Rotated {
+        column: "expense_files.file_enc",
+        aad: "expense-files",
+        select: "SELECT id, file_enc AS data FROM expense_files WHERE company_id = $1 AND file_enc IS NOT NULL",
+        update: "UPDATE expense_files SET file_enc = $2 WHERE id = $1",
+    },
+    Rotated {
         column: "chats.data",
         aad: "chats",
         select: "SELECT id, data FROM chats WHERE company_id = $1",

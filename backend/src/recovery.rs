@@ -1065,6 +1065,8 @@ mod tests {
             ct_year_end_month: 12,
             reminders: false,
             ct_first: None,
+            tourist_refunds: false,
+            holidays: Default::default(),
         }
     }
 

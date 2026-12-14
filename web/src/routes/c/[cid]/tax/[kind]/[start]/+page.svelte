@@ -12,14 +12,19 @@
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
 	import VatRecoveryCard from '#lib/components/VatRecoveryCard.svelte';
 	import VatCorrections from '#lib/components/VatCorrections.svelte';
+	import VatBoxEntries from '#lib/components/VatBoxEntries.svelte';
+	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
 	import {
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
 		VAT_ADJUSTABLE_BOXES,
 		type AiSettings,
+		type BoxFigure,
 		type CtInputs,
 		type Filing,
 		type FilingProvider,
+		type ImportAdjustment,
+		type TaxSettings,
 		type VatBox,
 		type VatBoxId,
 		type VatCorrection
@@ -47,13 +52,20 @@
 	let sbr = $state(false);
 	let ctIn = $state<CtInputs>({ basis: 'accrual', cash_basis_approved: false, loss_continuity: true, turnover: '' });
 	let refund = $state(false);
+	// Boxes 2 and 6 as EmaraTax prefills them, and box 7 (sent only once edited: older returns keep a VAT-only box 7).
+	const blank = () => ({ amount: '', vat: '' });
+	let pre2 = $state<BoxFigure>(blank());
+	let pre6 = $state<BoxFigure>(blank());
+	let box7 = $state<ImportAdjustment>({ amount: '', vat: '', reference: '', note: '' });
+	let box7Dirty = $state(false);
+	let tourist = $state(false);
 	let aiEnabled = $state(false);
 	let provider = $state<FilingProvider['provider']>('manual');
 
 	let confirming = $state<string | null>(null);
 	let confirmNote = $state('');
 	let filedOpen = $state(false);
-	let filed = $state({ reference: '', filed_at: today(), paid_at: '' });
+	let filed = $state({ reference: '', filed_at: today(), paid_at: '', accept_changes: false });
 	let filedErrors = $state<Record<string, string>>({});
 
 	function apply(next: Filing) {
@@ -63,10 +75,18 @@
 		// manual part only: the partial exemption and capital assets adjustments are added by the server.
 		const washUp = next.vat?.recovery?.adjustment;
 		for (const b of next.vat?.boxes ?? []) {
-			const v = b.box === '7' ? b.vat : b.box === '9' && washUp ? '0.00' : b.adjustment;
+			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']
+			const v = b.box === '9' && washUp ? '0.00' : b.adjustment;
 			if (VAT_ADJUSTABLE_BOXES.includes(b.box) && v !== null) a[b.box] ??= v;
 		}
 		adj = a;
+		pre2 = { ...blank(), ...next.prefilled?.['2'] };
+		pre6 = { ...blank(), ...next.prefilled?.['6'] };
+		const legacy7 = next.adjustments?.['7'];
+		box7 = next.box7
+			? { ...next.box7, reference: next.box7.reference ?? '' }
+			: { amount: legacy7 ? '0' : '', vat: legacy7 ?? '', reference: '', note: '' };
+		box7Dirty = false;
 		corrections = (next.corrections ?? []).map((c) => ({ ...c }));
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
@@ -93,6 +113,7 @@
 			// Optional context: hide AI / integrator actions when these can't be read.
 			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 			get<FilingProvider>(`/api/companies/${cid}/filing-provider`).then((s) => (provider = s.provider), () => {});
+			get<TaxSettings>(`/api/companies/${cid}/tax-settings`).then((s) => (tourist = !!s.tourist_refund_scheme), () => {});
 		});
 	});
 
@@ -146,7 +167,15 @@
 			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
 		}
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
-		if (kind === 'vat') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0' }));
+		if (kind === 'vat') {
+			body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
+			const fig = (x: BoxFigure) => (x.amount.trim() || x.vat.trim() ? { amount: x.amount.trim() || '0', vat: x.vat.trim() || '0' } : null);
+			body.prefilled = Object.fromEntries(Object.entries({ '2': fig(pre2), '6': fig(pre6) }).filter(([, v]) => v));
+			if (box7Dirty) {
+				delete adjustments['7'];
+				body.box7 = { amount: box7.amount.trim() || '0', vat: box7.vat.trim() || '0', reference: box7.reference?.trim() || undefined, note: box7.note.trim() };
+			}
+		}
 		busy = 'save';
 		corrErrors = {};
 		try {
@@ -154,7 +183,7 @@
 			toast(t('common.saved'));
 		} catch (e) {
 			const fields = fieldErrors(e);
-			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => k.startsWith('corrections')));
+			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7)/.test(k)));
 			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
 			toastError(e);
 		} finally {
@@ -190,7 +219,8 @@
 				post<Filing>(`${base}/mark-filed`, {
 					reference: filed.reference.trim(),
 					filed_at: filed.filed_at,
-					paid_at: filed.paid_at || undefined
+					paid_at: filed.paid_at || undefined,
+					accept_changes: f?.changed_since_approval && filed.accept_changes ? true : undefined
 				}),
 			t('fw.filed_toast')
 		);
@@ -207,13 +237,15 @@
 
 	// Check references point at expenses or invoices depending on the check.
 	const refHref = (code: string, id: string) =>
-		code.startsWith('expense_') || code === 'blocked_input_claimed'
+		code.startsWith('expense_') || code === 'blocked_input_claimed' || code === 'box6_differs_from_customs'
 			? `/c/${cid}/expenses?open=${id}`
 			: code === 'bank_income'
 				? `/c/${cid}/bank`
-				: code === 'correction_needs_voluntary_disclosure'
+				: code.startsWith('correction_')
 					? `/c/${cid}/tax/vat/${id}`
-					: `/c/${cid}/invoices/${id}`;
+					: code === 'income_outside_documents'
+						? `/c/${cid}/accounting?tab=journal`
+						: `/c/${cid}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -301,16 +333,10 @@
 											<td>
 												<span class="boxno">{id}</span>
 												{tc('box', id)}
-												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('fw.fta_prefilled')}</span>{/if}
+												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('vbx.prefilled_hint')}</span>{/if}
 											</td>
 											<td class="num">{show(b?.amount)}</td>
-											<td class="num">
-												{#if id === '7' && editable}
-													{@render adjInput(id, t('fw.col_vat'))}
-												{:else}
-													{show(b?.vat)}
-												{/if}
-											</td>
+											<td class="num">{show(b?.vat)}</td>
 											<td class="num">
 												{#if !b || b.adjustment === null}
 													—
@@ -345,6 +371,12 @@
 				</section>
 			{/if}
 
+			{#if f.vat && (editable || Object.keys(f.prefilled ?? {}).length || f.box7 || Number(boxes.get('7')?.vat))}
+				<VatBoxEntries {f} {tourist} {editable} bind:pre2 bind:pre6 bind:box7 errors={corrErrors} onbox7={() => (box7Dirty = true)} />
+			{/if}
+
+			{#if f.vat_accounts}<VatAccountsCard accounts={f.vat_accounts} />{/if}
+
 			{#if f.vat?.recovery}<VatRecoveryCard r={f.vat.recovery} />{/if}
 
 			{#if kind === 'vat' && (editable || corrections.length)}
@@ -375,7 +407,7 @@
 					<ul class="list">
 						{#each f.checks as c (c.code)}
 							<li class="stack tight check-row">
-								<span class="row"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
+								<span class="row check-line"><span class="badge {sevTone[c.severity]}">{tc('sev', c.severity)}</span><span class="grow">{tc('chk', c.code)}</span>{#if !c.code.startsWith('ct_')}<span class="strong">{c.count}</span>{/if}</span>
 								{#if c.refs.length && !c.code.startsWith('ct_')}
 									<span class="row refs">
 										{#each c.refs.slice(0, 10) as id, i (id)}<a class="small" href={refHref(c.code, id)}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
@@ -514,6 +546,12 @@
 			<Field id="filed-at" label={t('fw.filed_at')} type="date" bind:value={filed.filed_at} error={filedErrors.filed_at} />
 			<Field id="paid-at" label={t('fw.paid_at')} type="date" bind:value={filed.paid_at} optional error={filedErrors.paid_at} />
 		</div>
+		{#if f?.changed_since_approval}
+			<div class="alert warn stack tight" role="alert">
+				<span>{t('fw.accept_changes_hint')}</span>
+				<label class="check"><input type="checkbox" bind:checked={filed.accept_changes} /><span>{t('fw.accept_changes')}</span></label>
+			</div>
+		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (filedOpen = false)}>{t('common.cancel')}</button>
 			<button type="submit" class="btn primary" disabled={!!busy}>{t('fw.mark_filed')}</button>
@@ -611,6 +649,14 @@
 	.check-row {
 		padding-block: 10px;
 		gap: var(--s1);
+	}
+	/* A long check keeps its badge and count beside it on every width. */
+	.check-line {
+		flex-wrap: nowrap;
+		align-items: flex-start;
+	}
+	.check-line .grow {
+		min-width: 0;
 	}
 	.refs {
 		gap: var(--s1) var(--s2);

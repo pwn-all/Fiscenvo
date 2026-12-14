@@ -4,7 +4,7 @@
 //! their public key. Revoking a member deletes their sealed copy and rotates the company key, so
 //! even a copy kept from an old backup stops matching current data.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::delete, routing::get, routing::post};
@@ -43,6 +43,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/rotate-key", post(rotate_key))
         .route("/api/companies/{cid}/recovery-key", post(new_recovery_key))
         .route("/api/companies/{cid}/audit", get(audit_log))
+        .route("/api/companies/{cid}/audit/export", get(audit_export))
+        .route("/api/companies/{cid}/audit/amendments", get(crate::revisions::amendments))
 }
 
 /// Unauthenticated: lets an invitee see what they are joining before signing up.
@@ -580,28 +582,157 @@ async fn new_recovery_key(
     Ok(Json(json!({ "recovery_key": crypto::format_recovery_key(&raw) })))
 }
 
-async fn audit_log(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<serde_json::Value>>> {
-    ctx.require(Role::Admin)?;
+/// Filters of the audit trail and of the amendments (`revisions::amendments`): dates in UAE time, both included.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct AuditQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub user_id: Option<String>,
+    /// An action (`invoice.issued`), or every action of a kind of record when it ends with a dot (`invoice.`).
+    pub action: Option<String>,
+    /// Entries naming this record id.
+    pub record: Option<String>,
+    /// Amendments of one kind of record (`revisions::KINDS`).
+    pub kind: Option<String>,
+    /// Keyset paging: entries older than this one (the last `id` of the page before).
+    pub before: Option<String>,
+    pub limit: Option<i64>,
+    pub format: Option<String>,
+}
+
+/// [`AuditQuery`] checked: the instants `[from, to)` and the ids.
+pub(crate) struct AuditFilter {
+    /// The dates as given.
+    pub days: (Option<time::Date>, Option<time::Date>),
+    pub from: Option<OffsetDateTime>,
+    pub to: Option<OffsetDateTime>,
+    pub user: Option<Uuid>,
+    pub action: Option<String>,
+    pub record: Option<Uuid>,
+    pub limit: i64,
+}
+
+impl AuditQuery {
+    pub(crate) fn filter(&self) -> AppResult<AuditFilter> {
+        let mut e = Errors::default();
+        let day = |field: &str, raw: &Option<String>, e: &mut Errors| {
+            let raw = raw.as_deref().map(str::trim).filter(|x| !x.is_empty())?;
+            let d = crate::validate::parse_date(raw);
+            if d.is_none() {
+                e.add(field, "invalid_date");
+            }
+            d
+        };
+        let id = |field: &str, raw: &Option<String>, e: &mut Errors| {
+            let raw = raw.as_deref().map(str::trim).filter(|x| !x.is_empty())?;
+            let id = raw.parse::<Uuid>().ok();
+            if id.is_none() {
+                e.add(field, "invalid");
+            }
+            id
+        };
+        let uae = time::macros::offset!(+4);
+        let days = (day("from", &self.from, &mut e), day("to", &self.to, &mut e));
+        let from = days.0.map(|d| d.midnight().assume_offset(uae));
+        let to = days.1.and_then(|d| d.next_day()).map(|d| d.midnight().assume_offset(uae));
+        if from.zip(to).is_some_and(|(f, t)| t <= f) {
+            e.add("to", "out_of_range");
+        }
+        let (user, record) = (id("user_id", &self.user_id, &mut e), id("record", &self.record, &mut e));
+        let action = self.action.as_deref().map(str::trim).filter(|x| !x.is_empty());
+        if action.is_some_and(|a| a.len() > 80 || !a.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_')) {
+            e.add("action", "invalid");
+        }
+        let limit = self.limit.unwrap_or(100);
+        if !(1..=500).contains(&limit) {
+            e.add("limit", "out_of_range");
+        }
+        e.finish()?;
+        Ok(AuditFilter { days, from, to, user, action: action.map(str::to_string), record, limit })
+    }
+}
+
+/// The entries of the audit trail `q` selects, newest first, `limit` of them from `before` (an id) on.
+async fn audit_rows(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    f: &AuditFilter,
+    before: Option<i64>,
+    limit: i64,
+) -> AppResult<Vec<serde_json::Value>> {
     let rows = sqlx::query(
         "SELECT a.id, a.created_at, a.action, a.ip, a.details::text AS details, u.name, u.email FROM audit_log a \
-         LEFT JOIN users u ON u.id = a.user_id WHERE a.company_id = $1 ORDER BY a.id DESC LIMIT 100",
+         LEFT JOIN users u ON u.id = a.user_id WHERE a.company_id = $1 \
+         AND ($2::timestamptz IS NULL OR a.created_at >= $2) AND ($3::timestamptz IS NULL OR a.created_at < $3) \
+         AND ($4::uuid IS NULL OR a.user_id = $4) \
+         AND ($5::text IS NULL OR a.action = $5 OR (right($5, 1) = '.' AND starts_with(a.action, $5))) \
+         AND ($6::text IS NULL OR strpos(a.details::text, $6) > 0) AND ($7::bigint IS NULL OR a.id < $7) \
+         ORDER BY a.id DESC LIMIT $8",
     )
     .bind(ctx.id)
+    .bind(f.from)
+    .bind(f.to)
+    .bind(f.user)
+    .bind(&f.action)
+    .bind(f.record.map(|r| r.to_string()))
+    .bind(before)
+    .bind(limit)
     .fetch_all(&st.db)
     .await?;
-    Ok(Json(
-        rows.iter()
-            .map(|r| {
-                let details: String = r.get("details");
-                json!({
-                    "id": r.get::<i64, _>("id"),
-                    "at": rfc3339(r.get("created_at")),
-                    "actor": r.get::<Option<String>, _>("name").map(|n| format!("{n} <{}>", r.get::<String, _>("email"))),
-                    "action": r.get::<String, _>("action"),
-                    "ip": r.get::<Option<String>, _>("ip"),
-                    "details": serde_json::from_str::<serde_json::Value>(&details).unwrap_or_default(),
-                })
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let details: String = r.get("details");
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "at": rfc3339(r.get("created_at")),
+                "actor": r.get::<Option<String>, _>("name").map(|n| format!("{n} <{}>", r.get::<String, _>("email"))),
+                "action": r.get::<String, _>("action"),
+                "ip": r.get::<Option<String>, _>("ip"),
+                "details": serde_json::from_str::<serde_json::Value>(&details).unwrap_or_default(),
             })
-            .collect(),
-    ))
+        })
+        .collect())
+}
+
+/// The audit trail, newest first: `limit` entries (100 by default, at most 500) older than `before`, filtered by
+/// dates, member, action and record (FTA Requirements Document 3.2.3; checklist 2.24). Admins only.
+async fn audit_log(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AuditQuery>,
+) -> AppResult<Json<Vec<serde_json::Value>>> {
+    ctx.require(Role::Admin)?;
+    let f = q.filter()?;
+    let before = q.before.as_deref().map(|b| b.parse::<i64>().map_err(|_| AppError::field("before", "invalid")));
+    Ok(Json(audit_rows(&st, &ctx, &f, before.transpose()?, f.limit).await?))
+}
+
+/// The file name of an export of `what` and its dates as text.
+pub(crate) fn export_name(what: &str, f: &AuditFilter) -> (String, (Option<String>, Option<String>)) {
+    let (from, to) = (f.days.0.map(|d| d.to_string()), f.days.1.map(|d| d.to_string()));
+    (format!("{what}-{}-{}", from.as_deref().unwrap_or("start"), to.as_deref().unwrap_or("now")), (from, to))
+}
+
+/// The most entries one export holds: narrow the dates beyond it.
+pub(crate) const EXPORT_MAX: i64 = 100_000;
+
+/// The audit trail of `[from, to]` as a file sealed like the return files (CSV or JSON, oldest first): an auditor's
+/// copy that "Check a return file" tells apart from an edited one. Admins only.
+async fn audit_export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<AuditQuery>) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let f = q.filter()?;
+    let mut rows = audit_rows(&st, &ctx, &f, None, EXPORT_MAX + 1).await?;
+    if rows.len() as i64 > EXPORT_MAX {
+        return Err(AppError::conflict("too_many", "More than 100,000 entries: export a shorter period"));
+    }
+    rows.reverse();
+    let format = q.format.as_deref().unwrap_or("csv");
+    let (name, dates) = export_name("audit-log", &f);
+    let columns = ["id", "at", "actor", "action", "ip", "details"];
+    let dates = (dates.0.as_deref(), dates.1.as_deref());
+    let file = crate::return_file::sealed_list(&st, &ctx, (format, &name, "audit_log"), dates, &columns, rows).await?;
+    ctx.audit(&st.db, "audit.exported", json!({ "format": format })).await;
+    Ok(file)
 }

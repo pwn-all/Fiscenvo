@@ -562,7 +562,11 @@ export type TaxSettings = {
 	reminders: boolean;
 	ct_first_period_start?: string | null;
 	ct_first_period_end?: string | null;
+	/** In the Tax Refunds for Tourists Scheme: box 2 of the VAT return takes the refunds. */
+	tourist_refund_scheme?: boolean;
 };
+/** An official holiday of the Federal Government as this company's deadlines see it (`/tax-settings/holidays`). */
+export type PublicHoliday = { day: string; name: string; holiday: boolean; own: boolean; confirmed: boolean; source: string };
 export type FilingProvider = { provider: 'manual' | 'http'; endpoint_url?: string; has_api_key: boolean };
 /** Input tax apportionment settings (`/tax-settings/recovery`). */
 export type VatRecoverySettings = {
@@ -647,7 +651,12 @@ export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null;
 export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
-export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string };
+export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string; found_on?: string };
+export type BoxFigure = { amount: string; vat: string };
+/** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
+export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };
+/** One side of the reconciliation of a VAT return with the books' VAT accounts. */
+export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
 	kind: FilingKind;
@@ -660,6 +669,11 @@ export type Filing = {
 	adjustments: Record<string, string>;
 	/** VAT: corrections of earlier returns reported in this one. */
 	corrections?: VatCorrection[];
+	/** VAT: boxes 2 and 6 as EmaraTax prefills them. */
+	prefilled?: Record<string, BoxFigure>;
+	box7?: ImportAdjustment | null;
+	/** VAT: the books' VAT accounts against boxes 12 and 13. */
+	vat_accounts?: { output: VatAccountsSide; input: VatAccountsSide; ok: boolean; basis: 'accrual' | 'cash' } | null;
 	notes?: string;
 	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
 	approved?: { by: string; at: string };
@@ -676,6 +690,10 @@ export type Filing = {
 		refund_requested?: boolean; // box 15, only meaningful when payable < 0
 		/** Partial exemption: only for a company that apportions input tax. */
 		recovery?: VatRecovery;
+		/** Box 6 shows customs' figure: the imports recorded here, and box 7 proposed as the difference. */
+		recorded_6?: BoxFigure;
+		box7_proposed?: BoxFigure;
+		import_adjustment?: { reference?: string | null; note: string };
 	};
 	ct?: CtFigures;
 	excise?: ExciseFigures;
@@ -792,6 +810,32 @@ export type DocumentItem = {
 	parsed?: { suggestion: Partial<ExpenseInput>; confidence: 'high' | 'medium' | 'low'; notes?: string; at: string };
 	error?: string;
 	expense_id?: string;
+	/** Photographed page by page: how many pages its PDF holds. */
+	pages?: number | null;
+};
+
+/** A version of a purchase's file (`/expenses/:id/attachments`). */
+export type AttachmentVersion = {
+	version: number;
+	sha256: string;
+	type: string;
+	size: number;
+	pages: number | null;
+	added_by: string | null;
+	added_at: string;
+	removed_by: string | null;
+	removed_at: string | null;
+	current: boolean;
+};
+/** An amendment of a record in a period (`/audit/amendments`). */
+export type Amendment = {
+	id: string;
+	at: string;
+	kind: string;
+	record_id: string;
+	user: string | null;
+	via: string | null;
+	changes: { field: string; old: unknown; new: unknown }[];
 };
 
 export type ImportResult = {

@@ -286,8 +286,9 @@ While it is on:
   capitalisation. An edit of any of these, and deleting it, answers `409 adjusting_entries_only`.
 - **Still editable** (they post nothing): notes, project, custom fields (none of them posts), the Corporate
   Tax tags (`deductibility`, `private_percent`, `connected_person`: see
-  [below](#corporate-tax-tags-on-expenses)), the attached file and the supplier profile it is paid to. Such
-  an edit never sends the purchase back for approval.
+  [below](#corporate-tax-tags-on-expenses)), the attached file (a new version only: the file it had is kept, and
+  removing it answers `409 adjusting_entries_only`, [FILES.md](FILES.md#purchase-files)) and the supplier profile
+  it is paid to. Such an edit never sends the purchase back for approval.
 - **The payment is not a correction.** The paid date and payment method record the settlement of the bill,
   not the purchase: they can still be set or changed in the form, by a bank match (and its undo), by a
   supplier payment batch and by an expense claim's reimbursement, each with history. They move only the
