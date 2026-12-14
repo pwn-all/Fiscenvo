@@ -345,8 +345,10 @@ async fn put_tax_group(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let mut g = load_group(&st, &auth, id).await?;
-    let loaded = members(&st, &auth, &g.companies).await?;
-    if let Some(parent) = loaded.iter().find(|m| m.id == tg.parent) {
+    // Without the Owner role in every member nothing is prefilled: `validate` names those members (`owner_required`).
+    if let Ok(loaded) = members(&st, &auth, &g.companies).await
+        && let Some(parent) = loaded.iter().find(|m| m.id == tg.parent)
+    {
         let pname = parent.ctx.profile(&st.db).await?.legal_name;
         for m in &loaded {
             if m.id == tg.parent || tg.ownership.contains_key(&m.id) {

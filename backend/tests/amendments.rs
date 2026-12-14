@@ -1164,7 +1164,8 @@ async fn reversal_dates_and_overlay_race() {
                          "capitalize": true, "useful_life_months": 12 });
     let laptop_id = ceo.ok("POST", &format!("{base}/expenses"), Some(laptop)).await["id"].as_str().unwrap().to_string();
 
-    // The overlay of the laptop, saved while its purchase is being reversed, waits for the reversal and is refused.
+    // The overlay of the laptop, saved while its purchase is being reversed, waits for the reversal (the purchase's row
+    // lock, taken before anything is read) and finds the purchase gone from the register, as any reversed one is.
     let mut tx = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM expenses WHERE id = $1::uuid FOR UPDATE")
         .bind(&laptop_id)
@@ -1173,7 +1174,7 @@ async fn reversal_dates_and_overlay_race() {
         .unwrap();
     let (mut a, mut b) = (ceo.clone(), ceo.clone());
     let reverse_lock = "SELECT data, updated_at FROM expenses WHERE id = $1";
-    let overlay_lock = "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 FOR UPDATE";
+    let overlay_lock = "SELECT id FROM expenses WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE";
     let overlay = json!({ "name": "", "acquired": bought.to_string(), "cost": "0", "residual": "0", "useful_life_months": 12,
                           "notes": "Serial 42" });
     let (db_ref, reverse_url) = (&db, format!("{base}/expenses/{laptop_id}/reverse"));
@@ -1190,7 +1191,7 @@ async fn reversal_dates_and_overlay_race() {
         }
     );
     assert_eq!(reversed.0, StatusCode::CREATED, "{}", reversed.1);
-    assert_eq!((saved.0, saved.1["error"].as_str()), (StatusCode::CONFLICT, Some("already_reversed")));
+    assert_eq!((saved.0, saved.1["error"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
 
     // Next month's return is filed early: reversing the van would take next month's depreciation out of it.
     let filing = format!("{base}/filings/vat/{next}");

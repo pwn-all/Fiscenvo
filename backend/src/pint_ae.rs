@@ -1157,6 +1157,18 @@ pub mod tests {
     /// Sample documents used by the unit tests and by `tests/pint_ae_samples.rs`
     /// (which writes them to disk for Schematron/XSD validation).
     pub fn samples() -> Vec<(&'static str, String)> {
+        // Built on a stack of their own: unoptimised, `build_samples` gives each of its dozens of documents and their
+        // temporaries a stack slot (over 1.3 MB) and the iterator below copies the array once per adapter, more than
+        // a test thread's 2 MiB. Test code only: no request builds more than a few documents at once.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(build_samples)
+            .unwrap()
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    fn build_samples() -> Vec<(&'static str, String)> {
         let base = |kind: &str, currency: &str, lines: Vec<Line>| InvoiceDoc {
             input: InvoiceInput {
                 kind: kind.into(),
