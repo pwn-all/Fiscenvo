@@ -484,6 +484,7 @@ async fn export(
         entries: writer.entries.clone(),
         excluded: tables::excluded(),
         kdf: archive::new_kdf(st.cfg.kdf),
+        integrity: crate::chain::heads(&st.db, ctx.id).await?,
     };
     let entries = manifest.entries.len();
     let paths = blocking(move || -> AppResult<Vec<PathBuf>> {

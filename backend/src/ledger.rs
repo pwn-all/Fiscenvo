@@ -2158,20 +2158,23 @@ pub(crate) async fn insert_journal_in(
     let amount: Decimal = data.lines.iter().map(|l| l.debit).sum();
     let pending = crate::approvals::needed(st, ctx, "journal", amount).await?;
     let id = Uuid::now_v7();
+    // A journal is posted once and never changed: its content goes into the posting chain (B159).
+    let sealed = crate::chain::seal(&mut *tx, ctx, "journals", id, data).await?;
     sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "journals", id, data))
+        .bind(sealed)
         .execute(&mut *tx)
         .await?;
     ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": id, "date": data.date })).await?;
     if let Some(r) = reversal {
         let rid = Uuid::now_v7();
         let r = JournalData { reverses: Some(id), auto_reversal: true, ..r.clone() };
+        let sealed = crate::chain::seal(&mut *tx, ctx, "journals", rid, &r).await?;
         sqlx::query("INSERT INTO journals (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(rid)
             .bind(ctx.id)
-            .bind(seal_doc(&ctx.dek, "journals", rid, &r))
+            .bind(sealed)
             .execute(&mut *tx)
             .await?;
         ctx.audit_tx(tx, "ledger.journal_created", json!({ "journal_id": rid, "date": r.date })).await?;

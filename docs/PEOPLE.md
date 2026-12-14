@@ -94,7 +94,9 @@ Each document has:
 - an issue date and an expiry date;
 - an optional note, for example the issuing country or emirate;
 - an optional sealed file: PDF, PNG, JPEG or WebP, up to 5 MB, recognised by its content. A PDF with active
-  content is refused as on the careers form (`file: active_content`): HR opens these files in the browser.
+  content is refused as on the careers form (`file: active_content`): HR opens these files in the browser. When the
+  operator set up a malware scanner (`CLAMD_URL`), a flagged file is refused too (`file: malware`) and nothing of it
+  is stored.
 
 The kinds are passport, residence visa, Emirates ID, work permit / labour card, health insurance, unemployment
 insurance (ILOE), driving licence and other. When a document becomes current, it replaces the current one of the same
@@ -253,7 +255,10 @@ key, so applications already sent stay readable.
     (`cv: active_content`), also when the name is written with `#` escapes or sits in a compressed object
     stream; so is an encrypted PDF, or one whose object streams cannot be read, since it cannot be checked.
   - **Download only.** The app never shows a CV inline; it downloads it as an attachment, under the app's
-    strict Content-Security-Policy and `nosniff`. There is no antivirus scanning (see Limitations).
+    strict Content-Security-Policy and `nosniff`. When the operator set up a malware scanner (`CLAMD_URL`,
+    [SECURITY-MODEL.md](SECURITY-MODEL.md#other-controls)), every CV is scanned before it is stored: a flagged one is
+    refused (`cv: malware`, the applicant sees why) and nothing of it is stored; a scanner that does not answer
+    refuses the application (`503 scanner_unavailable`) unless the operator chose otherwise.
 - **Spam.**
   - Five tries an hour per address and 200 stored applications a day per page (the honeypot and refused
     forms do not count against the page); over either answers `429`.
@@ -393,9 +398,9 @@ Public routes, without a session:
 
 ## Limitations
 
-- **No antivirus scanning.** CVs and documents are checked by type, size and (PDF) active-content names. A
-  PDF that hides those names in compressed object streams or `#` escapes is not caught. Files are only ever
-  downloaded, never shown inline from an applicant. Add a scanner when the hosting provides one.
+- **Malware scanning only with the operator's scanner.** CVs and documents are always checked by type, size and
+  (PDF) active-content names, and a malware scanner checks them only when the operator set one up (`CLAMD_URL`, a
+  ClamAV daemon). Files are only ever downloaded, never shown inline from an applicant.
 - **No calendar invitation.** Interview emails carry the date and time as text; there is no `.ics` file.
 - **Email reminders give a count only.** The bell and the report show which documents.
 - **Unverified instruments.** The Abu Dhabi health insurance article and the 2025 northern emirates

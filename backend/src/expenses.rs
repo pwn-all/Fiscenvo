@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::ai::{self, Part, nullable};
 use crate::calc::round2;
-use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::company::{CompanyCtx, Role, open_doc};
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, crypto, filings, purchasing, rfc3339};
@@ -1750,6 +1750,8 @@ pub(crate) async fn insert_row(
     (data.payments, data.bad_debt_notice, data.voucher) = (Some(Vec::new()), None, None);
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
+    // Every version of a purchase goes into the posting chain (B159).
+    let sealed = crate::chain::seal(&mut *conn, ctx, "expenses", id, &data).await?;
     let r = sqlx::query(
         "INSERT INTO expenses (id, company_id, date, data, attachment_enc, attachment_type, approval, submitted_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at, updated_at",
@@ -1757,7 +1759,7 @@ pub(crate) async fn insert_row(
     .bind(id)
     .bind(ctx.id)
     .bind(date)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(sealed)
     .bind(file.map(|(b, _)| crypto::encrypt(&ctx.dek, format!("expenses-file:{id}").as_bytes(), b)))
     .bind(file.map(|(_, m)| m.to_string()))
     .bind(&approval)
@@ -1946,6 +1948,7 @@ pub async fn update(
     let next = StoredExpense { data: data.clone(), approval: None, ..e.clone() };
     crate::assembly::ensure_cost_kept(&st, &ctx, &mut tx, &next).await?;
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, \
          submitted_by = CASE WHEN $6 THEN $7 ELSE submitted_by END, \
@@ -1955,7 +1958,7 @@ pub async fn update(
     .bind(id)
     .bind(ctx.id)
     .bind(date)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(sealed)
     .bind(&approval)
     .bind(resubmit)
     .bind(ctx.auth.user_id)
@@ -2037,6 +2040,7 @@ async fn confirm(
         ensure_not_recorded(&mut tx, &ctx, &data, Some(id)).await?;
     }
     crate::revisions::track(&mut tx, &ctx, "expenses", id, &data).await?;
+    let sealed = crate::chain::seal(&mut tx, &ctx, "expenses", id, &data).await?;
     let updated: Option<time::OffsetDateTime> = sqlx::query_scalar(
         "UPDATE expenses SET date = $3, data = $4, approval = $5, submitted_by = $6, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
@@ -2046,7 +2050,7 @@ async fn confirm(
     .bind(id)
     .bind(ctx.id)
     .bind(date)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(sealed)
     .bind(&approval)
     .bind(ctx.auth.user_id)
     .bind(version)
@@ -2184,13 +2188,14 @@ pub(crate) async fn set_paid_tx(
         data.plan_as_bill(crate::invoices::today());
     }
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &data).await?;
+    let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(sealed)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -2292,13 +2297,14 @@ pub(crate) async fn change_settlement(
     }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &after.data).await?;
+    let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &after.data).await?;
     after.updated_at = sqlx::query_scalar(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &after.data))
+    .bind(sealed)
     .fetch_one(&mut *tx)
     .await?;
     Ok((before, after))
@@ -2699,13 +2705,14 @@ pub(crate) async fn amend(
     }
     change(&mut data);
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
+    let sealed = crate::chain::seal(&mut tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "expenses", id, &data))
+    .bind(sealed)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2939,6 +2946,7 @@ pub(crate) async fn reverse_tx(
     let mut reversed = e.clone();
     reversed.data.reversal = Some(crate::ledger::Reversal::now(ctx, replaced_by));
     crate::revisions::track(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;
+    let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", e.id, &reversed.data).await?;
     reversed.updated_at = sqlx::query_scalar(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $4 AND deleted_at IS NULL AND approval IS NULL \
@@ -2946,7 +2954,7 @@ pub(crate) async fn reverse_tx(
     )
     .bind(e.id)
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "expenses", e.id, &reversed.data))
+    .bind(sealed)
     .bind(version)
     .fetch_optional(&mut *tx)
     .await?

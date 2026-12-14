@@ -643,6 +643,14 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     assert_eq!(cursor().await, 0);
     ceo.ok("PUT", &format!("{out}/mailbox"), Some(mailbox.clone())).await;
     assert_eq!(ceo.ok("POST", &format!("{out}/run"), None).await["replies"], 0, "read again, handled once");
+    // A round releases its lease before answering (B166): "Check replies now" twice in a row is never `409 busy`.
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM job_leases WHERE key = $1")
+        .bind(format!("outreach:{cid}"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(held, 0, "the round left its lease behind");
+    ceo.ok("POST", &format!("{out}/run"), None).await;
     // A poll that began before a folder change does not write the old folder's place back.
     slow_imap.store(1500, Ordering::SeqCst);
     let (mut runner, run_path) = (ceo.clone(), format!("{out}/run"));

@@ -794,6 +794,9 @@ async fn replace_older(conn: &mut sqlx::PgConnection, employee: Uuid, kind: &str
 /// Adds a document: `current` when HR adds it, `pending` when the employee uploads it (HR approves it).
 async fn add_doc(st: &AppState, ctx: &CompanyCtx, who: &Person, input: &DocIn, status: &str) -> AppResult<Doc> {
     let (expires, file) = input.check()?;
+    if let Some((bytes, _)) = &file {
+        crate::files::scan::ensure_clean(st, bytes, "file").await?;
+    }
     if status == "pending" && file.is_none() {
         return Err(AppError::field("file", "required"));
     }
@@ -1676,6 +1679,9 @@ async fn update_doc(
     let mut d = load_doc(&st, &ctx, doc).await?;
     let input = DocIn { kind: d.kind.clone(), ..req }; // the kind stays
     let (expires, file) = input.check()?;
+    if let Some((bytes, _)) = &file {
+        crate::files::scan::ensure_clean(&st, bytes, "file").await?;
+    }
     let mut data = input.data(file.as_ref().map(|f| f.1).or(d.data.mime.as_deref()), &d.data.added_by);
     data.decided_by = d.data.decided_by.clone();
     if file.is_none() {

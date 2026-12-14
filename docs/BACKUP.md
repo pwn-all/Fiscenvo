@@ -37,7 +37,7 @@ groups.
 | `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections, the exchange-rate provider and its key; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
 | `members` | Members, pending invitations, assistant chats, bell notices from automation rules | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
 | `links` | Public share links, customer and supplier portals, the answers given on them and invoices suppliers sent that no member opened yet; the careers page; links of Files (shares, signature and document requests) and their files | Their keys are in links already sent; share again. Applied portal answers are already in the quotes and purchase orders, opened invoices in the purchases inbox; signed copies and received uploads are files. |
-| `logs` | The audit log, the automation rules' run log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry. |
+| `logs` | The audit log, the chain of posted documents, the automation rules' run log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry; restored records join the chain when they are next written. |
 | `transient` | Queued webhook events, automation events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
 | `consent` | Who switched AI, messengers or agents on | A person's consent is given again in the restored company. |
 | `keys` | The company's id, keys, recovery key and creation time | The restored company keeps its own. |
@@ -92,9 +92,15 @@ settings, first-setup state, numbering sequences, tax calendar, AI autonomy).
   "files": 57,
   "entries": [ { "name": "data/customers/000001.jsonl", "part": 1, "size": 18342, "sha256": "…" } ],
   "excluded": [ { "what": "companies.ai_enc", "group": "secrets", "reason": "AI provider keys: …" } ],
-  "kdf": { "alg": "argon2id", "m_kib": 65536, "t": 3, "p": 1, "salt": "…" }
+  "kdf": { "alg": "argon2id", "m_kib": 65536, "t": 3, "p": 1, "salt": "…" },
+  "integrity": { "audit": { "seq": 412, "hash": "…" }, "postings": { "seq": 96, "hash": "…" } }
 }
 ```
+
+`integrity` holds the last entries of the company's integrity chains when the backup was made (absent in backups
+made before them): the chains stay on the server, as the audit log does, and *Team → Integrity of the records →
+Check against a file* finds these heads there again, so a history rewritten after the backup shows
+([SECURITY-MODEL.md](SECURITY-MODEL.md#other-controls), "Integrity chain").
 
 `hmac` is HMAC-SHA256 over the exact bytes of the `manifest` value, keyed with
 `HKDF-SHA256(Argon2id(backup password, kdf.salt), info "fiscenvo/backup-manifest/v1")` (the Argon2id

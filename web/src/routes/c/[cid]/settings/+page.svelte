@@ -567,10 +567,25 @@
 				<a href="https://github.com/pwn-all/Fiscenvo/blob/main/docs/RELEASES.md" target="_blank" rel="noopener noreferrer">{t('about.verify')}</a>
 			</section>
 		{/await}
+		<!-- The public half of the key that signs return files, for checking them offline (B162). -->
+		{#await get<{ key_id: string; public_key: string }>('/api/seal-key') then key}
+			<section class="card stack" aria-labelledby="seal-title">
+				<h2 id="seal-title">{t('ig.seal_title')}</h2>
+				<p class="muted small">{t('ig.seal_hint')}</p>
+				<dl class="kv small">
+					<dt>{t('ig.seal_id')}</dt><dd class="mono">{key.key_id}</dd>
+					<dt>{t('ig.seal_key')}</dt><dd class="mono seal-key" dir="ltr">{key.public_key}</dd>
+				</dl>
+				<div><button class="btn sm" type="button" onclick={() => navigator.clipboard.writeText(key.public_key).then(() => toast(t('common.copied')))}><Icon name="copy" size={16} />{t('common.copy')}</button></div>
+			</section>
+		{/await}
 	{/if}
 </div>
 
 <style>
+	.seal-key {
+		overflow-wrap: anywhere;
+	}
 	fieldset {
 		border: 0;
 		padding: 0;

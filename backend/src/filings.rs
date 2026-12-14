@@ -1864,6 +1864,15 @@ struct FilingRecord {
     paid_at: Option<String>,
     via: String,
     message: Option<String>,
+    /// SHA-256 of the approved figures sent to the integrator, then of those filed (B167; `figures_hash`). Absent on
+    /// records written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    figures_sha256: Option<String>,
+}
+
+/// The approved figures as one hash: what was sent, and what was filed, are named by it next to the reference.
+fn figures_hash(figures: &Value) -> String {
+    crate::crypto::hex(&crate::crypto::sha256(&serde_json::to_vec(figures).expect("serialises")))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1903,7 +1912,7 @@ struct Ctx {
     read_at: Option<OffsetDateTime>,
 }
 
-fn filing_aad(company: Uuid, kind: &str, start: Date) -> String {
+pub(crate) fn filing_aad(company: Uuid, kind: &str, start: Date) -> String {
     format!("filings:{company}:{kind}:{start}")
 }
 
@@ -2050,6 +2059,11 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
 async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.data).expect("filing serialises"));
     let enc = crate::crypto::encrypt(&ctx.dek, filing_aad(ctx.id, &f.kind, f.period.start).as_bytes(), &json);
+    if f.status == "filed" {
+        // A filed return is posted: what was filed goes into the posting chain (B159).
+        let record = format!("{}:{}", f.kind, f.period.start);
+        crate::chain::record(&mut *tx, ctx.id, "filings", &record, Some(&crate::crypto::sha256(&json))).await?;
+    }
     let sql = if f.read_at.is_some() {
         "UPDATE filings SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE company_id = $1 AND kind = $2 AND period_start = $3 AND updated_at = $8"
@@ -3027,41 +3041,41 @@ async fn read(
     Path((_, kind, start)): Path<(Uuid, String, String)>,
 ) -> AppResult<Json<Value>> {
     let p = resolve(&st, &ctx, &kind, &start).await?;
-    let mut f = load(&st, &ctx, &kind, p).await?;
-    plugin_status(&st, &ctx, &mut f).await;
-    Ok(Json(render(&st, &ctx, &f).await?))
+    let f = load(&st, &ctx, &kind, p).await?;
+    let answer = plugin_status(&st, &ctx, &f).await;
+    let mut out = render(&st, &ctx, &f).await?;
+    if let Some(answer) = answer {
+        out["integrator_answer"] = answer;
+    }
+    Ok(Json(out))
 }
 
-/// A return submitted through a filing plugin: asks it (`filing_status`) whether the FTA has decided.
-/// Best effort: the return stays submitted when the plugin cannot say.
-async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx) {
-    let Some(rec) = f.data.filing.clone().filter(|_| f.status == "submitted") else { return };
-    let (Some(install), Some(id)) = (rec.via.strip_prefix("plugin:"), rec.reference.as_deref()) else { return };
+/// A return submitted through a filing plugin: asks it (`filing_status`) whether the FTA has decided, and shows its
+/// answer (`filed` or `rejected`, with the reference and message) without acting on it (B167). Opening a return never
+/// writes it, and a plugin's word alone never locks a period: an owner or admin confirms a `filed` answer with "Mark
+/// filed" (which checks the figures against the approved ones), and reopens a rejected return.
+async fn plugin_status(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> Option<Value> {
+    let rec = f.data.filing.as_ref().filter(|_| f.status == "submitted")?;
+    let (install, id) = (rec.via.strip_prefix("plugin:")?, rec.reference.as_deref()?);
     let v = match crate::plugins::filing_status(st, ctx, install, id).await {
         Ok(v) => v,
-        Err(e) => return tracing::warn!("filing status from plugin {install} failed: {e:?}"),
+        Err(e) => {
+            tracing::warn!("filing status from plugin {install} failed: {e:?}");
+            return None;
+        }
     };
-    let message = v["message"].as_str().map(str::to_string).or(rec.message.clone());
-    match v["status"].as_str() {
-        Some("filed") => {
-            f.status = "filed".into();
-            f.data.filing = Some(FilingRecord {
-                reference: v["reference"].as_str().map(str::to_string).or(rec.reference.clone()),
-                filed_at: Some(today().to_string()),
-                message,
-                ..rec
-            });
-        }
-        Some("rejected") => {
-            f.status = "approved".into();
-            f.data.filing = Some(FilingRecord { message, ..rec });
-        }
-        _ => return,
-    }
-    let details = json!({ "kind": f.kind, "period_start": f.period.start, "outcome": f.status });
-    if let Err(e) = save_audited(st, ctx, f, "filing.submitted", details).await {
-        tracing::warn!("filing status not saved: {e:?}");
-    }
+    integrator_answer(&v, rec)
+}
+
+/// A plugin's `filed` or `rejected` answer `v` about the submission `rec`, as the return page shows it.
+fn integrator_answer(v: &Value, rec: &FilingRecord) -> Option<Value> {
+    let status = v["status"].as_str().filter(|s| ["filed", "rejected"].contains(s))?;
+    // The plugin's own text, shown as it is: bounded.
+    let text = |k: &str, or: Option<&str>| v[k].as_str().or(or).map(|s| s.chars().take(200).collect::<String>());
+    Some(json!({
+        "status": status, "reference": text("reference", rec.reference.as_deref()),
+        "message": text("message", rec.message.as_deref()),
+    }))
 }
 
 /// One filing as the API renders it; `start = None` means the last VAT period that has ended.
@@ -3606,12 +3620,26 @@ async fn mark_filed(
     e.finish()?;
     let filed_on = v::parse_date(&req.filed_at).expect("validated");
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
+    // Confirming what an integrator reported (B167): the approved figures must be those it was sent.
+    let approved = f.data.approved.as_ref().map(|a| figures_hash(&a.figures));
+    if f.data
+        .filing
+        .as_ref()
+        .and_then(|r| r.figures_sha256.as_ref())
+        .is_some_and(|sent| Some(sent) != approved.as_ref())
+    {
+        return Err(AppError::conflict(
+            "filing_changed",
+            "The approved figures are not those sent to the integrator: reopen the return and submit it again",
+        ));
+    }
     f.data.filing = Some(FilingRecord {
         reference: Some(req.reference.clone()),
         filed_at: Some(req.filed_at),
         paid_at: req.paid_at,
         via,
         message: None,
+        figures_sha256: approved,
     });
     f.status = "filed".into();
     let mut tx = begin_for(&st, &ctx, &f).await?;
@@ -3725,6 +3753,8 @@ async fn export_json(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Valu
         "status": rendered["status"],
         "approved": rendered["approved"],
         "figures": figures,
+        // The heads of the company's chains as the file is made (B159): sealed with it, found again by `GET /integrity`.
+        "integrity": crate::chain::heads(&st.db, ctx.id).await?,
     });
     if let Some(n) = &st.cfg.fta_vendor_name {
         doc["vendor_name"] = json!(n);
@@ -3773,7 +3803,8 @@ async fn export(
     let key = crate::return_file::key(&st.db).await?;
     use crate::return_file as rf;
     if kind == "excise" && q.format.as_deref().is_some_and(|x| x != "json") {
-        let (notes, header, rows) = excise::return_table(&p, &doc["figures"]);
+        let (mut notes, header, rows) = excise::return_table(&p, &doc["figures"]);
+        notes.extend(rf::heads(&doc).into_iter().map(|(k, v)| format!("{k} {v}")));
         let format = q.format.as_deref().unwrap_or_default();
         return rf::table(&key, format, &name, excise::RETURN_TITLE, notes, header, rows).await;
     }
@@ -3795,6 +3826,9 @@ async fn export(
             } else {
                 out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(v));
             }
+        }
+        for (k, v) in rf::heads(&doc) {
+            out += &format!("{},{}\n", csv_cell(&json!(k)), csv_cell(&json!(v)));
         }
         return Ok(file("text/csv; charset=utf-8", "csv", rf::seal_csv(&key, out).into_bytes()));
     }
@@ -3838,19 +3872,24 @@ async fn submit(
             (outcome, v, "integrator".to_string())
         }
     };
-    let outcome = outcome.as_str();
+    let reported = outcome.as_str();
+    // A plugin's "filed" waits for an owner's or admin's confirmation, as its later answers do (B167); the HTTP
+    // integrator the admin set up files at once.
+    let outcome = if plugin.is_some() && reported == "filed" { "submitted" } else { reported };
     let message = v["message"].as_str().map(str::to_string);
+    let figures = sent.as_ref().map(|a| figures_hash(&a.figures));
     let record = |reference: Option<String>| FilingRecord {
         reference,
         filed_at: (outcome == "filed").then(|| today().to_string()),
         paid_at: None,
         via: via.clone(),
         message: message.clone(),
+        figures_sha256: figures.clone(),
     };
     let (status, filing) = match outcome {
         "filed" => (Some("filed"), record(v["reference"].as_str().map(str::to_string))),
         "rejected" => (None, record(None)),
-        _ => (Some("submitted"), record(v["id"].as_str().map(str::to_string))),
+        _ => (Some("submitted"), record(v["id"].as_str().or(v["reference"].as_str()).map(str::to_string))),
     };
     // The integrator already has the return: a write elsewhere meanwhile must not drop its answer, so
     // reload and record only the outcome again.
@@ -3859,7 +3898,7 @@ async fn submit(
             f.status = status.into();
         }
         f.data.filing = Some(filing.clone());
-        let details = json!({ "kind": kind, "period_start": start, "outcome": outcome });
+        let details = json!({ "kind": kind, "period_start": start, "outcome": outcome, "reported": reported });
         match save_audited(&st, &ctx, &f, "filing.submitted", details).await {
             Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => {
                 f = load(&st, &ctx, &kind, p).await?;
@@ -3878,7 +3917,12 @@ async fn submit(
             }
         }
     }
-    Ok(Json(render(&st, &ctx, &f).await?))
+    let mut out = render(&st, &ctx, &f).await?;
+    // A plugin's "filed" waits for confirmation: shown at once, as when the return is opened.
+    if let Some(answer) = integrator_answer(&v, &filing).filter(|_| plugin.is_some() && reported == "filed") {
+        out["integrator_answer"] = answer;
+    }
+    Ok(Json(out))
 }
 
 /// Sends the return to the HTTP integrator bridge: its outcome (`submitted`, `filed`, `rejected`) and reply.
@@ -3920,8 +3964,9 @@ VAT treatments, input VAT claimed without a valid tax invoice or on blocked cost
 reverse charge missing on imported services, zero-rating that may lack export evidence, VAT that is not 5% of the net, \
 duplicated or unusual documents, and figures that do not add up. For Corporate Tax also consider deductibility, the \
 AED 375,000 band and Small Business Relief. Name the document number or date. Do not repeat the automatic checks unless \
-you add something new. If nothing looks wrong, return one 'info' finding saying so. At most 12 findings, each detail \
-under 400 characters.";
+you add something new. The documents may be a sample (see coverage: those the checks flagged first, then the largest): \
+never say that every document was checked when some were left out. If nothing looks wrong, return one 'info' finding \
+saying so. At most 12 findings, each detail under 400 characters.";
 
 fn review_schema() -> Value {
     json!({
@@ -3936,6 +3981,25 @@ fn review_schema() -> Value {
     })
 }
 
+/// The most documents of each kind the AI review sees.
+const REVIEW_DOCS: usize = 300;
+
+/// The documents of one kind the AI review sees (B168): those the automatic checks flagged first, whatever their amount,
+/// then the largest by net amount, at most `REVIEW_DOCS`; and what that covers. The return's figures always use every
+/// document.
+fn review_sample(mut docs: Vec<(Uuid, Value)>, flagged: &std::collections::HashSet<&str>) -> (Vec<Value>, Value) {
+    let net = |v: &Value| v["net_aed"].as_str().and_then(|s| s.parse::<Decimal>().ok()).unwrap_or_default().abs();
+    let is_flagged = |id: &Uuid| flagged.contains(id.to_string().as_str());
+    docs.sort_by(|(a, x), (b, y)| is_flagged(b).cmp(&is_flagged(a)).then_with(|| net(y).cmp(&net(x))));
+    let total = docs.len();
+    let left = docs.split_off(total.min(REVIEW_DOCS));
+    let coverage = json!({
+        "total": total, "reviewed": docs.len(), "flagged": docs.iter().filter(|(id, _)| is_flagged(id)).count(),
+        "left_out": left.len(), "left_out_net_aed": left.iter().map(|(_, v)| net(v)).sum::<Decimal>(),
+    });
+    (docs.into_iter().map(|(_, v)| v).collect(), coverage)
+}
+
 async fn ai_review(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -3948,43 +4012,40 @@ async fn ai_review(
     let settings = ai::load(&st, &ctx).await?;
     let (fig, checks, inp) = figures(&st, &ctx, &f).await?;
     // Data minimisation: amounts, dates, treatments and descriptions only; no names or addresses.
-    let mut docs_inv: Vec<Value> = inp
+    let docs_inv: Vec<(Uuid, Value)> = inp
         .invoices
         .iter()
         .map(|s| {
             let t = s.doc.totals();
             let c = s.doc.customer.as_ref().map(|c| &c.data);
-            json!({
+            (s.id, json!({
                 "number": s.number, "tax_date": tax_date(s).map(|d| d.to_string()), "type_code": s.doc.type_code,
                 "currency": s.doc.input.currency, "net_aed": round2(t.tax_exclusive * s.doc.fx()), "vat_aed": t.tax_total_aed,
                 "categories": s.doc.input.lines.iter().map(|l| l.tax_category.clone()).collect::<Vec<_>>(),
                 "transaction_flags": s.doc.input.transaction_flags,
                 "customer": c.map(|c| json!({ "kind": c.kind, "country": c.address.country, "has_trn": c.trn.is_some() })),
                 "einvoice": s.doc.einvoice.status,
-            })
+            }))
         })
         .collect();
-    let mut docs_exp: Vec<Value> = inp
+    let docs_exp: Vec<(Uuid, Value)> = inp
         .expenses
         .iter()
         .map(|e| {
             let t = e.data.totals();
-            json!({
+            (e.id, json!({
                 "date": e.data.date, "document_number": e.data.document_number, "supplier_country": e.data.supplier_country,
                 "supplier_has_trn": e.data.supplier_trn.is_some(), "category": e.data.category, "treatment": e.data.treatment,
                 "description": e.data.description, "net_aed": t.net_aed, "vat_aed": t.vat_aed,
                 "recoverable_percent": e.data.recoverable_percent, "has_receipt": e.attachment_type.is_some(),
-            })
+            }))
         })
         .collect();
-    // shortcut: very large periods are truncated to the 300 biggest documents of each kind.
-    for docs in [&mut docs_inv, &mut docs_exp] {
-        docs.sort_by(|a, b| {
-            let n = |v: &Value| v["net_aed"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).abs();
-            n(b).total_cmp(&n(a))
-        });
-        docs.truncate(300);
-    }
+    let flagged: std::collections::HashSet<&str> =
+        checks.iter().flat_map(|c| c.refs.iter().map(String::as_str)).collect();
+    let (docs_inv, sales) = review_sample(docs_inv, &flagged);
+    let (docs_exp, purchases) = review_sample(docs_exp, &flagged);
+    let coverage = json!({ "selection": "flagged_then_largest", "sales": sales, "purchases": purchases });
     let payload = json!({
         "filing": match kind.as_str() {
             "vat" => "UAE VAT return (VAT 201)",
@@ -3992,7 +4053,8 @@ async fn ai_review(
             _ => "UAE Corporate Tax computation",
         },
         "period": { "start": p.start.to_string(), "end": p.end.to_string() },
-        "figures": fig, "automatic_checks": checks, "sales_documents": docs_inv, "purchase_documents": docs_exp,
+        "figures": fig, "automatic_checks": checks, "coverage": coverage,
+        "sales_documents": docs_inv, "purchase_documents": docs_exp,
     });
     let raw = ai::json_call(
         &st,
@@ -4022,7 +4084,7 @@ async fn ai_review(
     not_filed(&f)?;
     f.data.ai_review = Some(json!({
         "provider": settings.provider, "model": settings.model.clone().unwrap_or_else(|| ai::default_model(&settings.provider).into()),
-        "at": ai::now(), "findings": findings,
+        "at": ai::now(), "findings": findings, "coverage": coverage,
     }));
     save(&st, &ctx, &f).await?;
     Ok(Json(render(&st, &ctx, &f).await?))
@@ -4147,6 +4209,43 @@ mod tests {
             rc_declarations: "refuse".into(),
             holidays: Holidays::default(),
         }
+    }
+
+    /// B168: 300 documents of each kind at most, those the checks flagged first whatever their amount, and the coverage
+    /// says so (300 of 301, 300 of 800, all of 300).
+    #[test]
+    fn the_ai_review_states_what_it_sampled() {
+        let doc = |net: i64| (Uuid::now_v7(), json!({ "net_aed": format!("{net}.00") }));
+        let none = std::collections::HashSet::new();
+        let docs: Vec<_> = (1..=300).map(|i| doc(1000 + i)).collect();
+        let (sent, c) = review_sample(docs, &none);
+        assert_eq!(
+            (sent.len(), &c["total"], &c["reviewed"], &c["left_out"]),
+            (300, &json!(300), &json!(300), &json!(0))
+        );
+        assert_eq!(c["left_out_net_aed"], "0");
+        // 301: the smallest is left out, and its value is named.
+        let docs: Vec<_> = (1..=301).map(|i| doc(1000 + i)).collect();
+        let (sent, c) = review_sample(docs, &none);
+        assert_eq!((sent.len(), &c["reviewed"], &c["left_out"]), (300, &json!(300), &json!(1)));
+        assert_eq!((c["left_out_net_aed"].as_str(), &sent[0]["net_aed"]), (Some("1001.00"), &json!("1301.00")));
+        // 800 with one small flagged document: it is sent first; a credit note counts by its size.
+        let mut docs: Vec<_> = (1..=798).map(|i| doc(1000 + i)).collect();
+        docs.push(doc(-5000));
+        let small = doc(3);
+        let flagged: std::collections::HashSet<String> = [small.0.to_string()].into();
+        docs.push(small);
+        let flagged = flagged.iter().map(String::as_str).collect();
+        let (sent, c) = review_sample(docs, &flagged);
+        assert_eq!(
+            (sent.len(), &c["total"], &c["reviewed"], &c["flagged"]),
+            (300, &json!(800), &json!(300), &json!(1))
+        );
+        assert_eq!((&sent[0]["net_aed"], &sent[1]["net_aed"]), (&json!("3.00"), &json!("-5000.00")));
+        assert_eq!(c["left_out"], 500);
+        // Left out: 1001…1500 (the 798 others less the 298 largest sent beside the flagged one and the credit).
+        let left: i64 = (1001..=1500).sum();
+        assert_eq!(c["left_out_net_aed"].as_str(), Some(format!("{left}.00").as_str()));
     }
 
     #[test]

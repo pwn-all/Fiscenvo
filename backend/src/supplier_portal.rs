@@ -917,6 +917,7 @@ async fn public_upload(
         return Err(AppError::field("file", "too_large"));
     }
     let kind = kind_of(&bytes)?;
+    crate::files::scan::ensure_clean(&st, &bytes, "file").await?;
     let company: Uuid = r.get("company_id");
     let mut tx = st.db.begin().await?;
     let closed = || AppError::conflict("order_closed", "This order no longer takes invoices");

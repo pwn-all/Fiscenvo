@@ -215,14 +215,15 @@ pub fn routes() -> Router<AppState> {
 
 /// The amendments of a period across records (`GET /audit/amendments`): kind, record, who, when and the changed fields,
 /// newest first, `limit` of them before `before` (a revision id), or the whole period as a sealed CSV or JSON file
-/// (`format`). Admins only, and only the kinds of record their access reaches (FTA RD 3.2.3: "reconstruct the events").
+/// (`format`). Owners, admins and auditors, and only the kinds of record their access reaches (FTA RD 3.2.3:
+/// "reconstruct the events").
 pub(crate) async fn amendments(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Query(q): Query<crate::team::AuditQuery>,
 ) -> AppResult<axum::response::Response> {
     use axum::response::IntoResponse;
-    ctx.require(crate::company::Role::Admin)?;
+    ctx.require_audit_reader()?;
     let f = q.filter()?;
     let kind = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
     if kind.is_some_and(|k| !KINDS.contains(&k)) {

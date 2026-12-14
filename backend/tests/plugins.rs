@@ -688,6 +688,17 @@ async fn host_functions_check_permissions_roles_and_sites() {
     let (status, err) = w.results(&mut owner, &id, false).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("plugin_disabled")));
     assert!(w.audit_has("plugin.disabled").await && w.audit_has("plugin.action").await);
+    // The refused action released the install's run lease before answering (B166): switched on again, the next action
+    // runs at once instead of answering `plugin_busy`.
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM job_leases WHERE key = $1")
+        .bind(format!("plugin-run:{id}"))
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(held, 0, "the refused action left the run lease behind");
+    w.owner.ok("PUT", &format!("{base}/plugins/{id}/enabled"), Some(json!({ "enabled": true }))).await;
+    let (status, out) = w.results(&mut owner, &id, false).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1999,9 +2010,56 @@ async fn a_filing_integrator_plugin_submits_and_reports() {
         (sent["filing"]["reference"].as_str(), sent["filing"]["via"].clone()),
         (Some("F-1"), json!(format!("plugin:{id}")))
     );
-    // Opening it asks the plugin, which reports the FTA's reference.
-    let filed = w.owner.ok("GET", &fpath, None).await;
+    let hash = sent["filing"]["figures_sha256"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 64, "the approved figures sent are named by their hash");
+    // Opening it asks the plugin, which reports the FTA's reference: shown, not acted on (B167). Nothing is written by
+    // opening a return, and the period stays open until an owner or admin confirms.
+    let (db, cid) = (w.db.clone(), w.cid.clone());
+    let stamp = || {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT updated_at FROM filings WHERE company_id = $1::uuid AND kind = 'vat' AND period_start = '2026-01-01'",
+        )
+        .bind(cid.clone())
+        .fetch_one(&db)
+    };
+    let before = stamp().await.unwrap();
+    let shown = w.owner.ok("GET", &fpath, None).await;
+    assert_eq!(shown["status"], "submitted");
+    assert_eq!(
+        (shown["integrator_answer"]["status"].as_str(), shown["integrator_answer"]["reference"].as_str()),
+        (Some("filed"), Some("FTA-123"))
+    );
+    assert_eq!(stamp().await.unwrap(), before, "a GET writes nothing");
+    // A viewer cannot confirm; the owner confirms with the plugin's reference, and the figures sent are kept with it.
+    let viewer = &mut w.member("viewer").await;
+    let filed_seq = || {
+        sqlx::query_scalar::<_, i64>("SELECT filed_seq FROM companies WHERE id = $1::uuid")
+            .bind(cid.clone())
+            .fetch_one(&db)
+    };
+    let seq = filed_seq().await.unwrap();
+    let confirm = json!({ "reference": "FTA-123", "filed_at": "2026-02-10" });
+    assert_eq!(
+        viewer.call("POST", &format!("{fpath}/mark-filed"), Some(confirm.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // The books changed after the approval: the confirmation is refused until the owner says the approved figures are
+    // what was filed.
+    let bill = json!({ "date": "2026-01-15", "supplier_name": "Dubai Electricity & Water Authority", "document_number": "DEWA-1",
+                       "description": "Electricity", "category": "utilities", "currency": "AED", "net_amount": "1000",
+                       "vat_amount": "50", "treatment": "standard" });
+    w.owner.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let (status, err) = w.owner.call("POST", &format!("{fpath}/mark-filed"), Some(confirm.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("changed_since_approval")), "{err}");
+    let mut confirm = confirm;
+    confirm["accept_changes"] = json!(true);
+    let filed = w.owner.ok("POST", &format!("{fpath}/mark-filed"), Some(confirm)).await;
     assert_eq!((filed["status"].as_str(), filed["filing"]["reference"].as_str()), (Some("filed"), Some("FTA-123")));
+    assert_eq!(
+        (filed["filing"]["via"].clone(), filed["filing"]["figures_sha256"].as_str()),
+        (json!(format!("plugin:{id}")), Some(hash.as_str()))
+    );
+    assert_eq!(filed_seq().await.unwrap(), seq + 1, "the period locks with the confirmation");
     // Filed through the plugin as by hand: what it assessed is in the FTA account.
     let account = w.owner.ok("GET", &format!("{base}/tax-account"), None).await;
     let tracked = account["obligations"].as_array().unwrap().iter().any(|o| o["period_start"] == "2026-01-01");

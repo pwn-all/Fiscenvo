@@ -749,22 +749,23 @@ async fn import(
     Input(req): Input<ImportIn>,
 ) -> AppResult<Json<Value>> {
     guard(&ctx)?;
+    if req.dry_run {
+        return import_held(&st, &ctx, id, req).await;
+    }
     // One import per company at a time, so each plans against what the previous one wrote.
-    let lease = match req.dry_run {
-        true => None,
-        false => Some(
-            crate::try_lock(&st.db, &format!("migrate:{}", ctx.id))
-                .await?
-                .ok_or_else(|| AppError::conflict("busy", "Another import is running for this company"))?,
-        ),
-    };
-    let mut m = load_move(&st, &ctx, id).await?;
+    crate::with_lease(&st.db, &format!("migrate:{}", ctx.id), import_held(&st, &ctx, id, req))
+        .await?
+        .ok_or_else(|| AppError::conflict("busy", "Another import is running for this company"))?
+}
+
+async fn import_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ImportIn) -> AppResult<Json<Value>> {
+    let mut m = load_move(st, ctx, id).await?;
     if m.status != "ready" {
         return Err(AppError::conflict("not_ready", "The data is not ready to import"));
     }
     let bundle = m.data.bundle.clone().ok_or_else(|| AppError::conflict("not_ready", "Nothing fetched yet"))?;
     let mapping = Mapping { accounts: req.accounts, taxes: req.taxes };
-    let p = plan(&st, &ctx, &m, &bundle, &mapping).await?;
+    let p = plan(st, ctx, &m, &bundle, &mapping).await?;
     if req.dry_run {
         return Ok(Json(json!({ "dry_run": true, "report": p.report })));
     }
@@ -779,11 +780,7 @@ async fn import(
     m.data.refresh_token = None;
     m.data.bundle = None;
     m.data.result = Some(counts.clone());
-    let applied = apply(&st, &ctx, &m, p).await;
-    if let Some(l) = lease {
-        l.release().await;
-    }
-    applied?;
+    apply(st, ctx, &m, p).await?;
     ctx.audit(&st.db, "migration.completed", json!({ "source": m.source, "counts": counts })).await;
     Ok(Json(json!({ "dry_run": false, "result": counts })))
 }

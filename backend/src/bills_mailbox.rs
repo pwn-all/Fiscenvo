@@ -386,6 +386,7 @@ async fn take(st: &AppState, ctx: &CompanyCtx, s: &Settings, raw: &[u8], out: &m
             }
             Some(_) if bytes.len() > FILE_MAX => out.refused.push("too_large"),
             Some("application/pdf") if crate::recruit::pdf_active(&bytes) => out.refused.push("active_content"),
+            Some(_) if crate::files::scan::malware(st, &bytes).await?.is_some() => out.refused.push("malware"),
             Some(t) => {
                 let data = crate::documents::DocData {
                     filename: name,

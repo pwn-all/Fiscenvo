@@ -14,6 +14,7 @@
 	import RecoveryKit from '#lib/components/RecoveryKit.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MemberAccess from '#lib/components/MemberAccess.svelte';
+	import IntegrityCheck from '#lib/components/IntegrityCheck.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let members = $state<Member[] | null>(null);
@@ -23,6 +24,9 @@
 
 	let email = $state('');
 	let role = $state<Role>('accountant');
+	// An auditor (B161): an accountant who only reads, for a time; any member may have an end date.
+	let auditor = $state(false);
+	let validUntil = $state('');
 	let inviteErrors = $state<Record<string, string>>({});
 	let link = $state<{ email: string; url: string; emailed: boolean } | null>(null);
 	let linkOpen = $state(false);
@@ -66,14 +70,18 @@
 	async function invite(e: SubmitEvent) {
 		e.preventDefault();
 		inviteErrors = isEmail(email.trim()) ? {} : { email: 'invalid_email' };
+		if (auditor && !validUntil) inviteErrors.valid_until = 'required';
 		if (Object.keys(inviteErrors).length) return;
 		busy = true;
 		try {
-			const res = await post<{ invitation: Invitation; token: string; emailed?: boolean }>(`/api/companies/${cid}/invitations`, { email: email.trim(), role });
+			const body = { email: email.trim(), role: auditor ? 'accountant' : role, auditor, valid_until: validUntil || undefined };
+			const res = await post<{ invitation: Invitation; token: string; emailed?: boolean }>(`/api/companies/${cid}/invitations`, body);
 			invitations = [...invitations, res.invitation];
 			link = { email: res.invitation.email, url: `${location.origin}/invite#${res.token}`, emailed: !!res.emailed };
 			linkOpen = true;
 			email = '';
+			auditor = false;
+			validUntil = '';
 		} catch (err) {
 			inviteErrors = fieldErrors(err);
 			if (!Object.keys(inviteErrors).length) toastError(err);
@@ -214,6 +222,8 @@
 									<span class="badge {m.has_key ? 'ok' : 'warn'}"><Icon name="key" size={12} />{m.has_key ? t('team.key_ok') : t('team.key_missing')}</span>
 									{#if restricted(m)}<span class="badge info"><Icon name="lock" size={12} />{t('acc.custom')}</span>{/if}
 									{#if m.password_change_required}<span class="badge warn">{t('team.pw_pending')}</span>{/if}
+									{#if m.auditor}<span class="badge info"><Icon name="search" size={12} />{t('ig.badge_auditor')}</span>{/if}
+									{#if m.valid_until}<span class="badge">{t('ig.badge_until', { date: date(m.valid_until) })}</span>{/if}
 								</span>
 							</div>
 							<div class="row">
@@ -249,10 +259,20 @@
 		{#if manage}
 			<section class="card stack">
 				<h2>{t('team.invite')}</h2>
-				<form class="invite" onsubmit={invite} novalidate>
-					<div class="grow"><Field id="inv-email" label={t('team.invite_email')} type="email" bind:value={email} dir="ltr" error={inviteErrors.email} /></div>
-					<Field id="inv-role" label={t('team.invite_role')} bind:value={role} options={inviteRoles.map((r) => ({ value: r, label: tc('role', r) }))} />
-					<button type="submit" class="btn primary" disabled={busy}><Icon name="send" size={18} />{t('team.send')}</button>
+				<form class="stack" onsubmit={invite} novalidate>
+					<div class="invite">
+						<div class="grow"><Field id="inv-email" label={t('team.invite_email')} type="email" bind:value={email} dir="ltr" error={inviteErrors.email} /></div>
+						{#if !auditor}
+							<Field id="inv-role" label={t('team.invite_role')} bind:value={role} options={inviteRoles.map((r) => ({ value: r, label: tc('role', r) }))} error={inviteErrors.role} />
+						{/if}
+						<Field id="inv-until" label={t('ig.until')} type="date" bind:value={validUntil} optional={!auditor} error={inviteErrors.valid_until} />
+						<button type="submit" class="btn primary" disabled={busy}><Icon name="send" size={18} />{t('team.send')}</button>
+					</div>
+					<label class="check top">
+						<input type="checkbox" bind:checked={auditor} />
+						<span class="stack tight"><span>{t('ig.auditor')}</span><span class="small muted">{t('ig.auditor_hint')}</span></span>
+					</label>
+					{#if !auditor}<p class="hint">{t('ig.until_hint')}</p>{/if}
 				</form>
 
 				{#if invitations.length}
@@ -261,7 +281,11 @@
 						{#each invitations as inv (inv.id)}
 							<li class="row between pending">
 								<span class="stack tight">
-									<span>{inv.email} <span class="badge">{tc('role', inv.role)}</span></span>
+									<span>
+										{inv.email} <span class="badge">{tc('role', inv.role)}</span>
+										{#if inv.auditor}<span class="badge info">{t('ig.badge_auditor')}</span>{/if}
+										{#if inv.valid_until}<span class="badge">{t('ig.badge_until', { date: date(inv.valid_until) })}</span>{/if}
+									</span>
 									<span class="small muted">{t('team.invited_by', { name: inv.invited_by })} · {t('team.expires', { date: date(inv.expires_at) })}</span>
 								</span>
 								<button class="btn sm ghost" onclick={() => cancelInvite(inv)}><Icon name="x" size={16} />{t('team.cancel_invite')}</button>
@@ -283,8 +307,10 @@
 			</section>
 		{/if}
 
-		{#if isAdmin()}
+		<!-- Owners, admins and auditors (B161): the audit trail and the integrity of the records. -->
+		{#if isAdmin() || app.company?.auditor}
 			<AuditTrail {cid} members={members ?? []} />
+			<IntegrityCheck {cid} />
 		{/if}
 	</div>
 </div>
@@ -364,6 +390,13 @@
 	}
 	.you {
 		margin-inline-start: 6px;
+	}
+	/* A box beside a label of several lines sits by its first line. */
+	.check.top {
+		align-items: flex-start;
+	}
+	.check.top input {
+		margin-block-start: 2px;
 	}
 	.nowrap {
 		white-space: nowrap;

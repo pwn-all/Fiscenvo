@@ -1303,42 +1303,44 @@ async fn approve(
             .await?;
         return Err(draft_outdated());
     }
-    let Some(_lease) = crate::try_lock(&st.db, &format!("outreach-target:{target_id}")).await? else {
-        return Err(AppError::conflict("busy", "This customer is being contacted right now, try again in a moment"));
-    };
-    // Claimed while still a draft: a double click approves once.
-    let mut tx = ctx.begin(&st.db).await?;
-    let claimed = sqlx::query(
-        "UPDATE outreach_messages SET status = 'approved', data = $3, decided_by = $2, decided_at = now() \
-         WHERE id = $1 AND status = 'draft'",
-    )
-    .bind(id)
-    .bind(ctx.auth.user_id)
-    .bind(seal_doc(&ctx.dek, "outreach_messages", id, &d))
-    .execute(&mut *tx)
-    .await?;
-    if claimed.rows_affected() == 0 {
-        return Err(AppError::conflict("already_decided", "This draft was already approved or skipped"));
-    }
-    // Due again with the approval: if the dispatch below defers (the assistant was switched off
-    // meanwhile), the worker sends the approved message later instead of losing it.
-    sqlx::query("UPDATE outreach_targets SET next_at = COALESCE(next_at, now()), updated_at = now() WHERE id = $1")
-        .bind(target_id)
+    let held = async {
+        // Claimed while still a draft: a double click approves once.
+        let mut tx = ctx.begin(&st.db).await?;
+        let claimed = sqlx::query(
+            "UPDATE outreach_messages SET status = 'approved', data = $3, decided_by = $2, decided_at = now() \
+             WHERE id = $1 AND status = 'draft'",
+        )
+        .bind(id)
+        .bind(ctx.auth.user_id)
+        .bind(seal_doc(&ctx.dek, "outreach_messages", id, &d))
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "outreach.approved", json!({ "message": id, "channel": channel })).await;
-    let now = OffsetDateTime::now_utc();
-    if let Err(e) = dispatch(&st, &ctx, &c, &t, Pending { id, channel, data: d }, now).await {
-        failed(&st, &ctx, &c, &t, &e, now).await?;
-        return Err(e);
-    }
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM outreach_messages WHERE id = $1").bind(id).fetch_one(&st.db).await?;
-    if status == "skipped" {
-        return Err(draft_outdated()); // the customer's address or balance changed meanwhile
-    }
-    Ok(Json(json!({ "ok": true, "target": target_id, "status": status })))
+        if claimed.rows_affected() == 0 {
+            return Err(AppError::conflict("already_decided", "This draft was already approved or skipped"));
+        }
+        // Due again with the approval: if the dispatch below defers (the assistant was switched off
+        // meanwhile), the worker sends the approved message later instead of losing it.
+        sqlx::query("UPDATE outreach_targets SET next_at = COALESCE(next_at, now()), updated_at = now() WHERE id = $1")
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        ctx.audit(&st.db, "outreach.approved", json!({ "message": id, "channel": channel })).await;
+        let now = OffsetDateTime::now_utc();
+        if let Err(e) = dispatch(&st, &ctx, &c, &t, Pending { id, channel, data: d }, now).await {
+            failed(&st, &ctx, &c, &t, &e, now).await?;
+            return Err(e);
+        }
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM outreach_messages WHERE id = $1").bind(id).fetch_one(&st.db).await?;
+        if status == "skipped" {
+            return Err(draft_outdated()); // the customer's address or balance changed meanwhile
+        }
+        Ok::<_, AppError>(Json(json!({ "ok": true, "target": target_id, "status": status })))
+    };
+    crate::with_lease(&st.db, &format!("outreach-target:{target_id}"), held).await?.ok_or_else(|| {
+        AppError::conflict("busy", "This customer is being contacted right now, try again in a moment")
+    })?
 }
 
 /// A person skips a draft: nothing is sent and the target moves to its next step.
@@ -1568,14 +1570,14 @@ pub async fn work_round(st: &AppState, now: OffsetDateTime) -> AppResult<()> {
     .fetch_all(&st.db)
     .await?;
     for company in companies {
-        let Some(_lease) = crate::try_lock(&st.db, &format!("outreach:{company}")).await? else { continue };
-        match agent_ctx(st, company).await {
-            Ok(ctx) => {
-                if let Err(e) = run_company(st, &ctx, now, false).await {
-                    tracing::warn!("outreach for {company}: {}", error_text(&e));
-                }
+        let round = async {
+            match agent_ctx(st, company).await {
+                Ok(ctx) => run_company(st, &ctx, now, false).await.map(|_| ()),
+                Err(e) => Err(e),
             }
-            Err(e) => tracing::warn!("outreach for {company}: {}", error_text(&e)),
+        };
+        if let Some(Err(e)) = crate::with_lease(&st.db, &format!("outreach:{company}"), round).await? {
+            tracing::warn!("outreach for {company}: {}", error_text(&e));
         }
     }
     Ok(())
@@ -1585,11 +1587,14 @@ pub async fn work_round(st: &AppState, now: OffsetDateTime) -> AppResult<()> {
 async fn run_now(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
-    let Some(_lease) = crate::try_lock(&st.db, &format!("outreach:{}", ctx.id)).await? else {
-        return Err(AppError::conflict("busy", "A round is already running"));
-    };
-    Ok(Json(run_company(&st, &ctx, OffsetDateTime::now_utc(), true).await?))
+    let round = run_company(&st, &ctx, OffsetDateTime::now_utc(), true);
+    let done = crate::with_lease(&st.db, &format!("outreach:{}", ctx.id), round).await?;
+    Ok(Json(done.ok_or_else(|| AppError::conflict("busy", "A round is already running"))??))
 }
+
+/// How long a round takes new targets: a step started before then (its AI call may take 180 s) ends before the round's
+/// 10-minute lease does, so no second round starts beside it.
+const ROUND_BUDGET: std::time::Duration = std::time::Duration::from_secs(6 * 60);
 
 /// One round for a company: read the mailbox, collect call outcomes, run due steps.
 pub async fn run_company(
@@ -1598,6 +1603,8 @@ pub async fn run_company(
     now: OffsetDateTime,
     force_mailbox: bool,
 ) -> AppResult<Value> {
+    // The clock moves on during the round (drafting takes time): sending hours are checked against it.
+    let started = std::time::Instant::now();
     let replies = poll_mailbox(st, ctx, now, force_mailbox).await.unwrap_or_else(|e| {
         tracing::warn!("outreach mailbox for {}: {}", ctx.id, error_text(&e));
         0
@@ -1607,8 +1614,6 @@ pub async fn run_company(
     if !assistant_on(st, ctx.id).await? {
         return Ok(json!({ "replies": replies, "calls": calls, "steps": 0 }));
     }
-    // The clock moves on during the round (drafting takes time): sending hours are checked against it.
-    let started = std::time::Instant::now();
     // Constant column names only (no input reaches this SQL).
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM outreach_targets t JOIN outreach_campaigns c ON c.id = t.campaign_id \
@@ -1622,17 +1627,24 @@ pub async fn run_company(
     .await?;
     let mut done = 0;
     for r in &rows {
-        let t = target_from(ctx, r)?;
-        // A person approving this customer's draft right now goes first.
-        let Some(_lease) = crate::try_lock(&st.db, &format!("outreach-target:{}", t.id)).await? else { continue };
-        let c = load_campaign(st, ctx, t.campaign).await?;
-        if c.status != "active" {
-            continue; // paused or ended since the round started
+        if started.elapsed() > ROUND_BUDGET {
+            break; // the rest are still due: the next round takes them
         }
-        let now = now + started.elapsed();
-        match step(st, ctx, &c, &t, now).await {
-            Ok(()) => done += 1,
-            Err(e) => failed(st, ctx, &c, &t, &e, now).await?,
+        let t = target_from(ctx, r)?;
+        let one = async {
+            let c = load_campaign(st, ctx, t.campaign).await?;
+            if c.status != "active" {
+                return Ok(false); // paused or ended since the round started
+            }
+            let now = now + started.elapsed();
+            match step(st, ctx, &c, &t, now).await {
+                Ok(()) => Ok(true),
+                Err(e) => failed(st, ctx, &c, &t, &e, now).await.map(|_| false),
+            }
+        };
+        // A person approving this customer's draft right now goes first.
+        if let Some(stepped) = crate::with_lease(&st.db, &format!("outreach-target:{}", t.id), one).await? {
+            done += usize::from(stepped?);
         }
     }
     Ok(json!({ "replies": replies, "calls": calls, "steps": done }))

@@ -292,7 +292,11 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         // Only expenses that never reached the books; ever-booked ones are kept.
         // shortcut: voided booked records are kept for good; purge them after the retention period only
         // once the company declares which periods apply to it (real estate: 15 years).
-        "DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND NOT ever_booked RETURNING id",
+        // A purchase in the posting chain leaves it lawfully (B159): an entry without content says so.
+        "WITH gone AS (DELETE FROM expenses WHERE deleted_at < now() - interval '30 days' AND NOT ever_booked \
+         RETURNING id, company_id), marked AS (INSERT INTO posting_chain (company_id, kind, record) \
+         SELECT g.company_id, 'expenses', g.id::text FROM gone g WHERE EXISTS (SELECT 1 FROM posting_chain p \
+         WHERE p.company_id = g.company_id AND p.kind = 'expenses' AND p.record = g.id::text)) SELECT id FROM gone",
         // A document that became a purchase is its source: kept with the purchase's records, never purged.
         "DELETE FROM documents WHERE deleted_at < now() - interval '30 days' AND status <> 'converted' RETURNING id",
         "DELETE FROM crm_deals WHERE deleted_at < now() - interval '30 days' RETURNING id",

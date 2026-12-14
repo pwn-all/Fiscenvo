@@ -973,7 +973,9 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Ran
     let name = format!("{trn}_FAF_{}_{}.csv", q.from.trim(), q.to.trim());
     ctx.audit(&st.db, "faf.exported", json!({ "from": q.from, "to": q.to, "ok": b.summary["ok"] })).await;
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
-    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary, "seal": seal })))
+    let mut summary = b.summary;
+    summary["integrity"] = crate::chain::heads(&st.db, ctx.id).await?; // B159: the chains' heads as exported
+    Ok(Json(json!({ "name": name, "content": b.csv, "summary": summary, "seal": seal })))
 }
 
 /// The companion file (`COMPANION_TABLES`) of the FAF of the same dates, its check and its seal. The FAF itself is the
@@ -1487,7 +1489,9 @@ async fn excise_export(
     ctx.audit(&st.db, "faf.exported", json!({ "tax": "excise", "from": q.from, "to": q.to, "ok": b.summary["ok"] }))
         .await;
     let seal = crate::return_file::faf_seal(&crate::return_file::key(&st.db).await?, b.csv.as_bytes());
-    Ok(Json(json!({ "name": name, "content": b.csv, "summary": b.summary, "seal": seal })))
+    let mut summary = b.summary;
+    summary["integrity"] = crate::chain::heads(&st.db, ctx.id).await?;
+    Ok(Json(json!({ "name": name, "content": b.csv, "summary": summary, "seal": seal })))
 }
 
 #[cfg(test)]

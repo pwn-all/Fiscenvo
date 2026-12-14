@@ -609,3 +609,236 @@ async fn history_of_money_records() {
     let all = ceo.ok("GET", &format!("{base}/audit/amendments?kind=bank_rules"), None).await;
     assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
 }
+
+/// B161: an auditor (an accountant who only reads) for a time: invited with an end date, reads the books, the FAF, the
+/// returns, the audit log and its export, the amendments and the integrity check, changes nothing, every read audited;
+/// at the end date the membership is gone and the company key rotates at the owner's next visit.
+#[tokio::test]
+async fn auditors_read_only_until_their_end_date() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ceo-{run}@audit.ae"), pw).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today();
+    let day = |n: i64| (today + time::Duration::days(n)).to_string();
+    let email = format!("auditor-{run}@kpmg.example");
+    let invite = |body: Value| (format!("{base}/invitations"), body);
+
+    // The invitation: an accountant, with an end date from today to five years out.
+    let cases = [
+        (json!({ "email": email, "role": "viewer", "auditor": true, "valid_until": day(30) }), "role", "invalid"),
+        (json!({ "email": email, "role": "accountant", "auditor": true }), "valid_until", "required"),
+        (
+            json!({ "email": email, "role": "accountant", "auditor": true, "valid_until": day(-1) }),
+            "valid_until",
+            "out_of_range",
+        ),
+        (
+            json!({ "email": email, "role": "accountant", "auditor": true, "valid_until": day(5 * 366 + 1) }),
+            "valid_until",
+            "out_of_range",
+        ),
+        (json!({ "email": email, "role": "accountant", "valid_until": "31/12/2026" }), "valid_until", "invalid_date"),
+    ];
+    for (body, field, code) in cases {
+        let (path, body) = invite(body);
+        let (status, err) = ceo.call("POST", &path, Some(body.clone())).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{body}");
+    }
+    let (path, body) = invite(json!({ "email": email, "role": "accountant", "auditor": true, "valid_until": day(0) }));
+    let inv = ceo.ok("POST", &path, Some(body)).await;
+    assert_eq!(
+        (inv["invitation"]["auditor"].as_bool(), inv["invitation"]["role"].as_str()),
+        (Some(true), Some("accountant"))
+    );
+    // Valid through the end of its last day, UAE time.
+    let end = time::OffsetDateTime::parse(
+        inv["invitation"]["valid_until"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(
+        end.to_offset(time::macros::offset!(+4)),
+        today.next_day().unwrap().midnight().assume_offset(time::macros::offset!(+4))
+    );
+    let mut auditor = Browser::new(&app);
+    auditor.register("Kareem", &email, pw).await;
+    auditor.ok("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let me = members["members"].as_array().unwrap().iter().find(|m| m["name"] == "Kareem").unwrap().clone();
+    assert_eq!((me["auditor"].as_bool(), me["valid_until"].is_string()), (Some(true), true));
+    let uid = me["user_id"].as_str().unwrap().to_string();
+
+    // Reads: the books, the FAF, the returns, the audit log, its export, the amendments, the integrity check.
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    for path in [
+        "invoices",
+        "ledger/reports/trial-balance?as_of=2026-12-31",
+        "faf/check?from=2026-01-01&to=2026-12-31",
+        "filings",
+        "filings/vat/2026-10-01",
+        "audit",
+        "audit/export?format=csv",
+        "audit/amendments",
+        "integrity",
+    ] {
+        let (status, out) = auditor.call("GET", &format!("{base}/{path}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {out}");
+    }
+    // Checking a return file stores nothing: it is a read.
+    let (status, _) = auditor
+        .call("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": "data:text/csv;base64,YQ==" })))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Nothing else: no write of any kind, whatever the area.
+    let member = format!("members/{uid}");
+    for (method, path) in [
+        ("POST", "customers"),
+        ("PUT", "tax-settings"),
+        ("POST", "automation/run"),
+        ("POST", "filings/vat/2026-10-01/approve"),
+        ("DELETE", member.as_str()),
+        ("POST", "chats"),
+    ] {
+        let (status, err) = auditor.call(method, &format!("{base}/{path}"), Some(json!({}))).await;
+        assert_eq!(
+            (status, err["error"].as_str()),
+            (StatusCode::FORBIDDEN, Some("auditor_read_only")),
+            "{method} {path}"
+        );
+    }
+    // Each read is in the owner's audit log.
+    let audit_reads: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND user_id = $2::uuid AND action = 'auditor.read'",
+    )
+    .bind(&cid)
+    .bind(&uid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(audit_reads >= 10, "each read is in the owner's audit log: {audit_reads}");
+    let owners_view = ceo.ok("GET", &format!("{base}/audit?action=auditor.read"), None).await;
+    assert!(
+        owners_view
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["details"]["path"].as_str().is_some_and(|p| p.ends_with("/integrity")))
+    );
+    // Nor through an automation rule saved before they became an auditor: it acts as its saver, and they change nothing.
+    let rule = json!({ "name": "Call new customers", "object": "customer", "event": "created",
+                       "actions": [{ "kind": "task", "text": "Call {name}", "days": 1 }] });
+    let rule =
+        ceo.ok("POST", &format!("{base}/automation-rules"), Some(rule)).await["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE automation_rules SET created_by = $2::uuid WHERE id = $1::uuid")
+        .bind(&rule)
+        .bind(&uid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let runs = ceo.ok("GET", &format!("{base}/automation-rules/{rule}"), None).await["runs"].clone();
+    assert_eq!(
+        (runs[0]["status"].as_str(), runs[0]["error"].as_str()),
+        (Some("skipped"), Some("owner_access")),
+        "{runs}"
+    );
+
+    // The end date passes: the next request finds the membership ended and gone.
+    sqlx::query("UPDATE memberships SET valid_until = now() - interval '1 second' WHERE company_id = $1::uuid AND user_id = $2::uuid")
+        .bind(&cid)
+        .bind(&uid)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, err) = auditor.call("GET", &format!("{base}/invoices"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("membership_expired")));
+    assert_eq!(
+        auditor.call("GET", &format!("{base}/invoices"), None).await.0,
+        StatusCode::NOT_FOUND,
+        "no longer a member"
+    );
+    let (gone, rotate): (bool, bool) = sqlx::query_as(
+        "SELECT NOT EXISTS (SELECT 1 FROM memberships WHERE company_id = $1::uuid AND user_id = $2::uuid), rotate_requested \
+         FROM companies WHERE id = $1::uuid",
+    )
+    .bind(&cid)
+    .bind(&uid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(gone && rotate);
+    // The owner's next visit rotates the company key, as after a revocation.
+    assert_eq!(ceo.ok("POST", &format!("{base}/automation/run"), None).await["rotated"], true);
+    let expired = ceo.ok("GET", &format!("{base}/audit?action=member.expired"), None).await;
+    assert_eq!(expired.as_array().unwrap().len(), 1);
+
+    // Housekeeping ends the memberships no request touched.
+    let mate = format!("temp-{run}@audit.ae");
+    let (path, body) = invite(json!({ "email": mate, "role": "viewer", "valid_until": day(1) }));
+    let inv = ceo.ok("POST", &path, Some(body)).await;
+    let mut temp = Browser::new(&app);
+    temp.register("Temp", &mate, pw).await;
+    temp.ok("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
+    assert_eq!(temp.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::OK, "until tomorrow's end");
+    sqlx::query("UPDATE memberships SET valid_until = now() - interval '1 second' WHERE company_id = $1::uuid AND valid_until IS NOT NULL")
+        .bind(&cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(fiscenvo::team::expire(&db, None).await.unwrap() >= 1);
+    assert_eq!(temp.call("GET", &format!("{base}/invoices"), None).await.0, StatusCode::NOT_FOUND);
+    // An invitation whose access ended before anyone accepted it opens nothing.
+    let late = format!("late-{run}@audit.ae");
+    let (path, body) = invite(json!({ "email": late, "role": "viewer", "valid_until": day(0) }));
+    let inv = ceo.ok("POST", &path, Some(body)).await;
+    sqlx::query("UPDATE invitations SET valid_until = now() - interval '1 second' WHERE id = $1::uuid")
+        .bind(inv["invitation"]["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut slow = Browser::new(&app);
+    slow.register("Late", &late, pw).await;
+    let (status, _) = slow.call("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Made an owner, a member keeps no end date: a company never loses its last owner to a date.
+    let heir = format!("heir-{run}@audit.ae");
+    let (path, body) = invite(json!({ "email": heir, "role": "admin", "valid_until": day(3) }));
+    let inv = ceo.ok("POST", &path, Some(body)).await;
+    let mut next = Browser::new(&app);
+    next.register("Heir", &heir, pw).await;
+    next.ok("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let uid = members["members"].as_array().unwrap().iter().find(|m| m["name"] == "Heir").unwrap()["user_id"].clone();
+    let promote = json!({ "role": "owner", "password": pw });
+    ceo.ok("PUT", &format!("{base}/members/{}/role", uid.as_str().unwrap()), Some(promote)).await;
+    let until: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("SELECT valid_until FROM memberships WHERE company_id = $1::uuid AND user_id = $2::uuid")
+            .bind(&cid)
+            .bind(uid.as_str().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(until, None);
+}

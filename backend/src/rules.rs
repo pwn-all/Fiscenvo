@@ -643,9 +643,11 @@ async fn load_rules(st: &AppState, ctx: &CompanyCtx, only_active: bool) -> AppRe
 /// The context a rule acts in: the company key of this run, the role and access of its saver.
 async fn authority(st: &AppState, visitor: &CompanyCtx, rule: &Rule) -> AppResult<Result<CompanyCtx, &'static str>> {
     let Some(user) = rule.created_by else { return Ok(Err("no_owner")) };
+    // A membership past its end date is gone already, whether or not housekeeping has deleted it (B161).
     let Some(r) = sqlx::query(
-        "SELECT m.role, m.access::text AS access, m.wrapped_dek IS NOT NULL AS has_key, u.email, u.name \
-         FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.user_id = $2",
+        "SELECT m.role, m.access::text AS access, m.wrapped_dek IS NOT NULL AS has_key, m.auditor, u.email, u.name \
+         FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.user_id = $2 \
+         AND (m.valid_until IS NULL OR m.valid_until > now())",
     )
     .bind(visitor.id)
     .bind(user)
@@ -655,7 +657,8 @@ async fn authority(st: &AppState, visitor: &CompanyCtx, rule: &Rule) -> AppResul
         return Ok(Err("owner_gone"));
     };
     let role = Role::parse(r.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
-    if role < Role::Accountant || !r.get::<bool, _>("has_key") {
+    // An auditor changes nothing, not even through a rule they saved before becoming one.
+    if role < Role::Accountant || !r.get::<bool, _>("has_key") || r.get::<bool, _>("auditor") {
         return Ok(Err("owner_access"));
     }
     let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, r.get("access"))?);

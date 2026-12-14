@@ -4,8 +4,8 @@ pub mod access;
 pub mod agent;
 pub mod ai;
 pub mod alerts;
-pub mod approvals;
 pub mod aml;
+pub mod approvals;
 pub mod asp;
 pub mod assembly;
 pub mod attendance;
@@ -18,6 +18,7 @@ pub mod budgets;
 pub mod calc;
 pub mod calls;
 pub mod cash_purchases;
+pub mod chain;
 pub mod cheques;
 pub mod claims;
 pub mod closing;
@@ -32,6 +33,7 @@ pub mod crm_import;
 pub mod crypto;
 pub mod custom_fields;
 pub mod customers;
+pub mod dbsc;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;
@@ -297,6 +299,15 @@ pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError>
     Ok(got.map(|key| Lease { db: db.clone(), key, owner }))
 }
 
+/// `work` holding the lease on `key`, released once it ends whatever it returns: `None` when another holds the lease.
+/// A lease only dropped is released in the background, so a request right after could still find it held.
+pub async fn with_lease<T>(db: &PgPool, key: &str, work: impl std::future::Future<Output = T>) -> AppResult<Option<T>> {
+    let Some(lease) = try_lock(db, key).await? else { return Ok(None) };
+    let out = work.await;
+    lease.release().await;
+    Ok(Some(out))
+}
+
 pub struct Lease {
     db: PgPool,
     key: String,
@@ -360,6 +371,7 @@ pub fn app(state: AppState) -> Router {
         .merge(company::routes())
         .merge(setup::routes())
         .merge(team::routes())
+        .merge(chain::routes())
         .merge(access::routes())
         .merge(customers::routes())
         .merge(invoices::routes())
@@ -388,6 +400,8 @@ pub fn app(state: AppState) -> Router {
         .merge(team::public_routes())
         .merge(registry::public_routes())
         .merge(local::public_routes())
+        .merge(return_file::public_routes())
+        .merge(dbsc::routes())
         .route("/api/health", get(health))
         .merge(private)
         .route("/api/{*rest}", any(|| async { AppError::not_found() }))
@@ -402,8 +416,8 @@ pub fn app(state: AppState) -> Router {
 /// With several instances one of them runs each round (a lease); the others skip it.
 pub async fn housekeeping(st: AppState) {
     loop {
-        match try_lock(&st.db, "housekeeping").await {
-            Ok(Some(_lock)) => housekeeping_round(&st).await,
+        match with_lease(&st.db, "housekeeping", housekeeping_round(&st)).await {
+            Ok(Some(())) => {}
             Ok(None) => tracing::debug!("housekeeping runs on another instance"),
             Err(e) => tracing::warn!("housekeeping lock failed: {e:?}"),
         }
@@ -413,6 +427,12 @@ pub async fn housekeeping(st: AppState) {
 
 async fn housekeeping_round(st: &AppState) {
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&st.db).await;
+    // Memberships past their end date (B161); a member's own request ends theirs at once.
+    match team::expire(&st.db, None).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("ended {n} membership(s) past their end date"),
+        Err(e) => tracing::warn!("membership expiry failed: {e:?}"),
+    }
     let _ = sqlx::query("DELETE FROM invitations WHERE expires_at < now() - interval '30 days'").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM password_resets WHERE expires_at < now()").execute(&st.db).await;
     let _ = sqlx::query("DELETE FROM data_migrations WHERE expires_at < now()").execute(&st.db).await;
@@ -503,4 +523,29 @@ async fn housekeeping_round(st: &AppState) {
     // Today's public exchange rates of the keyless providers, once published (docs/FX-RATES.md).
     fx::refresh(st).await;
     st.guard.purge().await;
+}
+
+#[cfg(test)]
+mod tests {
+    /// A lease only dropped is released in the background, so a request right after could still find it held (B166):
+    /// every holder awaits `release` or runs under `with_lease`, so no lease is bound to an unused name.
+    #[test]
+    fn leases_are_released_not_dropped() {
+        let mut files = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for word in ["lease", "lock"] {
+                for bad in [format!("let _{word}"), format!("Some(_{word})")] {
+                    assert!(!text.contains(&bad), "{}: `{bad}` drops a lease instead of releasing it", p.display());
+                }
+            }
+        }
+    }
 }

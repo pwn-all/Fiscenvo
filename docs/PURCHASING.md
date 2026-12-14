@@ -154,7 +154,8 @@ reads up to 20 new messages:
 - what an attachment is comes from its content, not its name; a PDF with active content (JavaScript, launch actions,
   embedded files) is refused, an attachment above its limit (5 MB, XML 2 MB) or a message above 2 MB is skipped, and
   at most 10 attachments of a message are taken (the rest count as ignored); each
-  refusal is in the run's result (`refused: ["active_content" | "too_large"]`), the settings card and the audit trail
+  refusal is in the run's result (`refused: ["active_content" | "too_large" | "malware"]`: `malware` when the
+  operator's malware scanner flags an attachment), the settings card and the audit trail
   (`bills_mailbox.refused`, reason only);
 - **Only from these senders** (`senders`: addresses or `@domains`): other senders are ignored (empty: everyone). The
   sender address can be forged: the allow-list filters, it does not authenticate;

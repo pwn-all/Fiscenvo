@@ -3,7 +3,9 @@
 //! or the credential format it means, so the files are not encrypted. Instead every export of a VAT, Excise or
 //! Corporate Tax return (JSON, CSV, XLSX, XML, PDF) carries a seal, an HMAC-SHA256 of its content under a key
 //! only this server holds, and `check` tells whether a file is still exactly as exported (docs/TAX-FILING.md
-//! "Return files").
+//! "Return files"). Next to it, an Ed25519 signature of the same content under this installation's key (B162):
+//! anyone with the public key (`GET /api/seal-key`, Settings → About) checks a file offline (`fiscenvo verify-seal`).
+//! Only the vendor's hosted service's key says who made a file; a self-hosted key says it is unchanged since export.
 
 use std::io::Read;
 
@@ -26,6 +28,8 @@ use crate::{AppState, version};
 
 const DOMAIN: &str = "fiscenvo/vat-return/v1";
 const PREFIX: &str = "hmac-sha256:";
+/// The public-key signature after the HMAC in a seal: `hmac-sha256:<id>:<hex>;ed25519:<id>:<base64url>`.
+const ED_PREFIX: &str = "ed25519:";
 /// The largest file the check reads (an FTA Audit File can be megabytes): about what the request body limit
 /// (`auth::BODY_LIMIT`, 8 MiB) holds once base64-encoded.
 // shortcut: a larger file cannot be checked; stream the upload if audit files grow past it.
@@ -41,16 +45,45 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/companies/{cid}/filings/check-file", post(check_file))
 }
 
-/// The server's sealing key, made on first use. Kept in the database: whoever can write there can change the
-/// filed figures themselves, so the key adds no new party to trust.
-pub async fn key(db: &sqlx::PgPool) -> AppResult<Secret32> {
-    sqlx::query("INSERT INTO server_keys (name, secret) VALUES ('vat_return', $1) ON CONFLICT DO NOTHING")
+/// The installation's public sealing key, for anyone checking a file offline (Settings → About).
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/api/seal-key", axum::routing::get(seal_key))
+}
+
+/// The keys that seal return files: the HMAC key only this server checks with, and the Ed25519 key whose public half
+/// anyone checks with (B162).
+pub struct SealKey {
+    hmac: Secret32,
+    ed: ed25519_dalek::SigningKey,
+}
+
+impl SealKey {
+    pub fn new(hmac: Secret32, ed_seed: &[u8; 32]) -> Self {
+        Self { hmac, ed: ed25519_dalek::SigningKey::from_bytes(ed_seed) }
+    }
+
+    pub fn public(&self) -> ed25519_dalek::VerifyingKey {
+        self.ed.verifying_key()
+    }
+}
+
+/// A server key made on first use. Kept in the database: whoever can write there can change the filed figures
+/// themselves, so the key adds no new party to trust.
+async fn server_key(db: &sqlx::PgPool, name: &str) -> AppResult<Secret32> {
+    sqlx::query("INSERT INTO server_keys (name, secret) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(name)
         .bind(crypto::random_bytes::<32>().as_slice())
         .execute(db)
         .await?;
     let k: Vec<u8> =
-        sqlx::query_scalar("SELECT secret FROM server_keys WHERE name = 'vat_return'").fetch_one(db).await?;
-    Ok(Secret32::new(k.try_into().map_err(|_| AppError::internal("server_keys.vat_return is not 32 bytes"))?))
+        sqlx::query_scalar("SELECT secret FROM server_keys WHERE name = $1").bind(name).fetch_one(db).await?;
+    Ok(Secret32::new(k.try_into().map_err(|_| AppError::internal(format!("server_keys.{name} is not 32 bytes")))?))
+}
+
+/// The server's sealing keys: `vat_return` (HMAC) and `seal_ed25519` (the Ed25519 seed).
+pub async fn key(db: &sqlx::PgPool) -> AppResult<SealKey> {
+    let hmac = server_key(db, "vat_return").await?;
+    Ok(SealKey::new(hmac, &*server_key(db, "seal_ed25519").await?))
 }
 
 /// Names the key in each seal, so a file sealed by another server reads as such, not as changed.
@@ -58,27 +91,74 @@ fn key_id(key: &Secret32) -> String {
     crypto::hex(&crypto::hkdf32(key.as_slice(), b"", b"fiscenvo vat return key id")[..6])
 }
 
+/// Names a public key in a seal and on Settings → About: the first 6 bytes of its SHA-256, in hex.
+pub fn public_key_id(key: &ed25519_dalek::VerifyingKey) -> String {
+    crypto::hex(&crypto::sha256(key.as_bytes())[..6])
+}
+
+/// What both the HMAC and the signature cover: the domain, the format and the content.
+fn sealed_message(format: &str, content: &[u8]) -> Vec<u8> {
+    [format!("{DOMAIN}\n{format}\n").as_bytes(), content].concat()
+}
+
 fn mac(key: &Secret32, format: &str, content: &[u8]) -> Vec<u8> {
     let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_slice()).expect("any key length");
-    m.update(format!("{DOMAIN}\n{format}\n").as_bytes());
-    m.update(content);
+    m.update(&sealed_message(format, content));
     m.finalize().into_bytes().to_vec()
 }
 
-/// `hmac-sha256:<key id>:<hex>`.
-fn seal(key: &Secret32, format: &str, content: &[u8]) -> String {
-    format!("{PREFIX}{}:{}", key_id(key), crypto::hex(&mac(key, format, content)))
+/// `hmac-sha256:<key id>:<hex>;ed25519:<public key id>:<base64url signature>` (no comma or whitespace: a CSV cell and
+/// the PDF's last line hold it as it is).
+fn seal(key: &SealKey, format: &str, content: &[u8]) -> String {
+    use ed25519_dalek::Signer;
+    let signature = key.ed.sign(&sealed_message(format, content));
+    format!(
+        "{PREFIX}{}:{};{ED_PREFIX}{}:{}",
+        key_id(&key.hmac),
+        crypto::hex(&mac(&key.hmac, format, content)),
+        public_key_id(&key.public()),
+        crypto::b64u(&signature.to_bytes())
+    )
 }
 
-fn verdict(key: &Secret32, format: &str, content: &[u8], seal: Option<&str>) -> &'static str {
-    let Some((id, tag)) = seal.and_then(|s| s.trim().strip_prefix(PREFIX)?.split_once(':')) else {
+/// The Ed25519 part of a seal checked with `public`: `unchanged`, `changed`, `unknown_key` (another key signed it) or
+/// `unsigned` (no signature: a file sealed before B162, which only its server checks).
+fn signature_verdict(
+    public: &ed25519_dalek::VerifyingKey,
+    format: &str,
+    content: &[u8],
+    part: Option<&str>,
+) -> &'static str {
+    let Some((id, sig)) = part.and_then(|p| p.strip_prefix(ED_PREFIX)?.split_once(':')) else { return "unsigned" };
+    if id != public_key_id(public) {
+        return "unknown_key";
+    }
+    let valid = crypto::b64u_decode(sig)
+        .and_then(|b| ed25519_dalek::Signature::from_slice(&b).ok())
+        .is_some_and(|sig| public.verify_strict(&sealed_message(format, content), &sig).is_ok());
+    if valid { "unchanged" } else { "changed" }
+}
+
+/// The seal's HMAC, and its signature when it has one (a file sealed before B162 has none and still checks).
+fn verdict(key: &SealKey, format: &str, content: &[u8], seal: Option<&str>) -> &'static str {
+    let mut parts = seal.unwrap_or_default().trim().split(';');
+    let Some((id, tag)) = parts.next().and_then(|s| s.strip_prefix(PREFIX)?.split_once(':')) else {
         return "unsigned";
     };
-    if id != key_id(key) {
+    if id != key_id(&key.hmac) {
         return "unknown_key";
     }
     let tag = data_encoding::HEXLOWER.decode(tag.as_bytes()).unwrap_or_default();
-    if crypto::ct_eq(&tag, &mac(key, format, content)) { "unchanged" } else { "changed" }
+    if !crypto::ct_eq(&tag, &mac(&key.hmac, format, content)) {
+        return "changed";
+    }
+    match (parts.next(), parts.next()) {
+        (None, _) => "unchanged",
+        (Some(part), None) if signature_verdict(&key.public(), format, content, Some(part)) == "unchanged" => {
+            "unchanged"
+        }
+        _ => "changed",
+    }
 }
 
 fn text(v: &Value) -> String {
@@ -94,14 +174,14 @@ fn boxes(doc: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// The export document (`filings::export_json`) with its seal over the compact JSON of the rest.
-pub fn json(key: &Secret32, mut doc: Value) -> String {
+pub fn json(key: &SealKey, mut doc: Value) -> String {
     let s = seal(key, "json", &serde_json::to_vec(&doc).expect("serialises"));
     doc["signature"] = json!(s);
     serde_json::to_string_pretty(&doc).expect("serialises")
 }
 
 /// The boxes in EmaraTax order, then one row per detail of the return and the seal row over everything above it.
-pub fn csv(key: &Secret32, doc: &Value) -> String {
+pub fn csv(key: &SealKey, doc: &Value) -> String {
     let mut out = "box,label,amount_aed,vat_aed,adjustment_aed\n".to_string();
     for b in boxes(doc) {
         out += &[&b["box"], &b["label"], &b["amount"], &b["vat"], &b["adjustment"]].map(csv_cell).join(",");
@@ -114,13 +194,13 @@ pub fn csv(key: &Secret32, doc: &Value) -> String {
 }
 
 /// `body` and a last row, `"signature","<seal>"`, over everything above it (a byte order mark aside, as `check` reads).
-pub fn seal_csv(key: &Secret32, body: String) -> String {
+pub fn seal_csv(key: &SealKey, body: String) -> String {
     let s = seal(key, "csv", body.strip_prefix('\u{feff}').unwrap_or(&body).as_bytes());
     body + &format!("{},{}\n", csv_cell(&json!("signature")), csv_cell(&json!(s)))
 }
 
 /// `sheet` as a workbook whose last row is the seal, over every part of the workbook but the seal's own text.
-fn seal_sheet(key: &Secret32, mut sheet: Sheet) -> Vec<u8> {
+fn seal_sheet(key: &SealKey, mut sheet: Sheet) -> Vec<u8> {
     // Sealed like the check reads it: the workbook with the seal's text left out (`xlsx_parts`).
     sheet.rows.push(vec!["Signature".into(), PREFIX.into()]);
     // Our own workbook: no size limit (a long Excise return is megabytes); only an upload is bounded.
@@ -133,12 +213,12 @@ fn seal_sheet(key: &Secret32, mut sheet: Sheet) -> Vec<u8> {
 /// The seal of an FTA Audit File, kept beside it as `<file>.seal`: Appendix 5 has no field for it and nothing may
 /// follow the last table (`faf::verify`), so the file the FTA reads stays exactly in its format (RD 3.1.3: "The
 /// taxpayer should not be able to modify any value in the FAF").
-pub fn faf_seal(key: &Secret32, csv: &[u8]) -> String {
+pub fn faf_seal(key: &SealKey, csv: &[u8]) -> String {
     format!("{}\n", seal(key, "faf", csv))
 }
 
 /// `pdf` with a last line holding the seal over every byte before it.
-fn seal_pdf(key: &Secret32, mut pdf: Vec<u8>) -> Vec<u8> {
+fn seal_pdf(key: &SealKey, mut pdf: Vec<u8>) -> Vec<u8> {
     let s = seal(key, "pdf", &pdf);
     pdf.extend_from_slice(PDF_SEAL);
     pdf.extend_from_slice(s.as_bytes());
@@ -149,7 +229,7 @@ fn seal_pdf(key: &Secret32, mut pdf: Vec<u8>) -> Vec<u8> {
 /// A return's table (the Excise EX200 with its declarations, the Corporate Tax transfer pricing schedule) as a
 /// sealed CSV, XLSX or PDF named `name`.
 pub async fn table(
-    key: &Secret32,
+    key: &SealKey,
     format: &str,
     name: &str,
     title: &str,
@@ -195,7 +275,7 @@ pub async fn sealed_list(
 }
 
 /// Records as a sealed CSV: a row per record with `columns`, nested values as JSON, then the seal row.
-pub fn list_csv(key: &Secret32, columns: &[&str], rows: &[Value]) -> String {
+pub fn list_csv(key: &SealKey, columns: &[&str], rows: &[Value]) -> String {
     let mut out = columns.iter().map(|c| csv_cell(&json!(c))).collect::<Vec<_>>().join(",") + "\n";
     for r in rows {
         let cell = |c: &&str| match &r[*c] {
@@ -312,7 +392,18 @@ fn details(doc: &Value) -> Vec<(&'static str, String)> {
         }
     }
     out.extend(entered(doc));
+    out.extend(heads(doc));
     out
+}
+
+/// The heads of the integrity chains the file carries (B159), `<seq>:<hash>` as `GET /integrity` takes them.
+pub(crate) fn heads(doc: &Value) -> Vec<(&'static str, String)> {
+    let head = |h: &Value| h.is_object().then(|| format!("{}:{}", text(&h["seq"]), text(&h["hash"])));
+    let i = &doc["integrity"];
+    [("audit_chain", head(&i["audit"])), ("postings_chain", head(&i["postings"]))]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect()
 }
 
 /// What box 7 and box 6 carry beyond their figures: the customs declaration and why box 7 adjusts the imports, and the
@@ -332,7 +423,7 @@ fn entered(doc: &Value) -> Vec<(&'static str, String)> {
 
 /// The return in EmaraTax VAT 201 box order with the taxpayer and the software that produced it (RD 3.1). The
 /// seal, in the last row, covers every part of the workbook but its own text.
-pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
+pub fn xlsx_file(key: &SealKey, doc: &Value) -> Vec<u8> {
     let cells = ["box", "label", "amount", "vat", "adjustment"];
     let rows: Vec<Vec<String>> = boxes(doc).map(|b| cells.iter().map(|k| text(&b[*k])).collect()).collect();
     let t = &doc["taxpayer"];
@@ -353,7 +444,7 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
     if let Some(r) = doc["vendor_fta_registration"].as_str() {
         notes.push(format!("Vendor FTA registration {r}"));
     }
-    notes.extend(entered(doc).into_iter().map(|(k, v)| format!("{k} {v}")));
+    notes.extend(entered(doc).into_iter().chain(heads(doc)).map(|(k, v)| format!("{k} {v}")));
     let sheet = Sheet {
         title: "VAT Return (VAT 201)".into(),
         note: notes.join(" · "),
@@ -369,7 +460,7 @@ pub fn xlsx_file(key: &Secret32, doc: &Value) -> Vec<u8> {
 
 /// The VAT 201 return as XML: the same content as the other files, the software's name and version, and the
 /// seal as the last element, over the document without that element.
-pub fn xml(key: &Secret32, doc: &Value) -> String {
+pub fn xml(key: &SealKey, doc: &Value) -> String {
     let t = &doc["taxpayer"];
     let el = |name: &str, v: &Value| match v {
         Value::Null => String::new(),
@@ -425,6 +516,11 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
         let r = &f["recorded_6"];
         x += &format!("  <RecordedBox6>{}{}</RecordedBox6>\n", el("Amount", &r["amount"]), el("VAT", &r["vat"]));
     }
+    let chains = heads(doc);
+    if !chains.is_empty() {
+        let el = |(k, v): &(&str, String)| format!("<Chain name=\"{k}\">{}</Chain>", xml_text(v));
+        x += &format!("  <Integrity>{}</Integrity>\n", chains.iter().map(el).collect::<String>());
+    }
     x += "  ";
     let tail = "\n</VATReturn>\n";
     let s = seal(key, "xml", format!("{x}{tail}").as_bytes());
@@ -435,55 +531,121 @@ pub fn xml(key: &Secret32, doc: &Value) -> String {
 /// its seal by `check_faf`): `unchanged` (exactly as this server exported it), `changed`, `unknown_key` (sealed by
 /// another server) or `unsigned` (no seal found: not a return file from this app, an export older than the seal, or
 /// a file saved again by another program).
-pub fn check(key: &Secret32, bytes: &[u8]) -> Value {
+pub fn check(key: &SealKey, bytes: &[u8]) -> Value {
+    inspect(&|format, content, seal| verdict(key, format, content, seal), bytes)
+}
+
+/// How a seal is judged once the content it covers is found: by this server (`verdict`), or offline with only the
+/// public key (`verify_offline`).
+type Judge<'a> = &'a dyn Fn(&str, &[u8], Option<&str>) -> &'static str;
+
+fn inspect(judge: Judge, bytes: &[u8]) -> Value {
     let (format, status) = if bytes.starts_with(b"PK\x03\x04") {
-        ("xlsx", check_xlsx(key, bytes))
+        ("xlsx", check_xlsx(judge, bytes))
     } else if bytes.starts_with(b"%PDF-") {
-        ("pdf", check_pdf(key, bytes))
+        ("pdf", check_pdf(judge, bytes))
     } else if bytes.starts_with(FAF_START) {
         ("faf", "unsigned") // its seal is a file of its own (`check_faf`)
     } else {
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&*text);
         match text.trim_start().as_bytes().first() {
-            Some(b'{') => ("json", check_json(key, text)),
-            Some(b'<') => ("xml", check_xml(key, text)),
-            _ => ("csv", check_csv(key, text)),
+            Some(b'{') => ("json", check_json(judge, text)),
+            Some(b'<') => ("xml", check_xml(judge, text)),
+            _ => ("csv", check_csv(judge, text)),
         }
     };
     json!({ "format": format, "status": status })
 }
 
 /// An FTA Audit File and the content of its `.seal` file.
-pub fn check_faf(key: &Secret32, bytes: &[u8], seal: &str) -> Value {
+pub fn check_faf(key: &SealKey, bytes: &[u8], seal: &str) -> Value {
     let found = seal.split_whitespace().find(|t| t.starts_with(PREFIX));
     json!({ "format": "faf", "status": verdict(key, "faf", bytes, found) })
 }
 
-fn check_json(key: &Secret32, text: &str) -> &'static str {
+/// A file (and an FTA Audit File's `.seal`) checked with only the public key `public` (B162): `{format, status,
+/// key_id}`, `status` as `check` says it, `unsigned` also for a file sealed before files were signed.
+pub fn verify_offline(public: &ed25519_dalek::VerifyingKey, bytes: &[u8], faf_seal: Option<&str>) -> Value {
+    let judge = |format: &str, content: &[u8], seal: Option<&str>| {
+        let part = seal.and_then(|s| s.trim().split(';').find(|p| p.starts_with(ED_PREFIX)));
+        signature_verdict(public, format, content, part)
+    };
+    let mut out = match faf_seal.filter(|s| !s.trim().is_empty()) {
+        Some(seal) => {
+            let found = seal.split_whitespace().find(|t| t.starts_with(PREFIX));
+            json!({ "format": "faf", "status": judge("faf", bytes, found) })
+        }
+        None => inspect(&judge, bytes),
+    };
+    out["key_id"] = json!(public_key_id(public));
+    out
+}
+
+/// `fiscenvo verify-seal --key <public key> <file> [<file>.seal]` (`main.rs`): a return file, an audit trail export or
+/// an FTA Audit File with its `.seal` checked offline with only the public key (base64, as `GET /api/seal-key` gives
+/// it). Prints `{format, status, key_id}`; exit code 0 when unchanged, 1 when not, 2 on a usage error.
+pub fn verify_cli(args: &[String]) -> i32 {
+    let usage = |e: &str| {
+        eprintln!("{e}\nusage: fiscenvo verify-seal --key <public key> <file> [<file>.seal]");
+        2
+    };
+    let [flag, public, file, rest @ ..] = args else { return usage("missing arguments") };
+    if flag != "--key" || rest.len() > 1 {
+        return usage("unexpected arguments");
+    }
+    let public = base64::engine::general_purpose::STANDARD
+        .decode(public.trim())
+        .ok()
+        .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        .and_then(|k| ed25519_dalek::VerifyingKey::from_bytes(&k).ok());
+    let Some(public) = public else { return usage("--key: not an Ed25519 public key") };
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) => return usage(&format!("{file}: {e}")),
+    };
+    let seal = match rest.first().map(std::fs::read_to_string).transpose() {
+        Ok(s) => s,
+        Err(e) => return usage(&format!("seal file: {e}")),
+    };
+    let out = verify_offline(&public, &bytes, seal.as_deref());
+    println!("{out}");
+    if out["status"] == "unchanged" { 0 } else { 1 }
+}
+
+/// `GET /api/seal-key`: the public key that checks this installation's return files offline.
+async fn seal_key(State(st): State<AppState>) -> AppResult<Json<Value>> {
+    let public = key(&st.db).await?.public();
+    Ok(Json(json!({
+        "algorithm": "ed25519", "key_id": public_key_id(&public),
+        "public_key": base64::engine::general_purpose::STANDARD.encode(public.as_bytes()),
+    })))
+}
+
+fn check_json(judge: Judge, text: &str) -> &'static str {
     let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(text) else { return "unsigned" };
     // As written by the export: a key given twice (a reader may take the other one) would be outside the seal.
     let exact = serde_json::to_string_pretty(&doc).is_ok_and(|p| p == text.trim());
     let s = doc.remove("signature");
     let content = serde_json::to_vec(&doc).expect("serialises");
-    match verdict(key, "json", &content, s.as_ref().and_then(Value::as_str)) {
+    match judge("json", &content, s.as_ref().and_then(Value::as_str)) {
         "unchanged" if !exact => "changed",
         v => v,
     }
 }
 
-fn check_csv(key: &Secret32, text: &str) -> &'static str {
+fn check_csv(judge: Judge, text: &str) -> &'static str {
     let body = text.trim_end_matches(['\r', '\n']);
     let start = body.rfind('\n').map_or(0, |i| i + 1);
     let cells: Vec<&str> = body[start..].split(',').map(|c| c.trim_matches('"')).collect();
     match cells[..] {
-        ["signature", seal] => verdict(key, "csv", &text.as_bytes()[..start], Some(seal)),
+        ["signature", seal] => judge("csv", &text.as_bytes()[..start], Some(seal)),
         ["signature", ..] => "changed", // another cell on the seal's row would be outside the seal
         _ => "unsigned",
     }
 }
 
-fn check_xml(key: &Secret32, text: &str) -> &'static str {
+fn check_xml(judge: Judge, text: &str) -> &'static str {
     let Ok(doc) = crate::validate::xml(text) else { return "unsigned" };
     let Some(sig) = doc.root_element().children().rfind(|n| n.has_tag_name("Signature")) else { return "unsigned" };
     let (r, seal) = (sig.range(), sig.text().unwrap_or_default());
@@ -491,7 +653,7 @@ fn check_xml(key: &Secret32, text: &str) -> &'static str {
     if text[r.clone()] != format!("<Signature>{seal}</Signature>") {
         return "changed";
     }
-    verdict(key, "xml", format!("{}{}", &text[..r.start], &text[r.end..]).as_bytes(), Some(seal))
+    judge("xml", format!("{}{}", &text[..r.start], &text[r.end..]).as_bytes(), Some(seal))
 }
 
 /// What the seal of a workbook covers: every part, by name and byte for byte, with only the seal's text (the last
@@ -537,18 +699,18 @@ fn xlsx_parts(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, String), &'static 
     Ok((content, seal))
 }
 
-fn check_pdf(key: &Secret32, bytes: &[u8]) -> &'static str {
+fn check_pdf(judge: Judge, bytes: &[u8]) -> &'static str {
     let Some(at) = bytes.windows(PDF_SEAL.len()).rposition(|w| w == PDF_SEAL) else { return "unsigned" };
     // Nothing may follow the seal: an update appended to a PDF changes what a reader shows.
     match std::str::from_utf8(&bytes[at + PDF_SEAL.len()..]).map(|s| s.trim_end_matches(['\r', '\n'])) {
-        Ok(s) if !s.contains(char::is_whitespace) => verdict(key, "pdf", &bytes[..at], Some(s)),
+        Ok(s) if !s.contains(char::is_whitespace) => judge("pdf", &bytes[..at], Some(s)),
         _ => "changed",
     }
 }
 
-fn check_xlsx(key: &Secret32, bytes: &[u8]) -> &'static str {
+fn check_xlsx(judge: Judge, bytes: &[u8]) -> &'static str {
     match xlsx_parts(bytes, MAX) {
-        Ok((content, seal)) => verdict(key, "xlsx", &content, Some(&seal)),
+        Ok((content, seal)) => judge("xlsx", &content, Some(&seal)),
         Err(status) => status,
     }
 }
@@ -588,6 +750,11 @@ async fn check_file(State(st): State<AppState>, _ctx: CompanyCtx, Input(req): In
 mod tests {
     use super::*;
 
+    /// A server's keys: the HMAC key and the Ed25519 seed from one byte.
+    fn test_key(n: u8) -> SealKey {
+        SealKey::new(Secret32::new([n; 32]), &[n.wrapping_add(100); 32])
+    }
+
     fn doc() -> Value {
         json!({
             "form": "VAT201", "generator": "Fiscenvo 0.1.0 (community build)", "generated_at": "2026-12-12T10:00:00Z",
@@ -605,9 +772,9 @@ mod tests {
 
     #[test]
     fn every_format_round_trips_and_shows_a_change() {
-        let key = Secret32::new([3u8; 32]);
-        let other = Secret32::new([4u8; 32]);
-        let status = |k: &Secret32, b: &[u8]| check(k, b)["status"].as_str().unwrap().to_string();
+        let key = test_key(3);
+        let other = test_key(4);
+        let status = |k: &SealKey, b: &[u8]| check(k, b)["status"].as_str().unwrap().to_string();
         let files: Vec<(&str, Vec<u8>)> = vec![
             ("json", json(&key, doc()).into_bytes()),
             ("csv", csv(&key, &doc()).into_bytes()),
@@ -667,7 +834,7 @@ mod tests {
 
     #[test]
     fn nothing_shown_is_outside_the_seal() {
-        let key = Secret32::new([3u8; 32]);
+        let key = test_key(3);
         let status = |b: &[u8]| check(&key, b)["status"].as_str().unwrap().to_string();
         let book = xlsx_file(&key, &doc());
         let same = |name: &str, body: String| Some((name.to_string(), body));
@@ -736,7 +903,7 @@ mod tests {
 
     #[test]
     fn a_workbook_of_megabytes_is_sealed_and_checked() {
-        let key = Secret32::new([3u8; 32]);
+        let key = test_key(3);
         let row = |i: usize| {
             vec!["EX201".into(), i.to_string(), "Cola 330 ml, imported through Jebel Ali".into(), "1.00".into()]
         };
@@ -749,7 +916,7 @@ mod tests {
 
     #[test]
     fn xml_is_well_formed_with_the_boxes() {
-        let key = Secret32::new([3u8; 32]);
+        let key = test_key(3);
         let x = xml(&key, &doc());
         let d = roxmltree::Document::parse(&x).expect("well-formed");
         let root = d.root_element();
@@ -784,5 +951,59 @@ mod tests {
         plain.as_object_mut().unwrap().remove("vendor_fta_registration");
         assert!(!xml(&key, &plain).contains("VendorFTARegistration"));
         assert!(!csv(&key, &plain).contains("vendor_fta_registration"));
+    }
+
+    /// B162: every format checks offline with only the public key; a byte changed or another installation's key does
+    /// not; a file sealed before signatures (HMAC only) still checks on its server and is unsigned offline.
+    #[test]
+    fn files_verify_offline_with_the_public_key() {
+        let (key, other) = (test_key(3), test_key(4));
+        let public = key.public();
+        let offline = |b: &[u8]| verify_offline(&public, b, None)["status"].as_str().unwrap().to_string();
+        let sheet = io::table_sheet("Excise Tax Return (EX200)", vec![], vec!["Box".into()], vec![vec!["1".into()]]);
+        let pdf_body = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF".to_vec();
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("json", json(&key, doc()).into_bytes()),
+            ("csv", csv(&key, &doc()).into_bytes()),
+            ("xml", xml(&key, &doc()).into_bytes()),
+            ("xlsx", xlsx_file(&key, &doc())),
+            ("xlsx", seal_sheet(&key, sheet)),
+            ("pdf", seal_pdf(&key, pdf_body)),
+        ];
+        for (format, file) in &files {
+            let out = verify_offline(&public, file, None);
+            assert_eq!(
+                (out["format"].as_str(), out["status"].as_str()),
+                (Some(*format), Some("unchanged")),
+                "{format}"
+            );
+            assert_eq!(out["key_id"], public_key_id(&public));
+            assert_eq!(verify_offline(&other.public(), file, None)["status"], "unknown_key", "{format}");
+            // One byte of the content changed (the first byte after the format's header).
+            let mut tampered = file.clone();
+            let at = if *format == "xlsx" { tampered.len() / 2 } else { 12 };
+            tampered[at] ^= 0x01;
+            assert_ne!(offline(&tampered), "unchanged", "{format}");
+            assert_eq!(check(&key, file)["status"], "unchanged", "the server's own check, both seals");
+        }
+        // The FTA Audit File and its `.seal`.
+        let faf = b"CompInfoStart\r\nTRN,Name\r\n".to_vec();
+        let seal = faf_seal(&key, &faf);
+        assert_eq!(verify_offline(&public, &faf, Some(&seal))["status"], "unchanged");
+        assert_eq!(verify_offline(&public, b"CompInfoStart\r\nTRN,Other\r\n", Some(&seal))["status"], "changed");
+        // A seal of before B162 (the HMAC alone) still checks on its server, and is unsigned offline.
+        let mut old = json(&key, doc());
+        let full = serde_json::from_str::<Value>(&old).unwrap()["signature"].as_str().unwrap().to_string();
+        old = old.replace(&full, full.split(';').next().unwrap());
+        assert_eq!(check(&key, old.as_bytes())["status"], "unchanged");
+        assert_eq!(offline(old.as_bytes()), "unsigned");
+        // A signature swapped for another installation's, the HMAC kept: changed for the server, unknown offline.
+        let theirs =
+            serde_json::from_str::<Value>(&json(&other, doc())).unwrap()["signature"].as_str().unwrap().to_string();
+        let swapped = json(&key, doc()).replace(full.split(';').nth(1).unwrap(), theirs.split(';').nth(1).unwrap());
+        assert_eq!(check(&key, swapped.as_bytes())["status"], "changed");
+        assert_eq!(offline(swapped.as_bytes()), "unknown_key");
+        // The seal holds no comma or whitespace: a CSV cell and the PDF's last line keep it whole.
+        assert!(!full.contains(',') && !full.contains(char::is_whitespace), "{full}");
     }
 }

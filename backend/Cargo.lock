@@ -1359,6 +1359,7 @@ dependencies = [
  "uuid",
  "wasmparser 0.261.0",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
  "zip",

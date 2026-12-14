@@ -9,7 +9,7 @@
 	import AuthShell from '#lib/components/AuthShell.svelte';
 	import type { Role } from '#lib/types.ts';
 
-	type Preview = { company_name: string; email: string; role: Role; invited_by: string; expires_at: string };
+	type Preview = { company_name: string; email: string; role: Role; invited_by: string; expires_at: string; valid_until?: string | null; auditor?: boolean };
 
 	let token = $state('');
 	let preview = $state<Preview | null>(null);
@@ -78,6 +78,13 @@
 					role: tc('role', preview.role)
 				})}
 			</p>
+			{#if preview.auditor || preview.valid_until}
+				<p class="row">
+					{#if preview.auditor}<span class="badge info">{t('ig.badge_auditor')}</span>{/if}
+					{#if preview.valid_until}<span class="badge">{t('ig.badge_until', { date: date(preview.valid_until) })}</span>{/if}
+				</p>
+				{#if preview.auditor}<p class="small muted">{t('ig.auditor_hint')}</p>{/if}
+			{/if}
 			<p class="small muted">{t('invp.expires', { date: date(preview.expires_at) })}</p>
 			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 

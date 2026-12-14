@@ -56,7 +56,8 @@ pub fn public_routes() -> Router<AppState> {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
     let members = sqlx::query(
         "SELECT u.id, u.name, u.email, m.role, m.created_at, m.wrapped_dek IS NOT NULL AS has_key, m.access::text AS access, \
-                u.password_change_required FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 ORDER BY m.created_at",
+                u.password_change_required, m.valid_until, m.auditor FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.company_id = $1 ORDER BY m.created_at",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -69,7 +70,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
     }
     let invitations = if ctx.role >= Role::Admin {
         sqlx::query(
-            "SELECT i.id, i.email, i.role, i.expires_at, u.name AS invited_by FROM invitations i \
+            "SELECT i.id, i.email, i.role, i.expires_at, i.valid_until, i.auditor, u.name AS invited_by FROM invitations i \
              JOIN users u ON u.id = i.invited_by WHERE i.company_id = $1 AND i.expires_at > now() ORDER BY i.created_at",
         )
         .bind(ctx.id)
@@ -84,10 +85,12 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<ser
             "role": r.get::<String, _>("role"), "joined_at": rfc3339(r.get("created_at")), "has_key": r.get::<bool, _>("has_key"),
             "access": Role::parse(r.get("role")).and_then(|role| crate::access::limits(role, r.get("access")).ok()),
             "password_change_required": r.get::<bool, _>("password_change_required"),
+            "valid_until": r.get::<Option<OffsetDateTime>, _>("valid_until").map(rfc3339), "auditor": r.get::<bool, _>("auditor"),
         })).collect::<Vec<_>>(),
         "invitations": invitations.iter().map(|r| json!({
             "id": r.get::<Uuid, _>("id"), "email": r.get::<String, _>("email"), "role": r.get::<String, _>("role"),
             "invited_by": r.get::<String, _>("invited_by"), "expires_at": rfc3339(r.get("expires_at")),
+            "valid_until": r.get::<Option<OffsetDateTime>, _>("valid_until").map(rfc3339), "auditor": r.get::<bool, _>("auditor"),
         })).collect::<Vec<_>>(),
     })))
 }
@@ -102,6 +105,18 @@ pub(crate) fn can_manage(actor: Role, target: Role) -> bool {
 struct InviteIn {
     email: String,
     role: String,
+    /// The last day (UAE time) of the membership, `YYYY-MM-DD`; none: until revoked (B161).
+    valid_until: Option<String>,
+    /// An auditor: an accountant who reads every area and the audit log and changes nothing; needs `valid_until`.
+    auditor: bool,
+}
+
+/// The most a membership's end date may lie ahead.
+const MEMBERSHIP_MAX_DAYS: i64 = 5 * 366;
+
+/// The end of the UAE day `last`: when a membership valid until then ends.
+fn end_of_day(last: time::Date) -> OffsetDateTime {
+    last.next_day().unwrap_or(last).midnight().assume_offset(time::macros::offset!(+4)).to_offset(time::UtcOffset::UTC)
 }
 
 /// The company key is encrypted with a key derived from a random token. Only the token's hash is
@@ -114,9 +129,28 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
         e.add("email", "invalid_email");
     }
     let role = Role::parse(&req.role).filter(|r| *r != Role::Owner);
-    if role.is_none() {
-        e.add("role", "invalid");
+    if role.is_none() || (req.auditor && role != Some(Role::Accountant)) {
+        e.add("role", "invalid"); // an auditor is an accountant that only reads
     }
+    let today = crate::invoices::today();
+    let valid_until = match req.valid_until.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        None if req.auditor => {
+            e.add("valid_until", "required"); // an auditor's access is always for a time
+            None
+        }
+        None => None,
+        Some(d) => match crate::validate::parse_date(d) {
+            None => {
+                e.add("valid_until", "invalid_date");
+                None
+            }
+            Some(d) if d < today || d > today + Duration::days(MEMBERSHIP_MAX_DAYS) => {
+                e.add("valid_until", "out_of_range");
+                None
+            }
+            Some(d) => Some(end_of_day(d)),
+        },
+    };
     e.finish()?;
     let role = role.unwrap();
     if !can_manage(ctx.role, role) {
@@ -138,8 +172,8 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     let expires_at = OffsetDateTime::now_utc() + Duration::days(INVITE_DAYS);
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
-        "INSERT INTO invitations (id, company_id, email, role, token_hash, wrapped_dek, key_version, invited_by, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO invitations (id, company_id, email, role, token_hash, wrapped_dek, key_version, invited_by, expires_at, \
+         valid_until, auditor) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(ctx.id)
@@ -150,10 +184,14 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     .bind(ctx.key_version)
     .bind(ctx.auth.user_id)
     .bind(expires_at)
+    .bind(valid_until)
+    .bind(req.auditor)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "member.invited", json!({ "email": email, "role": role.as_str() })).await;
+    let until = valid_until.map(rfc3339);
+    let details = json!({ "email": email, "role": role.as_str(), "auditor": req.auditor, "valid_until": until });
+    ctx.audit(&st.db, "member.invited", details).await;
     let emailed = st.mailer.is_some() && {
         let company = ctx.profile(&st.db).await?;
         let link = format!("{}/invite#{}", st.cfg.public_url, crypto::b64u(&token));
@@ -163,7 +201,8 @@ async fn invite(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "invitation": { "id": id, "email": email, "role": role.as_str(), "invited_by": ctx.auth.name, "expires_at": rfc3339(expires_at) },
+            "invitation": { "id": id, "email": email, "role": role.as_str(), "invited_by": ctx.auth.name, "expires_at": rfc3339(expires_at),
+                            "valid_until": until, "auditor": req.auditor },
             "token": crypto::b64u(&token),
             "emailed": emailed,
         })),
@@ -207,14 +246,18 @@ struct OpenInvite {
     key_version: i32,
     invited_by: String,
     expires_at: OffsetDateTime,
+    valid_until: Option<OffsetDateTime>,
+    auditor: bool,
     dek: Secret32,
 }
 
 async fn open_invite(st: &AppState, token: &str) -> AppResult<OpenInvite> {
     let token = crypto::b64u_decode(token).filter(|t| t.len() == 32).ok_or_else(AppError::not_found)?;
     let r = sqlx::query(
-        "SELECT i.id, i.company_id, i.email, i.role, i.wrapped_dek, i.key_version, i.expires_at, u.name AS invited_by \
-         FROM invitations i JOIN users u ON u.id = i.invited_by WHERE i.token_hash = $1 AND i.expires_at > now()",
+        "SELECT i.id, i.company_id, i.email, i.role, i.wrapped_dek, i.key_version, i.expires_at, i.valid_until, i.auditor, \
+                u.name AS invited_by \
+         FROM invitations i JOIN users u ON u.id = i.invited_by WHERE i.token_hash = $1 AND i.expires_at > now() \
+         AND (i.valid_until IS NULL OR i.valid_until > now())", // the access it offers has ended already
     )
     .bind(crypto::sha256(&token).as_slice())
     .fetch_optional(&st.db)
@@ -235,6 +278,8 @@ async fn open_invite(st: &AppState, token: &str) -> AppResult<OpenInvite> {
         key_version,
         invited_by: r.get("invited_by"),
         expires_at: r.get("expires_at"),
+        valid_until: r.get("valid_until"),
+        auditor: r.get("auditor"),
         dek,
     })
 }
@@ -252,6 +297,7 @@ async fn preview(
     Ok(Json(json!({
         "company_name": profile.display_name(), "email": inv.email, "role": inv.role,
         "invited_by": inv.invited_by, "expires_at": rfc3339(inv.expires_at),
+        "valid_until": inv.valid_until.map(rfc3339), "auditor": inv.auditor,
     })))
 }
 
@@ -286,12 +332,15 @@ async fn accept(
     }
     let wrapped = crypto::seal(&auth.public_key, &member_aad(inv.company_id, auth.user_id, version), inv.dek.as_ref())?;
     let added = sqlx::query(
-        "INSERT INTO memberships (company_id, user_id, role, wrapped_dek) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        "INSERT INTO memberships (company_id, user_id, role, wrapped_dek, valid_until, auditor) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
     )
     .bind(inv.company_id)
     .bind(auth.user_id)
     .bind(&inv.role)
     .bind(wrapped)
+    .bind(inv.valid_until)
+    .bind(inv.auditor)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -303,7 +352,7 @@ async fn accept(
         Some(inv.company_id),
         Some(auth.user_id),
         "member.joined",
-        json!({ "role": inv.role }),
+        json!({ "role": inv.role, "auditor": inv.auditor, "valid_until": inv.valid_until.map(rfc3339) }),
         &auth.ip,
     )
     .await;
@@ -356,13 +405,18 @@ async fn change_role(
         }
     }
     let access = crate::access::revalidate(new, crate::access::limits(current, &stored)?);
-    sqlx::query("UPDATE memberships SET role = $3, access = $4::jsonb WHERE company_id = $1 AND user_id = $2")
-        .bind(ctx.id)
-        .bind(uid)
-        .bind(new.as_str())
-        .bind(json!(access).to_string())
-        .execute(&mut *tx)
-        .await?;
+    // A new role makes an auditor a member like any other of that role; their end date stays, except for an owner, whose
+    // access never ends on its own (a company must not lose its last owner to a date).
+    sqlx::query(
+        "UPDATE memberships SET role = $3, access = $4::jsonb, auditor = false, \
+         valid_until = CASE WHEN $3 = 'owner' THEN NULL ELSE valid_until END WHERE company_id = $1 AND user_id = $2",
+    )
+    .bind(ctx.id)
+    .bind(uid)
+    .bind(new.as_str())
+    .bind(json!(access).to_string())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "member.role_changed", json!({ "user_id": uid, "role": new.as_str() })).await;
     Ok(Json(json!({ "user_id": uid, "role": new.as_str() })))
@@ -485,6 +539,64 @@ async fn regrant(
     tx.commit().await?;
     ctx.audit(&st.db, "member.regranted", json!({ "user_id": uid })).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends the memberships past their `valid_until` (B161; `only`: that member of that company, when their request found
+/// it ended): as a revocation, their tokens and their employee link go with it, and since the server holds no company
+/// key, the key rotates at the next owner's or admin's visit (`companies.rotate_requested`, `automation/run`).
+pub async fn expire(db: &sqlx::PgPool, only: Option<(Uuid, Uuid)>) -> AppResult<u64> {
+    let due: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT company_id, user_id FROM memberships WHERE valid_until <= now() \
+         AND ($1::uuid IS NULL OR (company_id = $1 AND user_id = $2)) ORDER BY company_id",
+    )
+    .bind(only.map(|o| o.0))
+    .bind(only.map(|o| o.1))
+    .fetch_all(db)
+    .await?;
+    let mut ended = 0;
+    for (company, user) in due {
+        let mut tx = db.begin().await?;
+        // Locked first, as `revoke` does: a token the member creates meanwhile commits before its grant goes, or waits.
+        sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(company).execute(&mut *tx).await?;
+        let role: Option<String> = sqlx::query_scalar(
+            "DELETE FROM memberships WHERE company_id = $1 AND user_id = $2 AND valid_until <= now() RETURNING role",
+        )
+        .bind(company)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(role) = role else { continue }; // ended by another request meanwhile
+        sqlx::query(
+            "DELETE FROM token_company_keys WHERE company_id = $1 \
+             AND token_id IN (SELECT id FROM api_tokens WHERE user_id = $2)",
+        )
+        .bind(company)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE employees SET user_id = NULL WHERE company_id = $1 AND user_id = $2")
+            .bind(company)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        crate::integrations::drop_orphans(&mut tx).await?;
+        sqlx::query("UPDATE companies SET rotate_requested = true WHERE id = $1")
+            .bind(company)
+            .execute(&mut *tx)
+            .await?;
+        crate::audit_tx(
+            &mut tx,
+            Some(company),
+            Some(user),
+            "member.expired",
+            json!({ "user_id": user, "role": role }),
+            "",
+        )
+        .await?;
+        tx.commit().await?;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 fn reencrypt(old: &[u8; 32], new: &[u8; 32], aad: &str, data: &[u8]) -> AppResult<Vec<u8>> {
@@ -756,13 +868,13 @@ async fn audit_rows(
 }
 
 /// The audit trail, newest first: `limit` entries (100 by default, at most 500) older than `before`, filtered by
-/// dates, member, action and record (FTA Requirements Document 3.2.3; checklist 2.24). Admins only.
+/// dates, member, action and record (FTA Requirements Document 3.2.3; checklist 2.24). Owners, admins and auditors.
 async fn audit_log(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Query(q): Query<AuditQuery>,
 ) -> AppResult<Json<Vec<serde_json::Value>>> {
-    ctx.require(Role::Admin)?;
+    ctx.require_audit_reader()?;
     let f = q.filter()?;
     let before = q.before.as_deref().map(|b| b.parse::<i64>().map_err(|_| AppError::field("before", "invalid")));
     Ok(Json(audit_rows(&st, &ctx, &f, before.transpose()?, f.limit).await?))
@@ -789,9 +901,9 @@ pub(crate) async fn audit_csv(st: &AppState, ctx: &CompanyCtx, from: time::Date,
 }
 
 /// The audit trail of `[from, to]` as a file sealed like the return files (CSV or JSON, oldest first): an auditor's
-/// copy that "Check a return file" tells apart from an edited one. Admins only.
+/// copy that "Check a return file" tells apart from an edited one. Owners, admins and auditors.
 async fn audit_export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<AuditQuery>) -> AppResult<Response> {
-    ctx.require(Role::Admin)?;
+    ctx.require_audit_reader()?;
     let f = q.filter()?;
     let mut rows = audit_rows(&st, &ctx, &f, None, EXPORT_MAX + 1).await?;
     if rows.len() as i64 > EXPORT_MAX {

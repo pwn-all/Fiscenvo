@@ -191,8 +191,8 @@ const OBJSTM_MAX: u64 = 32 * 1024 * 1024;
 /// in the file or inside a compressed object stream. An object stream that cannot be read (another filter, a
 /// predictor, a broken or oversized stream) counts as active. The one check of every PDF that arrives from outside
 /// and is opened in the browser: careers CVs, employees' own documents (people.rs), supplier invoices
-/// (supplier_portal.rs), uploads through file request links (files/links.rs).
-// shortcut: nothing is virus-scanned; plug in a scanner (ClamAV) when the hosting has one.
+/// (supplier_portal.rs), uploads through file request links (files/links.rs). A malware scanner, when the operator
+/// set one up, checks them too (`files::scan`).
 pub fn pdf_active(bytes: &[u8]) -> bool {
     let active = |b: &[u8]| crate::pdf::names(b).any(|(n, _)| ACTIVE_NAMES.contains(&n.as_slice()));
     // Reading the file's own streams once is on top.
@@ -565,6 +565,7 @@ async fn apply(
     }
     e.finish()?;
     let (cv, mime) = parse_cv(req.cv.as_deref().unwrap_or_default())?;
+    crate::files::scan::ensure_clean(&st, &cv, "cv").await?;
     // Counted only for an application that is stored: bots and broken forms do not use up the page's day.
     st.guard.hit(&format!("careers-apply-page:{id}"), 200, 86_400).await?;
     let application = Application {
@@ -774,6 +775,9 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(a): Input<App
     ctx.require(Role::Admin)?;
     let stage = check_applicant(&st, &ctx, &a).await?;
     let cv = a.cv.as_deref().map(parse_cv).transpose()?;
+    if let Some((bytes, _)) = &cv {
+        crate::files::scan::ensure_clean(&st, bytes, "cv").await?;
+    }
     let id = Uuid::now_v7();
     let data = ApplicantData {
         name: a.name,

@@ -637,3 +637,87 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
 fn base64_png() -> &'static str {
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 }
+
+/// B168: the AI review sends at most 300 documents of a kind, those the automatic checks flagged first whatever their
+/// amount, and says what it covered: 300 of 301 purchases, the one left out and its value. The return's figures still
+/// use every purchase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ai_review_states_its_coverage() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (ai_url, ai_seen) = fake_ai().await;
+    let mut cfg = test_config(url);
+    cfg.ai_anthropic_url = ai_url;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("cover-{run}@falcon.ae"), "correct horse battery staple").await;
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile() }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let settings = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-11-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await;
+    let purchase = |n: usize, net: &str, vat: &str, treatment: &str| {
+        json!({ "date": "2026-11-10", "supplier_name": "Gulf Paper", "document_number": format!("GP-{n}"), "description": "Paper",
+                "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": treatment })
+    };
+    // 300 exempt purchases of AED 1,000 and up (no check flags them), written by four tabs at once.
+    let mut tabs = Vec::new();
+    for t in 0..4 {
+        let (mut tab, base) = (ceo.clone(), base.clone());
+        tabs.push(tokio::spawn(async move {
+            for n in (t..300).step_by(4) {
+                tab.ok("POST", &format!("{base}/expenses"), Some(purchase(n, &(1000 + n).to_string(), "0", "exempt")))
+                    .await;
+            }
+        }));
+    }
+    for t in tabs {
+        t.await.unwrap();
+    }
+    // One small standard-rated purchase without its tax invoice on file: flagged, so sent whatever its amount.
+    let mut small = purchase(999, "10", "0.50", "standard");
+    small["document_number"] = json!("SMALL-1");
+    ceo.ok("POST", &format!("{base}/expenses"), Some(small)).await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ai"),
+        Some(json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true })),
+    )
+    .await;
+    let f = ceo.ok("POST", &format!("{base}/filings/vat/2026-11-01/ai-review"), None).await;
+    let c = &f["ai_review"]["coverage"];
+    assert_eq!(c["selection"], "flagged_then_largest");
+    assert_eq!(
+        (
+            &c["purchases"]["total"],
+            &c["purchases"]["reviewed"],
+            &c["purchases"]["flagged"],
+            &c["purchases"]["left_out"]
+        ),
+        (&json!(301), &json!(300), &json!(1), &json!(1)),
+        "{c}"
+    );
+    let left: f64 = c["purchases"]["left_out_net_aed"].as_str().unwrap().parse().unwrap();
+    assert_eq!(left, 1000.0, "the smallest exempt purchase (GP-0) is left out");
+    assert_eq!((&c["sales"]["total"], &c["sales"]["reviewed"]), (&json!(0), &json!(0)));
+    let sent = {
+        let seen = ai_seen.lock().unwrap();
+        let (_, body) = seen.last().unwrap();
+        serde_json::from_str::<Value>(body["messages"][0]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let docs = sent["purchase_documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 300);
+    assert_eq!(docs[0]["document_number"], "SMALL-1", "the flagged one first");
+    assert!(!docs.iter().any(|d| d["document_number"] == "GP-0"));
+    assert_eq!(sent["coverage"], *c, "the model is told it sees a sample");
+    // The return itself counts every purchase: box 9 holds the small one's VAT.
+    assert_eq!(find_box(&f, "9")["vat"], "0.50");
+}

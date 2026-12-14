@@ -114,6 +114,8 @@ pub struct CompanyCtx {
     /// `begin` refuses once it has grown, so no write that passed a period-lock check before a return was filed
     /// commits into its period.
     pub filed_seq: i64,
+    /// An auditor (B161): an accountant who reads every area their role reaches and the audit log, and changes nothing.
+    pub auditor: bool,
 }
 
 impl FromRequestParts<AppState> for CompanyCtx {
@@ -125,6 +127,27 @@ impl FromRequestParts<AppState> for CompanyCtx {
             Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
         let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
         let ctx = Self::open(st, auth, id).await?;
+        if ctx.auditor {
+            // Read-only (B161): no write of any kind, and each read in the audit log.
+            if !crate::access::reads_only(&parts.method, parts.uri.path()) {
+                return Err(AppError::new(
+                    StatusCode::FORBIDDEN,
+                    "auditor_read_only",
+                    "Auditors read; they change nothing",
+                ));
+            }
+            // Each read, but not the app's own polling (badge counts, the bell, plugin widgets, the company's name),
+            // which shows no records.
+            let path = parts.uri.path();
+            let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
+            let polling = matches!(
+                tail,
+                "" | "logo" | "notifications" | "plugins/widgets" | "plugins/actions" | "plugins/providers"
+            ) || tail.ends_with("/count");
+            if !polling {
+                ctx.audit(&st.db, "auditor.read", json!({ "path": path.chars().take(300).collect::<String>() })).await;
+            }
+        }
         // Below viewer every company route is closed except the role's own.
         let allowed = match ctx.role {
             Role::Employee => employee_route(&parts.method, parts.uri.path()),
@@ -186,6 +209,7 @@ impl CompanyCtx {
         let token = auth.token.as_ref().map(|t| t.id);
         let row = sqlx::query(
             "SELECT m.role, m.access::text AS access, c.key_version, c.ai_enabled, c.books_closed_until, c.filed_seq, \
+                    m.auditor, m.valid_until IS NOT NULL AND m.valid_until <= now() AS expired, \
                     CASE WHEN $3::uuid IS NULL THEN m.wrapped_dek ELSE k.sealed_dek END AS wrapped \
              FROM memberships m JOIN companies c ON c.id = m.company_id \
              LEFT JOIN token_company_keys k ON k.company_id = c.id AND k.token_id = $3 \
@@ -197,6 +221,15 @@ impl CompanyCtx {
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?; // non-members cannot even learn that the company exists
+        if row.get::<bool, _>("expired") {
+            // Ended now rather than at the next housekeeping round (B161).
+            crate::team::expire(&st.db, Some((id, auth.user_id))).await?;
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "membership_expired",
+                "Your access to this company has ended",
+            ));
+        }
         let (key_version, ai_enabled): (i32, bool) = (row.get("key_version"), row.get("ai_enabled"));
         let wrapped: Option<Vec<u8>> = row.get("wrapped");
         if token.is_some() && (wrapped.is_none() || !ai_enabled) {
@@ -212,13 +245,35 @@ impl CompanyCtx {
             // before the member was moved down to one of those roles).
             return Err(AppError::not_found());
         }
-        let (limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, row.get("access"))?);
+        let (mut limits, payroll_totals) = crate::access::split(role, crate::access::limits(role, row.get("access"))?);
+        let auditor: bool = row.get("auditor");
+        if auditor {
+            // A view at most of every area, whatever is stored: no tool of the assistant, MCP or a plugin writes either.
+            crate::access::read_only(&mut limits);
+        }
         let (books_closed_until, filed_seq) = (row.get("books_closed_until"), row.get("filed_seq"));
-        Ok(Self { id, role, key_version, dek, auth, ai_enabled, limits, payroll_totals, books_closed_until, filed_seq })
+        Ok(Self {
+            id,
+            role,
+            key_version,
+            dek,
+            auth,
+            ai_enabled,
+            limits,
+            payroll_totals,
+            books_closed_until,
+            filed_seq,
+            auditor,
+        })
     }
 
     pub fn require(&self, min: Role) -> AppResult<()> {
         if self.role >= min { Ok(()) } else { Err(AppError::forbidden()) }
+    }
+
+    /// The audit trail, its export, the amendments and the integrity check: owners, admins and auditors (B161).
+    pub fn require_audit_reader(&self) -> AppResult<()> {
+        if self.auditor { Ok(()) } else { self.require(Role::Admin) }
     }
 
     /// This member's access allows reading `area` (`write`: changing it); the role's checks still apply.
@@ -619,6 +674,9 @@ pub struct CompanyOut {
     /// This member clocks in as one of the company's employees (attendance.rs).
     #[serde(default)]
     clocks: bool,
+    /// This member is an auditor (B161): the app shows the audit log and hides every write.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    auditor: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -813,8 +871,16 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     audit(&st.db, Some(id), Some(auth.user_id), "company.created", json!({}), &auth.ip).await;
 
     let access = crate::access::effective(Role::Owner, &Default::default());
-    let company =
-        CompanyOut { id, role: Role::Owner, key_version: 1, created_at, profile: req.profile, access, clocks: false };
+    let company = CompanyOut {
+        id,
+        role: Role::Owner,
+        key_version: 1,
+        created_at,
+        profile: req.profile,
+        access,
+        clocks: false,
+        auditor: false,
+    };
     Ok((
         StatusCode::CREATED,
         Json(json!({ "company": company, "recovery_key": crypto::format_recovery_key(&recovery_raw) })),
@@ -840,6 +906,7 @@ async fn get_company(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<J
         profile,
         access: crate::access::effective(ctx.role, &ctx.limits),
         clocks: crate::attendance::linked(&st, &ctx).await?,
+        auditor: ctx.auditor,
     }))
 }
 
@@ -885,6 +952,7 @@ async fn update(
         profile: req.profile,
         access,
         clocks: crate::attendance::linked(&st, &ctx).await?,
+        auditor: ctx.auditor,
     }))
 }
 

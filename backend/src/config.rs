@@ -77,6 +77,12 @@ pub struct Config {
     pub fta_registration: Option<String>,
     /// `FTA_VENDOR_NAME`: the software vendor's company name, written next to the registration number when set.
     pub fta_vendor_name: Option<String>,
+    /// `CLAMD_URL`: the operator's ClamAV daemon that scans files from outside (`tcp://host:3310` or
+    /// `unix:/run/clamav/clamd.ctl`; `files::scan`, docs/SECURITY-MODEL.md "Files from outside"). Off when unset.
+    pub clamd: Option<String>,
+    /// `CLAMD_FAIL_OPEN=true`: a file is taken unscanned when the scanner does not answer (logged); by default it is
+    /// refused (`503 scanner_unavailable`).
+    pub clamd_fail_open: bool,
 }
 
 /// GLEIF's public LEI API (company wizard lookup).
@@ -165,6 +171,8 @@ impl Config {
                 .ok()
                 .map(|r| r.trim().to_string())
                 .filter(|r| !r.is_empty()),
+            clamd: std::env::var("CLAMD_URL").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+            clamd_fail_open: flag("CLAMD_FAIL_OPEN", false),
         };
         if let Err(problems) = cfg.check_transport() {
             panic!("insecure configuration: {problems}");
@@ -326,6 +334,8 @@ pub(crate) mod tests {
             fx: Default::default(),
             fta_registration: None,
             fta_vendor_name: None,
+            clamd: None,
+            clamd_fail_open: false,
         }
     }
 

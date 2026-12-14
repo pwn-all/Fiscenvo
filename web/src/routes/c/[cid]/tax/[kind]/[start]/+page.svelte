@@ -5,7 +5,8 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { date, dateTime, money, num, today } from '#lib/format.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
@@ -324,6 +325,22 @@
 				</div>
 			{/if}
 			{#if f.filing?.message}<div class="alert">{f.filing.message}</div>{/if}
+			<!-- A filing plugin's answer is shown, never applied on its own (B167): the owner confirms it as "Mark filed". -->
+			{#if f.integrator_answer && f.status === 'submitted'}
+				{@const answer = f.integrator_answer}
+				<div class="alert {answer.status === 'filed' ? 'ok' : 'warn'} stack tight" role="status">
+					<span class="strong">{answer.status === 'filed' ? t('ig.answer_filed', { ref: answer.reference ?? '—' }) : t('ig.answer_rejected')}</span>
+					{#if answer.message}<span class="small">{answer.message}</span>{/if}
+					<span class="small muted">{answer.status === 'filed' ? t('ig.answer_hint') : t('ig.answer_reopen')}</span>
+					{#if isAdmin() && answer.status === 'filed'}
+						<div>
+							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = today(); filedOpen = true; }} disabled={!!busy}>
+								<Icon name="check" size={16} />{t('ig.answer_confirm')}
+							</button>
+						</div>
+					{/if}
+				</div>
+			{/if}
 			{#if f.status === 'filed'}<FilingSettlement {cid} {kind} {start} {f} onchange={() => get<Filing>(base).then(apply, () => {})} />{/if}
 
 			{#if f.vat}
@@ -541,6 +558,15 @@
 				</div>
 				{#if f.ai_review}
 					<p class="small muted">{f.ai_review.provider} · {f.ai_review.model} · {dateTime(f.ai_review.at)}</p>
+					{#if f.ai_review.coverage}
+						{@const c = f.ai_review.coverage}
+						<!-- What the AI saw (B168): a large period is a sample; the figures always use every document. -->
+						<p class="small {c.sales.left_out || c.purchases.left_out ? 'alert warn' : 'muted'}">
+							{c.sales.left_out || c.purchases.left_out
+								? t('ig.cov_some', { sr: c.sales.reviewed, st: c.sales.total, pr: c.purchases.reviewed, pt: c.purchases.total, left: num(sumAmounts([c.sales.left_out_net_aed, c.purchases.left_out_net_aed]), 2) })
+								: t('ig.cov_all', { sales: c.sales.total, purchases: c.purchases.total })}
+						</p>
+					{/if}
 					{#if f.ai_review.findings.length}
 						<ul class="list">
 							{#each f.ai_review.findings as x, i (i)}

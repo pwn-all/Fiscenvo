@@ -183,6 +183,16 @@ Fiscenvo shows an invitation link and, when email is configured, emails it to th
 works once and expires after 7 days. The person must sign in (or create an account) with the same email
 address, confirm the address, set up two-step sign-in, and then accept the invitation.
 
+**Access until a date.** Fill in **Access until** to give someone access for a time only, for example temporary
+staff: their access ends after that day (UAE time). Leave it empty to keep it until you revoke it.
+
+**An auditor.** For your external auditor, or an FTA auditor, tick **Auditor (read-only)** and choose the last day
+of their access. An auditor reads every area an accountant reads, the **Audit trail** with its exports and the
+**Integrity of the records** check, and changes nothing: every change they try is refused. Each page they open is
+recorded in the audit trail (`auditor.read`), so you can see what they looked at. Payroll and HR stay closed unless
+you grant payroll totals (section 3). When the date passes, their access ends at their next click or within the hour,
+and the company key is replaced the next time an owner or admin opens the company, as when someone is removed.
+
 ### 2.7 The recovery key and forgotten passwords
 
 Company data is encrypted with a key that only the company's members hold (see section 13). The
@@ -1472,7 +1482,10 @@ Fiscenvo checks the period's data and lists what it finds:
    - bad debts and other adjustments are reviewed;
    - figures are reconciled with bank statements and the ledger.
 3. **AI review** (optional). If AI is switched on, the assistant reads the figures and an anonymised
-   list of documents and reports findings. It never approves or files anything.
+   list of documents and reports findings. It never approves or files anything. In a large period it sees at most
+   300 sales documents and 300 purchases: those the data checks flagged first, then the largest. The review says so
+   ("The AI saw 300 of 812 purchases… AED 48,211.75 of documents were not shown to it"); the return's figures and
+   data checks always use every document.
 4. **Approve** (owner or admin). Every checklist item must be confirmed first. Approval freezes a
    snapshot of the figures and records who approved and when.
 
@@ -1502,6 +1515,12 @@ whether a file was changed after it was exported, open **Tax → Check a return 
 Opening a file in a spreadsheet program and saving it rewrites it, so keep the file as downloaded. The
 files are not encrypted: the FTA has not published an encryption scheme for return files
 ([TAX-FILING.md](../TAX-FILING.md#return-files)).
+
+Every file is also **signed** with this installation's key, which anyone can check without Fiscenvo's server: give
+your auditor the public key from **Settings → Preferences → Signing key for return files**, and they run
+`fiscenvo verify-seal --key <key> <file>` (for an FTA Audit File, add its `.seal` file). Only files of the vendor's
+hosted service also prove who made them; a signature of your own installation proves the file is unchanged since
+it was exported.
 3. In Fiscenvo, choose **Mark as filed** (owner or admin). Enter the **FTA reference number**, the
    date filed and, if paid, the date paid. If the books changed after approval, Fiscenvo refuses unless you
    tick that the approved figures were filed on EmaraTax; the changes then go into a later return. While a
@@ -1509,7 +1528,9 @@ files are not encrypted: the FTA has not published an encryption scheme for retu
 
 If your company uses an FTA-approved tax integrator, an admin sets it in **Settings → Tax & filing**.
 Then **Submit to tax integrator** sends the approved figures, and the integrator's answer updates the
-status.
+status. A **filing plugin**'s answer is only shown: when it reports the return filed, an owner or admin chooses
+**Confirm filed**, which opens **Mark as filed** with the plugin's reference, so the figures are checked as for any
+filing before the period locks. When it reports the return rejected, reopen the return to correct it.
 
 | Status | Meaning |
 | ------ | ------- |
@@ -1890,7 +1911,7 @@ Some of the recorded actions:
 | Area | Actions |
 | ---- | ------- |
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
-| Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported` |
+| Team and keys | `member.invited`, `member.revoked`, `member.expired`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported`, `integrity.checked`, `auditor.read` |
 | Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `einvoice.voluntary`, `customer.updated` |
 | Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported`, `inbound.fetched`, `inbound.converted` (with the checks overridden) |
 | E-invoicing | `einvoicing.settings_updated`, `einvoicing.profile_updated`, `einvoicing.data_change_updated` |
@@ -1902,7 +1923,7 @@ Some of the recorded actions:
 
 ### 9.2 Where to see it
 
-- **Team → Audit trail** (owners and admins): every event of the company, newest first. Filter by dates, member,
+- **Team → Audit trail** (owners, admins and auditors): every event of the company, newest first. Filter by dates, member,
   action (for example `invoice.` for every invoice action) or record ID, and **Load older entries** to page back.
   **Export CSV** or **Export JSON** saves the entries the filters select as a sealed file for your auditor;
   **Tax → Check a return file** tells whether it was changed. The **Amendments** tab lists every change to recorded
@@ -1910,6 +1931,14 @@ Some of the recorded actions:
   as a sealed file. Issuing an invoice or credit note, posting or reversing a journal, reversing a purchase, and
   approving, submitting or filing a tax return write their audit entry in the same step as the action: if the entry
   cannot be written, the action does not happen.
+- **Team → Integrity of the records** (owners, admins and auditors): **Check integrity** proves that nothing was
+  deleted or changed outside Fiscenvo. The audit trail and every posted document (issued invoices and credit notes,
+  journals, purchases, filed returns) are linked by SHA-256 hashes; the check recomputes the links and compares
+  each record with its last entry, and **Intact** or **Broken** names the first entry that does not match (a
+  deleted or edited audit entry, a deleted record, or a record put back from an older copy). Every exported return
+  file also carries the chains' last entries (`audit_chain` and `postings_chain`), and so do the FAF summary and the
+  backup: paste them under **Check against a file** to prove that the history was not rewritten after that file
+  was made.
 - **Settings → Security → Recent security activity** (every user): your own sign-ins and security
   changes.
 - **History** on a record (expense, invoice, customer, item, bank line, fixed asset, supplier, supplier check,
@@ -2279,6 +2308,10 @@ authenticator app instead. Adding a passkey needs your password. Details:
 
 - Each session is bound to one browser and one network. A copied session cookie does not work on
   another device: Fiscenvo ends the session and records the attempt.
+- In Chrome on Windows (and other browsers as they add Device Bound Session Credentials), the session is also bound
+  to a key in the computer's security chip: a short-lived cookie renewed with that key is needed on every request, so
+  even malware that copies the browser's files cannot use your session elsewhere. Nothing to set up.
+- Passwords that appear in known data breaches (such as `Summer2024!!`) are refused when you choose one.
 - A session ends after 12 hours, or after 60 minutes without activity (the operator can change these).
 - **Settings → Security → Active sessions** lists your sessions. Choose **Sign out** on any you do not
   recognise.

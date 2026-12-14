@@ -228,6 +228,9 @@ const OTHER_ROUTERS: &[&str] = &["local/lan.rs"];
 /// Routes reachable without a session. Everything else must answer 401 to a request without one.
 pub const PUBLIC: &[&str] = &[
     "/api/health",
+    "/api/seal-key",
+    "/api/auth/dbsc/register",
+    "/api/auth/dbsc/refresh",
     "/api/local",
     "/api/auth/register",
     "/api/auth/login",
@@ -2199,6 +2202,11 @@ pub mod public {
     /// secrets may get). Unknown ids, wrong proofs and missing signatures never reach anything.
     pub const CASES: &[(&str, &str, &str, &[u16])] = &[
         ("/api/health", "GET", "", &[200]),
+        // The public half of the key that signs return files (B162).
+        ("/api/seal-key", "GET", "", &[200]),
+        // Device-bound sessions (B163): no proof, no session id, nothing happens.
+        ("/api/auth/dbsc/register", "POST", "{}", &[400]),
+        ("/api/auth/dbsc/refresh", "POST", "{}", &[400]),
         // Local mode only (404 elsewhere): whether the first account exists yet.
         ("/api/local", "GET", "", &[200, 404]),
         ("/.well-known/oauth-authorization-server", "GET", "", &[200]),
