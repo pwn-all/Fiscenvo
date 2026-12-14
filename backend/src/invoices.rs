@@ -121,6 +121,10 @@ pub struct CreditNoteRef {
     pub original_issue_date: Option<String>,
     pub reason_code: String,
     pub reason: Option<String>,
+    /// A credit note: the day of the event it records (the supply cancelled, the price reduced, the goods returned:
+    /// Decree-Law Art. 61(1)), from which it is due within 14 days (Art. 62(2)); `None`: its own date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_date: Option<String>,
 }
 
 /// Where the goods go (IBG-13 "Deliver to", docs/E-INVOICING.md "Deliver to and free-zone beneficiaries"): an e-commerce supply
@@ -223,6 +227,10 @@ pub struct InvoiceInput {
     /// The free-zone beneficiary (BTAE-01) when it is not the buyer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beneficiary: Option<Beneficiary>,
+    /// Why the transaction is excluded from e-invoicing (`mandate::EXCLUSIONS`, MD 243/2025 Art. 4(1) as replaced by
+    /// MD 197/2026): chosen on the draft, or found on issue (`mandate::on_issue`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub einvoice_excluded: Option<String>,
 }
 
 impl Default for InvoiceInput {
@@ -255,6 +263,7 @@ impl Default for InvoiceInput {
             emirate: None,
             delivery: None,
             beneficiary: None,
+            einvoice_excluded: None,
         }
     }
 }
@@ -498,6 +507,15 @@ pub struct InvoiceDoc {
     /// (`ledger::document_postings`). Documents issued before keep it on their issue date, so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asset_income_on_supply: bool,
+    /// Set on issue when e-invoicing applies to it: the last day to issue and transmit it (`mandate::deadline`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub einvoice_due: Option<String>,
+    /// Set on issue: the days it was issued after the VAT law's period (`mandate::issued_late`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_late_days: Option<u32>,
+    /// An excluded transaction sent all the same (MD 243/2025 Art. 4(3)): an e-invoice like any other from then on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub einvoice_voluntary: bool,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -525,6 +543,23 @@ impl InvoiceDoc {
         }
         t
     }
+    /// Why it is excluded from e-invoicing, unless it was sent voluntarily.
+    pub fn excluded(&self) -> Option<&str> {
+        self.input.einvoice_excluded.as_deref().filter(|_| !self.einvoice_voluntary)
+    }
+
+    /// Our revenue in AED as the ledger books it in sales: `booked_aed`'s net without the lines selling a fixed asset,
+    /// which other income takes and the disposal clears (`ledger::document_postings`).
+    pub fn revenue_aed(&self) -> Decimal {
+        if self.input.agent() || self.deemed {
+            return round2(Decimal::ZERO);
+        }
+        let t = self.totals();
+        let assets: Decimal =
+            self.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.asset_id.is_some()).map(|(_, lt)| lt.net_aed).sum();
+        self.booked_aed().0 - assets
+    }
+
     /// Our revenue and output VAT in AED (unsigned) as the ledger books them, for reports that read documents:
     /// none on a disclosed agent's invoice (the principal's supply, Decree-Law Art. 9(1)); on a margin-scheme
     /// sale the VAT is on its margins and the rest of the price is revenue (Executive Regulation Art. 29); a deemed
@@ -626,6 +661,8 @@ impl Stored {
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
             "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c,
+            "einvoice_due": self.doc.einvoice_due, "einvoice_excluded": self.doc.excluded(),
+            "einvoice_late": due_unsent(&self.doc).is_some_and(|d| d < today),
             "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
             "credit_note": self.doc.input.credit(),
         })
@@ -717,6 +754,11 @@ pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>>
     load_kinds(st, ctx, false).await
 }
 
+/// The self-billed invoices and credit notes (purchases: callers check the purchases area).
+pub async fn load_self_billed(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
+    load_kinds(st, ctx, true).await
+}
+
 /// Sales documents, or (`self_billed`) only the self-billed invoices.
 async fn load_kinds(st: &AppState, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
@@ -804,7 +846,7 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond'), \
-             einvoice_status = $5, einvoice_next_at = $6 \
+             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7 \
              WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
         )
         .bind(s.id)
@@ -813,6 +855,7 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
         .bind(s.updated_at)
         .bind(s.issued().then_some(&s.doc.einvoice.status))
         .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
+        .bind(due_unsent(&s.doc).filter(|_| s.issued()))
         .fetch_optional(&mut *tx)
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
@@ -829,6 +872,11 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
         crate::portal::touch(st, ctx, Some(c)).await;
     }
     Ok(())
+}
+
+/// The deadline of an e-invoice a live provider does not have yet (`invoices.einvoice_due`, which the bell counts).
+fn due_unsent(doc: &InvoiceDoc) -> Option<Date> {
+    doc.einvoice_due.as_deref().and_then(v::parse_date).filter(|_| !doc.einvoice.sent() && doc.excluded().is_none())
 }
 
 pub fn today() -> Date {
@@ -911,6 +959,13 @@ pub fn normalize(input: &mut InvoiceInput) {
         input.supply_date = None;
     }
     input.emirate = input.emirate.take().map(|e| e.trim().to_ascii_uppercase()).filter(|e| !e.is_empty());
+    input.einvoice_excluded =
+        input.einvoice_excluded.take().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+    if !input.credit() {
+        if let Some(c) = &mut input.credit_note {
+            c.event_date = None;
+        }
+    }
     if input.currency == "AED" {
         input.exchange_rate = None;
     }
@@ -983,6 +1038,9 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     if input.emirate.as_deref().is_some_and(|em| !v::EMIRATES.contains(&em)) {
         e.add("emirate", "invalid");
     }
+    if input.einvoice_excluded.as_deref().is_some_and(|x| !crate::mandate::EXCLUSIONS.contains(&x)) {
+        e.add("einvoice_excluded", "invalid");
+    }
     match input.exchange_rate {
         None if input.currency != "AED" => e.add("exchange_rate", "required"),
         Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
@@ -1036,6 +1094,13 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                 }
                 opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
                 e.opt_text("credit_note.reason", &cn.reason, 500);
+                // The event comes before the note that records it.
+                if let (Some(event), Some(issue)) = (opt_date(&mut e, "credit_note.event_date", &cn.event_date), issue)
+                {
+                    if event > issue {
+                        e.add("credit_note.event_date", "out_of_range");
+                    }
+                }
             }
         }
     }
@@ -1484,6 +1549,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     let original = reference.as_ref().and_then(|c| c.original_invoice_id);
     let mut inherited_b2c = None;
     let mut inherited_deemed = None;
+    let mut inherited_exclusion = None;
     let mut bill = None;
     if let Some(original) = original {
         let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
@@ -1512,6 +1578,11 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
+        // A note is excluded from e-invoicing as its invoice was, and an e-invoice when that one was sent voluntarily.
+        inherited_exclusion = match o.doc.excluded() {
+            Some(reason) => Some(Some(reason.to_string())),
+            None => o.doc.einvoice_voluntary.then_some(None),
+        };
         // A credit note of a tax invoice for an advance gives the advance back (2400), whatever its draft said,
         // and like the advance moves no goods and deducts nothing (as `normalize` clears a deposit's lines).
         if credit {
@@ -1537,6 +1608,8 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
     s.doc.b2c = inherited_b2c.unwrap_or_else(|| pint_ae::consumer(&s.doc.input, &customer.data));
     s.doc.seller = Some(Box::new(seller));
+    // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
+    crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion).await?;
     s.doc.customer = Some(customer);
     s.doc.principal = principal;
     if s.kind != "self_billed" {
@@ -1626,7 +1699,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten, and a
     // draft moved to the trash meanwhile (which keeps `updated_at`) is not issued out of sight of every list.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
-        "UPDATE invoices SET status = 'issued', number = $3, data = $4, einvoice_status = $6, \
+        "UPDATE invoices SET status = 'issued', number = $3, data = $4, einvoice_status = $6, einvoice_due = $7, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $5 AND deleted_at IS NULL \
          RETURNING updated_at",
@@ -1637,6 +1710,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     .bind(seal_doc(&ctx.dek, "invoices", id, &s.doc))
     .bind(s.updated_at)
     .bind(&s.doc.einvoice.status)
+    .bind(due_unsent(&s.doc))
     .fetch_optional(&mut *tx)
     .await;
     match updated {
@@ -1887,6 +1961,7 @@ pub fn note_input(
         original_issue_date: Some(o.issue_date.clone()),
         reason_code: reason_code.unwrap_or_else(|| "DL8.61.1.C".into()),
         reason,
+        event_date: None,
     };
     let (credit_note, debit_note) = if debit { (None, Some(reference)) } else { (Some(reference), None) };
     // The change of price is revenue of the note's own date (IFRS 15.88), not of the invoice's service period,
@@ -2217,13 +2292,29 @@ pub(crate) fn not_einvoice() -> AppError {
     AppError::conflict("not_einvoice", "A sale to a consumer (B2C) is a simplified tax invoice, not an e-invoice")
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SubmitQuery {
+    /// Send an excluded transaction all the same (MD 243/2025 Art. 4(3)).
+    voluntary: bool,
+}
+
 pub async fn submit(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<SubmitQuery>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let settings = load_asp(&st, &ctx).await?;
+    if q.voluntary {
+        let mut s = load_any(&st, &ctx, id, true).await?;
+        if s.issued() && s.doc.excluded().is_some() {
+            s.doc.einvoice_voluntary = true;
+            save(&st, &ctx, &mut s).await?;
+            ctx.audit(&st.db, "einvoice.voluntary", json!({ "invoice_id": id })).await;
+        }
+    }
     Ok(Json(crate::einvoices::send(&st, &ctx, id, &settings).await?.to_json(None)))
 }
 

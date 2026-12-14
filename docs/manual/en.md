@@ -530,8 +530,18 @@ in the invoice notes.
 ### 4.4 E-invoicing (PINT AE)
 
 UAE e-invoicing is mandatory from 1 January 2027 for businesses with revenue of AED 50 million or more,
-and from 1 July 2027 for the others. Fiscenvo produces each invoice and credit note as a PINT AE 1.0.5
-XML file and hands it to your Accredited Service Provider (ASP).
+from 1 July 2027 for the others and from 1 October 2027 for government entities. Fiscenvo produces each
+invoice and credit note as a PINT AE 1.0.5 XML file and hands it to your Accredited Service Provider (ASP).
+
+**Your date.** **Settings → E-invoicing → Your e-invoicing obligations** shows your phase and dates. It
+reads your revenue from your books for the financial year that ended by 30 October 2026 (2025 for a calendar
+year). If you moved to Fiscenvo later and the books here do not hold that year, enter the revenue from your
+financial statements, the year end and where it comes from. Choose **A Government Entity** or **We sell only
+to consumers** when that is you (then there are no e-invoicing reminders). If you start early, voluntarily
+or in the Ministry's pilot, enter the date: checks and deadlines start then, penalties only from your
+mandatory date. Record the day you appointed your provider and the day you onboarded through EmaraTax: the
+**Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
+goods without an HS code, which e-invoices need.
 
 To connect your ASP (owner or admin):
 
@@ -542,6 +552,8 @@ To connect your ASP (owner or admin):
    Choose **Test connection** after saving.
 3. Tick **Send e-invoices as soon as they are issued** to send each e-invoice the moment it is issued, recurring
    and point-of-sale invoices included.
+4. Tick **Bring in the e-invoices the provider receives for you** so your suppliers' e-invoices arrive in
+   **Purchases → Incoming e-invoices** (5.6).
 
 To send an issued invoice yourself:
 
@@ -560,6 +572,25 @@ email to owners and admins tell you), fix the customer's or your company's detai
 details (you can also fix each line's item name, type, HS code and GTIN, and the references). If the buyer
 already has the e-invoice, choose **Credit and re-issue** instead: a credit note cancels it and a copy opens as a
 new draft to correct and issue.
+
+**Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
+within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
+registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
+bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
+each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date). The VAT
+return also warns about tax invoices and credit notes issued more than 14 days late (AED 2,500 each).
+
+**Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
+same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
+e-invoices: Fiscenvo marks them when you issue them (or choose the reason under **More options → E-invoicing**)
+and does not send them. You can still choose **Send voluntarily** on the invoice. If your company is a member of
+a VAT group, tick **We are a member of a VAT group** in the company profile and enter your own Corporate Tax TRN:
+your TIN comes from it, not from the group's TRN.
+
+**When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
+in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
+**Settings → E-invoicing** lists each change: enter the day the FTA confirmed it and the day you told the
+provider. Until then the bell reminds you.
 
 The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
 **Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
@@ -941,9 +972,15 @@ Billed orders are final.
 
 ### 5.6 Incoming e-invoices
 
-You import supplier e-invoices in UBL or PINT AE format in **Purchases → Incoming e-invoices**. Fiscenvo
-checks the arithmetic and looks for duplicates. You review each one and convert it to an expense. When
-it matches an open purchase order, Fiscenvo offers to bill that order.
+Supplier e-invoices in UBL or PINT AE format arrive in **Purchases → Incoming e-invoices**: fetched from your
+provider (4.4; **Check the provider** fetches now), uploaded, or delivered to your inbox address. Fiscenvo
+checks the arithmetic, that you are the buyer, and looks for duplicates. You review each one and convert it to
+an expense: each line becomes a purchase line with its own VAT treatment (standard, zero-rated, exempt, out of
+scope or reverse charge), so a mixed invoice reports each part in its own VAT box; on a reverse-charge line the
+app adds the VAT you account for. The expense keeps the supplier's date and the day you received it, which
+decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
+**Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
+purchase order, Fiscenvo offers to bill that order.
 
 ### 5.7 Imported goods and customs
 
@@ -1438,8 +1475,9 @@ Some of the recorded actions:
 | ---- | ------- |
 | Sign-in and security | `user.login`, `user.login_failed`, `user.password_changed`, `user.totp_enabled`, `user.passkey_added`, `user.recovered`, `session.revoked_suspicious` |
 | Team and keys | `member.invited`, `member.revoked`, `member.regranted`, `member.password_change_required`, `company.key_rotated`, `company.recovery_key_replaced`, `audit.exported`, `audit.amendments_exported` |
-| Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `customer.updated` |
-| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported` |
+| Sales | `invoice.draft_created`, `invoice.issued`, `invoice.payment_removed`, `einvoice.submitted`, `einvoice.voluntary`, `customer.updated` |
+| Purchases | `expense.created`, `expense.updated`, `expense.reversed`, `expense.attachment_updated` (with the old and new file's SHA-256), `expense.supply_checked`, `purchase_order.billed`, `supplier.updated`, `supplier.bank_details_changed`, `supplier.checked`, `supplier.check_updated`, `supplier.checks_exported`, `inbound.fetched`, `inbound.converted` (with the checks overridden) |
+| E-invoicing | `einvoicing.settings_updated`, `einvoicing.profile_updated`, `einvoicing.data_change_updated` |
 | Trash | `<record>.trashed`, `<record>.restored`, for example `expense.trashed` |
 | Books | `ledger.journal_created`, `ledger.asset_created`, `ledger.asset_reversed`, `ledger.settings_updated`, `ledger.adjusting_entries_only`, `ledger.books_closed`, `ledger.books_reopened` |
 | Tax | `filing.approved`, `filing.filed`, `filing.reopened`, `faf.exported`, `faf.master_files_exported`, `tax.settings_updated`, `tax.holiday_updated`, `tax.holiday_removed`, `verification.policy_updated` |

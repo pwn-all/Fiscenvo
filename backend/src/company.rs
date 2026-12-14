@@ -393,6 +393,10 @@ pub struct CompanyProfile {
     pub tan: Option<String>,
     pub tax_agent_name: Option<String>,
     pub taan: Option<String>,
+    /// A member of a VAT Tax Group: `trn` is the group's, and the company's own TIN (its e-invoicing identifier) is the
+    /// first 10 digits of its own Corporate Tax TRN (MoF Mandatory Fields v1.1 §2; Guidelines §13.2).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vat_group: bool,
 }
 
 impl Default for CompanyProfile {
@@ -427,6 +431,7 @@ impl Default for CompanyProfile {
             tan: None,
             tax_agent_name: None,
             taan: None,
+            vat_group: false,
         }
     }
 }
@@ -486,8 +491,10 @@ impl CompanyProfile {
         ] {
             compact(id);
         }
+        // The TIN is the first 10 digits of the Corporate Tax TRN; a VAT group member's VAT TRN is the group's.
         if self.tin.is_none() {
-            self.tin = self.trn.as_deref().and_then(|t| t.get(..10)).map(str::to_string);
+            let from = self.ct_trn.as_deref().or(self.trn.as_deref().filter(|_| !self.vat_group));
+            self.tin = from.and_then(|t| t.get(..10)).map(str::to_string);
         }
         for name in [&mut self.tax_agency_name, &mut self.tax_agent_name] {
             *name = name.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
@@ -522,6 +529,10 @@ impl CompanyProfile {
         }
         e.opt(&format!("{p}trn"), &self.trn, v::is_trn, "invalid_trn");
         e.opt(&format!("{p}tin"), &self.tin, v::is_tin, "invalid_tin");
+        // Its own, never the group's (`vat_group`).
+        if self.vat_group && self.tin.is_none() {
+            e.add(format!("{p}tin"), "required");
+        }
         e.opt(
             &format!("{p}ct_trn"),
             &self.ct_trn,
@@ -633,11 +644,20 @@ pub struct AspSettings {
     pub account: Option<String>,
     /// Hand every e-invoice to the provider as soon as it is issued (`einvoices::on_issue`).
     pub auto_submit: bool,
+    /// Fetch the e-invoices the provider received for the company into Incoming e-invoices (`inbound::fetch`).
+    pub fetch_inbound: bool,
 }
 
 impl Default for AspSettings {
     fn default() -> Self {
-        Self { provider: "none".into(), endpoint_url: None, api_key: None, account: None, auto_submit: false }
+        Self {
+            provider: "none".into(),
+            endpoint_url: None,
+            api_key: None,
+            account: None,
+            auto_submit: false,
+            fetch_inbound: false,
+        }
     }
 }
 
@@ -649,6 +669,7 @@ impl std::fmt::Debug for AspSettings {
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("account", &self.account)
             .field("auto_submit", &self.auto_submit)
+            .field("fetch_inbound", &self.fetch_inbound)
             .finish()
     }
 }
@@ -661,7 +682,8 @@ pub async fn load_asp(st: &AppState, ctx: &CompanyCtx) -> AppResult<AspSettings>
 
 fn asp_out(s: &AspSettings) -> serde_json::Value {
     json!({ "provider": s.provider, "endpoint_url": s.endpoint_url, "account": s.account, "has_api_key": s.api_key.is_some(),
-            "auto_submit": s.auto_submit, "environment": (s.provider != "none").then(|| asp::environment(s)) })
+            "auto_submit": s.auto_submit, "fetch_inbound": s.fetch_inbound,
+            "environment": (s.provider != "none").then(|| asp::environment(s)) })
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +830,13 @@ async fn update(
     req.profile.validate(&mut e, "profile.");
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
+    let before: Vec<u8> = sqlx::query_scalar("SELECT data FROM companies WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let before: CompanyProfile = open_doc(&ctx.dek, "companies", ctx.id, &before)?;
+    // Data registered with the FTA changed: reported to it and to the provider (docs/E-INVOICING.md).
+    crate::mandate::on_profile_saved(&mut tx, &ctx, &before, &req.profile).await?;
     crate::revisions::track(&mut tx, &ctx, "companies", ctx.id, &req.profile).await?;
     let created_at: OffsetDateTime =
         sqlx::query_scalar("UPDATE companies SET data = $2 WHERE id = $1 RETURNING created_at")
@@ -912,21 +941,27 @@ async fn put_asp(
     e.finish()?;
     current.api_key = api_key;
     current.account = account;
-    // Sending on issue needs a provider to send to.
+    // Sending on issue needs a provider to send to; fetching, one that receives (the sandbox receives nothing).
     current.auto_submit = req.auto_submit && p != "none";
+    current.fetch_inbound = req.fetch_inbound && p != "none" && p != "sandbox";
     current.provider = req.provider;
     current.endpoint_url = req.endpoint_url;
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE companies SET asp_enc = $2 WHERE id = $1")
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "companies-asp", ctx.id, &current))
-        .execute(&mut *tx)
-        .await?;
+    // Another provider, URL or account has a feed of its own: read from its start (stored documents are skipped).
+    sqlx::query(
+        "UPDATE companies SET asp_enc = $2, einvoice_inbound_cursor = CASE WHEN $3 THEN einvoice_inbound_cursor END \
+         WHERE id = $1",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "companies-asp", ctx.id, &current))
+    .bind(same)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,
         "einvoicing.settings_updated",
-        json!({ "provider": current.provider, "auto_submit": current.auto_submit }),
+        json!({ "provider": current.provider, "auto_submit": current.auto_submit, "fetch_inbound": current.fetch_inbound }),
     )
     .await;
     Ok(Json(asp_out(&current)))

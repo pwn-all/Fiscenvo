@@ -130,6 +130,14 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Deemed supplies** (gifts, private use) reported to endpoint 9900000097 with only their VAT booked; the UAE
   payment means list; and a CI matrix that checks every combination of transaction types and tax categories the
   pre-issue check accepts against the official Schematron ([details](docs/E-INVOICING.md#deemed-supplies)).
+- **Your phase and deadlines**: the go-live date follows the revenue of your last financial year in the books (or
+  as entered), with government, consumer-only, voluntary and pilot cases and a readiness checklist; every
+  e-invoice gets its deadline (14 days, 14 business days if not registered), with a worklist of late documents
+  and the penalties at stake under Cabinet Decision 173/2026
+  ([details](docs/E-INVOICING.md#your-phase-and-go-live)).
+- **Excluded transactions** (MD 197/2026: within your VAT group until 2028, exempt financial services, airline
+  and sovereign cases) are not sent unless you choose to, and changes of registered data get their FTA and ASP
+  deadlines ([details](docs/E-INVOICING.md#excluded-transactions-and-vat-groups)).
 
 **Purchases, VAT returns and Corporate Tax**
 
@@ -315,7 +323,11 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - job positions, a public careers page with a sealed apply form, an applicant pipeline with interviews,
     hiring into a profile, and automatic deletion of rejected applicants (UAE PDPL).
 - **Incoming supplier e-invoices** ([details](docs/INBOUND.md)):
-  - UBL / PINT AE import with arithmetic checks and duplicate detection;
+  - received e-invoices fetched from your ASP (A-Cube, Flick or the bridge), stored once each;
+  - UBL / PINT AE import with arithmetic and buyer checks (a failed one is booked only with a reason) and
+    duplicate detection;
+  - converted line by line, each line in the VAT box of its category, with the recipient's VAT on reverse-charge
+    lines and the received date deciding the VAT period;
   - a **sealed inbox** for providers that the server cannot read until a member opens it.
 
 **AI everywhere, with full control**

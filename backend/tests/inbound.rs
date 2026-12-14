@@ -2,7 +2,14 @@
 //! delivered to another company's sealed inbox, checked, de-duplicated and turned into an expense.
 mod common;
 
-use axum::http::StatusCode;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::extract::{Path, Query};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
 use serde_json::{Value, json};
@@ -241,4 +248,380 @@ async fn inbound_e_invoices() {
     assert_eq!(res.status(), StatusCode::OK);
     let name = res.headers()["content-disposition"].to_str().unwrap();
     assert!(name.starts_with("attachment; filename=\"__INV-") && name.ends_with(".xml\""), "{name}");
+}
+
+/// What the fake providers hold for the buyer: A-Cube's incoming documents (its id and the XML), Flick's incoming
+/// events, the bridge's inbox, and the feed positions each was asked for.
+#[derive(Default)]
+struct Received {
+    acube: Vec<(String, String)>,
+    flick: Vec<(String, String)>,
+    bridge: Vec<(String, String)>,
+    asked: Vec<String>,
+}
+type Shared = Arc<Mutex<Received>>;
+const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
+
+/// A-Cube (`direction=incoming` lists and `/source`), Flick (the incoming event feed and `/xml`) and the bridge
+/// (`/inbox`), each holding what `Received` says.
+fn providers(fake: Shared) -> axum::Router {
+    let (f1, f2, f3, f4, f5) = (fake.clone(), fake.clone(), fake.clone(), fake.clone(), fake);
+    axum::Router::new()
+        .route("/login", post(|| async { Json(json!({ "token": "jwt-1" })) }))
+        .route(
+            "/invoices",
+            get(move |h: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                let fake = f1.clone();
+                async move {
+                    assert!(h.get("authorization").is_some_and(|v| v == "Bearer jwt-1"));
+                    assert_eq!((q["direction"].as_str(), q["tin"].as_str()), ("incoming", "1007654321"), "{q:?}");
+                    let page: usize = q["page"].parse().unwrap();
+                    let docs: Vec<Value> = fake.lock().unwrap().acube.iter().skip((page - 1) * 100).take(100).map(|(id, _)| {
+                        json!({ "uuid": id, "direction": "incoming", "status": "received", "invoiceDate": "2027-01-20T00:00:00+00:00" })
+                    }).collect();
+                    Json(Value::Array(docs))
+                }
+            }),
+        )
+        .route("/credit-notes", get(|| async { Json(json!([])) }))
+        .route(
+            "/invoices/{id}/source",
+            get(move |Path(id): Path<String>| {
+                let fake = f2.clone();
+                async move {
+                    let xml = fake.lock().unwrap().acube.iter().find(|(i, _)| *i == id).map(|(_, x)| x.clone());
+                    match xml {
+                        Some(x) => ([("content-type", "application/xml")], x).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/participants/{pid}/events",
+            get(move |h: HeaderMap, Path(pid): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                let fake = f3.clone();
+                async move {
+                    assert!(pid == PARTICIPANT && h.get("x-flick-auth-key").is_some_and(|v| v == "flick_key"));
+                    assert_eq!(q["direction"], "incoming");
+                    let mut f = fake.lock().unwrap();
+                    let at = q.get("ack_cursor").or(q.get("cursor")).cloned().unwrap_or_default();
+                    f.asked.push(format!("flick:{at}"));
+                    // Everything after the position asked for, oldest first; the cursor is the count read.
+                    let from: usize = at.trim_start_matches('c').parse().unwrap_or(0);
+                    let events: Vec<Value> = f.flick.iter().enumerate().skip(from).map(|(i, (id, _))| {
+                        json!({ "id": format!("c{}", i + 1), "type": "document.received", "document_id": id,
+                                "created_at": "2027-01-21T06:00:00Z", "status": "processing", "exchange": "received" })
+                    }).collect();
+                    let next = format!("c{}", f.flick.len().max(from));
+                    Json(json!({ "status": "success", "data": { "direction": "incoming", "events": events,
+                                 "pagination": { "next_cursor": next, "has_more": false, "limit": 100 } } }))
+                }
+            }),
+        )
+        .route(
+            "/v1/participants/{pid}/documents/{id}/xml",
+            get(move |Path((_, id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>| {
+                let fake = f4.clone();
+                async move {
+                    assert_eq!(q.get("raw").map(String::as_str), Some("true"));
+                    let xml = fake.lock().unwrap().flick.iter().find(|(i, _)| *i == id).map(|(_, x)| x.clone()).unwrap();
+                    // The document as received: in its Standard Business Document envelope.
+                    let body = xml.split_once("?>").map_or(xml.as_str(), |(_, b)| b).to_string();
+                    let sbd = format!("<StandardBusinessDocument xmlns=\"http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader\"><StandardBusinessDocumentHeader/>{body}</StandardBusinessDocument>");
+                    ([("content-type", "application/xml")], sbd).into_response()
+                }
+            }),
+        )
+        .route(
+            "/inbox",
+            get(move |h: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                let fake = f5.clone();
+                async move {
+                    assert!(h.get("authorization").is_some_and(|v| v == "Bearer bridge-key"));
+                    let mut f = fake.lock().unwrap();
+                    let after = q.get("after").cloned().unwrap_or_default();
+                    f.asked.push(format!("bridge:{after}"));
+                    let from: usize = after.trim_start_matches('b').parse().unwrap_or(0);
+                    let docs: Vec<Value> =
+                        f.bridge.iter().skip(from).map(|(id, xml)| json!({ "id": id, "xml": xml })).collect();
+                    Json(json!({ "documents": docs, "next": format!("b{}", f.bridge.len().max(from)) }))
+                }
+            }),
+        )
+}
+
+/// The seller's invoice of `lines` (description, net, category) to the customer with `trn`, dated `date`, as XML.
+async fn sale(
+    b: &mut Browser,
+    seller: &str,
+    trn: &str,
+    date: &str,
+    currency: &str,
+    lines: &[(&str, &str, &str)],
+) -> String {
+    let customer = b
+        .ok(
+            "POST",
+            &format!("{seller}/customers"),
+            Some(json!({ "kind": "business", "name": format!("Buyer {trn}"), "legal_name": format!("Buyer {trn} LLC"), "trn": trn,
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|(d, net, cat)| {
+            let mut l = json!({ "description": d, "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": net, "tax_category": cat });
+            if *cat == "AE" {
+                (l["item_type"], l["hs_code"], l["rc_goods_type"], l["gtin"]) =
+                    (json!("G"), json!("711319"), json!("DL8.48.3.1"), json!("12345678"));
+            }
+            l
+        })
+        .collect();
+    let mut draft = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date, "currency": currency,
+                            "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
+    if currency != "AED" {
+        draft["exchange_rate"] = json!("3.6725");
+    }
+    let id = b.ok("POST", &format!("{seller}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{seller}/invoices/{id}/issue"), None).await;
+    b.ok("GET", &format!("{seller}/invoices/{id}/xml"), None).await.as_str().unwrap().to_string()
+}
+
+fn box_of(f: &Value, id: &str) -> (String, String) {
+    let b = f["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap();
+    (b["amount"].as_str().unwrap().to_string(), b["vat"].as_str().unwrap_or("").to_string())
+}
+
+#[tokio::test]
+async fn received_from_the_provider_and_checked_before_booking() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("rcv-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let ours = "100765432100003";
+    let (a, b) = (
+        sale(&mut ceo, &seller, ours, "2027-01-20", "AED", &[("Steel", "1000", "S")]).await,
+        sale(&mut ceo, &seller, ours, "2027-01-21", "AED", &[("Copper", "500", "S")]).await,
+    );
+    let count = |rows: &Value, source: &str| rows.as_array().unwrap().iter().filter(|r| r["source"] == source).count();
+
+    // --- A-Cube: two received documents become two rows; a second run adds none ----------------------------
+    fake.lock().unwrap().acube = vec![("ac-in-1".into(), a.clone()), ("ac-in-2".into(), b.clone())];
+    let einv = format!("{buyer}/einvoicing");
+    let acube = json!({ "provider": "acube", "endpoint_url": fake_url, "account": "ops@oasis.ae", "api_key": "pw",
+                        "fetch_inbound": true });
+    assert_eq!(ceo.ok("PUT", &einv, Some(acube)).await["fetch_inbound"], true);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/automation/run"), None).await["einvoices_in"]["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/automation/run"), None).await["einvoices_in"]["fetched"], 0);
+    // The same document (its UUID) under another reference is not stored twice.
+    fake.lock().unwrap().acube.push(("ac-in-3".into(), a.clone()));
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+    assert_eq!(count(&rows, "asp"), 2, "{rows}");
+    assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
+
+    // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
+    let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
+    fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];
+    let flick = json!({ "provider": "flick", "endpoint_url": fake_url, "account": PARTICIPANT, "api_key": "flick_key",
+                        "fetch_inbound": true });
+    ceo.ok("PUT", &einv, Some(flick)).await;
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 1);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    assert_eq!(
+        fake.lock().unwrap().asked,
+        ["flick:", "flick:c1"],
+        "the second fetch acknowledges the first's position"
+    );
+
+    // --- The bridge: GET /inbox?after= ------------------------------------------------------------------------
+    let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
+    // A reference longer than 1 KB (the stored, indexed one) is skipped.
+    let long = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Lead", "150", "S")]).await;
+    fake.lock().unwrap().bridge = vec![("br-1".into(), d), ("x".repeat(1025), long)];
+    let bridge =
+        json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
+    ceo.ok("PUT", &einv, Some(bridge)).await;
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 1);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    // Read on to the end of the inbox, then from where it ended.
+    assert_eq!(fake.lock().unwrap().asked[2..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
+    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 4);
+    let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
+    assert_eq!(ceo.ok("PUT", &einv, Some(sandbox)).await["fetch_inbound"], false, "the sandbox receives nothing");
+    assert_eq!(ceo.call("POST", &format!("{buyer}/inbound/fetch"), None).await.0, StatusCode::CONFLICT);
+
+    // --- Another buyer's invoice: booked only on a person's confirmation with a reason ------------------------
+    let theirs = sale(&mut ceo, &seller, "100999888700003", "2027-01-24", "AED", &[("Lead", "100", "S")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": theirs }))).await;
+    assert_eq!(up["blocking"], json!(["buyer_not_us"]), "{up}");
+    let path = format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &path, Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("blocking_checks")), "{err}");
+    let (status, err) = ceo.call("POST", &path, Some(json!({ "confirm": "  " }))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("blocking_checks")),
+        "a blank is no reason"
+    );
+    let done =
+        ceo.ok("POST", &path, Some(json!({ "confirm": "Bought for our branch under the head office's TRN" }))).await;
+    assert!(done["expense"]["notes"].as_str().unwrap().contains("buyer_not_us"), "{done}");
+    let audit = sqlx::query_scalar::<_, Value>(
+        "SELECT details FROM audit_log WHERE action = 'inbound.converted' AND details->>'inbound_id' = $1",
+    )
+    .bind(up["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit["overridden"], json!(["buyer_not_us"]));
+
+    // --- An amount due that does not add up is not booked silently; a foreign-currency one that adds up is --
+    let ours_xml = sale(&mut ceo, &seller, ours, "2027-01-25", "AED", &[("Iron", "100", "S")]).await;
+    let bad = ours_xml.replacen(
+        "<cbc:PayableAmount currencyID=\"AED\">105.00",
+        "<cbc:PayableAmount currencyID=\"AED\">150.00",
+        1,
+    );
+    assert_ne!(bad, ours_xml);
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": bad }))).await;
+    assert_eq!(up["blocking"], json!(["payable"]), "{up}");
+    let path = format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap());
+    assert_eq!(ceo.call("POST", &path, Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let usd = sale(&mut ceo, &seller, ours, "2027-01-26", "USD", &[("Nickel", "1000", "S")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": usd }))).await;
+    assert_eq!(up["checks"], json!([]), "{up}");
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(
+        (done["expense"]["currency"].as_str(), done["expense"]["exchange_rate"].as_str()),
+        (Some("USD"), Some("3.6725"))
+    );
+}
+
+#[tokio::test]
+async fn received_invoices_convert_line_by_line_on_their_received_date() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("lines-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{buyer}/tax-settings"), Some(calendar)).await;
+    let ours = "100765432100003";
+    let received = async |id: &str, at: &str| {
+        sqlx::query("UPDATE inbound_invoices SET received_at = $2::timestamptz WHERE id = $1::uuid")
+            .bind(id)
+            .bind(at)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+
+    // S 1,000 and AE 2,000 on one e-invoice dated 20 January, received 5 March: two lines, recovered in March.
+    let xml =
+        sale(&mut ceo, &seller, ours, "2027-01-20", "AED", &[("Fittings", "1000", "S"), ("Gold bars", "2000", "AE")])
+            .await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": xml }))).await;
+    assert_eq!(up["checks"], json!([]), "{up}");
+    let preview: Vec<&str> =
+        up["preview"].as_array().unwrap().iter().map(|l| l["treatment"].as_str().unwrap()).collect();
+    assert_eq!(preview, ["standard", "reverse_charge"]);
+    let id = up["id"].as_str().unwrap();
+    received(id, "2027-03-05T09:00:00+04:00").await;
+    let done = ceo.ok("POST", &format!("{buyer}/inbound/{id}/convert"), Some(json!({}))).await;
+    let e = &done["expense"];
+    assert_eq!((e["date"].as_str(), e["received_on"].as_str()), (Some("2027-01-20"), Some("2027-03-05")), "{e}");
+    assert_eq!(e["lines"].as_array().map(Vec::len), Some(2), "{e}");
+    assert_eq!(e["totals"]["total_aed"], "3050.00", "the payable: 3,000 and the supplier's 50 of VAT");
+    let jan = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-01-01"), None).await;
+    assert_eq!(box_of(&jan, "9"), ("0.00".into(), "0.00".into()), "never in January");
+    let march = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-03-01"), None).await;
+    assert_eq!(box_of(&march, "9"), ("1000.00".into(), "50.00".into()));
+    assert_eq!(box_of(&march, "3"), ("2000.00".into(), "100.00".into()));
+    assert_eq!(box_of(&march, "10"), ("2000.00".into(), "100.00".into()));
+    // The FTA Audit File lists the bill line by line (LineNo 1 and 2), under the supplier's date.
+    let faf = ceo.ok("GET", &format!("{buyer}/faf?from=2027-03-01&to=2027-03-31"), None).await;
+    let number = format!(",{},", e["document_number"].as_str().unwrap());
+    let content = faf["content"].as_str().unwrap();
+    let rows: Vec<&str> = content.lines().filter(|l| l.contains(&number) && l.contains(",20-01-2027,")).collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0].contains(",20-01-2027,") && rows[0].contains(",1,") && rows[0].contains(",1000.00,50.00,SR,"),
+        "{rows:?}"
+    );
+    assert!(rows[1].contains(",2,") && rows[1].contains(",2000.00,100.00,RC,"), "{rows:?}");
+
+    // A supplier credit note dated 31 October 2026, received 2 November, after October was filed: it keeps its date
+    // and reduces November's input tax.
+    let inv = sale(&mut ceo, &seller, ours, "2026-10-10", "AED", &[("Shelving", "2000", "S")]).await;
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": inv }))).await;
+    received(up["id"].as_str().unwrap(), "2026-10-12T10:00:00+04:00").await;
+    ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    let oct = format!("{buyer}/filings/vat/2026-10-01");
+    assert_eq!(box_of(&ceo.ok("GET", &oct, None).await, "9"), ("2000.00".into(), "100.00".into()));
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{oct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{oct}/approve"), None).await;
+    ceo.ok("POST", &format!("{oct}/mark-filed"), Some(json!({ "reference": "FTA-OCT", "filed_at": "2026-11-20" })))
+        .await;
+    let sold = ceo.ok("GET", &format!("{seller}/invoices"), None).await;
+    let sold_id = sold.as_array().unwrap().iter().find(|i| i["issue_date"] == "2026-10-10").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut draft = ceo.ok("POST", &format!("{seller}/invoices/{sold_id}/credit-note"), None).await;
+    draft["issue_date"] = json!("2026-10-31");
+    let cn_id = draft["id"].as_str().unwrap().to_string();
+    ceo.ok("PUT", &format!("{seller}/invoices/{cn_id}"), Some(draft)).await;
+    ceo.ok("POST", &format!("{seller}/invoices/{cn_id}/issue"), None).await;
+    let cn_xml = ceo.ok("GET", &format!("{seller}/invoices/{cn_id}/xml"), None).await.as_str().unwrap().to_string();
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({ "xml": cn_xml }))).await;
+    received(up["id"].as_str().unwrap(), "2026-11-02T08:00:00+04:00").await;
+    let done =
+        ceo.ok("POST", &format!("{buyer}/inbound/{}/convert", up["id"].as_str().unwrap()), Some(json!({}))).await;
+    let credit = &done["expense"];
+    assert_eq!(
+        (credit["date"].as_str(), credit["received_on"].as_str()),
+        (Some("2026-10-31"), Some("2026-11-02")),
+        "{credit}"
+    );
+    assert_eq!(box_of(&ceo.ok("GET", &oct, None).await, "9"), ("2000.00".into(), "100.00".into()), "filed: unchanged");
+    let nov = ceo.ok("GET", &format!("{buyer}/filings/vat/2026-11-01"), None).await;
+    assert_eq!(box_of(&nov, "9"), ("-2000.00".into(), "-100.00".into()));
+
+    // A reverse-charge purchase converted before the recipient's VAT was computed (VAT 0) is listed for correction.
+    let old = json!({ "date": "2027-03-10", "supplier_name": "Gulf Metals", "supplier_trn": "100111222333003",
+                      "description": "Gold bars", "category": "cost_of_sales", "net_amount": "1000", "vat_amount": "0",
+                      "treatment": "reverse_charge", "payment_method": "bank_transfer" });
+    let rc = ceo.ok("POST", &format!("{buyer}/expenses"), Some(old)).await;
+    let march = ceo.ok("GET", &format!("{buyer}/filings/vat/2027-03-01"), None).await;
+    let flagged =
+        march["checks"].as_array().unwrap().iter().find(|c| c["code"] == "expense_reverse_charge_no_vat").cloned();
+    assert_eq!(flagged.map(|c| c["refs"].clone()), Some(json!([rc["id"]])), "{march}");
 }

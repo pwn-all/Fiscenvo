@@ -24,7 +24,7 @@
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
-	type Einvoices = { refused: number; queued: number };
+	type Einvoices = { refused: number; queued: number; late?: number };
 	let server = $state<{
 		notices: Notice[];
 		low_stock: number;
@@ -60,7 +60,14 @@
 			// Document requests and signatures (files/links.rs) open their page with a plain "Open".
 			if (r.notices)
 				server = {
-					notices: r.notices.map((n) => (n.code.startsWith('file_') ? { ...n, cta: t('fl.notice_cta') } : n)),
+					notices: r.notices.map((n) =>
+						n.code.startsWith('file_')
+							? { ...n, cta: t('fl.notice_cta') }
+							: // The e-invoicing phase and changes of registered data are kept in Settings → E-invoicing.
+								n.code.startsWith('einvoicing_') && isAdmin()
+								? { ...n, href: `/c/${cid}/settings?tab=einvoicing`, cta: t('mnd.open_settings') }
+								: n
+					),
 					low_stock: r.low_stock ?? 0,
 					expiring: r.expiring ?? 0,
 					to_invoice: r.to_invoice,
@@ -104,17 +111,18 @@
 			...(['expiring', 'pending'] as const).map((k): Notice | null =>
 				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k], href: `/c/${cid}/people?tab=documents`, cta: t('hr.view_documents'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'expiring' ? 'warn' : 'info' } : null
 			),
-			// E-invoices the provider refused, and those queued while it does not answer (docs/E-INVOICING.md).
-			...(['refused', 'queued'] as const).map((k): Notice | null =>
+			// E-invoices the provider refused, those queued while it does not answer, and those past their deadline
+			// unsent (docs/E-INVOICING.md).
+			...(['refused', 'queued', 'late'] as const).map((k): Notice | null =>
 				server.einvoices?.[k]
 					? {
 							code: `einvoice_${k}`,
 							date: today(),
 							n: server.einvoices[k],
-							href: `/c/${cid}/invoices?filter=${k === 'refused' ? 'einvoice_refused' : 'einvoice_send'}`,
+							href: `/c/${cid}/invoices?filter=${({ refused: 'einvoice_refused', queued: 'einvoice_send', late: 'einvoice_late' } as const)[k]}`,
 							cta: t('einv.open'),
 							key: `einvoice_${k}:${today()}:${server.einvoices[k]}`,
-							tone: k === 'refused' ? 'danger' : 'info'
+							tone: k === 'queued' ? 'info' : 'danger'
 						}
 					: null
 			),

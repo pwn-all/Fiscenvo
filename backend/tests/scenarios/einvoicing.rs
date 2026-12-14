@@ -131,7 +131,49 @@ async fn einvoices_through_an_asp() {
     assert_eq!(corrected["totals"], refused["totals"], "same amounts");
     assert_eq!(stock(&mut sara).await, dec("85"), "a correction moves no goods");
     check_books(&mut sara, &base, &today, "corrected", Expect::default()).await;
+
+    // --- A supplier's e-invoice received: fittings at the standard rate and gold under the domestic reverse charge,
+    // converted line by line; the gold's VAT is the recipient's to account for (boxes 3 and 10) ----------------------
+    let up = sara.post(&p("inbound"), json!({ "xml": supplier_einvoice(&today) })).await;
+    assert_eq!(up["blocking"], json!([]), "{up}");
+    let done = sara.post(&p(&format!("inbound/{}/convert", id(&up))), json!({})).await;
+    let lines = done["expense"]["lines"].as_array().unwrap();
+    let got: Vec<(&str, &str)> =
+        lines.iter().map(|l| (l["treatment"].as_str().unwrap(), l["vat_amount"].as_str().unwrap())).collect();
+    assert_eq!(got, [("standard", "50.00"), ("reverse_charge", "100.00")]);
+    assert_eq!(done["expense"]["totals"]["total_aed"], "3050.00", "the gold's VAT is not paid to the supplier");
+    check_books(&mut sara, &base, &today, "received e-invoice", Expect::default()).await;
     let end = format!("{}-12-31", &today[..4]);
     let start = format!("{}-10-01", &today[..4]);
     check_vat(&mut sara, &base, &start, &end, "e-invoices").await;
+}
+
+/// A supplier's PINT AE invoice to Falcon Electronics dated `date`: fittings 1,000 at 5% and gold bars 2,000 under the
+/// domestic reverse charge (`AE`, no VAT shown).
+fn supplier_einvoice(date: &str) -> String {
+    let uuid = uuid::Uuid::new_v4();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+<cbc:CustomizationID>urn:peppol:pint:billing-1@ae-1</cbc:CustomizationID><cbc:ID>GM-7781</cbc:ID><cbc:UUID>{uuid}</cbc:UUID>
+<cbc:IssueDate>{date}</cbc:IssueDate><cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode><cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>
+<cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID="0235">1002223334</cbc:EndpointID>
+<cac:PostalAddress><cac:Country><cbc:IdentificationCode>AE</cbc:IdentificationCode></cac:Country></cac:PostalAddress>
+<cac:PartyTaxScheme><cbc:CompanyID>100222333400003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+<cac:PartyLegalEntity><cbc:RegistrationName>Gulf Metals LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+<cac:AccountingCustomerParty><cac:Party><cbc:EndpointID schemeID="0235">1001234567</cbc:EndpointID>
+<cac:PartyIdentification><cbc:ID schemeID="0235">1001234567</cbc:ID></cac:PartyIdentification>
+<cac:PartyTaxScheme><cbc:CompanyID>100123456700003</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>
+<cac:PartyLegalEntity><cbc:RegistrationName>Falcon Electronics LLC</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>
+<cac:TaxTotal><cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount>
+<cac:TaxSubtotal><cbc:TaxableAmount currencyID="AED">1000.00</cbc:TaxableAmount><cbc:TaxAmount currencyID="AED">50.00</cbc:TaxAmount><cac:TaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:TaxCategory></cac:TaxSubtotal>
+<cac:TaxSubtotal><cbc:TaxableAmount currencyID="AED">2000.00</cbc:TaxableAmount><cbc:TaxAmount currencyID="AED">0.00</cbc:TaxAmount><cac:TaxCategory><cbc:ID>AE</cbc:ID><cbc:Percent>5</cbc:Percent></cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>
+<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="AED">3000.00</cbc:LineExtensionAmount><cbc:TaxExclusiveAmount currencyID="AED">3000.00</cbc:TaxExclusiveAmount>
+<cbc:TaxInclusiveAmount currencyID="AED">3050.00</cbc:TaxInclusiveAmount><cbc:PayableAmount currencyID="AED">3050.00</cbc:PayableAmount></cac:LegalMonetaryTotal>
+<cac:InvoiceLine><cbc:ID>1</cbc:ID><cbc:InvoicedQuantity unitCode="H87">40</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID="AED">1000.00</cbc:LineExtensionAmount>
+<cac:Item><cbc:Name>Fittings</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine>
+<cac:InvoiceLine><cbc:ID>2</cbc:ID><cbc:InvoicedQuantity unitCode="H87">2</cbc:InvoicedQuantity><cbc:LineExtensionAmount currencyID="AED">2000.00</cbc:LineExtensionAmount>
+<cac:Item><cbc:Name>Gold bars</cbc:Name><cac:ClassifiedTaxCategory><cbc:ID>AE</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory></cac:Item></cac:InvoiceLine>
+</Invoice>"#
+    )
 }

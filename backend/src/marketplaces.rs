@@ -814,6 +814,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                             // Goods returned or the supply cancelled: Federal Decree-Law 8/2017 Art. 61(1).
                             reason_code: "DL8.61.1.D".into(),
                             reason: Some(format!("Refunds to {} customers", label(&s.marketplace))),
+                            event_date: None,
                         });
                     }
                     let mut tx = ctx.begin(&st.db).await?;

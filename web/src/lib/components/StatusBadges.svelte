@@ -11,7 +11,9 @@
 		kind = 'invoice',
 		debitNote = false,
 		creditNote = false,
-		deemed = false
+		deemed = false,
+		einvoiceLate = false,
+		excluded = null
 	}: {
 		status: 'draft' | 'issued';
 		payment: 'unpaid' | 'partial' | 'paid';
@@ -25,6 +27,9 @@
 		creditNote?: boolean;
 		/** A deemed supply: nothing is paid, so no payment state. */
 		deemed?: boolean;
+		/** Past the day to issue and transmit it, not transmitted; or excluded from e-invoicing (MD 243/2025 Art. 4). */
+		einvoiceLate?: boolean;
+		excluded?: string | null;
 	} = $props();
 
 	const einvClass: Record<EinvoiceStatus, string> = {
@@ -58,6 +63,8 @@
 			<span class="badge {einvClass[einvoice]}">{tc('einv', einvoice)}</span>
 			{#if einvoiceEnv !== 'live' && einvoice !== 'queued'}<span class="badge warn">{tc('einv.env', einvoiceEnv)}</span>{/if}
 		{/if}
+		{#if einvoiceLate}<span class="badge danger">{t('mnd.late')}</span>{/if}
+		{#if excluded}<span class="badge" title={tc('mnd.excl', excluded)}>{t('mnd.excluded')}</span>{/if}
 	{/if}
 </span>
 

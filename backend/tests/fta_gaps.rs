@@ -904,7 +904,8 @@ async fn credit_notes_count_in_the_period_they_are_issued() {
         (StatusCode::CONFLICT, Some("period_locked".into()))
     );
 
-    // A supplier's e-credit note dated in the filed quarter but received now counts on the day it is received.
+    // A supplier's e-credit note dated in the filed quarter but received now keeps its date and counts on the day it
+    // is received (Decree-Law Art. 63(2)).
     let cn_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
 <cbc:ID>SCN-9</cbc:ID><cbc:IssueDate>2026-03-20</cbc:IssueDate><cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode><cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>
@@ -918,7 +919,11 @@ async fn credit_notes_count_in_the_period_they_are_issued() {
     let converted = owner.ok("POST", &format!("{base}/inbound/{}/convert", id(&inbound)), Some(json!({}))).await;
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date().to_string();
     let late = &converted["expense"];
-    assert_eq!((late["credit_note"].as_bool(), late["date"].as_str()), (Some(true), Some(today.as_str())), "{late}");
+    assert_eq!((late["credit_note"].as_bool(), late["date"].as_str()), (Some(true), Some("2026-03-20")), "{late}");
+    assert_eq!(
+        (late["received_on"].as_str(), late["tax_point"].as_str()),
+        (Some(today.as_str()), Some(today.as_str()))
+    );
 
     // The second quarter takes both credit notes; the filed first quarter is as it was filed.
     let q2 = owner.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;

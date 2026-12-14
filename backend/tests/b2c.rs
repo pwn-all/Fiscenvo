@@ -50,6 +50,8 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
     ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "http", "endpoint_url": asp_url }))).await;
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    // E-invoicing from the start of 2027 (voluntarily: the books here show no Revenue for the first phase).
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
 
     let customer = |kind: &str, name: &str, trn: Option<&str>| {
         json!({ "kind": kind, "name": name, "legal_name": name, "trn": trn,

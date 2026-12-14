@@ -1,0 +1,432 @@
+//! The e-invoicing mandate as it applies to a company (docs/E-INVOICING.md "Your phase and go-live"): the phase from
+//! the books or the profile, the deadlines and the worklist, excluded transactions, and changes of registered data.
+//! `DATABASE_URL_TEST=postgres://… cargo test --test mandate` (skipped when unset).
+mod common;
+
+use axum::http::StatusCode;
+use common::{Browser, test_config};
+use fiscenvo::{AppState, app};
+use serde_json::{Value, json};
+
+async fn setup(tag: &str) -> Option<(sqlx::PgPool, Browser)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("{tag}-{run}@mandate.ae"), "correct horse battery staple").await;
+    Some((db, ceo))
+}
+
+/// A VAT-registered company with quarterly returns from 2025 and its financial year ending in `year_end`.
+async fn company(b: &mut Browser, name: &str, year_end: u8) -> String {
+    let profile = json!({
+        "legal_name": name, "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar =
+        json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": year_end });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    base
+}
+
+async fn customer(b: &mut Browser, base: &str, name: &str, extra: Value) -> String {
+    let mut c = json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+                        "legal_id_type": "TL", "legal_id": "CN-1234567", "legal_id_authority": "ADDED",
+                        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    b.ok("POST", &format!("{base}/customers"), Some(c)).await["id"].as_str().unwrap().to_string()
+}
+
+/// A draft of `lines` (as JSON) to `customer`, dated `date` (and supplied on `supply`).
+fn draft(customer: &str, date: &str, supply: Option<&str>, lines: Value) -> Value {
+    let mut d = json!({ "kind": "invoice", "customer_id": customer, "issue_date": date, "currency": "AED",
+                        "payment_means": "30", "transaction_flags": "00000000", "lines": lines });
+    if let Some(s) = supply {
+        d["supply_date"] = json!(s);
+    }
+    d
+}
+
+fn service(price: &str) -> Value {
+    json!([{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+             "tax_category": "S" }])
+}
+
+async fn issue(b: &mut Browser, base: &str, body: Value) -> Value {
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await
+}
+
+/// A credit note for all of `invoice`, dated `date`, issued.
+async fn credit(b: &mut Browser, base: &str, invoice: &Value, date: &str) -> Value {
+    let mut cn = b.ok("POST", &format!("{base}/invoices/{}/credit-note", invoice["id"].as_str().unwrap()), None).await;
+    let id = cn["id"].as_str().unwrap().to_string();
+    cn["issue_date"] = json!(date);
+    b.ok("PUT", &format!("{base}/invoices/{id}"), Some(cn)).await;
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await
+}
+
+fn done(readiness: &Value, item: &str) -> bool {
+    readiness["checklist"].as_array().unwrap().iter().any(|i| i["item"] == item && i["done"] == true)
+}
+
+fn notices(overview: &Value) -> Vec<(String, String)> {
+    overview["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["code"].as_str().unwrap().starts_with("einvoicing"))
+        .map(|n| (n["code"].as_str().unwrap().to_string(), n["date"].as_str().unwrap_or_default().to_string()))
+        .collect()
+}
+
+fn refs(f: &Value, code: &str) -> Value {
+    f["checks"].as_array().unwrap().iter().find(|c| c["code"] == code).map(|c| c["refs"].clone()).unwrap_or(json!([]))
+}
+
+#[tokio::test]
+async fn the_phase_follows_the_revenue_of_the_last_financial_year() {
+    let Some((_db, mut ceo)) = setup("phase").await else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let a = company(&mut ceo, "Falcon Trading LLC", 12).await;
+    let oasis = customer(&mut ceo, &a, "Oasis", json!({})).await;
+    let profile = format!("{a}/einvoicing/profile");
+    let p = ceo.ok("GET", &profile, None).await;
+    assert_eq!(p["scope"]["phase"], "standard", "{p}");
+    assert_eq!(
+        (&p["scope"]["revenue"]["from"], &p["scope"]["revenue"]["to"], &p["scope"]["revenue"]["source"]),
+        (&json!("2025-01-01"), &json!("2025-12-31"), &json!("books")),
+        "the financial year ended last before 30 October 2026"
+    );
+    // Books without income that year most likely do not hold it: the go-live is not known until it is entered.
+    let readiness = format!("{a}/einvoicing/readiness");
+    assert!(!done(&ceo.ok("GET", &readiness, None).await, "phase_known"));
+
+    // AED 50,000,000.00 of sales in 2025: the first phase.
+    let inv = issue(&mut ceo, &a, draft(&oasis, "2025-06-15", None, service("50000000"))).await;
+    let p = ceo.ok("GET", &profile, None).await;
+    assert_eq!(
+        (&p["scope"]["phase"], &p["scope"]["asp_by"], &p["scope"]["mandatory_from"]),
+        (&json!("large"), &json!("2026-10-30"), &json!("2027-01-01")),
+        "{p}"
+    );
+    let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
+    assert_eq!(notices(&overview), [("einvoicing_golive".to_string(), "2027-01-01".to_string())]);
+    // A credit of 0.01 leaves AED 49,999,999.99: the second phase.
+    let mut cn = ceo.ok("POST", &format!("{a}/invoices/{}/credit-note", inv["id"].as_str().unwrap()), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    (cn["issue_date"], cn["lines"][0]["unit_price"]) = (json!("2025-06-20"), json!("0.01"));
+    ceo.ok("PUT", &format!("{a}/invoices/{cn_id}"), Some(cn)).await;
+    ceo.ok("POST", &format!("{a}/invoices/{cn_id}/issue"), None).await;
+    let p = ceo.ok("GET", &profile, None).await;
+    assert_eq!(
+        (&p["scope"]["phase"], &p["scope"]["revenue"]["amount_aed"]),
+        (&json!("standard"), &json!("49999999.99"))
+    );
+    let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
+    assert_eq!(
+        notices(&overview),
+        [
+            ("einvoicing_asp_deadline".to_string(), "2027-03-31".to_string()),
+            ("einvoicing_golive".to_string(), "2027-07-01".to_string())
+        ]
+    );
+    // Once the provider is appointed, only the go-live is left to remind of.
+    let mut body = p["profile"].clone();
+    body["asp_appointed_on"] = json!("2026-12-01");
+    ceo.ok("PUT", &profile, Some(body.clone())).await;
+    assert_eq!(notices(&ceo.ok("GET", &format!("{a}/filings"), None).await).len(), 1);
+
+    // The profile: entered Revenue (financial statements), a Government Entity, only consumers, voluntary adoption.
+    for (bad, field, code) in [
+        (json!({ "phase": "large" }), "phase", "invalid"),
+        (json!({ "revenue_aed": "60000000" }), "revenue_year_end", "required"),
+        (json!({ "voluntary_from": "2026-06-30" }), "voluntary_from", "out_of_range"),
+    ] {
+        let (status, err) = ceo.call("PUT", &profile, Some(bad)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
+    let entered = json!({ "revenue_aed": "60000000", "revenue_year_end": "2025-12-31", "evidence": "Audited FS 2025" });
+    let p = ceo.ok("PUT", &profile, Some(entered)).await;
+    assert_eq!((&p["scope"]["phase"], &p["scope"]["revenue"]["source"]), (&json!("large"), &json!("entered")));
+    let p = ceo.ok("PUT", &profile, Some(json!({ "phase": "government" }))).await;
+    assert_eq!((&p["scope"]["mandatory_from"], &p["scope"]["asp_by"]), (&json!("2027-10-01"), &json!("2027-03-31")));
+    let p = ceo.ok("PUT", &profile, Some(json!({ "phase": "b2c_only" }))).await;
+    assert_eq!((&p["scope"]["phase"], &p["scope"]["live_from"]), (&json!("b2c_only"), &Value::Null));
+    assert!(notices(&ceo.ok("GET", &format!("{a}/filings"), None).await).is_empty(), "not subject: no notices");
+
+    // Voluntary from 1 September 2026: an e-invoice of October not sent is listed; without it, it is not.
+    let oct = issue(&mut ceo, &a, draft(&oasis, "2026-10-05", None, service("1000"))).await;
+    let q4 = format!("{a}/filings/vat/2026-10-01");
+    assert_eq!(refs(&ceo.ok("GET", &q4, None).await, "einvoice_not_sent"), json!([]));
+    ceo.ok("PUT", &profile, Some(json!({ "voluntary_from": "2026-09-01" }))).await;
+    assert_eq!(refs(&ceo.ok("GET", &q4, None).await, "einvoice_not_sent"), json!([oct["id"]]));
+
+    // Readiness (MoF E-invoicing Guidelines App. 2): what e-invoices still miss.
+    let bare = json!({ "kind": "business", "name": "Bare", "legal_name": "Bare LLC",
+                       "address": { "street": "Souq", "city": "Sharjah", "emirate": "SHJ", "country": "AE" } });
+    let bare = ceo.ok("POST", &format!("{a}/customers"), Some(bare)).await["id"].clone();
+    let pump = json!({ "name": "Pump", "item_type": "G", "unit_code": "H87", "price": "100", "currency": "AED",
+                       "tax_category": "S" });
+    ceo.ok("POST", &format!("{a}/items"), Some(pump)).await;
+    let r = ceo.ok("GET", &readiness, None).await;
+    assert!(done(&r, "phase_known"), "2025 sales are in the books: {r}");
+    let gap = r["customers"].as_array().unwrap().iter().find(|c| c["id"] == bare).cloned();
+    assert_eq!(gap.map(|c| c["missing"].clone()), Some(json!(["tin", "legal_id"])), "{r}");
+    assert_eq!(r["items"], json!([{ "id": r["items"][0]["id"], "name": "Pump", "missing": ["hs_code"] }]), "{r}");
+    assert!(r["checklist"].as_array().unwrap().iter().any(|i| i["item"] == "asp_appointed" && i["done"] == false));
+
+    // A June year end: the year ended 30 June 2026 decides.
+    let b = company(&mut ceo, "Gulf Logistics LLC", 6).await;
+    let gulf = customer(&mut ceo, &b, "Gulf", json!({})).await;
+    issue(&mut ceo, &b, draft(&gulf, "2026-03-01", None, service("60000000"))).await;
+    let p = ceo.ok("GET", &format!("{b}/einvoicing/profile"), None).await;
+    assert_eq!(
+        (&p["scope"]["phase"], &p["scope"]["revenue"]["from"], &p["scope"]["revenue"]["to"]),
+        (&json!("large"), &json!("2025-07-01"), &json!("2026-06-30"))
+    );
+}
+
+#[tokio::test]
+async fn a_fixed_asset_sold_is_no_revenue() {
+    let Some((_db, mut ceo)) = setup("asset").await else { return };
+    let c = company(&mut ceo, "Desert Movers LLC", 12).await;
+    let buyer = customer(&mut ceo, &c, "Dunes", json!({})).await;
+    issue(&mut ceo, &c, draft(&buyer, "2025-05-01", None, service("49980000"))).await;
+    let van = ceo
+        .ok(
+            "POST",
+            &format!("{c}/ledger/fixed-assets"),
+            Some(json!({ "name": "Van", "acquired": "2025-01-01", "cost": "30000", "residual": "0", "useful_life_months": 60 })),
+        )
+        .await;
+    let line = json!([{ "description": "Van", "item_type": "G", "hs_code": "870421", "quantity": "1", "unit_code": "H87",
+                        "unit_price": "30000", "tax_category": "S", "asset_id": van["id"] }]);
+    issue(&mut ceo, &c, draft(&buyer, "2025-06-30", None, line)).await;
+    // AED 49.98 million of sales and a 30,000 asset sale (only its gain is income): the second phase.
+    let p = ceo.ok("GET", &format!("{c}/einvoicing/profile"), None).await;
+    let revenue: rust_decimal::Decimal = p["scope"]["revenue"]["amount_aed"].as_str().unwrap().parse().unwrap();
+    assert_eq!(p["scope"]["phase"], "standard", "{p}");
+    assert!(revenue < rust_decimal::Decimal::from(49_990_000), "{revenue}");
+    // The customers report counts the sales, not the van.
+    let report = json!({ "name": "Revenue", "source": "customers", "columns": ["customer", "revenue_aed"],
+                         "filters": { "customer": [buyer] } });
+    let out = ceo.ok("POST", &format!("{c}/custom-reports/preview"), Some(report)).await;
+    assert_eq!(out["rows"], json!([["Dunes", "49980000.00"]]), "{out}");
+}
+
+#[tokio::test]
+async fn deadlines_the_worklist_and_lateness() {
+    let Some((db, mut ceo)) = setup("deadline").await else { return };
+    let a = company(&mut ceo, "Falcon Trading LLC", 12).await;
+    ceo.ok("PUT", &format!("{a}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
+    let oasis = customer(&mut ceo, &a, "Oasis", json!({})).await;
+    // Supplied on 1 November: issued on the 15th in time, on the 16th a day late.
+    let on_time = issue(&mut ceo, &a, draft(&oasis, "2026-11-15", Some("2026-11-01"), service("1000"))).await;
+    let late = issue(&mut ceo, &a, draft(&oasis, "2026-11-16", Some("2026-11-01"), service("1000"))).await;
+    assert_eq!((&on_time["issued_late_days"], &late["issued_late_days"]), (&Value::Null, &json!(1)));
+    assert_eq!((&on_time["einvoice_due"], &late["einvoice_due"]), (&json!("2026-11-15"), &json!("2026-11-15")));
+    // A credit note for goods returned on 1 November, issued on the 16th.
+    let mut cn = ceo.ok("POST", &format!("{a}/invoices/{}/credit-note", late["id"].as_str().unwrap()), None).await;
+    let cn_id = cn["id"].as_str().unwrap().to_string();
+    cn["issue_date"] = json!("2026-11-16");
+    cn["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    cn["credit_note"]["event_date"] = json!("2026-11-17");
+    let (status, err) = ceo.call("PUT", &format!("{a}/invoices/{cn_id}"), Some(cn.clone())).await;
+    assert_eq!(
+        (status, err["fields"]["credit_note.event_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    cn["credit_note"]["event_date"] = json!("2026-11-01");
+    ceo.ok("PUT", &format!("{a}/invoices/{cn_id}"), Some(cn)).await;
+    let cn = ceo.ok("POST", &format!("{a}/invoices/{cn_id}/issue"), None).await;
+    assert_eq!((&cn["issued_late_days"], &cn["einvoice_due"]), (&json!(1), &json!("2026-11-15")));
+    let q4 = ceo.ok("GET", &format!("{a}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(refs(&q4, "invoice_issued_late"), json!([late["id"]]));
+    assert_eq!(refs(&q4, "credit_note_issued_late"), json!([cn["id"]]));
+
+    // A self-billed invoice not sent counts too.
+    let copper =
+        customer(&mut ceo, &a, "Copper", json!({ "self_billing_agreed": "2026-01-01", "trn": "100555666700003" }))
+            .await;
+    let sb = json!({ "kind": "self_billed", "customer_id": copper, "issue_date": "2026-11-20", "payment_means": "10",
+                     "lines": [{ "description": "Scrap collection", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                 "unit_price": "1000", "tax_category": "S" }] });
+    let sb = issue(&mut ceo, &a, sb).await;
+    let q4 = ceo.ok("GET", &format!("{a}/filings/vat/2026-10-01"), None).await;
+    let not_sent = refs(&q4, "einvoice_not_sent");
+    assert!(not_sent.as_array().unwrap().contains(&sb["id"]), "{not_sent}");
+
+    // The worklist: all late (past 15 and 20 November, not sent); a voluntary adopter risks no penalty yet.
+    let w = ceo.ok("GET", &format!("{a}/einvoices/worklist"), None).await;
+    assert_eq!(w["counts"]["late"], 4, "{w}");
+    let kinds: Vec<&str> = w["documents"].as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"self_billed"), "{w}");
+    assert_eq!(w["exposure"]["total_aed"], "0.00");
+    let list = ceo.ok("GET", &format!("{a}/invoices"), None).await;
+    let row = list.as_array().unwrap().iter().find(|i| i["id"] == late["id"]).unwrap();
+    assert_eq!((&row["einvoice_late"], &row["einvoice_due"]), (&json!(true), &json!("2026-11-15")));
+    let bell = ceo.ok("GET", &format!("{a}/notifications?notices=true"), None).await;
+    assert_eq!(bell["einvoices"]["late"], 4, "{bell}");
+    let due: Option<time::Date> = sqlx::query_scalar("SELECT einvoice_due FROM invoices WHERE id = $1::uuid")
+        .bind(late["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(due.map(|d| d.to_string()).as_deref(), Some("2026-11-15"));
+}
+
+#[tokio::test]
+async fn excluded_transactions_are_not_sent_unless_chosen() {
+    let Some((_db, mut ceo)) = setup("excluded").await else { return };
+    let a = company(&mut ceo, "Falcon Trading LLC", 12).await;
+    ceo.ok("PUT", &format!("{a}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
+    ceo.ok("PUT", &format!("{a}/einvoicing"), Some(json!({ "provider": "sandbox", "auto_submit": true }))).await;
+    let group = customer(&mut ceo, &a, "Falcon Logistics", json!({ "same_vat_group": true })).await;
+    let other = customer(&mut ceo, &a, "Oasis", json!({})).await;
+
+    // A sale to a member of our Tax Group: excluded until 31 December 2028, so not handed over on issue.
+    let ex = issue(&mut ceo, &a, draft(&group, "2026-12-01", None, service("1000"))).await;
+    assert_eq!((&ex["einvoice_excluded"], &ex["einvoice"]["status"]), (&json!("tax_group"), &json!("not_sent")));
+    let sent = issue(&mut ceo, &a, draft(&other, "2026-12-01", None, service("1000"))).await;
+    assert_eq!(sent["einvoice"]["status"], "accepted", "others go as issued");
+    let ex_id = ex["id"].as_str().unwrap();
+    let (status, err) = ceo.call("POST", &format!("{a}/invoices/{ex_id}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("excluded")));
+    let bulk = ceo.ok("POST", &format!("{a}/einvoices/submit"), Some(json!({ "ids": [ex_id] }))).await;
+    assert_eq!(bulk["results"][0]["error"], "excluded");
+    let q4 = ceo.ok("GET", &format!("{a}/filings/vat/2026-10-01"), None).await;
+    assert!(!refs(&q4, "einvoice_not_sent").as_array().unwrap().contains(&ex["id"]), "not an e-invoice to send");
+    // Sent voluntarily (MD 243/2025 Art. 4(3)): then an e-invoice like any other.
+    let v = ceo.ok("POST", &format!("{a}/invoices/{ex_id}/submit?voluntary=true"), None).await;
+    assert_eq!((&v["einvoice"]["status"], &v["einvoice_voluntary"]), (&json!("accepted"), &json!(true)));
+    // A note follows its invoice: an e-invoice when the invoice was sent voluntarily, and excluded as the invoice
+    // was, even after the exclusion's window (it counts from the invoice: no 422 for the credit note).
+    let vcn = credit(&mut ceo, &a, &ex, "2026-12-10").await;
+    assert_eq!((&vcn["einvoice_excluded"], &vcn["einvoice"]["status"]), (&Value::Null, &json!("accepted")), "{vcn}");
+    let last = issue(&mut ceo, &a, draft(&group, "2028-12-31", None, service("1000"))).await;
+    assert_eq!(last["einvoice_excluded"], "tax_group");
+    let cn = credit(&mut ceo, &a, &last, "2029-01-15").await;
+    assert_eq!(
+        (&cn["einvoice_excluded"], &cn["einvoice"]["status"]),
+        (&json!("tax_group"), &json!("not_sent")),
+        "{cn}"
+    );
+    // From 1 January 2029 the same sale is in scope; choosing the exclusion then is refused.
+    let later = issue(&mut ceo, &a, draft(&group, "2029-01-01", None, service("1000"))).await;
+    assert_eq!(later["einvoice_excluded"], Value::Null);
+    let mut d = draft(&other, "2029-01-02", None, service("1000"));
+    d["einvoice_excluded"] = json!("tax_group");
+    let id = ceo.ok("POST", &format!("{a}/invoices"), Some(d)).await["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("POST", &format!("{a}/invoices/{id}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["einvoice_excluded"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("expired"))
+    );
+
+    // Exempt financial services are excluded; an ordinary exempt supply (residential rent) is not.
+    let exempt = |code: &str| {
+        json!([{ "description": "Service", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                       "unit_price": "500", "tax_category": "E", "exemption_code": code }])
+    };
+    let fin = issue(&mut ceo, &a, draft(&other, "2026-12-02", None, exempt("DL8.46.1"))).await;
+    let rent = issue(&mut ceo, &a, draft(&other, "2026-12-02", None, exempt("DL8.46.2"))).await;
+    assert_eq!((&fin["einvoice_excluded"], &rent["einvoice_excluded"]), (&json!("financial_services"), &Value::Null));
+    for (reason, lines) in [("financial_services", service("100")), ("sovereign", service("100"))] {
+        let mut d = draft(&other, "2026-12-03", None, lines);
+        d["einvoice_excluded"] = json!(reason);
+        let id = ceo.ok("POST", &format!("{a}/invoices"), Some(d)).await["id"].as_str().unwrap().to_string();
+        let (status, err) = ceo.call("POST", &format!("{a}/invoices/{id}/issue"), None).await;
+        assert_eq!(
+            (status, err["fields"]["einvoice_excluded"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+        );
+    }
+
+    // A member of a VAT group has a TIN of its own (its Corporate Tax TRN's), never the group's.
+    let mut company = ceo.ok("GET", &a, None).await["profile"].clone();
+    (company["vat_group"], company["tin"], company["ct_trn"]) = (json!(true), Value::Null, Value::Null);
+    let (status, err) = ceo.call("PUT", &a, Some(json!({ "profile": company.clone() }))).await;
+    assert_eq!(
+        (status, err["fields"]["profile.tin"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
+    company["ct_trn"] = json!("100222333400003");
+    let saved = ceo.ok("PUT", &a, Some(json!({ "profile": company }))).await;
+    assert_eq!(saved["profile"]["tin"], "1002223334");
+}
+
+#[tokio::test]
+async fn changes_of_registered_data_are_reported_to_the_fta_and_the_provider() {
+    let Some((db, mut ceo)) = setup("changes").await else { return };
+    let a = company(&mut ceo, "Falcon Trading LLC", 12).await;
+    let cid: uuid::Uuid = a.trim_start_matches("/api/companies/").parse().unwrap();
+    let mut company = ceo.ok("GET", &a, None).await["profile"].clone();
+    company["phone"] = json!("+97140000000");
+    ceo.ok("PUT", &a, Some(json!({ "profile": company.clone() }))).await;
+    let profile = format!("{a}/einvoicing/profile");
+    assert_eq!(ceo.ok("GET", &profile, None).await["profile"]["changes"], json!([]), "a phone is not registered data");
+    company["address"]["street"] = json!("Al Wasl Road");
+    ceo.ok("PUT", &a, Some(json!({ "profile": company }))).await;
+    let changes = ceo.ok("GET", &profile, None).await["profile"]["changes"].clone();
+    assert_eq!(changes.as_array().unwrap().len(), 1, "{changes}");
+    let c = &changes[0];
+    let today = fiscenvo::invoices::today();
+    let holidays = fiscenvo::filings::holidays(&db, cid).await.unwrap();
+    let after = |n| fiscenvo::filings::business_days_after(&holidays, today, n).to_string();
+    assert_eq!((&c["fields"], c["fta_due"].as_str()), (&json!(["address"]), Some(after(20).as_str())));
+    let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
+    assert!(notices(&overview).contains(&("einvoicing_fta_update".into(), after(20))), "{overview}");
+
+    // The FTA confirmed it today: the provider is told within 5 Business Days.
+    let path = format!("{a}/einvoicing/changes/{}", c["id"].as_str().unwrap());
+    let (status, err) = ceo.call("PUT", &path, Some(json!({ "asp_notified_on": today.to_string() }))).await;
+    assert_eq!(
+        (status, err["fields"]["asp_notified_on"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    let c = ceo.ok("PUT", &path, Some(json!({ "fta_confirmed_on": today.to_string() }))).await;
+    assert_eq!(c["asp_due"].as_str(), Some(after(5).as_str()));
+    let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
+    assert!(notices(&overview).contains(&("einvoicing_asp_update".into(), after(5))), "{overview}");
+    let c = ceo
+        .ok("PUT", &path, Some(json!({ "asp_notified_on": today.to_string(), "evidence": "Email to the provider" })))
+        .await;
+    assert_eq!(c["open"], false);
+    let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
+    assert!(!notices(&overview).iter().any(|(code, _)| code.ends_with("_update")), "{overview}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'einvoicing.data_change_updated'",
+    )
+    .bind(cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2);
+
+    // A TRN entered here for the first time is no change of data the FTA holds: nothing to report.
+    let fresh = json!({ "legal_name": "Dune Traders LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
+                        "legal_id_authority": "DET", "vat_registered": false,
+                        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+                        "bank": { "iban": "AE070331234567890123456" } });
+    let dune = ceo.ok("POST", "/api/companies", Some(json!({ "profile": fresh }))).await["company"]["id"]
+        .as_str()
+        .map(|id| format!("/api/companies/{id}"))
+        .unwrap();
+    let mut company = ceo.ok("GET", &dune, None).await["profile"].clone();
+    (company["vat_registered"], company["trn"]) = (json!(true), json!("100345678900003"));
+    ceo.ok("PUT", &dune, Some(json!({ "profile": company }))).await;
+    assert_eq!(ceo.ok("GET", &format!("{dune}/einvoicing/profile"), None).await["profile"]["changes"], json!([]));
+}

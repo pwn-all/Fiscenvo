@@ -273,6 +273,13 @@ async fn access_per_area() {
         assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{path}");
     }
 
+    // The income in the books behind the e-invoicing phase is the accounting area's (mandate.rs `profile_json`).
+    ceo.ok("PUT", &access(&omar_id), Some(json!({ "access": { "accounting": "none" } }))).await;
+    let phase = omar.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
+    assert!(phase["scope"]["revenue"].is_null() && phase["scope"]["phase"] == "standard", "{phase}");
+    let phase = ceo.ok("GET", &format!("{base}/einvoicing/profile"), None).await;
+    assert_eq!(phase["scope"]["revenue"]["source"], "books", "{phase}");
+
     // --- Records of another area, read or written through this one ----------------------------------
     let set = |limits: Value| json!({ "access": limits });
     ceo.ok("PUT", &access(&omar_id), Some(set(json!({ "team": "none", "purchases": "view" })))).await;

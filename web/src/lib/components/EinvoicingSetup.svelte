@@ -7,6 +7,7 @@
 	import { app, fieldErrors, isAdmin, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { EinvoicingSettings } from '#lib/types.ts';
+	import EinvoicingProfile from './EinvoicingProfile.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Picker from './Picker.svelte';
@@ -17,7 +18,7 @@
 
 	let { cid, ondone }: { cid: string; ondone?: () => void } = $props();
 	let einv = $state<EinvoicingSettings | null>(null);
-	let form = $state({ provider: 'none' as EinvoicingSettings['provider'], endpoint: '', env: ACUBE.production, account: '', apiKey: '', auto: false });
+	let form = $state({ provider: 'none' as EinvoicingSettings['provider'], endpoint: '', env: ACUBE.production, account: '', apiKey: '', auto: false, fetch: false });
 	let errs = $state<Record<string, string>>({});
 	let busy = $state<'' | 'save' | 'test'>('');
 
@@ -30,7 +31,8 @@
 			env: acube && s.endpoint_url ? s.endpoint_url : ACUBE.production,
 			account: s.account ?? '',
 			apiKey: '',
-			auto: !!s.auto_submit
+			auto: !!s.auto_submit,
+			fetch: !!s.fetch_inbound
 		};
 		errs = {};
 	}
@@ -62,7 +64,8 @@
 		if (Object.keys(v).length) return;
 		busy = 'save';
 		try {
-			const body = { provider: form.provider, endpoint_url: endpointUrl, account, api_key: form.apiKey || undefined, auto_submit: form.auto && form.provider !== 'none' };
+			const receives = form.provider !== 'none' && form.provider !== 'sandbox';
+			const body = { provider: form.provider, endpoint_url: endpointUrl, account, api_key: form.apiKey || undefined, auto_submit: form.auto && form.provider !== 'none', fetch_inbound: form.fetch && receives };
 			fill(await put<EinvoicingSettings>(`/api/companies/${cid}/einvoicing`, body));
 			toast(t('einv.saved'));
 			ondone?.();
@@ -173,6 +176,15 @@
 					</span>
 				</label>
 			{/if}
+			{#if form.provider !== 'none' && form.provider !== 'sandbox'}
+				<label class="check auto">
+					<input type="checkbox" bind:checked={form.fetch} disabled={!isAdmin()} aria-describedby="einv-fetch-hint" />
+					<span class="stack tight">
+						<span>{t('mnd.fetch_inbound')}</span>
+						<span id="einv-fetch-hint" class="small muted">{t('mnd.fetch_inbound_hint')}</span>
+					</span>
+				</label>
+			{/if}
 			{#if isAdmin()}
 				<div class="row between actions">
 					<span class="row">
@@ -184,6 +196,8 @@
 		</form>
 	{/if}
 </section>
+
+<EinvoicingProfile {cid} />
 
 <style>
 	.auto {

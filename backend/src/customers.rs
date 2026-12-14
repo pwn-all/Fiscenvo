@@ -56,6 +56,10 @@ pub struct CustomerData {
     /// When this customer pays; `None`: the company's payment terms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<PaymentTerms>,
+    /// A member of the same VAT Tax Group as the company: its invoices until 31 December 2028 are excluded from
+    /// e-invoicing (`mandate::EXCLUSIONS`, MD 243/2025 Art. 4(1)(f) as replaced by MD 197/2026).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_vat_group: bool,
 }
 
 /// Payment terms agreed with a customer or a supplier (docs/SUPPLIERS.md "Payment terms"): due `days` after the

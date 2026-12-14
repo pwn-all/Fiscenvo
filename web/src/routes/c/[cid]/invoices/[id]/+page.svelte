@@ -459,11 +459,14 @@
 	const einvClass: Record<string, string> = { not_sent: '', queued: 'warn', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
 	// A "submitted" without a provider reference never reached the provider (older versions): send it again. A
 	// sandbox or test transmission is none: it goes again once a live provider is set up.
+	// An excluded transaction (MD 243/2025 Art. 4) is sent only when chosen (`sendVoluntarily`).
+	const excluded = $derived(!!inv?.einvoice_excluded && !inv.einvoice_voluntary);
 	const canSubmit = $derived(
 		!!inv &&
 			inv.status === 'issued' &&
 			!inv.imported_cutover &&
 			!inv.b2c &&
+			!excluded &&
 			(['not_sent', 'queued', 'failed', 'rejected'].includes(inv.einvoice.status) ||
 				(inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()) ||
 				(inv.einvoice.env ?? 'live') !== 'live')
@@ -594,6 +597,21 @@
 								</dl>
 							{/if}
 							{#if unconfirmed}<p class="alert warn small" role="status">{t('einv.unconfirmed')}</p>{/if}
+							{#if excluded}
+								<div class="alert info stack tight small" role="status">
+									<span>{t('mnd.excluded_note', { reason: tc('mnd.excl', inv.einvoice_excluded ?? '') })}</span>
+									{#if canWrite() && !inv.imported_cutover}
+										<div class="row">
+											<button class="btn sm" onclick={() => einvoiceAct('submit', () => post<Invoice>(`${base}/submit?voluntary=true`), t('view.submitted_toast'))} disabled={!!busy}>
+												{t('mnd.send_voluntarily')}
+											</button>
+										</div>
+									{/if}
+								</div>
+							{:else if inv.einvoice_due && !['accepted', 'submitted'].includes(e.status)}
+								<p class="small" class:late={inv.einvoice_due < today()}>{t(inv.einvoice_due < today() ? 'mnd.due_passed' : 'mnd.due', { date: date(inv.einvoice_due) })}</p>
+							{/if}
+							{#if inv.issued_late_days}<p class="small muted">{t('mnd.issued_late', { n: inv.issued_late_days })}</p>{/if}
 							{#if correctable && canWrite()}
 								<div class="alert danger stack tight small" role="status">
 									<span>{t('einv.refused_hint')}</span>
@@ -894,6 +912,10 @@
 </Modal>
 
 <style>
+	.late {
+		color: var(--danger);
+		font-weight: 600;
+	}
 	.layout {
 		display: grid;
 		gap: var(--s3);

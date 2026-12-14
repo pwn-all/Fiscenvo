@@ -52,7 +52,9 @@ Each module documents its own endpoints and behaviour:
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
 reminders and bank rules, e-invoices queued while the provider did not answer and those it has not finished with
-(`einvoices: {submitted, checked, failed}`, [E-INVOICING.md](E-INVOICING.md#transmission)), customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
+(`einvoices: {submitted, checked, failed}`, [E-INVOICING.md](E-INVOICING.md#transmission)), e-invoices the provider
+received for the company when Settings → E-invoicing asks for them (`einvoices_in: {fetched}`, or `{fetched: 0,
+error}` when the provider did not answer, [INBOUND.md](INBOUND.md#from-the-provider)), customer portal refreshes (`portal: {answers, refreshed}`, [PORTAL.md](PORTAL.md)), supplier
 portals (`supplier_portal: {answers, invoices, refreshed}`: answers written into orders, invoices moved into the
 purchases inbox, [SUPPLIERS.md](SUPPLIERS.md)), uploads and signatures that arrived through file links and reminders
 of requested documents (`files: {absorbed, reminded}`, [FILES.md](FILES.md)), automation rules (`rules: {ran, failed,
@@ -403,8 +405,12 @@ type CompanyProfile = {
   licence_expiry?: string;         // date
   vat_registered: boolean;
   trn?: string;                    // 15 digits, ^1\d{12}03$ — required when vat_registered
-  tin?: string;                    // 10 digits ^1\d{9}$ — defaults to the first 10 digits of trn
+  tin?: string;                    // 10 digits ^1\d{9}$ — defaults to the first 10 digits of ct_trn, else of trn
+                                   // (not for a VAT group member: 422 tin: required without one of its own)
   ct_trn?: string;                 // corporate tax TRN, 15 digits
+  vat_group?: boolean;             // a member of a VAT Tax Group: trn is the group's (E-INVOICING.md "Excluded
+                                   // transactions and VAT groups"). Changes of registered data are recorded on save
+                                   // (E-INVOICING.md "Changes of registered data")
   lei?: string;                    // ISO 17442, 20 chars, MOD 97-10 check
   duns?: string;                   // 9 digits (format only, no checksum since 2006)
   address: Address;
@@ -484,6 +490,8 @@ type Customer = {
   notes?: string;
   self_billing_agreed?: string;    // YYYY-MM-DD: the written self-billing agreement with this supplier (needs trn,
                                    // 422 trn: required); self-billed invoices need it (E-INVOICING.md "Self-billing")
+  same_vat_group?: boolean;        // a member of our VAT group: its invoices until 31 Dec 2028 are excluded from
+                                   // e-invoicing on issue (tax_group)
   custom_fields?: Record<string, string | boolean | string[]>; // the company's custom fields (CUSTOMIZATION.md),
                                    // checked on save: 422 custom_fields.<key>: invalid | required | invalid_choice | …
 };
@@ -583,7 +591,13 @@ type Invoice = {
                                   // flag 1; flag 1 without any identifier: 422 beneficiary.id: required
   credit_note?: { original_invoice_id?: string; original_number?: string; original_issue_date?: string;
                   reason_code: "DL8.61.1.A" | "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.D" | "DL8.61.1.E" | "VD";
-                  reason?: string };
+                  reason?: string;
+                  event_date?: string };  // credit notes: the day of the event it records (Art. 61(1)), not after
+                                  // issue_date (422 credit_note.event_date: out_of_range); it is due 14 days later
+  einvoice_excluded?: "sovereign" | "airline_ticket" | "airline_ancillary" | "airway_bill" | "financial_services"
+                  | "tax_group";  // excluded from e-invoicing (MD 243/2025 Art. 4(1)); checked and, when not given,
+                                  // found on issue (E-INVOICING.md "Excluded transactions"): 422
+                                  // einvoice_excluded: invalid | expired
   debit_note?: { original_invoice_id?: string; original_number: string; original_issue_date: string;
                  reason_code: "DL8.61.1.B" | "DL8.61.1.C" | "DL8.61.1.E"; reason?: string };
                                   // only on kind "invoice": a debit note (see below); supply_date is dropped
@@ -615,6 +629,10 @@ type Invoice = {
   buyer_endpoint?: string;        // where its e-invoice goes, "scheme:value"; "0235:99000000xx": reported to the FTA
                                   // only (97 deemed supply, 98 buyer not on Peppol, 99 export), send the PDF
   deemed?: boolean;               // a deemed supply (flag 2) booked as VAT only: totals.due is 0, nothing to collect
+  einvoice_due?: string;          // set on issue when e-invoicing applies to it: the last day to issue and transmit
+                                  // it (E-INVOICING.md "Deadlines and penalties")
+  issued_late_days?: number;      // set on issue: days a tax invoice or credit note came after the VAT law's period
+  einvoice_voluntary?: boolean;   // an excluded transaction sent all the same (…/submit?voluntary=true)
   imported_cutover: string | null; // set only by a move from another app (MIGRATION.md): not e-invoiced, not in VAT
   created_at: string; updated_at: string; issued_at?: string;
 };
@@ -623,7 +641,9 @@ type InvoiceSummary = Pick<Invoice, "id" | "kind" | "status" | "payment_status" 
   "issue_date" | "due_date" | "currency" | "customer_id" | "b2c" | "imported_cutover"> & { customer_name: string;
   total: string; due: string; total_aed: string; einvoice_status: string; einvoice_env: "live" | "test" | "sandbox";
   overdue: boolean; debit_note: boolean;
-  credit_note: boolean };        // a credit note, sales or (kind self_billed) self-billed
+  credit_note: boolean;          // a credit note, sales or (kind self_billed) self-billed
+  einvoice_due: string | null; einvoice_late: boolean; // its deadline, and whether it passed with no live transmission
+  einvoice_excluded: string | null }; // why it is excluded from e-invoicing (null once sent voluntarily)
 
 type EInvoice = {
   status: "not_sent" | "queued" | "submitted" | "accepted" | "rejected" | "failed"; // queued: the provider did not
@@ -667,9 +687,10 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | DELETE | `/api/companies/:cid/invoices/:id/payments/:pid` | – | `Invoice` (applied credit is removed from both documents). `409 online_payment` for a payment or refund the payment provider reported (`online: true`): that money moved, and a sync would record it again; refund it instead. `409 opening_settlement` when it is dated on or before the cut-over of either document. `409 overpayment_refunded` when what would be left paid beyond the invoice's total no longer covers its overpayment refunds (refunded or pending, [Online payments](#online-payments-stripe)): that money was given back, so the invoice would show paid while the customer owes it; the same refuses undoing (as a whole: nothing of the match is undone) or replacing a bank match's payment. `409 pos_payment` for a payment taken at the till (a POS sale or refund): the register's records hold it too, so it is corrected with a POS refund |
 | GET | `/api/companies/:cid/invoices/:id/xml` | – | `application/xml` PINT AE UBL 2.1 (issued only): the exact XML handed to the provider when it was sent live, else generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
-| POST | `/api/companies/:cid/invoices/:id/submit` | – | `Invoice` (sends the XML to the configured ASP); `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), `409 einvoice_busy` while another hand-over of it runs. `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
+| POST | `/api/companies/:cid/invoices/:id/submit[?voluntary=true]` | – | `Invoice` (sends the XML to the configured ASP); `409 excluded` for an excluded transaction unless `voluntary=true` (then sent, `einvoice_voluntary`, audited `einvoice.voluntary`), `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), `409 einvoice_busy` while another hand-over of it runs. `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
 | POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider or environment than the one set up now |
-| POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit`; after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
+| POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit` (an excluded one: `excluded`); after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
+| GET | `/api/companies/:cid/einvoices/worklist` | – | `{phase, live_from, mandatory_from, counts: {to_send, late, refused, unconfirmed}, documents: [{id, kind, number, issue_date, einvoice_due, einvoice_status, state}], exposure: {total_aed, months: [{month, invoices, invoices_aed, credit_notes, credit_notes_aed}]}}`: issued e-invoices dated from the go-live (self-billed ones with purchases access); penalties (Cabinet Decision 173/2026: AED 100 each, AED 5,000 a month for each kind) only from the mandatory date. E-INVOICING.md "Deadlines and penalties" |
 | GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML (`…/xml` serves what was sent) |
 | POST | `/api/companies/:cid/invoices/:id/einvoice/correct` | `{lines?, purchase_order?, buyer_reference?, payment_means?}` | `Invoice`: corrects an e-invoice the provider refused before the buyer or the FTA had it (status `rejected`, or `failed` and never accepted, delivered or reported) and sends it again: the seller's, buyer's and principal's details are taken again from their records, under the same number, dates and amounts and a new UUID. `lines` are the document's lines with only `name`, `item_type`, `hs_code` and `gtin` changed (`422 lines.N.<field>: as_issued` otherwise); `409 not_correctable`; `422` with PINT AE problems as on issue. Accountant+; tokens need `full` |
 | POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`), linked back (`reissued_as`). `409 conflict` once re-issued or for a credit note. Accountant+; tokens need `full` |
@@ -783,8 +804,12 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key, auto_submit, environment}` |
-| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?, auto_submit?}` | same as GET |
+| GET | `/api/companies/:cid/einvoicing` | – | `{provider, endpoint_url?, account?, has_api_key, auto_submit, fetch_inbound, environment}` |
+| PUT | `/api/companies/:cid/einvoicing` | `{provider, endpoint_url?, account?, api_key?, auto_submit?, fetch_inbound?}` | same as GET |
+| GET | `/api/companies/:cid/einvoicing/profile` | – | `{profile: EinvoicingProfile, scope: {phase: "large" \| "standard" \| "government" \| "b2c_only", revenue?: {amount_aed, from?, to, source: "books" \| "books_12_months" \| "entered"}, asp_by?, mandatory_from?, live_from?}, threshold_aed}`; the books' `revenue` only for members with the accounting area |
+| PUT | `/api/companies/:cid/einvoicing/profile` | `EinvoicingProfile` (without `changes`) | same as GET. Owner/admin; API tokens need `full`; audited `einvoicing.profile_updated`. `422 phase: invalid`, `revenue_year_end: required` (with `revenue_aed`), `voluntary_from: out_of_range` (before 1 Jul 2026), `voluntary_from: required` (with `pilot`) |
+| GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access) |
+| PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}`. Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
 
 `provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents), `"http"`
@@ -792,7 +817,10 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 Network), whose account details go in `endpoint_url`/`account`/`api_key` as `docs/E-INVOICING.md` "Connecting an
 ASP" describes. `api_key` is write-only; omit it to keep the stored key, which is
 kept only while `endpoint_url` stays the same (a new URL needs the key again, so it is never sent to another host).
-`auto_submit` hands every e-invoice to the provider as it is issued (never a consumer's simplified tax invoice);
+`auto_submit` hands every e-invoice to the provider as it is issued (never a consumer's simplified tax invoice or an
+excluded transaction); `fetch_inbound` brings in the e-invoices the provider receives for the company with every
+automation run (not for `none` or `sandbox`; INBOUND.md "From the provider"; a new provider, URL or account reads its
+feed from the start);
 `environment` is where documents go: `live`, `test` (A-Cube's or Flick's sandbox host) or `sandbox` (the
 simulator). Only `live` makes a document sent and the onboarding step done ([E-INVOICING.md](E-INVOICING.md#transmission)).
 
@@ -1250,7 +1278,31 @@ type FilingSummary = {
 };
 // GET /api/companies/:cid/filings
 type FilingsOverview = { configured: boolean; vat: FilingSummary[]; ct: FilingSummary[]; excise: FilingSummary[];
-  notices: { code: "vat_credit_refund_deadline" | "einvoicing_asp_deadline" | "einvoicing_golive"; date: string }[] };
+  notices: { code: "vat_credit_refund_deadline" | "einvoicing_asp_deadline" | "einvoicing_golive"
+    | "einvoicing_fta_update" | "einvoicing_asp_update"; date: string; tone?: "warn" }[] };
+// The e-invoicing notices follow the company's profile (E-INVOICING.md "Your phase and go-live"): the provider and
+// go-live dates of its phase until they pass (none for a company selling only to consumers), and the next deadline
+// of each change of registered data not reported yet.
+
+type EinvoicingProfile = {
+  phase: "auto" | "government" | "b2c_only";  // auto: a business phased by its Revenue
+  revenue_aed?: string;            // Revenue from the financial statements when the books here lack that year
+  revenue_year_end?: string;       // its financial year end (required with revenue_aed)
+  evidence?: string;               // where it comes from (up to 500)
+  voluntary_from?: string;         // voluntary adoption or the Pilot Programme (pilot: true) from this day, 2026-07-01 on
+  pilot: boolean;
+  asp_appointed_on?: string; emaratax_onboarded_on?: string; participant_confirmed: boolean;
+  changes: DataChange[];           // GET only, newest first (set by saving the company profile)
+};
+type DataChange = {                // a change of data registered with the FTA (E-INVOICING.md "Changes of registered data")
+  id: string; changed_on: string;
+  fields: ("legal_name" | "legal_form" | "licence" | "address" | "email" | "trn" | "tin" | "vat_group")[];
+  fta_confirmed_on?: string; asp_notified_on?: string; evidence?: string;
+  fta_due?: string;                // 20 Business Days after the change (TPL Executive Regulation Art. 6(4))
+  asp_due?: string;                // 5 Business Days after the FTA confirmed it (MD 243/2025 Art. 5(3))
+  open: boolean;                   // the provider not told yet
+  exposure_aed?: string;           // AED 250 a day past asp_due, at most 5,000 a calendar month (CD 173/2026)
+};
 // vat: the current period plus the previous 4; ct: the current financial year plus the previous 1;
 // excise: the current month plus the previous 3, not before the excise registration. Newest first.
 

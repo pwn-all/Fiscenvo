@@ -272,6 +272,8 @@ async fn acube_and_flick_adapters() {
     let base = format!("/api/companies/{cid}");
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    // E-invoicing from the start of 2027 (voluntarily: the books here show no Revenue for the first phase).
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
         "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let customer =
@@ -655,6 +657,8 @@ async fn sandbox_queue_and_bulk() {
     let base = format!("/api/companies/{cid}");
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    // E-invoicing from the start of 2027 (voluntarily: the books here show no Revenue for the first phase).
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     let business = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
         "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let business =
@@ -816,7 +820,7 @@ async fn sandbox_queue_and_bulk() {
     assert_eq!((status, err["fields"]["ids"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
     // The bell counts what waits or was refused.
     let bell = ceo.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
-    assert_eq!(bell["einvoices"], json!({ "refused": 0, "queued": 0 }), "{bell}");
+    assert_eq!(bell["einvoices"], json!({ "refused": 0, "queued": 0, "late": 0 }), "{bell}");
 
     // --- A buyer outside e-invoicing (predefined endpoint 9900000098): reported to the FTA, nobody to deliver to ------
     let outside = json!({ "kind": "business", "name": "Mission", "legal_name": "Mission LLC", "trn": "100765432100003",

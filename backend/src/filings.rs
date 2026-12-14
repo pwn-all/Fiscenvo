@@ -422,6 +422,10 @@ struct Inputs {
     /// The return's period and the VAT calendar, for the return a correction belongs in.
     period: Period,
     calendar: Option<Settings>,
+    /// VAT returns: the self-billed documents issued in the period (purchases, but e-invoices we issue) and the day
+    /// e-invoicing applies to the company (`einvoicing_golive`).
+    self_billed: Vec<Stored>,
+    live_from: Date,
 }
 
 async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
@@ -461,12 +465,21 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         income_journals: Vec::new(),
         period: *p,
         calendar: None,
+        self_billed: Vec::new(),
+        live_from: Date::MAX,
     })
 }
 
 /// `inputs` and the period's input tax apportionment, which reads the tax year before it too (the wash-up).
 async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs> {
     let mut inp = inputs(st, ctx, p).await?;
+    let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
+    inp.self_billed = invoices::load_self_billed(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|s| s.issued() && s.imported.is_none() && in_period(s))
+        .collect();
+    inp.live_from = einvoicing_golive(st, ctx).await?;
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
@@ -736,6 +749,13 @@ fn vat_figures(
         "warning",
         lines(&|d| std_line(d) && (d.vat_amount - round2(d.net_amount * Decimal::new(5, 2))).abs() > Decimal::ONE),
     );
+    // Received reverse-charge invoices converted before the recipient's VAT was computed show the supplier's 0.
+    check(
+        &mut checks,
+        "expense_reverse_charge_no_vat",
+        "warning",
+        lines(&|d| d.treatment == "reverse_charge" && d.vat_amount.is_zero() && !d.net_amount.is_zero()),
+    );
     check(
         &mut checks,
         "blocked_input_claimed",
@@ -781,9 +801,17 @@ fn vat_figures(
             .map(|s| s.id.to_string())
             .collect(),
     );
-    let mandate = Date::from_calendar_date(2027, Month::January, 1).expect("valid");
-    // B2C documents are not e-invoices (pint_ae::consumer).
-    let einvoices = || inp.invoices.iter().filter(|s| tax_date(s).is_some_and(|d| d >= mandate) && !s.doc.b2c);
+    // Tax invoices and tax credit notes issued after the VAT law's 14 days (or a simplified one after its date of
+    // supply): AED 2,500 a case (Decree-Law Art. 67(1), 62(2); Cabinet Decision 40/2017 Table 3 items 4-5).
+    let late = |credit: bool| -> Vec<String> {
+        let late = inp.invoices.iter().filter(|s| s.doc.issued_late_days.is_some() && s.doc.input.credit() == credit);
+        late.map(|s| s.id.to_string()).collect()
+    };
+    check(&mut checks, "invoice_issued_late", "warning", late(false));
+    check(&mut checks, "credit_note_issued_late", "warning", late(true));
+    // From the company's go-live (`einvoicing_golive`), its sales and self-billed documents but a consumer's
+    // simplified invoices (pint_ae::consumer) and the transactions MD 197/2026 excludes.
+    let einvoices = || crate::mandate::einvoices(inp.invoices.iter().chain(&inp.self_billed), inp.live_from);
     check(
         &mut checks,
         "einvoice_not_sent",
@@ -1910,18 +1938,12 @@ async fn overview(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     Ok(Json(overview_data(&st, &ctx).await?))
 }
 
-/// The day e-invoicing becomes mandatory for this company. MD 244/2025 as amended: revenue of AED 50M or more in the
-/// last 365 days goes live 1 Jan 2027 (ASP by 30 Oct 2026), everyone else 1 Jul 2027 (ASP by 31 Mar 2027).
+/// The day e-invoicing applies to this company (docs/E-INVOICING.md "Your phase and go-live"): its e-invoicing
+/// profile's voluntary start, else the day its phase becomes mandatory (MD 244/2025 Art. 5 as amended by MD 66/2026:
+/// Revenue of AED 50M or more in the most recent Accounting Period 1 Jan 2027, less 1 Jul 2027, a Government Entity
+/// 1 Oct 2027). `Date::MAX` for a company not subject to it (only consumers as customers, Art. 5(2)).
 pub async fn einvoicing_golive(st: &AppState, ctx: &CompanyCtx) -> AppResult<Date> {
-    let year_ago = today() - Duration::days(365);
-    let revenue: Decimal = invoices::load_all(st, ctx)
-        .await?
-        .iter()
-        .filter(|s| s.status == "issued" && tax_date(s).is_some_and(|d| d >= year_ago))
-        .map(|s| sign(s) * s.doc.booked_aed().0) // our revenue: not an agent's sales for its principals
-        .sum();
-    let (y, m) = if revenue >= Decimal::from(50_000_000) { (2027, Month::January) } else { (2027, Month::July) };
-    Ok(Date::from_calendar_date(y, m, 1).expect("valid"))
+    Ok(crate::mandate::scope(st, ctx).await?.1.live_from.unwrap_or(Date::MAX))
 }
 
 /// VAT/CT periods with deadlines and notices (used by the API and the AI agent).
@@ -1933,18 +1955,8 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     if today <= date(2026, Month::December, 31) {
         notices.push(json!({ "code": "vat_credit_refund_deadline", "date": "2026-12-31" }));
     }
-    let golive = einvoicing_golive(st, ctx).await?;
-    let asp_by = if golive <= date(2027, Month::January, 1) {
-        date(2026, Month::October, 30)
-    } else {
-        date(2027, Month::March, 31)
-    };
-    if today <= asp_by {
-        notices.push(json!({ "code": "einvoicing_asp_deadline", "date": asp_by.to_string() }));
-    }
-    if today <= golive {
-        notices.push(json!({ "code": "einvoicing_golive", "date": golive.to_string() }));
-    }
+    // E-invoicing: the provider and go-live dates of the company's phase, and changes of registered data to report.
+    notices.extend(crate::mandate::notices(st, ctx, today).await?);
 
     let excise_list = excise_periods(st, ctx, today).await?;
     let Some(s) = settings(&st.db, ctx.id).await? else {
