@@ -4,8 +4,8 @@ import { b64uDecode } from './sales.ts';
 import type { Area } from './access.ts';
 
 export type RecordLink = { kind: LinkKind; id: string; label: string };
-export type LinkKind = 'customer' | 'invoice' | 'sales_order' | 'delivery_note' | 'expense' | 'supplier' | 'employee' | 'applicant' | 'project' | 'deal' | 'contract';
-export const LINK_KINDS: LinkKind[] = ['customer', 'invoice', 'sales_order', 'delivery_note', 'expense', 'supplier', 'employee', 'applicant', 'project', 'deal', 'contract'];
+export type LinkKind = 'customer' | 'invoice' | 'sales_order' | 'delivery_note' | 'expense' | 'supplier' | 'supplier_check' | 'employee' | 'applicant' | 'project' | 'deal' | 'contract';
+export const LINK_KINDS: LinkKind[] = ['customer', 'invoice', 'sales_order', 'delivery_note', 'expense', 'supplier', 'supplier_check', 'employee', 'applicant', 'project', 'deal', 'contract'];
 /** The areas a link's records belong to and show (files::link_scope): seeing the link needs a view of each. */
 export const LINK_AREAS: Record<LinkKind, Area[]> = {
 	customer: ['sales'],
@@ -14,6 +14,7 @@ export const LINK_AREAS: Record<LinkKind, Area[]> = {
 	delivery_note: ['sales', 'inventory'],
 	expense: ['purchases'],
 	supplier: ['purchases'],
+	supplier_check: ['purchases'],
 	employee: ['people'],
 	applicant: ['people'],
 	project: ['projects'],
@@ -163,6 +164,8 @@ export function recordHref(cid: string, l: Pick<RecordLink, 'kind' | 'id'>): str
 			return `${c}/deliveries/${l.id}`;
 		case 'supplier':
 			return `${c}/suppliers/${l.id}`;
+		case 'supplier_check':
+			return `${c}/suppliers`; // the check's page is its supplier's, which the link does not name
 		case 'employee':
 			return `${c}/people?open=${l.id}`;
 		case 'applicant':

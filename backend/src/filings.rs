@@ -411,6 +411,9 @@ struct Inputs {
     /// Purchases of the period claiming input tax more than one period after the one they could first be claimed in
     /// (`vat_inputs`).
     late: Vec<Uuid>,
+    /// Purchases whose input tax the supplier charged and FTA Decision 13/2026 wants verified, not verified yet, with
+    /// that input tax (`verification::at_risk`).
+    unverified: Vec<(Uuid, Decimal)>,
     /// Boxes 2 and 6 as EmaraTax prefills them, and box 7 (VAT returns).
     prefilled: BTreeMap<String, Prefilled>,
     box7: Option<ImportAdjustment>,
@@ -452,6 +455,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         income: Vec::new(),
         corrections: Vec::new(),
         late: Vec::new(),
+        unverified: Vec::new(),
         prefilled: BTreeMap::new(),
         box7: None,
         income_journals: Vec::new(),
@@ -466,6 +470,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
+    inp.unverified = crate::verification::at_risk(st, ctx, &inp.expenses).await?;
     let Some(cal) = settings(&st.db, ctx.id).await? else { return Ok(inp) };
     inp.late = claimed_late(&cal, &inp.expenses, p);
     inp.calendar = Some(cal.clone());
@@ -758,6 +763,10 @@ fn vat_figures(
         }),
     );
     check(&mut checks, "input_tax_recovered_late", "warning", inp.late.iter().map(Uuid::to_string).collect());
+    // A warning, never a figure: Decree-Law Art. 54 (bis) lets the FTA deny input tax the buyer did not verify as FTA
+    // Decision 13/2026 says; deferring it is the company's choice (docs/SUPPLIERS.md "Verification").
+    let unverified = inp.unverified.iter().map(|(id, _)| id.to_string()).collect();
+    check(&mut checks, "input_tax_supplier_unverified", "warning", unverified);
     check(
         &mut checks,
         "customer_missing_trn",
@@ -1519,6 +1528,8 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         }),
         _ => Value::Null,
     };
+    // Live and outside the figures: recording a check after approval is no change to the approved return.
+    let unverified: Decimal = inp.unverified.iter().map(|(_, vat)| *vat).sum();
     let checklist: Vec<Value> = checklist_items(&f.kind)
         .iter()
         .map(|item| match f.data.checklist.iter().find(|c| c.item == *item) {
@@ -1535,6 +1546,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
         "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live),
+        "unverified_input_tax": (!inp.unverified.is_empty()).then_some(unverified),
         "filing": f.data.filing,
         "vat_accounts": vat_accounts,
         (f.kind.as_str()): shown,

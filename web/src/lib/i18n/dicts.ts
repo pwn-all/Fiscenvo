@@ -60,6 +60,7 @@ import * as fx from './modules/fx.ts';
 import * as orders from './modules/orders.ts';
 import * as asp from './modules/asp.ts';
 import * as suppliers from './modules/suppliers.ts';
+import * as verification from './modules/verification.ts';
 import * as attendance from './modules/attendance.ts';
 import * as lots from './modules/lots.ts';
 import * as people from './modules/people.ts';
@@ -125,6 +126,7 @@ export const en = {
 	...orders.en,
 	...asp.en,
 	...suppliers.en,
+	...verification.en,
 	...attendance.en,
 	...lots.en,
 	...people.en,
@@ -195,6 +197,7 @@ export const ar: Record<Key, string> = {
 	...orders.ar,
 	...asp.ar,
 	...suppliers.ar,
+	...verification.ar,
 	...attendance.ar,
 	...lots.ar,
 	...people.ar,

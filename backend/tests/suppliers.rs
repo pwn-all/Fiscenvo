@@ -1865,3 +1865,320 @@ async fn payment_terms_set_due_dates() {
     let b = ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Corner Shop", None))).await;
     assert_eq!(b["due_date"].as_str(), Some(day(-1).as_str()), "due on receipt");
 }
+
+/// B044: a supplier's address (in the UAE with its emirate), the offices it deals from (each purchase keeps a copy of the
+/// address it was dealt with, so two offices stay apart after the profile changes), its licence and representative, and
+/// the sealed history of its profile: a new IBAN keeps the old and the new one and alerts the owners and admins.
+#[tokio::test]
+async fn supplier_addresses_offices_and_history() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "offices").await;
+    let address = |street: &str, city: &str, emirate: &str| json!({ "street": street, "city": city, "emirate": emirate, "country": "AE" });
+    let missing = json!({ "name": "Gulf Paper LLC", "address": { "street": "SZR", "city": "Dubai" } });
+    let (status, err) = ceo.call("POST", &format!("{base}/suppliers"), Some(missing)).await;
+    assert_eq!(
+        (status, err["fields"]["address.emirate"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "a UAE supplier's address names its emirate"
+    );
+    let profile = json!({
+        "name": "Gulf Paper LLC", "trn": "100222333444003", "address": address("Sheikh Zayed Road", "Dubai", "DXB"),
+        "offices": [{ "label": "Jebel Ali", "address": address("Street 5, JAFZA", "Dubai", "DXB") },
+                    { "label": "Musaffah", "address": address("M-26", "Abu Dhabi", "AUH") }],
+        "licence": { "number": "CN-123456", "authority": "DET", "activities": "Paper trading" },
+        "representative": { "name": "Omar Haddad", "id_type": "emirates_id", "id_number": "784-1985-1234567-1" },
+        "expected_annual_aed": "120000"
+    });
+    let s = ceo.ok("POST", &format!("{base}/suppliers"), Some(profile.clone())).await;
+    let sid = s["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (s["offices"][1]["address"]["emirate"].as_str(), s["representative"]["id_number"].as_str()),
+        (Some("AUH"), Some("784198512345671"))
+    );
+    let mut twice = profile.clone();
+    twice["offices"][1]["label"] = json!(" jebel ali ");
+    let (status, err) = ceo.call("PUT", &format!("{base}/suppliers/{sid}"), Some(twice)).await;
+    assert_eq!((status, err["fields"]["offices.1.label"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("taken")));
+
+    let bill = |office: Option<&str>, doc: &str| {
+        json!({ "date": day(-3), "supplier_name": "Gulf Paper LLC", "supplier_trn": "100222333444003", "document_number": doc,
+                "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+                "treatment": "standard", "supplier_office": office.map(|l| json!({ "label": l })) })
+    };
+    let jafza = ceo.ok("POST", &format!("{base}/expenses"), Some(bill(Some("jebel ali"), "GP-1"))).await;
+    let musaffah = ceo.ok("POST", &format!("{base}/expenses"), Some(bill(Some("Musaffah"), "GP-2"))).await;
+    let registered = ceo.ok("POST", &format!("{base}/expenses"), Some(bill(None, "GP-3"))).await;
+    assert_eq!(
+        (jafza["supplier_office"]["label"].as_str(), jafza["supplier_office"]["address"]["street"].as_str()),
+        (Some("Jebel Ali"), Some("Street 5, JAFZA"))
+    );
+    assert_eq!(musaffah["supplier_office"]["address"]["emirate"], "AUH");
+    assert_eq!(registered["supplier_office"]["address"]["street"], "Sheikh Zayed Road", "its registered address");
+    let (status, err) = ceo.call("POST", &format!("{base}/expenses"), Some(bill(Some("Sharjah"), "GP-4"))).await;
+    assert_eq!(
+        (status, err["fields"]["supplier_office"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+
+    // The supplier moves: its purchases keep the addresses they were dealt with, an edit of one too.
+    let mut moved = profile.clone();
+    moved["offices"][0]["address"]["street"] = json!("Plot 9, Dubai South");
+    moved["address"] = address("Al Quoz 3", "Dubai", "DXB");
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(moved.clone())).await;
+    let path = |e: &Value| format!("{base}/expenses/{}", e["id"].as_str().unwrap());
+    let mut edit = bill(Some("Jebel Ali"), "GP-1");
+    edit["description"] = json!("Paper reams");
+    let edited = ceo.ok("PUT", &path(&jafza), Some(edit)).await;
+    assert_eq!(edited["supplier_office"]["address"]["street"], "Street 5, JAFZA", "{edited}");
+    assert_eq!(ceo.ok("GET", &path(&musaffah), None).await["supplier_office"]["address"]["city"], "Abu Dhabi");
+    assert_eq!(
+        ceo.ok("GET", &path(&registered), None).await["supplier_office"]["address"]["street"],
+        "Sheikh Zayed Road"
+    );
+    // Another office named on an edit is copied as the profile has it now.
+    let switched = ceo.ok("PUT", &path(&jafza), Some(bill(Some("Jebel Ali "), "GP-1"))).await;
+    assert_eq!(switched["supplier_office"]["address"]["street"], "Street 5, JAFZA", "the same office: kept");
+    let switched = ceo.ok("PUT", &path(&registered), Some(bill(None, "GP-3"))).await;
+    assert_eq!(switched["supplier_office"]["address"]["street"], "Sheikh Zayed Road", "the registered one: kept");
+    let unnamed = ceo.ok("PUT", &path(&jafza), Some(bill(None, "GP-1"))).await;
+    assert_eq!(unnamed["supplier_office"]["label"], "Jebel Ali", "an edit naming no office keeps it");
+    let other = ceo.ok("PUT", &path(&musaffah), Some(bill(Some("Jebel Ali"), "GP-2"))).await;
+    assert_eq!(other["supplier_office"]["address"]["street"], "Plot 9, Dubai South", "another office: copied now");
+
+    // Bank details added, then replaced: each change keeps the old and new values, sealed, and alerts.
+    let mut bank = moved.clone();
+    bank["iban"] = json!("AE070331234567890123456");
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(bank.clone())).await;
+    bank["iban"] = json!("AE950210000000693123456");
+    ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(bank)).await;
+    let history = ceo.ok("GET", &format!("{base}/history/suppliers/{sid}"), None).await;
+    let change = |i: usize, field: &str| {
+        history[i]["changes"].as_array().unwrap().iter().find(|c| c["field"] == field).cloned().unwrap_or_default()
+    };
+    assert_eq!(
+        (change(0, "iban")["old"].as_str(), change(0, "iban")["new"].as_str()),
+        (Some("AE070331234567890123456"), Some("AE950210000000693123456"))
+    );
+    assert_eq!(change(2, "address.street")["new"], "Al Quoz 3", "{history}");
+    assert_eq!(change(2, "offices.0.address.street")["old"], "Street 5, JAFZA");
+    let sealed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM revisions WHERE record_id = $1::uuid")
+        .bind(&sid)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(sealed.len() == 3 && sealed.iter().all(|d| !String::from_utf8_lossy(d).contains("AE0703312345")), "sealed");
+    let alerts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'supplier.bank_details_changed' AND alert_pending \
+         AND details->>'supplier_id' = $1",
+    )
+    .bind(&sid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(alerts, 2, "owners and admins are emailed about each change of bank details");
+}
+
+/// B045 (FTA Decision 13/2026): which purchases need checks (Art. 6 exceptions at AED 10,000 and 100,000, the enhanced
+/// checks above AED 375,000), a supplier check's 12 months, the supply checks of Art. 4, the risk indicators counted
+/// from the profile's history, who records checks, the register with its evidence, and the VAT return's warning
+/// listing the input tax at risk on purchases from 1 October 2026 only.
+#[tokio::test]
+async fn supplier_checks_before_input_tax() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "verify").await;
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let supplier = async |ceo: &mut Browser, name: &str, trn: &str| {
+        let s = json!({ "name": name, "trn": trn, "address": dubai });
+        ceo.ok("POST", &format!("{base}/suppliers"), Some(s)).await["id"].as_str().unwrap().to_string()
+    };
+    let a = supplier(&mut ceo, "Alpha Trading", "100000000001003").await;
+    let b = supplier(&mut ceo, "Bravo Trading", "100000000002003").await;
+    supplier(&mut ceo, "Charlie Trading", "100000000003003").await;
+    let d = supplier(&mut ceo, "Delta Trading", "100000000004003").await;
+    let e = supplier(&mut ceo, "Echo Trading", "100000000005003").await;
+    let purchase = |name: &str, trn: &str, date: &str, net: &str| {
+        let vat = (net.parse::<Decimal>().unwrap() * Decimal::new(5, 2)).round_dp(2).to_string();
+        json!({ "date": date, "supplier_name": name, "supplier_trn": trn, "description": "Goods", "category": "cost_of_sales",
+                "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard" })
+    };
+    let buy = async |ceo: &mut Browser, name: &str, trn: &str, date: &str, net: &str| {
+        ceo.ok("POST", &format!("{base}/expenses"), Some(purchase(name, trn, date, net))).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let checked = |v: &Value| (v["need"].as_str().unwrap().to_string(), v["reason"].as_str().unwrap().to_string());
+    // Art. 6: AED 50,000 in the previous 12 months, then 9,999.99 and 10,000.00 excluding VAT.
+    buy(&mut ceo, "Alpha Trading", "100000000001003", "2026-05-01", "50000").await;
+    let small = buy(&mut ceo, "Alpha Trading", "100000000001003", "2026-10-05", "9999.99").await;
+    let ten = buy(&mut ceo, "Alpha Trading", "100000000001003", "2026-10-06", "10000.00").await;
+    // AED 100,000.00 over the previous 12 months keeps the exception; 100,000.01 loses it.
+    buy(&mut ceo, "Bravo Trading", "100000000002003", "2025-10-05", "100000.00").await;
+    let at_limit = buy(&mut ceo, "Bravo Trading", "100000000002003", "2026-10-05", "500").await;
+    buy(&mut ceo, "Charlie Trading", "100000000003003", "2025-10-05", "100000.01").await;
+    let over_limit = buy(&mut ceo, "Charlie Trading", "100000000003003", "2026-10-05", "500").await;
+    // Above AED 375,000: enhanced checks.
+    buy(&mut ceo, "Delta Trading", "100000000004003", "2026-06-01", "375000.01").await;
+    let enhanced = buy(&mut ceo, "Delta Trading", "100000000004003", "2026-10-05", "500").await;
+    // Net 12,000.00, VAT 600.00: flagged from 1 October 2026, never the day before.
+    let before = buy(&mut ceo, "Echo Trading", "100000000005003", "2026-09-30", "12000").await;
+    let after = buy(&mut ceo, "Echo Trading", "100000000005003", "2026-10-05", "12000").await;
+    let state =
+        async |ceo: &mut Browser, id: &str| ceo.ok("GET", &format!("{base}/expenses/{id}/verification"), None).await;
+    assert_eq!(checked(&state(&mut ceo, &small).await), ("none".into(), "small_supply".into()));
+    assert_eq!(checked(&state(&mut ceo, &ten).await), ("standard".into(), "checks_needed".into()));
+    assert_eq!(checked(&state(&mut ceo, &at_limit).await), ("none".into(), "small_supply".into()));
+    assert_eq!(checked(&state(&mut ceo, &over_limit).await), ("standard".into(), "checks_needed".into()));
+    let v = state(&mut ceo, &enhanced).await;
+    assert_eq!((checked(&v), v["previous"].as_str()), (("enhanced".into(), "checks_needed".into()), Some("375000.01")));
+    assert_eq!(checked(&state(&mut ceo, &before).await), ("none".into(), "before_in_force".into()));
+    let v = state(&mut ceo, &after).await;
+    assert_eq!((v["at_risk"].as_bool(), v["vat"].as_str()), (Some(true), Some("600.00")), "{v}");
+
+    // The return lists what is at risk, with its input tax.
+    let q4 = format!("{base}/filings/vat/2026-10-01");
+    let flagged = |ret: &Value| -> Vec<String> {
+        let check = ret["checks"].as_array().unwrap().iter().find(|c| c["code"] == "input_tax_supplier_unverified");
+        let mut ids: Vec<String> = check
+            .map(|c| c["refs"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    };
+    let ret = ceo.ok("GET", &q4, None).await;
+    let mut expected = vec![ten.clone(), over_limit.clone(), enhanced.clone(), after.clone()];
+    expected.sort();
+    assert_eq!(flagged(&ret), expected, "{}", ret["checks"]);
+    // 500 + 25 + 25 + 25 + 600 of VAT: 10,000.00, 500, 500 and 12,000 at 5%.
+    assert_eq!(ret["unverified_input_tax"], "1150.00", "{ret}");
+    assert!(ret["vat"].get("unverified_input_tax").is_none(), "a warning, never a figure of the return");
+    let q3 = ceo.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert!(flagged(&q3).is_empty(), "nothing dated before 1 October 2026");
+    // Approved as it is: the checks recorded below change no figure of the approved return.
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q4}/confirm"), Some(json!({ "item": item, "confirmed": true }))).await;
+    }
+    assert_eq!(ceo.ok("POST", &format!("{q4}/approve"), None).await["status"], "approved");
+
+    // Only accountants and above record checks; a check needs the supplier's address.
+    let viewer = &mut member(&app, &mut ceo, &base, "viewer", &run).await;
+    let complete = json!({ "performed_on": "2026-10-01", "person": "legal", "incorporation": true, "identity_document": true,
+                           "premises": "visit", "premises_fit": true });
+    let (status, _) = viewer.call("POST", &format!("{base}/suppliers/{e}/checks"), Some(complete.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let accountant = &mut member(&app, &mut ceo, &base, "accountant", &run).await;
+    let bare = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "No Address LLC" }))).await;
+    let (status, err) = accountant
+        .call("POST", &format!("{base}/suppliers/{}/checks", bare["id"].as_str().unwrap()), Some(complete.clone()))
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("supplier_address_missing")));
+    let check = accountant.ok("POST", &format!("{base}/suppliers/{e}/checks"), Some(complete.clone())).await;
+    assert_eq!((check["level"].as_str(), check["valid_until"].as_str()), (Some("standard"), Some("2027-09-30")));
+    assert_eq!(check["supplier_name"], "Echo Trading");
+    // The supplier is checked; the supply is not yet: still listed.
+    let v = state(&mut ceo, &after).await;
+    assert_eq!(
+        (v["supplier_ok"].as_bool(), v["supply_ok"].as_bool(), v["at_risk"].as_bool()),
+        (Some(true), Some(false), Some(true))
+    );
+    let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true,
+                         "goods_origin": true });
+    let v = accountant.ok("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply.clone())).await;
+    assert_eq!((v["supply_ok"].as_bool(), v["at_risk"].as_bool()), (Some(true), Some(false)), "{v}");
+    assert_eq!(v["supply_check"]["by_name"], "accountant", "who recorded it");
+    let history = ceo.ok("GET", &format!("{base}/history/expenses/{after}"), None).await;
+    assert!(history[0]["changes"].as_array().unwrap().iter().any(|c| c["field"] == "supply_check.commercial_reason"));
+    let (status, _) = viewer.call("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // A standard check does not cover a supplier above AED 375,000; one with the bank's confirmation does.
+    ceo.ok("POST", &format!("{base}/suppliers/{d}/checks"), Some(complete.clone())).await;
+    ceo.ok("PUT", &format!("{base}/expenses/{enhanced}/verification"), Some(supply.clone())).await;
+    assert_eq!(state(&mut ceo, &enhanced).await["supplier_ok"], false, "an enhanced check is needed");
+    let mut full = complete.clone();
+    (full["bank_confirmation"], full["public_review"]) = (json!(true), json!(true));
+    let delta = ceo.ok("POST", &format!("{base}/suppliers/{d}/checks"), Some(full)).await;
+    assert_eq!(delta["level"], "enhanced");
+    assert_eq!(state(&mut ceo, &enhanced).await["at_risk"], false);
+    let ret = ceo.ok("GET", &q4, None).await;
+    let mut expected = vec![ten.clone(), over_limit.clone()];
+    expected.sort();
+    assert_eq!(flagged(&ret), expected, "{}", ret["checks"]);
+    assert_eq!(ret["unverified_input_tax"], "525.00");
+    assert_eq!(ret["changed_since_approval"], false, "recording checks is no change to the books");
+    let filed = json!({ "reference": "VAT-2026-Q4", "filed_at": today().to_string() });
+    assert_eq!(ceo.ok("POST", &format!("{q4}/mark-filed"), Some(filed)).await["status"], "filed");
+    // A check of 1 October 2026 covers purchases up to 30 September 2027, then the supplier needs another.
+    let last_day = buy(&mut ceo, "Echo Trading", "100000000005003", "2027-09-30", "12000").await;
+    let next_day = buy(&mut ceo, "Echo Trading", "100000000005003", "2027-10-01", "12000").await;
+    assert_eq!(state(&mut ceo, &last_day).await["supplier_ok"], true);
+    assert_eq!(state(&mut ceo, &next_day).await["supplier_ok"], false, "expired");
+
+    // Three address changes in 12 months are a risk indicator: a check then needs its explanation.
+    for street in ["Street 1", "Street 2", "Street 3"] {
+        let s = json!({ "name": "Bravo Trading", "trn": "100000000002003",
+                        "address": { "street": street, "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+        ceo.ok("PUT", &format!("{base}/suppliers/{b}"), Some(s)).await;
+    }
+    let today = today().to_string();
+    let listed = ceo.ok("GET", &format!("{base}/suppliers/{b}/checks"), None).await;
+    assert_eq!((listed["changes"]["address"].as_i64(), listed["changes"]["staff"].as_i64()), (Some(3), Some(0)));
+    let mut now = complete.clone();
+    now["performed_on"] = json!(today);
+    let risky = ceo.ok("POST", &format!("{base}/suppliers/{b}/checks"), Some(now.clone())).await;
+    assert_eq!((risky["risk_address"].as_bool(), risky["level"].as_str()), (Some(true), Some("none")), "unexplained");
+    now["risk_explanation"] = json!("Moved twice while its new warehouse was built");
+    let explained =
+        ceo.ok("PUT", &format!("{base}/suppliers/{b}/checks/{}", risky["id"].as_str().unwrap()), Some(now)).await;
+    assert_eq!(explained["level"], "standard");
+    let check_history =
+        ceo.ok("GET", &format!("{base}/history/supplier_checks/{}", risky["id"].as_str().unwrap()), None).await;
+    assert_eq!(check_history.as_array().unwrap().len(), 1, "the correction keeps the first answers");
+    let (status, _) = ceo
+        .call(
+            "POST",
+            &format!("{base}/suppliers/{a}/checks"),
+            Some(json!({ "performed_on": "2099-01-01", "person": "legal" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "not in the future");
+
+    // The register lists each check with its evidence files, the policy first.
+    let me = ceo.ok("GET", "/api/me", None).await["user"]["id"].clone();
+    let policy = json!({ "implementer": me, "reviewer": me, "supervisor": me, "responsibilities": "The CFO approves new suppliers",
+                         "adopted_on": "2026-10-01" });
+    let saved = ceo.ok("PUT", &format!("{base}/tax-settings/verification"), Some(policy)).await;
+    assert_eq!((saved["complete"].as_bool(), saved["names"]["implementer"].as_str()), (Some(true), Some("Aisha")));
+    let (status, err) = ceo
+        .call("PUT", &format!("{base}/tax-settings/verification"), Some(json!({ "implementer": uuid::Uuid::now_v7() })))
+        .await;
+    assert_eq!((status, err["fields"]["implementer"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let (status, _) = accountant.call("PUT", &format!("{base}/tax-settings/verification"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "owners and admins set the policy");
+    let evidence = json!({ "filename": "bank-letter.csv", "file": data_url("text/csv", b"bank,account\nADCB,yes\n"),
+                           "links": [{ "kind": "supplier_check", "id": delta["id"] }] });
+    ceo.ok("POST", &format!("{base}/files"), Some(evidence)).await;
+    let (status, csv) = ceo.call("GET", &format!("{base}/suppliers/checks/export?format=csv"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let csv = csv.as_str().unwrap_or_default().to_string();
+    let rows: Vec<&str> = csv.lines().filter(|l| l.contains("Delta Trading")).collect();
+    assert_eq!(rows.len(), 2, "{csv}");
+    assert!(rows.iter().any(|r| r.contains("bank-letter.csv") && r.contains("enhanced")), "{csv}");
+    assert!(csv.trim_end().lines().last().is_some_and(|l| l.contains("signature")), "sealed");
+    let (status, pdf) = ceo.call("GET", &format!("{base}/suppliers/checks/export?format=pdf"), None).await;
+    assert!(status == StatusCode::OK && pdf.as_str().is_some_and(|b| b.starts_with("%PDF")), "{status}");
+}

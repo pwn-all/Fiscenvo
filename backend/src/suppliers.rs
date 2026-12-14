@@ -2,19 +2,22 @@
 //! of a supplier portal link. Orders and purchases keep their own copy of the supplier, as before; a profile is
 //! found for an order by TRN, else by name (`same`). A bill is linked to its profile once (`ExpenseData::
 //! supplier_id`, `link_to`): payments, remittance advice and the portal follow that link only, so no profile edit
-//! moves a bill to other bank details.
+//! moves a bill to other bank details. A profile also holds what the FTA expects of the supplier file and of the checks
+//! before input tax is deducted (address and offices, licence, representative; `verification.rs`), and every change of
+//! it is kept with the previous version (`revisions`).
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::put};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::company::{Address, CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::registry::Rotated;
 use crate::supplier_payments::BillRow;
@@ -45,7 +48,58 @@ pub struct SupplierData {
     /// When its bills are due; `None`: on their date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_terms: Option<crate::customers::PaymentTerms>,
+    /// Where it is established, in the UAE with its emirate (FTA Requirements Document Appendix 1 "Location"; the
+    /// place of business FTA Decision 13/2026 Art. 3(2) checks). Its country is the profile's `country`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<Address>,
+    /// Its offices the company deals with (Appendix 1 "Location of supplier offices transacting with company").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offices: Vec<Office>,
+    /// Its trade licence (Decision 13/2026 Art. 3(1)(b), 4(3)(b)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Licence>,
+    /// The person authorised to represent it (Art. 3(1)(b)(2)); its changes count as key-staff changes (Art. 3(3)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub representative: Option<Representative>,
+    /// Purchases from it expected over the next 12 months, AED excluding VAT: a judgement only the company can make
+    /// (Art. 3(4), 6(2) "expected to exceed"; `verification::Tier`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_annual_aed: Option<Decimal>,
 }
+
+/// An office of a supplier, and the copy a purchase keeps of the address it was dealt with
+/// (`ExpenseData::supplier_office`, an empty label for the registered address).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Office {
+    pub label: String,
+    pub address: Address,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Licence {
+    pub number: String,
+    /// Who issued it (an economic department, a free zone authority).
+    pub authority: Option<String>,
+    /// The activities it is licensed for.
+    pub activities: Option<String>,
+    pub expiry: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Representative {
+    pub name: String,
+    /// `ID_TYPES`.
+    pub id_type: String,
+    pub id_number: String,
+    pub id_expiry: Option<String>,
+}
+
+/// A representative's proof of identity (Decision 13/2026 Art. 3(1)): an Emirates ID or a passport.
+pub const ID_TYPES: [&str; 2] = ["emirates_id", "passport"];
+const MAX_OFFICES: usize = 20;
 
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
 /// (branch).
@@ -74,6 +128,17 @@ impl SupplierData {
         self.email = self.email.take().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
         self.country =
             if self.country.trim().is_empty() { "AE".into() } else { self.country.trim().to_ascii_uppercase() };
+        if let Some(a) = &mut self.address {
+            a.country.clone_from(&self.country);
+            a.normalize();
+        }
+        for o in &mut self.offices {
+            o.label = o.label.trim().to_string();
+            o.address.normalize();
+        }
+        if let Some(r) = &mut self.representative {
+            r.id_number = v::compact_upper(&r.id_number);
+        }
     }
 
     fn validate(&self) -> AppResult<()> {
@@ -88,6 +153,37 @@ impl SupplierData {
         e.opt("bic", &self.bic, is_bic, "invalid");
         if let Some(t) = &self.payment_terms {
             t.validate(&mut e, "payment_terms");
+        }
+        if let Some(a) = &self.address {
+            a.validate(&mut e, "address."); // in the UAE: its emirate
+        }
+        if self.offices.len() > MAX_OFFICES {
+            e.add("offices", "too_long");
+        }
+        for (i, o) in self.offices.iter().enumerate().take(MAX_OFFICES) {
+            e.text(&format!("offices.{i}.label"), &o.label, 1, 100);
+            if self.offices[..i].iter().any(|x| v::fold(&x.label) == v::fold(&o.label)) {
+                e.add(format!("offices.{i}.label"), "taken"); // purchases name the office they were dealt with
+            }
+            o.address.validate(&mut e, &format!("offices.{i}.address."));
+        }
+        let date = |s: &str| v::parse_date(s).is_some();
+        if let Some(l) = &self.licence {
+            e.text("licence.number", &l.number, 1, 50);
+            e.opt_text("licence.authority", &l.authority, 100);
+            e.opt_text("licence.activities", &l.activities, 1000);
+            e.opt("licence.expiry", &l.expiry, date, "invalid_date");
+        }
+        if let Some(r) = &self.representative {
+            e.text("representative.name", &r.name, 1, 200);
+            if !ID_TYPES.contains(&r.id_type.as_str()) {
+                e.add("representative.id_type", "invalid");
+            }
+            e.text("representative.id_number", &r.id_number, 1, 50);
+            e.opt("representative.id_expiry", &r.id_expiry, date, "invalid_date");
+        }
+        if let Some(x) = self.expected_annual_aed {
+            e.decimal("expected_annual_aed", x, Decimal::ZERO, Decimal::from(1_000_000_000_000i64), 2);
         }
         e.finish()
     }
@@ -195,14 +291,32 @@ pub fn link_to(all: &[Profile], d: &mut crate::expenses::ExpenseData) -> AppResu
     Ok(())
 }
 
-/// `link_to` inside the transaction that inserts the bill.
+/// `link_to` and `place` inside the transaction that inserts the bill.
 pub async fn link_new(
     conn: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     d: &mut crate::expenses::ExpenseData,
 ) -> AppResult<()> {
-    link_to(&profiles_in(&mut *conn, ctx).await?, d)?;
+    let all = profiles_in(&mut *conn, ctx).await?;
+    link_to(&all, d)?;
+    place(&all, d)?;
     hold(conn, ctx, std::slice::from_mut(d)).await
+}
+
+/// Copies onto a purchase linked to a profile the address it was dealt with (FTA RD Appendix 1): the office
+/// it names (`supplier_office.label`, `422 supplier_office: invalid` for one the profile does not have), else the
+/// profile's own address. Called when the purchase is saved with a supplier or names another office, never on a
+/// profile edit: two offices stay apart on past purchases whatever the profile says later.
+pub fn place(all: &[Profile], d: &mut crate::expenses::ExpenseData) -> AppResult<()> {
+    let label = d.supplier_office.take().map(|o| o.label).unwrap_or_default();
+    let Some(p) = d.supplier_id.and_then(|id| all.iter().find(|p| p.id == id)) else { return Ok(()) };
+    d.supplier_office = if label.trim().is_empty() {
+        p.data.address.clone().map(|address| Office { label: String::new(), address })
+    } else {
+        let office = p.data.offices.iter().find(|o| v::fold(&o.label) == v::fold(&label));
+        Some(office.cloned().ok_or_else(|| AppError::field("supplier_office", "invalid"))?)
+    };
+    Ok(())
 }
 
 /// Keeps the profiles bills are being saved with until their transaction commits (`FOR SHARE`, in id order so
@@ -305,15 +419,17 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/{id}/supplier", put(relink))
 }
 
-/// Profiles, then the suppliers of orders and purchases that have none yet (`id: null`).
+/// Profiles with their verification state, then the suppliers of orders and purchases that have none yet (`id: null`).
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let profiles = load_all(&st, &ctx).await?;
     let portals = crate::supplier_portal::live_suppliers(&st, &ctx).await?;
+    let mut checked = crate::verification::states(&st, &ctx, &profiles).await?;
     let mut out: Vec<Value> = profiles
         .iter()
         .map(|p| {
             let mut o = p.to_json();
             o["portal"] = json!(portals.contains(&p.id));
+            o["verification"] = checked.remove(&p.id).unwrap_or_default();
             o
         })
         .collect();
@@ -419,6 +535,8 @@ async fn update(
         link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
         let fields = crate::custom_fields::check(&st, &ctx, "supplier", Some(id), &mut data.custom_fields).await?;
         let mut tx = ctx.begin(&st.db).await?;
+        // The previous version, bank details included, sealed (B044): the audit log keeps identifiers only.
+        crate::revisions::track(&mut tx, &ctx, "suppliers", id, &data).await?;
         let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
             "UPDATE suppliers SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 \
              RETURNING created_at, updated_at",
@@ -431,6 +549,10 @@ async fn update(
         .ok_or_else(AppError::not_found)?;
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
+        if bank_changed {
+            // Emails the owners and admins (`alerts::ALERTS`): where supplier payments go has changed.
+            ctx.audit(&st.db, "supplier.bank_details_changed", json!({ "supplier_id": id })).await;
+        }
         Ok((fields, Profile { id, data, created_at, updated_at }))
     }
     .await;

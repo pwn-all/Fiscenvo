@@ -8,6 +8,7 @@
 	import type { ApprovalQueue, ApprovalSettings, QueuedExpense } from '#lib/purchasing.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -161,6 +162,7 @@
 					{/if}
 					<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>
 				</form>
+				<History {cid} kind="purchasing_settings" id={cid} />
 			{/if}
 		</div>
 	{/if}

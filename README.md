@@ -158,6 +158,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Supplier portal**: one encrypted link per supplier to acknowledge or reject its orders, follow its bills
   and payments, read remittance advice and send its invoice (PDF or PINT AE XML) into your purchases inbox for
   approval ([details](docs/SUPPLIERS.md)).
+- **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
   bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
@@ -417,8 +418,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Payroll from another system**: import a payroll register (CSV or Excel) into a payroll run, the WPS
   file and the books ([details](docs/PAYROLL.md)).
 - **FTA Audit File (FAF)** for a period, reconciled with the VAT return and the trial balance, read
-  back against the FTA format with every problem shown, with the tax agent and customs permit numbers
-  ([details](docs/FAF.md)).
+  back against the FTA format with every problem shown, with the tax agent and customs permit numbers.
+  An optional companion file holds the master files (suppliers, customers and products with their IDs and locations) and traces every listing row to its document and ledger entries. ([details](docs/FAF.md)).
 - **Official signed releases and a user and auditor manual**: the version, commit and "official" or
   "community build" show in Settings, `/api/health`, PDFs and the FAF; releases are signed keylessly
   (Sigstore) and can be verified ([releases](docs/RELEASES.md), [manual](docs/manual/en.md),
@@ -472,7 +473,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   sealed file, with the **amendments of a period** across records; posting actions write their entry in the same
   transaction. A purchase keeps **every version of its file** with its SHA-256, and multi-page paper documents are
   photographed page by page into one ordered PDF. A **History** on every accounting record and tax setting:
-  who changed what and when, with the values before and after, encrypted like the record. A filed VAT
+  who changed what and when, with the values before and after, encrypted like the record. The same history covers supplier profiles (bank details included, with an email to the owners and admins when they change), employees' pay, bank rules, approval thresholds, recurring invoices and purchase orders. A filed VAT
   period is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
   corrections go through credit notes and journal reversals ([details](docs/LEDGER.md#amendments)).
 - A purchase whose supplier and document number are already recorded is refused unless confirmed, and an

@@ -22,6 +22,7 @@
 		type VatRecoverySettings
 	} from '#lib/types.ts';
 	import type { ProjectList } from '#lib/projects.ts';
+	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
@@ -43,7 +44,8 @@
 		onsaved,
 		oncancel,
 		ondelete,
-		correcting = false
+		correcting = false,
+		profiles = []
 	}: {
 		cid: string;
 		expense?: Expense | null;
@@ -57,7 +59,12 @@
 		ondelete?: () => void;
 		/** The corrected copy of `expense`, entered with its reversal (`save` posts both). */
 		correcting?: boolean;
+		/** Supplier profiles: the offices of the purchase's supplier to choose from. */
+		profiles?: Supplier[];
 	} = $props();
+	// The supplier's office the purchase was dealt with: its profile's (the one linked, else the one that fits).
+	// svelte-ignore state_referenced_locally
+	let office = $state(expense?.supplier_office?.label ?? '');
 
 	// Ledger / tax fields live in `more` (booleans and numbers), the rest of the form is text.
 	type MoreKey =
@@ -80,7 +87,8 @@
 		| 'received_on'
 		| 'vat_date'
 		| 'due_date'
-		| 'pay_later';
+		| 'pay_later'
+		| 'supplier_office';
 	type Form = Required<{ [K in Exclude<keyof ExpenseInput, MoreKey | 'custom_fields'>]: string }>;
 	const initial = (): Form => ({
 		date: expense?.date ?? today(),
@@ -199,6 +207,14 @@
 	});
 	const { readOnly, frozen } = init();
 	let { vatTouched, recTouched } = init();
+	// As the server links it (`suppliers::link_to`): the profile it is linked to while its supplier stays, else the one
+	// that fits.
+	const supplierProfile = $derived.by(() => {
+		const bill = { supplier_name: x.supplier_name, supplier_trn: x.supplier_trn.trim() || null };
+		const fits = profiles.filter((p) => p.id && fitsBill(p, bill));
+		return fits.find((p) => p.id === expense?.supplier_id) ?? (fits.length === 1 ? fits[0] : undefined);
+	});
+	const offices = $derived(supplierProfile?.offices ?? []);
 	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}`;
 	let lastCategory = x.category;
 	$effect(() => {
@@ -445,7 +461,8 @@
 			customs: x.treatment === 'import_goods' ? (x.customs as ExpenseInput['customs']) : undefined,
 			customs_release: release,
 			project_id: more.project_id || null,
-			custom_fields: custom
+			custom_fields: custom,
+			supplier_office: offices.length ? { label: office } : undefined
 		};
 		busy = true;
 		error = '';
@@ -576,6 +593,18 @@
 				/>
 			</div>
 			<div class:ai={ai('supplier_country')}><CountrySelect id="ex-country" disabled={frozen} label={t('exp.supplier_country')} bind:value={x.supplier_country} error={errors.supplier_country} /></div>
+			{#if offices.length}
+				<div>
+					<Field
+						id="ex-office"
+						label={t('sup.office_dealt')}
+						bind:value={office}
+						options={[{ value: '', label: t('sup.office_registered') }, ...offices.map((o) => ({ value: o.label, label: o.label }))]}
+						hint={t('sup.office_dealt_hint')}
+						error={errors.supplier_office}
+					/>
+				</div>
+			{/if}
 			{#if !split}<div class:ai={ai('category')}><Field id="ex-category" disabled={frozen} label={t('exp.category')} bind:value={x.category} options={categories} /></div>{/if}
 			<div class="span2" class:ai={ai('description')}><Field id="ex-desc" disabled={frozen} label={t('exp.description')} bind:value={x.description} error={errors.description} /></div>
 			{#if projects.length || more.project_id}

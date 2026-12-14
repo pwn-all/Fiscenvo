@@ -428,6 +428,36 @@ async fn full_backup_round_trip() {
                      "lines": [{ "item_id": paper, "description": "Paper", "quantity": "10", "unit_code": "H87", "unit_price": "10", "tax_category": "S" }] })),
     )
     .await;
+    // The supplier's profile with its address and an office, a check of it (FTA Decision 13/2026) and the documented
+    // policy; its history comes back too.
+    let gulf = ceo
+        .ok(
+            "POST",
+            &put("suppliers"),
+            Some(json!({ "name": "Gulf Office Supplies LLC", "trn": "100222333444003",
+                         "address": { "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+                         "offices": [{ "label": "Musaffah",
+                                       "address": { "street": "M-26", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }] })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok(
+        "POST",
+        &put(&format!("suppliers/{gulf}/checks")),
+        Some(
+            json!({ "performed_on": "2026-10-01", "person": "legal", "incorporation": true, "identity_document": true,
+                     "premises": "visit", "premises_fit": true }),
+        ),
+    )
+    .await;
+    ceo.ok(
+        "PUT",
+        &put("tax-settings/verification"),
+        Some(json!({ "implementer": me, "responsibilities": "The CFO checks new suppliers" })),
+    )
+    .await;
     ceo.ok("POST", &put("documents"), Some(json!({ "filename": "dewa.png", "file": PNG }))).await;
     // Files: a folder tree with access rules and retention, a file linked to a customer, with two versions.
     let folder = ceo.ok("POST", &put("files/folders"), Some(json!({ "name": "Finance", "retention_years": 5 }))).await;
@@ -901,6 +931,17 @@ async fn full_backup_round_trip() {
         bytes(&ceo, &format!("{target}/expenses/{dw1}/attachments/1")).await.1,
         bytes(&ceo, &format!("{base}/expenses/{}/attachments/1", expense_ids[0])).await.1,
         "the replaced file, byte for byte"
+    );
+    let suppliers = ceo.ok("GET", &format!("{target}/suppliers"), None).await;
+    let gulf2 = suppliers.as_array().unwrap().iter().find(|s| s["name"] == "Gulf Office Supplies LLC").unwrap();
+    assert_eq!(
+        (
+            gulf2["address"]["emirate"].as_str(),
+            gulf2["offices"][0]["label"].as_str(),
+            gulf2["verification"]["valid_until"].as_str()
+        ),
+        (Some("DXB"), Some("Musaffah"), Some("2027-09-30")),
+        "the supplier's address, office and check come back: {gulf2}"
     );
     let found = ceo.ok("GET", &format!("{target}/files?q=lease"), None).await;
     let lease = &found[0];

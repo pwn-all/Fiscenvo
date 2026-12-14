@@ -29,11 +29,11 @@ Each module documents its own endpoints and behaviour:
 | Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Bank accounts (and credit cards) and reconciliation | [BANK.md](BANK.md) (`kind: "card"` accounts, OFX and QIF imports, `{ links: [{ kind: "batch", id }] }` for supplier payment batches, `payroll_run` and `payroll_return` (with `employee_id`) for WPS transfers and returned salaries, which API tokens need the `full` scope for) |
-| Suppliers: profiles with bank details, supplier portal, supplier payment batches (ISO 20022 pain.001 and CSV files, maker-checker, remittance advice, the suppliers' open credit notes set against their bills: negative `items`, `credit_notes`, a net `total`; transfers they cover are settled when sent) | [SUPPLIERS.md](SUPPLIERS.md#api) (`/suppliers`, `/suppliers/:id`, `/suppliers/:id/portal`, `/suppliers/:id/portal/email`, `/payment-batches`, `/payment-batches/bills`, `/payment-batches/settings`, `/payment-batches/:id`, `/payment-batches/:id/{approve,file,mark-sent,email,cancel}`; public `/api/supplier-portal/:id`, `/api/supplier-portal/:id/orders/:po`, `/api/supplier-portal/:id/invoices`) |
+| Suppliers: profiles with bank details, supplier portal, supplier payment batches (ISO 20022 pain.001 and CSV files, maker-checker, remittance advice, the suppliers' open credit notes set against their bills: negative `items`, `credit_notes`, a net `total`; transfers they cover are settled when sent) | [SUPPLIERS.md](SUPPLIERS.md#api) (`/suppliers`, `/suppliers/:id`, checks before input tax under FTA Decision 13/2026: `/suppliers/:id/checks`, `/suppliers/:id/checks/:check`, `/suppliers/checks/export`, `/expenses/:id/verification`, `/tax-settings/verification`; `/suppliers/:id/portal`, `/suppliers/:id/portal/email`, `/payment-batches`, `/payment-batches/bills`, `/payment-batches/settings`, `/payment-batches/:id`, `/payment-batches/:id/{approve,file,mark-sent,email,cancel}`; public `/api/supplier-portal/:id`, `/api/supplier-portal/:id/orders/:po`, `/api/supplier-portal/:id/invoices`) |
 | Payroll and WPS | [PAYROLL.md](PAYROLL.md) (register import: `POST /api/companies/:cid/payroll/import`, `PUT /api/companies/:cid/payroll/import-presets`; pensions on employees and runs, `GET /payroll/runs/:id/pension`; loans and advances: `/payroll/loans`, `/payroll/loans/:id`; final settlement: `POST /payroll/settlements`, `GET /payroll/runs/:id/statement`; `GET /payroll/wps-compliance?year=`; experience certificate: `GET`, `POST /people/:id/certificates`; bank matches `payroll_run` and `payroll_return`: [BANK.md](BANK.md#payroll-runs-and-returned-salaries)) |
 | People (HR): employee profiles, org chart, UAE documents with expiry reminders, self-service, checklists, assets; recruitment: positions, careers page, applicant pipeline, hiring, retention | [PEOPLE.md](PEOPLE.md#api) (`/people`, `/people/:id`, `/people/org-chart`, `/people/settings`, `/people/documents`, `/people/me`, `/recruitment/jobs`, `/recruitment/careers`, `/recruitment/applicants`; public `GET /api/careers/:id`, `POST /api/careers/:id/apply`) |
 | Full backup and restore: encrypted zip parts, restore into a new company | [BACKUP.md](BACKUP.md) ([endpoints](#full-backup): `/backup`, `/backup/export`, `/backup/restore`, `/backup/jobs/:id`, `/backup/jobs/:id/parts/:n`, `/backup/jobs/:id/chunks`, `/backup/jobs/:id/run`) |
-| FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
+| FTA Audit File (FAF) | [FAF.md](FAF.md) (`GET /api/companies/:cid/faf/check`, `GET /api/companies/:cid/faf`, the companion master files and cross-reference `GET /api/companies/:cid/faf/master-files`; Excise: `GET …/faf/excise/check`, `GET …/faf/excise`) |
 | Excise Tax: registration, excise goods, designated zones, EX200 return, digital tax stamps | [EXCISE.md](EXCISE.md) (`GET/PUT /excise/settings`, `GET/POST /excise/stamps?q=&item_id=&format=csv\|xlsx\|pdf`, `POST /excise/stamps/override`; returns under `/filings/excise/:start`) |
 | Incoming e-invoices | [INBOUND.md](INBOUND.md) |
 | Purchase orders and expense approvals | [PURCHASING.md](PURCHASING.md) |
@@ -1278,6 +1278,9 @@ type Filing = {
   ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
   approved?: { by: string; at: string };
   changed_since_approval: boolean;     // live figures differ from the approved snapshot
+  unverified_input_tax?: string | null; // VAT, live: input tax at risk under FTA Decision 13/2026 (check
+                                       //   input_tax_supplier_unverified); not a figure, so recording a check after
+                                       //   approval changes no approved return
   prefilled?: Record<"2" | "6", { amount: string; vat: string }>; // VAT: boxes 2 and 6 as EmaraTax shows them
   box7?: { amount: string; vat: string; reference?: string; note: string } | null; // VAT: adjustments to imports
   vat_accounts?: {                     // VAT: the books' VAT accounts against boxes 12 and 13 (TAX-FILING.md
@@ -1442,7 +1445,8 @@ A record purged from the trash takes its amendment history with it.
 ## Amendment history
 
 Every change to a recorded entry or to tax master data keeps who, when, and the previous and the new
-version, sealed with the company key (docs/LEDGER.md, "Amendments"). Read-only, any member.
+version, sealed with the company key (docs/LEDGER.md, "Amendments"). Read-only, for members whose role and access
+reach the kind's area (an employee's history needs payroll: owners and admins).
 
 | Method | Path | Response |
 | ------ | ---- | -------- |
@@ -1450,8 +1454,12 @@ version, sealed with the company key (docs/LEDGER.md, "Amendments"). Read-only, 
 
 `kind` is `expenses`, `invoices` (drafts, and payments, applied credit and e-invoice status of issued
 documents), `customers`, `items`, `bank_transactions` (categorisation, matching, ignore, undo),
-`fixed_assets`, or a company-wide one with `id` = company id: `companies` (profile), `tax_settings`,
-`ct_profiles`, `ledger_settings`. Creating a record is not an amendment (the audit log records it).
+`fixed_assets`, `suppliers` (profiles, bank details included), `supplier_checks`, `employees` (pay, bank details and WPS person ID, also as People changes them),
+`bank_rules` (made and deleted), `recurring`, `purchase_orders` (edits of drafts), or a company-wide one with `id` =
+company id: `companies` (profile), `tax_settings`, `ct_profiles`, `ledger_settings`, `purchasing_settings` (purchase
+approvals), `payment_batch_settings` (supplier payment approvals and the CSV layout), `supplier_check_settings` (the
+supplier verification policy). Creating a record is not an amendment (the audit log records it), except a bank rule,
+whose making and deleting are both kept (it books lines on its own).
 
 ```ts
 type Revision = { id: string; at: string; user_id: string | null; user: string | null;

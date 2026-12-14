@@ -615,7 +615,10 @@ async fn update(
     po.doc.input = checked(&st, &ctx, input).await?;
     let changed =
         crate::custom_fields::check(&st, &ctx, "purchase_order", Some(id), &mut po.doc.input.custom_fields).await?;
-    save(&st, &ctx, &mut po).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "purchase_orders", id, &po.doc).await?;
+    save_in(&mut tx, &ctx, &mut po).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "purchase_order.updated", json!({ "purchase_order_id": id })).await;
     crate::rules::emit(&st, ctx.id, "purchase_order", id, "updated", &changed, &[]).await;
     Ok(Json(po.to_json()))
@@ -1445,6 +1448,7 @@ async fn put_settings(
         e.finish()?;
     }
     let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "purchasing_settings", ctx.id, &s).await?;
     sqlx::query(
         "INSERT INTO purchasing_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = $2, updated_at = now()",

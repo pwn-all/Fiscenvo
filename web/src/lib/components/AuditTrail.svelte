@@ -12,7 +12,28 @@
 	let { cid, members }: { cid: string; members: Member[] } = $props();
 
 	const PAGE = 50;
-	const KINDS = ['expenses', 'invoices', 'customers', 'items', 'bank_transactions', 'companies', 'ct_profiles', 'fixed_assets', 'ledger_settings', 'tax_settings'];
+	// `revisions::KINDS`.
+	const KINDS = [
+		'expenses',
+		'invoices',
+		'customers',
+		'items',
+		'bank_transactions',
+		'companies',
+		'ct_profiles',
+		'fixed_assets',
+		'ledger_settings',
+		'tax_settings',
+		'suppliers',
+		'supplier_checks',
+		'supplier_check_settings',
+		'employees',
+		'bank_rules',
+		'purchasing_settings',
+		'payment_batch_settings',
+		'recurring',
+		'purchase_orders'
+	];
 	let tab = $state<'log' | 'amendments'>('log');
 	let filters = $state({ from: '', to: '', user_id: '', action: '', record: '', kind: '' });
 	let errs = $state<Record<string, string>>({});

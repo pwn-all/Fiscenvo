@@ -568,6 +568,7 @@ pub const KEYS: &[&str] = &[
     "stock/transfers/",
     "stock/transfers/{id}/",
     "suppliers/",
+    "suppliers/{id}/checks/",
     "tax-settings/holidays/",
     "time-entries/",
     "tokens/",
@@ -726,9 +727,22 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let supplier = post!(
         "suppliers",
         json!({ "name": format!("{m} Gulf Paper"), "trn": "100222333444003", "email": "ap@gulfpaper.ae",
-                "iban": "AE58 0260 0010 1533 3439 201", "bic": "ebiLAEAD" })
+                "iban": "AE58 0260 0010 1533 3439 201", "bic": "ebiLAEAD",
+                "address": { "street": format!("{m} Al Quoz"), "city": "Dubai", "emirate": "DXB", "country": "AE" },
+                "offices": [{ "label": format!("{m} Jebel Ali"), "address": { "street": "JAFZA", "city": "Dubai", "emirate": "DXB", "country": "AE" } }],
+                "licence": { "number": "CN-1", "activities": format!("{m} paper") },
+                "representative": { "name": format!("{m} Omar"), "id_type": "passport", "id_number": "P123" } })
     );
-    ids.insert("suppliers/".into(), id_of(&supplier));
+    let sid = id_of(&supplier);
+    ids.insert("suppliers/".into(), sid.clone());
+    // A check of it (FTA Decision 13/2026), whose evidence and history are its company's only.
+    let check = post!(
+        format!("suppliers/{sid}/checks"),
+        json!({ "performed_on": "2026-10-01", "person": "legal", "incorporation": true, "identity_document": true,
+                "premises": "visit", "premises_fit": true, "risk_volume": true, "risk_explanation": format!("{m} seasonal"),
+                "notes": format!("{m} visited") })
+    );
+    ids.insert("suppliers/{id}/checks/".into(), id_of(&check));
     let expense = post!(
         "expenses",
         json!({ "date": "2026-11-20", "supplier_name": format!("{m} DEWA"), "document_number": "DW-1",

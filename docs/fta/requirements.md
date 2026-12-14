@@ -103,30 +103,34 @@ Details: [EXCISE.md](../EXCISE.md#return).
 ## 3. Key data elements: VAT (Appendix 1)
 
 The RD's FAF format (Appendix 5) has no master-file tables and no product, supplier-location or customer-id
-columns. Where an element is captured but has no FAF field, the answer is Partly.
+columns. Fiscenvo writes them in a companion file beside the FAF, which stays byte for byte in the Appendix 5
+layout: the supplier, customer and product files of the period with their internal ids, and the cross-reference of
+every listing row to its document, party, product and general ledger transactions ([FAF.md](../FAF.md#master-files-and-cross-reference),
+`faf.rs` `master_files`; test `fta_audit_file`). Where an element is captured but in neither file, the answer is
+Partly.
 [FAF.md](../FAF.md) and test case 6 ([test-cases.md](test-cases.md)) map the guidelines' 21 elements.
 
 | Element | Answer | Where |
 | ------- | ------ | ----- |
 | Taxable person name (English, Arabic), TRN, tax agency name, TAN, tax agent name, TAAN | Yes | FAF company information (`faf.rs` `company_table`) |
 | Supplier: name, TRN | Yes | Purchase listing `SupplierName`, `SupplierTIN/TRN` |
-| Supplier: GL/ID (internal identifier) | Partly | Supplier profile id (`suppliers.rs`); the FAF has the name only (GL `Name`) |
-| Supplier: location (country or emirate) | Partly | Country on the supplier profile and on each purchase, but no emirate; not a FAF column (FAF.md open point 2) |
-| Supplier: location of the offices dealing with the company | No | The supplier profile has no address |
+| Supplier: GL/ID (internal identifier) | Yes | Supplier profile id: companion file `SupplierID` (the FAF has the name only) |
+| Supplier: location (country or emirate) | Yes | The supplier profile's address with its emirate in the UAE (`422 address.emirate: required`); companion file `Country`, `Emirate`, `Address` |
+| Supplier: location of the offices dealing with the company | Yes | The profile's offices; each purchase keeps the address it was dealt with (`suppliers.rs` `place`; test `supplier_addresses_offices_and_history`); companion file `OfficesTransacting` |
 | Supplier: reverse charges | Yes | Treatment `reverse_charge` / imports; `TaxCode` `RC` |
 | Customer: name, TRN | Yes | Supply listing `CustomerName`, `CustomerTIN/TRN` |
-| Customer: GL/ID | Partly | Customer id in the app; the FAF has the name only |
-| Customer: location (country or emirate) | Partly | Customer address (emirate required in the UAE); in the FAF, `Country` on exports only |
+| Customer: GL/ID | Yes | Customer id: companion file `CustomerID` (the FAF has the name only) |
+| Customer: location (country or emirate) | Yes | Customer address (emirate required in the UAE); companion file `Country`, `Emirate`, `Address`; in the FAF, `Country` on exports only |
 | Customer: indicator for zero rating / out of scope | Yes, per line | `TaxCode` `ZR`/`OS` on each line; not a customer flag |
 | Purchase documents: invoice no., permit no., date, line no. | Yes | Purchase listing; `PermitNo` from `permit_no` |
-| Purchase documents: GL/ID, transaction ID | Partly | GL `AccountID`, `TransactionID` and `SourceDocumentID`; the purchase listing has no such columns |
+| Purchase documents: GL/ID, transaction ID | Yes | GL `AccountID`, `TransactionID` and `SourceDocumentID`; the companion file's cross-reference gives each purchase listing row its document id, supplier id and `GLTransactionIDs` |
 | Purchase and sales documents: debit and credit amounts, in actual currency and AED; VAT in actual currency and AED | Yes | Signed AED values and `FCYCode` with FCY amounts in the listings; GL `Debit`/`Credit` (in AED only) |
-| Sales documents: customer ID, invoice no., date, transaction ID, line no. | Partly | As for purchases; no customer id |
+| Sales documents: customer ID, invoice no., date, transaction ID, line no. | Yes | Supply listing; the cross-reference adds the customer id, the document id and the `GLTransactionIDs` |
 | Payments: payment date | Yes | GL `Cash Receipt` / `Cash Disbursement` rows on the payment date |
 | GL: source type (AR, AR cancel, AP, AP cancel, cash book, journals) | Yes | `SourceType` (FAF.md "General ledger") |
-| GL: customer and supplier GL/ID, source document ID | Partly | `Name` and `SourceDocumentID`; no ids |
+| GL: customer and supplier GL/ID, source document ID | Yes | `Name` and `SourceDocumentID` in the GL; the cross-reference maps each document's `TransactionID`s to its party id |
 | GL: debit and credit in actual currency and AED; VAT amounts | Partly | AED only; VAT as postings to 1300/2100 |
-| Product file: product/service reference, description, VAT code | Partly | Items have SKU, description and tax category; the FAF has `ProductDescription` and `TaxCode` per line, but no product reference column |
+| Product file: product/service reference, description, VAT code | Yes | Items' id, SKU, description and tax category: companion file `ProdMasterStart`; the cross-reference gives each supply line its `ProductID` |
 | VAT rounding statement | Yes | [checklist.md → VAT rounding](checklist.md#requirements-document-section-3-summary); `calc.rs` `round2` |
 
 ## 4. Key data elements: Excise (Appendix 2)
@@ -134,7 +138,7 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 | Element | Answer | Where |
 | ------- | ------ | ----- |
 | Company information (as Appendix 1) | Yes | Excise FAF company information, with the excise TRN |
-| Supplier file (name, GL/ID, location, offices, TIN/TRN, reverse charges) | Partly | As in Appendix 1; reverse charge does not apply to excise |
+| Supplier file (name, GL/ID, location, offices, TIN/TRN, reverse charges) | Partly | Captured as in Appendix 1 (the profile's address, emirate and offices); the companion file is written for the VAT FAF only; reverse charge does not apply to excise |
 | Customer file (name, GL/ID, location, TIN/TRN) | Partly | Name and TRN; `Country` on exports |
 | Purchases: invoice no., permit no., date, line, amounts, excise in actual currency and AED | Yes | Excise purchase listing; a receipt linked to a foreign-currency purchase shows its currency, value and excise at the purchase's rate; others `XXX`/`0.00` (FAF.md excise open point 2) |
 | Sales: invoice no., date, line, amounts, excise in actual currency and AED | Yes | Supply listing; `SupplyFCY` and `ExciseTaxFCY` at the document's rate |

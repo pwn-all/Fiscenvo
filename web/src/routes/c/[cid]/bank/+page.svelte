@@ -13,6 +13,7 @@
 	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import History from '#lib/components/History.svelte';
 	import Pager from '#lib/components/Pager.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
@@ -474,7 +475,8 @@
 		{:else}
 			<ul class="list">
 				{#each rules as r (r.id)}
-					<li class="row between rule">
+					<li class="stack tight rule">
+						<span class="row between">
 						<span class="stack tiny">
 							<span>
 								{r.account
@@ -487,6 +489,8 @@
 							</span>
 						</span>
 						{#if canWrite()}<button class="btn ghost icon sm" aria-label={t('common.delete')} onclick={() => deleteRule(r)}><Icon name="trash" size={16} /></button>{/if}
+						</span>
+						<History {cid} kind="bank_rules" id={r.id} />
 					</li>
 				{/each}
 			</ul>

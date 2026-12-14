@@ -9,6 +9,7 @@
 	import { date, dateTime, money } from '#lib/format.ts';
 	import type { Recurring } from '#lib/sales.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import History from '#lib/components/History.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const id = $derived(page.params.id!);
@@ -143,6 +144,7 @@
 				{/if}
 			</section>
 		</div>
+		<History {cid} kind="recurring" {id} />
 	{/if}
 </div>
 

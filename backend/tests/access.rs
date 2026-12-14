@@ -464,3 +464,141 @@ async fn access_per_area() {
     let both = json!({ "name": "Both", "scope": "read", "company_ids": [cid, other] });
     assert!(restricted(omar.call("POST", &format!("{base}/tokens"), Some(both)).await));
 }
+
+/// B046: the records whose changes move money or decide who approves keep a sealed history, with the previous and the
+/// new values: employees (pay and bank details, read only by members who reach payroll), bank rules (made and deleted),
+/// the approval thresholds of purchases and of supplier payments, recurring invoices and draft purchase orders.
+#[tokio::test]
+async fn history_of_money_records() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("hist-{run}@access.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("acc-{run}@access.ae"), "role": "accountant" })),
+        )
+        .await;
+    let mut acc = Browser::new(&app);
+    acc.register("Accountant", &format!("acc-{run}@access.ae"), "correct horse battery staple").await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let changes = |h: &Value, i: usize| -> Vec<(String, Value, Value)> {
+        h[i]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["field"].as_str().unwrap().into(), c["old"].clone(), c["new"].clone()))
+            .collect()
+    };
+    let has =
+        |h: &Value, i: usize, field: &str, old: Value, new: Value| changes(h, i).contains(&(field.into(), old, new));
+
+    // An employee's salary and IBAN: old and new values, for payroll's members only.
+    let mut emp = json!({ "name": "Ravi Kumar", "person_id": "12345678", "nationality": "IN", "designation": "Engineer",
+                          "joining_date": "2025-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+                          "basic": "6000", "housing": "2000", "transport": "500", "other_allowances": "0" });
+    let eid = ceo.ok("POST", &format!("{base}/employees"), Some(emp.clone())).await["id"].as_str().unwrap().to_string();
+    (emp["basic"], emp["iban"]) = (json!("6500"), json!("AE950210000000693123456"));
+    ceo.ok("PUT", &format!("{base}/employees/{eid}"), Some(emp)).await;
+    let h = ceo.ok("GET", &format!("{base}/history/employees/{eid}"), None).await;
+    assert!(has(&h, 0, "basic", json!("6000"), json!("6500")), "{h}");
+    assert!(has(&h, 0, "iban", json!("AE070331234567890123456"), json!("AE950210000000693123456")), "{h}");
+    let (status, body) = acc.call("GET", &format!("{base}/history/employees/{eid}"), None).await;
+    assert!(restricted((status, body)), "an accountant never reads pay");
+    let sealed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT data FROM revisions WHERE record_id = $1::uuid")
+        .bind(&eid)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(!sealed.is_empty() && sealed.iter().all(|d| !String::from_utf8_lossy(d).contains("6500")), "sealed");
+    // HR changes the WPS person ID through People: kept in the same history.
+    let mut person = ceo.ok("GET", &format!("{base}/people/{eid}"), None).await;
+    person["person_id"] = json!("87654321");
+    ceo.ok("PUT", &format!("{base}/people/{eid}"), Some(person)).await;
+    let h = ceo.ok("GET", &format!("{base}/history/employees/{eid}"), None).await;
+    assert!(has(&h, 0, "person_id", json!("12345678"), json!("87654321")), "{h}");
+
+    // A bank rule that books lines on its own: who made it and what it was, kept after it is deleted.
+    let rule = json!({ "contains": "DEWA", "direction": "out", "account": "6100", "auto": true });
+    let rid = acc.ok("POST", &format!("{base}/bank/rules"), Some(rule)).await["id"].as_str().unwrap().to_string();
+    acc.ok("DELETE", &format!("{base}/bank/rules/{rid}"), None).await;
+    let h = acc.ok("GET", &format!("{base}/history/bank_rules/{rid}"), None).await;
+    assert_eq!(h.as_array().unwrap().len(), 2, "made, then deleted: {h}");
+    assert!(
+        has(&h, 0, "contains", json!("DEWA"), Value::Null) && has(&h, 1, "account", Value::Null, json!("6100")),
+        "{h}"
+    );
+
+    // Approval thresholds of purchases and of supplier payments.
+    let approvals = format!("{base}/expense-approvals/settings");
+    ceo.ok("PUT", &approvals, Some(json!({ "enabled": true, "threshold_aed": "5000" }))).await;
+    ceo.ok("PUT", &approvals, Some(json!({ "enabled": true, "threshold_aed": "50000" }))).await;
+    let h = ceo.ok("GET", &format!("{base}/history/purchasing_settings/{cid}"), None).await;
+    assert!(has(&h, 0, "threshold_aed", json!("5000"), json!("50000")), "{h}");
+    let payments = format!("{base}/payment-batches/settings");
+    ceo.ok("PUT", &payments, Some(json!({ "approval_threshold_aed": "1000" }))).await;
+    ceo.ok("PUT", &payments, Some(json!({ "approval_threshold_aed": "9000" }))).await;
+    let h = ceo.ok("GET", &format!("{base}/history/payment_batch_settings/{cid}"), None).await;
+    assert!(has(&h, 0, "approval_threshold_aed", json!("1000"), json!("9000")), "{h}");
+
+    // A recurring invoice's template, and a draft purchase order's lines.
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100222333444003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .clone();
+    let template = |price: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+                "transaction_flags": "00000000", "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1",
+                "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
+    };
+    let schedule =
+        |price: &str| json!({ "template": template(price), "frequency": "monthly", "start_date": "2027-01-01" });
+    let rec =
+        acc.ok("POST", &format!("{base}/recurring"), Some(schedule("500"))).await["id"].as_str().unwrap().to_string();
+    acc.ok("PUT", &format!("{base}/recurring/{rec}"), Some(schedule("750"))).await;
+    let h = acc.ok("GET", &format!("{base}/history/recurring/{rec}"), None).await;
+    assert!(changes(&h, 0).iter().any(|(f, _, n)| f == "template.lines.0.unit_price" && n == "750"), "{h}");
+    let order = |lines: Value| json!({ "supplier": { "name": "Seat Co", "trn": "100222333444003" }, "issue_date": "2026-12-01", "currency": "AED", "lines": lines });
+    let line = |d: &str, q: &str| json!({ "description": d, "quantity": q, "unit_code": "C62", "unit_price": "100", "tax_category": "S" });
+    let po = acc.ok("POST", &format!("{base}/purchase-orders"), Some(order(json!([line("Chairs", "2")])))).await;
+    let po = po["id"].as_str().unwrap().to_string();
+    acc.ok(
+        "PUT",
+        &format!("{base}/purchase-orders/{po}"),
+        Some(order(json!([line("Chairs", "3"), line("Desks", "1")]))),
+    )
+    .await;
+    let h = acc.ok("GET", &format!("{base}/history/purchase_orders/{po}"), None).await;
+    let fields: Vec<String> = changes(&h, 0).into_iter().map(|(f, ..)| f).collect();
+    assert!(
+        fields.iter().any(|f| f.ends_with("lines.0.quantity"))
+            && fields.iter().any(|f| f.ends_with("lines.1.description")),
+        "{h}"
+    );
+    // The company's amendments list them all for an admin, by kind.
+    let all = ceo.ok("GET", &format!("{base}/audit/amendments?kind=bank_rules"), None).await;
+    assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+}

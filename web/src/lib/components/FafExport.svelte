@@ -57,6 +57,22 @@
 		}
 	}
 
+	// The companion file (docs/FAF.md "Master files and cross-reference"): parties, products and where each listing
+	// row comes from. The FAF itself stays as Appendix 5 lays it out.
+	async function companion() {
+		busy = true;
+		try {
+			const res = await get<{ name: string; content: string; seal: string; summary: { file: FileCheck } }>(`/api/companies/${cid}/faf/master-files${query}`);
+			downloadBlob(new Blob([res.content], { type: 'text/csv;charset=utf-8' }), res.name);
+			seal = { name: `${res.name}.seal`, text: res.seal };
+			if (!res.summary.file.ok) toastError(new Error(t('faf.invalid')));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
 	const rows = $derived(
 		summary && tax === 'excise'
 			? [
@@ -93,6 +109,12 @@
 		<button type="button" class="btn" onclick={check} disabled={busy || !from || !to}>{t('faf.check')}</button>
 		<button type="button" class="btn primary" onclick={download} disabled={busy || !from || !to}><Icon name="download" size={18} />{t('faf.download')}</button>
 	</div>
+	{#if tax === 'vat'}
+		<div class="row wrap">
+			<button type="button" class="btn ghost" onclick={companion} disabled={busy || !from || !to}><Icon name="download" size={18} />{t('faf.companion')}</button>
+			<span class="small muted grow">{t('faf.companion_hint')}</span>
+		</div>
+	{/if}
 	{#if seal}
 		<div class="row">
 			<button type="button" class="btn" onclick={() => seal && downloadBlob(new Blob([seal.text], { type: 'text/plain' }), seal.name)}>
@@ -147,6 +169,9 @@
 <style>
 	.end-items {
 		align-items: flex-end;
+	}
+	.wrap {
+		flex-wrap: wrap;
 	}
 	.parts {
 		list-style: none;

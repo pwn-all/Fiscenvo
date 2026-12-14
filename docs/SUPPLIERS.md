@@ -50,6 +50,99 @@ given another profile's TRN, refuses them: `409 batch_changed`, make the batch a
 Profile saves, deletes and these links take the company's supplier lease, one at a time (`409 conflict`:
 retry).
 
+## Address, offices, licence and representative
+
+A profile also holds what the FTA expects of the supplier file and what the checks before input tax is
+deducted rest on (Requirements Document Appendix 1 "Supplier file"; FTA Decision 13/2026 Art. 3):
+
+- its **address**, where it is established: street, city, its **emirate** in the UAE (`422 address.emirate:
+  required`), a region abroad; the address takes the profile's country;
+- the **offices you deal with** (a label and an address each, up to 20, labels unique): branches you buy from;
+- its **trade licence**: number, issuing authority, licensed activities, expiry;
+- its **authorised representative**: name, Emirates ID or passport number, expiry;
+- the **purchases expected** from it over the next 12 months (AED, excluding VAT), a judgement only you can make,
+  which decides the checks its purchases need (below).
+
+All of these are optional: profiles from before, and suppliers added in a hurry, work as before.
+
+**Each purchase keeps the address it was dealt with.** A purchase saved with a supplier that has a profile copies,
+into the purchase, the office it names (the purchase form offers the supplier's offices; `supplier_office: {
+label }`, `422 supplier_office: invalid` for one the profile does not have), else the profile's address. The copy
+is taken when the purchase is saved with that supplier or names another office, never when the profile changes: two
+offices of one supplier stay apart on past purchases after the supplier moves. Purchases saved before this, or
+before the supplier had an address, have none. The copy is evidence, not a posting: it can be set on a purchase in
+the books.
+
+**History.** Every change of a profile keeps who made it, when, and each field before and after, sealed with the
+company key (Purchases → Suppliers → the supplier → **History**; `revisions`, kind `suppliers`). A change of its bank
+details also emails the owners and admins (`supplier.bank_details_changed`, ids only in the audit log): where
+supplier payments go has changed, so confirm it with the supplier through a contact you already know.
+
+## Verification before input tax is deducted
+
+Since 1 October 2026, FTA Decision 13/2026 (made under Decree-Law 8/2017 Art. 54 (bis), added by Federal Decree-Law
+16/2025) sets the checks a registrant makes of its suppliers and of the supplies it receives before it deducts their
+input tax. The FTA may deny input tax a registrant did not verify; the law does not stop the purchase. So Fiscenvo
+never refuses one: it says what each purchase needs, records the checks with their evidence, and the VAT return
+warns about the input tax not verified yet (`input_tax_supplier_unverified`, with `unverified_input_tax`, the input
+tax at risk). Deferring that input tax until it is verified is a separate company choice (not built yet).
+
+**What a purchase needs** (from the purchase's own date; earlier purchases are never assessed):
+
+| Purchase | Needs |
+| -------- | ----- |
+| Consideration under AED 10,000 excluding VAT, and the supplier's supplies not above AED 100,000 over the previous 12 months nor over the next 12 (Art. 6) | Nothing |
+| Any other | A supplier check in force on the purchase date, and the supply's own checks |
+| The supplier's supplies above AED 375,000 over the previous or the next 12 months (Art. 3(4)) | The same, the supplier check with the bank's confirmation and the review of public sources |
+
+"The previous 12 months" are the 12 months before the purchase's date (a purchase of 5 October 2026 looks at 5 October
+2025 to 4 October 2026); "the next 12 months" are the purchases recorded from its date on (itself included), and the
+profile's expected purchases. A supplier's supplies are its purchases in the books (net in AED, credit notes deducted;
+advances and releases from a customs suspension aside), found through the profile they are linked to, else their TRN,
+else their name. Only input tax the supplier charged is at risk: standard-rated lines (residual input tax counted
+before the recovery percentage); the reverse charge and import VAT are the company's own.
+
+**A supplier check** (Purchases → Suppliers → the supplier → **Supplier checks → Record a check**, five steps;
+accountants and above; the profile needs its address first, `409 supplier_address_missing`):
+
+1. *Identity* (Art. 3(1)): a company's incorporation verified in official databases or against its certificate, its
+   name, address and staff matching, and a valid Emirates ID or passport of its representative; an individual's ID
+   or passport, and a meeting in person or by video before the supply.
+2. *Place of business* (Art. 3(2)): verified electronically or by a visit, and fit for its activities.
+3. *Risks* (Art. 3(3)): its address or its key staff changed more than twice in the previous 12 months, or
+   transactions out of proportion with its business; each needs a written explanation. The app counts the changes
+   of the profile's address and representative in its history and ticks those indicators itself.
+4. *Bank and public sources* (Art. 3(4)): a written confirmation from a UAE bank that it holds an account, and a
+   review of public reviews and media.
+5. *Review*: what the check achieves (incomplete, standard, enhanced). An incomplete check can be saved and
+   completed later.
+
+A check is valid for 12 months: one of 1 October 2026 covers purchases up to 30 September 2027 (Art. 5(1)). One made
+after a purchase, before its input tax is deducted, covers it too ("before deduction", Art. 2). The supplier's list
+shows *Checked* (amber in its last 30 days), *Bank confirmation needed* (a standard check of a supplier above AED
+375,000), *Check expired* or *Check needed* (when its supplies call for checks of every purchase). Attach the evidence to the check (its card, Files; link kind `supplier_check`). A correction keeps
+the earlier answers in the check's history; checks are never deleted and outlive a deleted profile (with the name and
+TRN as checked).
+
+**The supply checks** (Art. 4) are on the purchase (the purchase → **Checks before input tax**; accountants and
+above; never posted, so a purchase of a filed period takes them too, kept in its history): the commercial reasons,
+the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
+them, payments through a third party or to an account outside the supplier's country and payments in cash (each with
+its explanation; the app knows a cash payment and a profile IBAN of another country and asks for it), and an
+intermediary's role.
+
+**The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
+implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with
+its history.
+
+**The register** (Purchases → Suppliers → **Register of checks**): every check with its answers and evidence files,
+the policy printed first, as a sealed PDF, CSV or XLSX for an FTA audit (Tax → Check a return file tells whether a
+copy was changed).
+
+Judgement calls: the decision does not say which supplies count towards the AED 100,000 and 375,000, nor how "the
+next 12 months" are known in advance; Fiscenvo counts the purchases in the books and adds the expectation you enter.
+Reverse-charge and import VAT are left out of the warning (no supplier collects that tax).
+
 ## Supplier portal
 
 One private link per supplier, the customer portal's design ([PORTAL.md](PORTAL.md)): the supplier opens it
@@ -237,6 +330,28 @@ or name to a profile with them: admin):
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
+A profile also takes `address?` (as a company address; its country is the profile's), `offices?: { label, address }[]`,
+`licence?: { number, authority?, activities?, expiry? }`, `representative?: { name, id_type: "emirates_id" \| "passport",
+id_number, id_expiry? }` and `expected_annual_aed?`; the list adds each profile's `verification: { level, valid_until,
+expired, due_soon, sufficient, requirement: "from_10000" \| "every_purchase" \| "enhanced", previous_12m, next_12m }`
+(`next_12m`: recorded from today on, or the expected purchases when larger). Its history:
+`GET /api/companies/:cid/history/suppliers/:id`.
+
+Checks before input tax (FTA Decision 13/2026; viewer reads; accountant records):
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET | `/api/companies/:cid/suppliers/:id/checks` | – | `{ checks: Check[], state, changes: { address, staff } }` (changes in the last 12 months) |
+| POST | `/api/companies/:cid/suppliers/:id/checks` | `{ performed_on, person: "legal" \| "natural", incorporation, identity_document, met, premises?: "electronic" \| "visit", premises_fit, risk_address, risk_staff, risk_volume, risk_explanation?, bank_confirmation, public_review, notes? }` | `201 Check`; `409 supplier_address_missing`, `422 performed_on: out_of_range` (in the future) |
+| PUT | `/api/companies/:cid/suppliers/:id/checks/:check` | as POST | `Check` (the earlier answers in `history/supplier_checks/:check`) |
+| GET | `/api/companies/:cid/suppliers/checks/export?format=pdf\|csv\|xlsx` | – | the register, sealed |
+| GET / PUT | `/api/companies/:cid/expenses/:id/verification` | PUT: `{ commercial_reason?, unusual_payment, payment_explanation?, cash, cash_reason?, market_price, licensed_activity, goods_origin?: bool \| null, intermediary, intermediary_explanation?, notes? }` | `{ need: "none" \| "standard" \| "enhanced", reason, net, previous, next, expected, supplier, supplier_ok, supply_ok, facts: { cash, foreign_account }, vat, at_risk, supply_check }` |
+| GET / PUT | `/api/companies/:cid/tax-settings/verification` | `{ implementer?, reviewer?, supervisor?, responsibilities?, adopted_on? }` | owners and admins change it (tokens need `full`); `{ …, names, complete }`, `422 implementer: invalid` (not a member) |
+
+`Check`: the body's answers with `id`, `supplier_id`, `supplier_name`, `supplier_trn`, `by_name`, `level: "none" |
+"standard" | "enhanced"`, `valid_until`, `created_at`, `updated_at`. A purchase's `supply_check` adds `by`, `by_name`
+and `at`.
+
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 
 | Method | Path | Body | Returns |
@@ -289,8 +404,9 @@ a batch with `{ links: [{ kind: "batch", id }] }`.
 
 ## Storage and backup
 
-`suppliers`, `payment_batches` (+ `payment_batch_items`, plaintext ids for the one-live-batch rule) and
-`payment_batch_settings` are sealed with the company key and in the full backup. Portal links, answers and
+`suppliers`, `supplier_checks`, `supplier_check_settings` (the policy), `payment_batches` (+ `payment_batch_items`,
+plaintext ids for the one-live-batch rule) and `payment_batch_settings` are sealed with the company key and in the full
+backup (migration 0135 adds the checks and the policy). Portal links, answers and
 sealed uploads are not ([BACKUP.md](BACKUP.md)): applied answers are in the purchase orders and opened uploads
 in the inbox.
 
@@ -303,3 +419,6 @@ in the inbox.
   order page (an XML invoice offers it).
 - The portal page is a snapshot (see above); a supplier's answer reaches the order on the next member request.
 - pain.001 carries no purpose-of-payment code; use the CSV layout's fixed column where the bank requires one.
+- Supplier checks: no reminder in the bell before a check runs out (the supplier list and the VAT return show it);
+  input tax is never deferred until verified (a company setting still to come); a payment batch does not ask for
+  the explanation of an account abroad (the purchase's supply checks do).

@@ -222,8 +222,9 @@ event type and recipient every 15 minutes and 20 per recipient per hour:
   suspicious session ended, connected-app token reused, API token created;
 - to the company's owners and admins: member invited, joined or revoked, company key rotated,
   recovery key replaced, and the AI provider refusing the company key (`ai.key_rejected`: expired or
-  revoked; `ai.no_credit`: no credit or quota left). An AI refusal is recorded once per change, not on
-  every failed call, and shows in Settings → AI until the key passes a check or is replaced.
+  revoked; `ai.no_credit`: no credit or quota left), and a supplier's bank details changed
+  (`supplier.bank_details_changed`: supplier payments now go to another account). An AI refusal is recorded once per
+  change, not on every failed call, and shows in Settings → AI until the key passes a check or is replaced.
 
 The list is `ALERTS` in `backend/src/alerts.rs`. Each user also sees their recent security events in
 Settings → Security. Without SMTP the events are still recorded and shown, but no email is sent. An

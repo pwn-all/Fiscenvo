@@ -15,6 +15,7 @@
 	import Picker from '#lib/components/Picker.svelte';
 	import Stepper from '#lib/components/Stepper.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import PayeePicker from '#lib/components/PayeePicker.svelte';
 
@@ -373,6 +374,7 @@
 			<button type="submit" class="btn primary" disabled={busy}>{t('common.save')}</button>
 		</div>
 	</form>
+	<History {cid} kind="payment_batch_settings" id={cid} />
 </Modal>
 
 <style>

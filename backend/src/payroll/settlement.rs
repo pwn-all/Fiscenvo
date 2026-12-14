@@ -247,6 +247,7 @@ pub(super) async fn end_employment(conn: &mut sqlx::PgConnection, ctx: &CompanyC
         }
         None => data.end_date = Some(s.last_day.clone()),
     }
+    crate::revisions::track(conn, ctx, "employees", s.employee_id, &data).await?;
     sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(s.employee_id)
         .bind(ctx.id)

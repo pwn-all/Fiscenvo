@@ -293,8 +293,11 @@ the previous and the new version of the record, written in the same transaction 
 TRN included), invoice drafts and the payments, applied credit and e-invoice status of issued documents,
 customers, items, bank line categorisation and matching, fixed assets, and the tax master data: the
 company profile (TRN, VAT registration), tax settings (VAT periods, Corporate Tax year), the Corporate
-Tax profile and the ledger settings (basis, accounts). Creating a record is not an amendment; the audit
-log records it. The web app shows it as **History** on each of these records, and
+Tax profile and the ledger settings (basis, accounts). The records whose changes move money or decide who
+approves keep it too: supplier profiles (bank details included) and their checks, employees (pay, bank
+details and WPS person ID, from Payroll or People; readable only by members who reach payroll), bank rules (made and deleted: they book lines on their
+own), the approval thresholds of purchases and supplier payments, recurring invoices, draft purchase orders, and
+the supplier verification policy. Creating a record is not an amendment; the audit log records it. The web app shows it as **History** on each of these records, and
 `GET /api/companies/:cid/history/:kind/:id` returns it (docs/API.md).
 
 Why not post every edit as a dated adjustment: the VAT return and the FAF report a purchase in the

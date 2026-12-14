@@ -230,6 +230,12 @@ pub const ALERTS: &[Alert] = &[
         "رفض مزود خدمة الفواتير الإلكترونية إحدى الفواتير الإلكترونية، أو فشل إرسالها أو الإبلاغ عنها. في قسم «الفواتير»، قم بتصفية الفواتير الإلكترونية المرفوضة، ثم قم بتصحيحها وإعادة إرسالها.",
     ),
     alert(
+        "supplier.bank_details_changed",
+        To::Admins,
+        "A supplier's bank details (IBAN or BIC) were changed, so supplier payments now go to another account. Confirm the change with the supplier through a contact you already know.",
+        "تم تغيير التفاصيل المصرفية للمورد (IBAN أو BIC)، لذا تُحوّل مدفوعات المورد الآن إلى حساب آخر. تأكد من التغيير مع المورد من خلال جهة اتصال تعرفها بالفعل.",
+    ),
+    alert(
         "company.recovery_key_replaced",
         To::Admins,
         "The company recovery key was replaced.",

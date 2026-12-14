@@ -1,0 +1,952 @@
+//! Checks of suppliers and supplies before input tax is deducted: FTA Decision 13/2026 (in force 1 October 2026),
+//! made under Decree-Law 8/2017 Art. 54 (bis) as Federal Decree-Law 16/2025 added it (docs/SUPPLIERS.md
+//! "Verification"). The law lets the FTA deny a deduction the buyer did not verify; it never stops a purchase, so
+//! nothing here refuses one: the VAT return warns (`input_tax_supplier_unverified`) with the input tax at risk.
+//!
+//! - Supplier checks (Art. 3), at first dealing and again once the last is 12 months old (Art. 5(1)): identity, place
+//!   of business, risk indicators with their explanation; above AED 375,000 a UAE bank's confirmation of its account
+//!   and a review of public sources (Art. 3(4)). Evidence files are linked to the check (Files, `supplier_check`).
+//! - Supply checks (Art. 4) of each purchase that needs them, kept on the purchase (`ExpenseData::supply_check`).
+//! - Exceptions (Art. 6): a supply under AED 10,000 excluding VAT needs neither, unless the supplier's supplies exceed
+//!   AED 100,000 over the previous 12 months or are expected to over the next 12.
+//! - The documented policy naming who implements, reviews and supervises the checks (Art. 5(4)).
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Month, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::expenses::{ExpenseData, StoredExpense};
+use crate::registry::Rotated;
+use crate::suppliers::Profile;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "supplier_checks.data",
+        aad: "supplier_checks",
+        select: "SELECT id, data FROM supplier_checks WHERE company_id = $1",
+        update: "UPDATE supplier_checks SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "supplier_check_settings.data",
+        aad: "supplier_check_settings",
+        select: "SELECT company_id AS id, data FROM supplier_check_settings WHERE company_id = $1",
+        update: "UPDATE supplier_check_settings SET data = $2 WHERE company_id = $1",
+    },
+];
+
+/// Art. 7: purchases dated from this day on are assessed.
+pub fn in_force() -> Date {
+    Date::from_calendar_date(2026, Month::October, 1).expect("valid date")
+}
+/// Art. 6(1): a supply whose consideration excluding VAT is less than this may go unchecked...
+const SMALL_SUPPLY: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
+/// ...unless the supplier's supplies exceed this over the previous or the next 12 months (Art. 6(2)).
+const SUPPLIER_LIMIT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+/// Above this, its checks add the bank's confirmation and the review of public sources (Art. 3(4)).
+const ENHANCED_LIMIT: Decimal = Decimal::from_parts(375_000, 0, 0, false, 0);
+
+/// What a purchase needs, and what a supplier check achieves: nothing, the standard checks of Art. 3(1)-(3), or those
+/// and the enhanced ones of Art. 3(4).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    None,
+    Standard,
+    Enhanced,
+}
+
+/// The last day a supplier check made on `on` covers: 12 months on (Art. 5(1)), so a check of 1 October 2026 covers
+/// purchases up to 30 September 2027 (one of 29 February, up to 28 February).
+pub fn valid_until(on: Date) -> Date {
+    match Date::from_calendar_date(on.year() + 1, on.month(), on.day()) {
+        Ok(d) => d.previous_day().expect("valid date"),
+        Err(_) => Date::from_calendar_date(on.year() + 1, Month::February, 28).expect("valid date"),
+    }
+}
+
+/// The same day a year earlier (29 February: the 28th): where "the previous 12 months" start.
+fn year_before(d: Date) -> Date {
+    d.replace_year(d.year() - 1)
+        .unwrap_or_else(|_| Date::from_calendar_date(d.year() - 1, Month::February, 28).expect("valid date"))
+}
+
+fn year_after(d: Date) -> Date {
+    d.replace_year(d.year() + 1)
+        .unwrap_or_else(|_| Date::from_calendar_date(d.year() + 1, Month::March, 1).expect("valid date"))
+}
+
+/// What a purchase needs (Art. 6, 3(4)) from its consideration excluding VAT (`net`) and its supplier's supplies over
+/// the previous 12 months, the next 12 recorded so far (this one included) and the company's own expectation.
+pub fn tier(net: Decimal, previous: Decimal, next: Decimal, expected: Option<Decimal>) -> Level {
+    let over = |limit: Decimal| previous > limit || next > limit || expected.is_some_and(|x| x > limit);
+    if net < SMALL_SUPPLY && !over(SUPPLIER_LIMIT) {
+        Level::None
+    } else if over(ENHANCED_LIMIT) {
+        Level::Enhanced
+    } else {
+        Level::Standard
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Supplier checks (Art. 3)
+// ---------------------------------------------------------------------------
+
+/// The checks of one supplier as the person who made them answered (Art. 3). Saved incomplete too: its `level` says
+/// what it achieves.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CheckData {
+    /// The day the checks were completed (UAE date).
+    pub performed_on: String,
+    /// `legal` (a company) or `natural` (an individual): which identity checks apply (Art. 3(1)(b) or (a)).
+    pub person: String,
+    /// A legal person's incorporation verified in official databases or against its certificate, the details matching
+    /// its name, address and staff (Art. 3(1)(b)(1)).
+    pub incorporation: bool,
+    /// A valid Emirates ID or passport of the supplier (an individual) or of its representative (Art. 3(1)(a)(1),
+    /// (b)(2)).
+    pub identity_document: bool,
+    /// An individual met in person or virtually before the supply (Art. 3(1)(a)(2)).
+    pub met: bool,
+    /// How its place of business was verified (`PREMISES`, Art. 3(2)(a)); `None`: not verified.
+    pub premises: Option<String>,
+    /// Its place of business fits its activities (Art. 3(2)(b)).
+    pub premises_fit: bool,
+    /// Risk indicators that apply (Art. 3(3)(a)): its address or its key staff changed more than twice over the
+    /// previous 12 months (the app counts the changes of the profile and sets these), transactions out of proportion
+    /// with its business.
+    pub risk_address: bool,
+    pub risk_staff: bool,
+    pub risk_volume: bool,
+    /// Why the business goes ahead where a risk indicator applies (Art. 3(3)(b)).
+    pub risk_explanation: Option<String>,
+    /// Art. 3(4): a written confirmation from a bank in the UAE that it holds an account, without reservations...
+    pub bank_confirmation: bool,
+    /// ...and public reviews and media coverage reviewed, consistent with its business and without signs of evasion.
+    pub public_review: bool,
+    pub notes: Option<String>,
+    /// The supplier as checked (set by the server): the record outlives the profile.
+    pub supplier_name: String,
+    pub supplier_trn: Option<String>,
+    /// Who saved it last (set by the server).
+    pub by_name: Option<String>,
+}
+
+pub const PERSONS: [&str; 2] = ["legal", "natural"];
+pub const PREMISES: [&str; 2] = ["electronic", "visit"];
+
+impl CheckData {
+    pub fn level(&self) -> Level {
+        let identity = match self.person.as_str() {
+            "natural" => self.identity_document && self.met,
+            _ => self.incorporation && self.identity_document,
+        };
+        let risks = !(self.risk_address || self.risk_staff || self.risk_volume) || self.risk_explanation.is_some();
+        if !(identity && self.premises.is_some() && self.premises_fit && risks) {
+            Level::None
+        } else if self.bank_confirmation && self.public_review {
+            Level::Enhanced
+        } else {
+            Level::Standard
+        }
+    }
+
+    pub fn valid_until(&self) -> Option<Date> {
+        v::parse_date(&self.performed_on).map(valid_until)
+    }
+
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        match v::parse_date(&self.performed_on) {
+            None => e.add("performed_on", if self.performed_on.is_empty() { "required" } else { "invalid_date" }),
+            Some(d) if d > crate::filings::today() => e.add("performed_on", "out_of_range"),
+            _ => {}
+        }
+        if !PERSONS.contains(&self.person.as_str()) {
+            e.add("person", "invalid");
+        }
+        if self.premises.as_deref().is_some_and(|p| !PREMISES.contains(&p)) {
+            e.add("premises", "invalid");
+        }
+        e.opt_text("risk_explanation", &self.risk_explanation, 4000);
+        e.opt_text("notes", &self.notes, 4000);
+        e.finish()
+    }
+}
+
+pub struct Check {
+    pub id: Uuid,
+    pub supplier_id: Uuid,
+    pub data: CheckData,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl Check {
+    /// Covers a purchase dated `day`: complete to `need` and not expired by then. One made after the purchase, before
+    /// its input tax is deducted, covers it too (Art. 2: "before deduction").
+    fn covers(&self, day: Date, need: Level) -> bool {
+        self.data.level() >= need && self.data.valid_until().is_some_and(|u| u >= day)
+    }
+
+    fn to_json(&self) -> Value {
+        let mut o = json!(self.data);
+        o["id"] = json!(self.id);
+        o["supplier_id"] = json!(self.supplier_id);
+        o["level"] = json!(self.data.level());
+        o["valid_until"] = json!(self.data.valid_until().map(|d| d.to_string()));
+        o["created_at"] = json!(rfc3339(self.created_at));
+        o["updated_at"] = json!(rfc3339(self.updated_at));
+        o
+    }
+}
+
+async fn load_checks(st: &AppState, ctx: &CompanyCtx, supplier: Option<Uuid>) -> AppResult<Vec<Check>> {
+    let rows = sqlx::query(
+        "SELECT id, supplier_id, data, created_at, updated_at FROM supplier_checks \
+         WHERE company_id = $1 AND ($2::uuid IS NULL OR supplier_id = $2) ORDER BY created_at DESC, id DESC",
+    )
+    .bind(ctx.id)
+    .bind(supplier)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Check {
+                id,
+                supplier_id: r.get("supplier_id"),
+                data: open_doc(&ctx.dek, "supplier_checks", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+        })
+        .collect()
+}
+
+/// A check's label where a file links to it (`files::label`).
+pub async fn label(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM supplier_checks WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let d: CheckData = open_doc(&ctx.dek, "supplier_checks", id, &data)?;
+    Ok(format!("Supplier check · {} · {}", d.supplier_name, d.performed_on))
+}
+
+/// Changes of the profile's address and of its representative over the 12 months up to `on` (Art. 3(3)(a)(1)-(2)),
+/// counted in its history: a first address or representative is no change.
+async fn changes(st: &AppState, ctx: &CompanyCtx, supplier: Uuid, on: Date) -> AppResult<(usize, usize)> {
+    let uae = time::macros::offset!(+4);
+    let start = year_before(on).midnight().assume_offset(uae);
+    let end = on.next_day().unwrap_or(on).midnight().assume_offset(uae);
+    let rows = sqlx::query(
+        "SELECT id, data FROM revisions WHERE company_id = $1 AND kind = 'suppliers' AND record_id = $2 \
+         AND created_at >= $3 AND created_at < $4",
+    )
+    .bind(ctx.id)
+    .bind(supplier)
+    .bind(start)
+    .bind(end)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut address, mut staff) = (0, 0);
+    for r in &rows {
+        let rid: Uuid = r.get("id");
+        let doc: Value = open_doc(&ctx.dek, "revisions", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let (before, after) = (&doc["before"], &doc["after"]);
+        if !before["address"].is_null() && before["address"] != after["address"] {
+            address += 1;
+        }
+        let person = |x: &Value| (x["name"].clone(), x["id_number"].clone());
+        let rep = (&before["representative"], &after["representative"]);
+        if !rep.0.is_null() && person(rep.0) != person(rep.1) {
+            staff += 1;
+        }
+    }
+    Ok((address, staff))
+}
+
+// ---------------------------------------------------------------------------
+// Supply checks (Art. 4)
+// ---------------------------------------------------------------------------
+
+/// The checks of one supply (Art. 4) as the person who made them answered.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SupplyCheck {
+    /// The general assessment of the supply: the genuine commercial reasons for the supplier's part (Art. 4(1)).
+    pub commercial_reason: Option<String>,
+    /// A third party pays or is paid, or the account is outside the supplier's country of incorporation; then the
+    /// commercial explanation (Art. 4(2)(a)).
+    pub unusual_payment: bool,
+    pub payment_explanation: Option<String>,
+    /// Paid in cash, with its documented commercial reason; otherwise by electronic means (Art. 4(2)(b)).
+    pub cash: bool,
+    pub cash_reason: Option<String>,
+    /// The price or margin is in line with the market, or the difference has a clear reason (Art. 4(3)(a)).
+    pub market_price: bool,
+    /// Within the supplier's ordinary or licensed activities (Art. 4(3)(b)).
+    pub licensed_activity: bool,
+    /// Goods: their authenticity and origin, and the supplier's ownership of them or right to dispose of them
+    /// (Art. 4(3)(c)); `None` for services.
+    pub goods_origin: Option<bool>,
+    /// The supplier acts as an intermediary; then the explanation of its role (Art. 4(3)(d)).
+    pub intermediary: bool,
+    pub intermediary_explanation: Option<String>,
+    pub notes: Option<String>,
+    /// Who recorded it and when (set by the server).
+    pub by: Option<Uuid>,
+    pub by_name: Option<String>,
+    pub at: Option<String>,
+}
+
+/// What the app knows of a purchase's payment (Art. 4(2)): paid in cash, or its supplier's account is outside the
+/// supplier's country. Either needs its explanation in the supply check.
+#[derive(Serialize, Clone, Copy, Default, Debug, PartialEq)]
+pub struct Facts {
+    pub cash: bool,
+    pub foreign_account: bool,
+}
+
+impl SupplyCheck {
+    pub fn complete(&self, f: Facts) -> bool {
+        self.commercial_reason.is_some()
+            && self.market_price
+            && self.licensed_activity
+            && self.goods_origin != Some(false)
+            && (!(self.unusual_payment || f.foreign_account) || self.payment_explanation.is_some())
+            && (!(self.cash || f.cash) || self.cash_reason.is_some())
+            && (!self.intermediary || self.intermediary_explanation.is_some())
+    }
+
+    fn validate(&self) -> AppResult<()> {
+        let mut e = Errors::default();
+        for (field, value) in [
+            ("commercial_reason", &self.commercial_reason),
+            ("payment_explanation", &self.payment_explanation),
+            ("cash_reason", &self.cash_reason),
+            ("intermediary_explanation", &self.intermediary_explanation),
+            ("notes", &self.notes),
+        ] {
+            e.opt_text(field, value, 4000);
+        }
+        e.finish()
+    }
+}
+
+fn facts(profile: Option<&Profile>, d: &ExpenseData) -> Facts {
+    let cash = d.payment_method.as_deref() == Some("cash") || d.paid().iter().any(|p| p.method == "cash");
+    let foreign_account =
+        profile.is_some_and(|p| p.data.iban.as_deref().is_some_and(|i| !i.starts_with(&p.data.country)));
+    Facts { cash, foreign_account }
+}
+
+// ---------------------------------------------------------------------------
+// Assessment
+// ---------------------------------------------------------------------------
+
+/// What one purchase needs and whether it has it.
+#[derive(Serialize, Clone, Debug)]
+pub struct Assessment {
+    pub need: Level,
+    /// Why: `before_in_force`, `not_a_supply` (a credit note, an advance), `small_supply`, `checks_needed`.
+    pub reason: &'static str,
+    pub net: Decimal,
+    /// The supplier's supplies over the previous 12 months, and over the next 12 recorded so far (this one included).
+    pub previous: Decimal,
+    pub next: Decimal,
+    pub expected: Option<Decimal>,
+    pub supplier_id: Option<Uuid>,
+    pub supplier_ok: bool,
+    pub supply_ok: bool,
+    pub facts: Facts,
+    /// Input tax the supplier charged that the purchase claims (its standard-rated lines; residual input tax before the
+    /// recovery percentage): what the FTA may deny unverified. Reverse-charge and import VAT are the buyer's own.
+    pub vat: Decimal,
+}
+
+impl Assessment {
+    pub fn at_risk(&self) -> bool {
+        self.need > Level::None && !self.vat.is_zero() && !(self.supplier_ok && self.supply_ok)
+    }
+}
+
+/// What assessing purchases reads, loaded once: the profiles, their checks, and the booked purchases from a year before
+/// the first day assessed, by supplier.
+pub struct Assessor {
+    profiles: Vec<Profile>,
+    checks: Vec<Check>,
+    volumes: HashMap<String, Vec<(Uuid, Date, Decimal)>>,
+}
+
+/// Purchases that count in a supplier's supplies: not an advance (money held), not a release of imported goods from a
+/// customs suspension (only its VAT; the goods counted when they arrived).
+fn counts(d: &ExpenseData) -> bool {
+    d.category != "supplier_advance" && !d.customs_release
+}
+
+pub(crate) fn profile_of<'a>(profiles: &'a [Profile], d: &ExpenseData) -> Option<&'a Profile> {
+    match d.supplier_id {
+        Some(id) => profiles.iter().find(|p| p.id == id),
+        None => crate::suppliers::payee(profiles, d.supplier_trn.as_deref(), &d.supplier_name),
+    }
+}
+
+/// The supplier a purchase is from: its profile (linked, else the one that fits it), else its TRN, else its name.
+fn key(profiles: &[Profile], d: &ExpenseData) -> String {
+    match (profile_of(profiles, d), &d.supplier_trn) {
+        (Some(p), _) => p.id.to_string(),
+        (None, Some(t)) => format!("trn:{t}"),
+        (None, None) => format!("name:{}", v::fold(&d.supplier_name)),
+    }
+}
+
+impl Assessor {
+    /// For purchases dated `from` or later.
+    pub async fn load(st: &AppState, ctx: &CompanyCtx, from: Date) -> AppResult<Self> {
+        let since = year_before(from);
+        // A tax point is never before the supplier's date, so this has every purchase dated `since` or later.
+        // shortcut: decrypts every purchase from a year back on each return and list; keep volumes per supplier if large
+        // companies find the VAT return slow.
+        let purchases = crate::expenses::load_range(st, ctx, Some(since), None).await?;
+        let profiles = crate::suppliers::load_all(st, ctx).await?;
+        let mut volumes: HashMap<String, Vec<(Uuid, Date, Decimal)>> = HashMap::new();
+        for e in purchases.iter().filter(|e| counts(&e.data)) {
+            if let Some(day) = v::parse_date(&e.data.date).filter(|d| *d >= since) {
+                volumes.entry(key(&profiles, &e.data)).or_default().push((e.id, day, e.data.totals().net_aed));
+            }
+        }
+        Ok(Self { profiles, checks: load_checks(st, ctx, None).await?, volumes })
+    }
+
+    /// The supplier's supplies in `[from, to)`, but for purchase `skip`.
+    fn volume(&self, key: &str, from: Date, to: Date, skip: Uuid) -> Decimal {
+        let rows = self.volumes.get(key).map(Vec::as_slice).unwrap_or_default();
+        rows.iter().filter(|(id, d, _)| *id != skip && from <= *d && *d < to).map(|(.., net)| *net).sum()
+    }
+
+    pub fn assess(&self, id: Uuid, d: &ExpenseData) -> Assessment {
+        let profile = profile_of(&self.profiles, d);
+        let key = key(&self.profiles, d);
+        let net = d.totals().net_aed;
+        let day = v::parse_date(&d.date);
+        let (previous, next) = match day {
+            Some(day) => (
+                self.volume(&key, year_before(day), day, id),
+                self.volume(&key, day, year_after(day), id) + if counts(d) { net } else { Decimal::ZERO },
+            ),
+            None => (Decimal::ZERO, Decimal::ZERO),
+        };
+        let expected = profile.and_then(|p| p.data.expected_annual_aed);
+        let (need, reason) = match day {
+            None => (Level::None, "before_in_force"),
+            Some(day) if day < in_force() => (Level::None, "before_in_force"),
+            _ if d.credit_note || !counts(d) => (Level::None, "not_a_supply"),
+            _ => match tier(net, previous, next, expected) {
+                Level::None => (Level::None, "small_supply"),
+                need => (need, "checks_needed"),
+            },
+        };
+        let facts = facts(profile, d);
+        let covered =
+            |p: &Profile| self.checks.iter().any(|c| c.supplier_id == p.id && day.is_some_and(|x| c.covers(x, need)));
+        let vat = d
+            .parts()
+            .iter()
+            .filter(|p| p.treatment == "standard")
+            .map(|p| p.totals())
+            .map(|t| t.recoverable_vat_aed + t.residual_vat_aed)
+            .sum();
+        Assessment {
+            need,
+            reason,
+            net,
+            previous,
+            next,
+            expected,
+            supplier_id: profile.map(|p| p.id),
+            supplier_ok: need == Level::None || profile.is_some_and(covered),
+            supply_ok: need == Level::None || d.supply_check.as_ref().is_some_and(|c| c.complete(facts)),
+            facts,
+            vat,
+        }
+    }
+
+    /// A profile's checks as of `today`: the best one in force, the last complete one, and what its next purchase
+    /// needs from its supplies around today.
+    fn state(&self, p: &Profile, today: Date) -> Value {
+        let key = p.id.to_string();
+        let previous = self.volume(&key, year_before(today), today, Uuid::nil());
+        let next = self.volume(&key, today, year_after(today), Uuid::nil());
+        let expected = p.data.expected_annual_aed;
+        let over = |limit: Decimal| previous > limit || next > limit || expected.is_some_and(|x| x > limit);
+        let (requirement, need) = if over(ENHANCED_LIMIT) {
+            ("enhanced", Level::Enhanced)
+        } else if over(SUPPLIER_LIMIT) {
+            ("every_purchase", Level::Standard)
+        } else {
+            ("from_10000", Level::Standard)
+        };
+        let mine = || self.checks.iter().filter(|c| c.supplier_id == p.id && c.data.level() > Level::None);
+        let level = mine().filter(|c| c.covers(today, Level::Standard)).map(|c| c.data.level()).max();
+        let last = mine().filter_map(|c| c.data.valid_until()).max();
+        json!({
+            "level": level.unwrap_or_default(),
+            // The check in force is what its purchases need: an enhanced one above AED 375,000.
+            "sufficient": level.is_some_and(|l| l >= need),
+            "valid_until": last.map(|d| d.to_string()),
+            "expired": last.is_some_and(|d| d < today),
+            "due_soon": last.is_some_and(|d| d >= today && (d - today).whole_days() <= 30),
+            "requirement": requirement,
+            "previous_12m": previous,
+            // Recorded from today on, or the company's expectation when larger.
+            "next_12m": next.max(expected.unwrap_or_default()),
+        })
+    }
+}
+
+/// The purchases of a VAT return whose input tax the supplier charged and the decision's checks do not cover yet, with
+/// that input tax (`filings::vat_inputs`).
+pub(crate) async fn at_risk(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    purchases: &[StoredExpense],
+) -> AppResult<Vec<(Uuid, Decimal)>> {
+    let dates = purchases.iter().filter_map(|e| v::parse_date(&e.data.date));
+    let Some(first) = dates.filter(|d| *d >= in_force()).min() else { return Ok(Vec::new()) };
+    let a = Assessor::load(st, ctx, first).await?;
+    Ok(purchases
+        .iter()
+        .map(|e| (e.id, a.assess(e.id, &e.data)))
+        .filter(|(_, x)| x.at_risk())
+        .map(|(id, x)| (id, x.vat))
+        .collect())
+}
+
+/// The verification state of each profile (the suppliers list).
+pub(crate) async fn states(st: &AppState, ctx: &CompanyCtx, profiles: &[Profile]) -> AppResult<HashMap<Uuid, Value>> {
+    let today = crate::filings::today();
+    let a = Assessor::load(st, ctx, today).await?;
+    Ok(profiles.iter().map(|p| (p.id, a.state(p, today))).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Policy (Art. 5(4))
+// ---------------------------------------------------------------------------
+
+/// The company's documented verification policy: the members who implement, review and supervise the checks, and their
+/// powers and responsibilities.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Policy {
+    pub implementer: Option<Uuid>,
+    pub reviewer: Option<Uuid>,
+    pub supervisor: Option<Uuid>,
+    pub responsibilities: Option<String>,
+    pub adopted_on: Option<String>,
+}
+
+async fn load_policy(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Policy>> {
+    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM supplier_check_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    data.map(|d| open_doc(&ctx.dek, "supplier_check_settings", ctx.id, &d)).transpose()
+}
+
+/// Names of the members of the company among `ids` (a member who left has none).
+async fn member_names(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT u.id, u.name FROM users u JOIN memberships m ON m.user_id = u.id \
+         WHERE m.company_id = $1 AND u.id = ANY($2)",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn policy_json(st: &AppState, ctx: &CompanyCtx, p: Option<Policy>) -> AppResult<Value> {
+    let p = p.unwrap_or_default();
+    let ids: Vec<Uuid> = [p.implementer, p.reviewer, p.supervisor].into_iter().flatten().collect();
+    let names = member_names(st, ctx, &ids).await?;
+    let name = |id: Option<Uuid>| id.and_then(|i| names.get(&i).cloned());
+    let complete =
+        [p.implementer, p.reviewer, p.supervisor].iter().all(Option::is_some) && p.responsibilities.is_some();
+    let mut out = json!(p);
+    out["names"] =
+        json!({ "implementer": name(p.implementer), "reviewer": name(p.reviewer), "supervisor": name(p.supervisor) });
+    out["complete"] = json!(complete);
+    Ok(out)
+}
+
+async fn get_policy(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(policy_json(&st, &ctx, load_policy(&st, &ctx).await?).await?))
+}
+
+/// Owners and admins set the policy; its history is kept and the change audited.
+async fn put_policy(State(st): State<AppState>, ctx: CompanyCtx, Input(p): Input<Policy>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    e.opt_text("responsibilities", &p.responsibilities, 8000);
+    e.opt("adopted_on", &p.adopted_on, |d| v::parse_date(d).is_some(), "invalid_date");
+    let names =
+        member_names(&st, &ctx, &[p.implementer, p.reviewer, p.supervisor].into_iter().flatten().collect::<Vec<_>>())
+            .await?;
+    for (field, id) in [("implementer", p.implementer), ("reviewer", p.reviewer), ("supervisor", p.supervisor)] {
+        if id.is_some_and(|i| !names.contains_key(&i)) {
+            e.add(field, "invalid"); // members of this company only
+        }
+    }
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "supplier_check_settings", ctx.id, &p).await?;
+    sqlx::query(
+        "INSERT INTO supplier_check_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "supplier_check_settings", ctx.id, &p))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "verification.policy_updated", json!({})).await;
+    Ok(Json(policy_json(&st, &ctx, Some(p)).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/suppliers/{id}/checks", get(list).post(create))
+        .route("/api/companies/{cid}/suppliers/{id}/checks/{check}", put(update))
+        .route("/api/companies/{cid}/suppliers/checks/export", get(export))
+        .route("/api/companies/{cid}/expenses/{id}/verification", get(purchase).put(put_supply_check))
+        .route("/api/companies/{cid}/tax-settings/verification", get(get_policy).put(put_policy))
+}
+
+/// A profile's checks, newest first, its state, and the changes of its address and representative over the last 12
+/// months (Art. 3(3)(a)).
+async fn list(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let p = crate::suppliers::load(&st, &ctx, id).await?;
+    let today = crate::filings::today();
+    let a = Assessor::load(&st, &ctx, today).await?;
+    let (address, staff) = changes(&st, &ctx, id, today).await?;
+    let checks: Vec<Value> = a.checks.iter().filter(|c| c.supplier_id == id).map(Check::to_json).collect();
+    Ok(Json(
+        json!({ "checks": checks, "state": a.state(&p, today), "changes": { "address": address, "staff": staff } }),
+    ))
+}
+
+/// The answers, made consistent with what the app knows: the supplier as it is now, and the risk indicators its
+/// history shows on the day of the check (they "do not contradict" the information available, Art. 3(3)(b)).
+async fn prepared(st: &AppState, ctx: &CompanyCtx, p: &Profile, mut d: CheckData) -> AppResult<CheckData> {
+    d.validate()?;
+    let on = v::parse_date(&d.performed_on).expect("validated");
+    let (address, staff) = changes(st, ctx, p.id, on).await?;
+    d.risk_address |= address > 2;
+    d.risk_staff |= staff > 2;
+    (d.supplier_name, d.supplier_trn) = (p.data.name.clone(), p.data.trn.clone());
+    d.by_name = Some(ctx.auth.name.clone());
+    Ok(d)
+}
+
+/// Records a check of the supplier (accountants and above): its place of business is verified at the address on the
+/// profile, so the profile needs one first (`409 supplier_address_missing`).
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(d): Input<CheckData>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let p = crate::suppliers::load(&st, &ctx, id).await?;
+    if p.data.address.is_none() {
+        return Err(AppError::conflict(
+            "supplier_address_missing",
+            "Add the supplier's address first: the check verifies its place of business",
+        ));
+    }
+    let d = prepared(&st, &ctx, &p, d).await?;
+    let cid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO supplier_checks (id, company_id, supplier_id, created_by, data) VALUES ($1, $2, $3, $4, $5) \
+         RETURNING created_at, updated_at",
+    )
+    .bind(cid)
+    .bind(ctx.id)
+    .bind(id)
+    .bind(ctx.auth.user_id)
+    .bind(seal_doc(&ctx.dek, "supplier_checks", cid, &d))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "supplier.checked", json!({ "supplier_id": id, "check_id": cid })).await;
+    let check = Check { id: cid, supplier_id: id, data: d, created_at, updated_at };
+    Ok((StatusCode::CREATED, Json(check.to_json())).into_response())
+}
+
+/// Corrects or completes a check (accountants and above), keeping the previous answers in its history.
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, check)): Path<(Uuid, Uuid, Uuid)>,
+    Input(d): Input<CheckData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let p = crate::suppliers::load(&st, &ctx, id).await?;
+    let d = prepared(&st, &ctx, &p, d).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "supplier_checks", check, &d).await?;
+    let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "UPDATE supplier_checks SET data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 AND supplier_id = $3 \
+         RETURNING created_at, updated_at",
+    )
+    .bind(check)
+    .bind(ctx.id)
+    .bind(id)
+    .bind(seal_doc(&ctx.dek, "supplier_checks", check, &d))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "supplier.check_updated", json!({ "supplier_id": id, "check_id": check })).await;
+    Ok(Json(Check { id: check, supplier_id: id, data: d, created_at, updated_at }.to_json()))
+}
+
+#[derive(Deserialize)]
+struct ExportIn {
+    format: String,
+}
+
+/// The register of supplier checks for an FTA audit (Art. 5(3)): every check with its answers and evidence files, the
+/// policy first. A sealed CSV, XLSX or PDF (Tax → Check a return file tells whether it was changed).
+async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ExportIn>) -> AppResult<Response> {
+    let mut checks = load_checks(&st, &ctx, None).await?;
+    checks.sort_by(|a, b| {
+        (v::fold(&a.data.supplier_name), &b.data.performed_on)
+            .cmp(&(v::fold(&b.data.supplier_name), &a.data.performed_on))
+    });
+    let evidence = crate::files::linked_names(&st, &ctx, "supplier_check").await?;
+    let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
+    let rows: Vec<Vec<String>> = checks
+        .iter()
+        .map(|c| {
+            let d = &c.data;
+            let risks: Vec<&str> =
+                [(d.risk_address, "address"), (d.risk_staff, "key staff"), (d.risk_volume, "volume")]
+                    .into_iter()
+                    .filter_map(|(on, what)| on.then_some(what))
+                    .collect();
+            vec![
+                d.supplier_name.clone(),
+                d.supplier_trn.clone().unwrap_or_default(),
+                d.performed_on.clone(),
+                d.valid_until().map(|x| x.to_string()).unwrap_or_default(),
+                json!(d.level()).as_str().unwrap_or_default().to_string(),
+                d.person.clone(),
+                yes(d.incorporation),
+                yes(d.identity_document),
+                yes(d.met),
+                d.premises.clone().unwrap_or_default(),
+                yes(d.premises_fit),
+                risks.join("; "),
+                d.risk_explanation.clone().unwrap_or_default(),
+                yes(d.bank_confirmation),
+                yes(d.public_review),
+                d.notes.clone().unwrap_or_default(),
+                d.by_name.clone().unwrap_or_default(),
+                evidence.get(&c.id).map(|f| f.join("; ")).unwrap_or_default(),
+            ]
+        })
+        .collect();
+    let header = [
+        "Supplier",
+        "TRN",
+        "Performed on",
+        "Valid until",
+        "Level",
+        "Person",
+        "Incorporation",
+        "Identity document",
+        "Met",
+        "Place of business",
+        "Fits activity",
+        "Risk indicators",
+        "Explanation",
+        "Bank confirmation",
+        "Public review",
+        "Notes",
+        "By",
+        "Evidence files",
+    ];
+    let policy = policy_json(&st, &ctx, load_policy(&st, &ctx).await?).await?;
+    let name = |k: &str| policy["names"][k].as_str().unwrap_or("not named").to_string();
+    let notes = vec![
+        "Checks of suppliers before input tax is deducted (FTA Decision 13/2026, Articles 3 and 5).".to_string(),
+        format!(
+            "Policy (Art. 5(4)), adopted {}: implements {}; reviews {}; supervises {}. {}",
+            policy["adopted_on"].as_str().unwrap_or("-"),
+            name("implementer"),
+            name("reviewer"),
+            name("supervisor"),
+            policy["responsibilities"].as_str().unwrap_or("")
+        ),
+    ];
+    let key = crate::return_file::key(&st.db).await?;
+    let file = crate::return_file::table(
+        &key,
+        &q.format,
+        &format!("supplier-checks-{}", crate::filings::today()),
+        "Supplier checks",
+        notes,
+        header.iter().map(|h| h.to_string()).collect(),
+        rows,
+    )
+    .await?;
+    ctx.audit(&st.db, "supplier.checks_exported", json!({ "format": q.format, "checks": checks.len() })).await;
+    Ok(file)
+}
+
+async fn purchase_json(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Value> {
+    let day = v::parse_date(&e.data.date).unwrap_or_else(crate::filings::today);
+    let a = Assessor::load(st, ctx, day).await?;
+    let x = a.assess(e.id, &e.data);
+    let supplier = x.supplier_id.and_then(|id| a.profiles.iter().find(|p| p.id == id));
+    let mut out = json!(x);
+    out["supplier"] = json!(supplier.map(|p| json!({ "id": p.id, "name": p.data.name, "state": a.state(p, day) })));
+    out["supply_check"] = json!(e.data.supply_check);
+    out["at_risk"] = json!(x.at_risk());
+    Ok(out)
+}
+
+/// What a purchase needs (Art. 6), whether its supplier and the supply are checked, and its supply check.
+async fn purchase(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let e = crate::expenses::load_one(&st, &ctx, id).await?;
+    Ok(Json(purchase_json(&st, &ctx, &e).await?))
+}
+
+/// Records the checks of the supply (accountants and above). It never posts, so a purchase of a filed period takes it
+/// too; the previous answers stay in the purchase's history.
+async fn put_supply_check(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(mut c): Input<SupplyCheck>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    c.validate()?;
+    let e = crate::expenses::load_one(&st, &ctx, id).await?;
+    if e.data.reversal.is_some() {
+        return Err(crate::ledger::already_reversed("purchase"));
+    }
+    (c.by, c.by_name, c.at) =
+        (Some(ctx.auth.user_id), Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    if !crate::expenses::amend(&st, &ctx, id, e.updated_at, |d| d.supply_check = Some(c)).await? {
+        return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
+    }
+    ctx.audit(&st.db, "expense.supply_checked", json!({ "expense_id": id })).await;
+    Ok(Json(purchase_json(&st, &ctx, &crate::expenses::load_one(&st, &ctx, id).await?).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+
+    fn aed(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn exceptions_and_thresholds_at_their_boundaries() {
+        let zero = Decimal::ZERO;
+        // Art. 6(1): under AED 10,000 excluding VAT, with the supplier at AED 50,000.
+        assert_eq!(tier(aed("9999.99"), aed("50000"), aed("9999.99"), None), Level::None);
+        assert_eq!(tier(aed("10000.00"), aed("50000"), aed("10000"), None), Level::Standard);
+        // Art. 6(2): the supplier at exactly AED 100,000 keeps the exception, one fils more loses it.
+        assert_eq!(tier(aed("500"), aed("100000.00"), aed("500"), None), Level::None);
+        assert_eq!(tier(aed("500"), aed("100000.01"), aed("500"), None), Level::Standard);
+        assert_eq!(tier(aed("500"), zero, aed("100000.01"), None), Level::Standard, "the next 12 months");
+        assert_eq!(tier(aed("500"), zero, aed("500"), Some(aed("100000.01"))), Level::Standard, "as expected");
+        // Art. 3(4): above AED 375,000.
+        assert_eq!(tier(aed("500"), aed("375000.00"), aed("500"), None), Level::Standard);
+        assert_eq!(tier(aed("500"), aed("375000.01"), aed("500"), None), Level::Enhanced);
+        assert_eq!(tier(aed("400000"), zero, aed("400000"), None), Level::Enhanced, "one large supply");
+    }
+
+    #[test]
+    fn a_check_lasts_twelve_months() {
+        assert_eq!(valid_until(d("2026-10-01")), d("2027-09-30"));
+        assert_eq!(valid_until(d("2028-02-29")), d("2029-02-28"));
+        assert_eq!(valid_until(d("2026-12-31")), d("2027-12-30"));
+        assert_eq!((year_before(d("2026-10-05")), year_after(d("2026-10-05"))), (d("2025-10-05"), d("2027-10-05")));
+        assert_eq!(year_before(d("2028-02-29")), d("2027-02-28"));
+    }
+
+    #[test]
+    fn a_check_is_complete_with_what_its_person_needs() {
+        let mut c = CheckData {
+            performed_on: "2026-10-01".into(),
+            person: "legal".into(),
+            incorporation: true,
+            identity_document: true,
+            premises: Some("visit".into()),
+            premises_fit: true,
+            ..Default::default()
+        };
+        assert_eq!(c.level(), Level::Standard);
+        c.risk_staff = true;
+        assert_eq!(c.level(), Level::None, "an indicator without its explanation");
+        c.risk_explanation = Some("New management after a merger".into());
+        (c.bank_confirmation, c.public_review) = (true, true);
+        assert_eq!(c.level(), Level::Enhanced);
+        c.person = "natural".into();
+        assert_eq!(c.level(), Level::None, "an individual must be met");
+        c.met = true;
+        assert_eq!(c.level(), Level::Enhanced);
+        let s = SupplyCheck {
+            commercial_reason: Some("Regular stationery supplier".into()),
+            market_price: true,
+            licensed_activity: true,
+            ..Default::default()
+        };
+        assert!(s.complete(Facts::default()));
+        assert!(!s.complete(Facts { cash: true, foreign_account: false }), "cash needs its reason");
+        assert!(!s.complete(Facts { cash: false, foreign_account: true }), "an account abroad needs its explanation");
+        assert!(!SupplyCheck { goods_origin: Some(false), ..s.clone() }.complete(Facts::default()));
+    }
+}

@@ -621,6 +621,9 @@ export type ExpenseInput = {
 	due_date?: string | null;
 	/** Request only: a bill to pay later, due on the supplier's terms when no due date is given. */
 	pay_later?: boolean;
+	/** The supplier's office it was dealt with (its label; empty: the registered address); the server copies the
+	 * address from the supplier's profile. */
+	supplier_office?: { label: string; address?: Address } | null;
 };
 export type Expense = ExpenseInput & {
 	payments?: BillPayment[];
@@ -781,6 +784,8 @@ export type Filing = {
 	ai_review?: { provider: string; model: string; at: string; findings: AiFinding[] };
 	approved?: { by: string; at: string };
 	changed_since_approval: boolean;
+	/** VAT, live: input tax of purchases not verified as FTA Decision 13/2026 asks (check `input_tax_supplier_unverified`). */
+	unverified_input_tax?: string | null;
 	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: 'manual' | 'integrator'; message?: string };
 	vat?: {
 		emirate: string;

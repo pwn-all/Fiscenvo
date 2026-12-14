@@ -2614,6 +2614,8 @@ async fn insert_rule(st: &AppState, ctx: &CompanyCtx, mut r: RuleData) -> AppRes
     validate_rule(&mut r, &accounts, &ledger::settings(st, ctx).await?.accounts)?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
+    // A rule books lines on its own: what it was, and who made or deleted it, stays in its history (B046).
+    crate::revisions::track(&mut tx, ctx, "bank_rules", id, &r).await?;
     sqlx::query("INSERT INTO bank_rules (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(ctx.id)
@@ -2646,14 +2648,17 @@ async fn delete_rule(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, &ctx, "bank_rules", id, &Value::Null).await?;
     let n = sqlx::query("DELETE FROM bank_rules WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if n.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    tx.commit().await?;
     ctx.audit(&st.db, "bank.rule_deleted", json!({ "rule_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
