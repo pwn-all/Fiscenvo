@@ -1,0 +1,292 @@
+<script lang="ts">
+	// One voluntary disclosure (docs/TAX-FILING.md "Voluntary disclosures"): `new` prepares one for the filed return named
+	// by `?kind=&start=`; a draft is edited, an owner or admin approves it and records its submission on EmaraTax.
+	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money, today } from '#lib/format.ts';
+	import type { Account } from '#lib/ledger.ts';
+	import type { Disclosure, DisclosureRow } from '#lib/types.ts';
+	import Field from '#lib/components/Field.svelte';
+	import Modal from '#lib/components/Modal.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+
+	const cid = $derived(page.params.cid!);
+	const id = $derived(page.params.id!);
+	const isNew = $derived(id === 'new');
+	let kind = $state(page.url.searchParams.get('kind') ?? 'vat');
+	let start = $state(page.url.searchParams.get('start') ?? '');
+	let d = $state<Disclosure | null>(null);
+	let error = $state('');
+	let errors = $state<Record<string, string>>({});
+	let busy = $state('');
+	let accounts = $state<Account[]>([]);
+	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: today(), audit_notified: false, notes: '', book_to: '7900' });
+	let submitOpen = $state(false);
+	let sub = $state({ reference: '', submitted_on: today() });
+
+	const BOXES: Record<string, string[]> = {
+		vat: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '9', '10'],
+		excise: ['1', '2', '3', '4', '5', '7'],
+		ct: ['taxable_income']
+	};
+	const editable = $derived(canWrite() && (isNew || (d?.status ?? 'draft') !== 'submitted'));
+
+	$effect(() => {
+		const [c, i] = [cid, id];
+		untrack(async () => {
+			error = '';
+			try {
+				accounts = await get<Account[]>(`/api/companies/${c}/ledger/accounts`).catch(() => []);
+				if (i === 'new') {
+					form.book_to = kind === 'ct' ? '8000' : '7900';
+					form.rows = [{ box: BOXES[kind][0], amount: '', vat: '', note: '' }];
+					return;
+				}
+				d = await get<Disclosure>(`/api/companies/${c}/disclosures/${i}`);
+				kind = d.kind;
+				start = d.period_start;
+				form = { rows: d.rows.map((r) => ({ ...r })), reason: d.reason, aware_on: d.aware_on, audit_notified: d.audit_notified, notes: d.notes ?? '', book_to: d.book_to ?? '' };
+			} catch (e) {
+				error = errorText(e);
+			}
+		});
+	});
+
+	const bookOptions = $derived([
+		{ value: '', label: t('vd.book_none') },
+		...accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
+	]);
+	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
+	const body = () => ({
+		rows: form.rows.map((r) => ({ ...r, amount: r.amount.trim() || '0', vat: kind === 'ct' ? '0' : r.vat.trim() || '0', note: r.note.trim() })),
+		reason: form.reason,
+		aware_on: form.aware_on,
+		audit_notified: form.audit_notified,
+		notes: form.notes.trim() || undefined,
+		book_to: form.book_to || undefined
+	});
+
+	async function save() {
+		busy = 'save';
+		errors = {};
+		try {
+			if (isNew) {
+				const made = await post<Disclosure>(`/api/companies/${cid}/filings/${kind}/${start}/disclosures`, body());
+				toast(t('vd.saved'));
+				await goto(`/c/${cid}/tax/disclosures/${made.id}`, { replaceState: true });
+			} else {
+				d = await put<Disclosure>(`/api/companies/${cid}/disclosures/${id}`, body());
+				toast(t('vd.saved'));
+			}
+		} catch (e) {
+			errors = fieldErrors(e);
+			if (!Object.keys(errors).length) toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function act(what: 'approve' | 'submit') {
+		busy = what;
+		errors = {};
+		try {
+			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, what === 'submit' ? sub : undefined);
+			submitOpen = false;
+		} catch (e) {
+			errors = fieldErrors(e);
+			if (!Object.keys(errors).length) toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function remove() {
+		if (!(await ask({ title: t('vd.delete_q'), danger: true }))) return;
+		try {
+			await del(`/api/companies/${cid}/disclosures/${id}`);
+			await goto(`/c/${cid}/tax?tab=disclosures`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function download(format: string) {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/disclosures/${id}/export?format=${format}`), `VD-${kind}-${start}.${format}`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	type BoxRow = { box: string; amount?: string | null; vat?: string | null; value?: string | null; tax?: string | null };
+	const boxesOf = (f: Record<string, unknown> | undefined) => ((f?.boxes as BoxRow[] | undefined) ?? []);
+	const amount = (b: BoxRow | undefined) => (b ? (b.amount ?? b.value ?? null) : null);
+	const tax = (b: BoxRow | undefined) => (b ? (b.vat ?? b.tax ?? null) : null);
+	const changed = (k: string) => form.rows.some((r) => r.box === k);
+</script>
+
+<svelte:head><title>{t('vd.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page narrow">
+	<div class="page-head">
+		<div class="stack tight">
+			<a class="small" href="/c/{cid}/tax?tab=disclosures">← {t('vd.title')}</a>
+			<h1>{isNew ? t('vd.new_title') : t('fa.disclosure')}</h1>
+			{#if start}<p class="muted small">{t('vd.of', { kind: kindLabel(kind), from: date(start), to: date(d?.period_end ?? start) })}</p>{/if}
+		</div>
+		{#if d}<span class="badge {d.status === 'submitted' ? 'ok' : d.status === 'approved' ? 'info' : ''}">{tc('vd.st', d.status)}</span>{/if}
+	</div>
+
+	{#if error}
+		<div class="alert danger" role="alert">{error}</div>
+	{:else}
+		<div class="stack loose">
+			{#if d}
+				<section class="card stack">
+					<div class="alert {d.route === 'required' ? 'warn' : 'info'}" role="status">{t(`vd.route.${d.route}`)}</div>
+					<dl class="facts">
+						<dt>{t('vd.difference')}</dt>
+						<dd class="num">{money(d.difference)}</dd>
+						{#if d.status === 'submitted'}
+							<dt>{t('vd.submitted_on')}</dt>
+							<dd>{date(d.submitted_on ?? '')} · <span dir="ltr">{d.reference}</span></dd>
+							<dt>{t('vd.payment_due')}</dt>
+							<dd>{date(d.payment_due ?? '')} · {d.paid ? t('vd.paid') : t('vd.unpaid', { amount: money(d.outstanding ?? d.difference) })}</dd>
+						{:else}
+							<dt>{t('vd.deadline')}</dt>
+							<dd>{date(d.deadline)}</dd>
+						{/if}
+						<dt>{t('vd.penalty')}</dt>
+						<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
+					</dl>
+				</section>
+
+				<section class="card flush">
+					<div class="table-wrap">
+						<table class="table">
+							<thead>
+								<tr>
+									<th>{t('vd.box')}</th>
+									<th class="num">{t('vd.before')}</th>
+									<th class="num">{t('vd.after')}</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#if kind === 'ct'}
+									{#each ['taxable_income', 'tax_due', 'payable'] as k (k)}
+										<tr class:hl={k !== 'tax_due'}>
+											<td>{k === 'taxable_income' ? t('ct.taxable_income') : k === 'tax_due' ? t('ct.tax_due') : t('ct.payable')}</td>
+											<td class="num nowrap">{money(String(d.before[k] ?? '0'))}</td>
+											<td class="num nowrap">{money(String(d.after[k] ?? '0'))}</td>
+										</tr>
+									{/each}
+								{:else}
+									{#each boxesOf(d.before) as b, i (b.box)}
+										{@const a = boxesOf(d.after)[i]}
+										<tr class:hl={changed(b.box)}>
+											<td>{b.box}</td>
+											<td class="num nowrap">{#if amount(b) !== null}<span class="cell-line">{money(amount(b) ?? '0')}</span>{/if}{#if tax(b) !== null}<span class="cell-line small muted">{money(tax(b) ?? '0')}</span>{/if}</td>
+											<td class="num nowrap">{#if amount(a) !== null}<span class="cell-line">{money(amount(a) ?? '0')}</span>{/if}{#if tax(a) !== null}<span class="cell-line small muted">{money(tax(a) ?? '0')}</span>{/if}</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			{/if}
+
+			<section class="card stack">
+				<div class="stack tight">
+					<h2>{t('vd.rows')}</h2>
+					<p class="small muted">{t('vd.rows_hint')}</p>
+				</div>
+				{#each form.rows as r, i (i)}
+					<div class="grid c3 row-item">
+						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: b === 'taxable_income' ? t('ct.taxable_income') : b }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
+						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
+						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
+						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>
+						{#if editable && form.rows.length > 1}
+							<div class="row end span3"><button type="button" class="btn ghost sm" onclick={() => (form.rows = form.rows.filter((_, k) => k !== i))}>{t('vc.remove')}</button></div>
+						{/if}
+					</div>
+				{/each}
+				{#if errors.rows}<span class="err">{tc('v', errors.rows)}</span>{/if}
+				{#if editable}<div><button type="button" class="btn" onclick={() => (form.rows = [...form.rows, { box: BOXES[kind][0], amount: '', vat: '', note: '' }])}>{t('vd.add_row')}</button></div>{/if}
+			</section>
+
+			<section class="card stack">
+				<Field id="vd-reason" label={t('vd.reason')} type="textarea" rows={3} bind:value={form.reason} maxlength={2000} readonly={!editable} error={errors.reason} />
+				<div class="grid c2">
+					<Field id="vd-aware" label={t('vd.aware_on')} type="date" bind:value={form.aware_on} readonly={!editable} error={errors.aware_on} />
+					<Field id="vd-book" label={t('vd.book_to')} bind:value={form.book_to} options={bookOptions} disabled={!editable} hint={t('vd.book_hint')} error={errors.book_to} />
+				</div>
+				<label class="check"><input type="checkbox" bind:checked={form.audit_notified} disabled={!editable} /><span>{t('vd.audit')}</span></label>
+				<p class="small muted">{t('vd.audit_hint')}</p>
+				<Field id="vd-notes" label={t('vd.notes')} type="textarea" rows={2} bind:value={form.notes} optional maxlength={4000} readonly={!editable} error={errors.notes} />
+			</section>
+
+			<div class="row end wrap">
+				{#if d}
+					{#each ['csv', 'xlsx', 'pdf', 'json'] as f (f)}<button class="btn ghost" onclick={() => download(f)}><Icon name="download" size={16} />{f.toUpperCase()}</button>{/each}
+				{/if}
+				{#if editable}
+					{#if d && d.status !== 'submitted'}<button class="btn ghost" onclick={remove}>{t('vd.delete')}</button>{/if}
+					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={save} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
+				{/if}
+				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
+				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => (submitOpen = true)}>{t('vd.submit')}</button>{/if}
+			</div>
+		</div>
+	{/if}
+</div>
+
+<Modal bind:open={submitOpen} title={t('vd.submit_title')}>
+	<div class="stack">
+		<Field id="vd-ref" label={t('vd.reference')} bind:value={sub.reference} maxlength={60} error={errors.reference} />
+		<Field id="vd-on" label={t('vd.submitted_on')} type="date" bind:value={sub.submitted_on} error={errors.submitted_on} />
+		<div class="row end">
+			<button class="btn" onclick={() => (submitOpen = false)}>{t('common.cancel')}</button>
+			<button class="btn primary" onclick={() => act('submit')} disabled={!!busy}>{busy === 'submit' ? t('common.loading') : t('vd.submit')}</button>
+		</div>
+	</div>
+</Modal>
+
+<style>
+	.cell-line {
+		display: block;
+	}
+	.nowrap {
+		white-space: nowrap;
+	}
+	.facts {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		gap: 6px var(--s2);
+		margin: 0;
+	}
+	.facts dd {
+		margin: 0;
+		text-align: end;
+	}
+	.row-item {
+		padding-block-end: var(--s2);
+		border-block-end: 1px solid var(--border);
+	}
+	.span3 {
+		grid-column: 1 / -1;
+	}
+	tr.hl td {
+		background: var(--warn-soft);
+	}
+	.wrap {
+		flex-wrap: wrap;
+		gap: var(--s1);
+	}
+</style>

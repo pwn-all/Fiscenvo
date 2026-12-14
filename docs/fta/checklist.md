@@ -278,7 +278,9 @@ simultaneous data editing)?"**
   with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
   box 7 figure has no row in the file. The VAT return refuses approval while corrections of an earlier return
   need a voluntary disclosure (more than AED 10,000 of payable tax, or no tax difference under FTA Decision
-  8/2024), and flags income booked by a manual journal that no box reads.
+  8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
+  from the filed return, with its deadline, penalty and sealed exports, and its rows reach the FAF on the day it was
+  submitted ([TAX-FILING.md → Voluntary disclosures](../TAX-FILING.md#voluntary-disclosures)).
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
   Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`,
   `verify_excise`), tests `backend/tests/fta_faf.rs`, `backend/tests/excise.rs`.
@@ -315,7 +317,10 @@ made through adjusting the journal entries?"**
   linked corrected copy), journals by a reversal and a new journal, anything in a filed period by an entry
   dated in an open one. Edits and deletions of posted purchases are refused (`409 adjusting_entries_only`);
   notes, tags, files and payments stay editable. With the setting off, expenses of a period not yet filed
-  are edited in place and each edit keeps who, when and the previous and new values ([Gap 8](#gaps)).
+  are edited in place and each edit keeps who, when and the previous and new values ([Gap 8](#gaps)). A company
+  created as VAT-registered in the web app starts with the setting on; Tax → Archive → *Certification readiness*
+  shows a configuration with it off as not conforming. A purchase matched to a bank line is reversed and entered
+  again in one step, its bank match moving to the corrected copy (`rematch`).
 - **Where:** [LEDGER.md → Amendments](../LEDGER.md#amendments); manual
   [§9.3](../manual/en.md#93-how-corrections-keep-the-history); Accounting → Journal (Screen 16);
   Evidence `amendments/journals.json`; tests `backend/tests/amendments.rs`
@@ -476,8 +481,9 @@ the numbers used elsewhere stay valid.
 6. *Closed 12 December 2026:* fixed assets and payroll under the period lock (2.22).
 7. *Closed 12 December 2026:* closing the books up to a date (2.22).
 8. *Closed 12 December 2026:* corrections by adjusting entries only (2.23), with the company setting on
-   (**Reverse and re-enter** for purchases, fixed assets and journals). Left: with the setting off, unfiled
-   expenses are edited in place with history; bank-matched, claim, landed-cost and opening-balance purchases
+   (**Reverse and re-enter** for purchases, fixed assets and journals; on from the start for a VAT-registered
+   company created in the web app; bank-matched purchases keep their match through the reversal). Left: with the
+   setting off, unfiled expenses are edited in place with history; claim, landed-cost and opening-balance purchases
    are refused a reversal and are corrected through their own path ([LEDGER.md](../LEDGER.md#corrections-by-adjusting-entries)).
 9. **Access per function (2.12). Closed:** an owner or admin can set each member's access per
    functional area (full, view only or no access) below their role. Functions can be removed for one

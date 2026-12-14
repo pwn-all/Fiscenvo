@@ -110,7 +110,9 @@
 		try {
 			created = await post<{ company: Company; recovery_key: string }>('/api/companies', {
 				profile: normalizeProfile(profile),
-				logo: logo ?? undefined
+				logo: logo ?? undefined,
+				// A registrant starts with corrections by adjusting entries only (FTA checklist 2.23); Services can turn it off.
+				adjusting_entries_only: profile.vat_registered
 			});
 			sessionStorage.removeItem(DRAFT);
 		} catch (e) {
@@ -151,6 +153,7 @@
 			step: 2,
 			rows: [
 				[t('f.vat_registered'), profile.vat_registered ? t('common.yes') : t('common.no')],
+				[t('onb.corrections.title'), profile.vat_registered ? t('common.yes') : t('common.no')],
 				[t('f.trn'), profile.trn],
 				[t('f.tin'), profile.tin],
 				[t('f.ct_trn'), profile.ct_trn],

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -115,7 +115,17 @@
 	}
 	async function correct(body: unknown): Promise<Expense> {
 		const e = editing!;
-		const r = await post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at, replacement: body });
+		const send = (rematch: boolean) =>
+			post<Reversed>(`/api/companies/${cid}/expenses/${e.id}/reverse`, { updated_at: e.updated_at, replacement: body, rematch: rematch || undefined });
+		let r: Reversed;
+		try {
+			r = await send(false);
+		} catch (err) {
+			// A bank line paid it: the match can move to the corrected copy in the same step (B100).
+			if (!(err instanceof ApiError && err.error === 'reconciled')) throw err;
+			if (!(await ask({ title: t('exp.rematch'), body: t('exp.rematch_hint'), confirm: t('exp.reenter') }))) throw err;
+			r = await send(true);
+		}
 		replaced(r);
 		return r.replacement!;
 	}

@@ -145,7 +145,8 @@
 				ct_first_period_start: tax.ct_first_period_start || null,
 				ct_first_period_end: tax.ct_first_period_end || null,
 				tourist_refund_scheme: !!tax.tourist_refund_scheme,
-				rc_declarations: tax.rc_declarations ?? 'refuse'
+				rc_declarations: tax.rc_declarations ?? 'refuse',
+				defer_unverified_vat: !!tax.defer_unverified_vat
 			});
 			toast(t('ts.saved'));
 		} catch (err) {
@@ -340,6 +341,10 @@
 							<label class="check">
 								<input type="checkbox" bind:checked={tax.tourist_refund_scheme} aria-describedby="ts-tourist-hint" />
 								<span class="stack tight">{t('ts.tourist_refunds')}<span class="hint" id="ts-tourist-hint">{t('ts.tourist_refunds_hint')}</span></span>
+							</label>
+							<label class="check">
+								<input type="checkbox" bind:checked={tax.defer_unverified_vat} aria-describedby="ts-defer-hint" />
+								<span class="stack tight">{t('def.setting')}<span class="hint" id="ts-defer-hint">{t('def.setting_hint')}</span></span>
 							</label>
 							<Field
 								id="ts-rc"

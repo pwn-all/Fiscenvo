@@ -121,6 +121,9 @@ pub mod acct {
     pub const FX_UNREALISED: &str = "7310";
     /// Differences between counted and expected cash when a register session closes (docs/POS.md).
     pub const CASH_OVER_SHORT: &str = "7350";
+    /// Penalties the FTA charges (a role, `ROLE_ACCOUNTS`): voluntary disclosures book theirs here, and Corporate Tax adds
+    /// what is booked here back as fines (CT Law Art. 33(4); `tax_summary`).
+    pub const TAX_PENALTIES: &str = "7370";
     pub const OTHER_EXPENSES: &str = "7900";
     pub const CORPORATE_TAX: &str = "8000";
 }
@@ -211,6 +214,7 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::BAD_DEBTS, "Bad debts", AccountType::Expense),
     (acct::INTEREST_EXPENSE, "Interest expense", AccountType::Expense),
     (acct::FX_UNREALISED, "Unrealised exchange differences", AccountType::Expense),
+    (acct::TAX_PENALTIES, "Tax penalties", AccountType::Expense),
 ];
 
 /// The company's code of the role account reserved at `code` (`ROLE_ACCOUNTS`): `code` itself unless an account of
@@ -1157,6 +1161,7 @@ pub fn expense_postings(e: &StoredExpense, basis: Basis) -> Vec<Posting> {
             imported: e.imported,
             created_at: e.created_at,
             updated_at: e.updated_at,
+            deferral: None,
         };
         return expense_postings(&purchase, basis).into_iter().map(flipped).collect();
     }
@@ -1322,6 +1327,8 @@ pub fn input_vat_postings(e: &StoredExpense, suspended: &str) -> Vec<Posting> {
                 "unpaid" => "Input VAT taken back: unpaid six months after the due date",
                 "bad_debt" => "Input VAT taken back: the supplier wrote the bill off",
                 "paid" => "Input VAT recovered again: bill paid",
+                "deferred" => "Input VAT deferred until the supplier and the supply are verified",
+                "released" => "Input VAT released: supplier and supply verified",
                 _ => "Input VAT and the cash payment limit",
             };
             let lines = vec![
@@ -1963,7 +1970,16 @@ pub struct Sources {
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
     let custom = settings(st, ctx).await?.accounts;
-    let booked = |list: Vec<StoredExpense>| list.into_iter().map(|e| with_role_accounts(e, &custom)).collect();
+    // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`).
+    let windows = Box::pin(crate::filings::deferrals(st, ctx)).await?;
+    let booked = |list: Vec<StoredExpense>| {
+        list.into_iter()
+            .map(|mut e| {
+                e.deferral = windows.get(&e.id).copied();
+                with_role_accounts(e, &custom)
+            })
+            .collect()
+    };
     let runs = crate::fx::runs(st, ctx).await?;
     // A revaluation run reads the bank accounts' lines; without runs they are not loaded.
     let fx_accounts = if runs.is_empty() { Vec::new() } else { crate::bank::fx_accounts(st, ctx).await? };
@@ -2359,6 +2375,12 @@ fn tax_summary(
 ) -> TaxSummary {
     let mut out = TaxSummary::default();
     for p in postings.iter().filter(|p| p.date >= from && p.date <= to) {
+        // Tax penalties a disclosure or a journal books are fines whatever their source (a purchase keeps its own tag).
+        if matches!(p.source, "disclosure" | "journal") {
+            for l in p.lines.iter().filter(|l| chart.get(&l.account).role == Some(acct::TAX_PENALTIES)) {
+                *out.by_deductibility.entry("fine_penalty".into()).or_default() += l.debit - l.credit;
+            }
+        }
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else { continue };
         let mut by_tag: Vec<(&str, Decimal)> = Vec::new();
         for l in p.lines.iter().filter(|l| chart.get(&l.account).kind == AccountType::Expense) {
@@ -2776,7 +2798,7 @@ struct SettingsIn {
 /// changed or deleted, as in a filed VAT period (FTA checklist 2.22). Moving the date back reopens closed
 /// periods: the owner only, with a reason kept, sealed, in the accounting settings' history. Returns the audit entry
 /// to write once committed, `None` when the date stays.
-async fn close_books(
+pub(crate) async fn close_books(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     until: Option<Date>,
@@ -2878,6 +2900,14 @@ async fn put_settings(
         ctx.audit(&st.db, "ledger.settings_updated", json!({ "basis": basis })).await;
     }
     if let Some((action, details)) = closed {
+        // The days just closed: their audit files and the audit trail, kept in Files (docs/FILES.md "Tax archive").
+        let until = details["until"].as_str().and_then(v::parse_date);
+        if let (Some(until), "ledger.books_closed") = (until, action) {
+            let before = details["from"].as_str().and_then(v::parse_date);
+            let fresh = ctx.refreshed(&st.db).await?;
+            crate::return_file::archive_books_or_log(&st, &fresh, crate::closing::closed_from(before, until), until)
+                .await;
+        }
         ctx.audit(&st.db, action, details).await;
     }
     get_settings(State(st), ctx).await
@@ -3816,6 +3846,7 @@ mod tests {
             imported: None,
             created_at: time::OffsetDateTime::now_utc(),
             updated_at: time::OffsetDateTime::now_utc(),
+            deferral: None,
         }
     }
 

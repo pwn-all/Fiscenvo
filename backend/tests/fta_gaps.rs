@@ -1632,8 +1632,9 @@ fn refs_of(ret: &Value, code: &str) -> Option<(String, Vec<String>)> {
 #[tokio::test]
 async fn evidence_of_input_tax() {
     let Some((_, mut b, base, run)) = setup(true).await else { return };
-    // AED 50 million of revenue in the last 12 months: the company is on the system from 1 January 2027.
-    sell(&mut b, &base, "2026-06-01", None, "50000000").await;
+    // AED 50 million of revenue in the Accounting Period that decides the phase (2025, ended before 30 October 2026):
+    // the company is on the system from 1 January 2027.
+    sell(&mut b, &base, "2025-06-01", None, "50000000").await;
     let typed = async |b: &mut Browser, date: &str, trn: &str, n: &str| {
         id(&b
             .ok("POST", &format!("{base}/expenses"), Some(expense(date, "Gulf Paper Trading", Some(trn), Some(n))))
@@ -1709,4 +1710,787 @@ async fn evidence_of_input_tax() {
     b.ok("PUT", &format!("{base}/expenses/{rc_2026}/attachment"), Some(pdf)).await;
     let (_, refs) = refs_of(&quarter(&mut b, "2026-01-01").await, "expense_reverse_charge_undocumented").unwrap();
     assert_eq!(refs, vec![no_permit]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 10, track q: the FTA account, voluntary disclosures, corrections of Corporate Tax and Excise, registration
+// thresholds, deferred input VAT, the tax archive, the period-close checklist.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Debit minus credit of `code` in the accrual trial balance at `as_of`.
+async fn balance(b: &mut Browser, base: &str, as_of: &str, code: &str) -> String {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis=accrual"), None).await;
+    let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+    let n = |v: &Value| v.as_str().unwrap_or("0").parse::<rust_decimal::Decimal>().unwrap();
+    row.map_or("0.00".into(), |r| format!("{:.2}", n(&r["debit"]) - n(&r["credit"])))
+}
+
+/// A member of the company in `role`.
+async fn member(app: &Router, owner: &mut Browser, base: &str, role: &str, run: &str) -> Browser {
+    let email = format!("{role}-{run}@falcon.ae");
+    let inv = owner.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": role }))).await;
+    let mut m = Browser::new(app);
+    m.register(role, &email, PW).await;
+    m.ok("POST", "/api/invitations/accept", Some(json!({ "token": inv["token"] }))).await;
+    m
+}
+
+/// B094: what each filed return owes the FTA, payments in parts (one through a bank line), the credit of a return in
+/// the company's favour with its five-year clock, the FTA's offsets, a refund requested, decided and paid, and the
+/// reminder of a filed but unpaid return.
+#[tokio::test]
+async fn the_fta_account_follows_payments_credits_and_refunds() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    let acc = format!("{base}/tax-account");
+    let entries = format!("{acc}/entries");
+    // Q1 2026: 8,000 of input tax and no sales, a credit to 31 March 2031.
+    let mut steel = expense("2026-02-10", "Steel Works", Some("100234567800003"), Some("SW-1"));
+    (steel["net_amount"], steel["vat_amount"]) = (json!("160000"), json!("8000"));
+    b.ok("POST", &format!("{base}/expenses"), Some(steel)).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let a = b.ok("GET", &acc, None).await;
+    let lot = &a["lots"][0];
+    assert_eq!(
+        (lot["amount"].as_str(), lot["expires_on"].as_str(), lot["state"].as_str(), a["available"]["vat"].as_str()),
+        (Some("8000.00"), Some("2031-03-31"), Some("available"), Some("8000.00")),
+        "{a}"
+    );
+    // Q2: 3,000 payable, offset by the FTA from the credit; 5,000 left on the same clock.
+    sell(&mut b, &base, "2026-05-10", None, "60000").await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let a = b.ok("GET", &acc, None).await;
+    let q2 = a["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-04-01").unwrap().clone();
+    assert_eq!(
+        (q2["offset"].as_str(), q2["outstanding"].as_str(), q2["state"].as_str()),
+        (Some("3000.00"), Some("0.00"), Some("paid"))
+    );
+    assert_eq!(
+        (a["lots"][0]["remaining"].as_str(), a["lots"][0]["expires_on"].as_str()),
+        (Some("5000.00"), Some("2031-03-31"))
+    );
+
+    // A refund of 2,000: requested, decided, paid; more than the credit is refused.
+    let entry = |e: &str, amount: &str, on: &str| json!({ "entry": e, "kind": "vat", "amount": amount, "on_date": on });
+    let mut too_much = entry("refund_requested", "5000.01", "2026-08-01");
+    too_much["reference"] = json!("VAT311-1");
+    assert_eq!(
+        refused(b.call("POST", &entries, Some(too_much)).await, "amount"),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("above_available_credit".into()))
+    );
+    let a = b.ok("POST", &entries, Some(entry("refund_requested", "2000", "2026-08-01"))).await;
+    let refund = a["refunds"][0]["id"].clone();
+    let answer = |e: &str, amount: &str, on: &str| {
+        let mut x = entry(e, amount, on);
+        x["refund_id"] = refund.clone();
+        x
+    };
+    assert_eq!(
+        refused(b.call("POST", &entries, Some(answer("refund_decided", "2000.01", "2026-09-01"))).await, "amount")
+            .1
+            .as_deref(),
+        Some("above_requested")
+    );
+    b.ok("POST", &entries, Some(answer("refund_decided", "2000", "2026-09-01"))).await;
+    let a = b.ok("POST", &entries, Some(answer("refund_paid", "2000", "2026-09-10"))).await;
+    assert_eq!(
+        (a["refunds"][0]["status"].as_str(), a["lots"][0]["remaining"].as_str()),
+        (Some("paid"), Some("3000.00"))
+    );
+
+    // Q3: 10,000 payable, 3,000 of credit left: 7,000 outstanding after the due date (28 October).
+    sell(&mut b, &base, "2026-08-15", None, "200000").await;
+    file_vat(&mut b, &base, "2026-07-01", "2026-10-20").await;
+    let q3 = |a: &Value| {
+        a["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-07-01").unwrap().clone()
+    };
+    let o = q3(&b.ok("GET", &acc, None).await);
+    assert_eq!(
+        (o["offset"].as_str(), o["outstanding"].as_str(), o["state"].as_str()),
+        (Some("3000.00"), Some("7000.00"), Some("overdue"))
+    );
+    assert!(o["penalty_estimate"].as_str().is_some(), "14% a year from 29 October 2026: {o}");
+    // Filed but unpaid: still overdue on the tax calendar, with a notice.
+    let overview = b.ok("GET", &format!("{base}/filings"), None).await;
+    let row = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
+    assert_eq!(
+        (row["status"].as_str(), row["state"].as_str(), row["outstanding"].as_str()),
+        (Some("filed"), Some("overdue"), Some("7000.00"))
+    );
+    assert!(overview["notices"].as_array().unwrap().iter().any(|n| n["code"] == "tax_unpaid"), "{overview}");
+
+    // One reminder by email, once.
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = test_config(url.clone());
+    cfg.smtp_url = Some(smtp);
+    let mailing = AppState::new(sqlx::PgPool::connect(&url).await.unwrap(), cfg);
+    fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
+    let to = format!("owner-{run}@falcon.ae");
+    let mail = mail_to(&inbox, &to).await;
+    assert!(mail.contains("AED 7000.00 of the VAT return for the period ending 2026-09-30"), "{mail}");
+    let before = inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).count();
+    fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).count(), before, "sent once");
+
+    // Paid in two parts: 4,000 recorded, 3,000 by a bank line categorised to 2100 with the return it pays.
+    let mut part = entry("payment", "4000", "2026-10-25");
+    part["period_start"] = json!("2026-07-01");
+    b.ok("POST", &entries, Some(part)).await;
+    let account = b
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               02/11/2026;FTA VAT PAYMENT;VAT3;3000.00;;7000.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({ "content": csv, "filename": "s" })),
+    )
+    .await;
+    let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "VAT3").unwrap());
+    let categorise = format!("{base}/bank/transactions/{line}/categorise");
+    let unfiled = json!({ "account": "2100", "tax_period": "2026-10-01" });
+    assert_eq!(refused(b.call("POST", &categorise, Some(unfiled)).await, "tax_period").1.as_deref(), Some("not_filed"));
+    b.ok("POST", &categorise, Some(json!({ "account": "2100", "tax_period": "2026-07-01" }))).await;
+    let o = q3(&b.ok("GET", &acc, None).await);
+    assert_eq!(
+        (o["paid"].as_str(), o["outstanding"].as_str(), o["state"].as_str(), o["settled_on"].as_str()),
+        (Some("7000.00"), Some("0.00"), Some("paid"), Some("2026-11-02"))
+    );
+    let overview = b.ok("GET", &format!("{base}/filings"), None).await;
+    let row = overview["vat"].as_array().unwrap().iter().find(|p| p["period_start"] == "2026-07-01").unwrap().clone();
+    assert_eq!(row["state"], "done", "paid: reminders stop");
+    // The line's payment goes with its categorisation.
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/reset"), None).await;
+    assert_eq!(q3(&b.ok("GET", &acc, None).await)["outstanding"], "3000.00");
+
+    // Owners and admins record; filing's assessment stays; every entry is audited without amounts.
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    assert_eq!(
+        accountant.call("POST", &entries, Some(entry("offset", "1", "2026-11-01"))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(accountant.ok("GET", &acc, None).await["obligations"].is_array());
+    let a = b.ok("GET", &acc, None).await;
+    let assessed = a["entries"].as_array().unwrap().iter().find(|e| e["entry"] == "assessed").unwrap();
+    let (status, err) = code(b.call("DELETE", &format!("{entries}/{}", id(assessed)), None).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("assessed")));
+    let audit = b.ok("GET", &format!("{base}/audit?action=tax_account."), None).await;
+    let added: Vec<&Value> =
+        audit.as_array().unwrap().iter().filter(|x| x["action"] == "tax_account.entry_added").collect();
+    assert!(added.len() >= 4 && added.iter().all(|x| x["details"].get("amount").is_none()), "{audit}");
+    // A payment for a return not filed here is refused.
+    let mut stray = entry("payment", "10", "2026-11-01");
+    stray["period_start"] = json!("2026-10-01");
+    assert_eq!(refused(b.call("POST", &entries, Some(stray)).await, "period_start").1.as_deref(), Some("not_filed"));
+}
+
+/// B095: a voluntary disclosure of a filed VAT return, from its approved figures: the difference, the 20 Business
+/// Days, the penalty, approval and submission, its entries and its tax in the FTA account; the same box cannot be
+/// corrected again in a later return; the audit file lists it; a second disclosure starts from the first.
+#[tokio::test]
+async fn voluntary_disclosures_from_the_filed_return() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let list = format!("{base}/filings/vat/2026-01-01/disclosures");
+    let rows = json!([{ "box": "1b", "amount": "240000", "vat": "12000", "note": "Invoices left out" }]);
+    let body = json!({ "rows": rows, "reason": "Two invoices were left out of box 1b", "aware_on": "2026-08-03", "book_to": "7900" });
+    // A return that is not filed has nothing to disclose.
+    let (status, err) =
+        code(b.call("POST", &format!("{base}/filings/vat/2026-04-01/disclosures"), Some(body.clone())).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("not_filed")));
+    let bad = json!({ "rows": [{ "box": "14", "amount": "1", "vat": "1" }], "reason": "x", "aware_on": "2026-08-03" });
+    assert_eq!(refused(b.call("POST", &list, Some(bad)).await, "rows.0.box").1.as_deref(), Some("invalid"));
+    let vd = b.ok("POST", &list, Some(body)).await;
+    let vid = id(&vd);
+    let box_vat =
+        |f: &Value, k: &str| f["boxes"].as_array().unwrap().iter().find(|r| r["box"] == k).unwrap()["vat"].clone();
+    assert_eq!((box_vat(&vd["before"], "1b"), box_vat(&vd["after"], "1b")), (json!("50000.00"), json!("62000.00")));
+    assert_eq!(
+        (vd["difference"].as_str(), vd["route"].as_str(), vd["status"].as_str()),
+        (Some("12000.00"), Some("required"), Some("draft"))
+    );
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let h = fiscenvo::filings::holidays(&db, cid).await.unwrap();
+    let aware = time::Date::from_calendar_date(2026, time::Month::August, 3).unwrap();
+    assert_eq!(
+        vd["deadline"].as_str(),
+        Some(fiscenvo::filings::business_days_after(&h, aware, 20).to_string().as_str())
+    );
+
+    // Accountants prepare, owners and admins approve and submit.
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    assert_eq!(
+        accountant.call("POST", &format!("{base}/disclosures/{vid}/approve"), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let submit = json!({ "reference": "VD-0001", "submitted_on": "2026-08-20" });
+    let (status, err) = code(b.call("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit.clone())).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("conflict")), "approve first");
+    b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await;
+    let vd = b.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit)).await;
+    // Due 28 April 2026, disclosed 20 August: four months or part at 1%, 480.
+    assert_eq!(
+        (vd["status"].as_str(), vd["penalty"]["months"].as_u64(), vd["penalty"]["amount"].as_str()),
+        (Some("submitted"), Some(4), Some("480.00"))
+    );
+    let submitted = time::Date::from_calendar_date(2026, time::Month::August, 20).unwrap();
+    let pay_by = fiscenvo::filings::business_days_after(&h, submitted, 20).to_string();
+    assert_eq!(vd["payment_due"].as_str(), Some(pay_by.as_str()));
+    let (status, _) = code(
+        b.call(
+            "PUT",
+            &format!("{base}/disclosures/{vid}"),
+            Some(json!({ "rows": rows, "reason": "x", "aware_on": "2026-08-03" })),
+        )
+        .await,
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "submitted is final");
+    // The FTA account: 12,000 due 20 Business Days after the submission.
+    let a = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    let o = a["obligations"].as_array().unwrap().iter().find(|o| o["disclosure_id"] == json!(vid)).unwrap();
+    assert_eq!((o["assessed"].as_str(), o["due"].as_str()), (Some("12000.00"), Some(pay_by.as_str())));
+    // The books: the tax against the account named, the penalty on 7370 (added back for Corporate Tax).
+    assert_eq!(balance(&mut b, &base, "2026-08-31", "7370").await, "480.00");
+    assert_eq!(balance(&mut b, &base, "2026-08-31", "7900").await, "12000.00");
+    let ct = b.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(ct["ct"]["add_backs"]["fines"], "480.00", "{}", ct["ct"]["add_backs"]);
+    // Q3 may not correct box 1b of Q1 again; another box it may.
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    let again = json!([{ "period": "2026-01-01", "box": "1b", "amount": "100", "vat": "5", "note": "x" }]);
+    let got = refused(
+        b.call("PUT", &q3, Some(json!({ "adjustments": {}, "corrections": again }))).await,
+        "corrections.0.box",
+    );
+    assert_eq!(got.1.as_deref(), Some("already_disclosed"));
+    let other = json!([{ "period": "2026-01-01", "box": "1a", "amount": "100", "vat": "5", "note": "x" }]);
+    b.ok("PUT", &q3, Some(json!({ "adjustments": {}, "corrections": other }))).await;
+    // The audit file of the submission's dates lists the disclosure's row on its day.
+    let faf = b.ok("GET", &format!("{base}/faf?from=2026-08-01&to=2026-08-31"), None).await;
+    assert!(faf["content"].as_str().unwrap().contains("Voluntary disclosure VD-0001"), "{}", faf["summary"]);
+    // The export is sealed.
+    let file = download(&b, &format!("{base}/disclosures/{vid}/export?format=csv")).await;
+    let encoded = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(&file));
+    let checked = b.ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": encoded }))).await;
+    assert_eq!(checked["status"], "unchanged");
+    // A second disclosure of Q1 starts from the first one's figures.
+    let next = json!({ "rows": [{ "box": "1b", "amount": "2000", "vat": "100" }], "reason": "One more", "aware_on": "2026-09-01" });
+    let vd2 = b.ok("POST", &list, Some(next)).await;
+    assert_eq!((box_vat(&vd2["before"], "1b"), vd2["route"].as_str()), (json!("62000.00"), Some("next_return")));
+    let notices = b.ok("GET", &format!("{base}/filings"), None).await["notices"].clone();
+    assert!(notices.as_array().unwrap().iter().any(|n| n["code"] == "disclosure_due"), "{notices}");
+    // Another company of the same owner reaches none of them (cross-company ids).
+    let profile = json!({ "legal_name": "Other Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "9",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let other = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let theirs = format!("/api/companies/{other}");
+    let entry = id(&b.ok("GET", &format!("{base}/tax-account"), None).await["entries"][0]);
+    for (method, path, body) in [
+        ("GET", format!("{theirs}/disclosures/{vid}"), None),
+        (
+            "PUT",
+            format!("{theirs}/disclosures/{vid}"),
+            Some(json!({ "rows": rows, "reason": "x", "aware_on": "2026-08-03" })),
+        ),
+        ("DELETE", format!("{theirs}/disclosures/{vid}"), None),
+        ("POST", format!("{theirs}/disclosures/{vid}/approve"), None),
+        (
+            "POST",
+            format!("{theirs}/disclosures/{vid}/submit"),
+            Some(json!({ "reference": "x", "submitted_on": "2026-08-20" })),
+        ),
+        ("GET", format!("{theirs}/disclosures/{vid}/export?format=csv"), None),
+        ("DELETE", format!("{theirs}/tax-account/entries/{entry}"), None),
+    ] {
+        assert_eq!(b.call(method, &path, body).await.0, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(b.ok("GET", &format!("{theirs}/disclosures"), None).await, json!([]));
+}
+
+/// B096: errors of an earlier Corporate Tax period in the next return (fields 9.5.1-9.5.4) up to AED 10,000 of tax,
+/// and of earlier Excise months, boxes and audit file included.
+#[tokio::test]
+async fn corrections_of_earlier_corporate_tax_and_excise_returns() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    // 2025 taxed on 1,000,000 (no Small Business Relief elected).
+    sell(&mut b, &base, "2025-06-10", None, "1000000").await;
+    let y25 = format!("{base}/filings/ct/2025-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{y25}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let approved = b.ok("POST", &format!("{y25}/approve"), None).await;
+    assert_eq!(approved["ct"]["taxable_income"], "1000000.00", "{}", approved["ct"]);
+    let filed = b
+        .ok("POST", &format!("{y25}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-09-01" })))
+        .await;
+    // B102: filing offers to close the books to the period's end.
+    assert_eq!(filed["offer_close_books"], "2025-12-31");
+    let y26 = format!("{base}/filings/ct/2026-01-01");
+    let err = |n: &str| json!({ "ct_errors": [{ "period": "2025-01-01", "increase": n, "description": "An invoice of 2025 left out" }] });
+    let r = b.ok("PUT", &y26, Some(err("100000"))).await;
+    let p = &r["ct"]["prior_period_errors"];
+    assert_eq!(
+        (p["total"].as_str(), p["periods"][0]["tax_impact"].as_str()),
+        (Some("100000.00"), Some("9000.00")),
+        "{r}"
+    );
+    assert!(has_check(&r, "ct_correction_needs_voluntary_disclosure").is_none());
+    let r = b.ok("PUT", &y26, Some(err("120000"))).await;
+    assert_eq!(r["ct"]["prior_period_errors"]["periods"][0]["tax_impact"], "10800.00");
+    assert!(has_check(&r, "ct_correction_needs_voluntary_disclosure").is_some(), "{}", r["checks"]);
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{y26}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (status, code_) = code(b.call("POST", &format!("{y26}/approve"), None).await);
+    assert_eq!((status, code_.as_deref()), (StatusCode::CONFLICT, Some("voluntary_disclosure_required")));
+    // Only Corporate Tax returns take them, for an earlier Tax Period's first day.
+    let vat = format!("{base}/filings/vat/2026-04-01");
+    assert_eq!(refused(b.call("PUT", &vat, Some(err("1"))).await, "ct_errors").1.as_deref(), Some("invalid"));
+    let wrong = json!({ "ct_errors": [{ "period": "2025-03-01", "increase": "1", "description": "x" }] });
+    assert_eq!(
+        refused(b.call("PUT", &y26, Some(wrong)).await, "ct_errors.0.period").1.as_deref(),
+        Some("out_of_range")
+    );
+
+    // Excise: a correction of January in February's return, in box 1 and the audit file; above 10,000 a disclosure.
+    let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                         "activities": ["importer"], "export_evidence": true });
+    b.ok("PUT", &format!("{base}/excise/settings"), Some(excise)).await;
+    let feb = format!("{base}/filings/excise/2026-02-01");
+    let row = |tax: &str| json!({ "adjustments": {}, "corrections": [{ "period": "2026-01-01", "box": "1", "amount": "4000", "vat": tax, "note": "Import left out" }] });
+    let r = b.ok("PUT", &feb, Some(row("2000"))).await;
+    let box1 = r["excise"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "1").unwrap().clone();
+    assert_eq!(
+        (box1["tax"].as_str(), r["excise"]["payable"].as_str()),
+        (Some("2000.00"), Some("2000.00")),
+        "{}",
+        r["excise"]
+    );
+    assert!(has_check(&r, "excise_correction_needs_voluntary_disclosure").is_none());
+    let faf = b.ok("GET", &format!("{base}/faf/excise?from=2026-02-01&to=2026-02-28"), None).await;
+    assert!(faf["content"].as_str().unwrap().contains("Correction of the excise return of 2026-01-01"));
+    assert_eq!(faf["summary"]["purchases"]["ok"], true, "{}", faf["summary"]);
+    let r = b.ok("PUT", &feb, Some(row("12000"))).await;
+    assert!(has_check(&r, "excise_correction_needs_voluntary_disclosure").is_some());
+    let bad =
+        json!({ "corrections": [{ "period": "2026-01-01", "box": "6", "amount": "1", "vat": "1", "note": "x" }] });
+    assert_eq!(refused(b.call("PUT", &feb, Some(bad)).await, "corrections.0.box").1.as_deref(), Some("invalid"));
+
+    // B095 for Excise: January filed, then disclosed; the Excise FAF lists the row on the day it was submitted.
+    let jan = format!("{base}/filings/excise/2026-01-01");
+    for item in fiscenvo::excise::CHECKLIST {
+        b.ok("POST", &format!("{jan}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{jan}/approve"), None).await;
+    b.ok("POST", &format!("{jan}/mark-filed"), Some(json!({ "reference": "EX-JAN", "filed_at": "2026-02-10" }))).await;
+    let today = fiscenvo::filings::today().to_string();
+    let rows = json!([{ "box": "1", "amount": "4000", "vat": "2000", "note": "Import left out" }]);
+    let vd = b
+        .ok(
+            "POST",
+            &format!("{jan}/disclosures"),
+            Some(json!({ "rows": rows, "reason": "An import was left out", "aware_on": today, "book_to": "7900" })),
+        )
+        .await;
+    assert_eq!((vd["difference"].as_str(), vd["after"]["payable"].as_str()), (Some("2000.00"), Some("2000.00")));
+    b.ok("POST", &format!("{base}/disclosures/{}/approve", id(&vd)), None).await;
+    let submit = json!({ "reference": "EX-VD-1", "submitted_on": today });
+    b.ok("POST", &format!("{base}/disclosures/{}/submit", id(&vd)), Some(submit)).await;
+    let month = format!("{}-01", &today[..7]);
+    let faf = b.ok("GET", &format!("{base}/faf/excise?from={month}&to={today}"), None).await;
+    assert!(faf["content"].as_str().unwrap().contains("Voluntary disclosure EX-VD-1"), "{}", faf["summary"]);
+    assert_eq!(faf["summary"]["purchases"]["ok"], true, "{}", faf["summary"]);
+}
+
+/// The first email to `to` (its body, decoded), waiting for it.
+async fn mail_to(inbox: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, to: &str) -> String {
+    for _ in 0..200 {
+        if let Some(m) = inbox.lock().unwrap().iter().find(|m| m.contains(&format!("To: {to}"))) {
+            return common::decode_mail(m);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no email to {to}");
+}
+
+/// The first day of the month `back` months before today's (UAE).
+fn month_start(back: i32) -> time::Date {
+    let t = fiscenvo::filings::today();
+    let index = t.year() * 12 + t.month() as i32 - 1 - back;
+    time::Date::from_calendar_date(
+        index.div_euclid(12),
+        time::Month::try_from((index.rem_euclid(12) + 1) as u8).unwrap(),
+        1,
+    )
+    .unwrap()
+}
+
+/// B097: an unregistered company's taxable supplies of the last 12 months against AED 375,000 (to the fils), exempt
+/// supplies left out; the Exempt Person's application deadline; one email each.
+#[tokio::test]
+async fn registration_thresholds_and_the_exempt_person_deadline() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = common::fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    let email = format!("owner-{run}@falcon.ae");
+    b.register("Aisha Owner", &email, PW).await;
+    common::verify_email(&mut b, &inbox, &email).await;
+    let profile = json!({ "legal_name": "Falcon Studio LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": false,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let walk_in = b
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Walk-in",
+                         "address": { "street": "Marina Walk", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let day = month_start(1).replace_day(15).unwrap().to_string();
+    let sale = async |b: &mut Browser, price: &str, category: &str| {
+        let body = json!({ "kind": "invoice", "customer_id": walk_in["id"], "issue_date": day, "currency": "AED",
+            "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "Design work", "item_type": "S",
+            "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": category,
+            "exemption_code": (category == "E").then_some("DL8.46.2") }] });
+        let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+    };
+    // 375,000.00 of supplies, and 500,000 of exempt ones: not above the threshold.
+    sale(&mut b, "375000.00", "O").await;
+    sale(&mut b, "500000", "E").await;
+    let reg = b.ok("GET", &format!("{base}/filings"), None).await["registration"].clone();
+    assert_eq!((reg["supplies"].as_str(), reg["status"].as_str()), (Some("375000.00"), Some("voluntary")), "{reg}");
+    // A notice without a date of its own is emailed once too.
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert!(common::wait_mail(&inbox, "voluntarily").await.contains("187,500"));
+    // One fils more: registration required from the end of that month, within 30 days.
+    sale(&mut b, "0.01", "O").await;
+    let overview = b.ok("GET", &format!("{base}/filings"), None).await;
+    let reg = &overview["registration"];
+    let end = month_start(0).previous_day().unwrap();
+    assert_eq!(
+        (reg["status"].as_str(), reg["since"].as_str(), reg["apply_by"].as_str()),
+        (Some("required"), Some(end.to_string().as_str()), Some((end + time::Duration::days(30)).to_string().as_str()))
+    );
+    assert!(overview["notices"].as_array().unwrap().iter().any(|n| n["code"] == "vat_registration_required"));
+
+    // An Exempt Person of category (f) that has not applied: 90 Business Days after its Tax Period.
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "exempt": true, "exemption": { "category": "f" } }))).await;
+    let h = fiscenvo::filings::holidays(&db, cid.parse().unwrap()).await.unwrap();
+    // The year just ended while its 90 Business Days run (January to May), else this one.
+    let today = fiscenvo::filings::today();
+    let dec31 = |y: i32| time::Date::from_calendar_date(y, time::Month::December, 31).unwrap();
+    let last_year = fiscenvo::filings::business_days_after(&h, dec31(today.year() - 1), 90) >= today;
+    let year_end = if last_year { dec31(today.year() - 1) } else { dec31(today.year()) };
+    let by = fiscenvo::filings::business_days_after(&h, year_end, 90).to_string();
+    let notice =
+        |o: &Value| o["notices"].as_array().unwrap().iter().find(|n| n["code"] == "ct_exemption_apply_by").cloned();
+    let n = notice(&b.ok("GET", &format!("{base}/filings"), None).await).expect("the deadline");
+    assert_eq!(
+        (n["date"].as_str(), n["period_end"].as_str()),
+        (Some(by.as_str()), Some(year_end.to_string().as_str()))
+    );
+    let ct = b.ok("GET", &format!("{base}/filings/ct/{}-01-01", year_end.year()), None).await;
+    assert_eq!(has_check(&ct, "ct_exemption_apply_by").unwrap()["refs"][0].as_str(), Some(by.as_str()));
+
+    // One email each, once.
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    let mail = common::wait_mail(&inbox, "375,000").await;
+    assert!(mail.contains("apply for VAT registration"), "{mail}");
+    common::wait_mail(&inbox, "Exempt Person").await;
+    let count = || inbox.lock().unwrap().iter().filter(|m| m.contains(&email)).count();
+    let before = count();
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(count(), before, "sent once");
+    // Applying clears the deadline.
+    let applied = json!({ "exempt": true, "exemption": { "category": "f", "applied_on": fiscenvo::filings::today().to_string() } });
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(applied)).await;
+    assert!(notice(&b.ok("GET", &format!("{base}/filings"), None).await).is_none());
+}
+
+/// B177: with "defer input VAT until verified" on, the input tax of a purchase FTA Decision 13/2026 wants checked stays
+/// out of box 9 and in 1310 until the checks are complete; a filed return keeps its figures and the next return takes
+/// the release, once. Off (the default), nothing changes.
+#[tokio::test]
+async fn input_vat_deferred_until_verified() {
+    let Some((app, mut b, base, _)) = setup(true).await else { return };
+    let dubai = json!({ "street": "Al Quoz 3", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let echo = b
+        .ok(
+            "POST",
+            &format!("{base}/suppliers"),
+            Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai })),
+        )
+        .await;
+    let buy = async |b: &mut Browser, date: &str, net: &str| {
+        let vat =
+            (net.parse::<rust_decimal::Decimal>().unwrap() * rust_decimal::Decimal::new(5, 2)).round_dp(2).to_string();
+        let body = json!({ "date": date, "supplier_name": "Echo Trading", "supplier_trn": "100000000005003", "description": "Goods",
+            "category": "cost_of_sales", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
+            "document_number": format!("E-{date}-{net}") });
+        id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await)
+    };
+    let before = buy(&mut b, "2026-09-30", "12000").await;
+    let after = buy(&mut b, "2026-10-05", "12000").await;
+    let q4 = format!("{base}/filings/vat/2026-10-01");
+    let box9 = |r: &Value| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        (row["vat"].as_str().unwrap().to_string(), row["adjustment"].as_str().unwrap().to_string())
+    };
+    // Off: as before this setting existed.
+    let off = b.ok("GET", &q4, None).await;
+    assert_eq!(box9(&off), ("600.00".to_string(), "0.00".to_string()));
+    assert!(off["vat"].get("input_vat").is_none() && off["deferred_input_tax"].is_null());
+    // On: 600.00 out of box 9 and in 1310; the purchase of 30 September is never deferred.
+    let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
+    assert_eq!(b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await["defer_unverified_vat"], true);
+    let on = b.ok("GET", &q4, None).await;
+    assert_eq!(box9(&on), ("600.00".to_string(), "-600.00".to_string()), "{}", on["vat"]);
+    assert_eq!(on["deferred_input_tax"], "600.00");
+    assert_eq!(refs_of(&on, "input_tax_deferred").unwrap().1, vec![after.clone()]);
+    assert!(refs_of(&on, "input_tax_supplier_unverified").unwrap().1.contains(&after));
+    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "600.00");
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(box9(&q3).1, "0.00", "dated 30 September: {before}");
+    // Q4 filed with it deferred; the checks completed afterwards: Q1 2027 takes it, once, and Q4 stays as filed.
+    file_vat(&mut b, &base, "2026-10-01", "2027-01-15").await;
+    let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
+                        "identity_document": true, "premises": "visit", "premises_fit": true });
+    b.ok("POST", &format!("{base}/suppliers/{}/checks", id(&echo)), Some(check)).await;
+    let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
+    b.ok("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply)).await;
+    let filed = b.ok("GET", &q4, None).await;
+    assert_eq!((box9(&filed).1.as_str(), filed["status"].as_str()), ("-600.00", Some("filed")));
+    let q1 = format!("{base}/filings/vat/2027-01-01");
+    for _ in 0..2 {
+        let r = b.ok("GET", &q1, None).await;
+        assert_eq!((box9(&r).1.as_str(), r["released_input_tax"].as_str()), ("600.00", Some("600.00")), "{}", r["vat"]);
+    }
+    assert_eq!(balance(&mut b, &base, "2027-03-31", "1310").await, "0.00");
+    // Owners and admins switch it.
+    let mut run = String::new();
+    run.push_str(&fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<3>()));
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    let off = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": false });
+    assert_eq!(accountant.call("PUT", &format!("{base}/tax-settings"), Some(off)).await.0, StatusCode::FORBIDDEN);
+}
+
+/// B099 and B101: filing a VAT return keeps its audit file, seal, return files and audit trail in a retained Files
+/// folder; the period-close checklist names what is open, closes with them only by an owner with a reason, and
+/// archives the closed days.
+#[tokio::test]
+async fn the_tax_archive_and_the_close_checklist() {
+    let Some((app, mut b, base, run)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    let period = archive["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "VAT 2026-01-01 – 2026-03-31")
+        .unwrap()
+        .clone();
+    let names: Vec<&str> = period["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    for want in [
+        "100123456700003_FAF_2026-01-01_2026-03-31.csv",
+        "100123456700003_FAF_2026-01-01_2026-03-31.csv.seal",
+        "VAT201-2026-01-01-2026-03-31.json",
+        "VAT201-2026-01-01-2026-03-31.csv",
+        "VAT201-2026-01-01-2026-03-31.xlsx",
+    ] {
+        assert!(names.contains(&want), "{want}: {names:?}");
+    }
+    assert_eq!(archive["retention_years"], 5);
+    // The archived audit file's seal verifies, and later activity does not change it.
+    let faf = period["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"].as_str().unwrap().ends_with("_FAF_2026-01-01_2026-03-31.csv"))
+        .unwrap();
+    let content = download(&b, &format!("{base}/files/{}/content", id(faf))).await;
+    let seal_file =
+        period["files"].as_array().unwrap().iter().find(|f| f["name"].as_str().unwrap().ends_with(".seal")).unwrap();
+    let seal = String::from_utf8(download(&b, &format!("{base}/files/{}/content", id(seal_file))).await).unwrap();
+    let encoded = format!("data:text/csv;base64,{}", base64::engine::general_purpose::STANDARD.encode(&content));
+    let checked = b
+        .ok("POST", &format!("{base}/filings/check-file"), Some(json!({ "file": encoded, "seal": seal.trim() })))
+        .await;
+    assert_eq!(checked["status"], "unchanged", "{checked}");
+    sell(&mut b, &base, "2026-05-10", None, "500").await;
+    assert_eq!(download(&b, &format!("{base}/files/{}/content", id(faf))).await, content);
+    // Kept: the folder's retention refuses the deletion.
+    let (status, err) = code(b.call("DELETE", &format!("{base}/files/{}", id(faf)), None).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("retention")));
+    // Owners and admins only: it holds the audit trail, which an accountant does not read.
+    let trail = period["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"].as_str().unwrap().starts_with("audit-trail-"))
+        .unwrap()
+        .clone();
+    let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
+    assert_eq!(accountant.ok("GET", &format!("{base}/filings/archive"), None).await, Value::Null);
+    let got = accountant.call("GET", &format!("{base}/files/{}/content", id(&trail)), None).await.0;
+    assert_eq!(got, StatusCode::NOT_FOUND);
+
+    // The close checklist of May: an unreconciled line and a draft invoice block it.
+    let account = b
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               12/05/2026;PARKING;P1;50.00;;950.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({ "content": csv, "filename": "s" })),
+    )
+    .await;
+    let customers = b.ok("GET", &format!("{base}/customers"), None).await;
+    let customer = customers.as_array().or_else(|| customers["items"].as_array()).unwrap()[0]["id"].clone();
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-05-20", "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+        "unit_price": "100", "tax_category": "S" }] });
+    let draft_id = id(&b.ok("POST", &format!("{base}/invoices"), Some(draft)).await);
+    let close = format!("{base}/close/2026-05-31");
+    let c = b.ok("GET", &close, None).await;
+    let failing: Vec<&str> = c["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["blocking"] == true && x["ok"] == false)
+        .map(|x| x["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(failing, ["bank_unreconciled", "draft_invoices"], "{c}");
+    assert_eq!(c["ready"], false);
+    // An own task with its assignee; open, it blocks too.
+    let me = b.ok("GET", "/api/me", None).await["user"]["id"].clone();
+    let c = b
+        .ok("PUT", &close, Some(json!({ "tasks": [{ "title": "Accrue May rent", "assignee": me, "status": "open" }] })))
+        .await;
+    let task = c["tasks"][0].clone();
+    let (status, err) = code(b.call("POST", &format!("{close}/close"), Some(json!({}))).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("close_checks_failed")));
+    let mut admin = member(&app, &mut b, &base, "admin", &run).await;
+    let (status, _) =
+        admin.call("POST", &format!("{close}/close"), Some(json!({ "reason": "Year-end audit waits" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only an owner closes over failing checks");
+    // Resolved: the line ignored, the draft deleted, the task done.
+    let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "P1").unwrap());
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/ignore"), Some(json!({ "ignored": true }))).await;
+    b.call("DELETE", &format!("{base}/invoices/{draft_id}"), None).await;
+    let mut done = task.clone();
+    done["status"] = json!("done");
+    let c = b.ok("PUT", &close, Some(json!({ "tasks": [done] }))).await;
+    assert_eq!((c["ready"].as_bool(), c["tasks"][0]["done_by"].as_str()), (Some(true), Some("Aisha Owner")), "{c}");
+    let c = admin.ok("POST", &format!("{close}/close"), Some(json!({}))).await;
+    assert_eq!(
+        (c["closed"].as_bool(), c["books_closed_until"].as_str(), c["signed"]["by"].as_str()),
+        (Some(true), Some("2026-05-31"), Some("admin"))
+    );
+    let (status, err) =
+        code(b.call("POST", &format!("{base}/expenses"), Some(expense("2026-05-15", "Office Mart", None, None))).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("period_locked")));
+    let archive = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+    assert!(
+        archive["periods"].as_array().unwrap().iter().any(|p| p["name"] == "Books closed 2026-01-01 – 2026-05-31"),
+        "{archive}"
+    );
+}
+
+/// B100: a purchase a bank line is matched to is reversed and entered again in one step, the match moving to the
+/// corrected copy; the configuration's readiness.
+#[tokio::test]
+async fn reverse_and_re_enter_a_reconciled_purchase() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let account = b
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let csv = "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+               15/06/2026;OFFICE MART;OM1;105.00;;895.00\n";
+    b.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", id(&account)),
+        Some(json!({ "content": csv, "filename": "s" })),
+    )
+    .await;
+    let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let line = id(lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "OM1").unwrap());
+    let mut wrong = expense("2026-06-15", "Office Mart", Some("100345678900003"), Some("OM-1"));
+    wrong["category"] = json!("travel");
+    let made = b.ok("POST", &format!("{base}/bank/transactions/{line}/expense"), Some(wrong.clone())).await;
+    let original = id(&made["expense"]);
+    let reverse = format!("{base}/expenses/{original}/reverse");
+    let mut fixed = wrong.clone();
+    fixed["category"] = json!("office");
+    // Without the rematch: refused as before.
+    let (status, err) = code(b.call("POST", &reverse, Some(json!({ "replacement": fixed }))).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("reconciled")));
+    // Another amount cannot take the match.
+    let mut other = fixed.clone();
+    other["net_amount"] = json!("200");
+    let got =
+        refused(b.call("POST", &reverse, Some(json!({ "replacement": other, "rematch": true }))).await, "replacement");
+    assert_eq!(got.1.as_deref(), Some("rematch_mismatch"));
+    let out = b.ok("POST", &reverse, Some(json!({ "replacement": fixed, "rematch": true }))).await;
+    let copy = id(&out["replacement"]);
+    let lines = b.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let t = lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "OM1").unwrap().clone();
+    assert_eq!((t["status"].as_str(), t["links"][0]["id"].as_str()), (Some("matched"), Some(copy.as_str())), "{t}");
+    assert_eq!(out["reversed"]["reversal"]["replaced_by"].as_str(), Some(copy.as_str()));
+
+    // Readiness: corrections by adjusting entries off can never be conforming.
+    let r = b.ok("GET", &format!("{base}/certification"), None).await;
+    let item =
+        |r: &Value, k: &str| r["items"].as_array().unwrap().iter().find(|x| x["key"] == k).unwrap()["ok"].clone();
+    assert_eq!((item(&r, "adjusting_entries_only"), r["conforming"].clone()), (json!(false), json!(false)));
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    assert_eq!(item(&b.ok("GET", &format!("{base}/certification"), None).await, "adjusting_entries_only"), json!(true));
+    // A company created with it on (the web app's onboarding, for a registrant).
+    let profile = json!({ "legal_name": "Falcon Two LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let two = b.ok("POST", "/api/companies", Some(json!({ "profile": profile, "adjusting_entries_only": true }))).await
+        ["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s = b.ok("GET", &format!("/api/companies/{two}/ledger/settings"), None).await;
+    assert_eq!(s["adjusting_entries_only"], true);
 }

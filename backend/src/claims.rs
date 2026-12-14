@@ -1390,6 +1390,7 @@ mod tests {
             imported: None,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            deferral: None,
         }
     }
 

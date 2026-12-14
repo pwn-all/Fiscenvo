@@ -8,6 +8,9 @@
 	import Icon from './Icon.svelte';
 
 	let { notices, cid }: { notices: Notice[]; cid: string } = $props();
+	// Notices whose link opens what they are about (the others update a date).
+	const OPENS = ['tax_unpaid', 'tax_credit_lapses', 'disclosure_due', 'vat_registration_required', 'vat_registration_expected',
+		'vat_registration_voluntary', 'vat_deregistration_due', 'ct_exemption_apply_by', 'export_evidence_due'];
 
 	const read = () => dismissedNotices(cid);
 	let dismissed = $state<string[]>(read());
@@ -24,7 +27,7 @@
 			<li class="notice {tone(n)}" role="status" out:fade={{ duration: 180 }}>
 				<Icon name={tone(n) === 'info' ? 'check' : 'alert'} size={16} />
 				<span class="grow">{tc('notice', n.code, { date: date(n.date), n: n.n ?? 0 })}</span>
-				{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? t('notice.update_date')}</a>{/if}
+				{#if n.href}<a class="btn sm" href={n.href}>{n.cta ?? (OPENS.includes(n.code) ? t('cl.view') : t('notice.update_date'))}</a>{/if}
 				<button type="button" class="close" aria-label={t('notice.dismiss')} title={t('notice.dismiss')} onclick={() => dismiss(n)}><Icon name="x" size={16} /></button>
 			</li>
 		{/each}

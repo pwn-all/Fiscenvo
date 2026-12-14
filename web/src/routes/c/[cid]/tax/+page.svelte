@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
-	import { app, canWrite, errorText } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, isAdmin } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { FilingsOverview } from '#lib/types.ts';
 	import FilingRow from '#lib/components/FilingRow.svelte';
@@ -14,11 +14,15 @@
 	import ExciseSettings from '#lib/components/ExciseSettings.svelte';
 	import ExciseStamps from '#lib/components/ExciseStamps.svelte';
 	import type { ExciseProfile } from '#lib/excise.ts';
+	import TaxAccount from '#lib/components/TaxAccount.svelte';
+	import DisclosureList from '#lib/components/DisclosureList.svelte';
+	import TaxArchive from '#lib/components/TaxArchive.svelte';
+	import RegistrationCard from '#lib/components/RegistrationCard.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let data = $state<FilingsOverview | null>(null);
 	let error = $state('');
-	const TABS = ['returns', 'related', 'excise'] as const;
+	const TABS = ['returns', 'account', 'disclosures', 'archive', 'related', 'excise'] as const;
 	let tab = $state<(typeof TABS)[number]>(TABS.find((x) => x === page.url.searchParams.get('tab')) ?? 'returns');
 	let excise = $state<ExciseProfile | null>(null);
 	const multi = $derived((app.me?.companies.filter((c) => c.role === 'owner').length ?? 0) >= 2);
@@ -63,10 +67,20 @@
 			<Notices notices={data.notices ?? []} {cid} />
 			<div class="tabs seg" role="tablist" aria-label={t('tx.title')}>
 				<button role="tab" aria-selected={tab === 'returns'} onclick={() => (tab = 'returns')}>{t('tx.tab_returns')}</button>
+				<button role="tab" aria-selected={tab === 'account'} onclick={() => (tab = 'account')}>{t('tx.tab_account')}</button>
+				<button role="tab" aria-selected={tab === 'disclosures'} onclick={() => (tab = 'disclosures')}>{t('tx.tab_disclosures')}</button>
+				<!-- The archive holds the audit trail: owners and admins only (docs/FILES.md "Tax archive"). -->
+				{#if isAdmin()}<button role="tab" aria-selected={tab === 'archive'} onclick={() => (tab = 'archive')}>{t('tx.tab_archive')}</button>{/if}
 				{#if data.configured}<button role="tab" aria-selected={tab === 'related'} onclick={() => (tab = 'related')}>{t('tx.tab_related')}</button>{/if}
 				<button role="tab" aria-selected={tab === 'excise'} onclick={() => (tab = 'excise')}>{t('tx.tab_excise')}</button>
 			</div>
-			{#if tab === 'excise'}
+			{#if tab === 'account'}
+				<TaxAccount {cid} />
+			{:else if tab === 'disclosures'}
+				<DisclosureList {cid} />
+			{:else if tab === 'archive'}
+				<TaxArchive {cid} />
+			{:else if tab === 'excise'}
 				{#if excise}
 					<ExciseSettings {cid} bind:profile={excise} />
 					{#if excise.registered}<ExciseStamps {cid} />{/if}
@@ -94,6 +108,7 @@
 					</section>
 				{/each}
 				{@render exciseReturns()}
+				{#if data.registration}<RegistrationCard r={data.registration} />{/if}
 				{#if canWrite()}<FafExport {cid} excise={!!excise?.registered} />{/if}
 				<ReturnFileCheck {cid} />
 			{/if}

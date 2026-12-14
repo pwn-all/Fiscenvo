@@ -55,6 +55,7 @@ import * as backup from './modules/backup.ts';
 import * as vatrecovery from './modules/vatrecovery.ts';
 import * as inputvat from './modules/inputvat.ts';
 import * as vatreturn from './modules/vatreturn.ts';
+import * as taxaccount from './modules/taxaccount.ts';
 import * as audittrail from './modules/audittrail.ts';
 import * as local from './modules/local.ts';
 import * as fx from './modules/fx.ts';
@@ -127,6 +128,7 @@ export const en = {
 	...vatrecovery.en,
 	...inputvat.en,
 	...vatreturn.en,
+	...taxaccount.en,
 	...audittrail.en,
 	...fx.en,
 	...orders.en,
@@ -203,6 +205,7 @@ export const ar: Record<Key, string> = {
 	...vatrecovery.ar,
 	...inputvat.ar,
 	...vatreturn.ar,
+	...taxaccount.ar,
 	...audittrail.ar,
 	...fx.ar,
 	...orders.ar,

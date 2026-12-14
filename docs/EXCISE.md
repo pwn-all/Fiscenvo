@@ -194,7 +194,18 @@ Each line has the item code (SKU), the designated price and the quantity, as the
 
 Checklist: `movements_complete`, `zones_reconciled`, `deductions_evidenced`, `stockpiling_reviewed`,
 `figures_reconciled`. Checks: `excise_credit_notes`, `excise_drafts`, `excise_exports_not_deducted`,
-`excise_stamp_overrides`.
+`excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`.
+
+**Corrections of earlier months.** A filed month is locked, so an import or release it missed is corrected in a later
+return (Executive Regulation of the Tax Procedures Law Art. 10(1)(b)): `corrections` on `PUT /filings/excise/:start`
+are rows `{ period, box, amount, vat, note }` with the month's first day, a box (1 to 5, or 7 for deductible tax), the
+value and the tax. They add to that box and to the totals. Above AED 10,000 of net tax for one month the check
+`excise_correction_needs_voluntary_disclosure` blocks approval: a [voluntary
+disclosure](TAX-FILING.md#voluntary-disclosures) corrects it. The Excise FAF lists boxes 1 and 4 with the purchases and
+boxes 3 and 7 with the supplies (`T`, `D`), dated on the last day of the reporting return; production (box 2) is in the
+Stock File and stockpiling (box 5) has no listing, so theirs are in the return only; a submitted voluntary disclosure
+of an excise month is listed the same way, on the day it was submitted. EmaraTax's EX200 has no separate field for
+them: they are declared in the boxes themselves.
 
 Exports: JSON (`form: "EX200"`, with the excise TRN), CSV, XLSX and PDF. The table exports have the
 boxes followed by every declaration line. Every file is sealed and can be checked in **Tax → Check a return file**

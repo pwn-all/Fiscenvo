@@ -1155,6 +1155,7 @@ mod tests {
             imported: None,
             created_at: now,
             updated_at: now,
+            deferral: None,
         }
     }
 

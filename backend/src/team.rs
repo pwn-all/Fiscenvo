@@ -718,6 +718,17 @@ pub(crate) fn export_name(what: &str, f: &AuditFilter) -> (String, (Option<Strin
 /// The most entries one export holds: narrow the dates beyond it.
 pub(crate) const EXPORT_MAX: i64 = 100_000;
 
+/// The audit trail of the UAE days `[from, to]`, oldest first, as the sealed CSV `audit_export` writes (the tax
+/// archive keeps one with each period: `return_file::archive`).
+pub(crate) async fn audit_csv(st: &AppState, ctx: &CompanyCtx, from: time::Date, to: time::Date) -> AppResult<String> {
+    let q = AuditQuery { from: Some(from.to_string()), to: Some(to.to_string()), limit: Some(1), ..Default::default() };
+    let f = q.filter()?;
+    let mut rows = audit_rows(st, ctx, &f, None, EXPORT_MAX).await?;
+    rows.reverse();
+    let key = crate::return_file::key(&st.db).await?;
+    Ok(crate::return_file::list_csv(&key, &["id", "at", "actor", "action", "ip", "details"], &rows))
+}
+
 /// The audit trail of `[from, to]` as a file sealed like the return files (CSV or JSON, oldest first): an auditor's
 /// copy that "Check a return file" tells apart from an edited one. Admins only.
 async fn audit_export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<AuditQuery>) -> AppResult<Response> {

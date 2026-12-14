@@ -1,0 +1,1320 @@
+//! The company's account with the FTA (docs/TAX-FILING.md "FTA account"): what each filed return and each submitted
+//! voluntary disclosure assessed, the payments, the penalties the FTA charged, and the credits (excess recoverable tax)
+//! with the five years they can be used in.
+//!
+//! - A return or disclosure with tax payable is a liability due on its due date; one with a negative payable is a
+//!   credit. The FTA offsets credits against payable tax and penalties (Decree-Law 8/2017 Art. 74(2); Tax Procedures
+//!   Law Art. 9(3)), oldest credit first; what is neither refunded nor used within five years from the end of the
+//!   period it arose in lapses (Art. 74(3) as amended by Federal Decree-Law 16/2025, from 1 January 2026).
+//! - Late payment: 14% a year, charged monthly on the tax still unsettled, from the day after the due date and on the
+//!   same date of each month after it, a month without that date on the 1st of the next (Cabinet Decision 40/2017 Table 1
+//!   item 9 as amended by Cabinet Decision 129/2025 from 14 April 2026, with Cabinet Decision 49/2021; Corporate Tax:
+//!   Cabinet Decision 75/2023). The app shows an estimate; what the FTA charged is recorded as a `penalty`.
+//!
+//! Amounts are plaintext like the tax calendar (`tax_account_entries`), so the daily reminders read them without the
+//! company key. Entries carry identifiers and FTA references only.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::delete, routing::get};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use time::{Date, Month};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::filings::{self, Period};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, mail};
+
+pub const KINDS: [&str; 3] = ["vat", "excise", "ct"];
+/// Entries a person records; `assessed` is written by filing a return or submitting a disclosure.
+const RECORDED: [&str; 7] =
+    ["payment", "penalty", "opening", "offset", "refund_requested", "refund_decided", "refund_paid"];
+
+fn day(y: i32, m: Month, d: u8) -> Date {
+    Date::from_calendar_date(y, m, d).expect("valid date")
+}
+
+/// The first day the 14% a year rule charges a late payment of `kind`: VAT and Excise from 14 April 2026 (Cabinet
+/// Decision 129/2025); Corporate Tax from 1 August 2023 (Cabinet Decision 75/2023). Earlier charges followed the rule
+/// before (2%, 4%, then 1% a day): no estimate is shown for them.
+fn monthly_rule_from(kind: &str) -> Date {
+    if kind == "ct" { day(2023, Month::August, 1) } else { day(2026, Month::April, 14) }
+}
+
+/// The last day a credit that arose in the period ending `origin_end` can be used or refunded: five years on (Art.
+/// 74(3)); a period ending 29 February runs to 28 February.
+pub fn expiry(origin_end: Date) -> Date {
+    let y = origin_end.year() + 5;
+    Date::from_calendar_date(y, origin_end.month(), origin_end.day())
+        .or_else(|_| Date::from_calendar_date(y, origin_end.month(), origin_end.month().length(y)))
+        .unwrap_or(Date::MAX) // a date past the calendar (a crafted backup): never lapses
+}
+
+/// The monthly dates of a penalty first charged on `first`: the same day of each following month, or the 1st of the
+/// month after when a month has no such day (Cabinet Decision 49/2021).
+pub fn monthly(first: Date) -> impl Iterator<Item = Date> {
+    (0..).map_while(move |k: i32| {
+        let index = first.year() * 12 + first.month() as i32 - 1 + k;
+        let at = |i: i32, d: u8| -> Option<Date> {
+            Date::from_calendar_date(i.div_euclid(12), Month::try_from((i.rem_euclid(12) + 1) as u8).ok()?, d).ok()
+        };
+        // Past the calendar's end (a crafted date) the dates stop.
+        at(index, first.day()).or_else(|| at(index + 1, 1))
+    })
+}
+
+/// "Each month or part thereof" from `first` up to and including `until`: how many monthly dates fall on or before it.
+pub fn months_or_part(first: Date, until: Date) -> u32 {
+    if until < first {
+        return 0;
+    }
+    monthly(first).take_while(|d| *d <= until).take(1200).count() as u32
+}
+
+/// The late-payment penalty on tax `tax` due on `due`, settled by `settled` (`(date, amount)`, applied in order),
+/// charged up to `today`: 14% a year, a twelfth on each monthly date on what was still unsettled the day before.
+/// `None` before the monthly rule applies to `kind`.
+pub fn late_payment(kind: &str, tax: Decimal, due: Date, settled: &[(Date, Decimal)], today: Date) -> Option<Decimal> {
+    let first = due.next_day()?;
+    if first < monthly_rule_from(kind) {
+        return None;
+    }
+    let rate = Decimal::new(14, 2) / Decimal::from(12);
+    let mut total = Decimal::ZERO;
+    for charge in monthly(first).take_while(|d| *d <= today).take(1200) {
+        let paid: Decimal = settled.iter().filter(|(d, _)| *d < charge).map(|(_, a)| *a).sum();
+        let unsettled = tax - paid;
+        if unsettled <= Decimal::ZERO {
+            break;
+        }
+        total += unsettled * rate;
+    }
+    Some(round2(total))
+}
+
+// ---------------------------------------------------------------------------
+// Entries and the account worked out from them
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Entry {
+    pub id: Uuid,
+    pub kind: String,
+    #[serde(serialize_with = "ymd_opt")]
+    pub period_start: Option<Date>,
+    pub disclosure_id: Option<Uuid>,
+    pub entry: String,
+    pub amount: Decimal,
+    #[serde(serialize_with = "ymd")]
+    pub on_date: Date,
+    #[serde(serialize_with = "ymd_opt")]
+    pub due_on: Option<Date>,
+    #[serde(serialize_with = "ymd_opt")]
+    pub origin_end: Option<Date>,
+    pub refund_id: Option<Uuid>,
+    pub reference: Option<String>,
+    pub bank_tx_id: Option<Uuid>,
+}
+
+const COLUMNS: &str = "id, kind, period_start, disclosure_id, entry, amount::text AS amount, on_date, due_on, origin_end, \
+                       refund_id, reference, bank_tx_id";
+
+fn decode(r: &sqlx::postgres::PgRow) -> Entry {
+    Entry {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        period_start: r.get("period_start"),
+        disclosure_id: r.get("disclosure_id"),
+        entry: r.get("entry"),
+        amount: r.get::<String, _>("amount").parse().unwrap_or_default(),
+        on_date: r.get("on_date"),
+        due_on: r.get("due_on"),
+        origin_end: r.get("origin_end"),
+        refund_id: r.get("refund_id"),
+        reference: r.get("reference"),
+        bank_tx_id: r.get("bank_tx_id"),
+    }
+}
+
+pub async fn load(db: &PgPool, company: Uuid) -> AppResult<Vec<Entry>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM tax_account_entries WHERE company_id = $1 ORDER BY on_date, created_at, id"
+    )))
+    .bind(company)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(decode).collect())
+}
+
+/// One return's or disclosure's settlement.
+#[derive(Clone, Debug, Serialize)]
+pub struct Obligation {
+    /// The `assessed` entry.
+    pub id: Uuid,
+    pub kind: String,
+    #[serde(serialize_with = "ymd_opt")]
+    pub period_start: Option<Date>,
+    #[serde(serialize_with = "ymd")]
+    pub period_end: Date,
+    pub disclosure_id: Option<Uuid>,
+    #[serde(serialize_with = "ymd")]
+    pub due: Date,
+    pub assessed: Decimal,
+    pub penalties: Decimal,
+    pub paid: Decimal,
+    /// Settled from credits (the FTA's offsets).
+    pub offset: Decimal,
+    pub outstanding: Decimal,
+    /// The late-payment penalty so far, an estimate (`late_payment`); not in `outstanding`.
+    pub penalty_estimate: Option<Decimal>,
+    #[serde(serialize_with = "ymd_opt")]
+    pub settled_on: Option<Date>,
+    /// `paid`, `unpaid` (not due yet) or `overdue`.
+    pub state: &'static str,
+    #[serde(skip)]
+    settlements: Vec<(Date, Decimal)>,
+}
+
+/// A credit with what used it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Lot {
+    /// The entry it came from (`assessed`, `opening`, or the payment that overpaid).
+    pub id: Uuid,
+    pub kind: String,
+    /// `return`, `disclosure`, `opening` or `overpayment`.
+    pub source: &'static str,
+    #[serde(serialize_with = "ymd_opt")]
+    pub period_start: Option<Date>,
+    #[serde(serialize_with = "ymd")]
+    pub origin_end: Date,
+    pub amount: Decimal,
+    pub offset: Decimal,
+    pub refunded: Decimal,
+    pub remaining: Decimal,
+    /// What was left when it lapsed.
+    pub lapsed: Decimal,
+    #[serde(serialize_with = "ymd")]
+    pub expires_on: Date,
+    /// `available`, `expiring` (within 90 days), `lapsed` or `used`.
+    pub state: &'static str,
+    #[serde(skip)]
+    created: Date,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Refund {
+    pub id: Uuid,
+    pub kind: String,
+    pub amount: Decimal,
+    #[serde(serialize_with = "ymd")]
+    pub submitted_on: Date,
+    pub reference: Option<String>,
+    #[serde(serialize_with = "ymd_opt")]
+    pub decided_on: Option<Date>,
+    pub approved: Option<Decimal>,
+    pub paid: Decimal,
+    #[serde(serialize_with = "ymd_opt")]
+    pub paid_on: Option<Date>,
+    /// `submitted`, `decided` or `paid`.
+    pub status: &'static str,
+    /// What it took from each credit, so a decision gives back the part refused.
+    #[serde(skip)]
+    taken: Vec<(usize, Decimal)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Account {
+    pub obligations: Vec<Obligation>,
+    pub lots: Vec<Lot>,
+    pub refunds: Vec<Refund>,
+}
+
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
+}
+
+fn ymd_opt<S: serde::Serializer>(d: &Option<Date>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => s.collect_str(d),
+        None => s.serialize_none(),
+    }
+}
+
+impl Account {
+    /// Credit of `kind` that can still be used on `on`.
+    pub fn available(&self, kind: &str, on: Date) -> Decimal {
+        self.lots.iter().filter(|l| l.kind == kind && l.created <= on && on <= l.expires_on).map(|l| l.remaining).sum()
+    }
+
+    pub fn obligation(&self, kind: &str, period_start: Date) -> Option<&Obligation> {
+        self.obligations
+            .iter()
+            .find(|o| o.kind == kind && o.period_start == Some(period_start) && o.disclosure_id.is_none())
+    }
+}
+
+/// Takes up to `want` from the credits of `kind` usable on `on`, oldest first: what each gave.
+fn take(lots: &mut [Lot], kind: &str, on: Date, mut want: Decimal) -> Vec<(usize, Decimal)> {
+    let mut order: Vec<usize> = (0..lots.len()).collect();
+    order.sort_by_key(|i| (lots[*i].origin_end, lots[*i].created, *i));
+    let mut out = Vec::new();
+    for i in order {
+        let l = &mut lots[i];
+        if want <= Decimal::ZERO {
+            break;
+        }
+        if l.kind != kind || l.created > on || on > l.expires_on || l.remaining <= Decimal::ZERO {
+            continue;
+        }
+        let x = l.remaining.min(want);
+        l.remaining -= x;
+        want -= x;
+        out.push((i, x));
+    }
+    out
+}
+
+/// The account as the entries make it on `today`.
+pub fn compute(entries: &[Entry], today: Date) -> Account {
+    let mut acc = Account::default();
+    let mut index: HashMap<Uuid, usize> = HashMap::new();
+    // Process by day; on one day credits and liabilities arise first, then the FTA offsets, then what people recorded.
+    let rank = |e: &Entry| match e.entry.as_str() {
+        "assessed" | "opening" => 0,
+        "penalty" => 1,
+        "payment" => 2,
+        "offset" | "refund_requested" => 3,
+        _ => 4,
+    };
+    // A payment or a penalty dated before its return was marked filed here (paid first, or filed on EmaraTax before
+    // it was recorded) counts from that filing, when the return is in the account; its own date still dates the
+    // settlement (the late-payment estimate, `settled_on`).
+    let key =
+        |e: &Entry| (e.kind.clone(), if e.disclosure_id.is_some() { None } else { e.period_start }, e.disclosure_id);
+    let assessed_on: HashMap<_, Date> =
+        entries.iter().filter(|e| e.entry == "assessed").map(|e| (key(e), e.on_date)).collect();
+    let day = |e: &Entry| match e.entry.as_str() {
+        "payment" | "penalty" => assessed_on.get(&key(e)).map_or(e.on_date, |a| e.on_date.max(*a)),
+        _ => e.on_date,
+    };
+    let mut sorted: Vec<(Date, &Entry)> = entries.iter().map(|e| (day(e), e)).collect();
+    sorted.sort_by_key(|(on, e)| (*on, rank(e)));
+    let new_lot = |e: &Entry, source: &'static str, amount: Decimal, origin_end: Date| Lot {
+        id: e.id,
+        kind: e.kind.clone(),
+        source,
+        period_start: e.period_start,
+        origin_end,
+        amount,
+        offset: Decimal::ZERO,
+        refunded: Decimal::ZERO,
+        remaining: amount,
+        lapsed: Decimal::ZERO,
+        expires_on: expiry(origin_end),
+        state: "available",
+        created: e.on_date,
+    };
+    let owner = |acc: &Account, e: &Entry| {
+        acc.obligations.iter().position(|o| {
+            o.kind == e.kind
+                && match e.disclosure_id {
+                    Some(d) => o.disclosure_id == Some(d),
+                    None => o.disclosure_id.is_none() && o.period_start == e.period_start,
+                }
+        })
+    };
+    for (n, &(on, e)) in sorted.iter().enumerate() {
+        let origin = e.origin_end.unwrap_or(e.on_date);
+        match e.entry.as_str() {
+            "assessed" if e.amount > Decimal::ZERO => acc.obligations.push(Obligation {
+                id: e.id,
+                kind: e.kind.clone(),
+                period_start: e.period_start,
+                period_end: origin,
+                disclosure_id: e.disclosure_id,
+                due: e.due_on.unwrap_or(e.on_date),
+                assessed: e.amount,
+                penalties: Decimal::ZERO,
+                paid: Decimal::ZERO,
+                offset: Decimal::ZERO,
+                outstanding: e.amount,
+                penalty_estimate: None,
+                settled_on: None,
+                state: "unpaid",
+                settlements: Vec::new(),
+            }),
+            "assessed" => {
+                let source = if e.disclosure_id.is_some() { "disclosure" } else { "return" };
+                // A return with nothing payable is still a return the FTA has: paid, nothing to pay.
+                acc.obligations.push(Obligation {
+                    id: e.id,
+                    kind: e.kind.clone(),
+                    period_start: e.period_start,
+                    period_end: origin,
+                    disclosure_id: e.disclosure_id,
+                    due: e.due_on.unwrap_or(e.on_date),
+                    assessed: e.amount,
+                    penalties: Decimal::ZERO,
+                    paid: Decimal::ZERO,
+                    offset: Decimal::ZERO,
+                    outstanding: Decimal::ZERO,
+                    penalty_estimate: None,
+                    settled_on: Some(e.on_date),
+                    state: "paid",
+                    settlements: Vec::new(),
+                });
+                if e.amount < Decimal::ZERO {
+                    acc.lots.push(new_lot(e, source, -e.amount, origin));
+                }
+            }
+            "opening" => acc.lots.push(new_lot(e, "opening", e.amount, origin)),
+            "penalty" => {
+                if let Some(i) = owner(&acc, e) {
+                    acc.obligations[i].penalties += e.amount;
+                    acc.obligations[i].outstanding += e.amount;
+                }
+            }
+            "payment" => {
+                if let Some(i) = owner(&acc, e) {
+                    let o = &mut acc.obligations[i];
+                    o.paid += e.amount;
+                    o.settlements.push((e.on_date, e.amount));
+                    let over = e.amount - o.outstanding;
+                    o.outstanding = (o.outstanding - e.amount).max(Decimal::ZERO);
+                    // Tax paid above what is payable is excess recoverable tax (Art. 74(1)(b)).
+                    if over > Decimal::ZERO {
+                        let end = o.period_end;
+                        acc.lots.push(new_lot(e, "overpayment", over, end));
+                    }
+                }
+            }
+            "offset" => {
+                for (i, x) in take(&mut acc.lots, &e.kind, e.on_date, e.amount) {
+                    acc.lots[i].offset += x;
+                }
+            }
+            "refund_requested" => {
+                let taken = take(&mut acc.lots, &e.kind, e.on_date, e.amount);
+                for (i, x) in &taken {
+                    acc.lots[*i].refunded += *x;
+                }
+                index.insert(e.id, acc.refunds.len());
+                acc.refunds.push(Refund {
+                    id: e.id,
+                    kind: e.kind.clone(),
+                    amount: e.amount,
+                    submitted_on: e.on_date,
+                    reference: e.reference.clone(),
+                    decided_on: None,
+                    approved: None,
+                    paid: Decimal::ZERO,
+                    paid_on: None,
+                    status: "submitted",
+                    taken,
+                });
+            }
+            "refund_decided" => {
+                let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
+                let refused = (acc.refunds[r].amount - e.amount).max(Decimal::ZERO);
+                (acc.refunds[r].decided_on, acc.refunds[r].approved) = (Some(e.on_date), Some(e.amount));
+                acc.refunds[r].status = "decided";
+                // What the FTA refused stays a credit on its own clock, from the last credit taken back.
+                let mut back = refused;
+                for (i, x) in acc.refunds[r].taken.clone().iter().rev() {
+                    let y = back.min(*x);
+                    acc.lots[*i].refunded -= y;
+                    acc.lots[*i].remaining += y;
+                    back -= y;
+                }
+            }
+            "refund_paid" => {
+                let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
+                acc.refunds[r].paid += e.amount;
+                acc.refunds[r].paid_on = Some(e.on_date);
+                acc.refunds[r].status = "paid";
+            }
+            _ => {}
+        }
+        // The FTA offsets what is usable against what is owed, oldest liability first, once the day's entries are in.
+        if sorted.get(n + 1).is_none_or(|next| next.0 != on) {
+            settle(&mut acc, on);
+        }
+    }
+    for o in &mut acc.obligations {
+        if o.outstanding.is_zero() && o.settled_on.is_none() {
+            o.settled_on = o.settlements.iter().map(|(d, _)| *d).max();
+        }
+        let tax_settled: Vec<(Date, Decimal)> = o.settlements.clone();
+        if o.assessed > Decimal::ZERO {
+            o.penalty_estimate = late_payment(&o.kind, o.assessed, o.due, &tax_settled, today);
+        }
+        o.state = if o.outstanding.is_zero() {
+            "paid"
+        } else if today > o.due {
+            "overdue"
+        } else {
+            "unpaid"
+        };
+    }
+    for l in &mut acc.lots {
+        (l.lapsed, l.state) = if l.remaining.is_zero() {
+            (Decimal::ZERO, "used")
+        } else if today > l.expires_on {
+            (l.remaining, "lapsed")
+        } else if (l.expires_on - today).whole_days() <= 90 {
+            (Decimal::ZERO, "expiring")
+        } else {
+            (Decimal::ZERO, "available")
+        };
+    }
+    acc
+}
+
+/// The FTA's offsets on `on`: usable credits against liabilities of the same tax, the oldest due first.
+fn settle(acc: &mut Account, on: Date) {
+    let mut owed: Vec<usize> =
+        (0..acc.obligations.len()).filter(|i| acc.obligations[*i].outstanding > Decimal::ZERO).collect();
+    owed.sort_by_key(|i| (acc.obligations[*i].due, *i));
+    for i in owed {
+        let (kind, want) = (acc.obligations[i].kind.clone(), acc.obligations[i].outstanding);
+        let taken = take(&mut acc.lots, &kind, on, want);
+        for (lot, x) in taken {
+            acc.lots[lot].offset += x;
+            let o = &mut acc.obligations[i];
+            o.offset += x;
+            o.outstanding -= x;
+            o.settlements.push((on, x));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writes from filing and disclosures
+// ---------------------------------------------------------------------------
+
+/// What filing a return writes in the caller's transaction: the tax it assessed (`payable`, negative for a credit),
+/// due on `p.due`, and, when `paid_on` is given, its payment of whatever the FTA's offsets left. A return filed again
+/// (never: filed returns do not reopen) would keep its first assessment.
+#[allow(clippy::too_many_arguments)] // what one filing writes, from mark_filed's own variables
+pub async fn assess_return(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    p: &Period,
+    payable: Decimal,
+    filed_on: Date,
+    paid_on: Option<Date>,
+    refund: bool,
+) -> AppResult<()> {
+    let id = Uuid::now_v7();
+    let written = sqlx::query(
+        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, entry, amount, on_date, due_on, origin_end, created_by) \
+         VALUES ($1, $2, $3, $4, 'assessed', $5::numeric, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(p.start)
+    .bind(round2(payable).to_string())
+    .bind(filed_on)
+    .bind(p.due)
+    .bind(p.end)
+    .bind(ctx.auth.user_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if written == 0 {
+        return Ok(());
+    }
+    let entries = load_tx(tx, ctx.id).await?;
+    let acc = compute(&entries, filings::today());
+    // A payment date still to come is no payment yet.
+    if let (Some(on), Some(o)) = (paid_on.filter(|d| *d <= filings::today()), acc.obligation(kind, p.start)) {
+        if o.outstanding > Decimal::ZERO {
+            insert(tx, ctx, &NewEntry::payment(kind, Some(p.start), None, o.outstanding, on)).await?;
+        }
+    }
+    // Box 15 "request a refund": the return asks for the credit it shows.
+    if refund && payable < Decimal::ZERO {
+        let mut e = NewEntry::payment(kind, Some(p.start), None, -round2(payable), filed_on);
+        e.entry = "refund_requested";
+        insert(tx, ctx, &e).await?;
+    }
+    Ok(())
+}
+
+async fn load_tx(tx: &mut sqlx::PgConnection, company: Uuid) -> AppResult<Vec<Entry>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM tax_account_entries WHERE company_id = $1 ORDER BY on_date, created_at, id"
+    )))
+    .bind(company)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(rows.iter().map(decode).collect())
+}
+
+pub(crate) struct NewEntry<'a> {
+    pub entry: &'a str,
+    pub kind: &'a str,
+    pub period_start: Option<Date>,
+    pub disclosure_id: Option<Uuid>,
+    pub amount: Decimal,
+    pub on_date: Date,
+    pub due_on: Option<Date>,
+    pub origin_end: Option<Date>,
+    pub refund_id: Option<Uuid>,
+    pub reference: Option<String>,
+    pub bank_tx_id: Option<Uuid>,
+}
+
+impl<'a> NewEntry<'a> {
+    pub fn payment(
+        kind: &'a str,
+        period_start: Option<Date>,
+        disclosure_id: Option<Uuid>,
+        amount: Decimal,
+        on: Date,
+    ) -> Self {
+        Self {
+            entry: "payment",
+            kind,
+            period_start,
+            disclosure_id,
+            amount,
+            on_date: on,
+            due_on: None,
+            origin_end: None,
+            refund_id: None,
+            reference: None,
+            bank_tx_id: None,
+        }
+    }
+}
+
+pub(crate) async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &NewEntry<'_>) -> AppResult<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tax_account_entries (id, company_id, kind, period_start, disclosure_id, entry, amount, on_date, due_on, \
+         origin_end, refund_id, reference, bank_tx_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8, $9, $10, $11, $12, $13, $14)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(e.kind)
+    .bind(e.period_start)
+    .bind(e.disclosure_id)
+    .bind(e.entry)
+    .bind(round2(e.amount).to_string())
+    .bind(e.on_date)
+    .bind(e.due_on)
+    .bind(e.origin_end)
+    .bind(e.refund_id)
+    .bind(&e.reference)
+    .bind(e.bank_tx_id)
+    .bind(ctx.auth.user_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(id)
+}
+
+/// The ledger account a bank line pays `kind` from: VAT 2100, Excise 2150, Corporate Tax 2600.
+pub fn payable_account(kind: &str) -> &'static str {
+    use crate::ledger::acct;
+    match kind {
+        "vat" => acct::VAT_OUTPUT,
+        "excise" => acct::EXCISE_PAYABLE,
+        _ => acct::CORPORATE_TAX_PAYABLE,
+    }
+}
+
+/// A bank line categorised to a tax payable account with the return it pays (`bank::categorise`): its payment, in the
+/// line's transaction. `None` clears what an earlier categorisation of the line recorded.
+pub(crate) async fn link_bank_line(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    line: Uuid,
+    payment: Option<(&str, Date, Decimal, Date)>,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM tax_account_entries WHERE company_id = $1 AND bank_tx_id = $2")
+        .bind(ctx.id)
+        .bind(line)
+        .execute(&mut *tx)
+        .await?;
+    let Some((kind, start, amount, on)) = payment else { return Ok(()) };
+    let tracked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+         AND entry = 'assessed' AND disclosure_id IS NULL)",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !tracked {
+        return Err(AppError::field("tax_period", "not_filed"));
+    }
+    let mut e = NewEntry::payment(kind, Some(start), None, amount, on);
+    e.bank_tx_id = Some(line);
+    insert(tx, ctx, &e).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/tax-account", get(read))
+        .route("/api/companies/{cid}/tax-account/entries", axum::routing::post(add))
+        .route("/api/companies/{cid}/tax-account/entries/{id}", delete(remove))
+        .route("/api/companies/{cid}/filings/vat/{start}/refund-documents", get(refund_documents))
+}
+
+/// The account, its entries, and the returns and disclosures it knows (for the forms' pickers).
+pub async fn account_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let entries = load(&st.db, ctx.id).await?;
+    let today = filings::today();
+    let acc = compute(&entries, today);
+    let available: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.available(k, today))).collect();
+    let outstanding: BTreeMap<&str, Decimal> = KINDS
+        .iter()
+        .map(|k| (*k, acc.obligations.iter().filter(|o| o.kind == *k).map(|o| o.outstanding).sum()))
+        .collect();
+    Ok(json!({
+        "obligations": acc.obligations, "lots": acc.lots, "refunds": acc.refunds,
+        "entries": entries, "available": available, "outstanding": outstanding,
+    }))
+}
+
+async fn read(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(account_json(&st, &ctx).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntryIn {
+    entry: String,
+    kind: String,
+    period_start: Option<String>,
+    disclosure_id: Option<Uuid>,
+    refund_id: Option<Uuid>,
+    on_date: String,
+    amount: Decimal,
+    reference: Option<String>,
+    /// `opening`: the last day of the period the credit arose in.
+    origin_end: Option<String>,
+    /// `payment` (money out) or `refund_paid` (money in): the bank line, categorised to the tax's payable account.
+    bank_tx_id: Option<Uuid>,
+}
+
+/// Records a payment, a penalty the FTA charged, a credit from before the app, an FTA offset or a refund's request,
+/// decision or payment (owners and admins; every entry audited).
+async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<EntryIn>) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    if !RECORDED.contains(&req.entry.as_str()) {
+        e.add("entry", "invalid");
+    }
+    if !KINDS.contains(&req.kind.as_str()) {
+        e.add("kind", "invalid");
+    }
+    let today = filings::today();
+    let on = v::parse_date(&req.on_date);
+    match on {
+        None => e.add("on_date", "invalid_date"),
+        Some(d) if d > today => e.add("on_date", "out_of_range"),
+        _ => {}
+    }
+    let max = Decimal::from(1_000_000_000_000i64);
+    // A refund the FTA refused in full is decided at zero.
+    let low = if req.entry == "refund_decided" { Decimal::ZERO } else { Decimal::new(1, 2) };
+    e.decimal("amount", req.amount, low, max, 2);
+    e.opt_text("reference", &req.reference, 60);
+    let start = match req.period_start.as_deref().map(v::parse_date) {
+        Some(None) => {
+            e.add("period_start", "invalid_date");
+            None
+        }
+        other => other.flatten(),
+    };
+    let origin = match req.origin_end.as_deref().map(v::parse_date) {
+        Some(None) => {
+            e.add("origin_end", "invalid_date");
+            None
+        }
+        other => other.flatten(),
+    };
+    e.finish()?;
+    let on = on.expect("validated");
+    let mut tx = ctx.begin(&st.db).await?;
+    // One entry at a time per company: what is checked below (the credit available, a refund's decision) is read under
+    // the lock and written before it is released.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-account:{}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let entries = load_tx(&mut tx, ctx.id).await?;
+    let acc = compute(&entries, on);
+    let kind = req.kind.as_str();
+    let mut new = NewEntry::payment(kind, None, None, req.amount, on);
+    new.entry = match req.entry.as_str() {
+        "payment" => "payment",
+        "penalty" => "penalty",
+        "opening" => "opening",
+        "offset" => "offset",
+        "refund_requested" => "refund_requested",
+        "refund_decided" => "refund_decided",
+        _ => "refund_paid",
+    };
+    new.reference = req.reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    match new.entry {
+        "payment" | "penalty" => {
+            let known = acc.obligations.iter().any(|o| {
+                o.kind == kind
+                    && match req.disclosure_id {
+                        Some(d) => o.disclosure_id == Some(d),
+                        None => o.disclosure_id.is_none() && Some(o.period_start).flatten() == start && start.is_some(),
+                    }
+            });
+            if !known {
+                // Only returns filed here (and disclosures submitted here) have an assessment to pay.
+                return Err(AppError::field(
+                    if req.disclosure_id.is_some() { "disclosure_id" } else { "period_start" },
+                    "not_filed",
+                ));
+            }
+            (new.period_start, new.disclosure_id) = (start, req.disclosure_id);
+            if req.disclosure_id.is_some() {
+                new.period_start =
+                    acc.obligations.iter().find(|o| o.disclosure_id == req.disclosure_id).and_then(|o| o.period_start);
+            }
+        }
+        "opening" => {
+            let Some(end) = origin.filter(|d| *d <= today) else {
+                return Err(AppError::field("origin_end", "required"));
+            };
+            (new.origin_end, new.period_start) = (Some(end), start);
+        }
+        "offset" | "refund_requested" => {
+            if req.amount > acc.available(kind, on) {
+                return Err(AppError::field("amount", "above_available_credit"));
+            }
+        }
+        _ => {
+            let Some(r) = acc.refunds.iter().find(|r| Some(r.id) == req.refund_id && r.kind == kind) else {
+                return Err(AppError::field("refund_id", "invalid"));
+            };
+            if on < r.submitted_on {
+                return Err(AppError::field("on_date", "before_request"));
+            }
+            if new.entry == "refund_decided" {
+                if r.decided_on.is_some() {
+                    return Err(AppError::conflict("already_decided", "This refund is already decided"));
+                }
+                if req.amount > r.amount {
+                    return Err(AppError::field("amount", "above_requested"));
+                }
+            } else if r.paid + req.amount > r.approved.unwrap_or(r.amount) {
+                return Err(AppError::field("amount", "above_approved"));
+            }
+            new.refund_id = Some(r.id);
+        }
+    }
+    if let Some(line) = req.bank_tx_id {
+        let money_in = new.entry == "refund_paid";
+        if !matches!(new.entry, "payment" | "refund_paid") {
+            return Err(AppError::field("bank_tx_id", "invalid"));
+        }
+        let amount = crate::bank::tax_line(&st, &ctx, line, payable_account(kind)).await?;
+        if (amount > Decimal::ZERO) != money_in || amount.abs() != round2(req.amount) {
+            return Err(AppError::field("bank_tx_id", "amount_mismatch"));
+        }
+        let linked: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE bank_tx_id = $1)")
+                .bind(line)
+                .fetch_one(&mut *tx)
+                .await?;
+        if linked {
+            return Err(AppError::conflict("already_linked", "That bank line is already in the FTA account"));
+        }
+        new.bank_tx_id = Some(line);
+    }
+    let id = insert(&mut tx, &ctx, &new).await?;
+    ctx.audit_tx(
+        &mut tx,
+        "tax_account.entry_added",
+        json!({ "entry_id": id, "entry": new.entry, "kind": kind, "period_start": new.period_start.map(|d| d.to_string()),
+                "disclosure_id": new.disclosure_id, "bank_tx_id": new.bank_tx_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(account_json(&st, &ctx).await?)).into_response())
+}
+
+/// Removes an entry recorded by mistake; an assessment stays (filing wrote it), and a refund request goes only once
+/// its decision and payments are removed.
+async fn remove(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT entry, bank_tx_id FROM tax_account_entries WHERE id = $1 AND company_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (entry, line) = row.ok_or_else(AppError::not_found)?;
+    if entry == "assessed" {
+        return Err(AppError::conflict("assessed", "Filing the return recorded this; it cannot be removed"));
+    }
+    if line.is_some() {
+        return Err(AppError::conflict("bank_linked", "A bank line recorded this: reset that line instead"));
+    }
+    let answered: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE refund_id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if answered {
+        return Err(AppError::conflict("refund_answered", "Remove the refund's decision and payments first"));
+    }
+    sqlx::query("DELETE FROM tax_account_entries WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    ctx.audit_tx(&mut tx, "tax_account.entry_removed", json!({ "entry_id": id, "entry": entry })).await?;
+    tx.commit().await?;
+    Ok(Json(account_json(&st, &ctx).await?))
+}
+
+#[derive(Deserialize)]
+struct DocsQuery {
+    format: Option<String>,
+    limit: Option<usize>,
+}
+
+/// The period's purchases with the most input tax, largest first: what a refund application (VAT311) is asked to
+/// support. Sealed CSV, XLSX or PDF.
+async fn refund_documents(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Query(q): Query<DocsQuery>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let s = filings::settings(&st.db, ctx.id)
+        .await?
+        .ok_or_else(|| AppError::conflict("tax_settings_missing", "Set up the tax calendar first"))?;
+    let d = v::parse_date(&start).ok_or_else(AppError::not_found)?;
+    let p = filings::vat_period(&s, d);
+    if p.start != d {
+        return Err(AppError::not_found());
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let mut docs: Vec<(Decimal, crate::expenses::StoredExpense)> =
+        crate::expenses::load_range(&st, &ctx, Some(p.start), Some(p.end))
+            .await?
+            .into_iter()
+            .filter(|e| e.imported.is_none() && !e.data.credit_note)
+            .map(|e| (e.data.claimable_vat_aed(), e))
+            .filter(|(vat, _)| *vat > Decimal::ZERO)
+            .collect();
+    docs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    docs.truncate(limit);
+    let rows: Vec<Vec<String>> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, (vat, e))| {
+            let t = e.data.totals();
+            vec![
+                (i + 1).to_string(),
+                e.data.date.clone(),
+                e.data.document_number.clone().unwrap_or_default(),
+                e.data.supplier_name.clone(),
+                e.data.supplier_trn.clone().unwrap_or_default(),
+                t.net_aed.to_string(),
+                vat.to_string(),
+            ]
+        })
+        .collect();
+    let header = ["#", "Date", "Tax invoice", "Supplier", "Supplier TRN", "Net (AED)", "Input tax claimed (AED)"]
+        .map(String::from)
+        .to_vec();
+    let notes =
+        vec![format!("VAT period {} – {} · the {} purchases with the most input tax", p.start, p.end, docs.len())];
+    let key = crate::return_file::key(&st.db).await?;
+    let format = q.format.as_deref().unwrap_or("csv");
+    let res = crate::return_file::table(
+        &key,
+        format,
+        &format!("VAT311-support-{}-{}", p.start, p.end),
+        "Refund application support: largest input tax",
+        notes,
+        header,
+        rows,
+    )
+    .await?;
+    ctx.audit(
+        &st.db,
+        "filing.exported",
+        json!({ "kind": "vat", "period_start": start, "schedule": "refund_documents", "format": format }),
+    )
+    .await;
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Notices and reminders
+// ---------------------------------------------------------------------------
+
+/// The bell's and the Tax page's notices: returns and disclosures filed but unpaid after their due date, and credits
+/// that lapse within 90 days.
+pub fn notices(acc: &Account, cid: Uuid, today: Date) -> Vec<Value> {
+    let mut out = Vec::new();
+    let href = format!("/c/{cid}/tax?tab=account");
+    for o in acc.obligations.iter().filter(|o| o.state == "overdue") {
+        out.push(
+            json!({ "code": "tax_unpaid", "kind": o.kind, "date": o.due.to_string(), "tone": "danger", "href": href,
+                         "key": format!("tax_unpaid:{}", o.id), "period_end": o.period_end.to_string() }),
+        );
+    }
+    for l in acc.lots.iter().filter(|l| l.state == "expiring") {
+        let days = (l.expires_on - today).whole_days();
+        out.push(json!({ "code": "tax_credit_lapses", "kind": l.kind, "date": l.expires_on.to_string(), "n": days,
+                         "tone": if days <= 30 { "danger" } else { "warn" }, "href": href,
+                         "key": format!("tax_credit_lapses:{}", l.id), "period_end": l.origin_end.to_string() }));
+    }
+    out
+}
+
+/// The daily reminders (no company key needed): one email when a filed return or a disclosure stays unpaid after its
+/// due date, and one 90 and 30 days before a credit lapses.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    if st.mailer.is_none() {
+        return Ok(0);
+    }
+    let today = filings::today();
+    let companies: Vec<Uuid> =
+        sqlx::query_scalar("SELECT DISTINCT company_id FROM tax_account_entries").fetch_all(&st.db).await?;
+    let mut sent = 0;
+    for cid in companies {
+        let reminders: bool =
+            sqlx::query_scalar("SELECT reminders FROM companies WHERE id = $1").bind(cid).fetch_one(&st.db).await?;
+        if !reminders {
+            continue;
+        }
+        let acc = compute(&load(&st.db, cid).await?, today);
+        let mut due: Vec<(String, Date, String, (String, String))> = Vec::new();
+        for o in acc.obligations.iter().filter(|o| o.state == "overdue") {
+            let what = match o.disclosure_id {
+                Some(d) => format!("unpaid:{d}"),
+                None => "unpaid".to_string(),
+            };
+            due.push((
+                o.kind.clone(),
+                o.period_start.unwrap_or(o.period_end),
+                what,
+                mail::tax_unpaid(&o.kind, o.period_end, o.due, o.outstanding),
+            ));
+        }
+        for l in &acc.lots {
+            let days = (l.expires_on - today).whole_days();
+            let Some(stage) = [30, 90].into_iter().find(|t| (0..=*t).contains(&days)) else { continue };
+            if l.state != "expiring" {
+                continue;
+            }
+            let key = format!("{}_credit", l.kind);
+            due.push((
+                key,
+                l.origin_end,
+                format!("lapse_{stage}:{}", l.id),
+                mail::credit_lapses(&l.kind, l.origin_end, l.expires_on, l.remaining),
+            ));
+        }
+        for (kind, start, stage, (subject, body)) in due {
+            let fresh = sqlx::query(
+                "INSERT INTO reminder_log (company_id, kind, period_start, stage) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(cid)
+            .bind(&kind)
+            .bind(start)
+            .bind(&stage)
+            .execute(&st.db)
+            .await?
+            .rows_affected()
+                == 1;
+            if !fresh {
+                continue;
+            }
+            let link = format!("{}/c/{cid}/tax?tab=account", st.cfg.public_url);
+            mail::send_later(st, admins(&st.db, cid).await?, subject, format!("{body}\n{link}{}", mail::FOOTER));
+            crate::audit(
+                &st.db,
+                Some(cid),
+                None,
+                "tax.reminder_sent",
+                json!({ "kind": kind, "period_start": start.to_string(), "stage": stage }),
+                "",
+            )
+            .await;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+/// Owners and admins: the people who pay the FTA and record what it decided.
+pub async fn admins(db: &PgPool, company: Uuid) -> AppResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 AND m.role IN ('owner', 'admin')",
+    )
+    .bind(company)
+    .fetch_all(db)
+    .await?)
+}
+
+/// The state of a filed return for the tax calendar: `None` when the return is not in the account (filed before it
+/// existed), else its outstanding tax.
+pub fn outstanding(acc: &Account, kind: &str, start: Date) -> Option<Decimal> {
+    acc.obligation(kind, start).map(|o| o.outstanding)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    fn entry(entry: &str, kind: &str, start: Option<Date>, amount: &str, on: Date) -> Entry {
+        Entry {
+            id: Uuid::now_v7(),
+            kind: kind.into(),
+            period_start: start,
+            disclosure_id: None,
+            entry: entry.into(),
+            amount: d(amount),
+            on_date: on,
+            due_on: None,
+            origin_end: None,
+            refund_id: None,
+            reference: None,
+            bank_tx_id: None,
+        }
+    }
+
+    fn assessed(start: Date, end: Date, due: Date, amount: &str, on: Date) -> Entry {
+        Entry { due_on: Some(due), origin_end: Some(end), ..entry("assessed", "vat", Some(start), amount, on) }
+    }
+
+    #[test]
+    fn penalty_dates_follow_the_month_rule() {
+        // Due 28 January 2027: charged 29 January, 1 March (no 29 February), 29 March.
+        let dates: Vec<Date> = monthly(date!(2027 - 01 - 29)).take(3).collect();
+        assert_eq!(dates, [date!(2027 - 01 - 29), date!(2027 - 03 - 01), date!(2027 - 03 - 29)]);
+        // A 31st: 31 March, 1 May (no 31 April), 31 May.
+        let dates: Vec<Date> = monthly(date!(2027 - 03 - 31)).take(3).collect();
+        assert_eq!(dates, [date!(2027 - 03 - 31), date!(2027 - 05 - 01), date!(2027 - 05 - 31)]);
+        // Month or part: three from 29 April 2026 to 1 July 2026, four to 20 August.
+        assert_eq!(months_or_part(date!(2026 - 04 - 29), date!(2026 - 07 - 01)), 3);
+        assert_eq!(months_or_part(date!(2026 - 04 - 29), date!(2026 - 08 - 20)), 4);
+        assert_eq!(months_or_part(date!(2026 - 04 - 29), date!(2026 - 04 - 28)), 0);
+        assert_eq!(months_or_part(date!(2026 - 04 - 29), date!(2026 - 04 - 29)), 1);
+    }
+
+    #[test]
+    fn late_payment_is_fourteen_percent_a_year_monthly() {
+        // 100,000.00 due 28 January 2027: 1,166.67 on 29 January, then on 1 March and 29 March.
+        let p = |today| late_payment("vat", d("100000"), date!(2027 - 01 - 28), &[], today);
+        assert_eq!(p(date!(2027 - 01 - 28)), Some(d("0.00")), "nothing on the due date");
+        assert_eq!(p(date!(2027 - 01 - 29)), Some(d("1166.67")));
+        assert_eq!(p(date!(2027 - 02 - 28)), Some(d("1166.67")));
+        assert_eq!(p(date!(2027 - 03 - 01)), Some(d("2333.33")));
+        assert_eq!(p(date!(2027 - 03 - 29)), Some(d("3500.00")));
+        // 10,000 due 28 October 2026, paid 15 November: one month; paid 1 December: two.
+        let paid =
+            |on| late_payment("vat", d("10000"), date!(2026 - 10 - 28), &[(on, d("10000"))], date!(2027 - 06 - 01));
+        assert_eq!(paid(date!(2026 - 11 - 15)), Some(d("116.67")));
+        assert_eq!(paid(date!(2026 - 12 - 01)), Some(d("233.33")));
+        // Paid on the due date: nothing; on the day after: the first month.
+        assert_eq!(paid(date!(2026 - 10 - 28)), Some(d("0.00")));
+        assert_eq!(paid(date!(2026 - 10 - 29)), Some(d("116.67")));
+        // 6,000 on time and 4,000 on 10 December: 93.33.
+        let parts = [(date!(2026 - 10 - 28), d("6000")), (date!(2026 - 12 - 10), d("4000"))];
+        assert_eq!(
+            late_payment("vat", d("10000"), date!(2026 - 10 - 28), &parts, date!(2027 - 06 - 01)),
+            Some(d("93.33"))
+        );
+        // Before 14 April 2026 the old rule applied: no estimate; Corporate Tax had the monthly rule from August 2023.
+        assert_eq!(late_payment("vat", d("1000"), date!(2026 - 04 - 12), &[], date!(2026 - 06 - 01)), None);
+        assert!(late_payment("vat", d("1000"), date!(2026 - 04 - 13), &[], date!(2026 - 06 - 01)).is_some());
+        assert!(late_payment("ct", d("1000"), date!(2025 - 09 - 30), &[], date!(2026 - 06 - 01)).is_some());
+    }
+
+    #[test]
+    fn credits_lapse_five_years_after_their_period() {
+        assert_eq!(expiry(date!(2026 - 03 - 31)), date!(2031 - 03 - 31));
+        assert_eq!(expiry(date!(2028 - 02 - 29)), date!(2033 - 02 - 28));
+        // 1,000 from the quarter ending 31 March 2026: usable on 31 March 2031, lapsed on 1 April 2031.
+        let q1 = assessed(
+            date!(2026 - 01 - 01),
+            date!(2026 - 03 - 31),
+            date!(2026 - 04 - 28),
+            "-1000",
+            date!(2026 - 04 - 20),
+        );
+        let entries = vec![q1.clone()];
+        assert_eq!(compute(&entries, date!(2031 - 03 - 31)).available("vat", date!(2031 - 03 - 31)), d("1000"));
+        let later = compute(&entries, date!(2031 - 04 - 01));
+        assert_eq!((later.available("vat", date!(2031 - 04 - 01)), later.lots[0].lapsed), (d("0"), d("1000")));
+        assert_eq!(later.lots[0].state, "lapsed");
+        // A refund of 400 leaves 600 on the same clock.
+        let refund = entry("refund_requested", "vat", None, "400", date!(2027 - 01 - 10));
+        let acc = compute(&[q1, refund], date!(2031 - 03 - 31));
+        assert_eq!((acc.lots[0].remaining, acc.lots[0].expires_on), (d("600"), date!(2031 - 03 - 31)));
+    }
+
+    #[test]
+    fn credits_offset_later_liabilities_and_refunds() {
+        // January 2026 (monthly): -8,000 lot to 31 January 2031; February +3,000 offsets it; a refund of 2,000 paid.
+        let jan = assessed(
+            date!(2026 - 01 - 01),
+            date!(2026 - 01 - 31),
+            date!(2026 - 03 - 02),
+            "-8000",
+            date!(2026 - 02 - 20),
+        );
+        let feb = assessed(
+            date!(2026 - 02 - 01),
+            date!(2026 - 02 - 28),
+            date!(2026 - 03 - 30),
+            "3000",
+            date!(2026 - 03 - 20),
+        );
+        let acc = compute(&[jan.clone(), feb.clone()], date!(2026 - 04 - 01));
+        assert_eq!((acc.lots[0].remaining, acc.lots[0].expires_on), (d("5000"), date!(2031 - 01 - 31)));
+        let o = acc.obligation("vat", date!(2026 - 02 - 01)).unwrap();
+        assert_eq!((o.offset, o.outstanding, o.state), (d("3000"), d("0"), "paid"));
+        let request = entry("refund_requested", "vat", None, "2000", date!(2026 - 05 - 01));
+        let decided = Entry {
+            refund_id: Some(request.id),
+            ..entry("refund_decided", "vat", None, "2000", date!(2026 - 06 - 01))
+        };
+        let paid =
+            Entry { refund_id: Some(request.id), ..entry("refund_paid", "vat", None, "2000", date!(2026 - 06 - 10)) };
+        let all = [jan, feb, request, decided, paid];
+        let acc = compute(&all, date!(2031 - 01 - 31));
+        assert_eq!((acc.lots[0].remaining, acc.refunds[0].status), (d("3000"), "paid"));
+        // On 1 February 2031 what is left has lapsed.
+        let acc = compute(&all, date!(2031 - 02 - 01));
+        assert_eq!((acc.lots[0].lapsed, acc.available("vat", date!(2031 - 02 - 01))), (d("3000"), d("0")));
+    }
+
+    #[test]
+    fn a_refused_refund_comes_back_on_its_clock() {
+        let q = assessed(
+            date!(2026 - 01 - 01),
+            date!(2026 - 03 - 31),
+            date!(2026 - 04 - 28),
+            "-5000",
+            date!(2026 - 04 - 20),
+        );
+        let request = entry("refund_requested", "vat", None, "5000", date!(2026 - 05 - 01));
+        let decided = Entry {
+            refund_id: Some(request.id),
+            ..entry("refund_decided", "vat", None, "3500", date!(2026 - 07 - 01))
+        };
+        let acc = compute(&[q, request, decided], date!(2026 - 08 - 01));
+        assert_eq!(
+            (acc.lots[0].remaining, acc.lots[0].refunded, acc.refunds[0].approved),
+            (d("1500"), d("3500"), Some(d("3500")))
+        );
+    }
+
+    #[test]
+    fn payments_settle_and_overpayments_become_credit() {
+        let q = assessed(
+            date!(2026 - 07 - 01),
+            date!(2026 - 09 - 30),
+            date!(2026 - 10 - 28),
+            "10000",
+            date!(2026 - 10 - 20),
+        );
+        let first = entry("payment", "vat", Some(date!(2026 - 07 - 01)), "6000", date!(2026 - 10 - 28));
+        let acc = compute(&[q.clone(), first.clone()], date!(2026 - 11 - 01));
+        let o = acc.obligation("vat", date!(2026 - 07 - 01)).unwrap();
+        assert_eq!((o.outstanding, o.state, o.penalty_estimate), (d("4000"), "overdue", Some(d("46.67"))));
+        let second = entry("payment", "vat", Some(date!(2026 - 07 - 01)), "4000", date!(2026 - 12 - 10));
+        let acc = compute(&[q.clone(), first.clone(), second], date!(2027 - 01 - 01));
+        let o = acc.obligation("vat", date!(2026 - 07 - 01)).unwrap();
+        assert_eq!(
+            (o.outstanding, o.state, o.settled_on, o.penalty_estimate),
+            (d("0"), "paid", Some(date!(2026 - 12 - 10)), Some(d("93.33")))
+        );
+        let over = entry("payment", "vat", Some(date!(2026 - 07 - 01)), "4500", date!(2026 - 12 - 10));
+        let acc = compute(&[q, first, over], date!(2027 - 01 - 01));
+        assert_eq!((acc.lots.len(), acc.lots[0].remaining, acc.lots[0].source), (1, d("500"), "overpayment"));
+        // A penalty the FTA charged is owed too, and a later credit pays it.
+        let filed = assessed(
+            date!(2026 - 10 - 01),
+            date!(2026 - 12 - 31),
+            date!(2027 - 01 - 28),
+            "1000",
+            date!(2027 - 01 - 20),
+        );
+        let penalty = entry("penalty", "vat", Some(date!(2026 - 10 - 01)), "1000", date!(2027 - 02 - 15));
+        let credit = assessed(
+            date!(2027 - 01 - 01),
+            date!(2027 - 03 - 31),
+            date!(2027 - 04 - 28),
+            "-5000",
+            date!(2027 - 04 - 10),
+        );
+        let acc = compute(&[filed, penalty, credit], date!(2027 - 05 - 01));
+        let o = acc.obligation("vat", date!(2026 - 10 - 01)).unwrap();
+        assert_eq!((o.outstanding, o.offset, acc.lots[0].remaining), (d("0"), d("2000"), d("3000")));
+    }
+
+    #[test]
+    fn a_payment_dated_before_the_filing_was_recorded_counts() {
+        // Paid on 20 October, the return marked filed here on 30 October (due 28 October): paid on time, and a credit
+        // of the account is not used for it.
+        let credit = assessed(
+            date!(2026 - 04 - 01),
+            date!(2026 - 06 - 30),
+            date!(2026 - 07 - 28),
+            "-500",
+            date!(2026 - 07 - 20),
+        );
+        let q = assessed(
+            date!(2026 - 07 - 01),
+            date!(2026 - 09 - 30),
+            date!(2026 - 10 - 28),
+            "10000",
+            date!(2026 - 10 - 30),
+        );
+        let paid = entry("payment", "vat", Some(date!(2026 - 07 - 01)), "10000", date!(2026 - 10 - 20));
+        let acc = compute(&[credit, q, paid], date!(2027 - 01 - 01));
+        let o = acc.obligation("vat", date!(2026 - 07 - 01)).unwrap();
+        assert_eq!(
+            (o.outstanding, o.offset, o.state, o.settled_on, o.penalty_estimate),
+            (d("0"), d("0"), "paid", Some(date!(2026 - 10 - 20)), Some(d("0.00")))
+        );
+        assert_eq!(acc.available("vat", date!(2027 - 01 - 01)), d("500"));
+    }
+}

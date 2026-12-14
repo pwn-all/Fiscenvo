@@ -18,8 +18,20 @@ use crate::error::AppResult;
 use crate::validate::{Errors, Input};
 
 /// In the order the wizard shows them; `web/src/lib/setup.ts` keeps the same list.
-pub const STEPS: &[&str] =
-    &["email", "einvoicing", "ai", "payments", "phone", "messengers", "bank", "fx", "migrate", "crm", "team"];
+pub const STEPS: &[&str] = &[
+    "email",
+    "einvoicing",
+    "corrections",
+    "ai",
+    "payments",
+    "phone",
+    "messengers",
+    "bank",
+    "fx",
+    "migrate",
+    "crm",
+    "team",
+];
 const MARKS: &[&str] = &["done", "skipped"];
 
 /// `companies.setup`: what owners and admins marked, by step, and the dashboard reminder dismissed.
@@ -31,13 +43,16 @@ struct Marks {
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/companies/{cid}/setup", get(get_setup).put(put_setup))
+    Router::new()
+        .route("/api/companies/{cid}/setup", get(get_setup).put(put_setup))
+        .route("/api/companies/{cid}/certification", get(certification))
 }
 
 /// Steps whose service is configured, read from the service's own data.
 async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static str>> {
     let r = sqlx::query(
         "SELECT c.smtp_enc IS NOT NULL AS email, c.ai_enabled AS ai, c.calls_enc IS NOT NULL AS phone, \
+                c.adjusting_entries_only AS corrections, \
                 EXISTS (SELECT 1 FROM plugin_installs p WHERE p.company_id = c.id AND p.enabled \
                         AND 'payments.provider' = ANY(p.granted)) AS pay_plugin, \
                 c.messenger_enabled OR EXISTS (SELECT 1 FROM messenger_bots b WHERE b.company_id = c.id) AS messengers, \
@@ -58,6 +73,8 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
     let on = [
         ("email", r.get("email")),
         ("einvoicing", asp.provider != "none" && crate::asp::environment(&asp) == "live"),
+        // Corrections by adjusting entries only (FTA checklist 2.23): what the onboarding recommends a registrant.
+        ("corrections", r.get("corrections")),
         ("ai", r.get("ai")),
         ("payments", (pay.provider == "stripe" && pay.secret_key.is_some()) || r.get::<bool, _>("pay_plugin")),
         ("phone", r.get("phone")),
@@ -141,6 +158,43 @@ async fn put_setup(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
         .await?;
     tx.commit().await?;
     Ok(Json(states(&marks, &configured(&st, &ctx).await?)))
+}
+
+/// What the running configuration shows of the FTA's software requirements (docs/fta/checklist.md; B100): each item
+/// met or not, with what to do. `conforming` only when every item is met: corrections by adjusting entries off can never
+/// show a conforming configuration (checklist 2.23).
+async fn certification(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let r = sqlx::query(
+        "SELECT c.adjusting_entries_only, c.vat_period_months IS NOT NULL AS calendar, c.books_closed_until, \
+                EXISTS (SELECT 1 FROM audit_log a WHERE a.company_id = c.id AND a.action = 'data.exported' \
+                        AND a.details->>'format' = 'full' AND a.created_at > now() - interval '31 days') AS backup \
+         FROM companies c WHERE c.id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    let profile = ctx.profile(&st.db).await?;
+    let sha = tokio::task::spawn_blocking(crate::version::binary_sha256).await.ok().flatten();
+    let vendor = st.cfg.fta_vendor_name.is_some() && st.cfg.fta_registration.is_some();
+    let closed: Option<time::Date> = r.get("books_closed_until");
+    let items = [
+        ("adjusting_entries_only", r.get::<bool, _>("adjusting_entries_only"), "/accounting?tab=settings"),
+        ("official_build", crate::version::official() && sha.is_some(), "/settings?tab=security"),
+        ("vendor_metadata", vendor, "/settings?tab=security"),
+        ("tax_calendar", r.get::<bool, _>("calendar"), "/settings?tab=tax"),
+        ("trn", !profile.vat_registered || profile.trn.is_some(), "/settings?tab=company"),
+        ("recent_backup", r.get::<bool, _>("backup"), "/settings?tab=data"),
+        ("books_closed", closed.is_some(), "/accounting?tab=close"),
+    ];
+    let out: Vec<Value> = items
+        .iter()
+        .map(|(key, ok, href)| json!({ "key": key, "ok": ok, "href": format!("/c/{}{href}", ctx.id) }))
+        .collect();
+    Ok(Json(json!({
+        "items": out, "conforming": items.iter().all(|(_, ok, _)| *ok),
+        "build": { "product": crate::version::product(), "official": crate::version::official(), "binary_sha256": sha },
+    })))
 }
 
 #[cfg(test)]

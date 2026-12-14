@@ -229,8 +229,20 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     status for the failing period and the next four.
   - **Exempt Persons**: the exemption's category, approval and date stop the computation and list what is still
     due; **net interest** from the interest accounts with the AED 12M limitation warning and the related-party add-back.
-- **Email reminders** before VAT and CT deadlines, plus notices for e-invoicing and VAT-refund
-  deadlines.
+- **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
+  late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
+  applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the
+  penalty and sealed exports; corrections of earlier Corporate Tax and Excise returns up to AED 10,000; each filed
+  period's audit file and return files kept in a retained **tax archive**
+  ([details](docs/TAX-FILING.md#fta-account)).
+- **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months, the Exempt Person's
+  application date, and an optional hold on input VAT until the supplier and the supply are verified (FTA Decision
+  13/2026).
+- A **period-close checklist** (bank lines, drafts, approvals, payroll, clearing balances, stock, revaluation, returns)
+  with own tasks and a sign-off before the books are closed; a reconciled purchase reversed and entered again keeps its
+  bank match; a configuration readiness view against the FTA's requirements.
+- **Email reminders** before VAT, Excise and CT deadlines, for returns filed but unpaid and credits about to lapse,
+  plus notices for e-invoicing and VAT-refund deadlines.
 - An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the
   default is a guided manual filing ([why](docs/TAX-FILING.md)).
 - An optional **AI assistant (Claude, ChatGPT, Grok, Gemini, Qwen or DeepSeek)** with your own API key and explicit consent: it reads

@@ -411,10 +411,41 @@ async fn excise_from_import_to_filed_return() {
         .ok(
             "POST",
             &format!("{oct}/mark-filed"),
-            Some(json!({ "reference": "EX200-778899", "filed_at": "2026-11-12", "paid_at": "2026-11-14" })),
+            Some(json!({ "reference": "EX200-778899", "filed_at": "2026-11-12" })),
         )
         .await;
     assert_eq!(filed["status"], "filed");
+    // Paid on 14 November by a bank transfer, categorised to 2150 with the return it pays (the FTA account).
+    let payable = num(&filed["excise"]["payable"]);
+    assert!(payable > Decimal::ZERO, "{}", filed["excise"]);
+    let account = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Main", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    let statement = format!(
+        "Account;AE070331234567890123456\n\nTransaction Date;Description;Ref No.;Debit;Credit;Running Balance\n\
+         14/11/2026;FTA EXCISE;EX10;{payable};;0.00\n"
+    );
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{}/import", account["id"].as_str().unwrap()),
+        Some(json!({ "content": statement, "filename": "s" })),
+    )
+    .await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions"), None).await;
+    let paid = lines["items"].as_array().unwrap().iter().find(|t| t["reference"] == "EX10").unwrap()["id"].clone();
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/transactions/{}/categorise", paid.as_str().unwrap()),
+        Some(json!({ "account": "2150", "tax_period": "2026-10-01" })),
+    )
+    .await;
+    let fta = ceo.ok("GET", &format!("{base}/tax-account"), None).await;
+    let o = fta["obligations"].as_array().unwrap().iter().find(|o| o["kind"] == "excise").unwrap().clone();
+    assert_eq!((o["outstanding"].as_str(), o["settled_on"].as_str()), (Some("0.00"), Some("2026-11-14")), "{o}");
     let (status, err) = ceo
         .call(
             "POST",

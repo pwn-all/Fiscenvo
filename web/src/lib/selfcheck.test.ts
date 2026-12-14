@@ -992,12 +992,12 @@ test('first setup: next untouched step wraps around, skipped steps stay unfinish
 		steps: { ...Object.fromEntries(SETUP_STEPS.map((id) => [id, 'todo'])), ...marks } as SetupStatus['steps'],
 		dismissed
 	});
-	const s = status({ email: 'done', einvoicing: 'skipped', ai: 'done' });
+	const s = status({ email: 'done', einvoicing: 'skipped', corrections: 'done', ai: 'done' });
 	assert.equal(nextStep(s, 'email'), 'payments', 'skipped and done steps are not reopened');
 	assert.equal(nextStep(status({ team: 'skipped', email: 'done' }), 'team'), 'einvoicing', 'wraps to the start');
 	assert.equal(nextStep(status(Object.fromEntries(SETUP_STEPS.map((id) => [id, 'skipped']))), 'bank'), null);
 	assert.deepEqual(unfinished(s).slice(0, 2), ['einvoicing', 'payments']);
-	assert.equal(untouched(s).length, SETUP_STEPS.length - 3);
+	assert.equal(untouched(s).length, SETUP_STEPS.length - 4);
 	assert.ok(showReminder(s) && !showReminder(status({}, true)) && !showReminder(null));
 	assert.ok(!showReminder(status(Object.fromEntries(SETUP_STEPS.map((id) => [id, 'done'])))), 'nothing left');
 	assert.ok(isStep('crm') && !isStep('fax') && !isStep(null));

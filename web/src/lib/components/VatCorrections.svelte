@@ -8,18 +8,24 @@
 	let {
 		corrections = $bindable(),
 		errors,
-		editable
-	}: { corrections: VatCorrection[]; errors: Record<string, string>; editable: boolean } = $props();
+		editable,
+		excise = false
+	}: { corrections: VatCorrection[]; errors: Record<string, string>; editable: boolean; excise?: boolean } = $props();
 
 	const BOXES = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '3', '4', '5', '6', '9', '10'];
-	const boxes = BOXES.map((b) => ({ value: b, label: `${b} · ${b === '9' || b === '10' ? 'IA' : 'OA'}` }));
+	// An excise return's corrections of earlier months (docs/EXCISE.md): boxes 1-5 and 7, value and tax.
+	const boxes = $derived(
+		excise
+			? ['1', '2', '3', '4', '5', '7'].map((b) => ({ value: b, label: b }))
+			: BOXES.map((b) => ({ value: b, label: `${b} · ${b === '9' || b === '10' ? 'IA' : 'OA'}` }))
+	);
 	const err = (i: number, f: string) => errors[`corrections.${i}.${f}`];
 </script>
 
 <section class="card stack">
 	<div class="stack tight">
-		<h2>{t('vc.title')}</h2>
-		<p class="small muted">{t('vc.hint')}</p>
+		<h2>{excise ? t('exc.title') : t('vc.title')}</h2>
+		<p class="small muted">{excise ? t('exc.hint') : t('vc.hint')}</p>
 	</div>
 	{#each corrections as c, i (i)}
 		<div class="grid c3 row-item">
@@ -38,7 +44,7 @@
 	{/each}
 	{#if editable}
 		<div>
-			<button type="button" class="btn" onclick={() => (corrections = [...corrections, { period: '', box: '1b', amount: '', vat: '', note: '' }])}>
+			<button type="button" class="btn" onclick={() => (corrections = [...corrections, { period: '', box: excise ? '1' : '1b', amount: '', vat: '', note: '' }])}>
 				{t('vc.add')}
 			</button>
 		</div>

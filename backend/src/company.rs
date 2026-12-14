@@ -265,6 +265,17 @@ impl CompanyCtx {
         Ok(tx)
     }
 
+    /// This context with the period-lock state as it is now: for writes a request makes after it filed a return or
+    /// closed the books itself (archiving the period's files), which `begin` would otherwise refuse.
+    pub async fn refreshed(&self, db: &PgPool) -> AppResult<Self> {
+        let (filed, closed): (i64, Option<time::Date>) =
+            sqlx::query_as("SELECT filed_seq, books_closed_until FROM companies WHERE id = $1")
+                .bind(self.id)
+                .fetch_one(db)
+                .await?;
+        Ok(Self { filed_seq: filed, books_closed_until: closed, ..self.clone() })
+    }
+
     pub async fn audit(&self, db: &PgPool, action: &str, details: serde_json::Value) {
         audit(db, Some(self.id), Some(self.auth.user_id), action, self.via(details), &self.auth.ip).await;
     }
@@ -750,6 +761,9 @@ pub async fn list_for_user(st: &AppState, auth: &Auth) -> AppResult<Vec<serde_js
 struct CreateIn {
     profile: CompanyProfile,
     logo: Option<String>,
+    /// "Corrections by adjusting entries only" from the start (docs/LEDGER.md): the web app's onboarding sends it on
+    /// for a VAT-registered company unless the owner turns it off (B100).
+    adjusting_entries_only: Option<bool>,
 }
 
 /// Creates a company and generates its keys: a random company key (DEK) sealed to the owner,
@@ -769,14 +783,15 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     let recovery_public = crypto::public_key(&crypto::recovery_secret(&recovery_raw));
     let mut tx = st.db.begin().await?;
     let created_at: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO companies (id, recovery_public_key, recovery_wrapped_dek, data, logo_enc) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING created_at",
+        "INSERT INTO companies (id, recovery_public_key, recovery_wrapped_dek, data, logo_enc, adjusting_entries_only) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",
     )
     .bind(id)
     .bind(recovery_public.as_slice())
     .bind(crypto::seal(&recovery_public, &recovery_aad(id, 1), dek.as_ref())?)
     .bind(seal_doc(&dek, "companies", id, &req.profile))
     .bind(logo.map(|l| crypto::encrypt(&dek, format!("companies-logo:{id}").as_bytes(), &l)))
+    .bind(req.adjusting_entries_only.unwrap_or(false))
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO memberships (company_id, user_id, role, wrapped_dek) VALUES ($1, $2, 'owner', $3)")

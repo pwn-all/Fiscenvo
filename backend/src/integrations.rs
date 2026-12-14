@@ -387,6 +387,8 @@ const CRITICAL_VERBS: &[&str] = &[
     // A write-off claims VAT back in the return; its notice is emailed to the customer.
     "write-offs",
     "bad-debt-notice",
+    // Closing the books from the period-close checklist: what `ledger/settings` does with a PUT.
+    "close",
 ];
 
 fn insufficient(scope: Scope) -> AppError {

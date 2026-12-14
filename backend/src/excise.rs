@@ -870,6 +870,7 @@ pub async fn figures(
     ctx: &CompanyCtx,
     p: &Period,
     adj: &std::collections::BTreeMap<String, Decimal>,
+    corrections: &[filings::Correction],
 ) -> AppResult<(Value, Vec<filings::Check>)> {
     let Some(b) = Books::load(st, ctx, true).await? else {
         return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first"));
@@ -882,6 +883,15 @@ pub async fn figures(
         (r.0, r.1) = (r.0 + e.value, r.1 + e.tax.abs());
     }
     rows.insert("5", (a("5_value"), a("5")));
+    // Errors of earlier months corrected here, in the box they belong to (B096; Executive Regulation of the Tax
+    // Procedures Law Art. 10(1)(b): up to AED 10,000 of tax for one month, else a voluntary disclosure).
+    let mut by_month: std::collections::BTreeMap<&str, Decimal> = std::collections::BTreeMap::new();
+    for c in corrections {
+        if let Some(r) = rows.get_mut(c.box_id.as_str()) {
+            (r.0, r.1) = (r.0 + c.amount, r.1 + c.vat);
+            *by_month.entry(&c.period).or_default() += if c.box_id == "7" { -c.vat } else { c.vat };
+        }
+    }
     let total = ["1", "2", "3", "4", "5"]
         .iter()
         .fold((Decimal::ZERO, Decimal::ZERO), |t, k| (t.0 + rows[k].0, t.1 + rows[k].1));
@@ -912,6 +922,9 @@ pub async fn figures(
             checks.push(filings::Check { code: code.into(), severity: severity.into(), count: refs.len(), refs });
         }
     };
+    let limit = Decimal::from(10_000);
+    let over: Vec<String> = by_month.iter().filter(|(_, t)| **t > limit).map(|(m, _)| m.to_string()).collect();
+    check("excise_correction_needs_voluntary_disclosure", "error", over);
     let in_period = |d: &str| v::parse_date(d).is_some_and(|d| p.start <= d && d <= p.end);
     let has_excise = |s: &Stored| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some()));
     check(
@@ -1006,8 +1019,9 @@ pub async fn check_adjustments(
     ctx: &CompanyCtx,
     p: &Period,
     adj: &std::collections::BTreeMap<String, Decimal>,
+    corrections: &[filings::Correction],
 ) -> AppResult<()> {
-    let (fig, _) = figures(st, ctx, p, adj).await?;
+    let (fig, _) = figures(st, ctx, p, adj, corrections).await?;
     if deductible_negative(&fig) {
         return Err(AppError::field("adjustments.7", "out_of_range"));
     }

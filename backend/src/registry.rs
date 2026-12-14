@@ -281,6 +281,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::portal::ROTATED,
     crate::suppliers::ROTATED,
     crate::verification::ROTATED,
+    crate::disclosures::ROTATED,
+    crate::closing::ROTATED,
     crate::supplier_portal::ROTATED,
     crate::supplier_payments::ROTATED,
     crate::pos::ROTATED,
@@ -329,6 +331,8 @@ pub async fn module_postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     all.extend(payroll::postings(st, ctx).await?);
     all.extend(claims::postings(st, ctx).await?);
     all.extend(crate::pos::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
+    // Voluntary disclosures: the tax difference and the penalty, on the day each was submitted (docs/TAX-FILING.md).
+    all.extend(crate::disclosures::postings(st, ctx).await?.into_iter().map(|p| (None, p)));
     Ok(all)
 }
 
@@ -360,6 +364,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "supplier_portal": crate::supplier_portal::automate(st, ctx).await?,
         // Automation rules act on the records as the steps above left them (invoices issued, payments synced).
         "rules": crate::rules::automate(st, ctx).await?,
+        // VAT registration thresholds and the Exempt Person application: one email each (docs/TAX-FILING.md).
+        "tax": crate::filings::automate(st, ctx).await?,
         // Last: a pack reports on the books as the steps above left them.
         "packs": packs::automate(st, ctx).await?,
     }))

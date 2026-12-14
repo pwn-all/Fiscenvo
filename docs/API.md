@@ -923,13 +923,13 @@ The "Set up services" step of the onboarding wizard and the dashboard's "Finish 
 
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
-| GET | `/api/companies/:cid/setup` | – | `{steps: {email, einvoicing, ai, payments, phone, messengers, bank, fx, migrate, crm, team: "done" \| "skipped" \| "todo"}, dismissed}` |
+| GET | `/api/companies/:cid/setup` | – | `{steps: {email, einvoicing, corrections, ai, payments, phone, messengers, bank, fx, migrate, crm, team: "done" \| "skipped" \| "todo"}, dismissed}` |
 | PUT | `/api/companies/:cid/setup` | `{step, state: "done" \| "skipped" \| "todo"}` and/or `{dismissed: bool}` | same as GET. `422 step: required \| invalid`, `state: required \| invalid`; `todo` clears a mark |
 
 A step is `done` while its service is configured, whatever was marked: an SMTP server, an e-invoicing
 provider other than `none`, AI switched on, a Stripe key or an enabled plugin granted `payments.provider`,
 the company's own Twilio account, messengers on or the company's own bot, a bank account, an exchange-rate
-provider chosen in Settings (`fx`), records moved
+provider chosen in Settings (`fx`), corrections by adjusting entries only on (`corrections`), records moved
 from Zoho Books, QuickBooks, Xero or Tally, a customer (not in the trash), an invitation or a second
 member. Otherwise it is what an owner or admin marked (`done` also covers services that need nothing set,
 such as calls on the server's Twilio account).
@@ -1230,7 +1230,7 @@ type Expense = ExpenseInput & {
 | GET | `/api/companies/:cid/expenses?from=&to=` | – | `[Expense]` newest first |
 | POST | `/api/companies/:cid/expenses` | `ExpenseInput & { allow_duplicate? }` | `201 Expense` |
 | GET / PUT / DELETE | `/api/companies/:cid/expenses/:id` | `ExpenseInput & { updated_at?, allow_duplicate? }` | `Expense` / `204`. `409 landed_cost`: an edit would leave less cost than the posted landed costs and billed receipts took (or make it capitalised or a credit note); cancel the landed costs first ([ITEMS.md](ITEMS.md#landed-costs)) |
-| POST | `/api/companies/:cid/expenses/:id/reverse` | `{ updated_at?, replacement?: ExpenseInput & { allow_duplicate? } }` | `201 { reversed: Expense, replacement: Expense \| null }`: reverses a posted purchase and, with `replacement`, enters the corrected copy in the same transaction (see below) |
+| POST | `/api/companies/:cid/expenses/:id/reverse` | `{ updated_at?, replacement?: ExpenseInput & { allow_duplicate? }, rematch? }` | `201 { reversed: Expense, replacement: Expense \| null }`: reverses a posted purchase and, with `replacement`, enters the corrected copy in the same transaction (see below); with `rematch: true` a bank line matched to it moves to the copy in that transaction (same amount, currency and supplier: `422 replacement: required \| rematch_mismatch`, `409 approval_pending`; needs the bank area); without it `409 reconciled` |
 | PUT | `/api/companies/:cid/expenses/:id/attachment` | `{file: dataUrl \| null}` | `204` (png, jpeg, webp, pdf; max 5 MiB). The file it replaces or removes is kept as a version; the old and new SHA-256 go into the purchase's history and the audit entry `expense.attachment_updated` (`old_sha256`, `new_sha256`). With corrections by adjusting entries only, a booked purchase's file cannot be removed (`409 adjusting_entries_only`); in a filed period or closed books `409 period_locked` |
 | GET | `/api/companies/:cid/expenses/:id/attachment` | – | file bytes (the current version) |
 | GET | `/api/companies/:cid/expenses/:id/attachments` | – | every version, oldest first: `[{version, sha256, type, size, pages, added_by, added_at, removed_by, removed_at, current}]` ([FILES.md](FILES.md#purchase-files)) |
@@ -1324,6 +1324,8 @@ type TaxSettings = {
   rc_declarations: "refuse" | "warn"; // a reverse-charge line without the buyer's declarations or its verified TRN:
                                   // refused on issue (default) or issued and flagged in the VAT return (PUT: left
                                   // out, unchanged; 422 rc_declarations: invalid)
+  defer_unverified_vat: boolean;  // keep input VAT out of box 9 until the supplier and the supply are verified
+                                  // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged)
 };
 ```
 
@@ -1497,20 +1499,31 @@ through a live provider), `einvoice_not_reported` (sent, but the provider has no
 tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
 `bank_income`, `expense_pending_approval`, `income_outside_documents`, `box6_differs_from_customs`,
 `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
-`correction_later_than_required`; excise: `excise_credit_notes`,
-`excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`.
+`correction_later_than_required`, `input_tax_deferred`, `input_tax_released`; excise: `excise_credit_notes`,
+`excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
+Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`.
+
+The filing also answers `ct_errors` (Corporate Tax), `offer_close_books` (a filed Corporate Tax return while the books
+are open to its period's end: that day), `deferred_input_tax` and `released_input_tax` (VAT, under the deferral of
+unverified input VAT). `GET /filings` periods carry `outstanding` for a filed return in the FTA account (a filed one
+still owing is `due`, then `overdue`), and the overview a `registration` block:
+`{registered, from, to, supplies, expenses, upcoming, status: "required" | "expected" | "voluntary" |
+"deregistration_due" | null, since?, apply_by?}` (members reaching sales and purchases; [TAX-FILING.md](TAX-FILING.md#registration-thresholds)).
 
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
 | GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`) |
-| PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9, 10 (any sign), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today); on another kind `corrections`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `prefilled`, `box7` |
+| PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?, ct_errors?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9, 10 (any sign), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today), `.box: already_disclosed` (a submitted voluntary disclosure corrected that box of that period); Excise `corrections` take boxes 1-5 and 7 (value and tax); Corporate Tax `ct_errors` (left out: unchanged): `[{period, increase, description}]`, at most 20, `422 ct_errors.N.period: invalid_date \| out_of_range` (an earlier Tax Period's first day) `\| already_disclosed`, `.increase` (0.01 and up), `.description: required \| too_long`; on another kind `corrections` (Corporate Tax), `ct_errors`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `ct_errors`, `prefilled`, `box7` |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item; an item with `reason` needs the note (`422 note: required`) |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
-| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure` or `correction_no_tax_difference` is raised. Audited `filing.approved` in the same transaction |
+| POST | `…/:kind/:start/approve` | – | admin+ | every checklist item confirmed (`409 checklist_incomplete`, also for an item a check adds) → freezes a snapshot, status `approved`; `409 voluntary_disclosure_required` while a check `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `excise_correction_needs_voluntary_disclosure` or `ct_correction_needs_voluntary_disclosure` is raised. Audited `filing.approved` in the same transaction |
 | POST | `…/:kind/:start/reopen` | – | admin+ | back to `open` (not after `filed`); a `submitted` return's integrator reference is kept in the audit entry `filing.reopened` (`submission`) |
 | POST | `…/:kind/:start/submit` | – | admin+ | `approved` → sends to the integrator (`http`) → `submitted`/`filed`; `manual` → `409` |
 | POST | `…/:kind/:start/mark-filed` | `{reference, filed_at, paid_at?, accept_changes?}` | admin+ | `approved`/`submitted` → `filed`; locks the VAT period (excise: changes to excise goods dated in the month, EXCISE.md "Period lock"). VAT and Excise: holds the company row and counts the filing, so a write into the period that began before is refused (`409 period_locked`); when the books changed after approval, `409 changed_since_approval` unless `accept_changes: true` (the approved figures were filed; audited `filing.filed` with `accepted_changes`) |
+| POST | `…/:kind/:start/archive` | – | admin+ | a filed VAT or Excise return's audit file, seal, return files and audit trail kept again in Files → Tax archive (versions); answers the archive (`409 not_filed`) |
+| GET | `/api/companies/:cid/filings/archive` | – | all (Tax) | `{folder_id, retention_years, periods: [{folder_id, name, files: FileItem[]}]}`; `null` before anything was archived and for a member the folder is closed to (owners and admins only: it holds the audit trail) |
+| GET | `/api/companies/:cid/filings/vat/:start/refund-documents?format=csv\|xlsx\|pdf&limit=` | – | accountant+ (Tax and Purchases) | the period's purchases with the most input tax (20 by default, at most 200), sealed: support for a refund application (VAT311) |
 | GET | `…/:kind/:start/export?format=json\|csv` | – | all | EmaraTax-ready figures (file download); VAT also `xlsx` (the VAT 201 boxes in EmaraTax order under the taxpayer's name and TRN, the period, due date, status and the software name and version) and `xml` (the same content as `<VATReturn form="VAT201">`); excise also `xlsx` and `pdf`: the EX200 boxes and every declaration line. Every file of every kind is sealed (JSON `signature`, a last CSV row `"signature"`, a last XLSX row `Signature`, a last XML element `<Signature>`, a last PDF comment line `%fiscenvo-seal`: `hmac-sha256:<key id>:<hex>` over the file's content, [TAX-FILING.md](TAX-FILING.md#return-files)); the VAT CSV ends with the return's details (`form`, `taxpayer`, `trn`, `period_start`, `period_end`, `status`, `software`, `generated_at`) before the seal. With `FTA_VENDOR_NAME` and `FTA_VENDOR_REGISTRATION` set, every VAT file and every JSON export carries them (`vendor_name`, `vendor_fta_registration`) |
 | POST | `/api/companies/:cid/filings/check-file` | `{file, seal?}` (data URL, at most 6 MB decoded; `seal`: the text of an FTA Audit File's `.seal` file, at most 1,000 characters) | all | `{format: "json" \| "csv" \| "xlsx" \| "xml" \| "pdf" \| "faf", status: "unchanged" \| "changed" \| "unknown_key" \| "unsigned"}`: whether a return file (VAT, Excise, the Corporate Tax pack and its transfer pricing schedule) is still exactly as this server exported it (`unknown_key`: sealed by another server; `unsigned`: no seal found). With a `seal` the file is checked as the FTA Audit File it seals ([FAF.md](FAF.md#seal)), whatever its first bytes (one saved again with other line ends reads as `changed`); without it, `{format: "faf", status: "unsigned"}`. Nothing is stored. `422 file: invalid \| too_large`, `seal: too_long` |
 
@@ -1518,6 +1531,107 @@ Every change is written only over the filing as the request read it: a request t
 change (a reopen or AI review against marking the return filed) gets `409 filing_changed`; reload and retry.
 A `submit` whose return was reopened (and perhaps approved again) while the integrator answered records
 nothing and gets `409 filing_changed` too: the answer is about figures that are no longer the approved ones.
+
+## FTA account
+
+What filed returns and submitted disclosures assessed, payments, penalties, credits, offsets and refunds
+([TAX-FILING.md](TAX-FILING.md#fta-account)). Amounts are plaintext (the reminders read them without the company key).
+
+| Method | Path | Body | Who | Response |
+| ------ | ---- | ---- | --- | -------- |
+| GET | `/api/companies/:cid/tax-account` | – | all (Tax) | `TaxAccount` |
+| POST | `/api/companies/:cid/tax-account/entries` | `{entry, kind, on_date, amount, reference?, period_start?, disclosure_id?, refund_id?, origin_end?, bank_tx_id?}` | owner, admin | `201 TaxAccount` |
+| DELETE | `/api/companies/:cid/tax-account/entries/:id` | – | owner, admin | `TaxAccount`; `409 assessed` (filing wrote it), `bank_linked` (reset the bank line), `refund_answered` (remove its decision and payments first) |
+
+`entry`: `payment` and `penalty` (on a return filed here, `period_start`, or a submitted disclosure, `disclosure_id`:
+`422 period_start | disclosure_id: not_filed`), `opening` (a credit from before the app; `origin_end` required),
+`offset` (credit the FTA used outside the app) and `refund_requested` (`422 amount: above_available_credit`),
+`refund_decided` (`refund_id`, the approved amount, 0 for a refusal; `409 already_decided`, `422 amount:
+above_requested`), `refund_paid` (`refund_id`; `422 amount: above_approved`). `kind`: `vat`, `excise`, `ct`.
+`on_date` not after today; `amount` 0.01 to 10¹² (0 allowed for a decision); `reference` at most 60 characters. A
+`payment` (money out) or `refund_paid` (money in) may name the bank line it was, categorised to 2100, 2150 or 2600 for
+that tax, of the same amount in AED (`422 bank_tx_id: invalid | amount_mismatch`, `409 already_linked`). Categorising
+a money-out line to one of those accounts with `tax_period` (`POST /bank/transactions/:id/categorise {account,
+tax_period}`, the return's first day) records its payment in the same transaction (`422 tax_period: invalid |
+not_filed`); resetting or categorising the line again removes it. Audited `tax_account.entry_added` and
+`tax_account.entry_removed` (ids only).
+
+```ts
+type TaxAccount = {
+  obligations: { id: string; kind: "vat" | "excise" | "ct"; period_start: string | null; period_end: string;
+                 disclosure_id: string | null; due: string; assessed: string; penalties: string; paid: string;
+                 offset: string; outstanding: string;
+                 penalty_estimate: string | null;   // 14% a year, monthly; null before the rule applied (VAT, Excise: 14 April 2026)
+                 settled_on: string | null; state: "paid" | "unpaid" | "overdue" }[];
+  lots: { id: string; kind: string; source: "return" | "disclosure" | "opening" | "overpayment";
+          period_start: string | null; origin_end: string; amount: string; offset: string; refunded: string;
+          remaining: string; lapsed: string; expires_on: string;   // five years after origin_end
+          state: "available" | "expiring" | "lapsed" | "used" }[];
+  refunds: { id: string; kind: string; amount: string; submitted_on: string; reference: string | null;
+             decided_on: string | null; approved: string | null; paid: string; paid_on: string | null;
+             status: "submitted" | "decided" | "paid" }[];
+  entries: { id: string; kind: string; period_start: string | null; disclosure_id: string | null; entry: string;
+             amount: string; on_date: string; due_on: string | null; origin_end: string | null; refund_id: string | null;
+             reference: string | null; bank_tx_id: string | null }[];
+  available: { vat: string; excise: string; ct: string };   // credit usable today
+  outstanding: { vat: string; excise: string; ct: string };
+};
+```
+
+## Voluntary disclosures
+
+Prepared from a filed return ([TAX-FILING.md](TAX-FILING.md#voluntary-disclosures)); the figures, reason and FTA
+reference are sealed, the dates plaintext.
+
+| Method | Path | Body | Who | Response |
+| ------ | ---- | ---- | --- | -------- |
+| GET | `/api/companies/:cid/disclosures` | – | all (Tax) | `Disclosure[]`, newest first |
+| GET, POST | `/api/companies/:cid/filings/:kind/:start/disclosures` | `{rows, reason, aware_on, audit_notified?, notes?, book_to?}` | POST accountant+ | the return's `Disclosure[]`; `201 Disclosure` (`409 not_filed` for a return not filed here) |
+| GET | `/api/companies/:cid/disclosures/:id` | – | all (Tax) | `Disclosure` |
+| PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
+| DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
+| POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | approved → `submitted`, final; books it and puts its tax in the FTA account (`422 reference`, `submitted_on: invalid_date | out_of_range` before `aware_on` or after today; `409 period_locked` on a closed day; `409 no_difference` when it changes nothing the FTA needs) |
+| GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
+
+`rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,
+Corporate Tax `taxable_income` (no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
+expense or asset account of the chart (`422 book_to: invalid`; left out: nothing is booked for the tax). Audited
+`disclosure.created`, `.updated`, `.approved`, `.submitted`, `.deleted`, `.exported`.
+
+```ts
+type Disclosure = {
+  id: string; kind: "vat" | "excise" | "ct"; period_start: string; period_end: string; return_due: string;
+  status: "draft" | "approved" | "submitted"; aware_on: string;
+  deadline: string;                 // 20 Business Days after aware_on
+  submitted_on: string | null; payment_due: string | null;   // 20 Business Days after the submission
+  rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
+  notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
+  before: object; after: object;    // the figures previously declared and corrected
+  difference: string; route: "required" | "optional" | "next_return";
+  penalty: { months: number; audit: boolean; amount: string };   // 1% a month or part, 15% more after an audit notice
+  outstanding: string | null; paid: boolean;
+};
+```
+
+## Period-close checklist
+
+[LEDGER.md](LEDGER.md#closing-a-period). Accounting area (with sales, purchases and bank to view).
+
+| Method | Path | Body | Who | Response |
+| ------ | ---- | ---- | --- | -------- |
+| GET | `/api/companies/:cid/close/:period_end` | – | all | `{period_start, period_end, closed, books_closed_until, checks: [{key, count, ok, blocking, href}], tasks, ready, signed}` |
+| PUT | `/api/companies/:cid/close/:period_end` | `{tasks: [{id?, title, assignee?, status: "open" \| "done", note?}]}` | accountant+ | the checklist (`422 tasks.N.title`, `.status`, `.assignee: invalid`, `tasks: too_long` above 50) |
+| POST | `/api/companies/:cid/close/:period_end/close` | `{reason?}` | admin+ (API tokens: `full`) | closes the books to the day; `409 close_checks_failed` while a blocking check fails or a task is open, unless an owner gives `reason` (3–500); `409 already_closed` |
+
+Check keys: `bank_unreconciled`, `draft_invoices`, `purchases_pending_approval`, `payroll_not_approved` (blocking);
+`deliveries_not_invoiced`, `clearing_balances`, `negative_stock`, `fx_not_revalued`, `returns_not_filed`.
+
+## Certification readiness
+
+`GET /api/companies/:cid/certification` (owners and admins): `{items: [{key, ok, href}], conforming, build: {product,
+official, binary_sha256}}` with `adjusting_entries_only`, `official_build`, `vendor_metadata`, `tax_calendar`, `trn`,
+`recent_backup` (a full backup in the last 31 days) and `books_closed`; `conforming` only when every item is met.
 
 ## AI assistant settings
 

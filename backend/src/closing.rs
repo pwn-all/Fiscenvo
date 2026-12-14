@@ -1,0 +1,373 @@
+//! The period-close checklist (docs/LEDGER.md "Closing a period"): before the books are closed to a day, the checks
+//! the books can answer themselves, the company's own tasks with whom they are for and their status, and a sign-off.
+//! Closing from it sets the "close the books" date (`ledger::close_books`); with a check failing or a task open only an
+//! owner closes, giving the reason, which is kept with the checklist and in the audit trail.
+//!
+//! Blocking checks: bank lines not reconciled, draft invoices and purchases waiting for approval dated in the period,
+//! payroll runs of its months not approved. To review (shown, not blocking): deliveries not invoiced, balances left on
+//! the clearing accounts (1160 marketplaces, 1170 undeposited funds, 3999 migration clearing), negative stock, foreign
+//! balances not revalued at the period end, VAT and Excise returns of the period not filed.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, State};
+use axum::{Json, Router, routing::get, routing::post};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::ledger::{self, acct};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "close_periods.data",
+    aad: "close_periods",
+    select: "SELECT id, data FROM close_periods WHERE company_id = $1",
+    update: "UPDATE close_periods SET data = $2, updated_at = now() WHERE id = $1",
+}];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Task {
+    pub id: Uuid,
+    pub title: String,
+    /// The member it is for.
+    pub assignee: Option<Uuid>,
+    /// `open` or `done`.
+    pub status: String,
+    pub note: Option<String>,
+    /// Who marked it done, and when (set by the server).
+    pub done_by: Option<String>,
+    pub done_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Data {
+    tasks: Vec<Task>,
+    signed_by: Option<String>,
+    signed_at: Option<String>,
+    /// Why an owner closed with checks failing or tasks open.
+    override_reason: Option<String>,
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/close/{period_end}", get(read).put(update))
+        .route("/api/companies/{cid}/close/{period_end}/close", post(close))
+}
+
+fn end_of(raw: &str) -> AppResult<Date> {
+    v::parse_date(raw).filter(|d| (2000..=2100).contains(&d.year())).ok_or_else(AppError::not_found)
+}
+
+async fn load(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<(Option<Uuid>, Data)> {
+    let row = sqlx::query("SELECT id, data FROM close_periods WHERE company_id = $1 AND period_end = $2")
+        .bind(ctx.id)
+        .bind(end)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(match row {
+        Some(r) => {
+            let id: Uuid = r.get("id");
+            (Some(id), open_doc(&ctx.dek, "close_periods", id, r.get::<Vec<u8>, _>("data").as_slice())?)
+        }
+        None => (None, Data::default()),
+    })
+}
+
+async fn save(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    end: Date,
+    data: &Data,
+) -> AppResult<()> {
+    let id = id.unwrap_or_else(Uuid::now_v7);
+    sqlx::query(
+        "INSERT INTO close_periods (id, company_id, period_end, data) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (company_id, period_end) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(end)
+    .bind(seal_doc(&ctx.dek, "close_periods", id, data))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// One automatic check: how many records fail it, whether that blocks closing, and where to look.
+fn item(key: &str, count: usize, blocking: bool, href: String) -> Value {
+    json!({ "key": key, "count": count, "ok": count == 0, "blocking": blocking, "href": href })
+}
+
+/// The automatic checks of the period `[from, to]`.
+pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Value>> {
+    let c = ctx.id;
+    let unmatched: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bank_transactions WHERE company_id = $1 AND status = 'unmatched' AND date <= $2 \
+         AND voided_at IS NULL",
+    )
+    .bind(c)
+    .bind(to)
+    .fetch_one(&st.db)
+    .await?;
+    let in_period = |d: Option<Date>| d.is_some_and(|d| from <= d && d <= to);
+    let drafts = crate::invoices::load_all(st, ctx)
+        .await?
+        .iter()
+        .filter(|s| s.status == "draft" && in_period(v::parse_date(&s.doc.input.issue_date)))
+        .count();
+    let pending = crate::expenses::pending_ids(st, ctx, from, to).await?.len();
+    let payroll: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM payroll_runs WHERE company_id = $1 AND status = 'draft' AND month <= $2 AND month >= $3",
+    )
+    .bind(c)
+    .bind(to)
+    .bind(from.replace_day(1).unwrap_or(from))
+    .fetch_one(&st.db)
+    .await?;
+    let deliveries = crate::orders::to_invoice(st, ctx).await?["count"].as_u64().unwrap_or(0) as usize;
+    // Balances the books hold at the period's end on the accounts that should be clear.
+    let books = Box::pin(ledger::Books::load(st, ctx)).await?;
+    let postings = books.postings(ledger::Basis::Accrual);
+    let custom = ledger::settings(st, ctx).await?.accounts;
+    let undeposited =
+        ledger::role_code(&custom, acct::UNDEPOSITED_FUNDS).unwrap_or_else(|| acct::UNDEPOSITED_FUNDS.into());
+    let clearing = [acct::MARKETPLACE.to_string(), undeposited, "3999".to_string()];
+    let mut balances: HashMap<&str, Decimal> = HashMap::new();
+    for p in postings.iter().filter(|p| p.date <= to) {
+        for l in p.lines.iter() {
+            if let Some(code) = clearing.iter().find(|c| **c == l.account) {
+                *balances.entry(code.as_str()).or_default() += l.debit - l.credit;
+            }
+        }
+    }
+    let left = balances.values().filter(|b| !b.is_zero()).count();
+    let items = crate::items::load_items(st, ctx).await?;
+    let vals = crate::items::valuations_at(st, ctx, &items, Some(to)).await?;
+    let negative = vals.values().filter(|v| v.on_hand < Decimal::ZERO).count();
+    let revalued = crate::fx::runs(st, ctx).await?.iter().any(|r| r.date == to);
+    let foreign = !books.foreign_currencies(to).is_empty();
+    let unfiled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM filings WHERE company_id = $1 AND kind IN ('vat', 'excise') AND status <> 'filed' \
+         AND period_end <= $2 AND period_end >= $3",
+    )
+    .bind(c)
+    .bind(to)
+    .bind(from)
+    .fetch_one(&st.db)
+    .await?;
+    let s = crate::filings::settings(&st.db, c).await?;
+    // A VAT period of the dates without a return worked on here counts as not filed too.
+    let mut vat_missing = 0;
+    if let Some(s) = &s {
+        let mut cursor = to;
+        loop {
+            let p = crate::filings::vat_period(s, cursor);
+            if p.end < from {
+                break;
+            }
+            if p.end <= to {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2)",
+                )
+                .bind(c)
+                .bind(p.start)
+                .fetch_one(&st.db)
+                .await?;
+                vat_missing += usize::from(!exists);
+            }
+            let Some(prev) = p.start.previous_day() else { break };
+            cursor = prev;
+        }
+    }
+    let base = format!("/c/{c}");
+    Ok(vec![
+        item("bank_unreconciled", unmatched as usize, true, format!("{base}/bank")),
+        item("draft_invoices", drafts, true, format!("{base}/invoices?status=draft")),
+        item("purchases_pending_approval", pending, true, format!("{base}/approvals")),
+        item("payroll_not_approved", payroll as usize, true, format!("{base}/payroll")),
+        item("deliveries_not_invoiced", deliveries, false, format!("{base}/deliveries")),
+        item("clearing_balances", left, false, format!("{base}/accounting?tab=reports")),
+        item("negative_stock", negative, false, format!("{base}/items")),
+        item("fx_not_revalued", usize::from(foreign && !revalued), false, format!("{base}/accounting?tab=settings")),
+        item("returns_not_filed", unfiled as usize + vat_missing, false, format!("{base}/tax")),
+    ])
+}
+
+/// The period a checklist closed to `end` covers (`closed_from`).
+async fn period(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<(Date, Option<Date>)> {
+    let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
+    Ok((closed_from(closed, end), closed))
+}
+
+/// The first day closing the books to `end` closes: the day after the date they were closed to, or the start of `end`'s
+/// year when they never were.
+pub fn closed_from(closed: Option<Date>, end: Date) -> Date {
+    let year_start = Date::from_calendar_date(end.year(), time::Month::January, 1).expect("valid date");
+    closed.and_then(|c| c.next_day()).filter(|d| *d <= end).unwrap_or(year_start)
+}
+
+async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value> {
+    let (from, closed) = period(st, ctx, end).await?;
+    let (_, data) = load(st, ctx, end).await?;
+    let checks = checks(st, ctx, from, end).await?;
+    let blocked = checks.iter().any(|c| c["blocking"] == true && c["ok"] == false)
+        || data.tasks.iter().any(|t| t.status != "done");
+    Ok(json!({
+        "period_start": from.to_string(), "period_end": end.to_string(),
+        "closed": closed.is_some_and(|c| c >= end), "books_closed_until": closed.map(|d| d.to_string()),
+        "checks": checks, "tasks": data.tasks, "ready": !blocked,
+        "signed": data.signed_by.as_ref().map(|by| json!({ "by": by, "at": data.signed_at, "override_reason": data.override_reason })),
+    }))
+}
+
+async fn read(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, end)): Path<(Uuid, String)>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(to_json(&st, &ctx, end_of(&end)?).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TasksIn {
+    tasks: Vec<Task>,
+}
+
+/// Replaces the checklist's own tasks (accountants and above); a task marked done keeps who did it.
+async fn update(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, end)): Path<(Uuid, String)>,
+    Input(req): Input<TasksIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let end = end_of(&end)?;
+    let mut e = Errors::default();
+    if req.tasks.len() > 50 {
+        e.add("tasks", "too_long");
+    }
+    let members: Vec<Uuid> = sqlx::query_scalar("SELECT user_id FROM memberships WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    for (i, t) in req.tasks.iter().enumerate() {
+        e.text(&format!("tasks.{i}.title"), t.title.trim(), 1, 200);
+        e.opt_text(&format!("tasks.{i}.note"), &t.note, 1000);
+        if !["open", "done"].contains(&t.status.as_str()) {
+            e.add(format!("tasks.{i}.status"), "invalid");
+        }
+        if t.assignee.is_some_and(|a| !members.contains(&a)) {
+            e.add(format!("tasks.{i}.assignee"), "invalid");
+        }
+    }
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // The row's lock: two members saving at once do not drop each other's marks.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("close_periods:{}:{end}", ctx.id))
+        .execute(&mut *tx)
+        .await?;
+    let (id, mut data) = load(&st, &ctx, end).await?;
+    let now = rfc3339(OffsetDateTime::now_utc());
+    data.tasks = req
+        .tasks
+        .into_iter()
+        .map(|t| {
+            let old = data.tasks.iter().find(|o| o.id == t.id && t.id != Uuid::nil());
+            let kept = old.filter(|o| o.status == "done" && t.status == "done");
+            Task {
+                id: old.map_or_else(Uuid::now_v7, |o| o.id),
+                title: t.title.trim().into(),
+                done_by: kept
+                    .map_or_else(|| (t.status == "done").then(|| ctx.auth.name.clone()), |o| o.done_by.clone()),
+                done_at: kept.map_or_else(|| (t.status == "done").then(|| now.clone()), |o| o.done_at.clone()),
+                ..t
+            }
+        })
+        .collect();
+    save(&mut tx, &ctx, id, end, &data).await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "ledger.close_checklist_updated",
+        json!({ "period_end": end.to_string(), "tasks": data.tasks.len() }),
+    )
+    .await;
+    Ok(Json(to_json(&st, &ctx, end).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CloseIn {
+    /// An owner closing with checks failing or tasks open says why.
+    reason: Option<String>,
+}
+
+/// Signs the checklist off and closes the books to its period's end (owners and admins). `409 close_checks_failed`
+/// while a blocking check fails or a task is open, unless an owner gives the reason.
+async fn close(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, end)): Path<(Uuid, String)>,
+    Input(req): Input<CloseIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let end = end_of(&end)?;
+    let state = to_json(&st, &ctx, end).await?;
+    if state["closed"] == true {
+        return Err(AppError::conflict("already_closed", "The books are closed to this day already"));
+    }
+    let reason = req.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if state["ready"] != true {
+        match &reason {
+            None => {
+                let failing: Vec<&str> = state["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["blocking"] == true && c["ok"] == false)
+                    .filter_map(|c| c["key"].as_str())
+                    .collect();
+                return Err(AppError::conflict(
+                    "close_checks_failed",
+                    format!("Resolve these first, or an owner closes with a reason: {failing:?}"),
+                ));
+            }
+            Some(r) => {
+                ctx.require(Role::Owner)?;
+                let mut e = Errors::default();
+                e.text("reason", r, 3, 500);
+                e.finish()?;
+            }
+        }
+    }
+    let from = v::parse_date(state["period_start"].as_str().unwrap_or_default()).expect("ours");
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let action = ledger::close_books(&mut tx, &ctx, Some(end), None).await?;
+    let (id, mut data) = load(&st, &ctx, end).await?;
+    (data.signed_by, data.signed_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    data.override_reason = reason.clone().filter(|_| state["ready"] != true);
+    save(&mut tx, &ctx, id, end, &data).await?;
+    tx.commit().await?;
+    if let Some((action, details)) = action {
+        ctx.audit(&st.db, action, details).await;
+    }
+    let overridden = data.override_reason.is_some();
+    ctx.audit(&st.db, "ledger.close_signed", json!({ "period_end": end.to_string(), "override": overridden })).await;
+    // The period's audit files and return files, kept in Files (B099).
+    let fresh = ctx.refreshed(&st.db).await?;
+    crate::return_file::archive_books_or_log(&st, &fresh, from, end).await;
+    Ok(Json(to_json(&st, &fresh, end).await?))
+}

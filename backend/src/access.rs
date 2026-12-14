@@ -263,7 +263,17 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["reports", "cash-purchases"] => Some(Scope::In(Tax, &[Purchases])),
         // The VAT registers list invoices and purchases one by one (docs/TAX-FILING.md "Registers").
         ["reports", "vat-registers", ..] => Some(Scope::In(Tax, &[Sales, Purchases])),
-        ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports", ..] => one(Tax),
+        // The FTA account's payments may name a bank line (it checks the line in the bank's own records).
+        ["tax-account", ..] => Some(Scope::In(Tax, &[Bank])),
+        // A refund application's support lists the period's purchases one by one (tax_account.rs).
+        ["filings", "vat", _, "refund-documents"] => Some(Scope::In(Tax, &[Purchases])),
+        ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports" | "disclosures", ..] => {
+            one(Tax)
+        }
+        // The period-close checklist counts records of every area to close the books (docs/LEDGER.md).
+        ["close", ..] => Some(Scope::In(Accounting, &[Sales, Purchases, Bank])),
+        // What the running configuration shows of the FTA's requirements (docs/fta/checklist.md).
+        ["certification"] => one(Settings),
         // A run's attendance suggestions show the hours it pays for: payroll's.
         ["payroll" | "employees", ..] => one(Payroll),
         ["attendance", ..] => one(Attendance),
@@ -520,6 +530,9 @@ mod tests {
         assert!(!route_allowed(&no_purchases, &Method::GET, &path("stock/landed-costs/expenses")));
         assert!(!route_allowed(&no_purchases, &Method::POST, &path("stock/landed-costs")));
         assert!(route_allowed(&no_purchases, &Method::POST, &path("stock/assemblies")));
+        // A refund application's support lists purchases one by one; the return itself does not.
+        assert!(!route_allowed(&no_purchases, &Method::GET, &path("filings/vat/2026-07-01/refund-documents")));
+        assert!(route_allowed(&no_purchases, &Method::GET, &path("filings/vat/2026-07-01")));
     }
 
     #[test]

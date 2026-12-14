@@ -93,7 +93,7 @@ D1 to D6 are fixed.
 | B (±): tax declared in error and identified in the same month | None | Correct the movement before the return is approved: the return is derived | – | N/A |
 | C (−): deductible tax for tax paid in error, below AED 10,000 | 7 | Entered in box 7 | `filings.rs` `update`, `excise.rs` `check_adjustments` | Yes |
 | D (−): other deductible tax | 7 | Derived: exports of duty-paid goods (with proof), goods used to make other excise goods, goods entering a zone. A rate fall and the 2026 sugar transition are entered. | `excise.rs` `figures` | Yes |
-| E (+): under-declared tax of the previous period, above AED 10,000 | None (voluntary disclosure on EmaraTax) | Not on the return | – | No (not on EmaraTax) |
+| E (+): under-declared tax of the previous period, above AED 10,000 | None (voluntary disclosure on EmaraTax) | Prepared as a voluntary disclosure from the filed return (`disclosures.rs` `corrected`); up to AED 10,000 a correction of an earlier month in boxes 1-5 and 7 (the return's corrections; `excise_correction_needs_voluntary_disclosure` above it) | `disclosures.rs`, `excise.rs` `figures` | Yes (filed on EmaraTax) |
 | F: total payable (excess refundable) | 8; excess carried forward | 8; `carried_forward` | `excise.rs` `figures` | Yes |
 | Declaration | Entered on EmaraTax | – | – | N/A |
 
@@ -189,7 +189,7 @@ answer covers it.
 | 3.1.3 | "pure collection of data in the comma separated values (csv) file format"; "should not be an image file" | Yes | [FAF.md → Format](../FAF.md#format) | 2.3 |
 | 3.1.3 | "broken down by ... invoices, credit notes etc." | Yes | Listings per document line; GL source types | 2.3 |
 | 3.1.3 | "The taxpayer should not be able to modify any value in the FAF." | Yes | Values come only from the books; the VAT and Excise FAF are sealed by a detached `.seal` file, and **Tax → Check a return file** detects any change ([FAF.md](../FAF.md) "Seal") |
-| 3.1.3 | "create the FAF at different stages, e.g. when a transaction is recorded, or when data is archived" | Partly | On demand for any period at any time; not written automatically with a backup or archive | None |
+| 3.1.3 | "create the FAF at different stages, e.g. when a transaction is recorded, or when data is archived" | Yes | On demand for any period at any time, and written automatically when a VAT or Excise return is filed and when the books are closed: the FAF, its `.seal`, the sealed return files and the audit trail kept in Files → Tax archive, retained and versions only ([TAX-FILING.md → Tax archive](../TAX-FILING.md#tax-archive)); the archive is in the full backup | None |
 | 3.1.3 | "generated from data residing in either a single source or multiple sources" | Partly | One database fed by every module, imports, connectors and migration ([MIGRATION.md](../MIGRATION.md)); another system's data must be imported first | None |
 | 3.1.3 | FAF does not remove the duty to keep records | N/A | The taxpayer's duty; source files are kept (manual §12) | – |
 | 3.2.1 | "user manual (printed and/or web-based) and thorough system-based help files" | Yes | Manual on the web and as PDF, in English and Arabic, opened from the app (account menu → **User manual**, Arabic in the Arabic interface); field hints, inline explanations and error messages throughout the app. |
