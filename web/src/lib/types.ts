@@ -157,6 +157,8 @@ export type CompanyProfile = {
 	tan?: string;
 	tax_agent_name?: string;
 	taan?: string;
+	/** A member of a VAT Tax Group: the TRN is the group's, the TIN the company's own (its Corporate Tax TRN's). */
+	vat_group?: boolean;
 };
 
 export type Company = {
@@ -207,6 +209,8 @@ export type Customer = {
 	custom_fields?: Record<string, unknown>;
 	/** When this customer pays; absent: the company's payment terms. */
 	payment_terms?: PaymentTerms | null;
+	/** A member of our VAT Tax Group: its invoices are excluded from e-invoicing until 31 December 2028. */
+	same_vat_group?: boolean;
 };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
 /** Payment terms of a customer or a supplier: due `days` after the document's date, or after the end of its month. */
@@ -325,6 +329,8 @@ export type CreditNoteInfo = {
 	original_issue_date?: string;
 	reason_code: CreditReason;
 	reason?: string;
+	/** A credit note: the day of the event it records (Decree-Law Art. 61(1)); absent: its own date. */
+	event_date?: string;
 };
 
 export type InvoiceKind = 'invoice' | 'credit_note' | 'self_billed';
@@ -368,13 +374,25 @@ export type InvoiceInput = {
 	delivery?: Delivery;
 	/** The free-zone beneficiary (BTAE-01) when it is not the buyer (transaction flag 1). */
 	beneficiary?: { name?: string; id: string };
+	/** Why the transaction is excluded from e-invoicing (MD 243/2025 Art. 4(1)); set on issue when found. */
+	einvoice_excluded?: EinvoiceExclusion | null;
 };
+
+/** Excluded Transactions (MD 243/2025 Art. 4(1) as replaced by MD 197/2026). */
+export const EINVOICE_EXCLUSIONS = ['sovereign', 'airline_ticket', 'airline_ancillary', 'airway_bill', 'financial_services', 'tax_group'] as const;
+export type EinvoiceExclusion = (typeof EINVOICE_EXCLUSIONS)[number];
 
 export type Invoice = InvoiceInput & {
 	/** Where its e-invoice goes, `scheme:value`: on a predefined endpoint (`0235:99000000…`) nobody receives it over Peppol. */
 	buyer_endpoint?: string;
 	/** A deemed supply booked as its VAT only: nothing to collect. */
 	deemed?: boolean;
+	/** Set on issue: the last day to issue and transmit it as an e-invoice, and the days it was issued after the VAT
+	 * law's 14 days (docs/E-INVOICING.md "Deadlines"). */
+	einvoice_due?: string;
+	issued_late_days?: number;
+	/** An excluded transaction sent all the same (MD 243/2025 Art. 4(3)). */
+	einvoice_voluntary?: boolean;
 	/** Custom fields marked "print", frozen when issued (docs/CUSTOMIZATION.md). */
 	printed?: { name: string; name_ar?: string; value: string }[];
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
@@ -428,6 +446,11 @@ export type InvoiceSummary = {
 	einvoice_env?: EinvoiceEnv;
 	/** Sold to a consumer: a simplified tax invoice, not an e-invoice. */
 	b2c?: boolean;
+	/** The last day to issue and transmit it (set on issue when e-invoicing applies), whether that passed unsent, and
+	 * why the transaction is excluded from e-invoicing (MD 243/2025 Art. 4). */
+	einvoice_due?: string | null;
+	einvoice_late?: boolean;
+	einvoice_excluded?: string | null;
 	imported_cutover?: string | null;
 	overdue: boolean;
 	debit_note?: boolean;
@@ -493,6 +516,8 @@ export type EinvoicingSettings = {
 	has_api_key: boolean;
 	/** Hand every e-invoice to the provider as soon as it is issued. */
 	auto_submit?: boolean;
+	/** Fetch the e-invoices the provider received into Incoming e-invoices. */
+	fetch_inbound?: boolean;
 	environment?: EinvoiceEnv | null;
 };
 

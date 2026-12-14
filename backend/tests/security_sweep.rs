@@ -507,6 +507,7 @@ pub const KEYS: &[&str] = &[
     "delivery-notes/",
     "do-not-call/",
     "documents/",
+    "einvoicing/changes/",
     "employees/",
     "expenses/",
     "expenses/{id}/payments/",
@@ -722,6 +723,20 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("delivery-notes/".into(), id_of(&note));
     let inbound = post!("inbound", json!({ "xml": "<nope/>", "filename": format!("{m}.xml") }));
     ids.insert("inbound/".into(), id_of(&inbound));
+    // The e-invoicing profile, and a change of registered data (the address) recorded on it.
+    let mandate = json!({ "phase": "auto", "revenue_aed": "1000", "revenue_year_end": "2025-12-31",
+                          "evidence": format!("{m} audited statements"), "voluntary_from": "2026-07-01" });
+    b.ok("PUT", &url("einvoicing/profile"), Some(mandate.clone())).await;
+    bodies.push(("PUT", "einvoicing/profile".into(), mandate));
+    let mut company = b.ok("GET", &base, None).await["profile"].clone();
+    company["address"]["street"] = json!(format!("{m} Road"));
+    b.ok("PUT", &base, Some(json!({ "profile": company }))).await;
+    let change = first_id(&b.ok("GET", &url("einvoicing/profile"), None).await["profile"]["changes"]);
+    let told =
+        json!({ "fta_confirmed_on": fiscenvo::invoices::today().to_string(), "evidence": format!("{m} letter") });
+    b.ok("PUT", &url(&format!("einvoicing/changes/{change}")), Some(told.clone())).await;
+    bodies.push(("PUT", format!("einvoicing/changes/{change}"), told));
+    ids.insert("einvoicing/changes/".into(), change);
 
     let supplier = post!(
         "suppliers",

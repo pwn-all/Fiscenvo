@@ -175,6 +175,12 @@ fn sendable(s: &Stored) -> AppResult<()> {
     if s.doc.b2c {
         return Err(invoices::not_einvoice());
     }
+    if s.doc.excluded().is_some() {
+        return Err(AppError::conflict(
+            "excluded",
+            "An excluded transaction (MD 243/2025 Art. 4) is not sent unless you choose to send it voluntarily",
+        ));
+    }
     Ok(())
 }
 
@@ -399,11 +405,10 @@ pub async fn refresh(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSe
     Ok(s)
 }
 
-/// Documents handed over when issued: e-invoices only, never a consumer's simplified tax invoice or a document
-/// brought over from another app.
-// The transactions MD 197/2026 excludes join this filter with B052 (track i).
+/// Documents handed over when issued: e-invoices only, never a consumer's simplified tax invoice, a document
+/// brought over from another app or a transaction MD 197/2026 excludes (`mandate::EXCLUSIONS`).
 pub fn auto(s: &Stored) -> bool {
-    !s.doc.b2c && s.imported.is_none()
+    !s.doc.b2c && s.imported.is_none() && s.doc.excluded().is_none()
 }
 
 /// After issuing (`invoices::issue_in_series`): handed over at once when the company chose so (Settings →
@@ -458,6 +463,15 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             }
             match send(st, ctx, id, &settings).await {
                 Ok(_) => submitted += 1,
+                // Not an e-invoice to send (any more): it leaves the queue.
+                Err(AppError::Api { code: "excluded" | "not_einvoice" | "imported", .. }) => {
+                    sqlx::query("UPDATE invoices SET einvoice_next_at = NULL WHERE id = $1 AND company_id = $2")
+                        .bind(id)
+                        .bind(ctx.id)
+                        .execute(&st.db)
+                        .await?;
+                    continue;
+                }
                 Err(e) => {
                     failed += 1;
                     down = matches!(e, AppError::Api { code: "asp_error", .. });
@@ -488,18 +502,20 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     Ok(json!({ "submitted": submitted, "checked": checked, "failed": failed }))
 }
 
-/// The bell's e-invoice notices (`/notifications`): documents the provider refused, and those queued while it
-/// did not answer.
+/// The bell's e-invoice notices (`/notifications`): documents the provider refused, those queued while it did not
+/// answer, and those past their deadline without reaching a live provider (`invoices.einvoice_due`).
 pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-    let (refused, queued): (i64, i64) = sqlx::query_as(
+    let (refused, queued, late): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE einvoice_status IN ('rejected', 'failed')), \
-                count(*) FILTER (WHERE einvoice_status = 'queued') \
+                count(*) FILTER (WHERE einvoice_status = 'queued'), \
+                count(*) FILTER (WHERE einvoice_due < $2) \
          FROM invoices WHERE company_id = $1 AND status = 'issued' AND deleted_at IS NULL",
     )
     .bind(ctx.id)
+    .bind(invoices::today())
     .fetch_one(&st.db)
     .await?;
-    Ok(json!({ "refused": refused, "queued": queued }))
+    Ok(json!({ "refused": refused, "queued": queued, "late": late }))
 }
 
 #[derive(Deserialize, Default)]

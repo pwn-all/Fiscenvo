@@ -218,6 +218,7 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "books_closed_until",
     "adjusting_entries_only",
     "tourist_refund_scheme",
+    "einvoicing_enc",
 ];
 
 const CONSENT: &str = "A person's consent to switch AI, messengers or agents on: switch them on again";
@@ -257,6 +258,11 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.recovery_wrapped_dek", "keys", KEYS),
     ("companies.rotate_requested", "keys", KEYS),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
+    (
+        "companies.einvoice_inbound_cursor",
+        "transient",
+        "Where the provider's feed of received e-invoices was read to: read again from its start",
+    ),
 ];
 
 /// The company's rows of `table` (`$1` = company id).
@@ -469,7 +475,7 @@ mod tests {
         assert_eq!(key_column("SELECT id, data FROM customers WHERE company_id = $1"), "id");
         assert_eq!(key_column("SELECT company_id AS id, data FROM crm_settings WHERE company_id = $1"), "company_id");
         assert!(is_file("file_enc") && is_file("attachment_enc") && is_file("logo_enc") && !is_file("data"));
-        assert_eq!(encrypted("companies"), ["payroll_enc", "vat_recovery_enc", "data", "logo_enc"]);
+        assert_eq!(encrypted("companies"), ["payroll_enc", "vat_recovery_enc", "einvoicing_enc", "data", "logo_enc"]);
         assert!(encrypted("plugin_installs").iter().all(|c| *c != "secrets_enc"));
         let row: Map<String, Value> =
             serde_json::from_str(r#"{"invoice_id":"x","kind":"vat","period_start":"2026-01-01"}"#).unwrap();

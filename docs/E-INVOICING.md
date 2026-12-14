@@ -12,18 +12,87 @@ for exchange and tax reporting.
 
 | Phase | Who | Appoint an ASP by | E-invoicing mandatory from |
 | ----- | --- | ----------------- | -------------------------- |
-| Pilot / voluntary | Invited taxpayers, volunteers | – | 1 Jul 2026 |
+| Pilot / voluntary | Taxpayers the Ministry invited who agreed in writing (MD 244/2025 Art. 3), volunteers (Art. 4) | – | from 1 Jul 2026 |
 | 1 | Revenue ≥ AED 50 M | 30 Oct 2026 | **1 Jan 2027** |
 | 2 | Revenue < AED 50 M | 31 Mar 2027 | **1 Jul 2027** |
 | 3 | Government entities | 31 Mar 2027 | 1 Oct 2027 |
 
-Legal basis: Ministerial Decisions 243/2025 and 244/2025 (amended by MD 66/2026 and MD 197/2026),
-ASP accreditation under MD 168/2026, penalties under Cabinet Decision 173/2026:
-- AED 5,000 per month for not implementing the system;
-- AED 100 per invoice that is not issued or transmitted, capped at AED 5,000 per month.
+Legal basis: Ministerial Decision 243/2025 on the system, amended by MD 197/2026 (in force 1 Oct 2026); MD
+244/2025 on the roll-out, Art. 5(1)(a) replaced by MD 66/2026 (30 October 2026; the October guidelines show 31
+October, the decision wins); ASP accreditation under MD 168/2026; penalties under Cabinet Decision 173/2026.
+"Revenue" is the gross income of the most recent Accounting Period in the financial statements, or other
+documents the FTA accepts (MD 244/2025 Art. 1): how Fiscenvo reads it is in [Your phase and
+go-live](#your-phase-and-go-live). A person dealing only with consumers is not subject (Art. 5(2); see [Sales to
+consumers](#sales-to-consumers-b2c)); a person e-invoicing voluntarily follows every rule but the penalties
+(MD 243/2025 Art. 4(3); Guidelines §8.2).
 
-B2C supplies are out of scope until the Minister decides otherwise (see [Sales to consumers](#sales-to-consumers-b2c)).
-Transactions within a VAT group are excluded for 24 months from 1 Jan 2027.
+**Penalties (Cabinet Decision 173/2026).** Electronic-invoicing penalties apply only from the date a person
+must implement the system, never to voluntary e-invoicing:
+
+| Violation | Penalty | Cap |
+| --------- | ------- | --- |
+| Not implementing the system or not appointing an ASP in time (issuer or recipient) | AED 5,000, then AED 5,000 for each further month | AED 50,000 in any 12 months |
+| An e-invoice not issued and transmitted in time | AED 100 each | AED 5,000 a calendar month |
+| An e-credit note not issued and transmitted in time | AED 100 each | AED 5,000 a calendar month |
+| Not telling the ASP of a change of data registered with the FTA within 5 Business Days (MD 243/2025 Art. 5(3)) | AED 250 a day | AED 5,000 a calendar month |
+
+The tax invoice and tax credit note deadlines of the VAT law carry their own penalty: AED 2,500 a case
+(Cabinet Decision 40/2017 Table 3 items 4-5).
+
+**What MD 197/2026 changed (from 1 October 2026):**
+- Excluded Transactions (MD 243/2025 Art. 4(1) as replaced): (a) a Government Entity's sovereign activity not
+  in competition with the private sector; (b) an airline's international passenger transport with an
+  electronic ticket; (c) its ancillary services with an Electronic Miscellaneous Document; (d) its
+  international cargo with an airway bill, for 24 months from the go-live; (e) financial services exempt or
+  zero-rated under VAT Executive Regulation Art. 42; (f) transactions between members of the same Tax Group,
+  for 24 months from 1 January 2027; (g) others the Minister determines. Excluded Persons are named by a
+  Minister's decision (Art. 4(2)). Anyone may still send them voluntarily (Art. 4(3)). See [Excluded
+  transactions and VAT groups](#excluded-transactions-and-vat-groups).
+- A person who is not a VAT registrant issues and transmits within **14 Business Days** of the Date of
+  Business Transaction (the earlier of the transaction and its payment); a registrant within the VAT law's
+  timeline (Art. 6(4)-(5)). See [Deadlines and penalties](#deadlines-and-penalties).
+- Storage (new Art. 11): e-invoices, e-credit notes and their associated data are kept for the Tax Procedures
+  Law period and produced to the FTA on request ([Records](#records)).
+- Art. 12 (notifying the FTA of a system failure within 2 Business Days) and the definition of System Failure
+  are repealed; Tax Group and Taxable Person are defined.
+
+Predefined endpoints, where nobody receives the document over Peppol and it is only reported:
+`0235:9900000097` deemed supplies, `9900000098` buyers not on Peppol (yet), `9900000099` exports ([Buyers
+not on Peppol](#buyers-not-on-peppol-and-buyers-abroad), [Deemed supplies](#deemed-supplies)).
+
+## Your phase and go-live
+
+**Settings → E-invoicing → Your e-invoicing obligations** (owner/admin; also in the onboarding step) holds the
+company's e-invoicing profile (`GET`/`PUT /api/companies/{cid}/einvoicing/profile`, sealed with the company
+key). It decides when the checks, deadlines and notices of this page start:
+
+- **Who you are**: a business (phased by Revenue), a Government Entity (1 October 2027), or a business that
+  sells only to consumers (not subject: no e-invoicing notices or checks).
+- **Revenue.** Unless entered, the phase follows the income in the books (sales and other income on the
+  accrual basis, as financial statements show it: a fixed asset sold counts only its gain) of the financial
+  year that had ended by 30 October 2026, the day first-phase persons had to appoint their ASP: a calendar
+  year's 2025, a June year end's year ended 30 June 2026. A company whose first financial period had not ended
+  by then has the 12 months to that day. AED 50,000,000.00 or more is the first phase, 49,999,999.99 the
+  second. *This reading is the app's: the decree names the most recent Accounting Period without a reference
+  date.* A company whose books here do not hold that year (it moved here later) enters the Revenue from its
+  financial statements, the year end and the source (audited statements, other documents the FTA accepts).
+  The figure from the books is shown only to members with the accounting area; the phase and dates to everyone
+  who opens the page.
+- **Voluntary adoption or the Pilot Programme** from a date (1 July 2026 or later): checks and deadlines
+  start then, penalties only from the mandatory date.
+- **Getting ready**: the day the ASP was appointed (the reminder to appoint one stops), the day of
+  onboarding through EmaraTax, and whether the ASP confirmed the Peppol participant identifier.
+
+The go-live (`filings::einvoicing_golive`) is the voluntary start, else the mandatory date; the VAT return's
+e-invoice checks, the [deadlines](#deadlines-and-penalties) and the dashboard notices use it. Changing the
+profile never changes a filed return (it keeps its approved figures and checks).
+
+**Readiness** (`GET …/einvoicing/readiness`): the steps of the MoF checklist (Guidelines App. 2) the app can
+follow (go-live known, which books without any income in that year are not: enter the Revenue then; ASP
+appointed, TIN on file, EmaraTax onboarding, participant identifier, a live provider connected here, received
+e-invoices fetched) and the data e-invoices still need: the company's TIN,
+TRN and licence; business customers in the UAE without a TIN, licence or registration number, or emirate;
+goods without an HS code; units outside UN/ECE Recommendation 20.
 
 ## The 5-corner model and where this app sits
 
@@ -491,6 +560,10 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   `accepted`, `rejected` as A-Cube says, anything else pending. Reporting: A-Cube sends no event for tax
   reporting and keeps it apart from the document's status, so Fiscenvo asks for the Tax Data Document
   (`GET /invoices/{uuid}/tdd`) until it is there: then *reported*, and the TDD is kept in the [record](#records).
+- **Received documents** (Settings → E-invoicing, *Bring in the e-invoices the provider receives for you*):
+  `GET /invoices?direction=incoming&tin=…` and `/credit-notes?…`, then `GET /{invoices|credit-notes}/{uuid}/source`
+  for each new one's XML. A-Cube has no cursor or date filter: pages are read newest first until a page holds
+  only documents already here, at most 10 a fetch ([INBOUND.md](INBOUND.md#from-the-provider)).
 - **Terms**: A-Cube publishes no API terms that restrict client software; its
   [partner programme](https://www.acubeapi.com/en/partners) and [privacy policy](https://www.iubenda.com/privacy-policy/43171605)
   are public. Pricing for production is by agreement with A-Cube.
@@ -517,6 +590,10 @@ L.L.C. Its UAE API is public
   page, a cut-off body) is an error (`424`) and the stored state stays. `400` on submit → *rejected* with the
   rule ids.
 - **Test**: `GET /v1/participants/{participant}`.
+- **Received documents**: the incoming event feed `GET /v1/participants/{participant}/events?direction=incoming`,
+  each `document.received` with `GET …/documents/{id}/xml?raw=true` (the document as received, in its Standard
+  Business Document envelope, which Fiscenvo opens). The first request of a fetch acknowledges the position the
+  previous fetch stored (`ack_cursor`), after what it gave was stored; the others only read on (`cursor`).
 - **Participant lookup** (*Check on Peppol* on a customer): `GET /v1/peppol/lookup/{scheme:value}`, answered
   from the SML and SMP; `data.is_registered` sets the customer's e-invoicing status.
 - **Terms**: Flick's [terms and conditions](https://www.flick.network/en/terms-and-conditions) (updated
@@ -555,6 +632,12 @@ Idempotency-Key: <BTAE-07 UUID of the document>
 
 **Participant lookup** `GET {endpoint}/participants/{scheme:value}` (optional; *Check on Peppol*) answers
 `{ "is_registered": true | false }` from the Peppol SML/SMP.
+
+**Received documents** `GET {endpoint}/inbox?after=<cursor>` (optional; [INBOUND.md](INBOUND.md#from-the-provider))
+answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "received_at": "optional RFC 3339" }],
+"next": "cursor" }`, oldest first, at most 20 documents of 2 MB a page; an empty list means up to date. Fiscenvo
+sends the last `next` it stored, so the bridge may forget what it gave before it. An `id` or `next` longer than
+1 KB is ignored.
 
 Submit and status return JSON:
 
@@ -639,6 +722,34 @@ document was sent without a confirmed report it shows *Unconfirmed*, and the VAT
 without that confirmation (`einvoice_not_reported`, info): the person must make sure the FTA has the tax data of
 every e-invoice (App. 3 §15.3, MD 243/2025 Art. 6(6)).
 
+### Deadlines and penalties
+
+When an e-invoice is issued and e-invoicing applies to it (dated on or after the company's go-live, not to a
+consumer, not excluded), it gets the last day to issue and transmit it (`einvoice_due`):
+
+- a VAT registrant: a tax invoice 14 days from its date of supply (Decree-Law Art. 67(1)); a summary tax
+  invoice 14 days after the end of the month of supply (Executive Regulation Art. 59(13)(b)); a tax credit
+  note 14 days from the event it records (Art. 62(2)), its **date of the event** (the supply cancelled, the
+  price reduced, the goods returned; the credit note's own date when not given); a self-billed document the
+  same (both parties are registrants: MD 243/2025 Art. 9);
+- anyone else: 14 Business Days (weekends and the [official holidays](TAX-FILING.md) skipped) from the Date
+  of Business Transaction, the earlier of the date of supply and a payment already recorded (MD 243/2025
+  Art. 6(5) as replaced by MD 197/2026).
+
+The deadline is set on issue and never moves. The invoice list's **E-invoices late** filter, the bell and the
+worklist (`GET …/einvoices/worklist`) show documents past it without a live transmission; the worklist also
+counts those to send, refused and not confirmed by the FTA, and estimates the penalties at stake under Cabinet
+Decision 173/2026: AED 100 for each document transmitted late or still not transmitted, by the month it became
+late, at most AED 5,000 a calendar month for invoices and as much for credit notes; only documents dated from
+the company's mandatory date count (voluntary e-invoicing is not penalised). An estimate, shown with its
+source: the FTA decides.
+
+Separately, the VAT law's deadline for the tax invoice itself: issuing one more than 14 days after the date of
+supply (a consumer's simplified tax invoice: on the date of supply), or a tax credit note more than 14 days
+after its event, records the days late on the document and raises `invoice_issued_late` or
+`credit_note_issued_late` in the VAT return (AED 2,500 a case: Cabinet Decision 40/2017 Table 3 items 4-5).
+Documents issued before these checks existed carry no flag.
+
 ### Correcting a refused e-invoice
 
 A document the provider refused before the buyer or the FTA had it (status *rejected*, or *failed* without ever
@@ -661,11 +772,50 @@ stock with the credit note and leave again with the new invoice), which settles 
 draft copy dated today, without the old date of supply (the credit note and the new invoice fall in the same
 period), to correct and issue. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once.
 
+## Excluded transactions and VAT groups
+
+An invoice can carry the reason it is excluded from e-invoicing (**More options → E-invoicing** in the editor,
+`einvoice_excluded`; MD 243/2025 Art. 4(1) as replaced by MD 197/2026): `sovereign`, `airline_ticket`,
+`airline_ancillary`, `airway_bill`, `financial_services` or `tax_group`. Issuing checks what the app can:
+a sovereign activity needs the company to be a Government Entity (its [profile](#your-phase-and-go-live));
+financial services only exempt (`DL8.46.1`) or zero-rated (an export of them) lines; an airway bill within 24
+months of the company's go-live; a Tax Group transaction dated up to 31 December 2028 (`422
+einvoice_excluded: invalid | expired`). Without a reason chosen, issuing finds two: an invoice of only exempt
+financial services (`DL8.46.1`; residential rent, `DL8.46.2`, stays in scope), and a sale to a customer marked
+**Member of the same VAT group as us** dated up to 31 December 2028. A credit or debit note follows the invoice
+it corrects: excluded for the invoice's reason, not checked again (a 2029 credit note for an intra-group sale of
+2028 stays out, as the sale did), and an e-invoice when that invoice was sent voluntarily.
+
+An excluded document is not handed over on issue, in bulk or by the retry queue (`409 excluded`; one already
+queued leaves the queue), and is not in the VAT return's `einvoice_not_sent`, the deadlines or the worklist.
+**Send voluntarily** (`POST …/submit?voluntary=true`, audited `einvoice.voluntary`) sends it all the same: from
+then on it is an e-invoice like any other (Art. 4(3)).
+
+**A member of a VAT group** (company profile, **We are a member of a VAT group**): its VAT TRN is the
+group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its own Corporate Tax TRN, not the
+group representative's (MoF Mandatory Fields v1.1 §2; Guidelines §13.2). The TIN then defaults from the
+Corporate Tax TRN, never from the VAT TRN, and saving the profile without either is refused (`422 tin:
+required`). The seller's second tax identifier that PINT AE allows for group members (IBT-032, optional) is not
+written.
+
+## Changes of registered data
+
+Saving the company profile with a change of data registered with the FTA (legal name, legal form, licence,
+address, email, TRN or VAT registration, TIN or Corporate Tax TRN, VAT group) records a change to report when the
+company had a TRN or TIN on file before (identifiers entered for the first time are no change), listed in
+**Settings → E-invoicing**: to the FTA in EmaraTax within 20 Business Days of the change (TPL
+Executive Regulation Art. 6(4)), and to the ASP within 5 Business Days of the FTA confirming it (MD 243/2025
+Art. 5(3); in EmaraTax, by reverification: Guidelines §13.5). An owner or admin records the day the FTA
+confirmed it and the day (and how) the ASP was told (`PUT …/einvoicing/changes/{id}`, audited
+`einvoicing.data_change_updated`). Until then the dashboard and the bell show the next deadline; a late notice
+to the ASP shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD 173/2026). A-Cube's
+`POST /legal-entities/{uuid}/sync` only republishes the Peppol capabilities, so it is not offered as the notice.
+
 ## Field mapping (selection)
 
 | App field | PINT AE term | UBL |
 | --------- | ------------ | --- |
-| Company TIN (first 10 digits of TRN) | IBT-034 seller electronic address, scheme `0235` | `AccountingSupplierParty/Party/EndpointID` |
+| Company TIN (first 10 digits of the Corporate Tax TRN, else of the VAT TRN; a VAT group member's own) | IBT-034 seller electronic address, scheme `0235` | `AccountingSupplierParty/Party/EndpointID` |
 | Company TRN | IBT-031 | `PartyTaxScheme/CompanyID` (`VAT`) |
 | Legal ID + type + authority | IBT-030, BTAE-15, BTAE-12 | `PartyLegalEntity/CompanyID/@schemeAgencyID`, `@schemeAgencyName` |
 | Emirate / region | IBT-039 / IBT-054 | `PostalAddress/CountrySubentity` (AUH, DXB, SHJ, AJM, UAQ, RAK, FUJ) |
@@ -695,6 +845,14 @@ Issued documents are never edited or deleted. Corrections are made by credit not
 increase, by debit note), as Article 6 of
 MD 243/2025 requires; only an e-invoice refused before the buyer or the FTA had it is [corrected under its
 number](#correcting-a-refused-e-invoice), with the previous version kept.
+
+**How long.** The Tax Procedures Law period (MD 243/2025 Art. 11 as replaced by MD 197/2026): five years after
+the tax period of a taxable person, five years after the calendar year for anyone else, seven years for real
+estate records (Executive Regulation of the Tax Procedures Law Art. 3(1)); four more years during a dispute
+with the FTA, a tax audit, or once an audit is notified before the period ends, one more year after a voluntary
+disclosure made in the fifth year, two more while a refund application waits for a decision (Art. 3(2); MoF
+E-invoicing Guidelines §5.4). VAT records of real estate are kept 15 years (VAT Executive Regulation Art. 71(2),
+below).
 
 **The e-invoice record.** E-invoices, e-credit notes and their associated data are retained for the Tax Procedures
 Law period and must be producible to the FTA, complete and readable, with their integrity preserved; leaving the

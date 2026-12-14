@@ -47,6 +47,7 @@ pub mod ledger;
 pub mod local;
 pub mod lots;
 pub mod mail;
+pub mod mandate;
 pub mod marketplaces;
 pub mod messengers;
 pub mod migrate;

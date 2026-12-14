@@ -924,8 +924,8 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             out
         }
         "customers" => {
-            // Issued invoices count, revenue net of VAT and credit notes (as posted), open balance less
-            // open credit notes.
+            // Issued invoices count, revenue net of VAT and credit notes as sales post it (a fixed asset sold is other
+            // income, not revenue), open balance less open credit notes.
             let mut stats: HashMap<Uuid, (u32, Decimal, Decimal)> = HashMap::new();
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
                 let Some(id) = s.doc.input.customer_id else { continue };
@@ -935,7 +935,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 e.0 += u32::from(s.kind == "invoice");
                 e.2 += sign * round2(tot.due * fx);
                 if s.imported.is_none() {
-                    e.1 += sign * s.doc.booked_aed().0;
+                    e.1 += sign * s.doc.revenue_aed();
                 }
             }
             crate::customers::load_all(&st.db, ctx)

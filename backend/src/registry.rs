@@ -289,6 +289,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::custom_fields::ROTATED,
     crate::rules::ROTATED,
     crate::einvoices::ROTATED,
+    crate::mandate::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -338,6 +339,8 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         // E-invoices queued while the provider did not answer, and those it has not finished with (after "sales",
         // whose recurring invoices are handed over as they are issued).
         "einvoices": crate::einvoices::automate(st, ctx).await?,
+        // E-invoices the provider received for the company, when Settings → E-invoicing asks for them.
+        "einvoices_in": crate::inbound::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
         "bank": bank::automate(st, ctx).await?,
@@ -429,6 +432,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::custom_fields::routes())
         .merge(crate::rules::routes())
         .merge(crate::einvoices::routes())
+        .merge(crate::mandate::routes())
 }
 
 pub fn public_routes() -> Router<AppState> {

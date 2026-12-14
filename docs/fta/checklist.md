@@ -200,9 +200,12 @@ the system (e.g. input of a non-numeric value in a numeric field)?"**
 
 - **Answer: Yes.** The server validates every field (numbers, dates, TRN check, currency and country
   codes, tax category and reason codes, lengths) and refuses the record with the field named; the web
-  app shows the error next to the field.
+  app shows the error next to the field. A received e-invoice whose totals do not add up, that names another
+  buyer, or that is a PINT AE document of a type the UAE does not use is not booked without a person's reason,
+  kept with the expense and named in the audit trail ([INBOUND.md](../INBOUND.md#parsing-and-checks)).
 - **Where:** Evidence `input-validation.md` (non-numeric amount, impossible date, invalid TRN);
-  `backend/src/validate.rs`; tests `backend/tests/api_flow.rs`, `fta_faf.rs`.
+  `backend/src/validate.rs`; tests `backend/tests/api_flow.rs`, `fta_faf.rs`, `inbound.rs`
+  (`received_from_the_provider_and_checked_before_booking`).
 
 **2.16 "Does your software have the capability to detect and prevent incomplete data from being input
 into the system (e.g. submission of a transaction without filling in all the mandatory fields)?"**

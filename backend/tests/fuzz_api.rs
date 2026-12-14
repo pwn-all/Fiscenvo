@@ -252,6 +252,13 @@ async fn fuzz_api_imports() {
             format!("{base}/tax-settings/holidays/2027-03-10"),
             json!({ "name": "Eid Al Fitr", "holiday": true }),
         ),
+        (
+            "e-invoicing profile",
+            format!("{base}/einvoicing/profile"),
+            json!({ "phase": "auto", "revenue_aed": "50000000.00", "revenue_year_end": "2025-12-31",
+                    "evidence": "Audited FS 2025", "voluntary_from": "2026-07-01", "pilot": true,
+                    "asp_appointed_on": "2026-10-01", "emaratax_onboarded_on": "2026-10-15", "participant_confirmed": true }),
+        ),
     ];
     let n = iterations(60);
     let mut rng = Rng(0x00f0_22a9_1d00_0001);

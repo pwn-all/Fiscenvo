@@ -2,7 +2,7 @@
 export type InboundStatus = 'ready' | 'invalid' | 'converted' | 'dismissed';
 export type InboundSummary = {
 	id: string;
-	source: 'upload' | 'inbox' | 'supplier';
+	source: 'upload' | 'inbox' | 'supplier' | 'asp';
 	status: InboundStatus;
 	received_at: string;
 	expense_id?: string;
@@ -16,6 +16,8 @@ export type InboundSummary = {
 	currency?: string;
 	total?: string;
 	checks?: string[];
+	/** The checks that stop a conversion until confirmed with a reason (inbound.rs `BLOCKING`). */
+	blocking?: string[];
 	duplicate_of?: { kind: 'expense' | 'inbound'; id: string } | null;
 };
 export type Party = { name: string; trn?: string; country?: string; endpoint?: string };
@@ -40,6 +42,8 @@ export type InboundParsed = {
 export type InboundDetail = InboundSummary & {
 	parsed?: InboundParsed | null;
 	suggestion?: { treatment: string; category: string };
+	/** The purchase lines a conversion makes without other choices. */
+	preview?: { description: string; category: string; treatment: string; net_amount: string; vat_amount: string }[];
 	/** An open purchase order this invoice likely bills (same supplier and amount). */
 	purchase_order?: { id: string; number: string; total: string; status: string } | null;
 };

@@ -13,12 +13,16 @@
 	let gleif = $state<Gleif | null>(null);
 	let gleifState = $state<'idle' | 'busy' | 'missing'>('idle');
 
-	// TIN mirrors the first 10 TRN digits until the user types their own.
+	// TIN mirrors the first 10 TRN digits until the user types their own; a VAT group member's VAT TRN is the group's,
+	// so its TIN comes from its own Corporate Tax TRN (MoF Mandatory Fields v1.1 §2).
 	let derivedTin = untrack(() => profile.trn?.slice(0, 10) ?? '');
 	function onTrn() {
 		profile.trn = (profile.trn ?? '').replace(/\D/g, '');
+		profile.ct_trn = profile.ct_trn?.replace(/\D/g, '');
 		if (!profile.tin || profile.tin === derivedTin) {
-			derivedTin = isTrn(profile.trn) ? profile.trn.slice(0, 10) : '';
+			const ct = /^\d{15}$/.test(profile.ct_trn ?? '') ? profile.ct_trn : undefined;
+			const from = ct ?? (profile.vat_group || !isTrn(profile.trn) ? undefined : profile.trn);
+			derivedTin = from?.slice(0, 10) ?? '';
 			profile.tin = derivedTin;
 		}
 	}
@@ -47,6 +51,10 @@
 		<input type="checkbox" bind:checked={profile.vat_registered} />
 		<span>{t('f.vat_registered')}</span>
 	</label>
+	<label class="check">
+		<input type="checkbox" bind:checked={profile.vat_group} onchange={onTrn} />
+		<span>{t('mnd.vat_group')}</span>
+	</label>
 	<div class="grid c2">
 		<Field
 			id="co-trn"
@@ -60,8 +68,18 @@
 			error={errors.trn}
 			oninput={onTrn}
 		/>
-		<Field id="co-tin" label={t('f.tin')} bind:value={profile.tin} optional inputmode="numeric" maxlength={10} dir="ltr" hint={t('h.tin')} error={errors.tin} />
-		<Field id="co-ct_trn" label={t('f.ct_trn')} bind:value={profile.ct_trn} optional inputmode="numeric" maxlength={15} dir="ltr" hint={t('h.ct_trn')} error={errors.ct_trn} />
+		<Field
+			id="co-tin"
+			label={t('f.tin')}
+			bind:value={profile.tin}
+			optional={!profile.vat_group}
+			inputmode="numeric"
+			maxlength={10}
+			dir="ltr"
+			hint={profile.vat_group ? t('mnd.tin_group_hint') : t('h.tin')}
+			error={errors.tin}
+		/>
+		<Field id="co-ct_trn" label={t('f.ct_trn')} bind:value={profile.ct_trn} optional inputmode="numeric" maxlength={15} dir="ltr" hint={t('h.ct_trn')} error={errors.ct_trn} oninput={onTrn} />
 		<Field id="co-duns" label={t('f.duns')} bind:value={profile.duns} optional inputmode="numeric" maxlength={9} dir="ltr" hint={t('h.duns')} error={errors.duns} />
 		<div class="span2 stack tight">
 			<div class="lei">

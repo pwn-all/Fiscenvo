@@ -116,7 +116,8 @@
 			notes: opt(c.notes),
 			self_billing_agreed: opt(c.self_billing_agreed),
 			custom_fields: c.custom_fields,
-			payment_terms: c.payment_terms ?? null
+			payment_terms: c.payment_terms ?? null,
+			same_vat_group: c.kind !== 'individual' && !!c.same_vat_group
 		};
 		busy = true;
 		error = '';
@@ -212,6 +213,16 @@
 		</div>
 		<Field id="cu-notes" label={t('cust.notes')} type="textarea" bind:value={c.notes} optional rows={2} />
 	</fieldset>
+
+	{#if c.kind !== 'individual'}
+		<label class="check" style="align-items: flex-start">
+			<input type="checkbox" bind:checked={c.same_vat_group} aria-describedby="cu-group-hint" />
+			<span class="stack tight">
+				<span>{t('mnd.same_vat_group')}</span>
+				<span id="cu-group-hint" class="small muted">{t('mnd.same_vat_group_hint')}</span>
+			</span>
+		</label>
+	{/if}
 
 	<fieldset class="stack tight">
 		<legend class="section-title">{t('cust.sb')}</legend>

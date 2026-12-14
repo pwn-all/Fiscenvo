@@ -10,7 +10,7 @@
 //! buyer (corner 4) and its reporting to the FTA (corner 5). The endpoint URL is configured by company admins,
 //! so outgoing requests refuse non-public addresses (SSRF protection), ignore redirects and time out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -232,6 +232,81 @@ pub async fn status(
     }
 }
 
+/// A received e-invoice the provider holds (corner 3): its reference there, the XML, and when the provider got it.
+pub struct Incoming {
+    pub asp_ref: String,
+    pub xml: String,
+    pub received_at: Option<OffsetDateTime>,
+}
+
+/// Pages of a provider's received documents, and new documents, one fetch reads at most (the rest comes next time).
+const INBOX_PAGES: u32 = 10;
+const INBOX_DOCS: usize = 100;
+/// A received document's XML, at most (as an upload: `inbound::XML_MAX`).
+const INBOX_XML_MAX: usize = 2 * 1024 * 1024;
+
+/// The e-invoices the provider received for the company (docs/E-INVOICING.md "Receiving"), from `cursor` on, with
+/// the cursor to read from next time: A-Cube's incoming lists (no cursor: read until a page holds only `known`
+/// references), Flick's incoming event feed, or the bridge's `GET /inbox`. `tin`: the company's (A-Cube lists by
+/// legal entity). A stored cursor the provider no longer knows is `424 asp_cursor`: read again from the start.
+pub async fn incoming(
+    st: &AppState,
+    s: &AspSettings,
+    tin: Option<&str>,
+    cursor: Option<&str>,
+    known: &HashSet<String>,
+) -> AppResult<(Vec<Incoming>, Option<String>)> {
+    match s.provider.as_str() {
+        "acube" => Ok((acube::incoming(st, s, tin, known).await?, None)),
+        "flick" => flick::incoming(st, s, cursor, known).await,
+        "http" => bridge_incoming(st, s, cursor, known).await,
+        _ => Ok((Vec::new(), cursor.map(str::to_string))),
+    }
+}
+
+/// The bridge protocol's `GET /inbox?after=<cursor>`: `{ "documents": [{ "id", "xml", "received_at"? }], "next" }`,
+/// oldest first; an empty list means up to date.
+async fn bridge_incoming(
+    st: &AppState,
+    s: &AspSettings,
+    cursor: Option<&str>,
+    known: &HashSet<String>,
+) -> AppResult<(Vec<Incoming>, Option<String>)> {
+    let (mut out, mut cursor) = (Vec::new(), cursor.map(str::to_string));
+    for _ in 0..INBOX_PAGES {
+        let mut url = endpoint(st, s, "/inbox")?;
+        if let Some(c) = &cursor {
+            url.query_pairs_mut().append_pair("after", c);
+        }
+        let mut req = st.asp_http.get(url);
+        if let Some(key) = &s.api_key {
+            req = req.bearer_auth(key);
+        }
+        let res = req.send().await.map_err(offline)?;
+        let code = res.status();
+        let body = crate::json_capped(res, 20 * INBOX_XML_MAX).await;
+        let Some(docs) = body["documents"].as_array().filter(|_| code.is_success()) else {
+            return Err(asp_error(format!("Provider gave no list of received documents (HTTP {code})")));
+        };
+        for d in docs {
+            let (Some(id), Some(xml)) = (reference(&d["id"]), d["xml"].as_str()) else { continue };
+            if xml.len() <= INBOX_XML_MAX && !known.contains(id) && !out.iter().any(|x: &Incoming| x.asp_ref == id) {
+                out.push(Incoming { asp_ref: id.into(), xml: xml.into(), received_at: time(&d["received_at"]) });
+            }
+        }
+        let next = reference(&body["next"]).map(str::to_string);
+        if docs.is_empty() || next.is_none() || next == cursor || out.len() >= INBOX_DOCS {
+            return Ok((out, next.or(cursor)));
+        }
+        cursor = next;
+    }
+    Ok((out, cursor))
+}
+
+fn time(v: &Value) -> Option<OffsetDateTime> {
+    v.as_str().and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+}
+
 /// Settings → E-invoicing "Test": signs in with the saved credentials and reads the account; sends nothing.
 pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
     match s.provider.as_str() {
@@ -291,6 +366,12 @@ fn state(status: &str, asp_ref: Option<&str>, message: String) -> EInvoiceState 
 
 fn nonblank(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A received document's reference or a feed position as stored (`inbound_invoices.asp_ref`, indexed, and
+/// `companies.einvoice_inbound_cursor`): at most 1 KB, a longer one is ignored.
+fn reference(v: &Value) -> Option<&str> {
+    nonblank(v).filter(|s| s.len() <= 1024)
 }
 
 /// The text of the first element whose tag starts with `open`.
@@ -525,6 +606,69 @@ mod acube {
         Err(asp_error("A-Cube does not know this document"))
     }
 
+    /// Received invoices and credit notes of the company's legal entity (`direction=incoming`) with their source XML.
+    // shortcut: A-Cube documents no order for its lists; read as newest first (as `submit`), a page holding only known
+    // documents ends the reading, otherwise up to `INBOX_PAGES` pages; upgrade if A-Cube adds a date filter or cursor.
+    pub async fn incoming(
+        st: &AppState,
+        s: &AspSettings,
+        tin: Option<&str>,
+        known: &HashSet<String>,
+    ) -> AppResult<Vec<Incoming>> {
+        let tin = tin.ok_or_else(|| asp_error("The company has no TIN, by which A-Cube lists its documents"))?;
+        with_session(st, s, |token| incoming_as(st, s, tin, known, token)).await
+    }
+
+    async fn incoming_as(
+        st: &AppState,
+        s: &AspSettings,
+        tin: &str,
+        known: &HashSet<String>,
+        token: String,
+    ) -> AppResult<Vec<Incoming>> {
+        let tin = url::form_urlencoded::byte_serialize(tin.as_bytes()).collect::<String>();
+        let mut out: Vec<Incoming> = Vec::new();
+        for path in ["/invoices", "/credit-notes"] {
+            for page in 1..=INBOX_PAGES {
+                let list = format!("{path}?direction=incoming&itemsPerPage=100&page={page}&tin={tin}");
+                let Some(found) = read(st, s, &token, &list).await? else { break };
+                let docs = items(&found);
+                let mut new = 0;
+                for id in docs.iter().filter_map(|d| reference(&d["uuid"])) {
+                    if known.contains(id) || out.iter().any(|x| x.asp_ref == id) {
+                        continue;
+                    }
+                    if out.len() >= INBOX_DOCS {
+                        return Ok(out);
+                    }
+                    new += 1;
+                    let id_path = url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+                    let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id_path}/source"))?;
+                    let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
+                    let res = res.map_err(offline)?;
+                    match res.status() {
+                        StatusCode::UNAUTHORIZED => return Err(expired()),
+                        StatusCode::NOT_FOUND => continue, // not ready yet: next time
+                        code if !code.is_success() => {
+                            return Err(asp_error(format!("A-Cube: no source XML (HTTP {code})")));
+                        }
+                        _ => {}
+                    }
+                    let xml = crate::body_capped(res, INBOX_XML_MAX).await.and_then(|b| String::from_utf8(b).ok());
+                    let xml = xml.ok_or_else(|| asp_error("A-Cube: the source XML is unreadable or too large"))?;
+                    out.push(Incoming { asp_ref: id.into(), xml, received_at: None });
+                }
+                let day =
+                    |d: &Value| d["invoiceDate"].as_str().and_then(|t| t.get(..10)).unwrap_or_default().to_string();
+                let newest_first = docs.first().zip(docs.last()).is_some_and(|(a, b)| day(a) >= day(b));
+                if docs.len() < 100 || (newest_first && new == 0) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
         let found = with_session(st, s, |token| async move { read(st, s, &token, "/legal-entities").await }).await?;
         match found {
@@ -640,6 +784,83 @@ mod flick {
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
         let (code, b) = call(st.asp_http.get(url(st, s, "")?), s).await?;
         if code.is_success() { Ok(()) } else { Err(fail(code, &b)) }
+    }
+
+    /// The incoming event feed (`GET …/events?direction=incoming`): each `document.received` with its XML
+    /// (`GET …/documents/{id}/xml?raw=true`, the document as received). The first page acknowledges `cursor`, what
+    /// the last fetch committed (`ack_cursor`); the others only read on (`cursor`), so nothing is acknowledged before
+    /// it is stored.
+    pub async fn incoming(
+        st: &AppState,
+        s: &AspSettings,
+        cursor: Option<&str>,
+        known: &HashSet<String>,
+    ) -> AppResult<(Vec<Incoming>, Option<String>)> {
+        let (mut out, mut at): (Vec<Incoming>, Option<String>) = (Vec::new(), cursor.map(str::to_string));
+        for page in 0..INBOX_PAGES {
+            let mut feed = url(st, s, "/events")?;
+            feed.query_pairs_mut().append_pair("direction", "incoming").append_pair("limit", "100");
+            if let Some(c) = &at {
+                feed.query_pairs_mut().append_pair(if page == 0 { "ack_cursor" } else { "cursor" }, c);
+            }
+            let (code, b) = call(st.asp_http.get(feed), s).await?;
+            if code == StatusCode::BAD_REQUEST && page == 0 && at.is_some() {
+                return Err(AppError::new(
+                    StatusCode::FAILED_DEPENDENCY,
+                    "asp_cursor",
+                    "Flick does not know the stored position of its feed",
+                ));
+            }
+            let Some(events) = b["data"]["events"].as_array().filter(|_| code.is_success()) else {
+                return Err(fail(code, &b));
+            };
+            for e in events {
+                // Each event is its own resume point: whatever stops the reading, the next fetch starts after the last
+                // event done.
+                let done = reference(&e["id"]).map(str::to_string);
+                let id = nonblank(&e["document_id"]).and_then(|i| Uuid::parse_str(i).ok()).map(|i| i.to_string());
+                let Some(id) = id.filter(|i| e["type"] == "document.received" && !known.contains(i)) else {
+                    at = done.or(at);
+                    continue;
+                };
+                if out.iter().any(|x| x.asp_ref == id) {
+                    at = done.or(at);
+                    continue;
+                }
+                if out.len() >= INBOX_DOCS {
+                    return Ok((out, at));
+                }
+                let mut key = HeaderValue::from_str(s.api_key.as_deref().unwrap_or_default())
+                    .map_err(|_| asp_error("The Flick API key is not valid"))?;
+                key.set_sensitive(true);
+                let res = st
+                    .asp_http
+                    .get(url(st, s, &format!("/documents/{id}/xml?raw=true"))?)
+                    .header("X-Flick-Auth-Key", key)
+                    .header(ACCEPT, "application/xml")
+                    .send()
+                    .await
+                    .map_err(offline)?;
+                if res.status() == StatusCode::NOT_FOUND {
+                    return Ok((out, at)); // no XML yet: read from this event next time
+                }
+                let code = res.status();
+                let xml = crate::body_capped(res, INBOX_XML_MAX).await.and_then(|b| String::from_utf8(b).ok());
+                let xml = xml
+                    .filter(|_| code.is_success())
+                    .ok_or_else(|| asp_error(format!("Flick: no XML (HTTP {code})")))?;
+                out.push(Incoming { asp_ref: id, xml, received_at: super::time(&e["created_at"]) });
+                at = done.or(at);
+            }
+            let p = &b["data"]["pagination"];
+            if let Some(next) = reference(&p["next_cursor"]) {
+                at = Some(next.to_string());
+            }
+            if p["has_more"] != true {
+                break;
+            }
+        }
+        Ok((out, at))
     }
 
     /// `GET /v1/peppol/lookup/{scheme:value}`: `data.is_registered`, false being an answer, not an error.

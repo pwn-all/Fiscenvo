@@ -1,13 +1,36 @@
 # Incoming supplier e-invoices
 
-Supplier e-invoices in UBL 2.1 XML (PINT AE, or any UBL invoice or credit note) arrive in two ways:
+Supplier e-invoices in UBL 2.1 XML (PINT AE, or any UBL invoice or credit note) arrive in three ways:
 
+- **From the provider.** The company's ASP received them on Peppol; Fiscenvo fetches them (below).
 - **Upload.** A member uploads the XML file.
 - **Company inbox.** The e-invoicing provider (ASP) or an integrator posts the XML to a private
   address. No user needs to be logged in.
 
-Each document is parsed and checked, and possible duplicates are flagged. A member then turns it
-into an expense with the original XML attached.
+The recipient processes e-invoices through the e-invoicing system (MD 243/2025 Art. 6(3)), with one ASP for
+sending and receiving (MoF E-invoicing Guidelines §6.1). Each document is parsed and checked, and possible
+duplicates are flagged. A member then turns it into an expense with the original XML attached.
+
+## From the provider
+
+With **Settings → E-invoicing → Bring in the e-invoices the provider receives for you** on (owner/admin;
+`fetch_inbound`, not for the sandbox), every automation run asks the provider for documents received since the
+last time and stores them (`source: asp`): A-Cube's incoming lists, Flick's incoming event feed, or the bridge's
+`GET /inbox` ([E-INVOICING.md](E-INVOICING.md#connecting-an-asp)). **Check the provider** on Purchases →
+Incoming e-invoices (`POST /api/companies/:cid/inbound/fetch`, accountant+) does it at once. The server holds no
+company key, so nothing is fetched while nobody opens the app (as for sending: [E-INVOICING.md →
+Transmission](E-INVOICING.md#transmission)).
+
+- Each document is stored once, by the provider's reference (`inbound_invoices.asp_ref`, unique per company).
+  One whose UUID (BTAE-07) is here already (uploaded, or delivered to the inbox) is not stored again: that copy
+  takes the reference.
+- Where the provider gives a feed position (Flick, the bridge), it is kept (`companies.einvoice_inbound_cursor`,
+  plaintext: a provider token) and acknowledged on the next fetch, after what it gave was stored. Another
+  provider, URL or account starts from the beginning; documents already here are skipped. A position the
+  provider no longer knows starts over too.
+- The received time is the provider's when it says (Flick), else the time it was stored.
+- At most 100 new documents a fetch (10 pages of a list or feed); the rest come with the next one.
+- A provider that does not answer leaves the automation run going; the documents come next time.
 
 ## Parsing and checks
 
@@ -26,21 +49,46 @@ into an expense with the original XML attached.
   - the total including VAT equals the net total plus VAT;
   - the amount due equals the total minus prepaid amounts, plus rounding;
   - the supplier TRN is a valid UAE TRN, and is present when VAT is charged;
-  - foreign currency has an AED exchange rate.
+  - foreign currency has an AED exchange rate;
+  - the buyer is this company (`buyer_not_us`): its TRN and TIN (IBT-046, else its `0235` electronic address
+    but a predefined one) are compared with the company's, each only when both sides have one;
+  - a PINT AE document (CustomizationID `…@ae-1`) has a UAE type code: 380, 389 or 480 for an invoice, 381,
+    261 or 81 for a credit note (`type_unknown`); any other UBL is read for review (`not_pint_ae`).
+- **Blocking checks.** Totals that do not add up (`lines_total`, `tax_exclusive`, `tax_subtotals`, `tax_rate`,
+  `tax_inclusive`, `payable`), another buyer (`buyer_not_us`) and `type_unknown` stop the conversion: it needs a
+  person's reason (`confirm`), kept in the expense's notes, and the audit entry names the checks overridden
+  (`409 blocking_checks` without one). The supplier TRN, exchange rate and `not_pint_ae` checks are for review
+  only. A reverse-charge (`AE`) subtotal states the recipient's rate with no supplier VAT, so it is not a rate
+  mismatch.
+- **Envelopes.** A Peppol delivery in its Standard Business Document (as Flick serves received documents) is
+  opened to the invoice or credit note inside.
 - **Safety.** The XML parser (`roxmltree`) refuses DTDs, so external entities are never resolved.
   Documents are limited to 2 MB.
 
 ## Converting to an expense
 
-- **Amounts.** Net is the total excluding VAT, and VAT is the VAT total. The supplier, TRN, country,
-  number, date and currency are taken from the document.
-- **VAT treatment.**
-  - `reverse_charge` when a VAT category is `AE`;
-  - otherwise `standard` when VAT is charged;
-  - otherwise `zero`, `exempt` or `out_of_scope` from the categories.
-- **Category.** Suggested from keywords in the line descriptions (rent, utilities, software,
-  professional fees, and so on). It falls back to `other`. Entertainment and vehicles default to
-  0% recoverable VAT.
+- **Line by line.** Each line of the document, and each document-level allowance (a negative line) or charge,
+  becomes a purchase line ([PURCHASING.md](PURCHASING.md)) in the treatment of its VAT category: `S` standard,
+  `Z` zero, `E` exempt, `O` out of scope, `AE` reverse charge; so a document mixing them reports each part in its
+  own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and rate
+  (its `TaxSubtotal`) is shared out over that category's lines by net, the last line taking the rounding. A
+  document of one line is stored as before, as a one-line purchase. Past 200 lines, lines of the same category
+  and rate are summed (the purchase limit). The detail shows the lines the conversion makes (`preview`).
+- **Reverse charge.** On an `AE` line the supplier shows no VAT: the line carries the VAT the company accounts
+  for as the recipient, at the line's rate (5% when none or 0% is stated) on its net (Decree-Law Art. 48(1)). An AED 10,000
+  reverse-charge invoice showing VAT 0 puts 10,000 and 500.00 in box 3, recovers 500.00 in box 10 (300.00 at 60%
+  recovery), and leaves 10,000 to pay. Purchases converted before this release kept the supplier's 0: the VAT
+  return lists them (`expense_reverse_charge_no_vat`) so open periods can be corrected.
+- **Choices.** A VAT treatment or category given for the conversion applies to every line (*As on the
+  document*: line by line); entertainment and vehicles default to 0% recoverable VAT.
+- **Amounts.** The supplier, TRN, country, number, date and currency are taken from the document; the header
+  holds the lines' totals.
+- **Category.** Suggested per line from keywords in its description (rent, utilities, software,
+  professional fees, and so on). It falls back to `other`.
+- **Received date.** The day the document reached the company (its `received_at`, in UAE time) is the
+  purchase's received date when later than the document's own date: input tax is recovered from then (Decree-Law
+  Art. 55(1); [TAX-FILING.md](TAX-FILING.md)) and the period lock reads it, so an invoice dated 20 January and
+  received 5 March is recovered in March, never in January.
 - **Attachment.** The original XML is attached to the expense (`application/xml`).
 - **Duplicates.**
   - A document is a duplicate when an expense, or an earlier non-dismissed incoming document, has
@@ -49,7 +97,9 @@ into an expense with the original XML attached.
   - Converting a duplicate needs `allow_duplicate: true`.
 - **Credit notes.** A supplier credit note converts into an expense marked `credit_note`: the
   amounts stay as printed and every total counts negative, so costs, input VAT and Corporate Tax
-  figures fall (see docs/LEDGER.md).
+  figures fall (see docs/LEDGER.md). It keeps the supplier's date and reduces input tax in the period it was
+  received (Decree-Law Art. 63(2)): one dated 31 March and received 2 April counts in April, whether March is
+  open, approved or filed.
 - **Debit notes.** PINT AE has no debit-note type: a supplier invoice that references an earlier
   invoice (`BillingReference`) converts into an expense marked `debit_note`, with that invoice in
   `original_document`; a credit note's reference is kept there too.
@@ -81,11 +131,12 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
-| GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks` and `duplicate_of`. |
+| GET | `/api/companies/:cid/inbound` | All members. Opens pending deliveries, returns summaries with `checks`, `blocking` and `duplicate_of`; `source` is `upload`, `inbox`, `supplier` or `asp`. |
 | POST | `/api/companies/:cid/inbound` | Accountant+. `{ xml, filename? }` → detail (`status: ready \| invalid`). |
-| GET | `/api/companies/:cid/inbound/:id` | Detail, with `parsed` (lines, taxes, totals) and `suggestion` (treatment, category). |
+| GET | `/api/companies/:cid/inbound/:id` | Detail, with `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category) and `preview` (the purchase lines a conversion makes). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
-| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate? }` → `{ inbound, expense }`. Errors: `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 credit_note`. |
+| POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). |
+| POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |
 | POST | `/api/inbound/:token` | Public delivery endpoint. Raw XML body. |

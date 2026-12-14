@@ -11,6 +11,7 @@
 		CREDIT_REASONS,
 		DEBIT_REASONS,
 		CURRENCIES,
+		EINVOICE_EXCLUSIONS,
 		EXEMPTION_CODES,
 		ITEM_TYPES,
 		PAYMENT_MEANS,
@@ -20,6 +21,7 @@
 		UNIT_CODES,
 		type Customer,
 		type Delivery,
+		type EinvoiceExclusion,
 		type Emirate,
 		type Invoice,
 		type InvoiceInput,
@@ -72,7 +74,8 @@
 				'kind', 'customer_id', 'issue_date', 'due_date', 'supply_date', 'currency', 'exchange_rate',
 				'transaction_flags', 'purchase_order', 'buyer_reference', 'period_start', 'period_end',
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
-				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary'
+				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
+				'einvoice_excluded'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			const copy = $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
@@ -388,7 +391,13 @@
 			notes: opt(inv.notes),
 			terms: opt(inv.terms),
 			credit_note: isCredit && inv.credit_note
-				? { ...inv.credit_note, original_number: opt(inv.credit_note.original_number), original_issue_date: opt(inv.credit_note.original_issue_date), reason: opt(inv.credit_note.reason) }
+				? {
+						...inv.credit_note,
+						original_number: opt(inv.credit_note.original_number),
+						original_issue_date: opt(inv.credit_note.original_issue_date),
+						reason: opt(inv.credit_note.reason),
+						event_date: opt(inv.credit_note.event_date)
+					}
 				: undefined,
 			debit_note: isDebit && inv.debit_note
 				? { ...inv.debit_note, original_number: opt(inv.debit_note.original_number), original_issue_date: opt(inv.debit_note.original_issue_date), reason: opt(inv.debit_note.reason) }
@@ -412,7 +421,8 @@
 			// A self-billed invoice is the supplier's document: the company's sales fields are not on it.
 			custom_fields: inv.kind === 'self_billed' ? {} : inv.custom_fields,
 			delivery: deliveryPayload(inv.delivery),
-			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined
+			beneficiary: flags[FREE_ZONE] && inv.beneficiary?.id?.trim() ? { name: opt(inv.beneficiary.name), id: inv.beneficiary.id.trim() } : undefined,
+			einvoice_excluded: inv.einvoice_excluded || undefined
 		};
 	}
 
@@ -597,7 +607,18 @@
 					/>
 					<Field id="cn-date" label={t('cn.original_date')} type="date" bind:value={inv.credit_note.original_issue_date} optional error={errors['credit_note.original_issue_date']} />
 				</div>
-				<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
+				<div class="grid c2">
+					<Field
+						id="cn-event"
+						label={t('mnd.event_date')}
+						type="date"
+						bind:value={inv.credit_note.event_date}
+						optional
+						hint={t('mnd.event_hint')}
+						error={errors['credit_note.event_date']}
+					/>
+					<Field id="cn-text" label={t('cn.reason')} bind:value={inv.credit_note.reason} optional />
+				</div>
 			</section>
 		{/if}
 
@@ -793,6 +814,18 @@
 						{/each}
 					</div>
 				</fieldset>
+				{#if mode === 'invoice'}
+					<div class="grid c2">
+						<Field
+							id="inv-excl"
+							label={t('mnd.excl_label')}
+							bind:value={() => inv.einvoice_excluded ?? '', (v) => (inv.einvoice_excluded = (v || null) as EinvoiceExclusion | null)}
+							options={[{ value: '', label: t('mnd.excl_none') }, ...EINVOICE_EXCLUSIONS.map((x) => ({ value: x, label: tc('mnd.excl', x) }))]}
+							hint={t('mnd.excl_hint')}
+							error={errors.einvoice_excluded}
+						/>
+					</div>
+				{/if}
 				{#if flags[3]}
 					<div class="grid c2">
 						<Field id="inv-ps" label={t('ed.period_start')} type="date" bind:value={inv.period_start} error={errors.period_start} />

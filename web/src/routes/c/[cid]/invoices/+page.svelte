@@ -4,7 +4,8 @@
 	import { get, post } from '#lib/api.ts';
 	import { canWrite, errorText, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { money } from '#lib/format.ts';
 	import type { InvoiceKind, InvoiceSummary } from '#lib/types.ts';
 	import InvoiceList from '#lib/components/InvoiceList.svelte';
 	import CustomFilters from '#lib/components/CustomFilters.svelte';
@@ -17,9 +18,9 @@
 	let items = $state<InvoiceSummary[] | null>(null);
 	let error = $state('');
 	let q = $state('');
-	type Filter = 'all' | 'draft' | 'unpaid' | 'overdue' | 'paid' | 'einvoice_send' | 'einvoice_refused';
+	type Filter = 'all' | 'draft' | 'unpaid' | 'overdue' | 'paid' | 'einvoice_send' | 'einvoice_late' | 'einvoice_refused';
 	const askedFilter = page.url.searchParams.get('filter');
-	let filter = $state<Filter>(askedFilter === 'einvoice_send' || askedFilter === 'einvoice_refused' ? askedFilter : 'all');
+	let filter = $state<Filter>(askedFilter === 'einvoice_send' || askedFilter === 'einvoice_late' || askedFilter === 'einvoice_refused' ? askedFilter : 'all');
 	// Custom fields shown as columns, with filters for choices and yes/no (docs/CUSTOMIZATION.md).
 	let listed = $state<FieldDef[]>([]);
 	let custom = $state<Record<string, string>>({});
@@ -77,6 +78,8 @@
 					return i.status === 'issued' && i.payment_status === 'paid';
 				case 'einvoice_send':
 					return sendable(i);
+				case 'einvoice_late':
+					return einvoice(i) && !!i.einvoice_late;
 				case 'einvoice_refused':
 					return einvoice(i) && ['rejected', 'failed'].includes(i.einvoice_status);
 				default:
@@ -85,8 +88,18 @@
 		})
 	);
 
-	// E-invoices (docs/E-INVOICING.md "Transmission"): issued, not to a consumer, not brought over from another app.
-	const einvoice = (i: InvoiceSummary) => i.status === 'issued' && !i.b2c && !i.imported_cutover;
+	// E-invoices (docs/E-INVOICING.md "Transmission"): issued, not to a consumer, not brought over from another app, not
+	// excluded (MD 243/2025 Art. 4; sent voluntarily, it is one again).
+	const einvoice = (i: InvoiceSummary) => i.status === 'issued' && !i.b2c && !i.imported_cutover && !i.einvoice_excluded;
+
+	// What is left to do about e-invoices and the penalties at stake (Cabinet Decision 173/2026), with the e-invoice filters.
+	type Worklist = { live_from: string | null; counts: Record<'to_send' | 'late' | 'refused' | 'unconfirmed', number>; exposure: { total_aed: string } };
+	let worklist = $state<Worklist | null>(null);
+	$effect(() => {
+		const id = cid;
+		if (!filter.startsWith('einvoice_')) return;
+		untrack(() => get<Worklist>(`/api/companies/${id}/einvoices/worklist`).then((w) => (worklist = w), () => (worklist = null)));
+	});
 	/** Not sent yet, waiting in the queue, or only validated in a sandbox or test service. */
 	const sendable = (i: InvoiceSummary) =>
 		einvoice(i) && (['not_sent', 'queued'].includes(i.einvoice_status) || ((i.einvoice_env ?? 'live') !== 'live' && !['rejected', 'failed'].includes(i.einvoice_status)));
@@ -119,6 +132,7 @@
 		{ value: 'overdue', label: t('inv.overdue') },
 		{ value: 'paid', label: t('pay.paid') },
 		{ value: 'einvoice_send', label: t('einv.f_to_send') },
+		{ value: 'einvoice_late', label: t('mnd.f_late') },
 		{ value: 'einvoice_refused', label: t('einv.f_refused') }
 	]);
 </script>
@@ -160,6 +174,18 @@
 			<button class="btn primary" onclick={sendAll} disabled={sending}><Icon name="send" size={18} />{sending ? t('common.loading') : t('einv.submit_all', { n: shown.length })}</button>
 		{/if}
 	</div>
+
+	{#if worklist?.live_from && filter.startsWith('einvoice_')}
+		<section class="card worklist" aria-label={t('mnd.worklist')}>
+			{#each ['to_send', 'late', 'refused', 'unconfirmed'] as const as k (k)}
+				<div class="stack tight"><span class="label">{tc('mnd.state', k)}</span><span class="strong value">{worklist.counts[k]}</span></div>
+			{/each}
+			<div class="stack tight">
+				<span class="label">{t('mnd.exposure')}</span>
+				<span class="strong value" class:danger-text={worklist.exposure.total_aed !== '0.00'}>{money(worklist.exposure.total_aed)}</span>
+			</div>
+		</section>
+	{/if}
 
 	<section class="card flush" aria-live="polite">
 		{#if error}
@@ -204,5 +230,18 @@
 	.status {
 		width: auto;
 		min-width: 160px;
+	}
+	.worklist {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+		gap: var(--s2);
+		margin-block-end: var(--s2);
+	}
+	.worklist .value {
+		font-size: 1.25rem;
+		font-variant-numeric: tabular-nums;
+	}
+	.danger-text {
+		color: var(--danger);
 	}
 </style>

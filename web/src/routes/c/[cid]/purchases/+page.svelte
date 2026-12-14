@@ -56,17 +56,12 @@
 	// --- Detail and conversion ----------------------------------------------------------------------
 	let detail = $state<InboundDetail | null>(null);
 	let open = $state(false);
-	let conv = $state({ category: 'other', treatment: 'standard', exchange_rate: '', allow_duplicate: false, bill_po: true });
+	// `treatment` empty: line by line, as the document's VAT categories say.
+	let conv = $state({ category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '' });
 
 	function show(d: InboundDetail) {
 		detail = d;
-		conv = {
-			category: d.suggestion?.category ?? 'other',
-			treatment: d.suggestion?.treatment ?? 'standard',
-			exchange_rate: d.parsed?.exchange_rate ?? '',
-			allow_duplicate: false,
-			bill_po: true
-		};
+		conv = { category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '' };
 		open = true;
 	}
 
@@ -82,7 +77,10 @@
 		if (!detail) return;
 		busy = 'convert';
 		try {
-			const body: Record<string, unknown> = { category: conv.category, treatment: conv.treatment, allow_duplicate: conv.allow_duplicate };
+			const body: Record<string, unknown> = { allow_duplicate: conv.allow_duplicate };
+			if (conv.category) body.category = conv.category;
+			if (conv.treatment) body.treatment = conv.treatment;
+			if (detail.blocking?.length) body.confirm = conv.confirm.trim();
 			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate) body.exchange_rate = conv.exchange_rate;
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
 			const r = await post<{ inbound: InboundDetail; expense: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
@@ -114,6 +112,20 @@
 			downloadBlob(await getBlob(`${base}/inbound/${detail.id}/xml`), `${detail.number ?? detail.id}.xml`);
 		} catch (e) {
 			toastError(e);
+		}
+	}
+
+	/** Received e-invoices the provider holds for us (docs/INBOUND.md "From the provider"). */
+	async function fetchNow() {
+		busy = 'fetch';
+		try {
+			const r = await post<{ fetched: number }>(`${base}/inbound/fetch`);
+			toast(t('mnd.fetched', { n: r.fetched }));
+			await load();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
 		}
 	}
 
@@ -168,8 +180,11 @@
 			<p class="muted small">{t('inb.intro')}</p>
 		</div>
 		{#if canWrite()}
-			<input bind:this={picker} type="file" accept=".xml,application/xml,text/xml" multiple hidden onchange={upload} />
-			<button class="btn primary" onclick={() => picker?.click()} disabled={!!busy}><Icon name="upload" size={18} />{t('inb.upload')}</button>
+			<div class="row">
+				<button class="btn" onclick={fetchNow} disabled={!!busy}><Icon name="refresh" size={18} />{busy === 'fetch' ? t('common.loading') : t('mnd.fetch')}</button>
+				<input bind:this={picker} type="file" accept=".xml,application/xml,text/xml" multiple hidden onchange={upload} />
+				<button class="btn primary" onclick={() => picker?.click()} disabled={!!busy}><Icon name="upload" size={18} />{t('inb.upload')}</button>
+			</div>
 		{/if}
 	</div>
 
@@ -190,13 +205,14 @@
 								<span class="grow stack tight">
 									<span class="strong">{d.supplier_name ?? d.filename ?? t('inbst.invalid')}</span>
 									<span class="small muted">
-										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : t('inb.source_upload')}
+										{#if d.number}<span class="mono">{d.number}</span>{' · '}{/if}{d.issue_date ? date(d.issue_date) : dateTime(d.received_at)}{' · '}{d.source === 'inbox' ? t('inb.source_inbox') : d.source === 'supplier' ? t('sup.from_portal') : d.source === 'asp' ? t('mnd.source_asp') : t('inb.source_upload')}
 									</span>
 									<span class="row tight-row">
 										<span class="badge {tone[d.status]}">{tc('inbst', d.status)}</span>
 										{#if d.kind === 'credit_note'}<span class="badge">{t('inb.credit_note')}</span>{/if}
 										{#if d.duplicate_of && d.status === 'ready'}<span class="badge warn">{t('inb.duplicate')}</span>{/if}
-										{#if d.checks?.length}<span class="badge danger">{t('inb.checks_issues', { n: d.checks.length })}</span>{/if}
+										{#if d.blocking?.length && d.status === 'ready'}<span class="badge danger">{t('mnd.needs_review')}</span>
+										{:else if d.checks?.length}<span class="badge warn">{t('inb.checks_issues', { n: d.checks.length })}</span>{/if}
 									</span>
 								</span>
 								{#if d.total}<span class="strong num">{money(d.total, d.currency ?? 'AED')}</span>{/if}
@@ -238,14 +254,18 @@
 			<div class="row">
 				<span class="badge {tone[detail.status]}">{tc('inbst', detail.status)}</span>
 				{#if p}
-					{#if p.checks.length}<span class="badge danger">{t('inb.checks_issues', { n: p.checks.length })}</span>{:else}<span class="badge ok">{t('inb.checks_ok')}</span>{/if}
+					{#if detail.blocking?.length}<span class="badge danger">{t('mnd.needs_review')}</span>
+					{:else if detail.checks?.length}<span class="badge warn">{t('inb.checks_issues', { n: detail.checks.length })}</span>
+					{:else}<span class="badge ok">{t('inb.checks_ok')}</span>{/if}
 				{/if}
 			</div>
 			{#if detail.error}<div class="alert danger" role="alert">{detail.error}</div>{/if}
 			{#if detail.duplicate_of && detail.status === 'ready'}<div class="alert warn" role="status">{dupText(detail)}</div>{/if}
 			{#if p}
-				{#if p.checks.length}
-					<ul class="alert danger checks">{#each p.checks as c (c)}<li>{tc('inbchk', c)}</li>{/each}</ul>
+				{#if detail.checks?.length}
+					<ul class="alert {detail.blocking?.length ? 'danger' : 'warn'} checks">
+						{#each detail.checks as c (c)}<li>{tc('inbchk', c)}{#if detail.blocking?.includes(c)}<span class="badge danger tag">{t('mnd.blocking')}</span>{/if}</li>{/each}
+					</ul>
 				{/if}
 				<div class="grid c2 facts">
 					<div><span class="label">{t('inb.supplier')}</span><p class="strong">{p.supplier.name}</p>{#if p.supplier.trn}<p class="small mono">TRN {p.supplier.trn}</p>{/if}</div>
@@ -281,13 +301,34 @@
 					{#if p.kind === 'credit_note'}<p class="alert">{t('inb.credit_note_hint')}</p>{/if}
 					<section class="stack convert">
 							<span class="section-title">{t('inb.convert_title')}</span>
+							{#if detail.preview?.length}
+								<div class="table-wrap">
+									<table class="table">
+										<caption class="small muted">{t('mnd.preview')}</caption>
+										<thead><tr><th>{t('inb.description')}</th><th>{t('exp.treatment')}</th><th class="num">{t('inb.net')}</th><th class="num">{t('inb.vat')}</th></tr></thead>
+										<tbody>
+											{#each detail.preview as l, i (i)}
+												<tr>
+													<td>{l.description}</td>
+													<td>{tc('treat', l.treatment)}</td>
+													<td class="num">{money(l.net_amount, p.currency)}</td>
+													<td class="num">{money(l.vat_amount, p.currency)}</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							{/if}
 							<div class="grid c2">
-								<Field id="inb-cat" label={t('exp.category')} bind:value={conv.category} options={EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))} />
-								<Field id="inb-treat" label={t('exp.treatment')} bind:value={conv.treatment} options={EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))} />
+								<Field id="inb-cat" label={t('exp.category')} bind:value={conv.category} options={[{ value: '', label: t('mnd.per_line') }, ...EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))]} />
+								<Field id="inb-treat" label={t('exp.treatment')} bind:value={conv.treatment} options={[{ value: '', label: t('mnd.as_document') }, ...EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))]} />
 								{#if p.currency !== 'AED'}<Field id="inb-fx" label={t('inb.exchange_rate')} bind:value={conv.exchange_rate} inputmode="decimal" dir="ltr" />{/if}
 							</div>
 							{#if detail.duplicate_of}
 								<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
+							{/if}
+							{#if detail.blocking?.length}
+								<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
 							{/if}
 							{#if detail.purchase_order}
 								<label class="check">
@@ -307,7 +348,13 @@
 				{#if detail.status === 'converted' && detail.expense_id}
 					<a class="btn primary" href="/c/{cid}/expenses?open={detail.expense_id}">{t('inb.open_expense')}</a>
 				{:else if detail.status === 'ready' && p && canWrite()}
-					<button class="btn primary" onclick={convert} disabled={!!busy || (!!detail.duplicate_of && !conv.allow_duplicate)}><Icon name="receipt" size={18} />{t('inb.convert')}</button>
+					<button
+						class="btn primary"
+						onclick={convert}
+						disabled={!!busy || (!!detail.duplicate_of && !conv.allow_duplicate) || (!!detail.blocking?.length && !conv.confirm.trim())}
+					>
+						<Icon name="receipt" size={18} />{t('inb.convert')}
+					</button>
 				{/if}
 			</div>
 		</div>
@@ -346,6 +393,13 @@
 	.checks {
 		margin: 0;
 		padding-inline-start: 32px;
+	}
+	.tag {
+		margin-inline-start: 8px;
+	}
+	caption {
+		text-align: start;
+		padding-block-end: 4px;
 	}
 	.totals {
 		display: grid;

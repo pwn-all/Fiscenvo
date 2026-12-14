@@ -306,7 +306,7 @@
 			<History {cid} kind="companies" id={cid} />
 		{/if}
 	{:else if tab === 'einvoicing'}
-		<EinvoicingSetup {cid} />
+		<div class="stack loose"><EinvoicingSetup {cid} /></div>
 	{:else if tab === 'payments'}
 		<PaymentsSetup {cid} />
 	{:else if tab === 'tax'}

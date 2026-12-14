@@ -950,7 +950,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                         ))
                     }
                     "submit_einvoice" => {
-                        let v = invoices::submit(State(st.clone()), ctx.clone(), path).await?.0;
+                        let q = axum::extract::Query(Default::default());
+                        let v = invoices::submit(State(st.clone()), ctx.clone(), path, q).await?.0;
                         let status = v["einvoice"]["status"].as_str().unwrap_or_default().to_string();
                         Ok((
                             json!({ "einvoice": v["einvoice"] }),
