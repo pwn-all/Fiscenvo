@@ -368,7 +368,7 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
 
 /// Checks the accounts a purchase names (each an expense account of the chart) and books the lines of a category
 /// whose standard code a custom account of the company already holds (the default chart took the code later) on the
-/// account of that role instead (`role_code`), never on the unrelated one.
+/// account of that role instead (`role_account`), never on the unrelated one.
 pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
     let role = |category: &str| match category {
         "employee_benefits" => Some((acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense)),
@@ -404,7 +404,7 @@ pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::E
     }
     e.finish()?;
     for (i, (code, name, kind)) in roles {
-        let code = role_code(st, ctx, code, name, kind).await?;
+        let code = role_account(st, ctx, code, name, kind).await?;
         match i {
             Some(i) => d.lines[i].account = Some(code),
             None => d.account = Some(code),
@@ -415,7 +415,7 @@ pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::E
 
 /// The company's account for a standard role whose code (`code`) a custom account took first: its custom account of
 /// that name, else a new one at the next free code after `code` (recorded in the chart, so the role keeps it).
-async fn role_code(st: &AppState, ctx: &CompanyCtx, code: &str, name: &str, kind: AccountType) -> AppResult<String> {
+async fn role_account(st: &AppState, ctx: &CompanyCtx, code: &str, name: &str, kind: AccountType) -> AppResult<String> {
     let mut tx = ctx.begin(&st.db).await?;
     // The lock `add_account` and `bank::create_account` allocate codes under.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
