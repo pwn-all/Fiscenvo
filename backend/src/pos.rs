@@ -55,7 +55,8 @@ pub const ROTATED: &[Rotated] = &[
 const MAX: i64 = 1_000_000_000;
 const TENDERS: [&str; 2] = ["cash", "card"];
 
-/// The UNTDID 4461 code a tender's payment is recorded with: 10 cash (posts to 1000 Cash), 48 bank card (1010 Bank).
+/// The UNTDID 4461 code a tender's payment is recorded with: 10 cash (posts to 1000 Cash), 48 bank card (1010 Bank, or
+/// the acquirer's clearing account, `payments`).
 fn means(method: &str) -> &'static str {
     if method == "cash" { "10" } else { "48" }
 }
@@ -1643,7 +1644,10 @@ async fn replay(
     Ok(Some(receipt(st, ctx, id).await?))
 }
 
-fn payments(tenders: &[Tender], foreign: &[ForeignCash], date: &str) -> Vec<Payment> {
+/// The payments of a sale's (or refund's) tenders. From its switch date a card tender goes to the till's clearing
+/// account (`pos`, B062: card payments at the till, by terminal or by hand) until the acquirer pays it out net of fees.
+// shortcut: one clearing account for all card payments at the till; one per terminal provider if shops use several.
+fn payments(tenders: &[Tender], foreign: &[ForeignCash], date: &str, clearing: &crate::bank::Clearing) -> Vec<Payment> {
     let note =
         foreign.iter().map(|f| format!("{} {} at {}", f.currency, f.amount, f.rate)).collect::<Vec<_>>().join(", ");
     tenders
@@ -1653,6 +1657,7 @@ fn payments(tenders: &[Tender], foreign: &[ForeignCash], date: &str) -> Vec<Paym
             date: date.into(),
             amount: t.amount,
             method: means(&t.method).into(),
+            account: (t.method == "card").then(|| clearing.code("pos", date)).flatten(),
             reference: match &t.terminal {
                 Some(r) => r.reference.clone().or_else(|| r.card.clone()).or_else(|| Some(r.transaction_id.clone())),
                 None => (t.method == "cash" && !note.is_empty()).then(|| note.clone()),
@@ -1875,8 +1880,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     data.receipts = seq;
     store_data(&mut tx, &ctx, session.id, &data).await?;
     let number = receipt_number(&data.series, seq);
+    let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
     let doc = InvoiceDoc {
-        payments: payments(&tenders, &foreign, &date),
+        payments: payments(&tenders, &foreign, &date, &clearing),
         input,
         created_by: Some(ctx.auth.user_id),
         // Sold without the network: batches and serials gone meanwhile are left unassigned, not refused.
@@ -2274,8 +2280,9 @@ async fn refund(
     let mut data = lock_data(&mut tx, &ctx, session.id).await?;
     use_ops(&mut data, &mut tenders, "refund", Some(id), &input.currency, cn)?;
     store_data(&mut tx, &ctx, session.id, &data).await?;
+    let clearing = crate::bank::Clearing::load(&st, &ctx).await?;
     let doc = InvoiceDoc {
-        payments: payments(&tenders, &[], &input.issue_date),
+        payments: payments(&tenders, &[], &input.issue_date, &clearing),
         input,
         created_by: Some(ctx.auth.user_id),
         ..Default::default()
@@ -2747,6 +2754,22 @@ mod tests {
         assert_eq!(code(refund), "terminal_not_approved", "a sale's approval never pays a refund");
         release(&mut data, doc, None);
         assert!(data.terminal_ops.iter().all(|o| o.used_by.is_none()), "a document that failed frees its approvals");
+    }
+
+    #[test]
+    fn card_tenders_go_to_their_acquirers_clearing_account() {
+        // B062: from its switch date a card tender is booked to the till's clearing account (by terminal or by hand),
+        // cash never; before the switch date, 1010 as before.
+        let clearing = crate::bank::Clearing::of(&[("pos", "2026-11-10", "1012")]);
+        let terminal = TerminalRef { install: Uuid::now_v7().to_string(), ..Default::default() };
+        let tenders = [
+            Tender { method: "card".into(), amount: Decimal::from(100), ..Default::default() },
+            Tender { method: "card".into(), amount: Decimal::from(50), terminal: Some(terminal), ..Default::default() },
+            Tender { method: "cash".into(), amount: Decimal::from(20), ..Default::default() },
+        ];
+        let on = |day: &str| payments(&tenders, &[], day, &clearing).into_iter().map(|p| p.account).collect::<Vec<_>>();
+        assert_eq!(on("2026-11-10"), [Some("1012".into()), Some("1012".into()), None]);
+        assert_eq!(on("2026-11-09"), [None, None, None]);
     }
 
     #[test]

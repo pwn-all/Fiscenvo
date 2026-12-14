@@ -334,3 +334,85 @@ async fn account_codes_are_allocated_one_at_a_time() {
     codes.dedup();
     assert_eq!(codes.len(), 2 + usize::from(added == StatusCode::CREATED), "one code each: {banks} {chart}");
 }
+
+/// B179: supplied on 28 September 2026 and issued on 5 October, an invoice books its receivable, output VAT and revenue
+/// on its date of supply: the Q3 return counts its VAT and 2100 holds it in Q3, so the return's reconciliation with the
+/// books shows no timing difference. Once Q3 is filed, a document supplied in it is refused (`409 period_locked`).
+#[tokio::test]
+async fn invoices_book_on_their_date_of_supply() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("supply-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    ceo.ok(
+        "PUT",
+        &format!("{base}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 })),
+    )
+    .await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let invoice = |supply: &str, issue: &str| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": issue,
+        "supply_date": supply, "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-09-28", "2026-10-05"))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+    let tb = async |ceo: &mut Browser, as_of: &str, code: &str| -> Decimal {
+        let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
+        tb["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["code"] == code)
+            .map(|r| num(&r["debit"]) - num(&r["credit"]))
+            .sum()
+    };
+    assert_eq!(tb(&mut ceo, "2026-09-27", "2100").await, Decimal::ZERO);
+    assert_eq!(tb(&mut ceo, "2026-09-28", "2100").await, dec("-50.00"), "output VAT on the date of supply");
+    assert_eq!(tb(&mut ceo, "2026-09-30", "4000").await, dec("-1000.00"));
+    let q3 = ceo.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    let box1: Decimal =
+        q3["vat"]["boxes"].as_array().unwrap().iter().filter(|b| b["box"] == "1b").map(|b| num(&b["vat"])).sum();
+    assert_eq!(box1, dec("50.00"), "a Dubai service: the return counts it in Q3 ({q3})");
+    let acc = &q3["vat_accounts"]["output"];
+    assert_eq!((num(&acc["books"]), num(&acc["timing"])), (dec("50.00"), Decimal::ZERO), "{acc}");
+    assert_eq!(q3["vat_accounts"]["ok"], true);
+    let q4 = ceo.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(num(&q4["vat_accounts"]["output"]["timing"]), Decimal::ZERO, "nothing in Q4's books either: {q4}");
+    // Q3 filed: a document supplied in it is refused.
+    let p = format!("{base}/filings/vat/2026-07-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{p}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{p}/approve"), Some(json!({}))).await;
+    ceo.ok("POST", &format!("{p}/mark-filed"), Some(json!({ "reference": "VAT-Q3", "filed_at": "2026-10-20" }))).await;
+    let late = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("2026-09-29", "2026-10-21"))).await;
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+}

@@ -340,6 +340,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         "einvoices": crate::einvoices::automate(st, ctx).await?,
         // Feeds first, so rules and matching below also see the lines that just arrived.
         "bank_feeds": bankfeeds::automate(st, ctx).await?,
+        // Stripe's balance transactions: the statement of its clearing account (docs/BANK.md "Payment providers").
+        "stripe_balance": crate::payments::sync_balance(st, ctx, false).await.unwrap_or_else(|e| {
+            tracing::warn!("stripe balance not read: {e:?}");
+            json!({ "error": "stripe" })
+        }),
         "bank": bank::automate(st, ctx).await?,
         // Due plugin jobs run with each plugin's own background grant, not this member's key.
         "plugins": crate::plugins::jobs::run_due(st, Some(ctx.id)).await?,

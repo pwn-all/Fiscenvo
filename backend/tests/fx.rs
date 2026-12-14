@@ -13,7 +13,7 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use common::{Browser, test_config};
 use fiscenvo::{AppState, app};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const PW: &str = "correct horse battery staple";
 /// Days the fake Central Bank published (2019-03-16/17 are a weekend; 2019-06-05 it fails).
@@ -338,4 +338,203 @@ async fn live_keyless_providers() {
         println!("{p}: {rows:?}");
         assert!(!rows.is_empty(), "{p}: no rate in the last week");
     }
+}
+
+/// B063: exchange differences. An open USD 1,000 invoice booked at 3.6725 revalued on 30 November at 3.68: 7.50
+/// unrealised (7310) that day, reversed on 1 December; one run a day; a rate the Central Bank cannot give must be typed.
+/// Paid at 3.69 on 10 December: the whole 17.50 is realised (7300). A credit note at 3.60 applied to an invoice at
+/// 3.70 is accepted and its 10.00 difference booked; a USD bill paid at 3.70 costs 2.75 more. The report shows each
+/// currency. Runs dated in closed books are refused, and kept.
+#[tokio::test]
+async fn exchange_differences() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = Browser::new(&app);
+    owner.register("Aisha", &format!("fxdiff-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = owner
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+              "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })))
+        .await;
+    let usd = |date: &str, rate: &str, price: &str| {
+        json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": date,
+        "currency": "USD", "exchange_rate": rate, "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+                   "tax_category": "S" }] })
+    };
+    let issue = async |owner: &mut Browser, body: Value| {
+        let d = owner.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+        owner.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+    };
+    let tb = async |owner: &mut Browser, as_of: &str, code: &str| -> String {
+        let tb = owner.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).cloned();
+        row.map_or("0".into(), |r| {
+            if r["debit"] != "0" {
+                r["debit"].as_str().unwrap().to_string()
+            } else {
+                format!("-{}", r["credit"].as_str().unwrap())
+            }
+        })
+    };
+    let inv = issue(&mut owner, usd("2026-11-01", "3.6725", "952.38")).await;
+    assert_eq!(inv["totals"]["tax_inclusive"], "1000.00");
+    let runs = format!("{base}/ledger/fx-revaluations");
+    // No Central Bank here (the fake answers nothing): the rate must be typed.
+    let (status, err) = owner.call("POST", &runs, Some(json!({ "date": "2026-11-30" }))).await;
+    assert_eq!(
+        (status, err["fields"]["rates.USD"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
+    let made = owner.ok("POST", &runs, Some(json!({ "date": "2026-11-30", "rates": { "USD": "3.68" } }))).await;
+    assert_eq!(made["effect"]["USD"], "7.50", "{made}");
+    let (status, _) = owner.call("POST", &runs, Some(json!({ "date": "2026-11-30", "rates": { "USD": "3.7" } }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "one run a day");
+    assert_eq!(tb(&mut owner, "2026-11-30", "7310").await, "-7.50");
+    assert_eq!(tb(&mut owner, "2026-11-30", "1100").await, "3680.00");
+    assert_eq!(tb(&mut owner, "2026-12-01", "7310").await, "0", "reversed the next day");
+    // A dollar account's line is revalued once it is in the books, not while it waits to be reconciled (the receipt
+    // it may be is still an open invoice, revalued there). A run's effect is derived from the books as they are.
+    let dollars = owner
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725" })),
+        )
+        .await;
+    let statement = json!({ "content": "Date,Description,Amount\n2026-11-20,WIRE IN,500.00\n" });
+    owner
+        .ok("POST", &format!("{base}/bank/accounts/{}/import", dollars["id"].as_str().unwrap()), Some(statement))
+        .await;
+    let lines = owner
+        .ok("GET", &format!("{base}/bank/transactions?account_id={}", dollars["id"].as_str().unwrap()), None)
+        .await;
+    let line = format!("{base}/bank/transactions/{}", lines["items"][0]["id"].as_str().unwrap());
+    let effect = async |owner: &mut Browser| owner.ok("GET", &runs, None).await[0]["effect"]["USD"].clone();
+    assert_eq!(effect(&mut owner).await, "7.50", "the open invoice only");
+    owner.ok("POST", &format!("{line}/categorise"), Some(json!({ "account": "3000" }))).await;
+    assert_eq!(effect(&mut owner).await, "11.25", "and the 500 dollars in the books, at 3.68 instead of 3.6725");
+    owner.ok("POST", &format!("{line}/reset"), None).await;
+    assert_eq!(effect(&mut owner).await, "7.50");
+    let pay = format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap());
+    let typed = |rate: &str| json!({ "date": "2026-12-10", "amount": "1000", "method": "30", "rate": rate });
+    let (status, err) = owner.call("POST", &pay, Some(typed("3.6900001"))).await;
+    assert_eq!(
+        (status, err["fields"]["rate"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_decimal")),
+        "six decimals at most, as a bill's"
+    );
+    owner.ok("POST", &pay, Some(typed("3.69"))).await;
+    assert_eq!(tb(&mut owner, "2026-12-31", "7300").await, "-17.50", "the whole difference realised");
+    assert_eq!(tb(&mut owner, "2026-12-31", "1100").await, "0");
+
+    // A credit note at 3.60 (its invoice already paid) applied to an invoice at 3.70.
+    let a = issue(&mut owner, usd("2026-12-01", "3.60", "95.24")).await;
+    owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{}/payments", a["id"].as_str().unwrap()),
+            Some(json!({ "date": "2026-12-02", "amount": "100", "method": "30", "rate": "3.60" })),
+        )
+        .await;
+    let cn = owner.ok("POST", &format!("{base}/invoices/{}/credit-note", a["id"].as_str().unwrap()), None).await;
+    let cn_id = cn["id"].as_str().or(cn["invoice_id"].as_str()).unwrap().to_string();
+    let mut draft = owner.ok("GET", &format!("{base}/invoices/{cn_id}"), None).await;
+    draft["issue_date"] = json!("2026-12-03");
+    draft["credit_note"]["reason_code"] = json!("DL8.61.1.C");
+    draft["credit_note"]["reason"] = json!("Discount agreed");
+    owner.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(draft)).await;
+    owner.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
+    let b = issue(&mut owner, usd("2026-12-04", "3.70", "95.24")).await;
+    let before = tb(&mut owner, "2026-12-31", "7300").await;
+    let applied = owner
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{cn_id}/apply-credit"),
+            Some(json!({ "invoice_id": b["id"], "date": "2026-12-05" })),
+        )
+        .await;
+    assert_eq!(applied["totals"]["due"], "0.00", "{applied}");
+    assert_eq!(
+        (before.as_str(), tb(&mut owner, "2026-12-31", "7300").await.as_str()),
+        ("-17.50", "-7.50"),
+        "10.00 lost"
+    );
+    assert_eq!(tb(&mut owner, "2026-12-31", "1100").await, "0", "both settled, nothing left in 1100");
+
+    // A USD bill paid at 3.70 instead of its 3.6725.
+    let bill = owner
+        .ok("POST", &format!("{base}/expenses"), Some(json!({ "date": "2026-12-01", "supplier_name": "Cloud Co", "description": "Hosting",
+              "category": "software", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "100", "vat_amount": "0",
+              "treatment": "out_of_scope", "due_date": "2026-12-31" })))
+        .await;
+    owner
+        .ok(
+            "POST",
+            &format!("{base}/expenses/{}/payments", bill["id"].as_str().unwrap()),
+            Some(json!({ "date": "2026-12-06", "amount": "100", "rate": "3.70" })),
+        )
+        .await;
+    assert_eq!(tb(&mut owner, "2026-12-31", "7300").await, "-4.75", "a 2.75 loss on the bill");
+    let report = owner.ok("GET", &format!("{base}/ledger/reports/fx?from=2026-11-01&to=2026-12-31"), None).await;
+    assert_eq!(
+        (report["currencies"][0]["currency"].as_str(), report["total"].as_str()),
+        (Some("USD"), Some("4.75")),
+        "{report}"
+    );
+    let nov = owner.ok("GET", &format!("{base}/ledger/reports/fx?from=2026-11-01&to=2026-11-30"), None).await;
+    assert_eq!(nov["currencies"][0]["unrealised"], "7.50", "{nov}");
+
+    // A supplier credit note at 3.60 applied to a USD 100 bill at 3.70: the bill books the 10.00 it gained, so 2000
+    // nets to zero with both settled.
+    let purchase = |rate: &str, credit: bool| {
+        json!({ "date": "2026-12-07", "supplier_name": "Cloud Co", "description": "Hosting", "category": "software",
+                "currency": "USD", "exchange_rate": rate, "net_amount": "100", "vat_amount": "0", "treatment": "out_of_scope",
+                "due_date": "2026-12-31", "credit_note": credit })
+    };
+    let bill = owner.ok("POST", &format!("{base}/expenses"), Some(purchase("3.70", false))).await;
+    let credit = owner.ok("POST", &format!("{base}/expenses"), Some(purchase("3.60", true))).await;
+    let applied = owner
+        .ok(
+            "POST",
+            &format!("{base}/expenses/{}/apply-credit", bill["id"].as_str().unwrap()),
+            Some(json!({ "credit_note_id": credit["id"] })),
+        )
+        .await;
+    assert_eq!(applied["open_balance"], "0.00", "{applied}");
+    // Applied today: read the books as of a day after it.
+    assert_eq!(tb(&mut owner, "2099-12-31", "2000").await, "0", "both settled, nothing left in 2000");
+    assert_eq!(tb(&mut owner, "2099-12-31", "7300").await, "-14.75", "10.00 gained");
+    let dec = owner.ok("GET", &format!("{base}/ledger/reports/fx?from=2026-12-01&to=2099-12-31"), None).await;
+    let items = dec["currencies"][0]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["kind"] == "credit_applied" && i["gain"] == "10.00"), "{dec}");
+
+    // Closed books keep their runs.
+    let ledger = format!("{base}/ledger/settings");
+    owner.ok("PUT", &ledger, Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    let listed = owner.ok("GET", &runs, None).await;
+    let run_id = listed[0]["id"].as_str().unwrap().to_string();
+    let (status, err) = owner.call("DELETE", &format!("{runs}/{run_id}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let (status, err) =
+        owner.call("POST", &runs, Some(json!({ "date": "2026-11-15", "rates": { "USD": "3.68" } }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    let made = owner.ok("POST", &runs, Some(json!({ "date": "2026-12-12", "rates": { "USD": "3.6725" } }))).await;
+    owner.ok("DELETE", &format!("{runs}/{}", made["id"].as_str().unwrap()), None).await;
 }

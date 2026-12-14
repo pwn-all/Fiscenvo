@@ -8,6 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import {
 		ITEM_TYPES,
 		PAYMENT_MEANS,
@@ -29,6 +30,7 @@
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import Picker from '#lib/components/Picker.svelte';
+	import FxRate from '#lib/components/FxRate.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import type { Provider } from '#lib/plugins.ts';
 
@@ -42,7 +44,9 @@
 	let problems = $state<[string, string][]>([]);
 	let logo = $state<string | null>(null);
 	let payOpen = $state(false);
-	let pay = $state({ date: today(), amount: '', method: '30', reference: '' });
+	let pay = $state({ date: today(), amount: '', method: '30', reference: '', account: '', rate: '' });
+	// Where a payment can be recorded into (docs/BANK.md "Recorded receipts"): bank accounts, cash, undeposited funds.
+	let deposits = $state<{ code: string; name: string }[]>([]);
 	let payError = $state('');
 
 	$effect(() => {
@@ -178,7 +182,8 @@
 	}
 
 	async function openPay() {
-		pay = { date: today(), amount: credit ? creditLeft.toFixed(2) : (inv?.totals.due ?? ''), method: inv?.payment_means ?? '30', reference: '' };
+		pay = { date: today(), amount: credit ? creditLeft.toFixed(2) : (inv?.totals.due ?? ''), method: inv?.payment_means ?? '30', reference: '', account: '', rate: '' };
+		deposits = await get<{ code: string; name: string }[]>(`/api/companies/${cid}/invoices/deposit-accounts`).catch(() => []);
 		payError = '';
 		refundTo = '';
 		refundId = crypto.randomUUID(); // one request: sending it twice never refunds twice
@@ -248,7 +253,13 @@
 		if (credit && refundTo) return refundOnline();
 		const ok = await act(
 			'pay',
-			() => post<Invoice>(`${base}/payments`, { ...pay, reference: pay.reference.trim() || undefined }),
+			() =>
+				post<Invoice>(`${base}/payments`, {
+					...pay,
+					reference: pay.reference.trim() || undefined,
+					account: pay.account || undefined,
+					rate: inv?.currency !== 'AED' && pay.rate ? decimalInput(pay.rate).trim() : undefined
+				}),
 			t(credit ? 'cr.refunded' : 'pay.recorded')
 		);
 		if (ok) payOpen = false;
@@ -831,7 +842,18 @@
 				<Field id="pay-amount" label={t('pay.amount')} bind:value={pay.amount} inputmode="decimal" dir="ltr" error={payError} />
 				<Field id="pay-method" label={t('pay.method')} bind:value={pay.method} options={PAYMENT_MEANS.map((m) => ({ value: m, label: tc('pm', m) }))} />
 				<Field id="pay-ref" label={t('pay.reference')} bind:value={pay.reference} optional dir="ltr" />
+				<Field
+					id="pay-into"
+					label={credit ? t('mny.into_refund') : t('mny.into')}
+					bind:value={pay.account}
+					options={[{ value: '', label: t('mny.into_default') }, ...deposits.map((d) => ({ value: d.code, label: `${d.code} · ${d.name}` }))]}
+				/>
+				{#if inv && inv.currency !== 'AED'}
+					<FxRate {cid} id="pay-rate" label={t('mny.rate', { currency: inv.currency })} currency={inv.currency} date={pay.date} vat={false} bind:value={pay.rate} />
+				{/if}
 			</div>
+			{#if !credit}<p class="small muted">{t('mny.into_hint')}</p>{/if}
+			{#if inv && inv.currency !== 'AED'}<p class="small muted">{t('mny.rate_hint')}</p>{/if}
 		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (payOpen = false)}>{t('common.cancel')}</button>

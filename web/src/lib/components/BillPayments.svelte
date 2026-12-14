@@ -12,6 +12,7 @@
 	import { fold } from '#lib/suppliers.ts';
 	import type { BillPayment, Expense } from '#lib/types.ts';
 	import Field from './Field.svelte';
+	import FxRate from './FxRate.svelte';
 	import Icon from './Icon.svelte';
 
 	let { cid, expense, others, onchange }: { cid: string; expense: Expense; others: Expense[]; onchange: (e: Expense) => void } = $props();
@@ -41,7 +42,7 @@
 	);
 	const METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
 	// svelte-ignore state_referenced_locally
-	let form = $state({ date: today(), amount: expense.open_balance ?? '', method: 'bank_transfer', reference: '' });
+	let form = $state({ date: today(), amount: expense.open_balance ?? '', method: 'bank_transfer', reference: '', rate: '' });
 	let pick = $state('');
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
@@ -60,10 +61,12 @@
 				date: form.date,
 				amount,
 				method: form.method,
-				reference: form.reference.trim() || undefined
+				reference: form.reference.trim() || undefined,
+				// What the payment was worth in AED (docs/FX-RATES.md "Exchange differences"): unsaid, the day's rate.
+				rate: expense.currency !== 'AED' && form.rate ? decimalInput(form.rate).trim() : undefined
 			});
 			toast(t('pay.saved'));
-			form = { date: today(), amount: saved.open_balance ?? '', method: form.method, reference: '' };
+			form = { date: today(), amount: saved.open_balance ?? '', method: form.method, reference: '', rate: '' };
 			onchange(saved);
 		} catch (err) {
 			errors = fieldErrors(err);
@@ -144,7 +147,11 @@
 				<Field id="pay-amount" label={t('pay.amount')} bind:value={form.amount} inputmode="decimal" dir="ltr" error={errors.amount} />
 				<Field id="pay-method" label={t('pay.method')} bind:value={form.method} options={METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))} />
 				<Field id="pay-ref" label={t('pay.reference')} bind:value={form.reference} optional dir="ltr" error={errors.reference} />
+				{#if expense.currency !== 'AED'}
+					<FxRate {cid} id="pay-rate" label={t('mny.rate', { currency: expense.currency })} currency={expense.currency} date={form.date} vat={false} bind:value={form.rate} error={errors.rate} />
+				{/if}
 			</div>
+			{#if expense.currency !== 'AED'}<p class="small muted">{t('mny.rate_hint')}</p>{/if}
 			<div class="row end"><button class="btn primary" type="submit" disabled={!!busy}>{busy === 'record' ? t('common.loading') : t('pay.record')}</button></div>
 		</form>
 		<div class="stack tight">

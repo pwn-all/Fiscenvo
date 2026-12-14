@@ -81,7 +81,22 @@ export type GeneralLedger = {
 	to: string;
 	opening: string;
 	closing: string;
-	lines: { date: string; source: string; source_id: string | null; reference: string; memo: string; debit: string; credit: string; balance: string }[];
+	/** `fcy`: the amount in the document's currency when not AED (docs/FX-RATES.md). */
+	lines: { date: string; source: string; source_id: string | null; reference: string; memo: string; debit: string; credit: string; balance: string; fcy?: { currency: string; amount: string } }[];
+};
+
+/** Exchange differences of a period per currency (`GET /ledger/reports/fx`); gains positive. */
+export type FxReport = {
+	from: string;
+	to: string;
+	total: string;
+	currencies: {
+		currency: string;
+		realised: string;
+		unrealised: string;
+		total: string;
+		items: { date: string; kind: 'payment' | 'refund' | 'credit_applied' | 'bill_payment' | 'revaluation' | 'reversal'; source_id: string; reference: string; amount: string; gain: string }[];
+	}[];
 };
 
 export type FixedAsset = {

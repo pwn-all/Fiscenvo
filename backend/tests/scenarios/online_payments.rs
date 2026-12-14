@@ -1,0 +1,294 @@
+//! Scenario: a Dubai web shop paid by card through Stripe (B062), its cheques deposited (B064) and a customer paying a
+//! dollar invoice in dirhams (B063), November 2026, monthly VAT. From the switch date Stripe's receipts sit in the
+//! Stripe clearing account; its balance transactions become that account's statement (charges reconciled with the
+//! receipts, fees booked as reverse-charge purchases, the payout a transfer to the bank). After every phase the books
+//! balance and agree with the documents, the VAT return with the ledger and the FAF, and the bank with its statement.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+/// Stripe as Payment Links and the balance use it: links numbered as made, paid by the sessions in `paid` (each names
+/// its link), and the balance transactions in `balance` (newest first, `created[gte]` to `created[lt]`).
+async fn fake_stripe(paid: Arc<Mutex<Vec<Value>>>, balance: Arc<Mutex<Vec<Value>>>) -> String {
+    let links = Arc::new(AtomicU32::new(0));
+    let stripe = axum::Router::new().fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              axum::extract::Query(q): axum::extract::Query<Vec<(String, String)>>| {
+            let (paid, balance, links) = (paid.clone(), balance.clone(), links.clone());
+            async move {
+                let arg = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                let body = match (method.as_str(), uri.path()) {
+                    ("GET", "/v1/checkout/sessions") => {
+                        let link = arg("payment_link");
+                        let data: Vec<Value> = paid
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| s["payment_link"] == link.as_str())
+                            .cloned()
+                            .collect();
+                        json!({ "data": data, "has_more": false })
+                    }
+                    ("GET", "/v1/balance_transactions") => {
+                        let gte: i64 = arg("created[gte]").parse().unwrap_or(0);
+                        let lt: i64 = arg("created[lt]").parse().unwrap_or(i64::MAX);
+                        let mut data: Vec<Value> = balance
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|t| (gte..lt).contains(&t["created"].as_i64().unwrap()))
+                            .cloned()
+                            .collect();
+                        data.sort_by_key(|t| std::cmp::Reverse(t["created"].as_i64()));
+                        json!({ "data": data, "has_more": false })
+                    }
+                    ("POST", "/v1/prices") => json!({ "id": "price_1" }),
+                    ("POST", "/v1/payment_links") => {
+                        let n = links.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({ "id": format!("plink_{n}"), "url": format!("https://buy.stripe.com/test_{n}") })
+                    }
+                    ("POST", p) if p.starts_with("/v1/payment_links/") => json!({ "active": false }),
+                    ("POST", "/v1/refunds") => json!({ "id": "re_1", "status": "succeeded" }),
+                    _ => json!({ "data": [] }),
+                };
+                axum::Json(body)
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, stripe).await.unwrap() });
+    url
+}
+
+/// 10:00 in Dubai on `date`, as Stripe's Unix time.
+fn at(date: &str) -> i64 {
+    let d = time::Date::parse(date, time::macros::format_description!("[year]-[month]-[day]")).unwrap();
+    d.with_hms(6, 0, 0).unwrap().assume_utc().unix_timestamp()
+}
+
+#[tokio::test]
+async fn web_shop_paid_through_stripe() {
+    let (paid, balance) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let stripe = fake_stripe(paid.clone(), balance.clone()).await;
+    let Some(mut co) = Co::start_with(
+        "Layla Haddad",
+        profile("Souk Online LLC", "سوق أونلاين ذ.م.م", "100123456700003"),
+        |cfg| {
+            cfg.stripe_api_url = stripe;
+            cfg.plugins.key = None; // Payment Links: one completed session pays the link
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let bank = co.p("bank");
+    let today = today().to_string();
+    let end = "2026-11-30";
+
+    // --- Phase 0: the bank, Stripe, and the Stripe clearing account from 10 November -------------------------------
+    co.owner
+        .put(
+            &co.p("tax-settings"),
+            json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+        )
+        .await;
+    let enbd = co
+        .owner
+        .post(
+            &format!("{bank}/accounts"),
+            json!({ "name": "Emirates NBD", "opening_balance": "0", "opening_date": "2026-11-01" }),
+        )
+        .await;
+    let enbd_id = id(&enbd);
+    co.owner.put(&co.p("payment-settings"), json!({ "provider": "stripe", "secret_key": "rk_test_123" })).await;
+    let mut kamal = co.member("Kamal Nair", "accountant", None).await;
+    // Where a provider's receipts go is the company's policy: owner or admin.
+    let clearing = json!({ "name": "Stripe balance", "kind": "clearing", "provider": "stripe", "fee_vat": "reverse_charge",
+                           "opening_date": "2026-11-10" });
+    kamal.fails(axum::http::StatusCode::FORBIDDEN, "POST", &format!("{bank}/accounts"), Some(clearing.clone())).await;
+    let stripe_acc = co.owner.post(&format!("{bank}/accounts"), clearing.clone()).await;
+    assert_eq!((stripe_acc["ledger_code"].as_str(), stripe_acc["kind"].as_str()), (Some("1011"), Some("clearing")));
+    let err = co
+        .owner
+        .fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{bank}/accounts"), Some(clearing))
+        .await;
+    assert_eq!(err["fields"]["provider"], "taken", "one clearing account per provider");
+    let stripe_id = id(&stripe_acc);
+
+    // --- Phase 1: four card payments; the one before the switch date stays on 1010 ----------------------------------
+    let customer = kamal
+        .post(&co.p("customers"), json!({ "kind": "individual", "name": "Web shop customers", "address": { "street": "Online", "city": "Dubai", "country": "AE", "emirate": "DXB" } }))
+        .await;
+    let mut invoices = Vec::new();
+    for (n, price) in ["500", "1000", "1500", "1000"].iter().enumerate() {
+        let draft = kamal
+            .post(
+                &co.p("invoices"),
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-11-01", "currency": "AED",
+                        "payment_means": "54", "transaction_flags": "00000000",
+                        "lines": [{ "description": format!("Order {n}"), "item_type": "G", "quantity": "1", "unit_code": "H87",
+                                    "unit_price": price, "tax_category": "S" }] }),
+            )
+            .await;
+        let inv = kamal.post(&co.p(&format!("invoices/{}/issue", id(&draft))), json!({})).await;
+        kamal.post(&co.p(&format!("invoices/{}/payment-link", id(&inv))), json!({})).await;
+        invoices.push(id(&inv));
+    }
+    let sessions = [("2026-11-05", 52_500), ("2026-11-12", 105_000), ("2026-11-12", 157_500), ("2026-11-12", 105_000)];
+    for (n, (day, amount)) in sessions.iter().enumerate() {
+        paid.lock().unwrap().push(json!({ "id": format!("cs_{n}"), "payment_link": format!("plink_{}", n + 1),
+            "payment_status": "paid", "status": "complete", "amount_total": amount, "currency": "aed",
+            "payment_intent": format!("pi_{n}"), "created": at(day) }));
+    }
+    assert_eq!(kamal.post(&co.p("payments/sync"), json!({})).await["recorded"], 4);
+    let accounts: Vec<Value> = {
+        let mut out = Vec::new();
+        for i in &invoices {
+            out.push(kamal.get(&co.p(&format!("invoices/{i}"))).await["payments"][0]["account"].clone());
+        }
+        out
+    };
+    assert_eq!(
+        accounts,
+        [Value::Null, json!("1011"), json!("1011"), json!("1011")],
+        "receipts before the switch stay on 1010"
+    );
+    let t = check_books(&mut kamal, &base, end, "card payments", Expect::default()).await;
+    assert_eq!((t.get("1010"), t.get("1011")), (dec("525.00"), dec("3675.00")));
+
+    // --- Phase 2: Stripe's balance: three charges with their fees and a payout ---------------------------------------
+    let charge = |n: u32, amount: i64, fee: i64| {
+        json!({ "id": format!("txn_{n}"), "object": "balance_transaction",
+        "type": "charge", "amount": amount, "fee": fee, "net": amount - fee, "currency": "aed", "created": at("2026-11-12") + n as i64,
+        "source": { "id": format!("ch_{n}"), "object": "charge", "payment_intent": format!("pi_{n}") } })
+    };
+    {
+        let mut b = balance.lock().unwrap();
+        // Before the switch date: never read (its receipt is on 1010).
+        b.push(json!({ "id": "txn_0", "type": "charge", "amount": 52_500, "fee": 1_600, "currency": "aed", "created": at("2026-11-05"),
+                       "source": { "id": "ch_0", "payment_intent": "pi_0" } }));
+        b.extend([charge(1, 105_000, 3_300), charge(2, 157_500, 4_600), charge(3, 105_000, 3_300)]);
+        b.push(json!({ "id": "txn_4", "type": "payout", "amount": -356_300, "fee": 0, "currency": "aed", "created": at("2026-11-14"),
+                       "source": { "id": "po_1", "object": "payout" } }));
+    }
+    let synced = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
+    assert_eq!((synced["imported"].as_i64(), synced["fees"].as_i64()), (Some(7), Some(3)), "{synced}");
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let status = |s: &str| lines["items"].as_array().unwrap().iter().filter(|l| l["status"] == s).count();
+    assert_eq!(
+        (status("matched"), status("unmatched")),
+        (6, 1),
+        "charges and fees reconciled, the payout waits: {lines}"
+    );
+    let t = check_books(&mut kamal, &base, end, "Stripe balance read", Expect::default()).await;
+    assert_eq!((t.get("1011"), t.get("7100")), (dec("3563.00"), dec("112.00")), "gross less fees, as Stripe's balance");
+    // Read again: nothing twice.
+    let again = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
+    assert_eq!(again["imported"], 0, "{again}");
+    assert_eq!(check_books(&mut kamal, &base, end, "read twice", Expect::default()).await.get("7100"), dec("112.00"));
+
+    // --- Phase 3: the bank statement: the old payout on its receipt, the new one a transfer from the clearing account -
+    let csv = "Date,Description,Reference,Amount,Balance\n\
+               2026-11-07,STRIPE PAYOUT pi_0,PO-0,525.00,525.00\n\
+               2026-11-15,STRIPE PAYOUT,PO-1,3563.00,4088.00\n\
+               2026-11-24,CHEQUE DEPOSIT,DEP-1,2100.00,6188.00\n";
+    co.owner.post(&format!("{bank}/accounts/{enbd_id}/import"), json!({ "content": csv })).await;
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={enbd_id}")).await;
+    let by_ref = |r: &str| lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == r).unwrap().clone();
+    let line = |r: &str| id(&by_ref(r));
+    // The old payout names its payment intent: the import's automation matched it to the receipt on 1010.
+    assert_eq!(
+        (by_ref("PO-0")["status"].as_str(), by_ref("PO-0")["links"][0]["kind"].as_str()),
+        (Some("matched"), Some("payment"))
+    );
+    let sugg = kamal.get(&format!("{bank}/transactions/{}/suggestions", line("PO-1"))).await;
+    assert_eq!(sugg[0]["kind"], "transfer", "{sugg}");
+    let link = json!({ "kind": "transfer", "id": sugg[0]["id"] });
+    kamal.post(&format!("{bank}/transactions/{}/match", line("PO-1")), json!({ "links": [link] })).await;
+    let payout = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}&status=categorised")).await;
+    assert_eq!(payout["items"][0]["account"], "1010", "both legs of the payout: {payout}");
+
+    // --- Phase 4: two cheques received into undeposited funds, deposited together (B064) ----------------------------
+    let mut cheques = Vec::new();
+    for (n, day) in [(1, "2026-11-20"), (2, "2026-11-21")] {
+        let draft = kamal
+            .post(
+                &co.p("invoices"),
+                json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-11-18", "currency": "AED",
+                        "payment_means": "20", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Bulk order", "item_type": "G", "quantity": "1", "unit_code": "H87",
+                                    "unit_price": "1000", "tax_category": "S" }] }),
+            )
+            .await;
+        let inv = kamal.post(&co.p(&format!("invoices/{}/issue", id(&draft))), json!({})).await;
+        kamal
+            .post(&co.p(&format!("invoices/{}/payments", id(&inv))),
+                  json!({ "date": day, "amount": "1050", "method": "20", "reference": format!("CHQ {n}"), "account": "1170" }))
+            .await;
+        cheques.push(id(&inv));
+    }
+    let t = check_books(&mut kamal, &base, "2026-11-23", "cheques in hand", Expect::default()).await;
+    assert_eq!(t.get("1170"), dec("2100.00"));
+    let sugg = kamal.get(&format!("{bank}/transactions/{}/suggestions", line("DEP-1"))).await;
+    let set =
+        sugg.as_array().unwrap().iter().find(|s| s["links"].is_array()).unwrap_or_else(|| panic!("{sugg}")).clone();
+    kamal.post(&format!("{bank}/transactions/{}/match", line("DEP-1")), json!({ "links": set["links"] })).await;
+
+    // The month: Stripe's account at zero, the bank as its statement, the return as the ledger.
+    let t = check_books(&mut kamal, &base, end, "November reconciled", Expect::default()).await;
+    assert_eq!((t.get("1011"), t.get("1170"), t.get("7100")), (Decimal::ZERO, Decimal::ZERO, dec("112.00")));
+    check_bank(&mut kamal, &base, &enbd_id, end, dec("6188.00"), "November statement").await;
+    let f = check_vat(&mut kamal, &base, "2026-11-01", end, "November VAT").await;
+    assert_eq!(vat_box(&f, "3"), (dec("112.00"), dec("5.60"), Decimal::ZERO), "Stripe's fees under the reverse charge");
+    assert_eq!(vat_box(&f, "10").1, dec("5.60"));
+    assert_eq!(vat_box(&f, "1b").1, dec("300.00"), "4,000 card sales and 2,000 by cheque");
+
+    // --- Phase 5: a credit note refunds a card payment through Stripe: out of Stripe's balance, the fee kept -------
+    let sold = co.p(&format!("invoices/{}", invoices[1]));
+    let receipt = id(&kamal.get(&sold).await["payments"][0]);
+    let cn = kamal.post(&format!("{sold}/credit-note"), json!({})).await;
+    let cn = kamal.post(&co.p(&format!("invoices/{}/issue", id(&cn))), json!({})).await;
+    let refunded = kamal
+        .post(&co.p(&format!("invoices/{}/refunds", id(&cn))), json!({ "payment_id": receipt, "amount": "1050" }))
+        .await;
+    assert_eq!(refunded["payments"][0]["account"], "1011", "paid back from the Stripe account: {refunded}");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let refund = json!({ "id": "txn_5", "type": "refund", "amount": -105_000, "fee": 0, "currency": "aed",
+                         "created": now - 60, "source": { "id": "re_1", "object": "refund" } });
+    balance.lock().unwrap().push(refund);
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["imported"], 1);
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let line = lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == "re_1").cloned().unwrap();
+    assert_eq!(
+        (line["status"].as_str(), line["links"][0]["kind"].as_str()),
+        (Some("matched"), Some("payment")),
+        "the refund line reconciled with the refund recorded on the credit note: {line}"
+    );
+    let t = check_books(&mut kamal, &base, &today, "refunded through Stripe", Expect::default()).await;
+    assert_eq!((t.get("1011"), t.get("7100")), (dec("-1050.00"), dec("112.00")), "Stripe's balance less the refund");
+
+    // --- Phase 6: without the TRN given to Stripe its fees carry 5% VAT, recovered only with its tax invoice ---------
+    let settings = |tax_invoice: bool| {
+        json!({ "name": "Stripe balance", "kind": "clearing", "provider": "stripe", "fee_vat": "standard",
+                "fee_tax_invoice": tax_invoice, "opening_date": "2026-11-10" })
+    };
+    for (n, tax_invoice) in [(6, true), (7, false)] {
+        co.owner.put(&format!("{bank}/accounts/{stripe_id}"), settings(tax_invoice)).await;
+        let fee = json!({ "id": format!("txn_{n}"), "type": "stripe_fee", "amount": -3_465, "fee": 0, "currency": "aed",
+                          "created": now - 50 + n, "source": null });
+        balance.lock().unwrap().push(fee);
+        assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["fees"], 1, "Stripe's own fee {n}");
+    }
+    let after = check_books(&mut kamal, &base, &today, "Stripe fees with VAT", Expect::default()).await;
+    assert_eq!(after.get("1300") - t.get("1300"), dec("1.65"), "5% of 33.00, with the tax invoice only");
+    assert_eq!(after.get("7100") - t.get("7100"), dec("67.65"), "33.00, and 34.65 whose VAT is not recovered");
+}

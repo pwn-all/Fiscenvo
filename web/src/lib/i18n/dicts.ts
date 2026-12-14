@@ -58,6 +58,7 @@ import * as audittrail from './modules/audittrail.ts';
 import * as local from './modules/local.ts';
 import * as fx from './modules/fx.ts';
 import * as orders from './modules/orders.ts';
+import * as money from './modules/money.ts';
 import * as asp from './modules/asp.ts';
 import * as suppliers from './modules/suppliers.ts';
 import * as attendance from './modules/attendance.ts';
@@ -123,6 +124,7 @@ export const en = {
 	...audittrail.en,
 	...fx.en,
 	...orders.en,
+	...money.en,
 	...asp.en,
 	...suppliers.en,
 	...attendance.en,
@@ -193,6 +195,7 @@ export const ar: Record<Key, string> = {
 	...audittrail.ar,
 	...fx.ar,
 	...orders.ar,
+	...money.ar,
 	...asp.ar,
 	...suppliers.ar,
 	...attendance.ar,

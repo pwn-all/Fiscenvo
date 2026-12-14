@@ -244,10 +244,24 @@ fn session_cookie(cfg: &Config, value: &str, max_age: i64) -> HeaderValue {
 
 /// Middleware for every authenticated route.
 pub async fn require_session(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    match authenticate(&st, req).await {
-        Ok(req) => next.run(req).await,
-        Err(e) => e.into_response(),
+    let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let run = async move {
+        match authenticate(&st, req).await {
+            Ok(req) => next.run(req).await,
+            Err(e) => e.into_response(),
+        }
+    };
+    if read {
+        return run.await;
     }
+    // A write runs to its end in a task of its own: hyper drops a handler's future when the client disconnects (a
+    // closed tab, a proxy's timeout), which would stop a write between its steps (a bank line saved as matched
+    // before its payments are recorded). Only the response is lost then.
+    use tracing::Instrument;
+    tokio::spawn(run.in_current_span()).await.unwrap_or_else(|e| {
+        tracing::error!("request handler failed: {e}");
+        AppError::internal("request handler failed").into_response()
+    })
 }
 
 async fn revoke_session(st: &AppState, id_hash: &[u8], user: Uuid, ip: &str, reason: &str) {

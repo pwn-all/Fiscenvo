@@ -836,7 +836,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                         amount: due,
                         method: METHOD.into(),
                         reference: Some(reference.clone()),
-                        account: None,
+                        ..Default::default()
                     };
                     invoices::record_payment(st, ctx, doc, pay).await?;
                 }
@@ -851,7 +851,7 @@ async fn run(st: &AppState, ctx: &CompanyCtx, id: Uuid, s: &mut Settlement, cust
                         amount,
                         method: METHOD.into(),
                         reference: Some(reference.clone()),
-                        account: None,
+                        ..Default::default()
                     };
                     invoices::record_payment(st, ctx, doc, pay).await?;
                 }

@@ -125,7 +125,7 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 | Payments: payment date | Yes | GL `Cash Receipt` / `Cash Disbursement` rows on the payment date |
 | GL: source type (AR, AR cancel, AP, AP cancel, cash book, journals) | Yes | `SourceType` (FAF.md "General ledger") |
 | GL: customer and supplier GL/ID, source document ID | Partly | `Name` and `SourceDocumentID`; no ids |
-| GL: debit and credit in actual currency and AED; VAT amounts | Partly | AED only; VAT as postings to 1300/2100 |
+| GL: debit and credit in actual currency and AED; VAT amounts | Yes | The FAF GL section is AED (its columns are fixed); the in-app general ledger (`GET /ledger/reports/general-ledger`, its CSV export) shows each receivable, payable and payment line's amount in the document's currency beside the AED (`fcy`). VAT as postings to 1300/2100 |
 | Product file: product/service reference, description, VAT code | Partly | Items have SKU, description and tax category; the FAF has `ProductDescription` and `TaxCode` per line, but no product reference column |
 | VAT rounding statement | Yes | [checklist.md → VAT rounding](checklist.md#requirements-document-section-3-summary); `calc.rs` `round2` |
 

@@ -5,14 +5,14 @@
 	import { errorText } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { accountName, toCsv, type Account, type BalanceSheet, type Basis, type GeneralLedger, type PlGroup, type ProfitAndLoss, type TrialBalance } from '#lib/ledger.ts';
+	import { accountName, toCsv, type Account, type BalanceSheet, type Basis, type FxReport, type GeneralLedger, type PlGroup, type ProfitAndLoss, type TrialBalance } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 
 	let { cid, accounts, basis: defaultBasis }: { cid: string; accounts: Account[]; basis: Basis } = $props();
 
-	type View = 'pl' | 'bs' | 'tb' | 'gl';
+	type View = 'pl' | 'bs' | 'tb' | 'gl' | 'fx';
 	let view = $state<View>('pl');
 	const now = today();
 	let from = $state(`${now.slice(0, 4)}-01-01`);
@@ -20,7 +20,7 @@
 	let basis = $state<Basis>(untrack(() => defaultBasis));
 	let account = $state('1010');
 	// The report and the view it was loaded for, so a view switch never renders another view's data.
-	let result = $state<{ view: View; value: ProfitAndLoss | BalanceSheet | TrialBalance | GeneralLedger } | null>(null);
+	let result = $state<{ view: View; value: ProfitAndLoss | BalanceSheet | TrialBalance | GeneralLedger | FxReport } | null>(null);
 	const data = $derived(result?.view === view ? result.value : null);
 	let error = $state('');
 	let loading = $state(false);
@@ -30,7 +30,8 @@
 			pl: `profit-and-loss?from=${from}&to=${to}`,
 			bs: `balance-sheet?as_of=${to}`,
 			tb: `trial-balance?as_of=${to}`,
-			gl: `general-ledger?account=${account}&from=${from}&to=${to}`
+			gl: `general-ledger?account=${account}&from=${from}&to=${to}`,
+			fx: `fx?from=${from}&to=${to}`
 		}[view] + `&basis=${basis}`
 	);
 
@@ -45,7 +46,7 @@
 		loading = true;
 		error = '';
 		try {
-			const value = await get<ProfitAndLoss | BalanceSheet | TrialBalance | GeneralLedger>(`/api/companies/${cid}/ledger/reports/${p}`);
+			const value = await get<ProfitAndLoss | BalanceSheet | TrialBalance | GeneralLedger | FxReport>(`/api/companies/${cid}/ledger/reports/${p}`);
 			if (p === path) result = { view: v, value }; // a slower, older request must not win
 		} catch (e) {
 			error = errorText(e);
@@ -63,6 +64,11 @@
 	const bs = $derived(view === 'bs' ? (data as BalanceSheet | null) : null);
 	const tb = $derived(view === 'tb' ? (data as TrialBalance | null) : null);
 	const gl = $derived(view === 'gl' ? (data as GeneralLedger | null) : null);
+	const fx = $derived(view === 'fx' ? (data as FxReport | null) : null);
+	// The general ledger shows amounts in another currency beside AED when the account has any (FTA Audit File
+	// guide, Appendix 1).
+	const glFcy = $derived(!!gl?.lines.some((l) => l.fcy));
+	const fcy = (l: GeneralLedger['lines'][number]) => (l.fcy ? money(l.fcy.amount, l.fcy.currency) : '');
 	const plGroups: { group: PlGroup; total: keyof ProfitAndLoss }[] = [
 		{ group: 'revenue', total: 'revenue' },
 		{ group: 'cost_of_sales', total: 'cost_of_sales' },
@@ -86,9 +92,13 @@
 			rows = [[t('lg.code'), t('lg.account'), t('lg.debit'), t('lg.credit')], ...tb.rows.map((r) => [r.code, accountName(r), r.debit, r.credit])];
 			rows.push(['', t('lg.total'), tb.total_debit, tb.total_credit]);
 		} else if (gl) {
-			rows = [[t('lg.date'), t('lg.source'), t('lg.reference'), t('lg.memo'), t('lg.debit'), t('lg.credit'), t('lg.balance')]];
+			rows = [[t('lg.date'), t('lg.source'), t('lg.reference'), t('lg.memo'), t('lg.debit'), t('lg.credit'), t('lg.balance'), t('mny.fx_currency'), t('mny.gl_fcy')]];
 			rows.push(['', '', '', t('lg.opening'), '', '', gl.opening]);
-			rows.push(...gl.lines.map((l) => [l.date, tc('lg.src', l.source), l.reference, l.memo, l.debit, l.credit, l.balance]));
+			rows.push(...gl.lines.map((l) => [l.date, tc('lg.src', l.source), l.reference, l.memo, l.debit, l.credit, l.balance, l.fcy?.currency ?? '', l.fcy?.amount ?? '']));
+		} else if (fx) {
+			rows = [[t('mny.fx_currency'), t('lg.date'), t('lg.source'), t('lg.reference'), t('mny.gl_fcy'), t('lg.amount')]];
+			for (const c of fx.currencies) rows.push(...c.items.map((i) => [c.currency, i.date, t(`mny.fx_kind.${i.kind}`), i.reference, i.amount, i.gain]));
+			rows.push(['', '', '', t('mny.fx_total'), '', fx.total]);
 		}
 		downloadBlob(toCsv(rows), `${view}-${basis}-${to}.csv`);
 	}
@@ -97,7 +107,7 @@
 <div class="stack">
 	<div class="row between wrap">
 		<div class="tabs" role="tablist">
-			{#each ['pl', 'bs', 'tb', 'gl'] as const as v (v)}
+			{#each ['pl', 'bs', 'tb', 'gl', 'fx'] as const as v (v)}
 				<button role="tab" aria-selected={view === v} onclick={() => (view = v)}>{t(`lg.view.${v}`)}</button>
 			{/each}
 		</div>
@@ -108,8 +118,8 @@
 		{#if view === 'gl'}
 			<Field id="lg-account" label={t('lg.account')} bind:value={account} options={accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))} />
 		{/if}
-		{#if view === 'pl' || view === 'gl'}<Field id="lg-from" label={t('lg.from')} type="date" bind:value={from} />{/if}
-		<Field id="lg-to" label={view === 'pl' || view === 'gl' ? t('lg.to') : t('lg.as_of')} type="date" bind:value={to} />
+		{#if view === 'pl' || view === 'gl' || view === 'fx'}<Field id="lg-from" label={t('lg.from')} type="date" bind:value={from} />{/if}
+		<Field id="lg-to" label={view === 'pl' || view === 'gl' || view === 'fx' ? t('lg.to') : t('lg.as_of')} type="date" bind:value={to} />
 		<Field
 			id="lg-basis"
 			label={t('lg.basis')}
@@ -217,20 +227,52 @@
 			<div class="table-wrap">
 				<table class="table">
 					<thead>
-						<tr><th>{t('lg.date')}</th><th>{t('lg.memo')}</th><th class="num">{t('lg.debit')}</th><th class="num">{t('lg.credit')}</th><th class="num">{t('lg.balance')}</th></tr>
+						<tr><th>{t('lg.date')}</th><th>{t('lg.memo')}</th>{#if glFcy}<th class="num">{t('mny.gl_fcy')}</th>{/if}<th class="num">{t('lg.debit')}</th><th class="num">{t('lg.credit')}</th><th class="num">{t('lg.balance')}</th></tr>
 					</thead>
 					<tbody>
-						<tr class="sub"><td></td><td>{t('lg.opening')}</td><td></td><td></td><td class="num">{money(gl.opening)}</td></tr>
+						<tr class="sub"><td></td><td>{t('lg.opening')}</td>{#if glFcy}<td></td>{/if}<td></td><td></td><td class="num">{money(gl.opening)}</td></tr>
 						{#each gl.lines as l, i (i)}
 							<tr>
 								<td class="nowrap">{date(l.date)}</td>
 								<td><span class="badge">{tc('lg.src', l.source)}</span> {l.reference} <span class="muted small">{l.memo}</span></td>
+								{#if glFcy}<td class="num nowrap muted">{fcy(l)}</td>{/if}
 								<td class="num">{Number(l.debit) ? money(l.debit) : ''}</td>
 								<td class="num">{Number(l.credit) ? money(l.credit) : ''}</td>
 								<td class="num">{money(l.balance)}</td>
 							</tr>
 						{:else}
-							<tr><td colspan="5" class="muted">{t('lg.no_postings')}</td></tr>
+							<tr><td colspan={glFcy ? 6 : 5} class="muted">{t('lg.no_postings')}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{:else if fx}
+			<div class="head">
+				<div>
+					<h2>{t('lg.view.fx')}</h2>
+					<p class="small muted">{date(fx.from)} – {date(fx.to)} · {t('mny.fx_gain_note')}</p>
+				</div>
+				<div class="figure">
+					<span class="small muted">{t('mny.fx_total')}</span>
+					<span class="big" class:neg={Number(fx.total) < 0}><Amount value={fx.total} /></span>
+				</div>
+			</div>
+			<div class="table-wrap">
+				<table class="table">
+					<thead><tr><th>{t('lg.date')}</th><th>{t('lg.source')}</th><th class="num">{t('mny.gl_fcy')}</th><th class="num">{t('lg.amount')}</th></tr></thead>
+					<tbody>
+						{#each fx.currencies as c (c.currency)}
+							<tr class="group"><th colspan="4">{c.currency} · {t('mny.fx_realised')} {money(c.realised)} · {t('mny.fx_unrealised')} {money(c.unrealised)}</th></tr>
+							{#each c.items as i, n (n)}
+								<tr>
+									<td class="nowrap">{date(i.date)}</td>
+									<td><span class="badge">{t(`mny.fx_kind.${i.kind}`)}</span> <span class="muted small">{i.reference}</span></td>
+									<td class="num nowrap muted">{Number(i.amount) ? money(i.amount, c.currency) : ''}</td>
+									<td class="num">{money(i.gain)}</td>
+								</tr>
+							{/each}
+						{:else}
+							<tr><td colspan="4" class="muted">{t('mny.fx_empty')}</td></tr>
 						{/each}
 					</tbody>
 				</table>

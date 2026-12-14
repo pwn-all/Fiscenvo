@@ -529,6 +529,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/refunds/",
     "items/",
     "ledger/fixed-assets/",
+    "ledger/fx-revaluations/",
     "ledger/journals/",
     "lookup/lei/",
     "members/",
@@ -787,6 +788,9 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "name": format!("{m} van"), "acquired": "2026-10-10", "cost": "60000", "residual": "0", "useful_life_months": 60 })
     );
     ids.insert("ledger/fixed-assets/".into(), id_of(&asset));
+    // A revaluation run (no foreign-currency balances yet: it restates nothing).
+    let run = post!("ledger/fx-revaluations", json!({ "date": "2026-10-31" }));
+    ids.insert("ledger/fx-revaluations/".into(), id_of(&run));
     let budget =
         post!("budgets", json!({ "name": format!("{m} plan"), "start": "2026-01-01", "from_actuals_percent": "10" }));
     ids.insert("budgets/".into(), id_of(&budget));

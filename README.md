@@ -94,6 +94,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Exchange rates** filled in for the document's date: the Central Bank of the UAE's rate on tax documents,
   as VAT law requires (Decree-Law 8/2017 Art. 69), with its source recorded; the ECB, Open Exchange Rates,
   ExchangeRate-API, Fixer or currencylayer for bank accounts and projects ([details](docs/FX-RATES.md)).
+- **Exchange differences**: each payment at the day's rate with the realised gain or loss booked, credit applied
+  across rates, period-end revaluation of open invoices, bills and foreign-currency balances reversed the next day, an
+  exchange differences report and the general ledger in the document's currency
+  ([details](docs/FX-RATES.md#exchange-differences)).
 - Line discounts, goods vs services, HS codes, units, purchase-order and buyer references.
 - Transaction types: free zone, deemed supply, summary, continuous supply, e-commerce, export.
 - Partial payments, receivables, overdue tracking, a 12-month revenue chart.
@@ -285,6 +289,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
     deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
+  - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
+    there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
+    Stripe) and payouts matched as transfers;
+  - **recorded payments** matched to their statement lines, cheques received into undeposited funds deposited together;
   - reconciliation suggestions, one-click payment recording, AI categorisation, rules and bulk
     acceptance.
 - **Payroll** ([details](docs/PAYROLL.md)):

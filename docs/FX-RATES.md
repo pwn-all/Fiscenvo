@@ -134,6 +134,8 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
 | Project billing (non-AED project) | CBUAE, the invoice date | `fx_source` on the invoice |
 | Point of sale currencies | CBUAE, today ("Use today's Central Bank rates" in the till settings); each sale still takes the rate of its own day ([POS.md](POS.md#other-currencies)) | – |
 | Bank account in another currency | the company's provider, the opening date | – |
+| A payment of an invoice, credit note or bill in another currency | the company's provider, the payment's date (or typed; a matched bank line's rate) | `rate` on the payment |
+| Revaluation run | CBUAE, the run's date (or typed) | `rates` and `sources` on the run |
 | Project figures (amount used against the budget) | the company's provider, today | `fx` on the project |
 
 - `fx_source` (`{provider, date}`) is set by the server when a draft is saved. It is set only when the
@@ -148,6 +150,35 @@ key. A company that chose nothing uses the server's default: `FX_PROVIDER` (the 
   expenses are AED. The amount used now converts the time at the company provider's rate of the day before
   adding them. Without a rate, `used_amount` and `amount_used_percent` are `null`: never a sum of two
   currencies ([PROJECTS.md](PROJECTS.md)).
+
+## Exchange differences
+
+A document and its VAT keep the document's rate. Money received or paid later is worth that day's rate
+(IAS 21.21-22): each payment carries its own `rate`, and the difference from the document's is a realised exchange gain
+or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
+
+- **Typed payments** (`POST /invoices/:id/payments`, `POST /expenses/:id/payments`): `rate` as given; unsaid, the day's
+  rate of the company's provider (the CBUAE unless it chose another); when none can be had, the document's rate (no
+  difference). An AED document takes no rate (`422 rate: invalid`).
+- **Bank matches**: a line of a foreign-currency account pays a document in that currency at the account's rate; a
+  line in another currency than the document's (a USD invoice paid in dirhams) gives the document's amount and the
+  line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
+- **Credit applied** between documents at different rates: accepted, the difference booked on the invoice or the bill
+  (an advance applied to a bill leaves its account at the advance's rate).
+- Payments recorded before this keep the document's rate.
+
+## Revaluation
+
+At a period end, accountants revalue what the books hold in other currencies (Accounting → Settings → Exchange
+revaluation; `POST /ledger/fx-revaluations { date, rates? }`): open invoices, credit notes, bills and supplier credit
+notes, and foreign-currency bank, card and payment-provider accounts (their opening balance and the lines matched or
+posted: a line still to reconcile is not in the books, and the invoice it may pay is revalued instead). Each currency's
+closing rate is the one typed, else the Central Bank of the UAE's for that day. The difference is unrealised (7310) and
+reversed the next day; the run keeps its rates and their source (sealed with the company key, `fx_revaluations`; its
+date in plaintext for the period lock). One run a day; a run in a closed period cannot be made or undone. The report
+`GET /ledger/reports/fx` shows the realised and unrealised differences of a period per currency. Corporate Tax treats
+them as any accounting income; the realisation election for unrealised amounts (Ministerial Decision 134/2023 Art.
+20(3)) is not offered yet.
 
 ## API and assistant
 
@@ -185,5 +216,6 @@ through the app's own code, and prints the latest USD rate of each. The other te
 - The point of sale's rates are filled in by a button, not refreshed automatically: an admin still saves the
   day's rates (the till refuses a rate older than the day before the sale).
 - Employee expense claims keep the card statement's rate and the receipt's tax rate as typed.
-- Unrealised gains and losses on foreign-currency balances (revaluation) are not computed yet; the rates are
-  ready for it.
+- A revaluation restates a bank account's balance from the account's own rate, not line by line at the rates its lines
+  were categorised at; payments made in a currency other than both the document's and the account's are matched by
+  hand.

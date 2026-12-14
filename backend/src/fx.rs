@@ -41,6 +41,7 @@ use crate::error::{AppError, AppResult};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{Errors, Input, parse_date};
 use crate::{AppState, invoices};
+use axum::response::{IntoResponse, Response};
 
 const AAD: &str = "companies-fx";
 /// The Central Bank of the UAE: the rate VAT law requires (Decree-Law Art. 69).
@@ -61,12 +62,20 @@ const FAILED_TTL: Duration = Duration::from_secs(300);
 /// Provider calls one company's members may cause per hour (cache hits are free).
 const FETCHES_PER_HOUR: u32 = 120;
 
-pub const ROTATED: &[Rotated] = &[Rotated {
-    column: "companies.fx_enc",
-    aad: AAD,
-    select: "SELECT id, fx_enc AS data FROM companies WHERE id = $1 AND fx_enc IS NOT NULL",
-    update: "UPDATE companies SET fx_enc = $2 WHERE id = $1",
-}];
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "companies.fx_enc",
+        aad: AAD,
+        select: "SELECT id, fx_enc AS data FROM companies WHERE id = $1 AND fx_enc IS NOT NULL",
+        update: "UPDATE companies SET fx_enc = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "fx_revaluations.data",
+        aad: "fx_revaluations",
+        select: "SELECT id, data FROM fx_revaluations WHERE company_id = $1",
+        update: "UPDATE fx_revaluations SET data = $2 WHERE id = $1",
+    },
+];
 
 // ---------------------------------------------------------------------------
 // Providers
@@ -832,6 +841,9 @@ pub async fn refresh(st: &AppState) {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/companies/{cid}/ledger/fx-revaluations", get(list_runs).post(create_run))
+        .route("/api/companies/{cid}/ledger/fx-revaluations/{id}", axum::routing::delete(delete_run))
+        .route("/api/companies/{cid}/ledger/reports/fx", get(fx_report))
         .route("/api/companies/{cid}/fx", get(get_rate))
         .route("/api/companies/{cid}/fx-settings", get(get_settings).put(put_settings))
         .route("/api/companies/{cid}/fx-settings/test", post(test_settings))
@@ -966,6 +978,176 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
     let slot = if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() };
     let ask = Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: true };
     Ok(Json(find(&st, &ask, "USD", invoices::today()).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Revaluation runs (docs/FX-RATES.md "Revaluation")
+// ---------------------------------------------------------------------------
+
+/// A revaluation run's sealed part: the closing rate of each currency revalued (AED per unit), where each came from
+/// (`None`: typed), and who made it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct RunData {
+    pub rates: BTreeMap<String, Decimal>,
+    pub sources: BTreeMap<String, Option<Source>>,
+    pub by: Option<Uuid>,
+}
+
+/// A revaluation run (IAS 21.23): on `date` the foreign-currency balances the books hold are restated at its rates,
+/// reversed the next day (`ledger::revaluation_postings`).
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub id: Uuid,
+    pub date: Date,
+    pub data: RunData,
+}
+
+pub async fn runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
+    let rows = sqlx::query("SELECT id, date, data FROM fx_revaluations WHERE company_id = $1 ORDER BY date")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok(Run {
+                id,
+                date: r.get("date"),
+                data: open_doc(&ctx.dek, "fx_revaluations", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+            })
+        })
+        .collect()
+}
+
+fn run_json(r: &Run, books: &crate::ledger::Books) -> Value {
+    json!({ "id": r.id, "date": r.date.to_string(), "rates": r.data.rates, "sources": r.data.sources,
+            "effect": books.revaluation_effect(r.id, r.date) })
+}
+
+async fn list_runs(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
+    Ok(Json(json!(runs(&st, &ctx).await?.iter().rev().map(|r| run_json(r, &books)).collect::<Vec<_>>())))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RunIn {
+    date: String,
+    /// Closing rates typed by the member (AED per unit); the Central Bank's for the others.
+    rates: BTreeMap<String, Decimal>,
+}
+
+/// Revalues the foreign-currency balances the books hold at the end of `date` (accountant). Each currency's rate is the
+/// one given, else the Central Bank of the UAE's for that day (`422 rates.<CUR>: required` when it cannot be had).
+/// `409 period_locked` when the date or the next (its reversal) is closed; one run a day (`409 conflict`).
+async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<RunIn>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let date = parse_date(&req.date).ok_or_else(|| AppError::field("date", "invalid_date"))?;
+    if date > invoices::today() {
+        return Err(AppError::field("date", "out_of_range"));
+    }
+    let mut e = Errors::default();
+    for (c, r) in &req.rates {
+        if !is_code(c) {
+            e.add(format!("rates.{c}"), "invalid");
+        } else {
+            e.decimal(&format!("rates.{c}"), *r, Decimal::new(1, 6), Decimal::from(100_000), 6);
+        }
+    }
+    e.finish()?;
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
+    let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
+    crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
+    let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
+    let mut data = RunData { by: Some(ctx.auth.user_id), ..Default::default() };
+    let mut e = Errors::default();
+    for currency in books.foreign_currencies(date) {
+        let given = req.rates.get(&currency).copied();
+        let (rate, source) = match given {
+            Some(r) => (Some(r), None),
+            None => match lookup(&st, &ctx, true, &currency, date).await {
+                Ok(q) => (Some(q.rate), Some(q.source())),
+                Err(_) => (None, None),
+            },
+        };
+        match rate {
+            Some(r) => {
+                data.rates.insert(currency.clone(), r);
+                data.sources.insert(currency, source);
+            }
+            None => e.add(format!("rates.{currency}"), "required"),
+        }
+    }
+    e.finish()?;
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO fx_revaluations (id, company_id, date, data) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(date)
+    .bind(seal_doc(&ctx.dek, "fx_revaluations", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::conflict("conflict", "This day is revalued already: undo that run first"));
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.fx_revalued", json!({ "run_id": id, "date": date.to_string() })).await;
+    let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
+    let run = Run { id, date, data };
+    Ok((StatusCode::CREATED, Json(run_json(&run, &books))).into_response())
+}
+
+/// Undoes a run: its entry and reversal leave the books (`409 period_locked` when either is in a closed period).
+async fn delete_run(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let date: Date = sqlx::query_scalar("SELECT date FROM fx_revaluations WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query("DELETE FROM fx_revaluations WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "ledger.fx_revaluation_undone", json!({ "run_id": id, "date": date.to_string() })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct FxReportQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// Exchange differences per currency in `[from, to]` (default: this year to today): realised and unrealised, each
+/// with the documents and runs behind it.
+async fn fx_report(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<FxReportQuery>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?;
+    let date = |f: &'static str, v: &Option<String>| match v.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) => parse_date(v).map(Some).ok_or_else(|| AppError::field(f, "invalid_date")),
+        None => Ok(None),
+    };
+    let to = date("to", &q.to)?.unwrap_or_else(invoices::today);
+    let from = date("from", &q.from)?.unwrap_or_else(|| Date::from_ordinal_date(to.year(), 1).unwrap_or(to));
+    let books = Box::pin(crate::ledger::Books::load(&st, &ctx)).await?;
+    Ok(Json(books.fx_report(from, to)))
 }
 
 // ---------------------------------------------------------------------------

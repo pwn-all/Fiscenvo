@@ -307,10 +307,28 @@ pub struct Payment {
     /// (same id) sits on both documents and no money moves. On a credit note, entries without it are
     /// refunds paid back to the customer.
     pub applied_with: Option<Uuid>,
-    /// The ledger code of the bank account whose statement line this payment is (recorded by a bank
-    /// reconciliation); else the method decides the account (`ledger::payment_account`).
+    /// The ledger code of the account the money went to (or left): the bank account whose statement line this
+    /// payment is (recorded by a bank reconciliation), a payment provider's clearing account (B062), or the account a
+    /// member recorded it into (a bank account, 1000 cash, undeposited funds); else the method decides
+    /// (`ledger::payment_account`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// AED per unit of the document's currency the money was worth when it was received or paid (B063): its difference
+    /// from the document's rate is a realised exchange difference (IAS 21.28). On credit applied, the other document's
+    /// rate. `None`: the document's rate (AED documents, payments recorded before rates were kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Decimal>,
+    /// Money in hand (cash, a cheque in undeposited funds) a bank line deposited (B064).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit: Option<Deposit>,
+}
+
+/// Where money in hand was deposited: the bank line, its account's ledger code and its date.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Deposit {
+    pub line: Uuid,
+    pub account: String,
+    pub date: String,
 }
 
 /// A document's e-invoice (docs/E-INVOICING.md "Transmission"): its status at the provider (`not_sent`,
@@ -498,6 +516,11 @@ pub struct InvoiceDoc {
     /// (`ledger::document_postings`). Documents issued before keep it on their issue date, so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asset_income_on_supply: bool,
+    /// Set on issue: its entry (receivable, output VAT, revenue) is booked on its date of supply (`filings::tax_date`),
+    /// the day its VAT return counts it (Decree-Law Art. 25-26), its fixed-asset lines' income included. Documents
+    /// issued before keep their entry on the issue date (`ledger::document_postings`), so closed books never move.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub booked_on_supply: bool,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -1167,6 +1190,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/invoices", get(list).post(create))
+        .route("/api/companies/{cid}/invoices/deposit-accounts", get(deposit_accounts_route))
         .route("/api/companies/{cid}/invoices/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/invoices/{id}/issue", post(issue))
         .route("/api/companies/{cid}/invoices/{id}/credit-note", post(credit_note))
@@ -1530,7 +1554,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // Booked as its VAT only (a deemed supply), set before the dates it posts on are checked. A note books as the
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
-    s.doc.asset_income_on_supply = true;
+    s.doc.booked_on_supply = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
@@ -1756,6 +1780,7 @@ async fn book_self_billed(
             account: None,
             applied_with: Some(credit.id),
             by: None,
+            rate: None,
         };
         let other = crate::expenses::BillPayment {
             method: "applied".into(),
@@ -1934,9 +1959,16 @@ pub struct PaymentIn {
     pub amount: Decimal,
     pub method: String,
     pub reference: Option<String>,
-    /// Set by a bank reconciliation only ([`Payment::account`]).
-    #[serde(skip)]
+    /// Where the money went ([`Payment::account`], B064): a bank account's ledger code (not a credit card's), 1000 cash
+    /// or the undeposited funds account (`ledger::acct::UNDEPOSITED_FUNDS`, by its company code); else the method
+    /// decides. A bank reconciliation records its line's account.
     pub account: Option<String>,
+    /// AED per unit of a foreign-currency document's currency ([`Payment::rate`], B063); unsaid, the day's rate of the
+    /// company's provider (`fx::lookup`), else the document's own. Not on AED documents (`422 rate: invalid`).
+    pub rate: Option<Decimal>,
+    /// Recorded by a bank reconciliation: its account and rate are the line's (any rate, also on an AED document).
+    #[serde(skip)]
+    pub reconciled: bool,
 }
 
 async fn add_payment(
@@ -1993,9 +2025,28 @@ pub async fn record_payment_replacing(
     }
     e.text("method", &req.method, 1, 50);
     e.opt_text("reference", &req.reference, 100);
+    let currency = s.doc.input.currency.clone();
+    match req.rate {
+        // A bank line's: what it brought in AED over the amount, kept exact.
+        Some(_) if req.reconciled => {}
+        Some(_) if currency == "AED" => e.add("rate", "invalid"),
+        Some(r) => e.decimal("rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
+        None => {}
+    }
+    if let Some(a) = req.account.as_deref().filter(|_| !req.reconciled)
+        && !deposit_accounts(st, ctx).await?.iter().any(|(c, _)| c == a)
+    {
+        e.add("account", "invalid");
+    }
     e.finish()?;
+    let mut rate = req.rate;
     if let Some(d) = v::parse_date(&req.date) {
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
+        // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
+        // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
+        if rate.is_none() && currency != "AED" {
+            rate = crate::fx::lookup(st, ctx, false, &currency, d).await.ok().map(|q| q.rate);
+        }
     }
     let pid = Uuid::now_v7();
     s.doc.payments.push(Payment {
@@ -2008,6 +2059,8 @@ pub async fn record_payment_replacing(
         provider: None,
         applied_with: None,
         account: req.account,
+        rate: rate.filter(|r| *r != s.doc.fx() || req.reconciled),
+        deposit: None,
     });
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
@@ -2025,6 +2078,22 @@ pub async fn record_payment_replacing(
     }
     emit_payment(st, ctx, &s, pid).await;
     Ok((s, stale))
+}
+
+/// The accounts a member may record a payment into (B064), `(code, name)`: the company's bank accounts (not credit
+/// cards, not archived; a payment provider's clearing account included), 1000 cash and its undeposited funds account.
+pub async fn deposit_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(String, String)>> {
+    let custom = crate::ledger::settings(st, ctx).await?.accounts;
+    let mut out = crate::bank::deposit_codes(st, ctx).await?;
+    out.push((crate::ledger::acct::CASH.into(), "Cash".into()));
+    let undeposited = crate::ledger::role_code(&custom, crate::ledger::acct::UNDEPOSITED_FUNDS);
+    out.extend(undeposited.map(|c| (c, "Undeposited funds".into())));
+    Ok(out)
+}
+
+async fn deposit_accounts_route(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let list = deposit_accounts(&st, &ctx).await?;
+    Ok(Json(json!(list.into_iter().map(|(code, name)| json!({ "code": code, "name": name })).collect::<Vec<_>>())))
 }
 
 /// Webhook events for a payment recorded on `s`: `payment.recorded`, and for an invoice whether it is
@@ -2076,14 +2145,6 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
     if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
         return Err(AppError::field("invoice_id", "invalid"));
     }
-    // Applied credit is not posted (no money moves), so different AED values would leave a
-    // receivable balance with both documents settled; realised FX is not booked (docs/LEDGER.md).
-    if inv.doc.fx() != cn.doc.fx() {
-        return Err(AppError::conflict(
-            "exchange_rate_mismatch",
-            "The credit note and the invoice use different exchange rates; record a refund and a payment instead",
-        ));
-    }
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;
     let open = (cn.doc.totals().due - held).min(inv.doc.totals().due);
     let amount = round2(req.amount.unwrap_or(open));
@@ -2104,7 +2165,10 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     let pid = Uuid::now_v7();
-    let entry = |with: &Stored| Payment {
+    // At different exchange rates each side keeps the other's: the invoice books the difference (B063,
+    // `ledger::applied_fx`).
+    let (inv_rate, cn_rate) = (inv.doc.fx(), cn.doc.fx());
+    let entry = |with: &Stored, rate: Decimal| Payment {
         id: pid,
         date: date.clone(),
         amount,
@@ -2114,8 +2178,10 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         provider: None,
         applied_with: Some(with.id),
         account: None,
+        rate: (inv_rate != cn_rate).then_some(rate),
+        deposit: None,
     };
-    let (for_inv, for_cn) = (entry(&cn), entry(&inv));
+    let (for_inv, for_cn) = (entry(&cn, cn_rate), entry(&inv, inv_rate));
     inv.doc.payments.push(for_inv);
     cn.doc.payments.push(for_cn);
     let stale = crate::payments::retire_stale_link(&mut inv);
@@ -2150,6 +2216,10 @@ pub async fn delete_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, pid: Uuid
             "online_payment",
             "This was recorded from the payment provider; refund it through the provider instead",
         ));
+    }
+    // Deposited by a bank line: the line's undo takes the deposit back first.
+    if payment.deposit.is_some() {
+        return Err(AppError::conflict("payment_linked", "A bank line deposited this payment: undo it there"));
     }
     let date = v::parse_date(&payment.date);
     // What was settled before a cut-over (on either document of applied credit) is part of the opening

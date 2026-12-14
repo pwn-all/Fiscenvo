@@ -40,7 +40,22 @@
 	// Modals
 	let accountOpen = $state(false);
 	let editing = $state<BankAccount | null>(null);
-	let form = $state({ name: '', kind: 'bank', bank: '', iban: '', bic: '', currency: 'AED', exchange_rate: '', opening_balance: '0', opening_date: '' });
+	let form = $state({
+		name: '',
+		kind: 'bank',
+		bank: '',
+		iban: '',
+		bic: '',
+		currency: 'AED',
+		exchange_rate: '',
+		opening_balance: '0',
+		opening_date: '',
+		provider: 'stripe',
+		fee_vat: 'reverse_charge',
+		fee_tax_invoice: false
+	});
+	// Payment plugins a clearing account can hold money for (docs/BANK.md "Payment providers").
+	let plugins = $state<{ install: string; name: string }[]>([]);
 	let formErrors = $state<Record<string, string>>({});
 	let importOpen = $state(false);
 	let importKey = $state(0);
@@ -110,16 +125,27 @@
 			currency: a?.currency ?? 'AED',
 			exchange_rate: a?.exchange_rate ?? '',
 			opening_balance: a?.opening_balance ?? '0',
-			opening_date: a?.opening_date ?? ''
+			opening_date: a?.opening_date ?? '',
+			provider: a?.provider ?? 'stripe',
+			fee_vat: a?.fee_vat ?? 'reverse_charge',
+			fee_tax_invoice: a?.fee_tax_invoice ?? false
 		};
 		formErrors = {};
 		accountOpen = true;
+		if (isAdmin()) get<{ install: string; name: string }[]>(`/api/companies/${cid}/plugins/providers?kind=payment`).then((p) => (plugins = p)).catch(() => {});
 	}
 
 	async function saveAccount(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
-		const body = { ...form, exchange_rate: form.currency === 'AED' ? undefined : form.exchange_rate };
+		const clearing = form.kind === 'clearing';
+		const body = {
+			...form,
+			exchange_rate: form.currency === 'AED' ? undefined : form.exchange_rate,
+			provider: clearing ? form.provider : undefined,
+			fee_vat: clearing ? form.fee_vat : undefined,
+			fee_tax_invoice: clearing && form.fee_vat === 'standard' && form.fee_tax_invoice
+		};
 		try {
 			if (editing) await put(`${api}/accounts/${editing.id}`, body);
 			else await post(`${api}/accounts`, body);
@@ -332,7 +358,7 @@
 								<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
 							{/if}
 						</span>
-						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : null, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
+						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : null, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
 						{#if a.kind === 'card'}
 							<!-- A card's balance is negative while purchases are owed: shown as what is owed. -->
 							<span class="balance"><Amount value={String(-Number(a.balance))} currency={a.currency} /></span>
@@ -422,16 +448,45 @@
 				bind:value={form.kind}
 				options={[
 					{ value: 'bank', label: t('bank.acct_bank'), hint: t('bank.acct_bank_hint') },
-					{ value: 'card', label: t('bank.acct_card'), hint: t('bank.acct_card_hint') }
+					{ value: 'card', label: t('bank.acct_card'), hint: t('bank.acct_card_hint') },
+					...(isAdmin() ? [{ value: 'clearing', label: t('mny.acct_clearing'), hint: t('mny.acct_clearing_hint') }] : [])
 				]}
 				error={formErrors.kind}
 			/>
 		{:else if editing.kind === 'card'}
 			<p class="small muted">{t('bank.card_pay_hint')}</p>
 		{/if}
+		{#if form.kind === 'clearing'}
+			<div class="grid c2">
+				<Field
+					id="ba-provider"
+					label={t('mny.provider')}
+					bind:value={form.provider}
+					disabled={!!editing}
+					options={[
+						{ value: 'stripe', label: t('mny.provider.stripe') },
+						{ value: 'pos', label: t('mny.provider.pos') },
+						...plugins.map((p) => ({ value: `plugin:${p.install}`, label: t('mny.provider.plugin', { name: p.name }) })),
+						...(editing?.provider?.startsWith('plugin:') && !plugins.some((p) => `plugin:${p.install}` === editing?.provider) ? [{ value: editing.provider, label: editing.provider }] : [])
+					]}
+					error={formErrors.provider}
+				/>
+				<Field
+					id="ba-fee-vat"
+					label={t('mny.fee_vat')}
+					bind:value={form.fee_vat}
+					options={(['reverse_charge', 'standard'] as const).map((v) => ({ value: v, label: t(`mny.fee_vat.${v}`) }))}
+					error={formErrors.fee_vat}
+				/>
+			</div>
+			<p class="small muted">{t('mny.fee_vat_hint')}</p>
+			{#if form.fee_vat === 'standard'}
+				<label class="row"><input type="checkbox" bind:checked={form.fee_tax_invoice} />{t('mny.fee_tax_invoice')}</label>
+			{/if}
+		{/if}
 		<div class="grid c2">
 			<Field id="ba-bank" label={t('bank.bank_name')} bind:value={form.bank} optional error={formErrors.bank} />
-			{#if form.kind !== 'card'}
+			{#if form.kind === 'bank'}
 				<Field id="ba-iban" label={t('bank.iban')} bind:value={form.iban} optional dir="ltr" error={formErrors.iban} />
 				<Field id="ba-bic" label={t('bank.bic')} bind:value={form.bic} optional dir="ltr" hint={t('bank.bic_hint')} error={formErrors.bic} />
 			{/if}
@@ -440,7 +495,11 @@
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
 			<Field id="ba-ob" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />
-			<Field id="ba-od" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />
+			{#if form.kind === 'clearing'}
+				<Field id="ba-od" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
+			{:else}
+				<Field id="ba-od" label={t('bank.opening_date')} type="date" bind:value={form.opening_date} optional error={formErrors.opening_date} />
+			{/if}
 		</div>
 		{#if editing}<p class="small muted">{t('bank.ledger_code', { code: editing.ledger_code })}</p>{/if}
 		<div class="row between">

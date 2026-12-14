@@ -81,10 +81,19 @@
 		}
 	}
 
-	const icon = (kind: BankLink['kind'] | 'payout' | 'batch') =>
-		kind === 'invoice' ? 'file' : kind === 'claim' || kind.startsWith('payroll') ? 'wallet' : kind === 'payout' ? 'globe' : kind === 'batch' ? 'send' : 'receipt';
+	const icon = (kind: BankLink['kind'] | 'payout' | 'batch' | 'transfer') =>
+		kind === 'invoice' || kind === 'payment'
+			? 'file'
+			: kind === 'claim' || kind.startsWith('payroll')
+				? 'wallet'
+				: kind === 'payout'
+					? 'globe'
+					: kind === 'batch' || kind === 'transfer'
+						? 'send'
+						: 'receipt';
+	// A set of recorded payments (a deposit of cheques, a provider's day) is sent as its links.
 	const accept = (s: BankSuggestion) =>
-		act(() => post<BankTx>(`${base}/match`, { links: [{ kind: s.kind, id: s.id, employee_id: s.employee_id }] }), t('bank.matched'));
+		act(() => post<BankTx>(`${base}/match`, { links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id }] }), t('bank.matched'));
 
 	async function postToAccount(e: SubmitEvent) {
 		e.preventDefault();
@@ -168,8 +177,8 @@
 		<div class="card-inner stack tight">
 			{#if tx.status === 'matched'}
 				<span class="label">{t('bank.matched_to')}</span>
-				{#each tx.links as l (l.id)}
-					<a class="row" href={l.kind === 'invoice' ? `/c/${cid}/invoices/${l.id}` : `/c/${cid}/${l.kind === 'claim' ? 'claims' : 'expenses'}?open=${l.id}`}>
+				{#each tx.links as l (l.kind + l.id + (l.payment_id ?? ''))}
+					<a class="row" href={l.kind === 'invoice' || l.kind === 'payment' ? `/c/${cid}/invoices/${l.id}` : `/c/${cid}/${l.kind === 'claim' ? 'claims' : 'expenses'}?open=${l.id}`}>
 						<Icon name={icon(l.kind)} size={16} />{tc('bank.kind', l.kind)} {l.label}
 					</a>
 				{/each}
@@ -206,12 +215,12 @@
 				<p class="muted small">{t('bank.no_suggestions')}</p>
 			{:else}
 				<ul class="list sugg">
-					{#each suggestions as s, i (s.kind + s.id + (s.employee_id ?? ''))}
+					{#each suggestions as s, i (s.kind + s.id + (s.employee_id ?? '') + (s.payment_id ?? '') + (s.links?.map((l) => l.payment_id).join() ?? ''))}
 						<li class="row">
 							<Icon name={icon(s.kind)} size={18} />
 							<span class="grow stack tight">
 								<span class="strong">{s.label}</span>
-								<span class="small muted">{s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>
+								<span class="small muted">{s.links ? t('mny.set', { n: s.links.length }) : s.kind === 'payment' || s.kind === 'transfer' ? `${tc('bank.kind', s.kind)} · ${s.detail}` : s.detail} · {s.reasons.map((r) => tc('bank.reason', r)).join(', ')}</span>
 							</span>
 							<span class="badge {s.confidence === 'high' ? 'ok' : s.confidence === 'medium' ? 'warn' : ''}">{tc('bank.conf', s.confidence)}</span>
 							<span class="num small"><Amount value={s.amount} currency={account.currency} /></span>
