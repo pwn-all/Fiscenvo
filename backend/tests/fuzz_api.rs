@@ -290,7 +290,29 @@ async fn fuzz_api_imports() {
                 "file": "PENPTlNPTElEQVRFRF9MSVNUPjxJTkRJVklEVUFMPjxGSVJTVF9OQU1FPk11aGFtbWFkPC9GSVJTVF9OQU1FPjxTRUNPTkRfTkFNRT5BbC1YPC9TRUNPTkRfTkFNRT48L0lORElWSURVQUw+PC9DT05TT0xJREFURURfTElTVD4=" }),
         ),
     ];
+    // A tagged counterparty: the transfer pricing values recorded in the CT return are keyed by its id.
+    let parties = json!({ "parties": [{ "name": "Falcon India", "country": "IN", "related_party": true, "basis": "ownership" }] });
+    let party = ceo.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await["related_parties"][0]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let puts: Vec<(&str, String, Value)> = vec![
+        (
+            "ct return inputs",
+            format!("{base}/filings/ct/2026-01-01"),
+            json!({ "adjustments": { "exempt_income_costs": "1000" }, "ct": {
+                "foreign_tax": [{ "country": "GB", "income": "100000", "tax_paid": "20000", "evidence": "Certificate" }],
+                "ip_assets": [{ "name": "Patent", "overall_income": "1000", "qualifying_expenditure": "70", "overall_expenditure": "100", "records_kept": true }],
+                "audited": true, "audit_opinion": "unmodified", "auditor": "Gulf Audit", "qfzp_opex": "10", "qfzp_capex": "5",
+                "qfzp_conditions": { "adequate_assets": true, "substance": false } } }),
+        ),
+        (
+            "transfer pricing values",
+            format!("{base}/filings/ct/2026-01-01/classification"),
+            json!({ "tp_values": { format!("{party}:services"): { "method": "other", "method_other": "Benchmark", "market_income": "12.50",
+                    "market_expenditure": "3", "evidence": "Study", "downward_approved": true }, format!("{party}:connected"): null } }),
+        ),
         (
             "vat return entries",
             format!("{base}/filings/vat/2026-04-01"),

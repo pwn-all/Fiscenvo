@@ -7,6 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
 	import ExciseReturn from '#lib/components/ExciseReturn.svelte';
@@ -99,14 +100,23 @@
 		ctErrors = (next.ct_errors ?? []).map((x) => ({ ...x }));
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
-		if (next.ct)
+		if (next.ct) {
+			// Every input the return holds goes back with a save (the server keeps the group's loss transfers itself).
+			const i = $state.snapshot(next.ct.inputs) as CtInputs;
 			ctIn = {
-				basis: next.ct.inputs.basis ?? next.ct.basis_requested,
-				cash_basis_approved: !!next.ct.inputs.cash_basis_approved,
-				loss_continuity: next.ct.inputs.loss_continuity ?? null,
-				turnover: next.ct.inputs.turnover ?? '',
-				qfzp_conditions: { ...(next.ct.inputs.qfzp_conditions ?? {}) }
+				...i,
+				basis: i.basis ?? next.ct.basis_requested,
+				cash_basis_approved: !!i.cash_basis_approved,
+				loss_continuity: i.loss_continuity ?? null,
+				turnover: i.turnover ?? '',
+				qfzp_conditions: { ...(i.qfzp_conditions ?? {}) },
+				foreign_tax: (i.foreign_tax ?? []).map((x) => ({ ...x, income: x.income ?? '', evidence: x.evidence ?? '' })),
+				participation_income: i.participation_income ?? [],
+				ip_assets: i.ip_assets ?? [],
+				qfzp_opex: i.qfzp_opex ?? '',
+				qfzp_capex: i.qfzp_capex ?? ''
 			};
+		}
 		refund = next.vat?.refund_requested ?? false;
 	}
 
@@ -179,7 +189,22 @@
 		const body: Record<string, unknown> = { adjustments, notes: notes.trim() || undefined };
 		if (kind === 'ct') {
 			body.sbr_elected = sbr;
-			body.ct = { ...ctIn, turnover: ctIn.turnover?.trim() || null };
+			const amount = (v?: string | null) => (v?.trim() ? decimalInput(v) : null);
+			body.ct = {
+				...ctIn,
+				turnover: ctIn.turnover?.trim() || null,
+				foreign_tax: (ctIn.foreign_tax ?? [])
+					.filter((x) => x.country || x.tax_paid?.trim())
+					.map((x) => ({ ...x, income: amount(x.income), tax_paid: amount(x.tax_paid) ?? '0', evidence: x.evidence?.trim() || null })),
+				participation_income: (ctIn.participation_income ?? []).filter((x) => x.participation && x.amount?.trim()).map((x) => ({ ...x, amount: amount(x.amount) })),
+				ip_assets: (ctIn.ip_assets ?? [])
+					.filter((x) => x.name.trim())
+					.map((x) => ({ ...x, overall_income: amount(x.overall_income) ?? '0', qualifying_expenditure: amount(x.qualifying_expenditure) ?? '0', overall_expenditure: amount(x.overall_expenditure) ?? '0' })),
+				qfzp_opex: amount(ctIn.qfzp_opex),
+				qfzp_capex: amount(ctIn.qfzp_capex),
+				audit_opinion: ctIn.audited ? ctIn.audit_opinion || null : null,
+				auditor: ctIn.audited ? ctIn.auditor?.trim() || null : null
+			};
 			body.ct_errors = ctErrors.map((x) => ({ ...x, increase: x.increase.trim() || '0', description: x.description.trim() }));
 		}
 		if (kind === 'excise') body.corrections = corrections.map((c) => ({ ...c, amount: c.amount.trim() || '0', vat: c.vat.trim() || '0', found_on: c.found_on || undefined }));
@@ -463,7 +488,7 @@
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
 				{#if f.ct.qfzp}
-					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:conditions={ctIn.qfzp_conditions} onanswer={save} />
+					<QfzpSection {cid} {start} q={f.ct.qfzp} schedule={f.ct.qfzp_schedule} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:inputs={ctIn} onanswer={save} />
 				{/if}
 				{#if editable || ctErrors.length}
 					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />

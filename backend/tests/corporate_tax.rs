@@ -522,3 +522,336 @@ async fn exempt_person_and_net_interest() {
     let f = ceo.ok("GET", &ct, None).await;
     assert_eq!((f["ct"]["interest"]["excluded"].as_bool(), limited(&f)), (Some(true), false));
 }
+
+/// Approves a CT return: every checklist item confirmed, then approved.
+async fn approve(b: &mut Browser, ct: &str) {
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{ct}/approve"), None).await;
+}
+
+fn journal(date: &str, debit: &str, credit: &str, amount: &str) -> Value {
+    json!({ "date": date, "memo": "Entry", "lines": [{ "account": debit, "debit": amount }, { "account": credit, "credit": amount }] })
+}
+
+/// The foreign tax credit per source (Art. 47(2)), participations (Art. 22-23), the costs of exempt income (Art.
+/// 28(2)(b)) and the realisation basis election (Art. 20(3); MD 134/2023), from the return and the books.
+#[tokio::test]
+async fn foreign_credit_participations_and_realisation() {
+    let Some(mut ceo) = owner("ct-more").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Holdings LLC", calendar).await;
+    let c = customer(&mut ceo, &base, "Oasis LLC").await;
+    sell(&mut ceo, &base, &c, "2026-03-15", "575000").await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+
+    // Tax 9% x 200,000 = 18,000. Source A's 20,000 is credited only up to the UAE tax on its 100,000:
+    // 18,000 x 100,000 / 575,000 = 3,130.43; source B paid nothing, and A's excess does not use B's share.
+    let src = |c: &str, income: &str, paid: &str| json!({ "country": c, "income": income, "tax_paid": paid, "evidence": "Tax certificate" });
+    let f = ceo
+        .ok("PUT", &ct, Some(json!({ "adjustments": {}, "ct": { "foreign_tax": [src("gb", "100000", "20000"), src("IN", "100000", "0")] } })))
+        .await;
+    let r = &f["ct"];
+    assert_eq!(
+        (r["tax_due"].as_str(), r["foreign_tax_credit"].as_str(), r["payable"].as_str()),
+        (Some("18000.00"), Some("3130.43"), Some("14869.57")),
+        "{r}"
+    );
+    assert_eq!(
+        (r["foreign_credits"][0]["country"].as_str(), r["foreign_credits"][1]["credit"].as_str()),
+        (Some("GB"), Some("0.00"))
+    );
+    let (status, err) = ceo.call("PUT", &ct, Some(json!({ "ct": { "foreign_tax": [src("ZZ", "1", "1")] } }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["ct.foreign_tax.0.country"].as_str()), (422, Some("invalid")));
+    // Without its income a source has no limit of its own: only the single amount below goes without one.
+    let (status, err) = ceo
+        .call("PUT", &ct, Some(json!({ "ct": { "foreign_tax": [{ "country": "GB", "tax_paid": "20000" }] } })))
+        .await;
+    assert_eq!((status.as_u16(), err["fields"]["ct.foreign_tax.0.income"].as_str()), (422, Some("required")));
+    // A return of the single amount: limited by the whole tax, as before.
+    let f = ceo.ok("PUT", &ct, Some(json!({ "adjustments": { "foreign_tax_credit": "50000" }, "ct": {} }))).await;
+    assert_eq!((f["ct"]["foreign_tax_credit"].as_str(), f["ct"].get("foreign_credits")), (Some("18000.00"), None));
+
+    // Participations: a 5% holding bought 13 months before the dividend in a country taxing at 20% is exempt; a 4%
+    // holding is not, and the return says why. What earning exempt income cost is added back.
+    let p = ceo
+        .ok(
+            "PUT",
+            &format!("{base}/ct-profile/participations"),
+            Some(json!({ "participations": [
+                { "name": "Gulf Logistics SA", "country": "sa", "percent": "5", "acquired_on": "2025-05-15", "tax_rate": "20",
+                  "rights_5": true, "asset_test": true },
+                { "name": "Small Stake Ltd", "country": "GB", "percent": "4", "acquired_on": "2024-01-01", "tax_rate": "25",
+                  "rights_5": true, "asset_test": true } ] })),
+        )
+        .await;
+    assert_eq!(p["participations"][0]["country"], "SA");
+    let (gulf, small) = (p["participations"][0]["id"].clone(), p["participations"][1]["id"].clone());
+    let (status, err) = ceo
+        .call("PUT", &format!("{base}/ct-profile/participations"), Some(json!({ "participations": [{ "name": "X", "country": "AE", "percent": "101", "acquired_on": "soon" }] })))
+        .await;
+    assert_eq!(
+        (
+            status.as_u16(),
+            err["fields"]["participations.0.percent"].as_str(),
+            err["fields"]["participations.0.acquired_on"].as_str()
+        ),
+        (422, Some("out_of_range"), Some("invalid_date"))
+    );
+    // An admin saving the rest of the profile keeps the register.
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(json!({ "resident": true }))).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-06-30", "1010", "4100", "100000"))).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-07-31", "1010", "4100", "50000"))).await;
+    let income = |p: &Value, date: &str, amount: &str| json!({ "participation": p, "kind": "dividend", "date": date, "amount": amount });
+    let f = ceo
+        .ok(
+            "PUT",
+            &ct,
+            Some(json!({ "adjustments": { "exempt_income_costs": "5000" },
+                         "ct": { "participation_income": [income(&gulf, "2026-06-30", "100000"), income(&small, "2026-07-31", "50000")] } })),
+        )
+        .await;
+    let r = &f["ct"];
+    // 575,000 + 150,000 of dividends, 5,000 added back, the 100,000 exempt taken out.
+    assert_eq!(
+        (r["accounting_profit"].as_str(), r["income_before_losses"].as_str()),
+        (Some("725000.00"), Some("630000.00")),
+        "{r}"
+    );
+    let lines = &r["participations"]["lines"];
+    assert_eq!((lines[0]["exempt"].as_bool(), lines[0]["reason"].as_str()), (Some(true), Some("art_23")));
+    assert_eq!((lines[1]["exempt"].as_bool(), lines[1]["reason"].as_str()), (Some(false), Some("ownership_below_5")));
+    assert_eq!(r["add_backs"]["exempt_income_costs"], "5000.00");
+    assert!(has_check(&f, "ct_participation_not_exempt"));
+    let (status, err) = ceo
+        .call("PUT", &ct, Some(json!({ "ct": { "participation_income": [{ "participation": gulf, "kind": "luck", "date": "2026-06-30", "amount": "1" }] } })))
+        .await;
+    assert_eq!((status.as_u16(), err["fields"]["ct.participation_income.0.kind"].as_str()), (422, Some("invalid")));
+    ceo.ok("PUT", &ct, Some(json!({ "adjustments": {}, "ct": {} }))).await;
+
+    // Realisation basis: an unrealised gain of 3,000 on a loan is taxed without the election and out with it.
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/accounts"),
+        Some(json!({ "code": "7410", "name": "Unrealised FX on loans", "type": "expense" })),
+    )
+    .await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-12-31", "2610", "7410", "3000"))).await;
+    let before = ceo.ok("GET", &ct, None).await["ct"]["income_before_losses"].as_str().unwrap().parse::<f64>().unwrap();
+    let election = |from: &str| json!({ "resident": true, "realisation": { "option": "capital_account", "from": from, "accounts": ["7410"] } });
+    let (status, err) = ceo.call("PUT", &format!("{base}/ct-profile"), Some(election("2026-02-01"))).await;
+    assert_eq!((status.as_u16(), err["fields"]["realisation.from"].as_str()), (422, Some("not_period_start")));
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(election("2026-01-01"))).await;
+    let f = ceo.ok("GET", &ct, None).await;
+    let after = f["ct"]["income_before_losses"].as_str().unwrap().parse::<f64>().unwrap();
+    assert_eq!(
+        (before - after, f["ct"]["realisation"]["unrealised"].as_str()),
+        (3000.0, Some("3000.00")),
+        "{}",
+        f["ct"]
+    );
+    // Irrevocable once a return under it is approved (MD 134/2023 Art. 8(3)).
+    approve(&mut ceo, &ct).await;
+    let (status, err) = ceo.call("PUT", &format!("{base}/ct-profile"), Some(json!({ "resident": true }))).await;
+    assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("election_irrevocable")));
+    let (status, _) = ceo.call("PUT", &format!("{base}/ct-profile"), Some(election("2027-01-01"))).await;
+    assert_eq!(status.as_u16(), 409, "nor its start");
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(election("2026-01-01"))).await;
+    // The accounts it covers may grow: a later acquisition's account joins the election.
+    let mut more = election("2026-01-01");
+    more["realisation"]["accounts"] = json!(["7410", "7420"]);
+    assert_eq!(
+        ceo.ok("PUT", &format!("{base}/ct-profile"), Some(more)).await["realisation"]["accounts"],
+        json!(["7410", "7420"])
+    );
+}
+
+/// A Qualifying Free Zone Person's schedule (CTGTXR1 §12.1): revenue by Free Zone Person, Qualifying IP by the nexus
+/// fraction (MD 229/2025 Art. 4), employees in a Free Zone, an outsourcing provider, the confirmations, salaries per
+/// emirate, and a Designated Zone distributor's agreed-upon procedures date and evidence (FTA Decision 6/2026).
+#[tokio::test]
+async fn qfzp_free_zone_schedule() {
+    let Some(mut ceo) = owner("qfzp-sch").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Distribution FZE", calendar).await;
+    let profile =
+        json!({ "resident": true, "qualifying_free_zone": true, "qfzp_activities": ["distribution", "logistics"] });
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+    let (status, err) =
+        ceo.call("PUT", &format!("{base}/ct-profile"), Some(json!({ "qfzp_activities": ["piracy"] }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["qfzp_activities"].as_str()), (422, Some("invalid")));
+    let fz = customer(&mut ceo, &base, "Jafza Trading FZE").await;
+    let mut c = ceo.ok("GET", &format!("{base}/customers/{fz}"), None).await;
+    (c["free_zone_person"], c["beneficial_recipient"], c["reseller_evidence"]) =
+        (json!(true), json!(true), json!("Trade licence and resale declaration 2026"));
+    ceo.ok("PUT", &format!("{base}/customers/{fz}"), Some(c)).await;
+    let (mainland, licensee) =
+        (customer(&mut ceo, &base, "Mainland LLC").await, customer(&mut ceo, &base, "Licensee LLC").await);
+    let rules = json!({ "rules": [{ "by": "customer", "key": fz, "class": "qualifying" },
+                                  { "by": "customer", "key": mainland, "class": "qualifying" },
+                                  { "by": "customer", "key": licensee, "class": "qualifying_ip" }] });
+    ceo.ok("PUT", &format!("{base}/ct-profile/qfzp-rules"), Some(rules)).await;
+    let zone = ceo
+        .ok(
+            "POST",
+            &format!("{base}/stock/locations"),
+            Some(json!({ "name": "Jebel Ali", "code": "JA", "designated_zone": "Jebel Ali Free Zone" })),
+        )
+        .await["id"]
+        .clone();
+    let goods = json!({ "kind": "invoice", "customer_id": fz, "issue_date": "2026-02-01", "currency": "AED", "location_id": zone,
+                        "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Pallet racks", "item_type": "G", "hs_code": "940320", "quantity": "10",
+                                    "unit_code": "H87", "unit_price": "50000", "tax_category": "S" }] });
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(goods)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+    sell(&mut ceo, &base, &mainland, "2026-02-02", "300000").await;
+    sell(&mut ceo, &base, &licensee, "2026-02-03", "100000").await;
+    // Outsourced logistics: 120,000 of purchases from a provider in a Free Zone.
+    let provider = json!({ "name": "Jafza Logistics FZE", "trn": "100444555600003", "country": "AE",
+                           "outsourcing": { "ct_trn": "100444555600003", "fte": "2.5", "supervised": true } });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(provider)).await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(json!({ "date": "2026-03-01", "supplier_name": "Jafza Logistics FZE", "supplier_trn": "100444555600003",
+                     "supplier_country": "AE", "description": "Warehousing", "category": "other", "currency": "AED",
+                     "net_amount": "120000", "vat_amount": "0", "treatment": "zero", "recoverable_percent": "100" })),
+    )
+    .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/suppliers"),
+            Some(json!({ "name": "Bad", "country": "AE", "outsourcing": { "ct_trn": "12" } })),
+        )
+        .await;
+    assert_eq!((status.as_u16(), err["fields"]["outsourcing.ct_trn"].as_str()), (422, Some("invalid_trn")));
+
+    // Ten employees on both days; six in a Free Zone on 1 January, two more from 1 June: on average 10, of which 7.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/payroll/settings"),
+        Some(json!({ "employer_id": "1234567", "routing_code": "803320101" })),
+    )
+    .await;
+    for i in 0..10 {
+        let e = ceo
+            .ok(
+                "POST",
+                &format!("{base}/employees"),
+                Some(json!({ "name": format!("Employee {i}"), "person_id": format!("1234567{i}"), "nationality": "EG",
+                             "joining_date": "2025-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+                             "basic": "6000", "housing": "0", "transport": "0", "other_allowances": "0" })),
+            )
+            .await;
+        let id = e["id"].as_str().unwrap().to_string();
+        let mut p = ceo.ok("GET", &format!("{base}/people/{id}"), None).await;
+        let emirate = if i < 8 { "DXB" } else { "AUH" };
+        let mut places = vec![json!({ "from": "2025-01-01", "emirate": emirate, "free_zone": i < 6 })];
+        if (6..8).contains(&i) {
+            places.push(json!({ "from": "2026-06-01", "emirate": emirate, "free_zone": true }));
+        }
+        p["work_locations"] = json!(places);
+        ceo.ok("PUT", &format!("{base}/people/{id}"), Some(p)).await;
+    }
+    let run = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-03" }))).await;
+    ceo.ok("POST", &format!("{base}/payroll/runs/{}/approve", run["id"].as_str().unwrap()), None).await;
+
+    // Qualifying IP: 70 of 100 of research spent by itself, 100,000 of royalties: 91,000 is Qualifying Income.
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let ip = json!([{ "name": "Patent AE-123", "overall_income": "100000", "qualifying_expenditure": "70",
+                      "overall_expenditure": "100", "records_kept": true }]);
+    let answers = json!({ "adequate_assets": true, "adequate_employees": true, "adequate_opex": true, "no_election": true,
+                          "transfer_pricing": true, "tp_documentation": true });
+    let f = ceo.ok("PUT", &ct, Some(json!({ "ct": { "ip_assets": ip, "qfzp_conditions": answers, "audited": true, "audit_opinion": "unmodified", "auditor": "Gulf Audit LLC" } }))).await;
+    let q = &f["ct"]["qfzp"];
+    assert_eq!((q["ip_revenue"].as_str(), q["ip_qualifying"].as_str()), (Some("100000.00"), Some("91000.00")), "{q}");
+    assert_eq!(q["ip_assets"][0]["uplift"], "21.00");
+    let s = &f["ct"]["qfzp_schedule"];
+    assert_eq!(
+        (s["fzp_revenue"].as_str(), s["non_fzp_qualifying"].as_str()),
+        (Some("500000.00"), Some("300000.00")),
+        "{s}"
+    );
+    assert_eq!(
+        (s["qualifying_ip"].as_str(), s["activities"].clone()),
+        (Some("91000.00"), json!(["distribution", "logistics"]))
+    );
+    assert_eq!(
+        (s["fte"].as_str(), s["fte_free_zone"].as_str(), s["all_in_free_zone"].as_bool()),
+        (Some("10"), Some("7"), Some(false))
+    );
+    let o = &s["outsourcing"][0];
+    assert_eq!(
+        (o["name"].as_str(), o["ct_trn"].as_str(), o["spend"].as_str(), o["fte"].as_str()),
+        (Some("Jafza Logistics FZE"), Some("100444555600003"), Some("120000.00"), Some("2.5"))
+    );
+    // The audit answer stands for the audited statements; every confirmation is answered.
+    assert_eq!(s["confirmations"]["audited_accounts"], true);
+    assert!(!has_check(&f, "ct_qfzp_conditions_unanswered"), "{}", f["checks"]);
+    let emirates = s["emirates"].as_array().unwrap();
+    let pay = |e: &str| emirates.iter().find(|r| r["emirate"] == e).map(|r| r["salaries"].clone());
+    assert_eq!((pay("DXB"), pay("AUH")), (Some(json!("48000.00")), Some(json!("12000.00"))), "{s}");
+    let ebitda: f64 = emirates.iter().map(|r| r["ebitda"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+    assert!(
+        (ebitda - f["ct"]["accounting_profit"].as_str().unwrap().parse::<f64>().unwrap()).abs() < 0.005,
+        "no interest or depreciation"
+    );
+    // Tax Periods from 2026: the AUP report is due 30 days after the return (due 30 Sep 2027).
+    assert_eq!(s["aup_due"], "2027-10-30");
+    let aup = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_qfzp_aup_due").cloned().unwrap();
+    assert_eq!(aup["refs"], json!(["2027-10-30"]));
+    let (status, csv) = ceo.call("GET", &format!("{ct}/qfzp-evidence?format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert!(
+        status.is_success()
+            && csv.contains("Trade licence and resale declaration 2026")
+            && csv.contains("Jebel Ali Free Zone"),
+        "{csv}"
+    );
+    assert!(csv.contains("Pallet racks") && !csv.contains("Licensee"), "only the goods sold from the zone");
+
+    // Answered before the three adequacy questions existed: "substance" still answers them.
+    let f = ceo.ok("PUT", &ct, Some(json!({ "ct": { "qfzp_conditions": { "substance": false } } }))).await;
+    assert_eq!(f["ct"]["qfzp"]["status_lost_reason"], "adequate_assets");
+    let (status, err) = ceo.call("PUT", &ct, Some(json!({ "ct": { "audit_opinion": "glowing" } }))).await;
+    assert_eq!((status.as_u16(), err["fields"]["ct.audit_opinion"].as_str()), (422, Some("invalid")));
+
+    // Salaries per emirate are payroll totals: once approved, an accountant without them does not see them either.
+    approve(&mut ceo, &ct).await;
+    let email = format!("acc-{}@falcon.ae", fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>()));
+    let invite =
+        ceo.ok("POST", &format!("{base}/invitations"), Some(json!({ "email": email, "role": "accountant" }))).await;
+    let mut acc = Browser::new(&ceo.app);
+    acc.register("Omar", &email, PW).await;
+    acc.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let salaries = |f: &Value| -> Vec<Value> {
+        f["ct"]["qfzp_schedule"]["emirates"].as_array().unwrap().iter().map(|r| r["salaries"].clone()).collect()
+    };
+    assert!(salaries(&ceo.ok("GET", &ct, None).await).contains(&json!("48000.00")));
+    let seen = salaries(&acc.ok("GET", &ct, None).await);
+    assert!(!seen.is_empty() && seen.iter().all(Value::is_null), "{seen:?}");
+}
+
+/// A loss stays until it is used, however old (Art. 37; B133). The return replays at most eight earlier Tax Periods,
+/// and an approved one hands its pool on: a 2024 loss still reaches the 2034 return, ten periods on.
+#[tokio::test]
+async fn loss_from_ten_periods_back_still_available() {
+    let Some(mut ceo) = owner("ct-old").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2024-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Ventures LLC", calendar).await;
+    let cost = json!({ "date": "2024-06-20", "supplier_name": "Supplier", "supplier_country": "AE", "description": "Cost",
+                       "category": "professional_fees", "currency": "AED", "net_amount": "1000000", "vat_amount": "0",
+                       "treatment": "zero", "recoverable_percent": "100" });
+    ceo.ok("POST", &format!("{base}/expenses"), Some(cost)).await;
+    approve(&mut ceo, &format!("{base}/filings/ct/2026-01-01")).await;
+    let y34 = ceo.ok("GET", &format!("{base}/filings/ct/2034-01-01"), None).await;
+    assert_eq!(
+        (y34["ct"]["losses"]["available"].as_str(), y34["ct"]["losses"]["carried_forward"].as_str()),
+        (Some("1000000.00"), Some("1000000.00")),
+        "{}",
+        y34["ct"]
+    );
+}

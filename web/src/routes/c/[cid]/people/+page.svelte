@@ -10,7 +10,7 @@
 	import { date, hijri, money, today } from '#lib/format.ts';
 	import { dataUrl } from '#lib/crm.ts';
 	import { ASSET_KINDS, blankPerson, CONTRACT_TYPES, expiryTone, KINDS, reminderDays, withoutIloe, type Certificate, type Doc, type Emiratisation, type OrgNode, type PeopleSettings, type Person, type Task } from '#lib/people.ts';
-	import type { Member } from '#lib/types.ts';
+	import { EMIRATES, type Member } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -610,6 +610,17 @@
 				</div>
 				<label class="check"><input type="checkbox" bind:checked={person.skilled} /><span>{t('hx.skilled')}</span></label>
 				<p class="small muted">{t('hx.skilled_hint')}</p>
+				<span class="section-title">{t('ctx.work_location')}</span>
+				<p class="small muted">{t('ctx.work_location_hint')}</p>
+				{#each person.work_locations ?? [] as w, i (i)}
+					<div class="row loc">
+						<Field id="hr-wl-from-{i}" label={t('ctx.wl_from')} type="date" bind:value={w.from} error={errors[`work_locations.${i}.from`]} />
+						<Field id="hr-wl-em-{i}" label={t('ctx.wl_emirate')} bind:value={w.emirate} options={EMIRATES.map((e) => ({ value: e, label: tc('emirate', e) }))} error={errors[`work_locations.${i}.emirate`]} />
+						<label class="check"><input type="checkbox" bind:checked={w.free_zone} /><span>{t('ctx.wl_free_zone')}</span></label>
+						<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (person.work_locations = (person.work_locations ?? []).filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+					</div>
+				{/each}
+				<div><button type="button" class="btn sm" onclick={() => (person.work_locations = [...(person.work_locations ?? []), { from: person.joining_date, emirate: 'DXB', free_zone: false }])}><Icon name="plus" size={16} />{t('ctx.wl_add')}</button></div>
 				<span class="section-title">{t('hr.sec_contacts')}</span>
 				<div class="grid c2">
 					<Field id="hr-wemail" label={t('hr.f_work_email')} type="email" bind:value={person.work_email} optional dir="ltr" error={errors.work_email} />
@@ -659,6 +670,14 @@
 </Modal>
 
 <style>
+	.loc {
+		align-items: flex-end;
+		gap: var(--s1);
+	}
+	.loc > :global(.field) {
+		flex: 1;
+		min-inline-size: 140px;
+	}
 	.pad {
 		padding: var(--s2);
 	}

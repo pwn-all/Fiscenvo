@@ -559,6 +559,10 @@ transaction flag 1 with its beneficiary (MoF e-invoicing guidelines §10.4, scen
 5% between two zones (`dz_goods_standard_rated`). Purchases from zone suppliers are entered with their treatment as
 before.
 
+A Qualifying Free Zone Person that distributes goods in or from a designated zone also has the Corporate Tax
+agreed-upon procedures report of FTA Decision 6/2026: its date, reminder and evidence file are in
+[CORPORATE-TAX.md](CORPORATE-TAX.md#qualifying-free-zone-persons).
+
 ### Profit margin scheme records
 
 The scheme's VAT is on the margin, the selling price less the purchase price, which includes the costs of buying the

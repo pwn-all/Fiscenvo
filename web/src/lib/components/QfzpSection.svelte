@@ -3,13 +3,13 @@
 	// classification rules and every revenue document with its class (docs/CORPORATE-TAX.md).
 	// Nothing is assumed: unclassified revenue is shown and counts as non-qualifying.
 	import { untrack } from 'svelte';
-	import { get, put } from '#lib/api.ts';
+	import { downloadBlob, get, getBlob, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
-	import { QFZP_CLASSES, QFZP_CONDITIONS, QFZP_RULE_KINDS, type Classification, type QfzpClass, type QfzpResult, type QfzpRule } from '#lib/ct.ts';
-	import type { CtProfile, Customer } from '#lib/types.ts';
+	import { QFZP_CLASSES, QFZP_CONDITIONS, QFZP_RULE_KINDS, type Classification, type QfzpClass, type QfzpResult, type QfzpRule, type QfzpSchedule } from '#lib/ct.ts';
+	import type { CtInputs, CtProfile, Customer } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -17,24 +17,44 @@
 		cid,
 		start,
 		q,
+		schedule,
 		editable,
 		onchange,
-		conditions = $bindable(),
+		inputs = $bindable(),
 		onanswer
 	}: {
 		cid: string;
 		start: string;
 		q: QfzpResult;
+		/** The Free Zone schedule (12.1.11-12.1.39), absent on returns approved before it existed. */
+		schedule?: QfzpSchedule;
 		editable: boolean;
 		onchange: () => void;
-		/** This return's answers to the other conditions (saved with the return through `onanswer`). */
-		conditions: Record<string, boolean> | undefined;
+		/** This return's inputs: the answers to the other conditions, the IP assets, the costs (saved through `onanswer`). */
+		inputs: CtInputs;
 		onanswer: () => void;
 	} = $props();
 
 	function answer(c: string, met: boolean) {
-		conditions = { ...(conditions ?? {}), [c]: met };
+		inputs.qfzp_conditions = { ...(inputs.qfzp_conditions ?? {}), [c]: met };
 		onanswer();
+	}
+	// An answer as the server reads it: its own, else the earlier one it was part of, else the return's audit answer.
+	function answerOf(c: string): boolean | undefined {
+		const a = inputs.qfzp_conditions ?? {};
+		if (a[c] !== undefined) return a[c];
+		if (c.startsWith('adequate_')) return a.substance;
+		if (c === 'tp_documentation') return a.transfer_pricing;
+		if (c === 'audited_accounts') return inputs.audited ?? undefined;
+		return undefined;
+	}
+	const ips = $derived(inputs.ip_assets ?? []);
+	async function evidence(format: 'csv' | 'xlsx' | 'pdf') {
+		try {
+			downloadBlob(await getBlob(`/api/companies/${cid}/filings/ct/${start}/qfzp-evidence?format=${format}`), `qfzp-evidence-${start}.${format}`);
+		} catch (e) {
+			toastError(e);
+		}
 	}
 
 	const LIMIT_ROWS = 200;
@@ -119,7 +139,7 @@
 	}
 
 	const shown = $derived((docs?.revenue ?? []).filter((l) => !onlyOpen || l.class === null));
-	const tone = (c: QfzpClass | null) => (c === 'qualifying' ? 'ok' : c === null ? 'warn' : 'info');
+	const tone = (c: QfzpClass | null) => (c === 'qualifying' || c === 'qualifying_ip' ? 'ok' : c === null ? 'warn' : 'info');
 	const classOptions = [{ value: '', label: t('qz.from_rules') }, ...QFZP_CLASSES.map((c) => ({ value: c, label: tc('qz.class', c) }))];
 </script>
 
@@ -145,8 +165,8 @@
 			<li class="cond">
 				<span class="grow">{tc('qz.cond', c)}</span>
 				<span class="row yn" role="radiogroup" aria-label={tc('qz.cond', c)}>
-					<label class="check"><input type="radio" name="qz-{c}" checked={conditions?.[c] === true} disabled={!editable} onchange={() => answer(c, true)} /><span>{t('qz.cond_met')}</span></label>
-					<label class="check"><input type="radio" name="qz-{c}" checked={conditions?.[c] === false} disabled={!editable} onchange={() => answer(c, false)} /><span>{t('qz.cond_failed')}</span></label>
+					<label class="check"><input type="radio" name="qz-{c}" checked={answerOf(c) === true} disabled={!editable} onchange={() => answer(c, true)} /><span>{t('qz.cond_met')}</span></label>
+					<label class="check"><input type="radio" name="qz-{c}" checked={answerOf(c) === false} disabled={!editable} onchange={() => answer(c, false)} /><span>{t('qz.cond_failed')}</span></label>
 				</span>
 			</li>
 		{/each}
@@ -157,7 +177,100 @@
 		<dt>{t('qz.non_qualifying')}</dt><dd class="num">{money(q.non_qualifying)}</dd>
 		{#if Number(q.unclassified)}<dt class="warn">{t('qz.unclassified')}</dt><dd class="num warn">{money(q.unclassified)}</dd>{/if}
 		{#if Number(q.excluded)}<dt>{t('qz.excluded')}</dt><dd class="num">{money(q.excluded)}</dd>{/if}
+		{#if Number(q.ip_revenue ?? 0)}<dt>{t('ctx.ip_revenue')}</dt><dd class="num">{money(q.ip_revenue!)}</dd><dt class="muted">{t('ctx.ip_qualifying')}</dt><dd class="num muted">{money(q.ip_qualifying ?? '0')}</dd>{/if}
 	</dl>
+
+	<h3>{t('ctx.ip_title')}</h3>
+	<p class="small muted">{t('ctx.ip_hint')}</p>
+	{#each ips as a, i (i)}
+		<div class="iprow">
+			<Field id="ip-n-{i}" label={t('ctx.ip_name')} bind:value={a.name} maxlength={200} readonly={!editable} />
+			<Field id="ip-i-{i}" label={t('ctx.ip_income')} bind:value={a.overall_income} inputmode="decimal" dir="ltr" readonly={!editable} />
+			<Field id="ip-q-{i}" label={t('ctx.ip_qe')} bind:value={a.qualifying_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} />
+			<Field id="ip-o-{i}" label={t('ctx.ip_oe')} bind:value={a.overall_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} />
+		</div>
+		<div class="row between">
+			<label class="check"><input type="checkbox" bind:checked={a.records_kept} disabled={!editable} /><span>{t('ctx.ip_records')}</span></label>
+			{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.ip_assets = ips.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
+		</div>
+		{#if q.ip_assets?.[i]}<p class="small muted">{t('ctx.ip_result', { uplift: money(q.ip_assets[i].uplift), qualifying: money(q.ip_assets[i].qualifying_income), excess: money(q.ip_assets[i].excess) })}</p>{/if}
+	{/each}
+	{#if editable}
+		<div class="row">
+			<button type="button" class="btn sm" onclick={() => (inputs.ip_assets = [...ips, { name: '', overall_income: '', qualifying_expenditure: '', overall_expenditure: '', records_kept: false }])}><Icon name="plus" size={16} />{t('ctx.ip_add')}</button>
+			{#if ips.length}<button type="button" class="btn sm primary" onclick={onanswer}>{t('fw.save')}</button>{/if}
+		</div>
+	{/if}
+
+	{#if schedule}
+		<h3>{t('ctx.sch_title')}</h3>
+		<p class="small muted">{t('ctx.sch_intro')}</p>
+		{#if schedule.aup_due}
+			<div class="alert warn stack tight">
+				<span>{t('ctx.aup_due', { date: date(schedule.aup_due) })}</span>
+				<span class="row nowrap">
+					{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
+						<button class="btn sm ghost" onclick={() => evidence(f)}><Icon name="download" size={16} />{t('ctx.aup_evidence')} {f.toUpperCase()}</button>
+					{/each}
+				</span>
+			</div>
+		{/if}
+		<dl class="qz">
+			<dt>{t('ctx.sch_fzp')}</dt><dd class="num">{money(schedule.fzp_revenue)}</dd>
+			<dt>{t('ctx.sch_non_fzp')}</dt><dd class="num">{money(schedule.non_fzp_qualifying)}</dd>
+			<dt>{t('ctx.sch_nq_other')}</dt><dd class="num">{money(schedule.non_qualifying_other)}</dd>
+			<dt>{t('ctx.sch_nq_nb')}</dt><dd class="num">{money(schedule.non_qualifying_not_beneficial)}</dd>
+			<dt>{t('ctx.sch_ip')}</dt><dd class="num">{money(schedule.qualifying_ip)}</dd>
+			<dt>{t('ctx.sch_activities')}</dt><dd class="end">{schedule.activities.length ? schedule.activities.map((a) => tc('ctx.activity', a)).join(', ') : '—'}</dd>
+			<dt>{t('ctx.sch_fte')}</dt><dd class="num">{schedule.fte}</dd>
+			<dt>{t('ctx.sch_fte_fz')}</dt><dd class="num">{schedule.fte_free_zone}</dd>
+			<dt>{t('ctx.sch_all_fz')}</dt><dd class="num">{schedule.all_in_free_zone === null ? '—' : schedule.all_in_free_zone ? t('common.yes') : t('common.no')}</dd>
+			<dt>{t('ctx.sch_opex')}</dt><dd class="num">{money(schedule.opex)}</dd>
+			<dt>{t('ctx.sch_capex')}</dt><dd class="num">{money(schedule.capex)}</dd>
+		</dl>
+		<p class="small muted">{schedule.costs_by === 'manual' ? t('ctx.sch_costs_manual') : t('ctx.sch_costs_share')}</p>
+		{#if editable}
+			<div class="grid c2">
+				<Field id="qz-opex" label={t('ctx.sch_opex_own')} bind:value={inputs.qfzp_opex as string} optional inputmode="decimal" dir="ltr" />
+				<Field id="qz-capex" label={t('ctx.sch_capex_own')} bind:value={inputs.qfzp_capex as string} optional inputmode="decimal" dir="ltr" />
+			</div>
+		{/if}
+		<h3>{t('ctx.sch_outsourcing')}</h3>
+		{#if schedule.outsourcing.length}
+			<div class="table-wrap">
+				<table class="table">
+					<thead><tr><th>{t('ctx.sch_provider')}</th><th>{t('ctx.ct_trn')}</th><th class="num">{t('ctx.sch_spend')}</th><th class="num">{t('ctx.provider_fte')}</th><th>{t('ctx.supervised_short')}</th></tr></thead>
+					<tbody>
+						{#each schedule.outsourcing as o (o.name)}
+							<tr>
+								<td><span class="strong">{o.name}</span>{#if o.address}<span class="small muted block">{o.address}</span>{/if}</td>
+								<td><bdi>{o.ct_trn ?? '—'}</bdi></td>
+								<td class="num">{money(o.spend)}</td>
+								<td class="num">{o.fte ?? '—'}</td>
+								<td>{o.supervised ? t('common.yes') : t('common.no')}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{:else}
+			<p class="small muted">{t('ctx.sch_outsourcing_none')}</p>
+		{/if}
+		<h3>{t('ctx.sch_emirates')}</h3>
+		{#if schedule.emirates.length}
+			<div class="table-wrap">
+				<table class="table">
+					<thead><tr><th>{t('ctx.wl_emirate')}</th><th class="num">{t('ctx.sch_ebitda')}</th><th class="num">{t('ctx.sch_salaries')}</th></tr></thead>
+					<tbody>
+						{#each schedule.emirates as e (e.emirate)}
+							<tr><td>{tc('emirate', e.emirate)}</td><td class="num">{money(e.ebitda)}</td><td class="num">{e.salaries === null ? '—' : money(e.salaries)}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+			<p class="small muted">{t('ctx.sch_emirates_hint')}</p>
+		{/if}
+	{/if}
 	{#if q.tax !== null}
 		<dl class="qz result">
 			<dt>{t('qz.share', { pct: q.non_qualifying_share })}</dt><dd></dd>
@@ -290,5 +403,17 @@
 	}
 	h3 {
 		margin-block-start: var(--s1);
+	}
+	.end {
+		text-align: end;
+	}
+	.iprow {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+		align-items: end;
+		gap: var(--s1);
+	}
+	.nowrap {
+		flex-wrap: wrap;
 	}
 </style>

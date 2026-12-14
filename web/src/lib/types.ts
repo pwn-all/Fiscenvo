@@ -1,5 +1,5 @@
 // Mirrors docs/API.md. Keep in sync with the backend contract.
-import type { Party, QfzpResult, QfzpRule, TpSchedule } from './ct.ts';
+import type { ForeignSource, InterestCap, IpAsset, LossTransfer, Participation, ParticipationIncome, Party, QfzpResult, QfzpRule, QfzpSchedule, TpSchedule } from './ct.ts';
 import type { ExciseFigures } from './excise.ts';
 import type { Area, Level } from './access.ts';
 import type { LotLine } from './items.ts';
@@ -241,6 +241,11 @@ export type Customer = {
 	credit?: import('./receivables.ts').Credit;
 	/** Customer due diligence for a dealer in precious metals and stones or a real-estate broker (docs/COMPLIANCE.md "AML"). */
 	cdd?: Cdd;
+	/** A Free Zone Person, and the Beneficial Recipient of what it buys (CD 100/2023 Art. 3): a Qualifying Free Zone
+	 * Person's revenue split; what shows it buys to resell (FTA Decision 6/2026 evidence). */
+	free_zone_person?: boolean;
+	beneficial_recipient?: boolean;
+	reseller_evidence?: string;
 };
 export type Cdd = {
 	id_number?: string;
@@ -1069,7 +1074,17 @@ export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d'
 /** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. */
 export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9', '10'];
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
-export const CT_ADJUSTMENTS = ['exempt_income', 'other_addbacks', 'other_deductions', 'connected_excess', 'pension_excess', 'interest_specific', 'foreign_tax_credit', 'qfzp_non_qualifying_income'] as const;
+export const CT_ADJUSTMENTS = [
+	'exempt_income',
+	'exempt_income_costs',
+	'other_addbacks',
+	'other_deductions',
+	'connected_excess',
+	'pension_excess',
+	'interest_specific',
+	'foreign_tax_credit',
+	'qfzp_non_qualifying_income'
+] as const;
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
 export type VatCorrection = { period: string; box: string; amount: string; vat: string; note: string; found_on?: string };
@@ -1142,7 +1157,23 @@ export type CtInputs = {
 	turnover?: string | null;
 	/** A Qualifying Free Zone Person's answers for the period (`QFZP_CONDITIONS` → met). */
 	qfzp_conditions?: Record<string, boolean>;
+	/** Foreign income and tax paid per source (CT Law Art. 47). */
+	foreign_tax?: ForeignSource[];
+	/** Income from the participations of the profile (Art. 22-23). */
+	participation_income?: ParticipationIncome[];
+	/** A Qualifying Free Zone Person's Qualifying IP (MD 229/2025 Art. 4). */
+	ip_assets?: IpAsset[];
+	/** The period's financial statements audited, the opinion and the auditor. */
+	audited?: boolean | null;
+	audit_opinion?: string | null;
+	auditor?: string | null;
+	/** QFZP: the adviser's own expenditure in deriving Qualifying Income (fields 12.1.23-24). */
+	qfzp_opex?: string | null;
+	qfzp_capex?: string | null;
+	/** Written by the group's loss transfers only. */
+	loss_transfers?: LossTransfer[];
 };
+export const AUDIT_OPINIONS = ['unmodified', 'qualified', 'adverse', 'disclaimer'] as const;
 export const CT_ADD_BACKS = [
 	'client_entertainment_addback',
 	'fines',
@@ -1156,6 +1187,8 @@ export const CT_ADD_BACKS = [
 	'connected_excess',
 	'pension_excess',
 	'interest_specific',
+	'exempt_income_costs',
+	'transfer_pricing',
 	'other'
 ] as const;
 /** Corporate Tax computation for one Tax Period (backend/src/corporate_tax.rs). */
@@ -1170,7 +1203,7 @@ export type CtFigures = {
 	revenue_cash: string;
 	pnl: { revenue: string; cost_of_sales: string; gross_profit: string; operating_expenses: string; other_income: string; profit_before_tax: string };
 	accounting_profit: string;
-	add_backs: Record<(typeof CT_ADD_BACKS)[number] | 'client_entertainment' | 'staff_entertainment' | 'total', string>;
+	add_backs: Partial<Record<(typeof CT_ADD_BACKS)[number], string>> & Record<'client_entertainment' | 'staff_entertainment' | 'total', string>;
 	connected_persons_paid: string;
 	/** Return section 9.2: interest expenditure and income from the interest accounts, and the net (Art. 30). */
 	interest?: { expense: string; income: string; net: string; excluded: boolean };
@@ -1194,6 +1227,15 @@ export type CtFigures = {
 	transfer_pricing?: TpSchedule;
 	/** Present for a Qualifying Free Zone Person. */
 	qfzp?: QfzpResult | null;
+	qfzp_schedule?: QfzpSchedule;
+	/** Schedule 19, when the limitation applies or interest was carried. */
+	interest_cap?: InterestCap;
+	foreign_credits?: { country: string; income: string; tax_paid: string; attributable: string; credit: string }[];
+	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; reason: string }[]; exempt: string };
+	realisation?: { option: string; from: string; unrealised: string };
+	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
+	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */
+	tp_documentation?: 'revenue' | 'mne_group';
 };
 /** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
 export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;
@@ -1214,6 +1256,11 @@ export type CtProfile = {
 	history: { start: string; end: string; revenue: string }[];
 	related_parties: Party[];
 	qfzp_rules: QfzpRule[];
+	qfzp_activities?: string[];
+	mne_group_revenue?: string | null;
+	/** The realisation basis election (Art. 20(3)): irrevocable. */
+	realisation?: { option: string; from: string; accounts: string[] } | null;
+	participations?: Participation[];
 };
 
 export const AI_PROVIDERS = ['none', 'anthropic', 'openai', 'xai', 'google', 'qwen', 'deepseek'] as const;

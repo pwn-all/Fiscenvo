@@ -15,17 +15,39 @@ export type Party = {
 	related_party: boolean;
 	connected_person: boolean;
 	basis: string;
+	/** Its Related Parties among the tagged ones: a Connected Person is tested together with them (CTGTXR1 §16.2). */
+	related_parties?: string[];
+	/** Local file (MD 97/2023 Art. 2(2)-(3)): exempt, under Small Business Relief, taxed at another rate; dealing as if independent. */
+	exempt?: boolean;
+	sbr?: boolean;
+	other_rate?: boolean;
+	independent?: boolean;
+};
+/** Transfer pricing methods (CT Law Art. 34(3)-(4); return field 16.1.6). */
+export const TP_METHODS = ['cup', 'resale_price', 'cost_plus', 'tnmm', 'profit_split', 'other'] as const;
+/** What a return records of a schedule row: method, arm's length (or Market) value and evidence. */
+export type TpValue = {
+	method?: string | null;
+	method_other?: string | null;
+	market_income?: string | null;
+	market_expenditure?: string | null;
+	evidence?: string | null;
+	downward_approved?: boolean;
 };
 export type TpSchedule = {
-	rows: { party: string; type: TpType; income: string; expenditure: string; disclose: boolean }[];
+	rows: { party: string; type: TpType; income: string; expenditure: string; disclose: boolean; recorded?: TpValue | null; upward?: string; downward?: string }[];
 	by_type: Record<string, string>;
 	related_total: string;
 	related_required: boolean;
-	connected: { party: string; value: string; disclose: boolean }[];
+	connected: { party: string; value: string; disclose: boolean; related?: string; recorded?: TpValue | null; upward?: string }[];
 	connected_required: boolean;
 	total_threshold: string;
 	type_threshold: string;
 	connected_threshold: string;
+	related_total_market?: string | null;
+	upward?: string;
+	downward?: string;
+	downward_pending?: string;
 };
 export type TpTxn = {
 	id: string | null;
@@ -40,9 +62,49 @@ export type TpTxn = {
 };
 export type TpManual = { party: string; type: TpType; income: boolean; amount: string; description: string };
 
-export const QFZP_CLASSES = ['qualifying', 'non_qualifying', 'excluded'] as const;
-/** Conditions besides the de minimis a return answers for its Tax Period (CT Law Art. 18(1); MD 229/2025 Art. 5(1)). */
-export const QFZP_CONDITIONS = ['substance', 'audited_accounts', 'no_election', 'transfer_pricing'] as const;
+export const QFZP_CLASSES = ['qualifying', 'non_qualifying', 'excluded', 'qualifying_ip'] as const;
+/** Conditions besides the de minimis a return answers for its Tax Period, as confirmations 12.1.33-12.1.38 ask them
+ * (CT Law Art. 18(1); MD 229/2025 Art. 5(1); CD 100/2023 Art. 8). Older returns hold `substance` for the first three. */
+export const QFZP_CONDITIONS = ['adequate_assets', 'adequate_employees', 'adequate_opex', 'audited_accounts', 'no_election', 'transfer_pricing', 'tp_documentation'] as const;
+/** Qualifying Activities, MD 229/2025 Art. 2(1)(a)-(n) (return field 12.1.18). */
+export const QFZP_ACTIVITIES = [
+	'manufacturing',
+	'processing',
+	'commodities_trading',
+	'holding_shares',
+	'ships',
+	'reinsurance',
+	'fund_management',
+	'wealth_management',
+	'headquarter_services',
+	'treasury_financing',
+	'aircraft_financing',
+	'distribution',
+	'logistics',
+	'ancillary'
+] as const;
+/** A Qualifying IP asset of the period (return schedule 12.2) and its Qualifying Income by the nexus fraction. */
+export type IpAsset = { name: string; overall_income: string; qualifying_expenditure: string; overall_expenditure: string; records_kept: boolean };
+export type IpResult = { name: string; overall_income: string; uplift: string; qualifying_income: string; excess: string };
+/** The Free Zone schedule of the return besides the de minimis (CTGTXR1 §12.1.11-12.1.39). */
+export type QfzpSchedule = {
+	non_qualifying_other: string;
+	non_qualifying_not_beneficial: string;
+	fzp_revenue: string;
+	non_fzp_qualifying: string;
+	activities: string[];
+	qualifying_ip: string;
+	all_in_free_zone: boolean | null;
+	fte: string;
+	fte_free_zone: string;
+	opex: string;
+	capex: string;
+	costs_by: 'revenue_share' | 'manual';
+	outsourcing: { name: string; address: string | null; ct_trn: string | null; spend: string; fte: string | null; supervised: boolean }[];
+	confirmations: Record<string, boolean | null>;
+	emirates: { emirate: string; ebitda: string; salaries: string | null }[];
+	aup_due: string | null;
+};
 export type QfzpClass = (typeof QFZP_CLASSES)[number];
 export const QFZP_RULE_KINDS = ['item', 'customer', 'item_type', 'account'] as const;
 export type QfzpRule = { by: (typeof QFZP_RULE_KINDS)[number]; key: string; class: QfzpClass };
@@ -65,6 +127,9 @@ export type QfzpResult = {
 	status_lost_from?: string | null;
 	status_lost_reason?: string | null;
 	status_lost_until: string | null;
+	ip_revenue?: string;
+	ip_qualifying?: string;
+	ip_assets?: IpResult[];
 };
 /** Documents behind the QFZP split and the transfer pricing schedule of one CT return. */
 export type Classification = {
@@ -75,6 +140,44 @@ export type Classification = {
 	revenue: QfzpLine[];
 	related: TpTxn[];
 	tp_manual: TpManual[];
+	tp_values: Record<string, TpValue>;
+};
+
+/** A holding in another juridical person (CT Law Art. 23; MD 116/2023) and income from it in one return. */
+export type Participation = {
+	id?: string;
+	name: string;
+	country: string;
+	percent: string;
+	acquisition_cost?: string | null;
+	acquired_on: string;
+	intends_12_months: boolean;
+	tax_rate?: string | null;
+	qfzp_or_exempt: boolean;
+	rights_5: boolean;
+	asset_test: boolean;
+	disposed_on?: string | null;
+};
+export const PARTICIPATION_KINDS = ['dividend', 'disposal', 'fx', 'impairment'] as const;
+export type ParticipationIncome = { participation: string; kind: string; date: string; amount: string; description?: string | null };
+export type ForeignSource = { country: string; income?: string | null; tax_paid: string; evidence?: string | null };
+/** A Tax Loss moved between two companies of the user's group (CT Law Art. 38), as each return holds it. */
+export type LossTransfer = { direction: 'in' | 'out'; company: string; name: string; trn?: string | null; amount: string; ownership: string };
+/** Schedule 19 of the return: the General Interest Deduction Limitation Rule (Art. 30; MD 126/2023). */
+export type InterestCap = {
+	expense: string;
+	income: string;
+	brought_forward: string;
+	net: string;
+	ebitda: string;
+	limit: string;
+	applies: boolean;
+	deductible: string;
+	disallowed: string;
+	brought_forward_used: string;
+	expired: string;
+	carried_forward: string;
+	adjustment: string;
 };
 
 export type TaxGroupDef = {
@@ -120,7 +223,9 @@ export type CtResult = {
 export type TaxGroupReport = {
 	group: { id: string; name: string; companies: string[]; year_end_month: number; tax_group?: TaxGroupDef | null };
 	period: { start: string; end: string; due: string };
-	periods: { start: string; end: string }[];
+	periods: { start: string; end: string; filed?: boolean }[];
+	/** The period's group return was marked filed: its figures as computed then. */
+	filed?: { filed_on: string; reference?: string | null } | null;
 	members: TaxGroupMember[];
 	result: CtResult;
 	conditions: { company: string; code: string }[];

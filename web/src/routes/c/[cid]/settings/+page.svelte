@@ -22,6 +22,7 @@
 	import Integrations from '#lib/components/Integrations.svelte';
 	import Webhooks from '#lib/components/Webhooks.svelte';
 	import CtProfileCard from '#lib/components/CtProfileCard.svelte';
+	import ParticipationsCard from '#lib/components/ParticipationsCard.svelte';
 	import VatRecoverySettings from '#lib/components/VatRecoverySettings.svelte';
 	import VerificationPolicy from '#lib/components/VerificationPolicy.svelte';
 	import PublicHolidays from '#lib/components/PublicHolidays.svelte';
@@ -372,6 +373,7 @@
 				<VerificationPolicy {cid} />
 				<History {cid} kind="supplier_check_settings" id={cid} />
 				<CtProfileCard {cid} />
+				<ParticipationsCard {cid} />
 				<History {cid} kind="ct_profiles" id={cid} />
 				<section class="card stack">
 					<h2>{t('ts.provider')}</h2>

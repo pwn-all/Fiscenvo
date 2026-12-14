@@ -2765,6 +2765,15 @@ impl Books {
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
     }
+    /// Expense accounts holding depreciation and amortisation: 7200, the right-of-use role (7210) and the expense
+    /// account of each registered asset's class (EBITDA, `corporate_tax::period_input`).
+    pub fn depreciation_codes(&self) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> =
+            self.src.assets.iter().map(|a| a.data.terms.accounts().2.to_string()).collect();
+        out.insert(acct::DEPRECIATION.into());
+        out.extend(role_code(&self.src.custom, "7210"));
+        out
+    }
     /// The tax tags of the expenses `keep` selects, from postings already derived.
     pub fn tax_summary(&self, postings: &[Posting], from: Date, to: Date, keep: impl Fn(&Uuid) -> bool) -> TaxSummary {
         let tags = tags(&self.src).into_iter().filter(|(id, _)| keep(id)).collect();
@@ -5195,6 +5204,7 @@ mod tests {
                 &Default::default(),
                 &no_adj,
                 false,
+                vec![],
                 vec![],
                 vec![],
             );

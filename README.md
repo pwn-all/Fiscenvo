@@ -240,14 +240,24 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     31 Dec 2029, and shows the tax without the relief for comparison.
   - The 0%/9% bands, a first Tax Period of 6–18 months, and natural persons above AED 1M.
   - **Tax Groups**: a parent and its 95% subsidiaries computed as one return, intra-group trade
-    removed, one 0% band, group and pre-grouping losses, with a per-member breakdown.
-  - **Transfer pricing disclosure**: tag related parties and connected persons, aggregate their
-    transactions by type and see whether the AED 40M / 4M / 500K schedules are required; CSV, XLSX, PDF.
+    removed, one 0% band, group and pre-grouping losses, with a per-member breakdown; a filed group return keeps
+    what it carried forward, so no loss is dropped however old. **Tax Losses moved between group companies**
+    (Art. 38) into both returns, used within the receiver's 75% cap.
+  - **Transfer pricing disclosure**: tag related parties and connected persons (a connected person tested with
+    its related parties), aggregate their transactions by type and see whether the AED 40M / 4M / 500K schedules
+    are required; record the TP method and arm's length value per row (upward adjustments taxed, downward ones once
+    the FTA approved them); master file and local file test (MD 97/2023) with the local file export; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
-    (5% / AED 5M; within it only excluded revenue is taxed at 9%), the yearly conditions, and the loss of the
-    status for the failing period and the next four.
+    (5% / AED 5M; within it only excluded revenue is taxed at 9%), Qualifying IP by the nexus fraction, the
+    yearly confirmations, and the loss of the status for the failing period and the next four. The **Free Zone
+    schedule** of the return: revenue from Free Zone Persons, employees in a Free Zone, costs, outsourcing
+    providers, EBITDA and salaries per emirate; a Designated Zone distributor's agreed-upon procedures date,
+    reminder and evidence file (FTA Decision 6/2026).
   - **Exempt Persons**: the exemption's category, approval and date stop the computation and list what is still
-    due; **net interest** from the interest accounts with the AED 12M limitation warning and the related-party add-back.
+    due; **interest limitation** in full (Schedule 19: adjusted EBITDA, the higher of AED 12M and 30%, ten years of
+    carry-forward, oldest first) and the related-party add-back.
+  - **Participation exemption** register (Art. 23: each dividend or gain exempt or the failed condition shown),
+    the **foreign tax credit per source**, and the irrevocable **realisation basis** election.
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
   applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the

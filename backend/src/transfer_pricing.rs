@@ -8,7 +8,15 @@
 //!   AED 40m in the period; then every transaction type whose value with all Related Parties
 //!   exceeds AED 4m is disclosed. Dividends are neither disclosed nor counted;
 //! - the Connected Person schedule lists each Connected Person paid (or given benefits of) more than
-//!   AED 500,000 in the period, whatever the Related Party total.
+//!   AED 500,000 in the period, "together with its Related Parties" (CTGTXR1 §9.3.9, §16.2): the parties tagged as
+//!   its Related Parties are added to it, whatever the Related Party total.
+//! - The Related Party total is tested on the values recorded and on the market values entered (§16.1: "recorded in the
+//!   Financial Statements or at Market Value").
+//!
+//! Each schedule row can carry its transfer pricing method and arm's length (or Market) value with the evidence
+//! ([`TpValue`]): the difference is an upward adjustment of taxable income, or a downward one the FTA must approve
+//! (§16.1.9). A master file and a local file are required above the thresholds of MD 97/2023 Art. 2(1)
+//! ([`documentation_required`]); the local file covers only the parties of Art. 2(2)-(3) ([`in_local_file`]).
 use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
@@ -24,6 +32,11 @@ use crate::validate::{self as v, Errors};
 pub const TOTAL_THRESHOLD: i64 = 40_000_000;
 pub const TYPE_THRESHOLD: i64 = 4_000_000;
 pub const CONNECTED_THRESHOLD: i64 = 500_000;
+/// MD 97/2023 Art. 2(1)(b) and (a).
+pub const MASTER_FILE_REVENUE: i64 = 200_000_000;
+pub const MNE_GROUP_REVENUE: i64 = 3_150_000_000;
+/// Transfer pricing methods (Art. 34(3)-(4); return field 16.1.6).
+pub const METHODS: [&str; 6] = ["cup", "resale_price", "cost_plus", "tnmm", "profit_split", "other"];
 
 /// Transaction types of the Related Party schedule (CTGTXR1 field 16.1.2), plus dividends, which
 /// are kept apart because they are neither disclosed nor counted.
@@ -61,6 +74,20 @@ pub struct Party {
     pub related_party: bool,
     pub connected_person: bool,
     pub basis: String,
+    /// The tagged parties that are its Related Parties: a Connected Person is tested together with them (CTGTXR1 §16.2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related_parties: Vec<Uuid>,
+    /// For the local file (MD 97/2023 Art. 2(2)(b)-(d)): an Exempt Person, a resident under Small Business Relief, a
+    /// resident taxed at another rate (a Qualifying Free Zone Person); and (Art. 2(3)(b)-(c)) a natural person or a
+    /// partner dealing as if independent, left out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exempt: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sbr: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_rate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub independent: bool,
 }
 
 impl Party {
@@ -99,6 +126,14 @@ pub fn validate(parties: &mut [Party], e: &mut Errors) {
         }
         if !BASES.contains(&p.basis.as_str()) {
             e.add(format!("parties.{i}.basis"), "invalid");
+        }
+    }
+    let ids: Vec<Uuid> = parties.iter().map(|p| p.id).collect();
+    for (i, p) in parties.iter_mut().enumerate() {
+        p.related_parties.sort();
+        p.related_parties.dedup();
+        if p.related_parties.len() > 50 || p.related_parties.iter().any(|r| *r == p.id || !ids.contains(r)) {
+            e.add(format!("parties.{i}.related_parties"), "invalid");
         }
     }
 }
@@ -238,6 +273,57 @@ pub fn flag_mismatches(parties: &[Party], expenses: &[StoredExpense]) -> (Vec<Uu
     (untagged, unflagged)
 }
 
+/// What a return records of one schedule row (CTGTXR1 16.1.6-16.1.9, 16.2.6-16.2.7), keyed `<party>:<type>` for a
+/// Related Party row and `<party>:connected` for a Connected Person's.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct TpValue {
+    /// `METHODS`; "other" with its description (16.1.7).
+    pub method: Option<String>,
+    pub method_other: Option<String>,
+    /// The arm's length value of the income and of the expenditure (16.1.8), or a Connected Person's Market Value of
+    /// what was paid (16.2.6, in `market_expenditure`).
+    pub market_income: Option<Decimal>,
+    pub market_expenditure: Option<Decimal>,
+    /// What supports it: a benchmarking study, quotes (text).
+    pub evidence: Option<String>,
+    /// The FTA approved the downward adjustment (16.1.9: nil until it does).
+    pub downward_approved: bool,
+}
+
+/// The key of a row's recorded value.
+pub fn value_key(party: Uuid, kind: &str) -> String {
+    format!("{party}:{kind}")
+}
+
+pub fn validate_values(values: &BTreeMap<String, Option<TpValue>>, parties: &[Party], e: &mut Errors) {
+    if values.len() > 1000 {
+        e.add("tp_values", "too_many");
+    }
+    let max = Decimal::from(1_000_000_000_000i64);
+    for (key, x) in values {
+        let f = |name: &str| format!("tp_values.{key}.{name}");
+        let ok = key.split_once(':').is_some_and(|(id, kind)| {
+            id.parse::<Uuid>().is_ok_and(|id| parties.iter().any(|p| p.id == id))
+                && (kind == "connected" || (TYPES.contains(&kind) && kind != "dividends"))
+        });
+        if !ok {
+            e.add(format!("tp_values.{key}"), "invalid");
+        }
+        let Some(x) = x else { continue };
+        if x.method.as_deref().is_some_and(|m| !METHODS.contains(&m)) {
+            e.add(f("method"), "invalid");
+        }
+        e.opt_text(&f("method_other"), &x.method_other, 200);
+        e.opt_text(&f("evidence"), &x.evidence, 300);
+        for (name, v) in [("market_income", x.market_income), ("market_expenditure", x.market_expenditure)] {
+            if let Some(v) = v {
+                e.decimal(&f(name), v, Decimal::ZERO, max, 2);
+            }
+        }
+    }
+}
+
 /// Related Party schedule line: one party and transaction type, income and expenditure apart.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Row {
@@ -248,14 +334,30 @@ pub struct Row {
     pub expenditure: Decimal,
     /// The schedule is required and this type is above the per-type threshold.
     pub disclose: bool,
+    /// What the return records for the row (left out while none, as before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<TpValue>,
+    /// Adjustments the recorded values make: up (more taxable income) and down (only with the FTA's approval).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub upward: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub downward: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ConnectedRow {
     pub party: Uuid,
-    /// Payments and benefits to the person in the period.
+    /// Payments and benefits to the person in the period, its Related Parties' included.
     pub value: Decimal,
     pub disclose: bool,
+    /// Of `value`, what went to the parties tagged as its Related Parties.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub related: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<TpValue>,
+    /// `value` above its recorded Market Value (Art. 36(1)).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub upward: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -271,13 +373,23 @@ pub struct Schedule {
     pub total_threshold: Decimal,
     pub type_threshold: Decimal,
     pub connected_threshold: Decimal,
+    /// The same total at the market values recorded (the recorded value where there is none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_total_market: Option<Decimal>,
+    /// Upward adjustments, and downward ones: approved (applied) and not (nil, CTGTXR1 16.1.9).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub upward: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub downward: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub downward_pending: Decimal,
 }
 
 /// Values are gross: a credit note reduces its own direction, and income and expenditure add up.
-pub fn schedule(parties: &[Party], txns: &[Txn]) -> Schedule {
+pub fn schedule(parties: &[Party], txns: &[Txn], values: &BTreeMap<String, TpValue>) -> Schedule {
     let party = |id: Uuid| parties.iter().find(|p| p.id == id);
     let mut rows: BTreeMap<(Uuid, String), (Decimal, Decimal)> = BTreeMap::new();
-    let mut connected: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+    let mut paid: BTreeMap<Uuid, Decimal> = BTreeMap::new();
     for t in txns {
         let Some(p) = party(t.party) else { continue };
         if p.related_party {
@@ -285,48 +397,139 @@ pub fn schedule(parties: &[Party], txns: &[Txn]) -> Schedule {
             if t.income { r.0 += t.amount } else { r.1 += t.amount }
         }
         // Dividends are not deductible (Art. 33(4)), so outside the Art. 36 market value test.
-        if p.connected_person && !t.income && t.kind != "dividends" {
-            *connected.entry(p.id).or_default() += t.amount;
+        if !t.income && t.kind != "dividends" {
+            *paid.entry(p.id).or_default() += t.amount;
         }
     }
-    let mut by_type: BTreeMap<String, Decimal> = BTreeMap::new();
-    for ((_, kind), (i, x)) in &rows {
-        *by_type.entry(kind.clone()).or_default() += i.abs() + x.abs();
+    let zero = Decimal::ZERO;
+    let mut by_type: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    for ((p, kind), (i, x)) in &rows {
+        let v = values.get(&value_key(*p, kind));
+        let at = |recorded: Decimal, market: Option<Decimal>| market.unwrap_or(recorded.abs());
+        let t = by_type.entry(kind.clone()).or_default();
+        t.0 += i.abs() + x.abs();
+        t.1 += at(*i, v.and_then(|v| v.market_income)) + at(*x, v.and_then(|v| v.market_expenditure));
     }
-    let related_total: Decimal = by_type.iter().filter(|(k, _)| *k != "dividends").map(|(_, v)| *v).sum();
+    let sum = |at: fn(&(Decimal, Decimal)) -> Decimal| -> Decimal {
+        by_type.iter().filter(|(k, _)| *k != "dividends").map(|(_, v)| at(v)).sum()
+    };
+    let (related_total, at_market) = (sum(|v| v.0), sum(|v| v.1));
     let (total, per_type, cp) =
         (Decimal::from(TOTAL_THRESHOLD), Decimal::from(TYPE_THRESHOLD), Decimal::from(CONNECTED_THRESHOLD));
-    let related_required = related_total > total;
+    let related_required = related_total > total || at_market > total;
+    let (mut upward, mut downward, mut downward_pending) = (zero, zero, zero);
     let rows: Vec<Row> = rows
         .into_iter()
-        .map(|((party, kind), (income, expenditure))| Row {
-            disclose: related_required && kind != "dividends" && by_type[&kind] > per_type,
-            party,
-            kind,
-            income: round2(income),
-            expenditure: round2(expenditure),
+        .map(|((party, kind), (income, expenditure))| {
+            let recorded = values.get(&value_key(party, &kind)).filter(|_| kind != "dividends").cloned();
+            let gap = |market: Option<Decimal>, booked: Decimal| market.map_or(zero, |m| m - booked);
+            let v = recorded.as_ref();
+            let i = gap(v.and_then(|v| v.market_income), income);
+            let x = gap(v.and_then(|v| v.market_expenditure), expenditure);
+            // Income below its arm's length value and expenditure above it raise taxable income.
+            let (up, down) = (i.max(zero) + (-x).max(zero), (-i).max(zero) + x.max(zero));
+            upward += up;
+            if v.is_some_and(|v| v.downward_approved) {
+                downward += down
+            } else {
+                downward_pending += down
+            }
+            let sizes = by_type[&kind];
+            let disclose = related_required && kind != "dividends" && (sizes.0 > per_type || sizes.1 > per_type);
+            Row {
+                disclose,
+                party,
+                kind,
+                income: round2(income),
+                expenditure: round2(expenditure),
+                recorded,
+                upward: round2(up),
+                downward: round2(down),
+            }
         })
         .collect();
-    let connected: Vec<ConnectedRow> = connected
-        .into_iter()
-        .map(|(party, value)| ConnectedRow { party, value: round2(value), disclose: value > cp })
+    let connected: Vec<ConnectedRow> = parties
+        .iter()
+        .filter(|p| p.connected_person)
+        .filter_map(|p| {
+            let own = paid.get(&p.id).copied().unwrap_or_default();
+            let related: Decimal =
+                p.related_parties.iter().filter(|r| **r != p.id).filter_map(|r| paid.get(r)).copied().sum();
+            let value = own + related;
+            (!value.is_zero()).then(|| {
+                let recorded = values.get(&value_key(p.id, "connected")).cloned();
+                let up = recorded.as_ref().and_then(|v| v.market_expenditure).map_or(zero, |m| (value - m).max(zero));
+                upward += up;
+                ConnectedRow {
+                    party: p.id,
+                    value: round2(value),
+                    disclose: value > cp,
+                    related: round2(related),
+                    recorded,
+                    upward: round2(up),
+                }
+            })
+        })
         .collect();
     Schedule {
         connected_required: connected.iter().any(|c| c.disclose),
         rows,
-        by_type: by_type.into_iter().map(|(k, v)| (k, round2(v))).collect(),
+        by_type: by_type.into_iter().map(|(k, v)| (k, round2(v.0))).collect(),
         related_total: round2(related_total),
         related_required,
         connected,
         total_threshold: total,
         type_threshold: per_type,
         connected_threshold: cp,
+        related_total_market: (at_market != related_total).then(|| round2(at_market)),
+        upward: round2(upward),
+        downward: round2(downward),
+        downward_pending: round2(downward_pending),
     }
 }
 
-/// The schedule as table rows for the CSV / XLSX / PDF export, with the party details the form asks
-/// for. TP method, arm's length value and market value are left for the adviser.
-pub fn table(parties: &[Party], s: &Schedule, start: Date, end: Date) -> (Vec<String>, Vec<Vec<String>>) {
+/// MD 97/2023 Art. 2(1): a master file and a local file are kept when the period's revenue is AED 200m or more, or for
+/// a member of a multinational group whose consolidated revenue is AED 3.15bn or more. Returns why.
+pub fn documentation_required(
+    revenue: Decimal,
+    mne_member: bool,
+    group_revenue: Option<Decimal>,
+) -> Option<&'static str> {
+    if revenue >= Decimal::from(MASTER_FILE_REVENUE) {
+        Some("revenue")
+    } else if mne_member && group_revenue.is_some_and(|g| g >= Decimal::from(MNE_GROUP_REVENUE)) {
+        Some("mne_group")
+    } else {
+        None
+    }
+}
+
+/// A party whose transactions the local file covers (MD 97/2023 Art. 2(2)-(3)): a non-resident, an Exempt Person, a
+/// resident under Small Business Relief or taxed at another rate; never a natural person or partner dealing as if
+/// independent. A resident taxed like the company is left out.
+pub fn in_local_file(p: &Party) -> bool {
+    !p.independent && (p.country != "AE" || p.exempt || p.sbr || p.other_rate)
+}
+
+/// The local file's transactions: the schedule's rows of the parties it covers, with what was recorded for them.
+pub fn local_file(parties: &[Party], s: &Schedule) -> Schedule {
+    let covered = |id: Uuid| parties.iter().find(|p| p.id == id).is_some_and(in_local_file);
+    let mut out = s.clone();
+    out.rows.retain(|r| covered(r.party) && r.kind != "dividends");
+    out.connected.retain(|c| covered(c.party));
+    out
+}
+
+/// The schedule as table rows for the CSV / XLSX / PDF export, with the party details the form asks for and what the
+/// return recorded: method, arm's length or Market Value and the adjustments. `summary`: the thresholds below (not
+/// for the local file).
+pub fn table(
+    parties: &[Party],
+    s: &Schedule,
+    start: Date,
+    end: Date,
+    summary: bool,
+) -> (Vec<String>, Vec<Vec<String>>) {
     let header = [
         "Party",
         "Schedule",
@@ -338,15 +541,42 @@ pub fn table(parties: &[Party], s: &Schedule, start: Date, end: Date) -> (Vec<St
         "Disclose",
         "TP method",
         "Arm's length / market value",
+        "Upward adjustment",
+        "Downward adjustment",
+        "Evidence",
     ]
     .map(String::from)
     .to_vec();
     let who = |id: Uuid| parties.iter().find(|p| p.id == id).cloned().unwrap_or_default();
     let id_of = |p: &Party| p.trn.clone().or(p.tin.clone()).unwrap_or_default();
     let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
+    let amount = |d: Decimal| if d.is_zero() { String::new() } else { d.to_string() };
+    let method = |v: &Option<TpValue>| {
+        let v = v.as_ref();
+        match (v.and_then(|v| v.method.clone()), v.and_then(|v| v.method_other.clone())) {
+            (Some(m), Some(other)) if m == "other" => format!("other: {other}"),
+            (m, _) => m.unwrap_or_default(),
+        }
+    };
+    let market = |v: &Option<TpValue>| {
+        let v = v.as_ref();
+        [v.and_then(|v| v.market_income), v.and_then(|v| v.market_expenditure)]
+            .iter()
+            .flatten()
+            .map(Decimal::to_string)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let evidence = |v: &Option<TpValue>| v.as_ref().and_then(|v| v.evidence.clone()).unwrap_or_default();
     let mut rows = vec![vec![format!("Tax Period {start} to {end}"), String::new()]];
     for r in &s.rows {
         let p = who(r.party);
+        let approved = r.recorded.as_ref().is_some_and(|v| v.downward_approved);
+        let down = if r.downward.is_zero() || approved {
+            amount(r.downward)
+        } else {
+            format!("{} (not approved)", r.downward)
+        };
         rows.push(vec![
             p.name.clone(),
             "Related Party (16.1)".into(),
@@ -356,8 +586,11 @@ pub fn table(parties: &[Party], s: &Schedule, start: Date, end: Date) -> (Vec<St
             r.income.to_string(),
             r.expenditure.to_string(),
             yes(r.disclose),
-            String::new(),
-            String::new(),
+            method(&r.recorded),
+            market(&r.recorded),
+            amount(r.upward),
+            down,
+            evidence(&r.recorded),
         ]);
     }
     for c in &s.connected {
@@ -371,22 +604,36 @@ pub fn table(parties: &[Party], s: &Schedule, start: Date, end: Date) -> (Vec<St
             String::new(),
             c.value.to_string(),
             yes(c.disclose),
+            method(&c.recorded),
+            market(&c.recorded),
+            amount(c.upward),
             String::new(),
-            String::new(),
+            evidence(&c.recorded),
         ]);
     }
+    if !summary {
+        return (header, rows);
+    }
     // Summary lines: a label and one value in column `col`.
-    let summary = |label: String, col: usize, value: String| {
+    let line = |label: String, col: usize, value: String| {
         let mut r = vec![String::new(); col + 1];
         (r[0], r[col]) = (label, value);
         r
     };
     rows.push(vec![]);
-    rows.push(summary("Related Party transactions (dividends excluded)".into(), 5, s.related_total.to_string()));
+    rows.push(line("Related Party transactions (dividends excluded)".into(), 5, s.related_total.to_string()));
+    if let Some(m) = s.related_total_market {
+        rows.push(line("The same at arm's length / market value".into(), 9, m.to_string()));
+    }
     let label = format!("Related Party schedule required (above AED {})", s.total_threshold);
-    rows.push(summary(label, 7, yes(s.related_required)));
+    rows.push(line(label, 7, yes(s.related_required)));
     let label = format!("Connected Person schedule required (one person above AED {})", s.connected_threshold);
-    rows.push(summary(label, 7, yes(s.connected_required)));
+    rows.push(line(label, 7, yes(s.connected_required)));
+    if !(s.upward.is_zero() && s.downward.is_zero() && s.downward_pending.is_zero()) {
+        rows.push(line("Upward adjustments (added to taxable income)".into(), 10, s.upward.to_string()));
+        rows.push(line("Downward adjustments approved by the FTA (deducted)".into(), 11, s.downward.to_string()));
+        rows.push(line("Downward adjustments not approved (nil)".into(), 11, s.downward_pending.to_string()));
+    }
     (header, rows)
 }
 
@@ -435,12 +682,12 @@ mod tests {
             txn(&a, "interest", false, "4000000"),
             txn(&b, "dividends", true, "9000000"),
         ];
-        let s = schedule(&[a.clone(), b.clone()], &txns);
+        let s = schedule(&[a.clone(), b.clone()], &txns, &BTreeMap::new());
         assert_eq!((s.related_total, s.related_required), (d("40000000.00"), false));
         assert!(s.rows.iter().all(|r| !r.disclose));
 
         txns.push(txn(&b, "goods", false, "0.01"));
-        let s = schedule(&[a.clone(), b.clone()], &txns);
+        let s = schedule(&[a.clone(), b.clone()], &txns, &BTreeMap::new());
         assert!(s.related_required);
         // Goods (30m + 0.01) and services (6m) are above 4m; interest is exactly 4m; dividends never.
         let row = |p: &Party, k: &str| s.rows.iter().find(|r| r.party == p.id && r.kind == k).unwrap().disclose;
@@ -459,7 +706,7 @@ mod tests {
             txn(&owner, "services", false, "200000.01"),
             txn(&director, "dividends", false, "1"), // not a deductible payment (CTL Art. 33(4), 36(1))
         ];
-        let s = schedule(&[director.clone(), owner.clone()], &txns);
+        let s = schedule(&[director.clone(), owner.clone()], &txns, &BTreeMap::new());
         let value = |p: &Party| s.connected.iter().find(|c| c.party == p.id).unwrap().clone();
         assert_eq!((value(&director).value, value(&director).disclose), (d("500000.00"), false));
         assert_eq!((value(&owner).value, value(&owner).disclose), (d("500000.01"), true));
@@ -549,5 +796,107 @@ mod tests {
         };
         let txns = collect(std::slice::from_ref(&p), &[], &[import(false), import(true)], &BTreeMap::new(), &[]);
         assert_eq!(txns.iter().map(|t| t.amount).collect::<Vec<_>>(), [d("10000.00")]);
+    }
+
+    /// A Connected Person is tested together with its Related Parties (CTGTXR1 §16.2): a director and the company he
+    /// owns are paid 300,000 each: linked, 600,000 is above AED 500,000; either alone is not.
+    #[test]
+    fn connected_person_with_its_related_parties() {
+        let mut director = party(false, true);
+        director.basis = "director".into();
+        let mut his_company = party(false, true);
+        his_company.basis = "related_to_owner_or_director".into();
+        let txns = vec![txn(&director, "services", false, "300000"), txn(&his_company, "services", false, "300000")];
+        let alone = schedule(&[director.clone(), his_company.clone()], &txns, &BTreeMap::new());
+        assert!(!alone.connected_required && alone.connected.iter().all(|c| !c.disclose));
+        director.related_parties = vec![his_company.id];
+        let s = schedule(&[director.clone(), his_company.clone()], &txns, &BTreeMap::new());
+        let row = s.connected.iter().find(|c| c.party == director.id).unwrap();
+        assert_eq!((row.value, row.related, row.disclose), (d("600000.00"), d("300000.00"), true));
+        assert!(s.connected_required);
+        // Links are checked: to a tagged party other than itself.
+        let mut e = Errors::default();
+        let mut bad = vec![Party { related_parties: vec![Uuid::now_v7()], ..director.clone() }];
+        validate(&mut bad, &mut e);
+        assert_eq!(e.0, [("parties.0.related_parties".to_string(), "invalid")]);
+    }
+
+    /// Recorded transactions of 39m with an arm's length value of 41m require the schedule (CTGTXR1 §16.1: "recorded
+    /// ... or at Market Value"); the 2m is an upward adjustment. Goods bought for 1m worth 1.2m at arm's length are a
+    /// downward one, nil until the FTA approves it.
+    #[test]
+    fn market_values_and_adjustments() {
+        let rp = party(true, false);
+        let txns = vec![txn(&rp, "services", true, "39000000"), txn(&rp, "goods", false, "1000000")];
+        let none = schedule(std::slice::from_ref(&rp), &txns, &BTreeMap::new());
+        assert!(!none.related_required && none.related_total_market.is_none());
+        let mut values = BTreeMap::from([
+            (
+                value_key(rp.id, "services"),
+                TpValue { method: Some("cup".into()), market_income: Some(d("41000000")), ..Default::default() },
+            ),
+            (
+                value_key(rp.id, "goods"),
+                TpValue {
+                    method: Some("cost_plus".into()),
+                    market_expenditure: Some(d("1200000")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let s = schedule(std::slice::from_ref(&rp), &txns, &values);
+        assert_eq!(
+            (s.related_total, s.related_total_market, s.related_required),
+            (d("40000000.00"), Some(d("42200000.00")), true)
+        );
+        assert_eq!((s.upward, s.downward, s.downward_pending), (d("2000000.00"), d("0.00"), d("200000.00")));
+        let goods = s.rows.iter().find(|r| r.kind == "goods").unwrap();
+        assert_eq!((goods.upward, goods.downward), (d("0.00"), d("200000.00")));
+        values.get_mut(&value_key(rp.id, "goods")).unwrap().downward_approved = true;
+        let s = schedule(std::slice::from_ref(&rp), &txns, &values);
+        assert_eq!((s.downward, s.downward_pending), (d("200000.00"), d("0.00")));
+        // A Connected Person paid 600,000 for services worth 450,000: 150,000 is added back (Art. 36(1)).
+        let cp = party(false, true);
+        let txns = vec![txn(&cp, "services", false, "600000")];
+        let values = BTreeMap::from([(
+            value_key(cp.id, "connected"),
+            TpValue { market_expenditure: Some(d("450000")), ..Default::default() },
+        )]);
+        let s = schedule(std::slice::from_ref(&cp), &txns, &values);
+        assert_eq!((s.connected[0].upward, s.upward), (d("150000.00"), d("150000.00")));
+        let (header, rows) = table(
+            std::slice::from_ref(&cp),
+            &s,
+            time::macros::date!(2026 - 01 - 01),
+            time::macros::date!(2026 - 12 - 31),
+            true,
+        );
+        assert_eq!(rows[1][header.iter().position(|h| h == "Upward adjustment").unwrap()], "150000.00");
+    }
+
+    /// MD 97/2023 Art. 2: revenue of 199,999,999.99 needs no master and local file, 200,000,000 does, and so does a
+    /// member of a group with AED 3.15bn of consolidated revenue. The local file leaves out a resident party taxed like
+    /// the company and keeps a non-resident one.
+    #[test]
+    fn master_and_local_file() {
+        assert_eq!(documentation_required(d("199999999.99"), false, None), None);
+        assert_eq!(documentation_required(d("200000000"), false, None), Some("revenue"));
+        assert_eq!(documentation_required(d("1"), true, Some(d("3149999999.99"))), None);
+        assert_eq!(documentation_required(d("1"), true, Some(d("3150000000"))), Some("mne_group"));
+        assert_eq!(documentation_required(d("1"), false, Some(d("9000000000"))), None, "not a group member");
+        let resident = party(true, false);
+        let mut abroad = party(true, false);
+        abroad.country = "IN".into();
+        let free_zone = Party { other_rate: true, ..party(true, false) };
+        let txns = vec![
+            txn(&resident, "services", true, "1000"),
+            txn(&abroad, "services", true, "2000"),
+            txn(&free_zone, "goods", false, "3000"),
+        ];
+        let parties = [resident.clone(), abroad.clone(), free_zone.clone()];
+        let local = local_file(&parties, &schedule(&parties, &txns, &BTreeMap::new()));
+        let covered: Vec<Uuid> = local.rows.iter().map(|r| r.party).collect();
+        assert!(!covered.contains(&resident.id) && covered.contains(&abroad.id) && covered.contains(&free_zone.id));
+        assert!(!in_local_file(&Party { independent: true, ..abroad }), "a natural person dealing as if independent");
     }
 }

@@ -450,3 +450,233 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
         assert!(audit.iter().any(|a| a == action), "{action}");
     }
 }
+
+/// Transfer pricing values and the local file (CT Law Art. 34, 36, 55; MD 97/2023), a Connected Person tested with
+/// its Related Parties, losses moved between two companies of the group (Art. 38), and a Tax Group's filed returns
+/// carrying the group's losses forward (B133).
+#[tokio::test]
+async fn tp_values_loss_transfers_and_filed_group_returns() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ctv-{run}@falcon.ae"), PW).await;
+
+    // --- Transfer pricing values ----------------------------------------------------------------
+    let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let base = format!("/api/companies/{a}");
+    let india = customer(&mut ceo, &a, "Falcon India Pvt Ltd", "100666777800003").await;
+    sell(&mut ceo, &a, &india, "2026-03-10", &[("S", "1000000")]).await;
+    spend(&mut ceo, &a, "2026-04-01", "300000", "Omar Al Falasi", None).await;
+    spend(&mut ceo, &a, "2026-04-02", "300000", "Falasi Consulting LLC", Some("100888999000003")).await;
+    spend(&mut ceo, &a, "2026-04-03", "200000", "Falcon Properties LLC", Some("100777666500003")).await;
+    let parties = json!({ "parties": [
+        { "name": "Falcon India Pvt Ltd", "customer_id": india, "country": "IN", "related_party": true, "basis": "ownership" },
+        { "name": "Omar Al Falasi", "country": "AE", "connected_person": true, "basis": "director" },
+        { "name": "Falasi Consulting LLC", "trn": "100888999000003", "country": "AE", "connected_person": true, "basis": "related_to_owner_or_director" },
+        { "name": "Falcon Properties LLC", "trn": "100777666500003", "country": "AE", "related_party": true, "basis": "control" },
+    ]});
+    let p = ceo.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(parties)).await;
+    let id = |i: usize| p["related_parties"][i]["id"].as_str().unwrap().to_string();
+    let (india_p, omar, consulting, properties) = (id(0), id(1), id(2), id(3));
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let f = ceo.ok("GET", &ct, None).await;
+    assert!(!f["ct"]["transfer_pricing"]["connected_required"].as_bool().unwrap(), "300,000 each, tested alone");
+    // Omar together with his company: 600,000 is above AED 500,000 (CTGTXR1 §16.2).
+    let mut linked = p["related_parties"].clone();
+    linked[1]["related_parties"] = json!([consulting]);
+    let (status, err) = ceo
+        .call("PUT", &format!("{base}/ct-profile/related-parties"), Some(json!({ "parties": [{ "name": "X", "country": "AE", "connected_person": true, "basis": "director", "related_parties": [omar] }] })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["parties.0.related_parties"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    ceo.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(json!({ "parties": linked }))).await;
+    let tp = ceo.ok("GET", &ct, None).await["ct"]["transfer_pricing"].clone();
+    let row = tp["connected"].as_array().unwrap().iter().find(|c| c["party"] == omar.as_str()).unwrap().clone();
+    assert_eq!(
+        (row["value"].as_str(), row["related"].as_str(), row["disclose"].as_bool()),
+        (Some("600000.00"), Some("300000.00"), Some(true)),
+        "{tp}"
+    );
+
+    // Recorded values: the Indian sale is worth 1.2m at arm's length (+200,000), the rent 250,000 (a downward
+    // 50,000, nil until the FTA approves it), the consulting 250,000 of market value (+50,000, Art. 36).
+    let accrued = |f: &Value| f["ct"]["income_before_losses"].as_str().unwrap().parse::<f64>().unwrap();
+    let plain = accrued(&ceo.ok("GET", &ct, None).await);
+    let values = json!({ "tp_values": {
+        format!("{india_p}:services"): { "method": "tnmm", "market_income": "1200000", "evidence": "Benchmark 2026" },
+        format!("{properties}:services"): { "method": "cup", "market_expenditure": "250000" },
+        format!("{consulting}:connected"): { "market_expenditure": "250000" },
+    } });
+    let (status, err) = ceo
+        .call(
+            "PUT",
+            &format!("{ct}/classification"),
+            Some(json!({ "tp_values": { format!("{india_p}:services"): { "method": "magic" } } })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"][format!("tp_values.{india_p}:services.method")].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+    ceo.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+    let f = ceo.ok("GET", &ct, None).await;
+    let tp = &f["ct"]["transfer_pricing"];
+    assert_eq!((tp["upward"].as_str(), tp["downward_pending"].as_str()), (Some("250000.00"), Some("50000.00")), "{tp}");
+    assert_eq!(f["ct"]["add_backs"]["transfer_pricing"], "250000.00");
+    assert_eq!(accrued(&f) - plain, 250000.0);
+    assert!(has_check(&f, "ct_tp_downward_not_approved"));
+    let approved = json!({ "tp_values": { format!("{properties}:services"): { "method": "cup", "market_expenditure": "250000", "downward_approved": true } } });
+    ceo.ok("PUT", &format!("{ct}/classification"), Some(approved)).await;
+    let f = ceo.ok("GET", &ct, None).await;
+    assert_eq!(accrued(&f) - plain, 200000.0, "the approved 50,000 is deducted");
+    let (_, csv) = ceo.call("GET", &format!("{ct}/transfer-pricing?format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert!(csv.contains("tnmm") && csv.contains("1200000") && csv.contains("Benchmark 2026"), "{csv}");
+
+    // A group member with AED 3.15bn of consolidated revenue keeps a master file and a local file (MD 97/2023
+    // Art. 2(1)(a)); the local file lists the non-resident party, not the resident one taxed like the company.
+    ceo.ok(
+        "PUT",
+        &format!("{base}/ct-profile"),
+        Some(json!({ "resident": true, "mne_member": true, "mne_group_revenue": "3150000000" })),
+    )
+    .await;
+    let f = ceo.ok("GET", &ct, None).await;
+    let doc =
+        f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_tp_documentation_required").cloned().unwrap();
+    assert_eq!(doc["refs"], json!(["mne_group"]));
+    let (status, csv) = ceo.call("GET", &format!("{ct}/local-file?format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert!(
+        status.is_success() && csv.contains("Falcon India Pvt Ltd") && !csv.contains("Falcon Properties LLC"),
+        "{csv}"
+    );
+
+    // --- Losses moved between two companies of the group (Art. 38) ------------------------------
+    // L lost 1,000,000 in 2025; P earns 800,000 in 2026: 600,000 (75%) can move.
+    let l = company(&mut ceo, "Falcon Ventures LLC", "100234234200003").await;
+    let pco = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    spend(&mut ceo, &l, "2025-05-01", "1000000", "Consultant", None).await;
+    let pc = customer(&mut ceo, &pco, "Oasis LLC", "100999888700003").await;
+    sell(&mut ceo, &pco, &pc, "2026-05-01", &[("S", "800000")]).await;
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon Ventures", "companies": [l, pco] }))).await;
+    let transfers = format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap());
+    let body = |amount: &str, ownership: &str| json!({ "from": l, "to": pco, "period_start": "2026-01-01", "amount": amount, "ownership": ownership, "confirmed": true });
+    let (status, err) = ceo.call("PUT", &transfers, Some(body("600000", "74.99"))).await;
+    assert_eq!((status, err["fields"]["ownership"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    let (status, err) = ceo.call("PUT", &transfers, Some(json!({ "from": l, "to": pco, "period_start": "2026-02-01", "amount": "1", "ownership": "100", "confirmed": false }))).await;
+    assert_eq!(
+        (status, err["fields"]["confirmed"].as_str(), err["fields"]["period_start"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required"), Some("not_period_start"))
+    );
+    ceo.ok(
+        "PUT",
+        &format!("/api/companies/{l}/ct-profile"),
+        Some(json!({ "resident": true, "qualifying_free_zone": true })),
+    )
+    .await;
+    let (_, err) = ceo.call("PUT", &transfers, Some(body("600000", "100"))).await;
+    assert_eq!(err["fields"]["from"], "qualifying_free_zone_person", "{err}");
+    ceo.ok("PUT", &format!("/api/companies/{l}/ct-profile"), Some(json!({ "resident": true }))).await;
+    let listed = ceo.ok("PUT", &transfers, Some(body("600000", "100"))).await;
+    assert_eq!(listed["transfers"][0]["amount"], "600000.00");
+    let lct = format!("/api/companies/{l}/filings/ct/2026-01-01");
+    let pct = format!("/api/companies/{pco}/filings/ct/2026-01-01");
+    let fp = ceo.ok("GET", &pct, None).await;
+    let r = &fp["ct"]["ct_result"];
+    assert_eq!(
+        (r["losses_received"].as_str(), fp["ct"]["taxable_income"].as_str(), fp["ct"]["tax_due"].as_str()),
+        (Some("600000.00"), Some("200000.00"), Some("0.00")),
+        "{r}"
+    );
+    assert_eq!(fp["ct"]["loss_transfers"]["lines"][0]["name"], "Falcon Ventures LLC");
+    let fl = ceo.ok("GET", &lct, None).await;
+    assert_eq!(
+        (fl["ct"]["ct_result"]["losses_transferred"].as_str(), fl["ct"]["losses"]["carried_forward"].as_str()),
+        (Some("600000.00"), Some("400000.00"))
+    );
+    // The return keeps the transfer whatever its own save sends; only the group writes it.
+    ceo.ok("PUT", &pct, Some(json!({ "ct": { "loss_transfers": [] } }))).await;
+    assert_eq!(ceo.ok("GET", &pct, None).await["ct"]["ct_result"]["losses_received"], "600000.00");
+    // More than P can take is lost (CTGTXR1 17.3.4): it is told.
+    ceo.ok("PUT", &transfers, Some(body("700000", "100"))).await;
+    let fp = ceo.ok("GET", &pct, None).await;
+    assert_eq!(fp["ct"]["ct_result"]["losses_received_unused"], "100000.00");
+    assert!(has_check(&fp, "ct_loss_transfer_unused"));
+    // Never more than L has left after its own use (Art. 38(2)(c); CTGTXR1 17.3.4): 1,000,000, not a fils more.
+    let (status, err) = ceo.call("PUT", &transfers, Some(body("1000000.01", "100"))).await;
+    assert_eq!(
+        (status, err["fields"]["amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_available"))
+    );
+    assert_eq!(ceo.ok("GET", &lct, None).await["ct"]["ct_result"]["losses_transferred"], "700000.00", "unchanged");
+    ceo.ok("PUT", &transfers, Some(body("1000000", "100"))).await;
+    assert_eq!(ceo.ok("GET", &pct, None).await["ct"]["ct_result"]["losses_received_unused"], "400000.00");
+    // An approved return is not rewritten.
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{pct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{pct}/approve"), None).await;
+    let (status, _) = ceo.call("PUT", &transfers, Some(body("0", "100"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // --- A Tax Group's filed return keeps what it carried forward (B133) ------------------------
+    let tg = format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap());
+    ceo.ok(
+        "PUT",
+        &tg,
+        Some(json!({ "parent": l, "effective_from": "2025-01-01", "ownership": { pco.clone(): "100" } })),
+    )
+    .await;
+    let (status, err) = ceo.call("PUT", &transfers, Some(body("1", "100"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_members")));
+    let report = format!("/api/groups/{}/corporate-tax", g["id"].as_str().unwrap());
+    let filed = format!("{report}/filed");
+    let (status, err) =
+        ceo.call("POST", &filed, Some(json!({ "start": "2025-01-01", "filed_on": "2025-12-31" }))).await;
+    assert_eq!((status, err["fields"]["filed_on"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    ceo.ok(
+        "POST",
+        &filed,
+        Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30", "reference": "CT-GRP-2025" })),
+    )
+    .await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (r25["filed"]["reference"].as_str(), r25["result"]["loss_created"].as_str()),
+        (Some("CT-GRP-2025"), Some("1000000.00"))
+    );
+    let (status, _) = ceo.call("POST", &filed, Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "filed once");
+    // 2026: 2,000,000 of group income, room for 1,500,000 of losses: the whole 1,000,000 of 2025 is used.
+    sell(&mut ceo, &pco, &pc, "2026-06-01", &[("S", "1200000")]).await;
+    let used = |r: &Value| r["result"]["losses_used"].as_str().unwrap().to_string();
+    let r26 = ceo.ok("GET", &report, None).await;
+    assert_eq!(
+        (used(&r26).as_str(), r26["periods"][0]["filed"].as_bool()),
+        ("1000000.00", Some(true)),
+        "{}",
+        r26["result"]
+    );
+    // A cost booked into 2025 afterwards changes neither the filed 2025 nor the pool 2026 starts from.
+    spend(&mut ceo, &pco, "2025-06-01", "50000", "Late bill", None).await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["result"]["loss_created"], "1000000.00");
+    assert_eq!(used(&ceo.ok("GET", &report, None).await), "1000000.00");
+    // Taken back, 2025 is computed from the books again and its larger loss reaches 2026.
+    let (status, _) = ceo.call("DELETE", &format!("{filed}?start=2025-01-01"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"]["loss_created"],
+        "1050000.00"
+    );
+    assert_eq!(used(&ceo.ok("GET", &report, None).await), "1050000.00");
+}

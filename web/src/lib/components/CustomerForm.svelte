@@ -145,7 +145,10 @@
 			credit_limit: String(limit).trim() ? decimalInput(String(limit)) : null,
 			credit_hold: !!c.credit_hold,
 			dunning_pause: pause.on ? { until: opt(pause.until) ?? null, reason: opt(pause.reason) ?? null } : null,
-			cdd: cddBody()
+			cdd: cddBody(),
+			free_zone_person: !!c.free_zone_person,
+			beneficial_recipient: !!c.free_zone_person && !!c.beneficial_recipient,
+			reseller_evidence: opt(c.reseller_evidence)
 		};
 		busy = true;
 		error = '';
@@ -262,6 +265,17 @@
 			<div class="stack tight">
 				<p class="small muted">{t('rcd.hint')}</p>
 				<RcDeclarations bind:list={() => c.rc_declarations ?? [], (v) => (c.rc_declarations = v)} idp="cu-rcd" prefix="rc_declarations." {errors} />
+			</div>
+		</details>
+		<details open={!!c.free_zone_person || !!c.reseller_evidence}>
+			<summary class="strong small">{t('ctx.fz_title')}</summary>
+			<div class="stack tight">
+				<p class="small muted">{t('ctx.fz_hint')}</p>
+				<label class="check"><input type="checkbox" bind:checked={c.free_zone_person} /><span>{t('ctx.fz_person')}</span></label>
+				{#if c.free_zone_person}
+					<label class="check"><input type="checkbox" bind:checked={c.beneficial_recipient} /><span>{t('ctx.fz_beneficial')}</span></label>
+				{/if}
+				<Field id="cu-reseller" label={t('ctx.reseller_evidence')} bind:value={c.reseller_evidence} optional maxlength={300} hint={t('ctx.reseller_hint')} error={errors.reseller_evidence} />
 			</div>
 		</details>
 	</fieldset>

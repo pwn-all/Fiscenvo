@@ -727,6 +727,28 @@ async fn load_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Run>> {
     rows.iter().map(|r| decode_run(ctx, r)).collect()
 }
 
+/// What each employee's pay and employer costs came to in the approved and paid runs of the months in `[from, to]`,
+/// `(employee, month, amount)` (Corporate Tax: a Qualifying Free Zone Person's salaries per emirate). Empty for a
+/// member who does not see payroll totals, as the books leave payroll out for them.
+pub(crate) async fn cost_by_employee(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<(Uuid, Date, Decimal)>> {
+    if !ctx.payroll_totals {
+        return Ok(Vec::new());
+    }
+    let runs = load_runs(st, ctx).await?;
+    Ok(runs
+        .iter()
+        .filter(|r| r.status != "draft" && r.month >= from && r.month <= to)
+        .flat_map(|r| {
+            r.data.lines.iter().map(move |l| (l.employee_id, r.month, l.gross() - l.extras() + l.employer_costs))
+        })
+        .collect())
+}
+
 /// What annual leave balances need from payroll (`attendance`): the full-time week, and per employee the days
 /// approved and paid runs encashed.
 pub(crate) async fn leave_facts(
