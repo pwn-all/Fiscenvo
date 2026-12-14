@@ -25,7 +25,7 @@ rate later does not reprice old work. Billable projects need a customer.
 
 | Table | Plaintext | Encrypted (`data`, company key, AAD `table:id`) |
 | ----- | --------- | ----------------------------------------------- |
-| `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates |
+| `projects` | id, company, timestamps | name, code, customer, status, billing, currency, rates, fee, budgets, dates, notes, VAT category and exemption reason, member rates, R&D pre-approval |
 | `time_entries` | id, company, project, member, billing invoice, timer start, timestamps | date, minutes, task, description, billable, rate and cost rate snapshots |
 | `project_expense_billings` | expense id, company, invoice id | – |
 
@@ -87,6 +87,16 @@ All amounts in AED, net of VAT, except where noted.
 | `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies |
 | `hours_used_percent`, `amount_used_percent` | budget burn |
 | `fee_remaining` | fixed fee minus project lines invoiced so far, drafts included (project currency) |
+
+## R&D projects
+
+A project the Emirates Research and Development Council pre-approved is marked so in its form (*Pre-approved by the
+Emirates Research and Development Council*: `rd: { council_ref, approved_on }`, the reference at most 50 characters,
+the date not in the future; Cabinet Decision 215/2025 Art. 3(1)(b)). The project page shows an *R&D* badge with the
+reference. Its spend can then be claimed for the UAE R&D tax credit in the Corporate Tax return of a Tax Period
+starting from 1 January 2026, which shows for each such project the time logged on it at the members' cost rates and
+the purchases tagged to it in the period as a starting point ([CORPORATE-TAX.md](CORPORATE-TAX.md#rd-tax-credit)).
+Set the members' cost rates to what an hour of their time costs the company, salary and benefits included.
 
 ## API
 

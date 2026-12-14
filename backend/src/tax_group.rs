@@ -234,6 +234,8 @@ pub struct MemberIn {
     pub mne_member: bool,
     /// A Bank or Insurance Provider: its interest stays out of the group's net interest (MD 126/2023 Art. 12(5)).
     pub interest_excluded: bool,
+    /// Its R&D Tax Credit claim, on its own pre-approved projects: the group's claim adds them up (MD 24/2026 Art. 2(3)).
+    pub rd: Option<corporate_tax::RdClaim>,
 }
 
 /// One member's line of the group computation.
@@ -258,7 +260,8 @@ pub struct MemberOut {
 
 /// The group's Corporate Tax for one period from its members' figures. `losses` is the group pool;
 /// `prior` the group's earlier periods (for the relief test). The relief itself is not applied here:
-/// the result says when it is available.
+/// the result says when it is available. The members' R&D Tax Credits are used against the group's tax and carried with
+/// the group (`rd`; MD 24/2026 Art. 13(1)).
 #[allow(clippy::too_many_arguments)]
 pub fn compute(
     start: Date,
@@ -269,6 +272,7 @@ pub fn compute(
     prior: Vec<PriorPeriod>,
     loss_continuity: bool,
     interest: Vec<InterestBlock>,
+    rd: corporate_tax::RdCarry,
 ) -> (corporate_tax::Result, Vec<MemberOut>) {
     let mut lines: Vec<MemberOut> = members
         .iter()
@@ -344,6 +348,14 @@ pub fn compute(
         pre_grouping: usable.iter().sum(),
         exempt_from: None,
         exemption_pending: false,
+        // The thresholds apply to the members' spend and staff together (MD 24/2026 Art. 2(3)).
+        rd: members.iter().filter_map(|m| m.rd.as_ref()).cloned().reduce(|mut all, c| {
+            all.staff += c.staff;
+            all.projects.extend(c.projects);
+            all
+        }),
+        rd_carried: rd,
+        rd_continuity: loss_continuity,
     };
     let mut r = corporate_tax::compute(&input);
     if !loss_continuity {
@@ -496,6 +508,7 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
     }
     let mut pool: Vec<LossBlock> = Vec::new();
     let mut interest: Vec<InterestBlock> = Vec::new();
+    let mut rd = corporate_tax::RdCarry::default();
     let mut balances: Vec<Decimal> =
         ms.iter().map(|m| tg.pre_grouping_losses.get(&m.id).copied().unwrap_or_default()).collect();
     let mut prior: Vec<PriorPeriod> = Vec::new();
@@ -505,8 +518,18 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
         if f.result.taxable_person {
             prior.push(PriorPeriod { start: p.start, end: p.end, revenue: f.result.revenue });
         }
-        (pool, interest, balances, from) =
-            (f.result.losses_after.clone(), f.result.interest_after.clone(), balances_of(f), i + 1);
+        (pool, interest, rd, balances, from) = (
+            f.result.losses_after.clone(),
+            f.result.interest_after.clone(),
+            f.result.rd_after.clone(),
+            balances_of(f),
+            i + 1,
+        );
+    }
+    // Each member's pre-approved R&D Projects: a claim on another project counts for nobody.
+    let mut rd_projects = Vec::with_capacity(ms.len());
+    for m in ms {
+        rd_projects.push(crate::projects::rd_project_ids(st, &m.ctx).await?);
     }
     // Postings and intercompany documents once; each period is then computed from them.
     let mut books = Vec::with_capacity(ms.len());
@@ -529,7 +552,7 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
             if i == l.parent {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
-            let (input, _) = corporate_tax::period_input(
+            let (mut input, _) = corporate_tax::period_input(
                 &books[i],
                 &m.profile,
                 p.start,
@@ -542,6 +565,9 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
                 vec![],
                 vec![],
             );
+            if let Some(c) = &mut input.rd {
+                c.projects.retain(|x| rd_projects[i].contains(&x.project_id));
+            }
             inputs.push(MemberIn {
                 figures: input.accrual,
                 eliminated_income: elim[i].0,
@@ -555,11 +581,22 @@ async fn compute_period(st: &AppState, l: &Loaded, idx: usize) -> AppResult<Comp
                 pre_grouping: balances[i],
                 mne_member: m.profile.mne_member,
                 interest_excluded: m.profile.bank_or_insurer,
+                rd: input.rd,
             });
         }
         let first = l.settings.ct_first.is_some_and(|(a, _)| a == p.start);
-        let (r, lines) =
-            compute(p.start, p.end, first, &inputs, pool.clone(), prior.clone(), continuity, interest.clone());
+        let (r, lines) = compute(
+            p.start,
+            p.end,
+            first,
+            &inputs,
+            pool.clone(),
+            prior.clone(),
+            continuity,
+            interest.clone(),
+            rd.clone(),
+        );
+        rd = r.rd_after.clone();
         if r.taxable_person {
             (pool, interest) = (r.losses_after.clone(), r.interest_after.clone());
             for (b, l) in balances.iter_mut().zip(&lines) {
@@ -913,9 +950,13 @@ fn table(names: &[(Uuid, String)], parent: usize, tg: &TaxGroup, c: &Computed) -
         ("0% band (once for the group)", r.zero_rate_band),
         ("Corporate Tax", r.tax),
         ("Foreign tax credit", r.foreign_tax_credit),
+        ("R&D tax credit", r.rd_tax_credit),
         ("Corporate Tax payable", r.payable),
         ("Losses carried forward", r.losses_after.iter().map(|l| l.amount).sum()),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(label, value)| *label != "R&D tax credit" || !value.is_zero())
+    {
         let mut row = vec![String::new(); 8];
         row[0] = label.to_string();
         row.push(value.to_string());
@@ -943,6 +984,7 @@ mod tests {
             pre_grouping: d(pre),
             mne_member: false,
             interest_excluded: false,
+            rd: None,
         }
     }
 
@@ -958,7 +1000,7 @@ mod tests {
             m
         };
         let (start, end) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
-        let run = |ms: &[MemberIn]| compute(start, end, false, ms, vec![], vec![], true, vec![]).0;
+        let run = |ms: &[MemberIn]| compute(start, end, false, ms, vec![], vec![], true, vec![], Default::default()).0;
         let r = run(&[with("12000000", "0", false), with("0", "0", false)]);
         assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "exactly AED 12m");
         let r = run(&[with("12000000.01", "0", false), with("500000", "500000", false)]);
@@ -1001,7 +1043,7 @@ mod tests {
     fn one_band_and_intercompany_removed() {
         let (s, e) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
         let ms = [member("600000", "5000000", "100000", "0", "0"), member("300000", "2000000", "0", "100000", "0")];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
         assert_eq!(r.income_before_losses, d("900000.00"), "profit is unchanged when both sides booked it");
         assert_eq!((r.taxable_income, r.tax), (d("900000.00"), d("47250.00")));
         assert_eq!((lines[0].contribution, lines[1].contribution), (d("500000.00"), d("400000.00")));
@@ -1010,14 +1052,17 @@ mod tests {
 
         // The Subsidiary has not booked the bill yet: the sale is still removed from the group.
         let ms = [member("600000", "5000000", "100000", "0", "0"), member("400000", "2000000", "0", "0", "0")];
-        assert_eq!(compute(s, e, false, &ms, vec![], vec![], true, vec![]).0.income_before_losses, d("900000.00"));
+        assert_eq!(
+            compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default()).0.income_before_losses,
+            d("900000.00")
+        );
 
         // The Subsidiary tagged the bill as entertainment: its 50k add-back goes with the cost.
         let mut sub = member("300000", "2000000", "0", "100000", "0");
         sub.figures.add_backs.client_entertainment = d("100000");
         sub.eliminated_add_backs = d("50000");
         let ms = [member("600000", "5000000", "100000", "0", "0"), sub];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
         assert_eq!(r.income_before_losses, d("900000.00"));
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("0.00"), d("350000.00")));
 
@@ -1027,7 +1072,7 @@ mod tests {
         sub.figures.add_backs.client_entertainment = d("200.02");
         sub.eliminated_add_backs = AddBacks { client_entertainment: d("100.01"), ..Default::default() }.unrounded();
         let ms = [member("600000", "5000000", "100.01", "0", "0"), sub];
-        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, vec![], vec![], true, vec![], Default::default());
         assert_eq!((lines[1].add_backs, lines[1].standalone_income), (d("50.01"), d("300100.01")));
         assert_eq!(lines[1].contribution, d("300150.02"));
         assert_eq!(r.income_before_losses, d("900050.01"));
@@ -1041,7 +1086,7 @@ mod tests {
         // Group income 0.8m: the Subsidiary earns 1.2m, the Parent loses 0.4m; 1m pre-grouping loss.
         let ms = [member("-400000", "1", "0", "0", "0"), member("1200000", "1", "0", "0", "1000000")];
         let pool = vec![LossBlock { origin_end: date!(2025 - 12 - 31), amount: d("500000") }];
-        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default());
         assert_eq!((r.pre_grouping_used, r.losses_used), (d("600000.00"), d("600000.00")), "75% of 0.8m");
         assert_eq!(lines[1].pre_grouping_used, d("600000.00"));
         assert_eq!(r.losses_after, pool, "group losses wait: the cap is used up");
@@ -1049,18 +1094,39 @@ mod tests {
 
         // A member's pre-grouping losses never exceed its own income.
         let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
-        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, pool.clone(), vec![], true, vec![], Default::default());
         assert_eq!(lines[1].pre_grouping_used, d("100000.00"));
         assert_eq!(r.losses_used, d("600000.00"), "then 500k of the group pool");
         assert_eq!(r.taxable_income, d("500000.00"));
 
         // Continuity fails: the pre-grouping losses are forfeited with the pool (CTL Art. 39, 42(5)).
-        let (r, lines) = compute(s, e, false, &ms, pool, vec![], false, vec![]);
+        let (r, lines) = compute(s, e, false, &ms, pool, vec![], false, vec![], Default::default());
         assert_eq!((r.losses_forfeited, lines[1].pre_grouping_used), (d("1500000.00"), d("0.00")));
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
         let ms = [member("1000000", "1", "0", "0", "0"), member("100000", "1", "0", "0", "1000000")];
-        let (r, _) = compute(s, e, false, &ms, vec![], vec![], false, vec![]);
+        let (r, _) = compute(s, e, false, &ms, vec![], vec![], false, vec![], Default::default());
         assert_eq!(r.losses_forfeited, d("1000000.00"), "also when the group has no pool");
         assert!(r.warnings.iter().any(|w| w == "losses_forfeited_continuity"));
+    }
+
+    /// The members' R&D spend and staff are added up for the thresholds (MD 24/2026 Art. 2(3)) and the credit is used
+    /// against the group's tax (Art. 13(1)): one R&D Staff each earns nothing alone, two together earn 15%.
+    #[test]
+    fn rd_claims_added_up_for_the_group() {
+        let (s, e) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
+        let claim = |spend: &str| corporate_tax::RdClaim {
+            staff: d("1"),
+            projects: vec![corporate_tax::RdSpend {
+                project_id: Uuid::now_v7(),
+                consumables: d(spend),
+                ..Default::default()
+            }],
+            qfzp_taxed: false,
+        };
+        let (mut a, mut b) = (member("3000000", "6000000", "0", "0", "0"), member("0", "1000000", "0", "0", "0"));
+        (a.rd, b.rd) = (Some(claim("600000")), Some(claim("700000")));
+        let (r, _) = compute(s, e, false, &[a, b], vec![], vec![], true, vec![], Default::default());
+        // 1,300,000 with 2 staff: 15% throughout (6 are needed for 35%).
+        assert_eq!((r.tax, r.rd_tax_credit, r.payable), (d("236250.00"), d("195000.00"), d("41250.00")));
     }
 }

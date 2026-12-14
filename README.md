@@ -268,6 +268,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     carry-forward, oldest first) and the related-party add-back.
   - **Participation exemption** register (Art. 23: each dividend or gain exempt or the failed condition shown),
     the **foreign tax credit per source**, and the irrevocable **realisation basis** election.
+  - **UAE R&D tax credit** (Cabinet Decision 215/2025, Ministerial Decision 24/2026): projects pre-approved by the
+    Emirates Research and Development Council; for each project, the qualifying spend, with the hours logged and the
+    purchases tagged to it as a starting point; at least AED 500,000 per project; staff costs counted at 130%; rates
+    of 15%, 35% and 50% by spend and R&D staff (at most AED 2M a year). The credit reduces the tax after the foreign
+    tax credit; unused credit is carried forward and the oldest is used first, also in Tax Groups. It is not available
+    with Small Business Relief, and the credits used must be repaid if, within five years of a claim, the company
+    applies Small Business Relief, becomes a Qualifying Free Zone Person or stops being taxable.
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
   applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the

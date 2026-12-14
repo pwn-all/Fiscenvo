@@ -39,7 +39,8 @@
 			tax_category: s.tax_category,
 			exemption_code: s.exemption_code,
 			custom_fields: { ...s.custom_fields },
-			members: s.members
+			members: s.members,
+			rd: s.rd ?? null
 		};
 	};
 	let d = $state<ProjectData>(initial());
@@ -72,6 +73,8 @@
 		}
 		if (d.start_date && d.end_date && d.end_date < d.start_date) e.end_date = 'out_of_range';
 		if (d.tax_category === 'E' && !d.exemption_code) e.exemption_code = 'required';
+		if (d.rd && !d.rd.council_ref.trim()) e['rd.council_ref'] = 'required';
+		if (d.rd && !d.rd.approved_on) e['rd.approved_on'] = 'required';
 		return e;
 	}
 
@@ -92,7 +95,8 @@
 			end_date: d.end_date || null,
 			notes: opt(d.notes),
 			exemption_code: d.tax_category === 'E' ? d.exemption_code || null : null,
-			members: d.members.filter((m) => m.user_id).map((m) => ({ user_id: m.user_id, rate: hourly ? opt(m.rate) : null, cost_rate: opt(m.cost_rate) }))
+			members: d.members.filter((m) => m.user_id).map((m) => ({ user_id: m.user_id, rate: hourly ? opt(m.rate) : null, cost_rate: opt(m.cost_rate) })),
+			rd: d.rd ? { council_ref: d.rd.council_ref.trim(), approved_on: d.rd.approved_on } : null
 		};
 		busy = true;
 		error = '';
@@ -156,6 +160,19 @@
 	{/each}
 	{#if unused.length}
 		<div><button type="button" class="btn sm" onclick={() => d.members.push({ user_id: unused[0]!.id })}><Icon name="plus" size={16} />{t('pj.add_member')}</button></div>
+	{/if}
+
+	<span class="section-title">{t('rd.title')}</span>
+	<label class="check">
+		<input type="checkbox" checked={!!d.rd} onchange={(e) => (d.rd = e.currentTarget.checked ? { council_ref: '', approved_on: '' } : null)} />
+		<span>{t('rd.approved_project')}</span>
+	</label>
+	{#if d.rd}
+		<p class="small muted">{t('rd.approved_hint')}</p>
+		<div class="grid c2">
+			<Field id="pj-rd-ref" label={t('rd.council_ref')} bind:value={d.rd.council_ref} dir="ltr" maxlength={50} error={errors['rd.council_ref']} />
+			<Field id="pj-rd-date" label={t('rd.approved_on')} type="date" bind:value={d.rd.approved_on} error={errors['rd.approved_on']} />
+		</div>
 	{/if}
 
 	<Field id="pj-notes" label={t('pj.notes')} type="textarea" rows={2} bind:value={d.notes} optional />

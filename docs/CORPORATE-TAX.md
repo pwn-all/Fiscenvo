@@ -37,6 +37,8 @@ for your accountant to review; it is not tax advice.** See the [disclaimer](../R
 | MD116 | [Ministerial Decision No. 116 of 2023 on the Participation Exemption](https://mof.gov.ae/wp-content/uploads/2023/08/Ministerial-Decision-No.-116-of-2023-on-the-Participation-Exemption-for-Corporate-Tax-Purposes.pdf) (read 14 December 2026) |
 | MD134 | Ministerial Decision No. 134 of 2023 on the General Rules for Determining Taxable Income (realisation basis, Art. 2 and 8) |
 | CTGIDL1 | [FTA guide: Interest Deduction Limitation Rules](https://tax.gov.ae/Datafolder/Files/Guides/CT/Interest-Deduction-guide.pdf) (examples 20 and 21) |
+| CD215 | [Cabinet Decision No. 215 of 2025](https://mof.gov.ae/wp-content/uploads/2026/03/Cabinet-Decision-No.-215-of-2025-on-Research-Development-Tax-Credit-en.pdf) on R&D Tax Credit (issued 31 December 2025; read 14 December 2026) |
+| MD24 | [Ministerial Decision No. 24 of 2026](https://mof.gov.ae/wp-content/uploads/2026/03/Ministerial-Decision-No.-24-of-2026-on-the-Implementation-of-Certain-Provisions-of-Cabinet-Decision-No.-215-of-2025-on-Research-Development-Tax-Credit-en.pdf) on the R&D Tax Credit (18 March 2026; read 14 December 2026) |
 
 The Tax Group, Free Zone and transfer pricing rules below were checked on 11 December 2026 against
 these sources.
@@ -153,8 +155,10 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
    - Use of the pool is mandatory: oldest first, at most 75% of taxable income before relief.
    - The pool is lost unless at least 50% of ownership is unchanged or the same business continues.
      Natural persons are not tested.
-8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. The
-   [foreign tax credit](#foreign-tax-credit) is limited per source of income.
+8. **Tax.** 0% on the first AED 375,000 of each Tax Period, never pro-rated (CD116), and 9% above. It is settled in
+   the order of CTL Art. 44 (as replaced by Federal Decree-Law 28/2025): the [foreign tax credit](#foreign-tax-credit),
+   limited per source of income, then the [R&D tax credit](#rd-tax-credit); the rest is payable (EmaraTax's tax
+   summary shows both credits together as line 25, Tax Credits, and the rest as line 26).
 9. **Warnings.**
    - Net interest above AED 12m with what was brought forward ([Interest](#interest)): the limit applies.
    - Full IFRS and an audit above AED 50m of revenue.
@@ -212,6 +216,92 @@ for your adviser to confirm (the FTA has published no method). Example (test `fo
 income 575,000 (tax 18,000) with two sources of 100,000, A paying 20,000 and B nothing: A's credit is 18,000 x 100,000
 / 575,000 = 3,130.43. Each source needs its income (`ct.foreign_tax.<i>.income`: `required`); only returns of the
 single amount before sources (`adjustments.foreign_tax_credit`) read as one source limited by the whole tax, as before.
+
+## R&D tax credit
+
+CD215 and MD24, for Tax Periods starting on or after 1 January 2026 (CD215 Art. 13; MD24 Art. 17). CTL Art. 44(3)
+settles the tax with such a credit after the withholding tax credit (none: Withholding Tax is levied at 0%) and the
+foreign tax credit.
+
+- **Projects.** An R&D Project the Emirates Research and Development Council pre-approved (CD215 Art. 3(1)(b); MD24
+  Art. 4) is marked on the project: *Pre-approved by the Emirates Research and Development Council*, with the Council's
+  reference and the approval date, the proof the claim is filed with (CD215 Art. 9(1)(a); [PROJECTS.md](PROJECTS.md)).
+  Only these projects can be claimed. A project whose mark is removed drops out of the returns not approved yet (check
+  `ct_rd_project_not_approved`); approved returns keep their snapshot.
+- **The claim** (the return's *R&D tax credit* section; made in the return of the period the spend is incurred in,
+  CD215 Art. 9(2)). Per project, the qualifying spend by category:
+  - Staff Costs before the uplift (MD24 Art. 8): salaries, allowances, medical insurance, pension, gratuity, bonuses,
+    benefits in kind and training of the R&D Staff, for staff not full time on R&D their time's share; no stock option
+    plans, no recharges from a member of the same Tax Group;
+  - consumables (Art. 9), subcontracting to a person in the UAE (Art. 10), and the arm's length share contributed
+    under a cost contribution arrangement (Art. 11);
+  - costs capitalised for an internally generated intangible go under their own category (CD215 Art. 5(1)(f)).
+
+  The return also asks the average R&D Staff of the period: each month's full-time equivalent R&D Staff added up and
+  divided by the months with R&D activity (MD24 Art. 2(4)).
+- **From the books.** For each pre-approved project the section shows what the period's books hold: the time logged on
+  it at the members' cost rates and purchases tagged to it as salaries or benefits (staff costs); materials, utilities,
+  software and other costs (consumables); professional fees (subcontracting); and the rest tagged to it (capitalised,
+  not deductible or other categories), which is not suggested. *Use the figures from the accounts* copies them into the
+  claim. What qualifies is your judgement (CD215 Art. 5(3): wholly and exclusively for the R&D, deductible, not funded
+  by a grant, under no other relief).
+- **The minimum.** A project counts only with at least AED 500,000 of spend in the period, before the uplift (CD215
+  Art. 5(3)(b)): 499,999.99 earns nothing, 500,000.00 counts (test `rd_project_below_the_minimum_earns_nothing`).
+- **The uplift.** Staff Costs count at 130% (MD24 Art. 8(3)).
+- **The rates** (MD24 Art. 2(1), (7)) apply to the qualifying expenditure of the counted projects, uplift included:
+  - 15% on the first AED 1,000,000, with at least 2 R&D Staff on average;
+  - 35% on the next 1,000,000, with at least 6;
+  - 50% from 2,000,000 to 5,000,000, with at least 14.
+
+  A slice whose staff minimum is not met takes the highest rate whose minimum is met. Fewer than 2 staff earn nothing.
+  Nothing above AED 5m earns a credit, so a period's credit is at most AED 2,000,000. Each slice is rounded to the
+  fils. Examples (test `rd_tiers_at_their_boundaries`):
+  - 1,000,000.10 with 6 staff: 150,000.00 + 0.04;
+  - 3,000,000 with 5.99 staff: 450,000; with 6: 850,000; with 14: 1,000,000;
+  - 5,000,000 or more with 14 staff: 2,000,000.
+- **Not available** (`ct.rd.blockers`, check `ct_rd_claim_blocked`): a Tax Period starting before 1 January 2026 (one
+  starting 31 December 2025 is out); a natural person (CD215 Art. 1: juridical persons); a period the company is not
+  subject to Corporate Tax in, as an Exempt Person (Art. 4(1)); Small Business Relief applied (Art. 4(2)); fewer than 2
+  R&D Staff; no project at the minimum. A Qualifying Free Zone Person claims only when the
+  return confirms that its income from the R&D activities is taxed at 9% or that it is subject to Top-up Tax (Art.
+  3(2)).
+- **Use and carry-forward.** The credit reduces the tax left after the foreign tax credit. Credits carried in go
+  first, the oldest first, then the period's own (CD215 Art. 6(1)-(2)). The rest is carried forward without a time
+  limit (Art. 6(3)) and never refunded (MD24 Art. 2(2)). The return shows `ct.rd` (per project `lines`, `tiers`,
+  `credit`, `brought_forward`, `used`, `carried_forward`, `forfeited`, `clawback`) and the line *Less: R&D tax credit*
+  before the tax payable. Examples:
+  - test `rd_credit_after_the_foreign_tax_credit`: taxable income 2,000,000 (tax 146,250), a foreign tax credit of
+    10,000 and one project with AED 600,000 of consumables and 2 R&D Staff: 90,000 off, 46,250 payable;
+  - test `rd_unused_credit_used_next_year_oldest_first`: 2026's 90,000 against a tax of 11,250 carries 78,750; in 2027
+    (tax 90,000, its own credit 75,000) the 78,750 goes first, then 11,250 of 2027's, and 63,750 is carried.
+
+  *Shortcut:* a Qualifying Free Zone Person's earlier period not approved yet is worked out again at the normal rates,
+  so the credits carried from it are what that tax would have used; approving it stores the right amount.
+- **Ownership** (MD24 Art. 5): the credits carried in are lost when less than 50% of the ownership stayed with the
+  same persons since the oldest of them arose and the same or a similar business did not continue (check
+  `ct_rd_forfeited_continuity`). The return's continuity answer (the losses question) decides; without one, the
+  shareholder register from the start of the period the oldest credit carried in arose in, and the question shows
+  unticked when the register failed the losses or the credits (`ct.loss_continuity.holds`).
+  *Shortcut:* one test for every credit carried in, from the oldest (as for losses). A listed company (Art. 5(2): not
+  tested) answers that continuity holds.
+- **Claw-back** (MD24 Art. 16(2)): within five years of the end of the Tax Period of the last claim, a period that
+  applies Small Business Relief, in which the company is a Qualifying Free Zone Person when that claim was not made as
+  one, or in which it is no longer a Taxable Person (an Exempt Person) shows every credit used so far to repay
+  (`ct.rd.clawback`, check `ct_rd_clawback`); the credits not used are lost. The window ends on the same day five
+  years later: a claim for a period ending 31 December 2026 runs to 31 December 2031, so a 2031 period still claws
+  back and a 2032 one does not (test `rd_clawback_within_five_years`). The amount is not added to the period's tax
+  payable: the FTA prescribes how and when it is repaid, and no other credit, relief or loss may reduce it (CD215 Art.
+  8(3)). Liquidation and moving the company abroad, also in Art. 16(2), are not in the books: report them yourself.
+- **Tax Groups** (MD24 Art. 2(3), 13): the group's computation adds up the members' claims, their spend and R&D Staff
+  together for the thresholds (test `rd_claims_added_up_for_the_group`: two members with one R&D Staff each earn 15%
+  together), uses the credit against the group's tax and carries it with the group through its filed returns.
+- **Documents** (CD215 Art. 9(1); MD24 Art. 12): with a credit the return reminds you to file the claim with the
+  Council approval, a senior management declaration, the breakdown of the spend and audited financial statements
+  (`ct_rd_claim_documents`; `ct_rd_audit_required` while the return does not say the period was audited), and to keep
+  the technical records for seven years.
+- **Not modelled:** pre-grouping credits of a member that joins a Tax Group (MD24 Art. 13(2)); credits transferred to
+  another company or on a business restructuring (Art. 6-7); Top-up Tax (Art. 14); the claw-back of one project whose
+  conditions failed (CD215 Art. 8). For that, remove the project's mark and repay as the FTA tells you.
 
 ## Participations
 
@@ -580,6 +670,9 @@ type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'
 // 'fair_value'|'capital_account', from, accounts: string[] }; participations (own endpoint).
 // Customers: free_zone_person, beneficial_recipient, reseller_evidence (≤ 300); suppliers: outsourcing?: { ct_trn?,
 // fte?, supervised }; People: work_locations?: { from, emirate, free_zone }[].
+// PeriodInputs rd?: { staff /* average R&D Staff, ≤ 1,000,000, 2 dp */, qfzp_taxed?: boolean, projects: { project_id
+// /* a pre-approved project */, staff_costs, consumables, subcontracting, cost_contribution }[] /* ≤ 50; lines without
+// an amount are dropped */ }. Projects: rd?: { council_ref /* 1-50 */, approved_on /* not in the future */ }.
 ```
 
 The CT return (`GET /filings/ct/:start`) now also carries `ct.transfer_pricing` (the schedule, with what was
@@ -594,12 +687,18 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ct_tp_disclosure_required`, `ct_connected_disclosure_required`, `ct_connected_untagged`,
 `ct_connected_unflagged`, `ct_qfzp_unclassified`, `ct_qfzp_de_minimis_breached`, `ct_qfzp_status_lost`,
 `ct_qfzp_conditions_unanswered`, `ct_exempt_person`, `ct_exemption_pending` (information) and
-`ct_exemption_mid_period`.
+`ct_exemption_mid_period`. With pre-approved projects (from 2026) or a claim or credits carried in, `ct.rd` holds the
+R&D schedule and `projects` (each with `rd` and the period's `books`: `staff_costs`, `consumables`, `subcontracting`,
+`other`), with the checks `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`,
+`ct_rd_forfeited_continuity`, `ct_rd_audit_required` and `ct_rd_claim_documents` (information); `ct_result` holds
+`rd_tax_credit`, `rd` and `rd_after` (the credits carried, the total used and the last claim).
 Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `tp_manual.<i>.*`,
 `exemption.category`, `exemption.applied_on`, `exemption.effective_from`, `exemption.approved_ref`,
 `interest_accounts`, `interest_accounts.<i>`, `ct.qfzp_conditions`, `qfzp_activities`, `mne_group_revenue`,
 `realisation.option`, `realisation.from` (`not_period_start`), `realisation.accounts.<i>`, `participations.<i>.*`,
 `ct.foreign_tax.<i>.*`, `ct.participation_income.<i>.*`, `ct.ip_assets.<i>.*`, `ct.audit_opinion`, `ct.auditor`,
+`ct.rd.staff`, `ct.rd.projects` (`too_many`), `ct.rd.projects.<i>.project_id` (`invalid`, `duplicate`),
+`ct.rd.projects.<i>.<category>`, for projects `rd.council_ref` and `rd.approved_on` (`out_of_range` in the future),
 `tp_values.<key>[.*]`, `parties.<i>.related_parties`; for loss transfers `from`, `to`, `amount` (`exceeds_available`), `ownership`,
 `confirmed`, `period_start` (409 `tax_group_members`, `conflict` when a return is not open); for a filed group return
 `filed_on`, `reference`; 409 `election_irrevocable`;
@@ -639,3 +738,7 @@ for Tax Groups `tax_group.parent`, `tax_group.ownership.<id>` (`ownership_below_
 - The Free Zone Persons guide (CTGFZP1) still cites MD 265/2023; MD229 replaced it.
 - The Qualifying IP nexus formula of MD229 Art. 4 is an image in the published text; the app uses the formula as the
   FTA's return schedule 12.2 (CTGTXR1 §12.2.5-12.2.6) and MD 265/2023 describe it.
+- R&D tax credit: the FTA has not published the claim's return fields nor how a claw-back is repaid (MD24 Art. 16(2):
+  "in the manner and within the timeline prescribed by the Authority"). That a slice of expenditure whose staff
+  minimum is not met takes the next lower rate (MD24 Art. 2(7)) is the app's reading; the claw-back window is counted
+  from the first day of the period of the event.

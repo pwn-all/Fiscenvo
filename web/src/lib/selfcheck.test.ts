@@ -11,6 +11,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration } from './projects.ts';
+import { rdBody, rdErrors, rdInputs, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
@@ -1910,4 +1911,17 @@ test('ageing buckets and open items from a spreadsheet', () => {
 	assert.deepEqual([m.number, m.date, m.due_date, m.contact, m.total, m.open, m.credit], [0, 1, 2, 3, 5, 6, 7]);
 	const row = mapOpening(['INV-7', '31/12/2026', '30/01/2027', 'Oasis', 'aed', '1,050.00', '(500.00)', 'Credit Note'], m, 'DMY');
 	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', open: '500.00', credit: true });
+});
+
+test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all blank (Cabinet Decision 215/2025)', () => {
+	const books = { staff_costs: '0', consumables: '0', subcontracting: '0', other: '0' };
+	const rd = { projects: [{ id: 'a', name: 'A', rd: { council_ref: 'R1', approved_on: '2026-02-01' }, books }, { id: 'b', name: 'B', rd: { council_ref: 'R2', approved_on: '2026-03-01' }, books }] } as RdFigures;
+	// A saved line of a project no longer pre-approved is dropped; the other project gets a blank line.
+	const c = rdInputs({ staff: '2', projects: [{ project_id: 'a', consumables: '600000' }, { project_id: 'z', consumables: '1' }] }, rd)!;
+	assert.deepEqual(c.projects.map((p) => [p.project_id, p.consumables, p.staff_costs]), [['a', '600000', ''], ['b', '', '']]);
+	assert.equal(rdBody({ staff: ' ', projects: [{ project_id: 'a', consumables: '' }] }, decimalInput), null);
+	c.projects[1].staff_costs = '1,000.50';
+	assert.deepEqual(rdBody(c, decimalInput)!.projects[1], { project_id: 'b', staff_costs: '1000.50', consumables: '0', subcontracting: '0', cost_contribution: '0' });
+	c.projects[0].subcontracting = '12.345';
+	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
 });

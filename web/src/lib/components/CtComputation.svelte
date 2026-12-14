@@ -258,6 +258,7 @@
 			{#if ct.qfzp?.tax == null}<dt>{t('ct.zero_rate_band')}</dt><dd class="num">{money(ct.zero_rate_band)}</dd>{/if}
 			<dt>{ct.qfzp?.tax != null ? t('qz.tax') : t('ct.tax_due')}</dt><dd class="num">{money(ct.tax_due)}</dd>
 			{#if Number(ct.foreign_tax_credit)}<dt>{t('ct.ftc')}</dt><dd class="num">− {money(ct.foreign_tax_credit)}</dd>{/if}
+			{#if ct.rd && Number(ct.rd.used)}<dt>{t('rd.less')}</dt><dd class="num">− {money(ct.rd.used)}</dd>{/if}
 			<dt class="strong">{t('ct.payable')}</dt><dd class="num big">{money(ct.payable)}</dd>
 		</dl>
 	{/if}

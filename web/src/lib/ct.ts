@@ -217,6 +217,8 @@ export type CtResult = {
 	zero_rate_band: string;
 	tax: string;
 	foreign_tax_credit: string;
+	/** The members' R&D Tax Credits used against the group's tax (left out when none). */
+	rd_tax_credit?: string;
 	payable: string;
 	warnings: string[];
 };
@@ -232,3 +234,64 @@ export type TaxGroupReport = {
 	mismatches: { seller: number; buyer: number; difference: string }[];
 	no_trn: string[];
 };
+
+// R&D Tax Credit (Cabinet Decision 215/2025, Ministerial Decision 24/2026; backend corporate_tax.rs `rd_credit`).
+export const RD_CATEGORIES = ['staff_costs', 'consumables', 'subcontracting', 'cost_contribution'] as const;
+export type RdCategory = (typeof RD_CATEGORIES)[number];
+/** One project's qualifying spend in the return's claim (AED, staff costs before the 30% uplift). */
+export type RdSpend = { project_id: string } & Partial<Record<RdCategory, string>>;
+/** The claim: average R&D Staff, the projects, and a Qualifying Free Zone Person's 9% (or Top-up Tax) confirmation. */
+export type RdClaim = { staff: string; projects: RdSpend[]; qfzp_taxed?: boolean };
+/** The schedule, with the pre-approved projects and what the books hold for each in the period. */
+export type RdFigures = {
+	lines: (RdSpend & { spend_total: string; uplift: string; meets_minimum: boolean })[];
+	expenditure: string;
+	staff: string;
+	tiers: { portion: string; rate: string; credit: string }[];
+	credit: string;
+	blockers: string[];
+	brought_forward: string;
+	forfeited: string;
+	used: string;
+	carried_forward: string;
+	clawback: string;
+	projects: {
+		id: string;
+		name: string;
+		code?: string | null;
+		rd: { council_ref: string; approved_on: string };
+		books: { staff_costs: string; consumables: string; subcontracting: string; other: string };
+	}[];
+};
+
+/** The claim the return edits: one line per pre-approved project (`rd.projects`), with the saved amounts in it. */
+export function rdInputs(saved: RdClaim | null | undefined, rd: RdFigures | undefined): RdClaim | null {
+	if (!rd) return saved ?? null;
+	const line = (id: string) => saved?.projects.find((x) => x.project_id === id);
+	return {
+		staff: saved?.staff ?? '',
+		qfzp_taxed: !!saved?.qfzp_taxed,
+		// A category the claim left at 0 shows blank.
+		projects: rd.projects.map((p) => ({ project_id: p.id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, Number(line(p.id)?.[k]) ? line(p.id)![k] : ''])) }))
+	};
+}
+
+/** What a save sends: every line, a blank amount as 0 (the server keeps lines with an amount); none when all blank. */
+export function rdBody(c: RdClaim | null | undefined, dec: (v: string) => string): RdClaim | null {
+	if (!c || !(c.staff?.trim() || c.projects.some((p) => RD_CATEGORIES.some((k) => p[k]?.trim())))) return null;
+	const amount = (v?: string) => dec(v?.trim() || '0');
+	return {
+		staff: amount(c.staff),
+		qfzp_taxed: !!c.qfzp_taxed,
+		projects: c.projects.map((p) => ({ project_id: p.project_id, ...Object.fromEntries(RD_CATEGORIES.map((k) => [k, amount(p[k])])) }))
+	};
+}
+
+/** Field errors before a save, keyed as the server's (`ct.rd.staff`, `ct.rd.projects.<i>.<category>`). */
+export function rdErrors(c: RdClaim | null | undefined, ok: (v: string) => boolean): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!c) return out;
+	if (c.staff?.trim() && !ok(c.staff)) out['ct.rd.staff'] = 'invalid_decimal';
+	c.projects.forEach((p, i) => RD_CATEGORIES.forEach((k) => p[k]?.trim() && !ok(p[k]!) && (out[`ct.rd.projects.${i}.${k}`] = 'invalid_decimal')));
+	return out;
+}

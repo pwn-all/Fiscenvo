@@ -18,6 +18,8 @@
 //! - Interest (Art. 30; MD 126/2023): above the de minimis, net interest is deductible up to the higher of AED 12m and
 //!   30% of EBITDA; the rest is carried forward ten Tax Periods, used oldest first.
 //! - Foreign tax credit (Art. 47): per source of income, up to the UAE tax on that income.
+//! - R&D Tax Credit (Art. 44(3); Cabinet Decision 215/2025, Ministerial Decision 24/2026): after the foreign tax credit,
+//!   oldest first, the rest carried forward; clawed back as MD 24/2026 Art. 16(2) says (`rd_credit`).
 //! - Participations (Art. 22-23, `participations`), the realisation basis (Art. 20(3)), transfer pricing adjustments
 //!   (Art. 34, 36) and losses transferred between group companies (Art. 38).
 use std::collections::BTreeMap;
@@ -286,6 +288,165 @@ pub struct ForeignCredit {
     pub credit: Decimal,
 }
 
+/// The R&D Tax Credit (Cabinet Decision 215/2025, "CD"; Ministerial Decision 24/2026, "MD"): Tax Periods starting on or
+/// after 1 January 2026 (CD Art. 13; MD Art. 17).
+pub fn rd_from() -> Date {
+    date(2026, Month::January, 1)
+}
+/// A project's qualifying spend in a Tax Period, before the staff uplift, below which it earns nothing (CD Art. 5(3)(b)).
+pub const RD_PROJECT_MIN: i64 = 500_000;
+/// Staff Costs are uplifted by 30% for overheads (MD Art. 8(3)).
+pub const RD_STAFF_UPLIFT: Decimal = Decimal::from_parts(30, 0, 0, false, 2);
+/// MD Art. 2(1): each slice of the period's qualifying expenditure, up to the amount, earns its rate when the average R&D
+/// Staff reach the minimum. Nothing above AED 5m: at most AED 2m of credit per entity or Tax Group and period.
+pub const RD_TIERS: [(i64, i64, Decimal); 3] = [
+    (1_000_000, 2, Decimal::from_parts(15, 0, 0, false, 2)),
+    (2_000_000, 6, Decimal::from_parts(35, 0, 0, false, 2)),
+    (5_000_000, 14, Decimal::from_parts(50, 0, 0, false, 2)),
+];
+/// Years from the end of the Tax Period of the last claim in which applying Small Business Relief, becoming a Qualifying
+/// Free Zone Person or ceasing to be a Taxable Person claws the used credits back (MD Art. 16(2)).
+pub const RD_CLAWBACK_YEARS: i32 = 5;
+
+/// One R&D Project's qualifying spend in a Tax Period, AED, as the return claims it (CD Art. 5; MD Art. 8-11). Costs
+/// capitalised for an internally generated intangible go under their own category (CD Art. 5(1)(f)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdSpend {
+    pub project_id: Uuid,
+    /// Staff Costs of the R&D Staff's time on it, before the uplift (MD Art. 8).
+    pub staff_costs: Decimal,
+    pub consumables: Decimal,
+    pub subcontracting: Decimal,
+    /// The arm's length share contributed under a Cost Contribution Arrangement (MD Art. 11).
+    pub cost_contribution: Decimal,
+}
+
+impl RdSpend {
+    pub fn amounts(&self) -> [(&'static str, Decimal); 4] {
+        [
+            ("staff_costs", self.staff_costs),
+            ("consumables", self.consumables),
+            ("subcontracting", self.subcontracting),
+            ("cost_contribution", self.cost_contribution),
+        ]
+    }
+}
+
+/// A return's R&D Tax Credit claim, made in the return of the period the spend is incurred in (CD Art. 9(2)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdClaim {
+    /// Average R&D Staff of the period: each month's R&D Staff added up, divided by the months with R&D activity (MD
+    /// Art. 2(4)).
+    pub staff: Decimal,
+    pub projects: Vec<RdSpend>,
+    /// A Qualifying Free Zone Person: its income from the R&D activities is taxed at 9%, or it is subject to Top-up Tax
+    /// (CD Art. 3(2)).
+    pub qfzp_taxed: bool,
+}
+
+/// An unused R&D Tax Credit by the Tax Period it arose in.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RdBlock {
+    #[serde(with = "iso_date")]
+    pub origin_end: Date,
+    pub amount: Decimal,
+}
+
+/// The last Tax Period that claimed a credit, and whether a Qualifying Free Zone Person claimed it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RdLastClaim {
+    #[serde(with = "iso_date")]
+    pub end: Date,
+    pub qfzp: bool,
+}
+
+/// What the R&D Tax Credit hands from one Tax Period to the next: the unused credits, oldest first, never expiring (CD
+/// Art. 6(3)); what was used so far and the last claim, for the claw-back.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdCarry {
+    pub credits: Vec<RdBlock>,
+    pub used: Decimal,
+    pub last_claim: Option<RdLastClaim>,
+}
+
+impl RdCarry {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One project of the schedule: its spend, the uplift on its staff costs, and whether it reaches the minimum.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdLine {
+    #[serde(flatten)]
+    pub spend: RdSpend,
+    /// The spend without the uplift: AED 500,000 or more counts (CD Art. 5(3)(b)).
+    pub spend_total: Decimal,
+    pub uplift: Decimal,
+    pub meets_minimum: bool,
+}
+
+/// A slice of the expenditure at its rate (MD Art. 2(1), (7)).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdTier {
+    pub portion: Decimal,
+    pub rate: Decimal,
+    pub credit: Decimal,
+}
+
+/// The period's R&D Tax Credit as the return shows it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RdSchedule {
+    pub lines: Vec<RdLine>,
+    /// Qualifying R&D Expenditure of the projects at the minimum, uplift included.
+    pub expenditure: Decimal,
+    pub staff: Decimal,
+    pub tiers: Vec<RdTier>,
+    /// The credit of this period's claim.
+    pub credit: Decimal,
+    /// Why the claim earns nothing: `not_taxable` (CD Art. 4(1)), `period_before_2026`, `natural_person`,
+    /// `small_business_relief`, `qualifying_free_zone_person`, `staff_below_minimum`, `no_project_at_minimum`.
+    pub blockers: Vec<String>,
+    pub brought_forward: Decimal,
+    /// Credits carried in and lost: ownership changed (MD Art. 5) or a claw-back.
+    pub forfeited: Decimal,
+    pub used: Decimal,
+    pub carried_forward: Decimal,
+    /// Credits used in earlier periods, to repay (MD Art. 16(2)).
+    pub clawback: Decimal,
+}
+
+/// The last day of the claw-back window of a claim for the Tax Period ending `end` (MD Art. 16(2)); 29 February gives 28.
+pub fn rd_clawback_until(end: Date) -> Date {
+    let year = end.year() + RD_CLAWBACK_YEARS;
+    end.replace_year(year).unwrap_or_else(|_| date(year, Month::February, 28))
+}
+
+/// The credit on a period's qualifying expenditure, uplift included, with its average R&D Staff (MD Art. 2(1), (7)):
+/// each slice at its rate when the staff reach its minimum, else at the highest rate whose minimum they reach; nothing
+/// below 2 staff or above AED 5m. Each slice is rounded to the fils; the credit is their sum.
+pub fn rd_tiers(expenditure: Decimal, staff: Decimal) -> Vec<RdTier> {
+    let (mut out, mut lower, mut rate) = (Vec::new(), Decimal::ZERO, None);
+    for (upper, min, r) in RD_TIERS {
+        let upper = Decimal::from(upper);
+        if staff >= Decimal::from(min) {
+            rate = Some(r);
+        }
+        let portion = round2((expenditure.min(upper) - lower).max(Decimal::ZERO));
+        lower = upper;
+        if let Some(rate) = rate.filter(|_| portion > Decimal::ZERO) {
+            out.push(RdTier { portion, rate, credit: round2(portion * rate) });
+        }
+    }
+    out
+}
+
 /// A Tax Loss transferred between two companies of the user's group for one Tax Period (Art. 38; return schedules 17.2
 /// and 17.3), written into both companies' returns by `tax_group::put_loss_transfer` only.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -343,6 +504,12 @@ pub struct Input {
     /// (or not yet dated), so the tax is still computed.
     pub exempt_from: Option<Date>,
     pub exemption_pending: bool,
+    /// The R&D Tax Credit claimed in this period's return, on pre-approved projects only (`rd_credit`).
+    pub rd: Option<RdClaim>,
+    pub rd_carried: RdCarry,
+    /// MD 24/2026 Art. 5(1): the same persons held at least 50% since the oldest credit carried in arose, or the same or
+    /// a similar business carried on.
+    pub rd_continuity: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -403,6 +570,14 @@ pub struct Result {
     pub losses_received_unused: Decimal,
     #[serde(default, skip_serializing_if = "Decimal::is_zero")]
     pub losses_transferred: Decimal,
+    /// The R&D Tax Credit used against this period's tax, after the foreign tax credit (Art. 44(3)), its schedule, and
+    /// what it carries into the next period.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub rd_tax_credit: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rd: Option<RdSchedule>,
+    #[serde(default, skip_serializing_if = "RdCarry::is_empty")]
+    pub rd_after: RdCarry,
 }
 
 fn date(y: i32, m: Month, d: u8) -> Date {
@@ -425,6 +600,7 @@ pub fn compute(inp: &Input) -> Result {
         zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
         losses_after: inp.losses.clone(),
         interest_after: inp.interest_carried.clone(),
+        rd_after: inp.rd_carried.clone(),
         foreign_tax_credit: zero,
         ..Default::default()
     };
@@ -442,6 +618,7 @@ pub fn compute(inp: &Input) -> Result {
         Some(from) if from <= inp.start => {
             w.push("exempt_person".into());
             (out.taxable_income, out.tax, out.payable) = (zero, zero, zero);
+            rd_credit(inp, &mut out); // ceasing to be a Taxable Person may claw R&D credits back
             return out;
         }
         Some(from) if from <= inp.end => w.push("exemption_mid_period".into()),
@@ -601,12 +778,94 @@ pub fn compute(inp: &Input) -> Result {
     if out.losses_forfeited > Decimal::ZERO {
         w.push("losses_forfeited_continuity".into());
     }
-    (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(&inp.foreign_tax, out.tax, out.taxable_income);
-    out.payable = out.tax - out.foreign_tax_credit;
     if !out.sbr_applied && out.sbr_eligible && out.tax > Decimal::ZERO {
         w.push("sbr_available".into());
     }
+    settle(inp, &mut out);
     out
+}
+
+/// The period's tax settled in the order of Art. 44 (as replaced by Federal Decree-Law 28/2025): the foreign tax credit
+/// (Art. 47; Withholding Tax is levied at 0%, so it has no credit), then the R&D Tax Credit (Art. 44(3)); the rest is
+/// payable. Run again when the tax changes (a Qualifying Free Zone Person's).
+pub fn settle(inp: &Input, out: &mut Result) {
+    (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(&inp.foreign_tax, out.tax, out.taxable_income);
+    rd_credit(inp, out);
+    out.payable = out.tax - out.foreign_tax_credit - out.rd_tax_credit;
+}
+
+/// The R&D Tax Credit of one Tax Period (CD 215/2025, MD 24/2026; docs/CORPORATE-TAX.md "R&D tax credit"):
+/// - claw-back (MD Art. 16(2)): within five years of the end of the last period with a claim, a period that applies
+///   Small Business Relief, is a Qualifying Free Zone Person when that claim was not, or is no longer a Taxable Person
+///   repays every credit used and loses the rest;
+/// - carried credits are lost when ownership continuity fails (MD Art. 5(1));
+/// - the claim: projects of at least AED 500,000 before the uplift (CD Art. 5(3)(b)), staff costs uplifted by 30% (MD
+///   Art. 8(3)), the tiers of MD Art. 2; none in a period before 2026, for a natural person (CD Art. 1: juridical
+///   persons), with Small Business Relief (CD Art. 4(2)), or for a Qualifying Free Zone Person whose R&D income is not
+///   taxed at 9% (CD Art. 3(2));
+/// - use against the tax left after the foreign tax credit, oldest first (CD Art. 6(2)), the period's own credit before
+///   anything is carried forward (Art. 6(1), (3)); never refunded (MD Art. 2(2)).
+fn rd_credit(inp: &Input, out: &mut Result) {
+    out.warnings.retain(|w| !w.starts_with("rd_"));
+    (out.rd_tax_credit, out.rd_after, out.rd) = (Decimal::ZERO, inp.rd_carried.clone(), None);
+    if inp.rd.is_none() && inp.rd_carried.is_empty() {
+        return;
+    }
+    let total = |b: &[RdBlock]| round2(b.iter().map(|b| b.amount).sum());
+    let RdCarry { mut credits, mut used, mut last_claim } = inp.rd_carried.clone();
+    let mut s = RdSchedule { brought_forward: total(&credits), ..Default::default() };
+    let event = !out.taxable_person
+        || out.sbr_applied
+        || (inp.qualifying_free_zone && last_claim.as_ref().is_some_and(|c| !c.qfzp));
+    if event && last_claim.as_ref().is_some_and(|c| inp.start <= rd_clawback_until(c.end)) {
+        (s.clawback, s.forfeited) = (round2(used), total(&credits));
+        (credits, used, last_claim) = (Vec::new(), Decimal::ZERO, None);
+        out.warnings.push("rd_clawback".into());
+    } else if !inp.rd_continuity && !credits.is_empty() {
+        s.forfeited = total(&credits);
+        credits.clear();
+        out.warnings.push("rd_forfeited_continuity".into());
+    }
+    if let Some(c) = &inp.rd {
+        let minimum = Decimal::from(RD_PROJECT_MIN);
+        for p in &c.projects {
+            let spend_total = round2(p.amounts().iter().map(|(_, a)| *a).sum());
+            let uplift = round2(p.staff_costs * RD_STAFF_UPLIFT);
+            s.lines.push(RdLine { spend: p.clone(), spend_total, uplift, meets_minimum: spend_total >= minimum });
+        }
+        s.expenditure = round2(s.lines.iter().filter(|l| l.meets_minimum).map(|l| l.spend_total + l.uplift).sum());
+        s.staff = c.staff;
+        let blockers = [
+            (!out.taxable_person, "not_taxable"),
+            (inp.start < rd_from(), "period_before_2026"),
+            (inp.entity == Entity::NaturalPerson, "natural_person"),
+            (out.sbr_applied, "small_business_relief"),
+            (inp.qualifying_free_zone && !c.qfzp_taxed, "qualifying_free_zone_person"),
+            (c.staff < Decimal::from(RD_TIERS[0].1), "staff_below_minimum"),
+            (s.expenditure.is_zero(), "no_project_at_minimum"),
+        ];
+        s.blockers = blockers.iter().filter(|(on, _)| *on).map(|(_, code)| code.to_string()).collect();
+        if s.blockers.is_empty() {
+            s.tiers = rd_tiers(s.expenditure, c.staff);
+            s.credit = round2(s.tiers.iter().map(|t| t.credit).sum());
+        }
+    }
+    if s.credit > Decimal::ZERO {
+        credits.push(RdBlock { origin_end: inp.end, amount: s.credit });
+        last_claim = Some(RdLastClaim { end: inp.end, qfzp: inp.qualifying_free_zone });
+    }
+    credits.sort_by_key(|b| b.origin_end);
+    let mut room = (out.tax - out.foreign_tax_credit).max(Decimal::ZERO);
+    let mut now = Decimal::ZERO;
+    for b in credits.iter_mut() {
+        let take = b.amount.min(room);
+        (b.amount, room, now) = (b.amount - take, room - take, now + take);
+    }
+    credits.retain(|b| b.amount > Decimal::ZERO);
+    (s.used, s.carried_forward) = (round2(now), total(&credits));
+    out.rd_tax_credit = s.used;
+    out.rd_after = RdCarry { credits, used: used + now, last_claim };
+    out.rd = Some(s);
 }
 
 /// The Foreign Tax Credit (Art. 47(2)-(3)): per source, the foreign tax paid up to the UAE tax due on that income, taken
@@ -925,6 +1184,9 @@ pub struct PeriodInputs {
     /// when the return is saved.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loss_transfers: Vec<LossTransfer>,
+    /// The R&D Tax Credit claimed for the period (CD 215/2025 Art. 9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rd: Option<RdClaim>,
 }
 
 pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "disclaimer"];
@@ -1341,6 +1603,10 @@ pub fn period_input(
         pre_grouping: Decimal::ZERO,
         exempt_from: exemption.and_then(|x| x.effective_from.as_deref()).and_then(crate::validate::parse_date),
         exemption_pending: exemption.is_some_and(|x| x.effective_from.is_none()),
+        // The caller keeps only the company's pre-approved projects and brings the credits in.
+        rd: period.rd.clone(),
+        rd_carried: RdCarry::default(),
+        rd_continuity: period.loss_continuity.unwrap_or(true),
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
     (input, shown)
@@ -1395,6 +1661,9 @@ mod tests {
             pre_grouping: Decimal::ZERO,
             exempt_from: None,
             exemption_pending: false,
+            rd: None,
+            rd_carried: RdCarry::default(),
+            rd_continuity: true,
         }
     }
 
@@ -1815,5 +2084,216 @@ mod tests {
             (r.participation_exempt, r.unrealised_excluded, r.tp_adjustment),
             (d("100000.00"), d("-3000.00"), d("15000.00"))
         );
+    }
+
+    fn rd_project(staff: &str, consumables: &str) -> RdSpend {
+        RdSpend { project_id: Uuid::nil(), staff_costs: d(staff), consumables: d(consumables), ..Default::default() }
+    }
+
+    fn rd_claim(staff: &str, projects: Vec<RdSpend>) -> Option<RdClaim> {
+        Some(RdClaim { staff: d(staff), projects, qfzp_taxed: false })
+    }
+
+    /// MD 24/2026 Art. 2(1), (7): 15% on the first AED 1m (2 R&D Staff), 35% on the next 1m (6), 50% up to 5m (14);
+    /// fewer staff take a slice at the highest rate they reach, fewer than 2 earn nothing, nothing above 5m (AED 2m at
+    /// most).
+    #[test]
+    fn rd_tiers_at_their_boundaries() {
+        let credit = |qre: &str, staff: &str| rd_tiers(d(qre), d(staff)).iter().map(|t| t.credit).sum::<Decimal>();
+        assert_eq!(credit("1000000", "2"), d("150000.00"));
+        // One fils above the first slice: 0.35 x 0.10 = 0.035, to the fils away from zero.
+        assert_eq!(
+            rd_tiers(d("1000000.10"), d("6")),
+            [
+                RdTier { portion: d("1000000.00"), rate: d("0.15"), credit: d("150000.00") },
+                RdTier { portion: d("0.10"), rate: d("0.35"), credit: d("0.04") }
+            ]
+        );
+        assert_eq!(credit("5000000", "14"), d("2000000.00"));
+        assert_eq!(credit("9000000", "14"), d("2000000.00"), "nothing above AED 5m");
+        assert!(rd_tiers(d("3000000"), d("1.99")).is_empty());
+        assert_eq!(credit("3000000", "2"), d("450000.00"));
+        assert_eq!(credit("3000000", "5.99"), d("450000.00"));
+        assert_eq!(credit("3000000", "6"), d("850000.00"));
+        assert_eq!(credit("3000000", "13.99"), d("850000.00"));
+        assert_eq!(credit("3000000", "14"), d("1000000.00"));
+    }
+
+    /// An approved project with AED 600,000 of qualifying spend: 15% = 90,000 off the tax left after the foreign tax
+    /// credit (Art. 44); staff costs count at 130% (MD 24/2026 Art. 8(3)).
+    #[test]
+    fn rd_credit_after_the_foreign_tax_credit() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "2000000", "5000000");
+        i.foreign_tax = vec![ForeignSource {
+            country: "GB".into(),
+            income: Some(d("200000")),
+            tax_paid: d("10000"),
+            evidence: None,
+        }];
+        i.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let r = compute(&i);
+        assert_eq!(
+            (r.tax, r.foreign_tax_credit, r.rd_tax_credit, r.payable),
+            (d("146250.00"), d("10000.00"), d("90000.00"), d("46250.00"))
+        );
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!((rd.expenditure, rd.credit, rd.carried_forward), (d("600000.00"), d("90000.00"), d("0.00")));
+        assert_eq!(r.rd_after.last_claim, Some(RdLastClaim { end: e, qfzp: false }));
+        assert_eq!(r.rd_after.used, d("90000.00"));
+        // 400,000 of staff costs: 520,000 with the uplift, plus 100,000 of consumables.
+        i.rd = rd_claim("2", vec![rd_project("400000", "100000")]);
+        let r = compute(&i);
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!(
+            (rd.lines[0].spend_total, rd.lines[0].uplift, rd.expenditure),
+            (d("500000.00"), d("120000.00"), d("620000.00"))
+        );
+        assert_eq!(r.rd_tax_credit, d("93000.00"));
+        // Nothing to report: no schedule, as before.
+        i.rd = None;
+        let r = compute(&i);
+        assert!(r.rd.is_none() && r.rd_after.is_empty() && r.rd_tax_credit.is_zero());
+    }
+
+    /// AED 500,000 per project and period, without the uplift (CD 215/2025 Art. 5(3)(b)).
+    #[test]
+    fn rd_project_below_the_minimum_earns_nothing() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "2000000", "5000000");
+        i.rd = rd_claim("2", vec![rd_project("0", "499999.99")]);
+        let r = compute(&i);
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!(
+            (rd.credit, r.rd_tax_credit, rd.blockers.clone()),
+            (d("0.00"), Decimal::ZERO, vec!["no_project_at_minimum".to_string()])
+        );
+        assert_eq!(r.payable, d("146250.00"));
+        // The uplift does not lift a project over the minimum.
+        i.rd = rd_claim("2", vec![rd_project("400000", "99999.99")]);
+        assert!(compute(&i).rd_tax_credit.is_zero());
+        i.rd = rd_claim("2", vec![rd_project("0", "500000")]);
+        assert_eq!(compute(&i).rd_tax_credit, d("75000.00"));
+        // A project below the minimum adds nothing to one above it.
+        i.rd = rd_claim("2", vec![rd_project("0", "500000"), rd_project("0", "499999.99")]);
+        assert_eq!(compute(&i).rd.unwrap().expenditure, d("500000.00"));
+    }
+
+    /// No credit with Small Business Relief (CD 215/2025 Art. 4(2)), for a natural person (Art. 1), in a period
+    /// starting before 2026 (Art. 13), for a Qualifying Free Zone Person whose R&D income is not taxed at 9% (Art. 3(2)),
+    /// or with fewer than 2 R&D Staff (MD 24/2026 Art. 2(1)).
+    #[test]
+    fn rd_blocked_with_relief_and_before_2026() {
+        let blockers = |i: &Input| compute(i).rd.unwrap().blockers;
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "900000", "2000000");
+        i.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let r = compute(&i);
+        assert_eq!(
+            (r.rd_tax_credit, r.payable, r.rd_after.credits[0].amount),
+            (d("47250.00"), d("0.00"), d("42750.00"))
+        );
+        i.sbr_elected = true;
+        let r = compute(&i);
+        assert_eq!(
+            (r.sbr_applied, r.rd_tax_credit, r.rd.unwrap().blockers),
+            (true, Decimal::ZERO, vec!["small_business_relief".to_string()])
+        );
+        let mut np = input(s, e, "2000000", "5000000");
+        (np.entity, np.turnover, np.rd) =
+            (Entity::NaturalPerson, Some(d("5000000")), rd_claim("2", vec![rd_project("0", "600000")]));
+        assert_eq!(blockers(&np), ["natural_person"]);
+        // A period starting the day before 2026, and one starting on 1 January 2026.
+        let mut early = input(date(2025, Month::December, 31), date(2026, Month::December, 30), "2000000", "5000000");
+        early.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        assert_eq!(blockers(&early), ["period_before_2026"]);
+        early.start = date(2026, Month::January, 1);
+        assert!(blockers(&early).is_empty());
+        let mut fz = input(s, e, "2000000", "5000000");
+        (fz.qualifying_free_zone, fz.rd) = (true, rd_claim("2", vec![rd_project("0", "600000")]));
+        assert_eq!(blockers(&fz), ["qualifying_free_zone_person"]);
+        fz.rd.as_mut().unwrap().qfzp_taxed = true;
+        assert_eq!(compute(&fz).rd_tax_credit, d("90000.00"));
+        fz.rd.as_mut().unwrap().staff = d("1.99");
+        assert_eq!(blockers(&fz), ["staff_below_minimum"]);
+    }
+
+    /// Unused credit is carried and used the next year, the oldest first, before the year's own (CD 215/2025 Art. 6).
+    #[test]
+    fn rd_unused_credit_used_next_year_oldest_first() {
+        let (s26, e26) = year(2026);
+        let mut a = input(s26, e26, "500000", "5000000");
+        a.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let r26 = compute(&a);
+        // Tax 11,250 takes that much of the 90,000; 78,750 is carried.
+        assert_eq!((r26.rd_tax_credit, r26.payable), (d("11250.00"), d("0.00")));
+        assert_eq!(r26.rd_after.credits, [RdBlock { origin_end: e26, amount: d("78750.00") }]);
+        let (s27, e27) = year(2027);
+        let mut b = input(s27, e27, "1375000", "5000000");
+        b.rd = rd_claim("2", vec![rd_project("0", "500000")]);
+        b.rd_carried = r26.rd_after.clone();
+        let r27 = compute(&b);
+        // Tax 90,000: the 78,750 of 2026, then 11,250 of 2027's 75,000.
+        assert_eq!((r27.rd_tax_credit, r27.payable), (d("90000.00"), d("0.00")));
+        assert_eq!(r27.rd_after.credits, [RdBlock { origin_end: e27, amount: d("63750.00") }]);
+        assert_eq!((r27.rd_after.used, r27.rd.unwrap().brought_forward), (d("101250.00"), d("78750.00")));
+        // No claim in 2028: the carried credit alone, and it does not lapse.
+        let (s28, e28) = year(2028);
+        let mut c = input(s28, e28, "400000", "5000000");
+        c.rd_carried = r27.rd_after.clone();
+        let r28 = compute(&c);
+        assert_eq!((r28.rd_tax_credit, r28.rd_after.credits[0].amount), (d("2250.00"), d("61500.00")));
+        assert_eq!(r28.rd_after.last_claim, Some(RdLastClaim { end: e27, qfzp: false }), "the last claim stays 2027's");
+        // Ownership changed and the business did not carry on: the credits carried in are lost (MD 24/2026 Art. 5(1)).
+        c.rd_continuity = false;
+        let r = compute(&c);
+        assert_eq!((r.rd_tax_credit, r.rd.as_ref().unwrap().forfeited), (Decimal::ZERO, d("63750.00")));
+        assert!(r.rd_after.credits.is_empty() && r.warnings.contains(&"rd_forfeited_continuity".to_string()));
+    }
+
+    /// MD 24/2026 Art. 16(2): within five years of the end of the last claim's period, Small Business Relief, becoming a
+    /// Qualifying Free Zone Person or ceasing to be a Taxable Person repays the credits used and loses the rest.
+    #[test]
+    fn rd_clawback_within_five_years() {
+        assert_eq!(rd_clawback_until(date(2026, Month::December, 31)), date(2031, Month::December, 31));
+        assert_eq!(rd_clawback_until(date(2028, Month::February, 29)), date(2033, Month::February, 28));
+        let carried = RdCarry {
+            credits: vec![RdBlock { origin_end: date(2026, Month::December, 31), amount: d("10000") }],
+            used: d("50000"),
+            last_claim: Some(RdLastClaim { end: date(2026, Month::December, 31), qfzp: false }),
+        };
+        let with = |y: i32, profit: &str, revenue: &str| {
+            let (s, e) = year(y);
+            let mut i = input(s, e, profit, revenue);
+            i.rd_carried = carried.clone();
+            i
+        };
+        let mut fz = with(2031, "2000000", "5000000");
+        fz.qualifying_free_zone = true;
+        let r = compute(&fz);
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!((rd.clawback, rd.forfeited, r.rd_tax_credit), (d("50000.00"), d("10000.00"), Decimal::ZERO));
+        assert!(r.rd_after.is_empty() && r.warnings.contains(&"rd_clawback".to_string()));
+        // From 2032 the window has closed: the credit carried is used as any other.
+        let mut later = with(2032, "2000000", "5000000");
+        later.qualifying_free_zone = true;
+        let r = compute(&later);
+        assert_eq!((r.rd.as_ref().unwrap().clawback, r.rd_tax_credit), (d("0.00"), d("10000.00")));
+        // A claim made as a Qualifying Free Zone Person stays when it still is one.
+        let mut still = with(2027, "2000000", "5000000");
+        (still.qualifying_free_zone, still.rd_carried.last_claim.as_mut().unwrap().qfzp) = (true, true);
+        assert!(compute(&still).rd.unwrap().clawback.is_zero());
+        // Small Business Relief in 2027.
+        let mut sbr = with(2027, "600000", "2000000");
+        sbr.sbr_elected = true;
+        assert_eq!(compute(&sbr).rd.unwrap().clawback, d("50000.00"));
+        // An Exempt Person from 2027.
+        let mut exempt = with(2027, "2000000", "5000000");
+        exempt.exempt_from = Some(date(2027, Month::January, 1));
+        exempt.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let r = compute(&exempt);
+        assert_eq!((r.taxable_person, r.rd_after.is_empty()), (false, true));
+        let rd = r.rd.unwrap();
+        assert_eq!((rd.clawback, rd.credit, rd.blockers), (d("50000.00"), d("0.00"), vec!["not_taxable".to_string()]));
     }
 }
