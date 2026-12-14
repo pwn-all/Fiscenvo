@@ -1,0 +1,899 @@
+//! E-invoice transmission (docs/E-INVOICING.md "Transmission"): issued documents handed to the e-invoicing provider
+//! on request, on issue, in bulk and as retries of the automation run; checks on what the provider has not
+//! finished; the archive of what was handed over; correcting a refused document and re-issuing an accepted one.
+//!
+//! The server holds no company key, so retries and checks run in `automation/run` (`automate`), which finds the
+//! documents due through the plaintext `invoices.einvoice_status` and `einvoice_next_at` (`EInvoiceState::next_at`).
+
+use axum::extract::{Path, State};
+use axum::{Json, Router, routing::get, routing::post};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::company::{AspSettings, CompanyCtx, Role, load_asp, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::invoices::{self, Attempt, EInvoiceState, Line, Stored, Track};
+use crate::registry::Rotated;
+use crate::validate::{Errors, Input};
+use crate::{AppState, asp, pint_ae, rfc3339};
+
+pub const ROTATED: &[Rotated] = &[Rotated {
+    column: "einvoice_archive.data",
+    aad: "einvoice_archive",
+    select: "SELECT id, data FROM einvoice_archive WHERE company_id = $1",
+    update: "UPDATE einvoice_archive SET data = $2 WHERE id = $1",
+}];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/einvoices/submit", post(submit_many))
+        .route("/api/companies/{cid}/invoices/{id}/einvoice", get(record_list))
+        .route("/api/companies/{cid}/invoices/{id}/einvoice/correct", post(correct))
+        .route("/api/companies/{cid}/invoices/{id}/reissue", post(reissue))
+}
+
+/// Attempts kept on a document (the oldest go first).
+const ATTEMPTS: usize = 20;
+/// Documents one automation run hands over or checks.
+const PER_RUN: i64 = 20;
+
+// ---------------------------------------------------------------------------
+// The archive: what was handed over, byte for byte, and what the provider answered
+// ---------------------------------------------------------------------------
+
+/// A row of `einvoice_archive`, sealed: the XML handed over (`sent`), an answer of the provider (`status`) or
+/// the Tax Data Document it reported (`tdd`), for the document with this UUID (BTAE-07; a corrected document
+/// gets a new one).
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Entry {
+    uuid: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    /// The specification it follows (its CustomizationID) and the version of the app that wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<EInvoiceState>,
+}
+
+impl Entry {
+    fn document(uuid: Option<Uuid>, xml: &str) -> Self {
+        let spec = xml.split_once("<cbc:CustomizationID>").and_then(|(_, r)| r.split_once('<')).map(|(v, _)| v.into());
+        Self {
+            uuid,
+            sha256: Some(crate::crypto::hex(&crate::crypto::sha256(xml.as_bytes()))),
+            xml: Some(xml.into()),
+            spec,
+            generator: Some(concat!("Fiscenvo ", env!("CARGO_PKG_VERSION")).into()),
+            state: None,
+        }
+    }
+}
+
+async fn archive(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, kind: &str, entry: &Entry) -> AppResult<()> {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO einvoice_archive (id, company_id, invoice_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(invoice)
+        .bind(kind)
+        .bind(seal_doc(&ctx.dek, "einvoice_archive", id, entry))
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+/// A document's archive rows, oldest first (`kind`: only those).
+async fn entries(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    invoice: Uuid,
+    kind: Option<&str>,
+) -> AppResult<Vec<(Uuid, String, OffsetDateTime, Entry)>> {
+    let rows = sqlx::query(
+        "SELECT id, kind, created_at, data FROM einvoice_archive WHERE company_id = $1 AND invoice_id = $2 \
+         AND ($3::text IS NULL OR kind = $3) ORDER BY created_at, id",
+    )
+    .bind(ctx.id)
+    .bind(invoice)
+    .bind(kind)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let entry = open_doc(&ctx.dek, "einvoice_archive", id, &r.get::<Vec<u8>, _>("data"))?;
+            Ok((id, r.get("kind"), r.get("created_at"), entry))
+        })
+        .collect()
+}
+
+/// The XML handed to the provider in the live environment for the document's current UUID, if it was.
+async fn stored_xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Option<String>> {
+    let Some(uuid) = s.doc.uuid else { return Ok(None) };
+    let sent = entries(st, ctx, s.id, Some("sent")).await?;
+    Ok(sent.into_iter().rev().find(|(.., e)| e.uuid == Some(uuid)).and_then(|(.., e)| e.xml))
+}
+
+/// The e-invoice XML of an issued document, for download, email and every hand-over: the exact copy handed to the
+/// provider in the live environment, so a later change of the generator never changes what was sent (MD 243/2025
+/// Art. 11 as replaced by MD 197/2026: retained and producible; MoF E-invoicing Guidelines §5.4: integrity), else
+/// generated now. Documents handed over before the archive existed have no copy and are generated.
+pub async fn xml(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<String> {
+    match stored_xml(st, ctx, s).await? {
+        Some(x) => Ok(x),
+        None => pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc),
+    }
+}
+
+/// The archive of a document, newest last, without the XML itself (GET …/xml serves the copy that was sent).
+async fn record_list(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let s = invoices::load_any(&st, &ctx, id, false).await?;
+    let rows = entries(&st, &ctx, s.id, None).await?;
+    Ok(Json(json!(
+        rows.iter()
+            .map(|(id, kind, at, e)| {
+                let mut row = json!({ "id": id, "kind": kind, "created_at": rfc3339(*at), "uuid": e.uuid,
+                    "sha256": e.sha256, "spec": e.spec, "generator": e.generator, "bytes": e.xml.as_ref().map(String::len) });
+                if let Some(s) = &e.state {
+                    row["status"] = json!(s.status);
+                    row["asp_ref"] = json!(s.asp_ref);
+                    row["message"] = json!(s.message);
+                    row["exchange"] = json!(s.exchange);
+                    row["reporting"] = json!(s.reporting);
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Handing over and checking
+// ---------------------------------------------------------------------------
+
+/// Whether the document is an e-invoice the provider may take.
+fn sendable(s: &Stored) -> AppResult<()> {
+    if !s.issued() {
+        return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
+    }
+    if s.imported.is_some() {
+        return Err(AppError::conflict("imported", "Documents brought over from another app are not e-invoiced here"));
+    }
+    if s.doc.b2c {
+        return Err(invoices::not_einvoice());
+    }
+    Ok(())
+}
+
+/// A predefined buyer endpoint (9900000097-99: deemed supplies, exports, reporting only): there is no buyer to
+/// deliver to, only the FTA to report to (PINT AE; A-Cube: "accepted" then means processed).
+fn reporting_only(s: &Stored) -> bool {
+    let buyer = s.doc.customer.as_ref().map(|c| &c.data);
+    s.kind != "self_billed"
+        && buyer.and_then(|b| pint_ae::buyer_endpoint(&s.doc, b)).is_some_and(|e| e.starts_with("99000000"))
+}
+
+/// The answer was given by the provider and environment the company uses now (a document sent through another
+/// one cannot be checked here). A state recorded before they were kept went to the simulator when its reference
+/// says so, else to a provider of the company's: checked with the one set up now, as before.
+fn same_service(e: &EInvoiceState, settings: &AspSettings) -> bool {
+    match &e.environment {
+        Some(env) => e.provider.as_deref().is_none_or(|p| p == settings.provider) && env == asp::environment(settings),
+        None => (e.env() == "sandbox") == (settings.provider == "sandbox"),
+    }
+}
+
+fn now() -> String {
+    rfc3339(OffsetDateTime::now_utc())
+}
+
+/// The provider's answer as the document's new state: what earlier answers of the same provider and environment
+/// established stays (when it was first taken and accepted, a track this answer does not mention), and a
+/// hand-over (`submitted`) joins the attempts.
+fn merge(
+    before: &EInvoiceState,
+    mut a: EInvoiceState,
+    settings: &AspSettings,
+    submitted: bool,
+    reporting_only: bool,
+) -> EInvoiceState {
+    let now = now();
+    let same = same_service(before, settings);
+    a.provider = Some(settings.provider.clone());
+    a.environment = Some(asp::environment(settings).into());
+    a.updated_at = Some(now.clone());
+    if reporting_only && a.status != "rejected" {
+        a.exchange = Some(Track { status: "not_required".into(), ..Default::default() });
+    }
+    let (old_exchange, old_reporting) = if same { (&before.exchange, &before.reporting) } else { (&None, &None) };
+    for (new, old) in [(&mut a.exchange, old_exchange), (&mut a.reporting, old_reporting)] {
+        if let Some(t) = new.as_mut() {
+            let kept = old.as_ref().filter(|o| o.status == t.status);
+            t.at = kept.and_then(|o| o.at.clone()).or(Some(now.clone()));
+            t.reference = t.reference.take().or(kept.and_then(|o| o.reference.clone()));
+        } else {
+            *new = old.clone();
+        }
+    }
+    if same {
+        (a.sent_at, a.accepted_at) = (before.sent_at.clone(), before.accepted_at.clone());
+    }
+    let has_ref = a.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty());
+    if a.sent_at.is_none() && has_ref && a.status != "rejected" {
+        a.sent_at = Some(now.clone());
+    }
+    let delivered = a.exchange.as_ref().is_some_and(|t| ["accepted", "delivered"].contains(&t.status.as_str()));
+    if a.accepted_at.is_none() && (a.status == "accepted" || delivered) {
+        a.accepted_at = Some(now.clone());
+    }
+    a.attempts = before.attempts.clone();
+    if submitted {
+        a.attempts.push(Attempt { at: now, outcome: a.status.clone(), message: a.message.clone() });
+    }
+    let extra = a.attempts.len().saturating_sub(ATTEMPTS);
+    a.attempts.drain(..extra);
+    a
+}
+
+/// A hand-over the provider did not answer (unreachable, an unusable reply): queued for the automation run.
+fn queued(before: &EInvoiceState, settings: &AspSettings, message: &str) -> EInvoiceState {
+    let same = same_service(before, settings);
+    let mut q = EInvoiceState {
+        status: "queued".into(),
+        message: Some(message.into()),
+        updated_at: Some(now()),
+        provider: Some(settings.provider.clone()),
+        environment: Some(asp::environment(settings).into()),
+        sent_at: before.sent_at.clone().filter(|_| same),
+        accepted_at: before.accepted_at.clone().filter(|_| same),
+        attempts: before.attempts.clone(),
+        ..Default::default()
+    };
+    q.attempts.push(Attempt { at: now(), outcome: "error".into(), message: Some(message.into()) });
+    let extra = q.attempts.len().saturating_sub(ATTEMPTS);
+    q.attempts.drain(..extra);
+    q
+}
+
+/// Records the provider's answer about `s`: its new state and, in the live environment, the archive rows (the XML
+/// at its first hand-over the provider took, the answer when it changed something, a Tax Data Document). A refusal
+/// alerts the owners and admins.
+async fn record(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+    answer: EInvoiceState,
+    settings: &AspSettings,
+    xml: Option<&str>,
+    tdd: Option<String>,
+) -> AppResult<()> {
+    let before = s.doc.einvoice.clone();
+    let state = merge(&before, answer, settings, xml.is_some(), reporting_only(s));
+    // What the provider says about the document, without the times.
+    let said = |e: &EInvoiceState| {
+        let track = |t: &Option<Track>| t.as_ref().map(|t| (t.status.clone(), t.reference.clone()));
+        let at = (e.provider.clone(), e.environment.clone());
+        (e.status.clone(), e.asp_ref.clone(), e.message.clone(), track(&e.exchange), track(&e.reporting), at)
+    };
+    // A check that tells nothing new (most of the automation run's) writes no new version and no amendment: only
+    // its next check moves. Another answer recorded meanwhile wins, as `store_einvoice` decides.
+    if xml.is_none() && tdd.is_none() && said(&before) == said(&state) {
+        let current = invoices::load_any(st, ctx, s.id, false).await?;
+        if current.doc.einvoice != before {
+            return Err(AppError::conflict("invoice_changed", "The e-invoice status changed meanwhile; reload it"));
+        }
+        let next = EInvoiceState { updated_at: state.updated_at.clone(), ..before }.next_at();
+        sqlx::query("UPDATE invoices SET einvoice_next_at = $3 WHERE id = $1 AND company_id = $2")
+            .bind(s.id)
+            .bind(ctx.id)
+            .bind(next)
+            .execute(&st.db)
+            .await?;
+        *s = current;
+        return Ok(());
+    }
+    if state.env() == "live" {
+        if let Some(xml) = xml.filter(|_| state.status != "rejected") {
+            if stored_xml(st, ctx, s).await?.is_none() {
+                archive(st, ctx, s.id, "sent", &Entry::document(s.doc.uuid, xml)).await?;
+            }
+        }
+        if said(&before) != said(&state) || before.env() != "live" {
+            let answer = EInvoiceState { attempts: Vec::new(), ..state.clone() };
+            archive(st, ctx, s.id, "status", &Entry { uuid: s.doc.uuid, state: Some(answer), ..Default::default() })
+                .await?;
+        }
+        if let Some(tdd) = tdd {
+            archive(st, ctx, s.id, "tdd", &Entry::document(s.doc.uuid, &tdd)).await?;
+        }
+    }
+    let refused = ["rejected", "failed"].contains(&state.status.as_str()) && state.status != before.status;
+    let live = state.env() == "live";
+    invoices::store_einvoice(st, ctx, s, state).await?;
+    if refused && live {
+        // An email to the owners and admins (alerts.rs), and a bell notice while it stays refused.
+        ctx.audit(&st.db, "einvoice.rejected", json!({ "invoice_id": s.id, "status": s.doc.einvoice.status })).await;
+    }
+    Ok(())
+}
+
+/// Hands an issued document to the provider: on request, on issue, in bulk and from the automation run. A lease
+/// keeps two of them from sending one document at the same moment. A provider that does not answer leaves the
+/// document queued, with the attempt logged, and the error is returned (`424 asp_error`).
+pub async fn send(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+    let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
+        return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
+    };
+    let out = send_held(st, ctx, id, settings).await;
+    lease.release().await;
+    out
+}
+
+/// [`send`] under its lease.
+async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load_any(st, ctx, id, true).await?;
+    sendable(&s)?;
+    // A live transmission is final; a sandbox or test one is not a transmission, so the document goes once more
+    // to a live provider, under the same number and UUID.
+    let e = &s.doc.einvoice;
+    if e.handed_over() && e.env() == "live" {
+        return Err(AppError::conflict("conflict", "Already submitted"));
+    }
+    if e.handed_over() && e.env() == asp::environment(settings) {
+        return Err(AppError::conflict(
+            "conflict",
+            "Already validated in this sandbox or test service: it goes again once a live provider is set up",
+        ));
+    }
+    // An earlier hand-over went unanswered: the provider may hold it already (A-Cube looks further for it).
+    let retry = e.attempts.iter().any(|a| a.outcome == "error");
+    let xml = xml(st, ctx, &s).await?;
+    match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
+        Ok(answer) => {
+            record(st, ctx, &mut s, answer, settings, Some(&xml), None).await?;
+            ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
+            Ok(s)
+        }
+        Err(AppError::Api { status, code: "asp_error", message }) => {
+            let state = queued(&s.doc.einvoice, settings, &message);
+            invoices::store_einvoice(st, ctx, &mut s, state).await?;
+            ctx.audit(&st.db, "einvoice.queued", json!({ "invoice_id": id })).await;
+            Err(AppError::Api { status, code: "asp_error", message })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Asks the provider about a document it took (Refresh, and the automation run).
+pub async fn refresh(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+    ctx.require(Role::Accountant)?;
+    let mut s = invoices::load_any(st, ctx, id, true).await?;
+    let e = &s.doc.einvoice;
+    let asp_ref = e.asp_ref.clone().filter(|r| !r.trim().is_empty());
+    let asp_ref = asp_ref.ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
+    if !same_service(e, settings) {
+        return Err(AppError::conflict(
+            "provider_changed",
+            "This document went through another provider or environment than the one set up now",
+        ));
+    }
+    let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
+    let (answer, tdd) = asp::status(st, settings, &asp_ref, !reported).await?;
+    record(st, ctx, &mut s, answer, settings, None, tdd).await?;
+    Ok(s)
+}
+
+/// Documents handed over when issued: e-invoices only, never a consumer's simplified tax invoice or a document
+/// brought over from another app.
+// The transactions MD 197/2026 excludes join this filter with B052 (track i).
+pub fn auto(s: &Stored) -> bool {
+    !s.doc.b2c && s.imported.is_none()
+}
+
+/// After issuing (`invoices::issue_in_series`): handed over at once when the company chose so (Settings →
+/// E-invoicing, "Send e-invoices as soon as they are issued"), best effort: an unanswered hand-over queues the document for the automation
+/// run, and issuing never fails because of the provider.
+pub async fn on_issue(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) {
+    if !auto(s) {
+        return;
+    }
+    let settings = match load_asp(st, ctx).await {
+        Ok(a) if a.auto_submit && a.provider != "none" => a,
+        _ => return,
+    };
+    match send(st, ctx, s.id, &settings).await {
+        Ok(sent) => *s = sent,
+        Err(e) => {
+            tracing::info!("e-invoice {} not handed over on issue: {e:?}", s.id);
+            if let Ok(now) = invoices::load_any(st, ctx, s.id, false).await {
+                *s = now;
+            }
+        }
+    }
+}
+
+/// The automation step (`registry::automate`): queued documents are handed over again, oldest first, then
+/// documents the provider has not finished with are checked; at most `PER_RUN` a run. The first provider that does
+/// not answer ends the run's hand-overs (each would wait for the same timeout): the provider's outage is the
+/// documents' wait, and they go out once it answers (MoF E-invoicing Guidelines App. 3 §15.3).
+pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({}));
+    }
+    let due: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT id, einvoice_status FROM invoices WHERE company_id = $1 AND einvoice_next_at <= now() \
+         AND deleted_at IS NULL ORDER BY einvoice_status = 'queued' DESC, created_at LIMIT $2",
+    )
+    .bind(ctx.id)
+    .bind(PER_RUN)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut submitted, mut checked, mut failed) = (0, 0, 0);
+    let settings = if due.is_empty() { None } else { Some(load_asp(st, ctx).await?) };
+    let Some(settings) = settings.filter(|a| a.provider != "none") else {
+        return Ok(json!({ "submitted": 0, "checked": 0, "failed": 0 }));
+    };
+    let mut done = Vec::new();
+    let mut down = false;
+    for (id, status) in due {
+        if status.as_deref() == Some("queued") {
+            if down {
+                continue;
+            }
+            match send(st, ctx, id, &settings).await {
+                Ok(_) => submitted += 1,
+                Err(e) => {
+                    failed += 1;
+                    down = matches!(e, AppError::Api { code: "asp_error", .. });
+                    tracing::info!("queued e-invoice {id} not handed over: {e:?}");
+                }
+            }
+        } else {
+            match refresh(st, ctx, id, &settings).await {
+                Ok(_) => checked += 1,
+                Err(e) => {
+                    failed += 1;
+                    tracing::info!("e-invoice {id} not checked: {e:?}");
+                }
+            }
+        }
+        done.push(id);
+    }
+    // Whatever kept a document from moving on (another provider set up now, a busy lease, a refusal before the
+    // provider was asked), it waits an hour rather than take every run's turn.
+    sqlx::query(
+        "UPDATE invoices SET einvoice_next_at = now() + interval '1 hour' \
+         WHERE company_id = $1 AND id = ANY($2) AND einvoice_next_at <= now()",
+    )
+    .bind(ctx.id)
+    .bind(&done)
+    .execute(&st.db)
+    .await?;
+    Ok(json!({ "submitted": submitted, "checked": checked, "failed": failed }))
+}
+
+/// The bell's e-invoice notices (`/notifications`): documents the provider refused, and those queued while it
+/// did not answer.
+pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let (refused, queued): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE einvoice_status IN ('rejected', 'failed')), \
+                count(*) FILTER (WHERE einvoice_status = 'queued') \
+         FROM invoices WHERE company_id = $1 AND status = 'issued' AND deleted_at IS NULL",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    Ok(json!({ "refused": refused, "queued": queued }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ManyIn {
+    ids: Vec<Uuid>,
+}
+
+/// Several documents at once (the invoice list's "Submit e-invoices"), each as `send` does, with its outcome. The
+/// first provider that does not answer skips the rest (`skipped`): they are sent again later.
+async fn submit_many(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<ManyIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<Uuid> = req.ids.into_iter().filter(|i| seen.insert(*i)).collect();
+    let mut e = Errors::default();
+    match ids.len() {
+        0 => e.add("ids", "required"),
+        101.. => e.add("ids", "too_long"),
+        _ => {}
+    }
+    e.finish()?;
+    let settings = load_asp(&st, &ctx).await?;
+    if settings.provider == "none" {
+        return Err(AppError::conflict("conflict", "No e-invoicing provider is configured (Settings → E-invoicing)"));
+    }
+    let mut results = Vec::new();
+    let mut down: Option<String> = None;
+    for id in ids {
+        if let Some(why) = &down {
+            results.push(json!({ "id": id, "error": "skipped", "message": why }));
+            continue;
+        }
+        match send(&st, &ctx, id, &settings).await {
+            Ok(s) => results.push(json!({ "id": id, "status": s.doc.einvoice.status })),
+            Err(AppError::Api { code, message, .. }) => {
+                if code == "asp_error" {
+                    down = Some(message.clone());
+                }
+                results.push(json!({ "id": id, "error": code, "message": message }));
+            }
+            Err(AppError::Validation(fields)) => {
+                let fields: serde_json::Map<String, Value> = fields.into_iter().map(|(k, v)| (k, json!(v))).collect();
+                results.push(json!({ "id": id, "error": "validation_failed", "fields": fields }));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
+// ---------------------------------------------------------------------------
+// Corrections
+// ---------------------------------------------------------------------------
+
+/// A refused document that neither the buyer nor the FTA has: the provider rejected it, or its transmission failed
+/// before the buyer's side accepted it or the FTA took its tax data. It may be corrected under its number; anything
+/// the buyer or the FTA has is corrected by a credit note.
+fn correctable(e: &EInvoiceState) -> bool {
+    let has = |t: &Option<Track>, states: &[&str]| t.as_ref().is_some_and(|t| states.contains(&t.status.as_str()));
+    let refused = e.status == "rejected" || e.status == "failed";
+    refused
+        && e.accepted_at.is_none()
+        && !has(&e.exchange, &["delivered", "accepted"])
+        && !has(&e.reporting, &["reported"])
+}
+
+/// What a correction may change: the e-invoice data that is not an amount, a rate or a date (docs/E-INVOICING.md
+/// "Correcting a refused e-invoice").
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CorrectIn {
+    /// The document's lines as they are, with only their name, item type, HS code and GTIN changed.
+    lines: Option<Vec<Line>>,
+    purchase_order: Option<String>,
+    buyer_reference: Option<String>,
+    payment_means: Option<String>,
+}
+
+/// The first field of `given` that differs from `issued` beyond the ones a correction may change.
+fn locked_field(issued: &Line, given: &Line) -> Option<String> {
+    let mut g = given.clone();
+    (g.name, g.item_type, g.hs_code, g.gtin) =
+        (issued.name.clone(), issued.item_type.clone(), issued.hs_code.clone(), issued.gtin.clone());
+    let (a, b) = (json!(issued), json!(g));
+    let (a, b) = (a.as_object()?, b.as_object()?);
+    a.keys().chain(b.keys()).find(|k| a.get(*k) != b.get(*k)).cloned()
+}
+
+/// Correct and resubmit (MD 243/2025 Art. 6(2)(d) covers errors the buyer received; this is for those it did
+/// not): a refused e-invoice takes the seller's, the buyer's and the principal's details again from their records,
+/// with the e-invoice fields given here, under the same number, date and amounts and a new UUID (BTAE-07), and is
+/// handed over again. The previous version stays in the amendment history and its XML in the archive.
+async fn correct(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CorrectIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
+        return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
+    };
+    let out = correct_held(&st, &ctx, id, req).await;
+    lease.release().await;
+    Ok(Json(out?.to_json(None)))
+}
+
+async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn) -> AppResult<Stored> {
+    let mut s = invoices::load_any(st, ctx, id, true).await?;
+    sendable(&s)?;
+    if !correctable(&s.doc.einvoice) {
+        return Err(AppError::conflict(
+            "not_correctable",
+            "Only an e-invoice the provider refused before the buyer had it is corrected; otherwise issue a credit note",
+        ));
+    }
+    let before = s.doc.totals();
+    let input = &mut s.doc.input;
+    if let Some(lines) = req.lines {
+        if lines.len() != input.lines.len() {
+            return Err(AppError::field("lines", "as_issued"));
+        }
+        for (i, (issued, given)) in input.lines.iter_mut().zip(lines).enumerate() {
+            if let Some(field) = locked_field(issued, &given) {
+                return Err(AppError::field(format!("lines.{i}.{field}"), "as_issued"));
+            }
+            issued.name = given.name;
+            issued.item_type = given.item_type.to_ascii_uppercase();
+            issued.hs_code = given.hs_code.map(|h| h.replace(['.', ' '], ""));
+            issued.gtin = given.gtin;
+        }
+    }
+    for (field, value) in
+        [(&mut input.purchase_order, req.purchase_order), (&mut input.buyer_reference, req.buyer_reference)]
+    {
+        if value.is_some() {
+            *field = value;
+        }
+    }
+    if let Some(means) = req.payment_means {
+        input.payment_means = means;
+    }
+    invoices::validate(input)?;
+    let customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
+        .await
+        .map_err(|_| AppError::field("customer_id", "invalid"))?;
+    s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
+    s.doc.seller = Some(Box::new(ctx.profile(&st.db).await?));
+    s.doc.customer = Some(customer);
+    pint_ae::check(&s.doc)?;
+    if json!(s.doc.totals()) != json!(before) {
+        return Err(AppError::internal(format!("correcting {id} changed its totals")));
+    }
+    s.doc.uuid = Some(Uuid::new_v4());
+    let attempts = std::mem::take(&mut s.doc.einvoice.attempts);
+    s.doc.einvoice = EInvoiceState { attempts, updated_at: Some(now()), ..Default::default() };
+    invoices::save(st, ctx, &mut s).await?;
+    ctx.audit(&st.db, "einvoice.corrected", json!({ "invoice_id": id })).await;
+    let settings = load_asp(st, ctx).await?;
+    if settings.provider == "none" {
+        return Ok(s);
+    }
+    match send_held(st, ctx, id, &settings).await {
+        Ok(sent) => Ok(sent),
+        // Queued, or refused again: the corrected document says which.
+        Err(AppError::Api { code: "asp_error", .. }) => invoices::load_any(st, ctx, id, false).await,
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReissueIn {
+    /// Art. 61(1) of the VAT law; default A: the supply as invoiced is cancelled and invoiced anew, so goods return
+    /// to stock with the credit note and leave again with the new invoice.
+    reason_code: Option<String>,
+    reason: Option<String>,
+}
+
+/// Credit and re-issue, for an invoice the buyer has (an accepted e-invoice cannot be corrected under its number):
+/// a credit note for all of it, issued at once, which settles what is still owed on it, and a draft copy dated today
+/// for the corrected invoice, linked both ways.
+async fn reissue(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<ReissueIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    // Under the document's lease (as `send` and `correct`): two at once would credit the invoice twice.
+    let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
+        return Err(AppError::conflict("einvoice_busy", "This document is being sent or re-issued right now"));
+    };
+    let out = reissue_held(&st, &ctx, id, req).await;
+    lease.release().await;
+    Ok(Json(out?))
+}
+
+async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn) -> AppResult<Value> {
+    let orig = invoices::load(st, ctx, id).await?;
+    if !orig.issued() || orig.kind != "invoice" || orig.doc.reissued_as.is_some() {
+        return Err(AppError::conflict(
+            "conflict",
+            "Only an issued invoice not re-issued yet can be credited and re-issued",
+        ));
+    }
+    // The copy first: were it refused after the credit note, a retry would credit the invoice a second time.
+    let mut input = orig.doc.input.clone();
+    (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
+    let (mut copy, customer) = invoices::insert_draft(st, ctx, input).await?;
+    copy.doc.replaces = Some(id);
+    invoices::save(st, ctx, &mut copy).await?;
+    let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());
+    let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason).await {
+        Ok((draft, _)) => {
+            let issued = invoices::issue_one(st, ctx, draft.id).await;
+            if issued.is_err() {
+                let _ = crate::trash::move_to_trash(st, ctx, "invoice", draft.id).await;
+            }
+            issued
+        }
+        Err(e) => Err(e),
+    };
+    let credit_note = match issued {
+        Ok(c) => c,
+        Err(e) => {
+            // Nothing is half done: the drafts go to the trash, and the reason the credit note was not issued back.
+            let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+            return Err(e);
+        }
+    };
+    // The invoice was written meanwhile (the credit note settled it): each try reloads it.
+    for _ in 0..3 {
+        let mut o = invoices::load(st, ctx, id).await?;
+        o.doc.reissued_as = Some(copy.id);
+        match invoices::save(st, ctx, &mut o).await {
+            Err(AppError::Api { code: "invoice_changed", .. }) => continue,
+            done => {
+                done?;
+                break;
+            }
+        }
+    }
+    ctx.audit(
+        &st.db,
+        "invoice.reissued",
+        json!({ "invoice_id": id, "credit_note_id": credit_note.id, "draft_id": copy.id }),
+    )
+    .await;
+    Ok(json!({ "credit_note": credit_note.to_json(None), "draft": copy.to_json(Some(&customer)) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(provider: &str, url: Option<&str>) -> AspSettings {
+        AspSettings { provider: provider.into(), endpoint_url: url.map(str::to_string), ..Default::default() }
+    }
+
+    fn answer(status: &str, asp_ref: Option<&str>) -> EInvoiceState {
+        EInvoiceState { status: status.into(), asp_ref: asp_ref.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn sandbox_and_test_answers_are_not_sent() {
+        let live = settings("flick", Some("https://ae.flick.example"));
+        let sandbox = merge(
+            &EInvoiceState::default(),
+            answer("accepted", Some("SANDBOX-1")),
+            &settings("sandbox", None),
+            true,
+            false,
+        );
+        assert_eq!((sandbox.env(), sandbox.handed_over(), sandbox.sent()), ("sandbox", true, false));
+        let test = settings("acube", Some(asp::ACUBE_SANDBOX));
+        let tested = merge(&EInvoiceState::default(), answer("accepted", Some("ac-1")), &test, true, false);
+        assert_eq!((tested.env(), tested.sent()), ("test", false));
+        let sent = merge(&sandbox, answer("submitted", Some("F-1")), &live, true, false);
+        assert_eq!((sent.env(), sent.sent(), sent.attempts.len()), ("live", true, 2));
+        // States written before the environment was kept: the simulator's reference says sandbox.
+        let old = EInvoiceState { status: "accepted".into(), asp_ref: Some("SANDBOX-x".into()), ..Default::default() };
+        assert_eq!((old.env(), old.sent()), ("sandbox", false));
+        let old = EInvoiceState { status: "submitted".into(), asp_ref: Some("ASP-1".into()), ..Default::default() };
+        assert!(old.sent());
+        // Such a state is checked with the provider set up now (A-Cube's test host too), never with the simulator.
+        assert!(
+            same_service(&old, &test) && same_service(&old, &live) && !same_service(&old, &settings("sandbox", None))
+        );
+        let simulated = EInvoiceState { asp_ref: Some("SANDBOX-x".into()), ..old.clone() };
+        assert!(same_service(&simulated, &settings("sandbox", None)) && !same_service(&simulated, &test));
+        assert!(!same_service(&sent, &test) && same_service(&tested, &test), "kept: only the same environment");
+    }
+
+    #[test]
+    fn tracks_keep_what_the_provider_said_before() {
+        let live = settings("acube", Some(asp::ACUBE_PRODUCTION));
+        let mut a = answer("submitted", Some("ac-1"));
+        a.exchange = Some(Track { status: "pending".into(), ..Default::default() });
+        let first = merge(&EInvoiceState::default(), a, &live, true, false);
+        assert!(first.sent_at.is_some() && first.accepted_at.is_none());
+        let mut b = answer("accepted", Some("ac-1"));
+        b.exchange = Some(Track { status: "accepted".into(), ..Default::default() });
+        b.reporting = Some(Track { status: "reported".into(), reference: Some("R1".into()), at: None });
+        let second = merge(&first, b, &live, false, false);
+        assert_eq!(second.sent_at, first.sent_at, "taken once");
+        assert!(second.accepted_at.is_some() && second.reporting.as_ref().unwrap().at.is_some());
+        assert_eq!(second.attempts.len(), 1, "a check is not a hand-over");
+        // A later answer silent about reporting keeps it.
+        let third = merge(&second, answer("accepted", Some("ac-1")), &live, false, false);
+        assert_eq!(third.reporting.as_ref().map(|r| r.reference.as_deref()), Some(Some("R1")));
+        assert!(!correctable(&EInvoiceState { status: "failed".into(), ..third }), "the buyer had it");
+        // A predefined endpoint has no buyer to deliver to.
+        let reported_only = merge(&EInvoiceState::default(), answer("submitted", Some("ac-2")), &live, true, true);
+        assert_eq!(reported_only.exchange.unwrap().status, "not_required");
+    }
+
+    #[test]
+    fn queued_documents_wait_longer_after_each_failure() {
+        let live = settings("http", Some("https://asp.example"));
+        let mut q = queued(&EInvoiceState::default(), &live, "down");
+        let pause = |q: &EInvoiceState| {
+            let at =
+                OffsetDateTime::parse(&q.attempts.last().unwrap().at, &time::format_description::well_known::Rfc3339);
+            (q.next_at().unwrap() - at.unwrap()).whole_minutes()
+        };
+        assert_eq!(pause(&q), 5);
+        let mut pauses = Vec::new();
+        for _ in 0..8 {
+            q = queued(&q, &live, "down");
+            pauses.push(pause(&q));
+        }
+        assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 360, 360]);
+        for _ in 0..30 {
+            q = queued(&q, &live, "down");
+        }
+        assert_eq!(q.attempts.len(), ATTEMPTS, "only the latest are kept");
+        // Answered: not queued any more, and checked while the provider has not finished.
+        let sent = merge(&q, answer("submitted", Some("A-1")), &live, true, false);
+        let wait = (sent.next_at().unwrap() - OffsetDateTime::now_utc()).whole_minutes();
+        assert!((9..=10).contains(&wait), "{wait}");
+        assert_eq!(merge(&sent, answer("accepted", Some("A-1")), &live, false, false).next_at(), None);
+        assert_eq!(merge(&q, answer("rejected", None), &live, true, false).next_at(), None);
+        let sandbox = merge(&q, answer("submitted", Some("SANDBOX-1")), &settings("sandbox", None), true, false);
+        assert_eq!(sandbox.next_at(), None, "the simulator is never asked again");
+    }
+
+    #[test]
+    fn checks_space_out_and_stop_after_thirty_days() {
+        let at = |days: i64, hours: i64| {
+            rfc3339(OffsetDateTime::now_utc() - time::Duration::days(days) - time::Duration::hours(hours))
+        };
+        let state = |sent: String| EInvoiceState {
+            status: "submitted".into(),
+            asp_ref: Some("A-1".into()),
+            updated_at: Some(at(0, 0)),
+            sent_at: Some(sent),
+            ..Default::default()
+        };
+        let wait = |s: &EInvoiceState| {
+            let checked =
+                OffsetDateTime::parse(s.updated_at.as_deref().unwrap(), &time::format_description::well_known::Rfc3339);
+            s.next_at().map(|n| (n - checked.unwrap()).whole_minutes())
+        };
+        assert_eq!(wait(&state(at(0, 4))), Some(60), "a quarter of its age");
+        assert_eq!(wait(&state(at(10, 0))), Some(720), "at most 12 hours");
+        assert_eq!(wait(&state(at(30, 1))), None, "given up after 30 days");
+    }
+
+    #[test]
+    fn a_correction_changes_only_the_einvoice_fields() {
+        let issued = Line {
+            description: "Work".into(),
+            item_type: "G".into(),
+            quantity: rust_decimal::Decimal::ONE,
+            unit_price: rust_decimal::Decimal::TEN,
+            tax_category: "S".into(),
+            ..Default::default()
+        };
+        let fixed = Line {
+            hs_code: Some("847130".into()),
+            gtin: Some("12345678".into()),
+            name: Some("PC".into()),
+            ..issued.clone()
+        };
+        assert_eq!(locked_field(&issued, &fixed), None);
+        let pricier = Line { unit_price: rust_decimal::Decimal::ONE_HUNDRED, ..fixed.clone() };
+        assert_eq!(locked_field(&issued, &pricier).as_deref(), Some("unit_price"));
+        let other_rate = Line { tax_category: "Z".into(), ..fixed };
+        assert_eq!(locked_field(&issued, &other_rate).as_deref(), Some("tax_category"));
+        let rejected = EInvoiceState { status: "rejected".into(), ..Default::default() };
+        assert!(correctable(&rejected));
+        assert!(!correctable(&EInvoiceState { accepted_at: Some(now()), ..rejected.clone() }));
+        assert!(!correctable(&EInvoiceState { status: "accepted".into(), ..Default::default() }));
+        let reported = Some(Track { status: "reported".into(), ..Default::default() });
+        assert!(!correctable(&EInvoiceState { reporting: reported, ..rejected.clone() }), "the FTA has it");
+        assert!(!correctable(&EInvoiceState::default()), "not sent: nothing was refused");
+    }
+}

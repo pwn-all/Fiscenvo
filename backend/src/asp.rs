@@ -6,12 +6,14 @@
 //! * `acube`, `flick`: native adapters for two accredited ASPs whose UAE APIs are public and take our
 //!   PINT AE XML as is (docs/E-INVOICING.md "Connecting an ASP").
 //!
-//! The endpoint URL is configured by company admins, so outgoing requests refuse non-public
-//! addresses (SSRF protection), ignore redirects and time out.
+//! An answer carries the document's status and, where the provider tells them apart, its Peppol delivery to the
+//! buyer (corner 4) and its reporting to the FTA (corner 5). The endpoint URL is configured by company admins,
+//! so outgoing requests refuse non-public addresses (SSRF protection), ignore redirects and time out.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -22,8 +24,31 @@ use uuid::Uuid;
 
 use crate::company::AspSettings;
 use crate::error::{AppError, AppResult};
-use crate::invoices::EInvoiceState;
+use crate::invoices::{EInvoiceState, Track};
 use crate::{AppState, rfc3339};
+
+/// Where a provider sends documents: `live` (an ASP's production service), `test` (an ASP's own test service)
+/// or `sandbox` (the built-in simulator, nothing leaves). Only a transmission through an accredited provider
+/// counts (MD 243/2025 Art. 6(5), (7)), so only a live one makes a document sent.
+pub fn environment(s: &AspSettings) -> &'static str {
+    let url = s.endpoint_url.as_deref().unwrap_or_default().trim_end_matches('/');
+    match s.provider.as_str() {
+        "sandbox" => "sandbox",
+        "acube" if url == ACUBE_SANDBOX => "test",
+        "flick" if url == FLICK_SANDBOX => "test",
+        _ => "live",
+    }
+}
+
+/// A track's state when the provider names it: `status` one of `allowed`, anything else unknown (`None`).
+fn track(status: Option<&str>, allowed: &[&str], reference: Option<&str>) -> Option<Track> {
+    let status = status.map(str::trim).filter(|s| allowed.contains(s))?;
+    Some(Track { status: status.into(), reference: reference.map(str::to_string), at: None })
+}
+
+/// Our words for the two tracks (docs/E-INVOICING.md "Delivery and reporting").
+const EXCHANGE: [&str; 5] = ["pending", "delivered", "accepted", "rejected", "not_required"];
+const REPORTING: [&str; 4] = ["pending", "reported", "failed", "not_required"];
 
 pub fn is_public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
@@ -106,21 +131,28 @@ pub fn checked_url(st: &AppState, base: Option<&str>, path: &str) -> AppResult<r
     Ok(url)
 }
 
-/// Maps the bridge protocol response `{ "id", "status", "message" }` to our state. Only a 4xx
-/// (rejected) or a 2xx JSON object with a reference is recorded; anything else (5xx, a redirect, an
-/// HTML error page, no `id`) is an `asp_error` and nothing changes, so a retry is safe.
+/// Reads a bridge protocol response (`bridge_answer`).
 async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
     let code = res.status();
-    let body = crate::json_capped(res, 1024 * 1024).await;
+    bridge_answer(code, &crate::json_capped(res, 1024 * 1024).await, fallback_ref)
+}
+
+/// Maps the bridge protocol response `{ "id", "status", "message" }` (and the optional `exchange_status`,
+/// `reporting_status`, `reporting_reference`) to our state. Only a 4xx (rejected) or a 2xx JSON object with a
+/// reference is recorded; anything else (5xx, a redirect, an HTML error page, no `id`) is an `asp_error` and
+/// the document waits in the queue, so a retry is safe. A refused key (401, 403), a timeout (408) or a rate
+/// limit (429) says nothing about the document either: refusing it would stop its retries.
+fn bridge_answer(code: StatusCode, body: &Value, fallback_ref: Option<&str>) -> AppResult<EInvoiceState> {
     let message = body["message"].as_str().map(str::to_string);
     let blank = |r: &&str| !r.trim().is_empty();
     let asp_ref = body["id"].as_str().filter(blank).or(fallback_ref.filter(blank)).map(|r| r.trim().to_string());
-    if !code.is_client_error() && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
+    let refused = code.is_client_error() && ![401, 403, 408, 429].contains(&code.as_u16());
+    if !refused && (!code.is_success() || !body.is_object() || asp_ref.is_none()) {
         return Err(asp_error(
             message.unwrap_or_else(|| format!("Provider returned an unusable response (HTTP {code})")),
         ));
     }
-    let status = if code.is_client_error() {
+    let status = if refused {
         "rejected"
     } else {
         match body["status"].as_str() {
@@ -130,18 +162,31 @@ async fn read_state(res: reqwest::Response, fallback_ref: Option<&str>) -> AppRe
             _ => "submitted",
         }
     };
-    Ok(EInvoiceState { status: status.into(), asp_ref, message, updated_at: Some(rfc3339(OffsetDateTime::now_utc())) })
+    let mut out = state(status, asp_ref.as_deref(), String::new());
+    out.message = message;
+    out.exchange = track(body["exchange_status"].as_str(), &EXCHANGE, None);
+    out.reporting = track(body["reporting_status"].as_str(), &REPORTING, nonblank(&body["reporting_reference"]));
+    Ok(out)
 }
 
-pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid) -> AppResult<EInvoiceState> {
+/// Every mapping of a provider's JSON answer to our state, for the fuzzer (fuzz.rs).
+#[cfg(test)]
+pub(crate) fn answers(v: &Value) -> Vec<EInvoiceState> {
+    let bridge = [StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY].map(|c| bridge_answer(c, v, Some("B-1")));
+    bridge.into_iter().chain([acube::parse(v)]).filter_map(Result::ok).chain([flick::parse(v, "01a0")]).collect()
+}
+
+/// Hands the XML to the provider. The answer is the document's state; an error (`424 asp_error`) means the
+/// provider said nothing about it, so the same XML can be sent again (`retry`: an earlier hand-over went
+/// unanswered).
+pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid, retry: bool) -> AppResult<EInvoiceState> {
     match s.provider.as_str() {
-        "sandbox" => Ok(EInvoiceState {
-            status: "accepted".into(),
-            asp_ref: Some(format!("SANDBOX-{uuid}")),
-            message: Some("Sandbox: validated locally, nothing was transmitted".into()),
-            updated_at: Some(rfc3339(OffsetDateTime::now_utc())),
-        }),
-        "acube" => acube::submit(st, s, xml).await,
+        "sandbox" => Ok(state(
+            "accepted",
+            Some(&format!("SANDBOX-{uuid}")),
+            "Sandbox: validated locally, nothing was transmitted".into(),
+        )),
+        "acube" => acube::submit(st, s, xml, retry).await,
         "flick" => flick::submit(st, s, xml).await,
         "http" => {
             let mut req = st
@@ -159,16 +204,20 @@ pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid) -> Ap
     }
 }
 
-pub async fn status(st: &AppState, s: &AspSettings, asp_ref: &str) -> AppResult<EInvoiceState> {
+/// The provider's news about a document it took, and (`tdd`: asked for) the Tax Data Document it reported to
+/// the FTA, where the provider serves one (A-Cube).
+pub async fn status(
+    st: &AppState,
+    s: &AspSettings,
+    asp_ref: &str,
+    tdd: bool,
+) -> AppResult<(EInvoiceState, Option<String>)> {
     match s.provider.as_str() {
-        "sandbox" => Ok(EInvoiceState {
-            status: "accepted".into(),
-            asp_ref: Some(asp_ref.into()),
-            message: Some("Sandbox: validated locally, nothing was transmitted".into()),
-            updated_at: Some(rfc3339(OffsetDateTime::now_utc())),
-        }),
-        "acube" => acube::status(st, s, asp_ref).await,
-        "flick" => flick::status(st, s, asp_ref).await,
+        "sandbox" => {
+            Ok((state("accepted", Some(asp_ref), "Sandbox: validated locally, nothing was transmitted".into()), None))
+        }
+        "acube" => acube::status(st, s, asp_ref, tdd).await,
+        "flick" => Ok((flick::status(st, s, asp_ref).await?, None)),
         "http" => {
             let path =
                 format!("/documents/{}", url::form_urlencoded::byte_serialize(asp_ref.as_bytes()).collect::<String>());
@@ -176,8 +225,8 @@ pub async fn status(st: &AppState, s: &AspSettings, asp_ref: &str) -> AppResult<
             if let Some(key) = &s.api_key {
                 req = req.bearer_auth(key);
             }
-            read_state(req.send().await.map_err(|e| asp_error(format!("Provider unreachable: {e}")))?, Some(asp_ref))
-                .await
+            let res = req.send().await.map_err(|e| asp_error(format!("Provider unreachable: {e}")))?;
+            Ok((read_state(res, Some(asp_ref)).await?, None))
         }
         _ => Err(AppError::conflict("conflict", "No e-invoicing provider is configured")),
     }
@@ -207,6 +256,7 @@ fn state(status: &str, asp_ref: Option<&str>, message: String) -> EInvoiceState 
         asp_ref: asp_ref.map(str::to_string),
         message: Some(message),
         updated_at: Some(rfc3339(OffsetDateTime::now_utc())),
+        ..Default::default()
     }
 }
 
@@ -245,10 +295,32 @@ pub fn acube_login(base: &str) -> &str {
 mod acube {
     use super::*;
 
-    /// A 24-hour JWT for the account's email and password (docs: /documentation/common/authentication).
-    // shortcut: signs in on every call while A-Cube asks for one sign-in a day; cache the token per company
-    // if submissions are ever automated.
+    /// Signed-in sessions by endpoint, account and password (hashed), so a changed secret never reuses one.
+    type Sessions = Mutex<HashMap<[u8; 32], (String, Instant)>>;
+    static SESSIONS: LazyLock<Sessions> = LazyLock::new(Default::default);
+    /// A-Cube's JWT lives 24 hours; it is reused for 23, so it never expires in flight.
+    const SESSION: Duration = Duration::from_secs(23 * 3600);
+    /// Pages of the outgoing list read to find a document an earlier attempt filed: 5,000 documents.
+    const PAGES: u32 = 50;
+
+    fn session_key(s: &AspSettings) -> [u8; 32] {
+        let id = [s.endpoint_url.as_deref(), s.account.as_deref(), s.api_key.as_deref()].map(Option::unwrap_or_default);
+        crate::crypto::sha256(id.join("\n").as_bytes())
+    }
+
+    /// A-Cube ended the session the cached token belonged to: signed in again once (`with_session`).
+    fn expired() -> AppError {
+        AppError::new(StatusCode::FAILED_DEPENDENCY, "asp_session", "A-Cube ended the session; try again")
+    }
+
+    /// A 24-hour JWT for the account's email and password (docs: /documentation/common/authentication),
+    /// signed in for at most once a day: the automation run checks documents often.
     async fn token(st: &AppState, s: &AspSettings) -> AppResult<String> {
+        let key = session_key(s);
+        let cached = SESSIONS.lock().expect("sessions").get(&key).filter(|(_, at)| at.elapsed() < SESSION).cloned();
+        if let Some((t, _)) = cached {
+            return Ok(t);
+        }
         let base = s.endpoint_url.as_deref().unwrap_or_default();
         let env = if base == ACUBE_PRODUCTION { "production" } else { "sandbox" };
         let login = json!({ "email": s.account, "password": s.api_key, "environment": env });
@@ -262,11 +334,31 @@ mod acube {
         let code = res.status();
         let body = crate::json_capped(res, 64 * 1024).await;
         match nonblank(&body["token"]) {
-            Some(t) if code.is_success() => Ok(t.to_string()),
+            Some(t) if code.is_success() => {
+                let mut all = SESSIONS.lock().expect("sessions");
+                all.retain(|_, (_, at)| at.elapsed() < SESSION);
+                all.insert(key, (t.to_string(), Instant::now()));
+                Ok(t.to_string())
+            }
             _ if code == StatusCode::UNAUTHORIZED => {
                 Err(asp_error("A-Cube refused the email or password (Settings → E-invoicing)"))
             }
             _ => Err(asp_error(format!("A-Cube sign-in failed (HTTP {code})"))),
+        }
+    }
+
+    /// Runs `call` with the cached session, and once more with a new one if A-Cube ended it (HTTP 401).
+    async fn with_session<T, F, Fut>(st: &AppState, s: &AspSettings, call: F) -> AppResult<T>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        match call(token(st, s).await?).await {
+            Err(AppError::Api { code: "asp_session", .. }) => {
+                SESSIONS.lock().expect("sessions").remove(&session_key(s));
+                call(token(st, s).await?).await
+            }
+            other => other,
         }
     }
 
@@ -278,6 +370,9 @@ mod acube {
         let code = res.status();
         if code == StatusCode::NOT_FOUND {
             return Ok(None);
+        }
+        if code == StatusCode::UNAUTHORIZED {
+            return Err(expired());
         }
         let body = crate::json_capped(res, 4 * 1024 * 1024).await;
         if !code.is_success() || body.is_null() {
@@ -291,24 +386,50 @@ mod acube {
         v.as_array().or_else(|| v["member"].as_array()).map(Vec::as_slice).unwrap_or_default()
     }
 
-    pub async fn submit(st: &AppState, s: &AspSettings, xml: &str) -> AppResult<EInvoiceState> {
-        let token = token(st, s).await?;
+    pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, retry: bool) -> AppResult<EInvoiceState> {
+        with_session(st, s, |token| submit_as(st, s, xml, retry, token)).await
+    }
+
+    async fn submit_as(
+        st: &AppState,
+        s: &AspSettings,
+        xml: &str,
+        retry: bool,
+        token: String,
+    ) -> AppResult<EInvoiceState> {
         let (path, number_field) = if xml.contains("<CreditNote ") {
             ("/credit-notes", "creditNoteNumber")
         } else {
             ("/invoices", "invoiceNumber")
         };
-        // A-Cube takes no idempotency key: a document an earlier attempt filed (its answer lost) is found among
-        // the issuer's latest outgoing documents, newest first, and is not sent twice.
+        // A-Cube takes no idempotency key: a document an earlier attempt filed (its answer lost) is found in the
+        // issuer's outgoing documents, newest first, page by page until the list ends or a whole page predates
+        // the document, and is not sent twice. A first hand-over reads the latest page only (as older versions,
+        // which logged no unanswered attempt): A-Cube documents no order for the list, and read oldest first
+        // every page would be read on every hand-over.
         let (number, tin) = issuer(xml).ok_or_else(|| asp_error("The XML has no document number or issuer TIN"))?;
         let tin = url::form_urlencoded::byte_serialize(tin.as_bytes()).collect::<String>();
-        let list = format!("{path}?direction=outgoing&itemsPerPage=100&tin={tin}");
-        if let Some(found) = read(st, s, &token, &list)
-            .await?
-            .as_ref()
-            .and_then(|l| items(l).iter().find(|d| d[number_field].as_str() == Some(number)).map(parse))
-        {
-            return found;
+        let issued = text(xml, "<cbc:IssueDate").unwrap_or_default();
+        for page in 1..=if retry { PAGES } else { 1 } {
+            let list = format!("{path}?direction=outgoing&itemsPerPage=100&page={page}&tin={tin}");
+            let Some(found) = read(st, s, &token, &list).await? else { break };
+            let docs = items(&found);
+            // A document the buyer's ASP rejected is final: the number goes again with the corrected document.
+            if let Some(d) = docs.iter().find(|d| d[number_field].as_str() == Some(number) && d["status"] != "rejected")
+            {
+                return parse(d);
+            }
+            let day = |d: &Value| d["invoiceDate"].as_str().and_then(|t| t.get(..10)).unwrap_or_default().to_string();
+            // Only on a page sorted newest first does an older last document mean ours is not further down.
+            let newest_first = docs.first().zip(docs.last()).is_some_and(|(a, b)| day(a) >= day(b));
+            if docs.len() < 100 || (newest_first && docs.iter().all(|d| day(d).as_str() < issued)) {
+                break;
+            }
+            if retry && page == PAGES {
+                return Err(asp_error(
+                    "A-Cube: could not check that this number was not filed already; find it in A-Cube first",
+                ));
+            }
         }
         let res = st
             .asp_http
@@ -321,8 +442,11 @@ mod acube {
             .await
             .map_err(offline)?;
         let code = res.status();
+        if code == StatusCode::UNAUTHORIZED {
+            return Err(expired()); // nothing was filed: sent again with a new session
+        }
         let body = crate::json_capped(res, 1024 * 1024).await;
-        // A-Cube's XML schema and PINT AE Schematron checks refused it: fix and send again.
+        // A-Cube's XML schema and PINT AE Schematron checks refused it: correct it and send again.
         if code == StatusCode::BAD_REQUEST || code == StatusCode::UNPROCESSABLE_ENTITY {
             return Ok(state("rejected", None, format!("A-Cube: {}", problem(&body))));
         }
@@ -332,37 +456,69 @@ mod acube {
         parse(&body)
     }
 
-    pub async fn status(st: &AppState, s: &AspSettings, asp_ref: &str) -> AppResult<EInvoiceState> {
-        let token = token(st, s).await?;
+    /// The document, and its Tax Data Document once A-Cube has reported it (`tdd`), which also marks it
+    /// reported: A-Cube sends no event for tax reporting, which runs apart from the document's status
+    /// (docs: /documentation/gov-ae/documents/lifecycle).
+    pub async fn status(
+        st: &AppState,
+        s: &AspSettings,
+        asp_ref: &str,
+        tdd: bool,
+    ) -> AppResult<(EInvoiceState, Option<String>)> {
+        with_session(st, s, |token| status_as(st, s, asp_ref, tdd, token)).await
+    }
+
+    async fn status_as(
+        st: &AppState,
+        s: &AspSettings,
+        asp_ref: &str,
+        tdd: bool,
+        token: String,
+    ) -> AppResult<(EInvoiceState, Option<String>)> {
         let id = url::form_urlencoded::byte_serialize(asp_ref.trim().as_bytes()).collect::<String>();
         // The reference does not say what it is: an invoice first, then a credit note.
         for path in ["/invoices", "/credit-notes"] {
-            if let Some(d) = read(st, s, &token, &format!("{path}/{id}")).await? {
-                return parse(&d);
+            let Some(d) = read(st, s, &token, &format!("{path}/{id}")).await? else { continue };
+            let mut out = parse(&d)?;
+            if !tdd || out.status == "rejected" {
+                return Ok((out, None));
             }
+            let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id}/tdd"))?;
+            let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
+            let res = res.map_err(offline)?;
+            let code = res.status();
+            let body = crate::body_capped(res, 4 * 1024 * 1024).await.and_then(|b| String::from_utf8(b).ok());
+            let doc = body.filter(|b| code == StatusCode::OK && b.contains('<'));
+            out.reporting =
+                Some(Track { status: if doc.is_some() { "reported" } else { "pending" }.into(), ..Default::default() });
+            return Ok((out, doc));
         }
         Err(asp_error("A-Cube does not know this document"))
     }
 
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
-        let token = token(st, s).await?;
-        match read(st, s, &token, "/legal-entities").await? {
+        let found = with_session(st, s, |token| async move { read(st, s, &token, "/legal-entities").await }).await?;
+        match found {
             Some(l) if !items(&l).is_empty() => Ok(()),
             _ => Err(asp_error("This A-Cube account has no legal entity yet: onboard the company in A-Cube first")),
         }
     }
 
     /// The lifecycle (docs: /documentation/gov-ae/documents/lifecycle): `accepted` and `rejected`, the buyer's
-    /// ASP's answer, are final; A-Cube retries everything else itself, failed hand-overs included.
+    /// ASP's Message Level Status, are final, and `delivered` means the buyer's ASP has it; A-Cube retries
+    /// everything else itself, failed hand-overs included.
     pub(super) fn parse(d: &Value) -> AppResult<EInvoiceState> {
         let id = nonblank(&d["uuid"]).ok_or_else(|| asp_error("A-Cube answered without a document id"))?;
         let status = nonblank(&d["status"]).unwrap_or("unknown");
-        let ours = match status {
-            "accepted" => "accepted",
-            "rejected" => "rejected",
-            _ => "submitted",
+        let (ours, exchange) = match status {
+            "accepted" => ("accepted", "accepted"),
+            "rejected" => ("rejected", "rejected"),
+            "delivered" => ("submitted", "delivered"),
+            _ => ("submitted", "pending"),
         };
-        Ok(state(ours, Some(id), format!("A-Cube: {}", status.replace('_', " "))))
+        let mut out = state(ours, Some(id), format!("A-Cube: {}", status.replace('_', " ")));
+        out.exchange = track(Some(exchange), &EXCHANGE, None);
+        Ok(out)
     }
 
     /// An RFC 7807 problem (`detail`, `title`) or its constraint violations (`violations[].message`).
@@ -375,6 +531,9 @@ mod acube {
         nonblank(&b["detail"]).or(nonblank(&b["title"])).unwrap_or("unexpected answer").to_string()
     }
 }
+
+/// The sandbox Flick documents (docs.flick.network): its documents are test ones.
+pub const FLICK_SANDBOX: &str = "https://sb-ae-api.flick.network";
 
 /// Flick's UAE API: <https://developer.flick.network/api-references/regional/uae/reference>, OpenAPI
 /// <https://developer.flick.network/openapi-files/regional/uae-api-references.yaml>. The base URL is the one
@@ -455,13 +614,15 @@ mod flick {
     }
 
     /// `status` folds the FTA-reporting and Peppol-delivery tracks: `completed` is done; `failed` is final only
-    /// once a track has settled without success, otherwise Flick is still retrying.
+    /// once a track has settled without success, otherwise Flick is still retrying. Each track is kept as well
+    /// (`reporting`/`exchange` on a document, `reporting_status`/`exchange_status` on a submission's answer):
+    /// Flick's `delivered` is the recipient's Message Level Status, its acceptance.
     pub(super) fn parse(d: &Value, id: &str) -> EInvoiceState {
         let status = nonblank(&d["status"]).unwrap_or("unknown");
-        let settled_failure = ["reporting", "exchange"].iter().any(|t| d[t]["settled"] == true && d[t]["ok"] == false);
+        let settled = |t: &str| d[t]["settled"] == true && d[t]["ok"] == false;
         let ours = match status {
             "completed" => "accepted",
-            "failed" if settled_failure => "failed",
+            "failed" if settled("reporting") || settled("exchange") => "failed",
             _ => "submitted",
         };
         let errors: Vec<&str> =
@@ -471,7 +632,21 @@ mod flick {
             (true, true) => format!("already filed with this number ({status})"),
             (true, false) => status.to_string(),
         };
-        state(ours, Some(id), format!("Flick: {message}"))
+        let mut out = state(ours, Some(id), format!("Flick: {message}"));
+        let word = |t: &str| nonblank(&d[t]["status"]).or(nonblank(&d[format!("{t}_status")]));
+        out.exchange = match word("exchange") {
+            Some("delivered") => track(Some("accepted"), &EXCHANGE, None),
+            Some("failed") if settled("exchange") => track(Some("rejected"), &EXCHANGE, None),
+            Some("processing" | "failed") => track(Some("pending"), &EXCHANGE, None),
+            other => track(other, &EXCHANGE, None), // not_required; `received` is an inbound document's
+        };
+        let reference = nonblank(&d["references"]["reporting_reference"]).or(nonblank(&d["reporting_reference"]));
+        out.reporting = match word("reporting") {
+            Some("failed" | "cancelled") if settled("reporting") => track(Some("failed"), &REPORTING, reference),
+            Some("processing" | "failed") => track(Some("pending"), &REPORTING, reference),
+            other => track(other, &REPORTING, reference),
+        };
+        out
     }
 }
 
@@ -538,6 +713,47 @@ mod tests {
     }
 
     #[test]
+    fn environments_and_tracks() {
+        let s = |provider: &str, url: &str| AspSettings {
+            provider: provider.into(),
+            endpoint_url: Some(url.into()),
+            ..Default::default()
+        };
+        assert_eq!(environment(&s("sandbox", "")), "sandbox");
+        assert_eq!(environment(&s("acube", ACUBE_SANDBOX)), "test");
+        assert_eq!(environment(&s("acube", ACUBE_PRODUCTION)), "live");
+        assert_eq!(environment(&s("flick", "https://sb-ae-api.flick.network/")), "test");
+        assert_eq!(environment(&s("flick", "https://ae-api.flick.network")), "live");
+        assert_eq!(environment(&s("http", "https://asp.example")), "live", "a bridge cannot say: live");
+        // A-Cube: the buyer's ASP's Message Level Status is the delivery track.
+        let exchange =
+            |status: &str| acube::parse(&json!({ "uuid": "a-1", "status": status })).unwrap().exchange.unwrap().status;
+        assert_eq!(
+            ["accepted", "rejected", "delivered", "processed"].map(exchange),
+            ["accepted", "rejected", "delivered", "pending"]
+        );
+        // Flick: both tracks, from a document or from a submission's answer.
+        let flick = |d: Value| {
+            let s = flick::parse(&d, "01a0");
+            (s.status, s.exchange.map(|t| t.status), s.reporting.map(|t| (t.status, t.reference)))
+        };
+        let delivered = json!({ "status": "processing", "exchange": { "status": "delivered", "settled": true, "ok": true },
+            "reporting": { "status": "processing", "settled": false, "ok": null }, "references": { "reporting_reference": null } });
+        assert_eq!(flick(delivered), ("submitted".into(), Some("accepted".into()), Some(("pending".into(), None))));
+        let reported = json!({ "status": "completed", "exchange": { "status": "delivered" },
+            "reporting": { "status": "reported", "settled": true, "ok": true }, "references": { "reporting_reference": "R1" } });
+        assert_eq!(flick(reported).2, Some(("reported".into(), Some("R1".into()))));
+        let refused = json!({ "status": "failed", "reporting": { "status": "failed", "settled": true, "ok": false },
+            "exchange": { "status": "failed", "settled": false, "ok": null } });
+        assert_eq!(flick(refused), ("failed".into(), Some("pending".into()), Some(("failed".into(), None))));
+        let answer =
+            json!({ "status": "processing", "reporting_status": "reported", "exchange_status": "not_required" });
+        assert_eq!(flick(answer).1, Some("not_required".into()));
+        assert_eq!(flick(json!({ "status": "processing", "exchange_status": "received" })).1, None, "inbound: unknown");
+        assert_eq!(flick(json!({ "status": "processing" })).2, None, "not said: unknown");
+    }
+
+    #[test]
     fn flick_answers_map_to_our_states() {
         let ours = |d: Value| flick::parse(&d, "01a0").status;
         assert_eq!(ours(json!({ "status": "processing" })), "submitted");
@@ -550,5 +766,16 @@ mod tests {
         let failed = flick::parse(&refused, "01a0");
         assert_eq!(failed.message.as_deref(), Some("Flick: The recipient's access point rejected the transmission."));
         assert_eq!(failed.asp_ref.as_deref(), Some("01a0"));
+    }
+
+    #[test]
+    fn bridge_refuses_only_for_the_document() {
+        let answer = |code: u16| bridge_answer(StatusCode::from_u16(code).unwrap(), &json!({ "message": "no" }), None);
+        assert_eq!(answer(422).unwrap().status, "rejected");
+        assert_eq!(answer(400).unwrap().status, "rejected");
+        // A refused key, a timeout or a rate limit: the document is queued and sent again, never refused.
+        for code in [401, 403, 408, 429, 503] {
+            assert!(matches!(answer(code), Err(AppError::Api { code: "asp_error", .. })), "{code}");
+        }
     }
 }

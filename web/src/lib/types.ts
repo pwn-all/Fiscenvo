@@ -235,7 +235,39 @@ export type Totals = {
 	lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
 };
 
-export type EinvoiceStatus = 'not_sent' | 'submitted' | 'accepted' | 'rejected' | 'failed';
+export type EinvoiceStatus = 'not_sent' | 'queued' | 'submitted' | 'accepted' | 'rejected' | 'failed';
+/** Where an e-invoice went: an ASP's live service, its test service, or the built-in sandbox (nothing leaves). */
+export type EinvoiceEnv = 'live' | 'test' | 'sandbox';
+/** Delivery to the buyer (corner 4) or reporting to the FTA (corner 5), as the provider said (docs/E-INVOICING.md). */
+export type EinvoiceTrack = { status: string; reference?: string; at?: string | null };
+export type EinvoiceState = {
+	status: EinvoiceStatus;
+	asp_ref?: string;
+	message?: string;
+	updated_at?: string;
+	provider?: string;
+	env?: EinvoiceEnv;
+	/** pending, delivered, accepted, rejected, not_required */
+	exchange?: EinvoiceTrack;
+	/** pending, reported, failed, not_required */
+	reporting?: EinvoiceTrack;
+	sent_at?: string;
+	accepted_at?: string;
+	attempts?: { at: string; outcome: string; message?: string }[];
+	/** When the automation run hands it over again (queued) or checks on it. */
+	next_at?: string | null;
+};
+/** A row of the e-invoice record (GET …/einvoice): the XML handed over, an answer, a Tax Data Document. */
+export type EinvoiceRecord = {
+	id: string;
+	kind: 'sent' | 'status' | 'tdd';
+	created_at: string;
+	uuid?: string;
+	sha256?: string;
+	spec?: string;
+	status?: EinvoiceStatus;
+	bytes?: number;
+};
 
 export type CreditNoteInfo = {
 	original_invoice_id?: string;
@@ -298,7 +330,7 @@ export type Invoice = InvoiceInput & {
 	customer: Customer | null;
 	payments: Payment[];
 	totals: Totals;
-	einvoice: { status: EinvoiceStatus; asp_ref?: string; message?: string; updated_at?: string };
+	einvoice: EinvoiceState;
 	/** Sold to a consumer (an individual without TRN or TIN): a simplified tax invoice, never an e-invoice. On a draft: what issuing makes it. */
 	b2c?: boolean;
 	online_payment?: OnlinePayment;
@@ -312,6 +344,9 @@ export type Invoice = InvoiceInput & {
 	principal?: Customer | null;
 	/** Self-billed: the purchase it was booked as. */
 	expense_id?: string;
+	/** Credit and re-issue: the invoice this draft replaces, and on that invoice its replacement. */
+	replaces?: string;
+	reissued_as?: string;
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;
@@ -332,6 +367,10 @@ export type InvoiceSummary = {
 	due: string;
 	total_aed: string;
 	einvoice_status: EinvoiceStatus;
+	einvoice_env?: EinvoiceEnv;
+	/** Sold to a consumer: a simplified tax invoice, not an e-invoice. */
+	b2c?: boolean;
+	imported_cutover?: string | null;
 	overdue: boolean;
 	debit_note?: boolean;
 	/** A credit note (a sales one, or a self-billed one: `kind` is `self_billed`). */
@@ -389,7 +428,15 @@ export type VatReport = {
 	};
 };
 
-export type EinvoicingSettings = { provider: 'none' | 'sandbox' | 'http' | 'acube' | 'flick'; endpoint_url?: string | null; account?: string | null; has_api_key: boolean };
+export type EinvoicingSettings = {
+	provider: 'none' | 'sandbox' | 'http' | 'acube' | 'flick';
+	endpoint_url?: string | null;
+	account?: string | null;
+	has_api_key: boolean;
+	/** Hand every e-invoice to the provider as soon as it is issued. */
+	auto_submit?: boolean;
+	environment?: EinvoiceEnv | null;
+};
 
 // Phase 2 ------------------------------------------------------------------------------
 

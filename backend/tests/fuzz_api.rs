@@ -1,5 +1,6 @@
 //! Robustness of the import endpoints against hostile JSON (docs/SECURITY-MODEL.md, "Security tests"): bank
-//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports and supplier e-invoices.
+//! statements, payroll registers, marketplace settlements, CRM bundles, Tally exports, supplier e-invoices and bulk
+//! e-invoice submission.
 //! Seeded mutations replace values with wrong types, extreme numbers, long or malformed text and deep nesting;
 //! every answer must be a clean 2xx or 4xx (a handler panic fails the test). The parsers themselves are fuzzed in
 //! `src/fuzz.rs`. `SECURITY_ITERATIONS=<n>` raises the per-endpoint count.
@@ -180,6 +181,15 @@ async fn fuzz_api_imports() {
     let rows = json!([{ "date": "2026-11-01", "order": "N-1", "kind": "sale", "amount": "105.00" },
         { "date": "2026-11-03", "kind": "fee", "amount": "-10.00" }, { "date": "2026-11-03", "kind": "fee_vat", "amount": "-0.50" }]);
     let mapping = json!({ "header_row": 0, "date": 0, "description": [1], "debit": 3, "credit": 4, "balance": 5, "date_format": "dmy" });
+    // An issued invoice for bulk e-invoice submission (the sandbox provider: nothing leaves).
+    let buyer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].as_str().unwrap().to_string();
+    let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-12-01", "currency": "AED", "payment_means": "30",
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    ceo.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
     let targets: Vec<(&str, String, Value)> = vec![
         (
             "bank csv",
@@ -206,6 +216,7 @@ async fn fuzz_api_imports() {
         ("crm", format!("{base}/crm/import"), json!({ "source": "hubspot", "bundle": bundle, "dry_run": true })),
         ("tally", format!("{base}/migrate/{tally}/tally"), json!({ "xml": TALLY })),
         ("inbound", format!("{base}/inbound"), json!({ "xml": UBL, "filename": "a.xml" })),
+        ("einvoice bulk", format!("{base}/einvoices/submit"), json!({ "ids": [inv] })),
     ];
     let n = iterations(60);
     let mut rng = Rng(0x00f0_22a9_1d00_0001);

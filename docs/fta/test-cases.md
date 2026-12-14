@@ -248,7 +248,8 @@ e-invoices.
 **Evidence.** `invoices/INV-00002.pdf` and `.xml` (standard rated), `INV-00003` (export in USD),
 `INV-00004` (export of goods to Saudi Arabia), `INV-00005` (exempt and out-of-scope lines), `INV-00006`
 (deemed supply), `INV-00007.pdf` (simplified tax invoice; no XML, it is not an e-invoice), `INV-00009`
-(excise goods). **Screens.** 07, 20, 22. **Tests.** `backend/tests/sales.rs`, `b2c.rs`,
+(excise goods), `INV-00002-einvoice-record.json` (the e-invoice as handed to a provider: the SHA-256 of
+`INV-00002.xml`, delivery and reporting). **Screens.** 07, 20, 22. **Tests.** `backend/tests/sales.rs`, `b2c.rs`,
 `scripts/validate-pint-ae.sh` (official Schematron and XSD in CI). **Manual.** [§4.3](../manual/en.md#43-tax-invoices),
 [§4.4](../manual/en.md#44-e-invoicing-pint-ae).
 

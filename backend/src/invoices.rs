@@ -19,7 +19,7 @@ use crate::company::{CompanyCtx, CompanyProfile, Role, load_asp, open_doc, seal_
 use crate::customers::{self, Customer};
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, asp, pint_ae, rfc3339};
+use crate::{AppState, pint_ae, rfc3339};
 
 pub const PAYMENT_MEANS: [&str; 7] = ["10", "30", "42", "48", "49", "54", "55"];
 pub const EXEMPTION_CODES: [&str; 4] = ["DL8.46.1", "DL8.46.2", "DL8.46.3", "DL8.46.4"];
@@ -250,6 +250,8 @@ pub struct Payment {
     pub account: Option<String>,
 }
 
+/// A document's e-invoice (docs/E-INVOICING.md "Transmission"): its status at the provider (`not_sent`,
+/// `queued` for a retry, `submitted`, `accepted`, `rejected`, `failed`) and what the provider said.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct EInvoiceState {
@@ -257,11 +259,118 @@ pub struct EInvoiceState {
     pub asp_ref: Option<String>,
     pub message: Option<String>,
     pub updated_at: Option<String>,
+    /// The provider that answered and its environment (`asp::environment`); absent on states recorded before
+    /// they were kept ([`Self::env`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Peppol delivery to the buyer (corner 4): `pending`, `delivered`, `accepted`, `rejected` or `not_required`
+    /// (a predefined endpoint: reported only). `None`: the provider has not said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<Track>,
+    /// Reporting of its Tax Data Document to the FTA (corner 5): `pending`, `reported`, `failed` or
+    /// `not_required`. `None`: the provider has not said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reporting: Option<Track>,
+    /// When the provider first took it, and when the buyer's side first had it: from then on it is corrected
+    /// by a credit note, never again under its number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<String>,
+    /// The latest hand-overs to the provider, failed ones included: evidence of an outage (MoF E-invoicing
+    /// Guidelines App. 3 §15.3) and the pace of the retries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<Attempt>,
 }
 
 impl Default for EInvoiceState {
     fn default() -> Self {
-        Self { status: "not_sent".into(), asp_ref: None, message: None, updated_at: None }
+        Self {
+            status: "not_sent".into(),
+            asp_ref: None,
+            message: None,
+            updated_at: None,
+            provider: None,
+            environment: None,
+            exchange: None,
+            reporting: None,
+            sent_at: None,
+            accepted_at: None,
+            attempts: Vec::new(),
+        }
+    }
+}
+
+/// One track of a transmitted document (delivery to the buyer, reporting to the FTA): its status, the
+/// provider's reference for it and when it last changed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Track {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    pub at: Option<String>,
+}
+
+/// A hand-over: when, what came of it (the status it got, or `error` when the provider did not answer) and why.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Attempt {
+    pub at: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl EInvoiceState {
+    /// `live`, `test` or `sandbox` (`asp::environment`). States recorded before it was kept: the simulator's
+    /// `SANDBOX-` reference, else live.
+    pub fn env(&self) -> &str {
+        match (&self.environment, &self.asp_ref) {
+            (Some(e), _) => e,
+            (None, Some(r)) if r.starts_with("SANDBOX-") => "sandbox",
+            _ => "live",
+        }
+    }
+
+    /// The provider took it: accepted, or submitted with its reference ("submitted" without one never reached
+    /// the provider: an unreadable reply of older versions).
+    pub fn handed_over(&self) -> bool {
+        self.status == "accepted"
+            || (self.status == "submitted" && self.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty()))
+    }
+
+    /// Transmitted as the mandate counts it: through an accredited provider's live service (MD 243/2025 Art. 6(5),
+    /// (7)); a sandbox or test transmission reaches neither the buyer nor the FTA.
+    pub fn sent(&self) -> bool {
+        self.env() == "live" && self.handed_over()
+    }
+
+    /// When the automation run (`einvoices::automate`) acts on it next: a queued document is handed over again
+    /// 5 minutes after a failed attempt, doubling up to 6 hours; one whose status, delivery or reporting is still
+    /// pending at the provider is checked again, more rarely as it ages (from 10 minutes up to 12 hours), for 30
+    /// days after it was taken. `None`: nothing to do.
+    pub fn next_at(&self) -> Option<OffsetDateTime> {
+        let time = |t: &str| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok();
+        let updated = self.updated_at.as_deref().and_then(time);
+        if self.status == "queued" {
+            let failed = self.attempts.iter().rev().take_while(|a| a.outcome == "error").count().max(1);
+            let last = self.attempts.last().and_then(|a| time(&a.at)).or(updated)?;
+            let pause = Duration::minutes(5 << (failed - 1).min(7)).min(Duration::hours(6));
+            return Some(last + pause);
+        }
+        let pending = |t: &Option<Track>| t.as_ref().is_some_and(|t| t.status == "pending");
+        let open = self.status == "submitted" || pending(&self.exchange) || pending(&self.reporting);
+        let has_ref = self.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty());
+        if !open || !has_ref || self.env() == "sandbox" {
+            return None;
+        }
+        let checked = updated?;
+        let age = checked - self.sent_at.as_deref().and_then(time).unwrap_or(checked);
+        let pause: Duration = age / 4;
+        (age <= Duration::days(30)).then(|| checked + pause.clamp(Duration::minutes(10), Duration::hours(12)))
     }
 }
 
@@ -307,6 +416,12 @@ pub struct InvoiceDoc {
     /// Its custom fields marked "print", frozen on issue like the buyer (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub printed: Vec<Attribute>,
+    /// Credit and re-issue (`einvoices::reissue`): the invoice this draft replaces, and on that invoice, its
+    /// replacement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reissued_as: Option<Uuid>,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -397,6 +512,11 @@ impl Stored {
             obj.insert("b2c".into(), json!(b2c));
         }
         obj.insert("totals".into(), json!(totals));
+        // Where its e-invoice went (`live`, `test`, `sandbox`) and when the automation run acts on it next.
+        if let Some(e) = obj.get_mut("einvoice").and_then(Value::as_object_mut) {
+            e.insert("env".into(), json!(self.doc.einvoice.env()));
+            e.insert("next_at".into(), json!(self.doc.einvoice.next_at().map(rfc3339)));
+        }
         // Paid beyond the total and not refunded: a credit on the customer (docs/API.md "Online payments").
         obj.insert("overpaid".into(), json!(crate::payments::overpaid(self)));
         obj.insert("created_at".into(), json!(rfc3339(self.created_at)));
@@ -411,6 +531,7 @@ impl Stored {
             "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
+            "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c,
             "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
             "credit_note": self.doc.input.credit(),
         })
@@ -529,7 +650,12 @@ pub async fn customer_map(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
 
 /// Records the e-invoicing provider's answer. It is already true at the provider, so a write elsewhere in
 /// the meantime must not drop it: reload and write only this state again.
-async fn store_einvoice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, state: EInvoiceState) -> AppResult<()> {
+pub(crate) async fn store_einvoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &mut Stored,
+    state: EInvoiceState,
+) -> AppResult<()> {
     let from = s.doc.einvoice.clone();
     for _ in 0..3 {
         s.doc.einvoice = state.clone();
@@ -569,15 +695,19 @@ pub async fn save_all(st: &AppState, ctx: &CompanyCtx, docs: &mut [&mut Stored])
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
         crate::revisions::track(&mut tx, ctx, "invoices", s.id, &s.doc).await?;
-        // greatest(…): the revision always moves, even if the clock repeats a value.
+        // greatest(…): the revision always moves, even if the clock repeats a value. The e-invoice status and its
+        // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
-            "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+            "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond'), \
+             einvoice_status = $5, einvoice_next_at = $6 \
              WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
         )
         .bind(s.id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "invoices", s.id, &s.doc))
         .bind(s.updated_at)
+        .bind(s.issued().then_some(&s.doc.einvoice.status))
+        .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
         .fetch_optional(&mut *tx)
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
@@ -1328,7 +1458,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // Only the draft as loaded is issued: an edit (or issue) committed meanwhile is never overwritten, and a
     // draft moved to the trash meanwhile (which keeps `updated_at`) is not issued out of sight of every list.
     let updated: Result<Option<OffsetDateTime>, _> = sqlx::query_scalar(
-        "UPDATE invoices SET status = 'issued', number = $3, data = $4, \
+        "UPDATE invoices SET status = 'issued', number = $3, data = $4, einvoice_status = $6, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $5 AND deleted_at IS NULL \
          RETURNING updated_at",
@@ -1338,6 +1468,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     .bind(&number)
     .bind(seal_doc(&ctx.dek, "invoices", id, &s.doc))
     .bind(s.updated_at)
+    .bind(&s.doc.einvoice.status)
     .fetch_optional(&mut *tx)
     .await;
     match updated {
@@ -1382,11 +1513,17 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
         }
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
+    // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
+    Box::pin(crate::einvoices::on_issue(st, ctx, &mut s)).await;
     Ok(s)
 }
 
 /// The principal of an agent-billed draft, frozen with the document on issue.
-async fn load_principal(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<Box<Customer>>> {
+pub(crate) async fn load_principal(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+) -> AppResult<Option<Box<Customer>>> {
     let Some(id) = id else { return Ok(None) };
     let c = customers::load(&st.db, ctx, id).await.map_err(|_| AppError::field("principal_id", "invalid"))?;
     Ok(Some(Box::new(c)))
@@ -1858,14 +1995,14 @@ async fn xml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(U
     if s.doc.b2c {
         return Err(not_einvoice());
     }
-    let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
+    let xml = crate::einvoices::xml(&st, &ctx, &s).await?;
     let filename = crate::io::attachment(&format!("{}.xml", s.number.unwrap_or_default()));
     Ok(([(header::CONTENT_TYPE, "application/xml".to_string()), (header::CONTENT_DISPOSITION, filename)], xml)
         .into_response())
 }
 
 /// B2C is outside e-invoicing (`pint_ae::consumer`): its documents have no XML and never reach the ASP.
-fn not_einvoice() -> AppError {
+pub(crate) fn not_einvoice() -> AppError {
     AppError::conflict("not_einvoice", "A sale to a consumer (B2C) is a simplified tax invoice, not an e-invoice")
 }
 
@@ -1875,29 +2012,8 @@ pub async fn submit(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(&st, &ctx, id, true).await?;
-    if !s.issued() {
-        return Err(AppError::conflict("conflict", "Issue the document before submitting it"));
-    }
-    if s.imported.is_some() {
-        return Err(AppError::conflict("imported", "Documents brought over from another app are not e-invoiced here"));
-    }
-    if s.doc.b2c {
-        return Err(not_einvoice());
-    }
-    // Without a provider reference nothing can be refreshed, so the document may be sent again (same
-    // Idempotency-Key); older versions could record "submitted" without one.
-    if s.doc.einvoice.asp_ref.as_deref().is_some_and(|r| !r.trim().is_empty())
-        && ["submitted", "accepted"].contains(&s.doc.einvoice.status.as_str())
-    {
-        return Err(AppError::conflict("conflict", "Already submitted"));
-    }
     let settings = load_asp(&st, &ctx).await?;
-    let xml = pint_ae::to_xml(s.number.as_deref().unwrap_or_default(), &s.doc)?;
-    let state = asp::submit(&st, &settings, &xml, s.doc.uuid.unwrap_or_default()).await?;
-    store_einvoice(&st, &ctx, &mut s, state).await?;
-    ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
-    Ok(Json(s.to_json(None)))
+    Ok(Json(crate::einvoices::send(&st, &ctx, id, &settings).await?.to_json(None)))
 }
 
 async fn refresh(
@@ -1906,12 +2022,8 @@ async fn refresh(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = load_any(&st, &ctx, id, true).await?;
-    let asp_ref = s.doc.einvoice.asp_ref.clone().ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
     let settings = load_asp(&st, &ctx).await?;
-    let state = asp::status(&st, &settings, &asp_ref).await?;
-    store_einvoice(&st, &ctx, &mut s, state).await?;
-    Ok(Json(s.to_json(None)))
+    Ok(Json(crate::einvoices::refresh(&st, &ctx, id, &settings).await?.to_json(None)))
 }
 
 // ---------------------------------------------------------------------------

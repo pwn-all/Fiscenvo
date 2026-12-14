@@ -230,9 +230,12 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // and links narrow the files area further in their handlers.
         ["files", _, "expense"] => Some(Scope::In(Files, &[Purchases])),
         ["files", ..] => one(Files),
-        ["invoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales" | "marketplaces", ..] => {
-            one(Sales)
-        }
+        // `einvoices/submit` hands several invoices over at once (a self-billed one also needs purchases: invoices.rs).
+        [
+            "invoices" | "einvoices" | "quotes" | "recurring" | "customers" | "items" | "shares" | "sales"
+            | "marketplaces",
+            ..,
+        ] => one(Sales),
         ["payments", ..] => one(Sales),
         // Delivering an order makes a delivery note (stock leaves): as the delivery note routes.
         ["sales-orders", _, "deliver"] => Some(Scope::In(Sales, &[Inventory])),

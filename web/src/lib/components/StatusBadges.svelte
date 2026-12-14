@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import type { EinvoiceStatus, InvoiceKind } from '#lib/types.ts';
+	import type { EinvoiceEnv, EinvoiceStatus, InvoiceKind } from '#lib/types.ts';
 
 	let {
 		status,
 		payment,
 		overdue = false,
 		einvoice,
+		einvoiceEnv = 'live',
 		kind = 'invoice',
 		debitNote = false,
 		creditNote = false
@@ -15,6 +16,8 @@
 		payment: 'unpaid' | 'partial' | 'paid';
 		overdue?: boolean;
 		einvoice?: EinvoiceStatus;
+		/** A sandbox or test transmission is not a real one: said next to its status. */
+		einvoiceEnv?: EinvoiceEnv;
 		kind?: InvoiceKind;
 		debitNote?: boolean;
 		/** A self-billed document that is a credit note. */
@@ -23,6 +26,7 @@
 
 	const einvClass: Record<EinvoiceStatus, string> = {
 		not_sent: '',
+		queued: 'warn',
 		submitted: 'info',
 		accepted: 'ok',
 		rejected: 'danger',
@@ -49,6 +53,7 @@
 		{/if}
 		{#if einvoice && einvoice !== 'not_sent'}
 			<span class="badge {einvClass[einvoice]}">{tc('einv', einvoice)}</span>
+			{#if einvoiceEnv !== 'live' && einvoice !== 'queued'}<span class="badge warn">{tc('einv.env', einvoiceEnv)}</span>{/if}
 		{/if}
 	{/if}
 </span>

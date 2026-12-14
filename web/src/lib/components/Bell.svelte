@@ -24,7 +24,15 @@
 	type BellTask = Task & { customer_name?: string | null; deal_title?: string | null };
 	let tasks = $state<BellTask[]>([]);
 	type ToInvoice = { count: number; overdue: number };
-	let server = $state<{ notices: Notice[]; low_stock: number; expiring: number; to_invoice?: ToInvoice | null; hr?: { expiring: number; pending: number } | null }>({ notices: [], low_stock: 0, expiring: 0 });
+	type Einvoices = { refused: number; queued: number };
+	let server = $state<{
+		notices: Notice[];
+		low_stock: number;
+		expiring: number;
+		to_invoice?: ToInvoice | null;
+		hr?: { expiring: number; pending: number } | null;
+		einvoices?: Einvoices | null;
+	}>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
 	let hidden = $state<string[]>(read());
 	let now = $state(Date.now());
@@ -35,7 +43,16 @@
 
 	async function refresh(notices: boolean) {
 		try {
-			const r = await get<{ tasks: BellTask[]; notices?: Notice[]; low_stock?: number; expiring?: number; to_invoice?: ToInvoice | null; hr_documents?: { expiring: number; pending: number } | null; alerts?: RuleAlert[] }>(
+			const r = await get<{
+				tasks: BellTask[];
+				notices?: Notice[];
+				low_stock?: number;
+				expiring?: number;
+				to_invoice?: ToInvoice | null;
+				hr_documents?: { expiring: number; pending: number } | null;
+				einvoices?: Einvoices | null;
+				alerts?: RuleAlert[];
+			}>(
 				`/api/companies/${cid}/notifications${notices ? '?notices=true' : ''}`
 			);
 			tasks = r.tasks;
@@ -47,7 +64,8 @@
 					low_stock: r.low_stock ?? 0,
 					expiring: r.expiring ?? 0,
 					to_invoice: r.to_invoice,
-					hr: r.hr_documents
+					hr: r.hr_documents,
+					einvoices: r.einvoices
 				};
 		} catch {
 			// Offline or a passing error: the bell keeps what it showed.
@@ -85,6 +103,20 @@
 			// Employee documents (People, docs/PEOPLE.md): expiring within the reminder window, and uploads to approve.
 			...(['expiring', 'pending'] as const).map((k): Notice | null =>
 				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k], href: `/c/${cid}/people?tab=documents`, cta: t('hr.view_documents'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'expiring' ? 'warn' : 'info' } : null
+			),
+			// E-invoices the provider refused, and those queued while it does not answer (docs/E-INVOICING.md).
+			...(['refused', 'queued'] as const).map((k): Notice | null =>
+				server.einvoices?.[k]
+					? {
+							code: `einvoice_${k}`,
+							date: today(),
+							n: server.einvoices[k],
+							href: `/c/${cid}/invoices?filter=${k === 'refused' ? 'einvoice_refused' : 'einvoice_send'}`,
+							cta: t('einv.open'),
+							key: `einvoice_${k}:${today()}:${server.einvoices[k]}`,
+							tone: k === 'refused' ? 'danger' : 'info'
+						}
+					: null
 			),
 			...server.notices
 		].filter((n): n is Notice => n !== null && !hidden.includes(noticeId(n)))

@@ -66,8 +66,13 @@ async fn setup_checklist() {
         assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{body}");
     }
 
-    // Configured services are done, whatever was marked: an e-invoicing provider, a customer, a team member.
+    // The built-in sandbox transmits nothing: e-invoicing is not set up with it.
     owner.ok("PUT", &format!("{base}/einvoicing"), Some(json!({ "provider": "sandbox" }))).await;
+    assert_eq!(state(&owner.ok("GET", &url, None).await, "einvoicing"), "todo");
+    // Configured services are done, whatever was marked: an e-invoicing provider's live service, a customer, a team
+    // member.
+    let live = json!({ "provider": "http", "endpoint_url": "https://asp.example.ae", "api_key": "k-1" });
+    owner.ok("PUT", &format!("{base}/einvoicing"), Some(live)).await;
     owner
         .ok(
             "POST",

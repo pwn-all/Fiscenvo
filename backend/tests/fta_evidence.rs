@@ -88,7 +88,9 @@ async fn fta_evidence_pack() {
     let mut pack = Pack { dir: std::env::var("FTA_EVIDENCE_DIR").expect("FTA_EVIDENCE_DIR").into(), rows: vec![] };
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true; // the e-invoicing provider below is a local stand-in
+    let app = app(AppState::new(db.clone(), cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let email = |who: &str| format!("{who}-{run}@falcon.ae");
 
@@ -927,6 +929,38 @@ async fn fta_evidence_pack() {
             pack.file(&format!("invoices/{number}.xml"), &xml, "A6-12, A6-13", &format!("{number}: PINT AE e-invoice"));
         }
     }
+
+    // --- The e-invoice record (MD 243/2025 Art. 11 as replaced by MD 197/2026) -----------------------------------
+    // The first invoice handed to a provider (a local stand-in for an ASP's bridge): the XML it received, kept byte
+    // for byte with its SHA-256, and the provider's answers about delivery and reporting.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asp = format!("http://{}", listener.local_addr().unwrap());
+    let answer =
+        json!({ "id": "ASP-1", "status": "accepted", "exchange_status": "accepted", "reporting_status": "reported" });
+    let (submitted, checked) = (json!({ "id": "ASP-1", "status": "submitted" }), answer);
+    let stand_in = Router::new()
+        .route("/documents", axum::routing::post(move || async move { axum::Json(submitted) }))
+        .route("/documents/{id}", axum::routing::get(move || async move { axum::Json(checked) }));
+    tokio::spawn(async move { axum::serve(listener, stand_in).await.unwrap() });
+    owner
+        .ok(
+            "PUT",
+            &format!("{base}/einvoicing"),
+            Some(json!({ "provider": "http", "endpoint_url": asp, "api_key": "k" })),
+        )
+        .await;
+    let (id, number) = (first["id"].as_str().unwrap(), first["number"].as_str().unwrap());
+    owner.ok("POST", &format!("{base}/invoices/{id}/submit"), None).await;
+    owner.ok("POST", &format!("{base}/invoices/{id}/refresh"), None).await;
+    let record = viewer.ok("GET", &format!("{base}/invoices/{id}/einvoice"), None).await;
+    let sent = download(&viewer, "GET", &format!("{base}/invoices/{id}/xml"), None).await;
+    assert_eq!(record[0]["sha256"].as_str(), Some(crypto::hex(&crypto::sha256(&sent)).as_str()), "{record}");
+    pack.json(
+        &format!("invoices/{number}-einvoice-record.json"),
+        &record,
+        "A6-12, A6-13",
+        &format!("{number}: the e-invoice as handed to the provider (SHA-256 of `{number}.xml`) and its delivery and reporting answers"),
+    );
 
     // --- Reports, audit trail, users, build ----------------------------------------------------------
     pack.json(

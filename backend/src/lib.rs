@@ -26,6 +26,7 @@ pub mod crypto;
 pub mod custom_fields;
 pub mod customers;
 pub mod documents;
+pub mod einvoices;
 pub mod error;
 pub mod excise;
 pub mod expenses;

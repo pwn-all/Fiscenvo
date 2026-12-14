@@ -38,7 +38,7 @@
 					<td class="num">{money(i.total, i.currency)}</td>
 					<td class="num">{money(i.due, i.currency)}</td>
 					{#each fields as f (f.key)}<td dir="auto">{cell(f, i)}</td>{/each}
-					<td><StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} debitNote={i.debit_note} creditNote={i.credit_note} /></td>
+					<td><StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} einvoiceEnv={i.einvoice_env} kind={i.kind} debitNote={i.debit_note} creditNote={i.credit_note} /></td>
 				</tr>
 			{/each}
 		</tbody>
@@ -56,7 +56,7 @@
 					</div>
 					<div class="row between small muted">
 						<span class="mono">{i.number ?? t('inv.draft_number')} · {date(i.issue_date)}</span>
-						<StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} kind={i.kind} debitNote={i.debit_note} creditNote={i.credit_note} />
+						<StatusBadges status={i.status} payment={i.payment_status} overdue={i.overdue} einvoice={i.einvoice_status} einvoiceEnv={i.einvoice_env} kind={i.kind} debitNote={i.debit_note} creditNote={i.credit_note} />
 					</div>
 				</div>
 				<Icon name="chevron" size={18} />

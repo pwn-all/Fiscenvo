@@ -295,7 +295,9 @@ async fn full_backup_round_trip() {
     let problems = fiscenvo::backup::tables::coverage_problems(&db).await.unwrap();
     assert!(problems.is_empty(), "{problems:#?}");
 
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true; // the e-invoicing provider below is a local stand-in
+    let app = app(AppState::new(db.clone(), cfg));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("backup-{run}@falcon.ae"), PW).await;
@@ -351,6 +353,17 @@ async fn full_backup_round_trip() {
     let draft = ceo.ok("POST", &put("invoices"), Some(invoice.clone())).await;
     let inv1 = draft["id"].as_str().unwrap().to_string();
     let issued = ceo.ok("POST", &put(&format!("invoices/{inv1}/issue")), None).await;
+    // Its e-invoice, handed to a provider (a local stand-in) and kept byte for byte (docs/E-INVOICING.md "Records").
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asp = format!("http://{}", listener.local_addr().unwrap());
+    let stand_in = axum::Router::new().route(
+        "/documents",
+        axum::routing::post(|| async { axum::Json(json!({ "id": "ASP-1", "status": "accepted" })) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, stand_in).await.unwrap() });
+    ceo.ok("PUT", &put("einvoicing"), Some(json!({ "provider": "http", "endpoint_url": asp }))).await;
+    ceo.ok("POST", &put(&format!("invoices/{inv1}/submit")), None).await;
+    let sent_xml = bytes(&ceo, &put(&format!("invoices/{inv1}/xml"))).await.1;
     let draft2 = ceo.ok("POST", &put("invoices"), Some(invoice.clone())).await;
     let inv2 = draft2["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &put(&format!("invoices/{inv2}/issue")), None).await;
@@ -676,6 +689,7 @@ async fn full_backup_round_trip() {
         "inbound_invoices",
         "customers",
         "invoices",
+        "einvoice_archive",
         "expenses",
         "journals",
         "bank_transactions",
@@ -845,6 +859,10 @@ async fn full_backup_round_trip() {
     assert_eq!(ceo.ok("GET", &vat_path(&target), None).await["vat"], vat["vat"], "VAT return");
     let filed = ceo.ok("GET", &format!("{target}/filings/vat/2026-07-01"), None).await;
     assert_eq!(filed["status"], "filed", "the filed return and its lock come back: {filed}");
+    let copy = ceo.ok("GET", &format!("{target}/invoices"), None).await;
+    let copy = copy.as_array().unwrap().iter().find(|i| i["number"] == issued["number"]).unwrap()["id"].clone();
+    let restored_xml = bytes(&ceo, &format!("{target}/invoices/{}/xml", copy.as_str().unwrap())).await.1;
+    assert_eq!(restored_xml, sent_xml, "the e-invoice handed over comes back byte for byte");
     let (_, logo) = bytes(&ceo, &format!("{target}/logo")).await;
     assert_eq!(logo, bytes(&ceo, &format!("{base}/logo")).await.1, "logo");
     let list = ceo.ok("GET", &format!("{target}/expenses"), None).await;

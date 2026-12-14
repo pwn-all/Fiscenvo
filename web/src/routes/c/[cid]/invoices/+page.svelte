@@ -2,7 +2,8 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.ts';
-	import { canWrite, errorText, level, toast } from '#lib/state.svelte.ts';
+	import { canWrite, errorText, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { InvoiceKind, InvoiceSummary } from '#lib/types.ts';
 	import InvoiceList from '#lib/components/InvoiceList.svelte';
@@ -16,7 +17,9 @@
 	let items = $state<InvoiceSummary[] | null>(null);
 	let error = $state('');
 	let q = $state('');
-	let filter = $state<'all' | 'draft' | 'unpaid' | 'overdue' | 'paid'>('all');
+	type Filter = 'all' | 'draft' | 'unpaid' | 'overdue' | 'paid' | 'einvoice_send' | 'einvoice_refused';
+	const askedFilter = page.url.searchParams.get('filter');
+	let filter = $state<Filter>(askedFilter === 'einvoice_send' || askedFilter === 'einvoice_refused' ? askedFilter : 'all');
 	// Custom fields shown as columns, with filters for choices and yes/no (docs/CUSTOMIZATION.md).
 	let listed = $state<FieldDef[]>([]);
 	let custom = $state<Record<string, string>>({});
@@ -72,18 +75,51 @@
 					return i.status === 'issued' && i.overdue && i.payment_status !== 'paid';
 				case 'paid':
 					return i.status === 'issued' && i.payment_status === 'paid';
+				case 'einvoice_send':
+					return sendable(i);
+				case 'einvoice_refused':
+					return einvoice(i) && ['rejected', 'failed'].includes(i.einvoice_status);
 				default:
 					return true;
 			}
 		})
 	);
 
+	// E-invoices (docs/E-INVOICING.md "Transmission"): issued, not to a consumer, not brought over from another app.
+	const einvoice = (i: InvoiceSummary) => i.status === 'issued' && !i.b2c && !i.imported_cutover;
+	/** Not sent yet, waiting in the queue, or only validated in a sandbox or test service. */
+	const sendable = (i: InvoiceSummary) =>
+		einvoice(i) && (['not_sent', 'queued'].includes(i.einvoice_status) || ((i.einvoice_env ?? 'live') !== 'live' && !['rejected', 'failed'].includes(i.einvoice_status)));
+	let sending = $state(false);
+	async function sendAll() {
+		const ids = shown.filter(sendable).map((i) => i.id);
+		const ok = await ask({ title: t('einv.submit_all', { n: ids.length }), body: t('einv.submit_all_body'), confirm: t('einv.submit_all', { n: ids.length }) });
+		if (!ok) return;
+		sending = true;
+		let [sent, failed] = [0, 0];
+		try {
+			for (let at = 0; at < ids.length; at += 100) {
+				const r = await post<{ results: { id: string; status?: string; error?: string }[] }>(`/api/companies/${cid}/einvoices/submit`, { ids: ids.slice(at, at + 100) });
+				sent += r.results.filter((x) => x.status).length;
+				failed += r.results.filter((x) => x.error).length;
+			}
+			toast(t('einv.submit_all_done', { sent, failed }), failed ? 'err' : undefined);
+		} catch (e) {
+			toastError(e);
+		} finally {
+			sending = false;
+			load(cid, kind);
+		}
+	}
+
 	const filters = $derived([
 		{ value: 'all', label: t('common.all') },
 		{ value: 'draft', label: t('status.draft') },
 		{ value: 'unpaid', label: t('pay.unpaid') },
 		{ value: 'overdue', label: t('inv.overdue') },
-		{ value: 'paid', label: t('pay.paid') }
+		{ value: 'paid', label: t('pay.paid') },
+		{ value: 'einvoice_send', label: t('einv.f_to_send') },
+		{ value: 'einvoice_refused', label: t('einv.f_refused') }
 	]);
 </script>
 
@@ -120,6 +156,9 @@
 			{#each filters as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
 		</select>
 		<CustomFilters fields={listed} bind:filter={custom} />
+		{#if filter === 'einvoice_send' && canWrite() && shown.length}
+			<button class="btn primary" onclick={sendAll} disabled={sending}><Icon name="send" size={18} />{sending ? t('common.loading') : t('einv.submit_all', { n: shown.length })}</button>
+		{/if}
 	</div>
 
 	<section class="card flush" aria-live="polite">
