@@ -114,6 +114,24 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Contract>> {
         .collect()
 }
 
+/// The contract an invoice bills under, for its e-invoice (B106, IBT-012 and BTAE-05): the customer contract of the CRM
+/// that links the invoice, its title as the reference and its value when it is in the invoice's currency.
+pub(crate) async fn for_invoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    invoice: Uuid,
+    currency: &str,
+) -> AppResult<Option<invoices::ContractRef>> {
+    let linked = load_all(st, ctx)
+        .await?
+        .into_iter()
+        .find(|c| c.data.party == "customer" && c.data.invoice_ids.contains(&invoice));
+    Ok(linked.map(|c| invoices::ContractRef {
+        reference: c.data.title.chars().take(100).collect(),
+        value: c.data.value.filter(|_| c.data.currency.as_deref().unwrap_or("AED") == currency),
+    }))
+}
+
 async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Contract> {
     load_all(st, ctx).await?.into_iter().find(|c| c.id == id).ok_or_else(AppError::not_found)
 }

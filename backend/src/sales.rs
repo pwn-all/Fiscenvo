@@ -318,6 +318,9 @@ async fn checked_quote_input(st: &AppState, ctx: &CompanyCtx, mut input: Invoice
     (input.adjustments, input.attachments, input.embed_pdf, input.issue_date_reason) =
         (Vec::new(), Vec::new(), false, None);
     invoices::normalize(&mut input);
+    // A quote holds retention terms (B151); the invoice made from it withholds. No certificate before an order.
+    input.lines.retain(|l| !l.retention);
+    input.certificate = None;
     invoices::validate(&input)?;
     customers::load(&st.db, ctx, input.customer_id.unwrap())
         .await
@@ -677,6 +680,7 @@ pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -
         },
         buyer,
         fields,
+        proforma: false,
     })
 }
 
@@ -695,6 +699,7 @@ fn quote_doc(q: &Quote, seller: CompanyProfile, buyer: Option<Customer>, fields:
         simplified: false,
         principal: None,
         fields,
+        proforma: false,
     }
 }
 
@@ -806,13 +811,28 @@ async fn invoice_pdf(
     pdf_response(invoice_print(&st, &ctx, &s).await?).await
 }
 
+/// `?proforma=1`: a quote or order printed as a proforma invoice (B157).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct PrintQuery {
+    proforma: Option<String>,
+}
+
+impl PrintQuery {
+    pub(crate) fn proforma(&self) -> bool {
+        matches!(self.proforma.as_deref(), Some("1" | "true"))
+    }
+}
+
 async fn quote_pdf(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<PrintQuery>,
 ) -> AppResult<Response> {
+    let proforma = q.proforma();
     let q = load_quote(&st, &ctx, id).await?;
-    pdf_response(quote_print(&st, &ctx, &q).await?).await
+    pdf_response(pdf::Doc { proforma, ..quote_print(&st, &ctx, &q).await? }).await
 }
 
 /// A document as its customer may see it (a share link's snapshot): staff-only fields out, the contact's
@@ -1183,6 +1203,8 @@ pub struct SendReq {
     pub language: Option<String>,
     /// Attach the PINT AE XML of an issued invoice (default true).
     pub attach_xml: Option<bool>,
+    /// A quote or order sent as a proforma invoice (B157).
+    pub proforma: bool,
 }
 
 impl SendReq {
@@ -1238,6 +1260,7 @@ struct Facts<'a> {
     pay_url: Option<&'a str>,
     xml: bool,
     pdf: bool,
+    proforma: bool,
 }
 
 /// `1234567.8` → `1,234,567.80`.
@@ -1267,12 +1290,14 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
     let balance = f.balance.map(|b| format!("{cur} {}", grouped(b)));
 
     let subject_en = match f.kind {
+        _ if f.proforma => format!("Proforma invoice {n} from {c}"),
         DocKind::Quote => format!("Quotation {n} from {c}"),
         DocKind::Order => format!("Sales order {n} from {c}"),
         DocKind::Delivery => format!("Delivery note {n} from {c}"),
         DocKind::Invoice => format!("Invoice {n} from {c}"),
     };
     let subject_ar = match f.kind {
+        _ if f.proforma => format!("فاتورة مبدئية {n} من {c}"),
         DocKind::Quote => format!("عرض سعر {n} من {c}"),
         DocKind::Order => format!("أمر البيع {n} من {c}"),
         DocKind::Delivery => format!("إشعار التسليم {n} من {c}"),
@@ -1282,6 +1307,12 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
     let mut en = Vec::new();
     let mut ar = Vec::new();
     match f.kind {
+        _ if f.proforma => {
+            en.push(format!("{c} has sent you proforma invoice {n} for {total}."));
+            ar.push(format!("أرسلت إليكم {c} الفاتورة المبدئية {n} بمبلغ {total}."));
+            en.push("It is not a tax invoice.".into());
+            ar.push("هذه ليست فاتورة ضريبية.".into());
+        }
         DocKind::Quote => {
             en.push(format!("{c} has sent you quotation {n} for {total}."));
             ar.push(format!("أرسلت إليكم {c} عرض السعر {n} بمبلغ {total}."));
@@ -1356,8 +1387,12 @@ async fn deliver(
     origin: &str,
 ) -> AppResult<(EmailLog, Option<Uuid>)> {
     req.validate()?;
+    if req.proforma && ![DocKind::Quote, DocKind::Order].contains(&kind) {
+        return Err(AppError::field("proforma", "invalid"));
+    }
     let mailer = crate::smtp::mailer(st, ctx).await?.ok_or_else(email_off)?;
-    let doc = load_doc(st, ctx, kind, id).await?;
+    let mut doc = load_doc(st, ctx, kind, id).await?;
+    doc.print.proforma = req.proforma;
     let to = if req.to.is_empty() { doc.customer_email.clone().into_iter().collect() } else { req.to.clone() };
     if to.is_empty() {
         return Err(AppError::field("to", "required"));
@@ -1376,6 +1411,7 @@ async fn deliver(
         pay_url: doc.pay_url.as_deref(),
         xml: xml.is_some(),
         pdf: true,
+        proforma: req.proforma,
     };
     let (subject, body) = compose(&facts, req.language.as_deref().unwrap_or("both"), req.message.as_deref());
     let subject = req.subject.clone().unwrap_or(subject);
@@ -1629,6 +1665,9 @@ pub struct RecurringData {
     /// Journals: reversed on the first day of the next month (an accrual).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverse: bool,
+    /// A subscription (B154, `subscriptions.rs`): its plan and the log of its monthly recurring revenue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<crate::subscriptions::Subscription>,
 }
 
 /// What a schedule makes: `recurring.kind`, plaintext so each area lists its own.
@@ -1654,6 +1693,7 @@ impl Default for RecurringData {
             book: false,
             journal: None,
             reverse: false,
+            subscription: None,
         }
     }
 }
@@ -1698,6 +1738,18 @@ fn period_end(d: &RecurringData, date: Date) -> Option<Date> {
         .map_while(|n| run_date(start, &d.frequency, d.interval, n))
         .find(|r| *r > date)
         .map(|n| n - Duration::DAY)
+}
+
+/// A schedule's billing frequency in PINT AE's FreqBilling codes (IBT-008); none when no code fits.
+fn frequency_code(frequency: &str, interval: u32) -> Option<&'static str> {
+    Some(match (frequency, interval.max(1)) {
+        ("weekly", 1) => "WKY",
+        ("monthly", 1) => "MTH",
+        ("monthly", 3) | ("quarterly", 1) => "QTR",
+        ("monthly", 6) | ("quarterly", 2) => "HYR",
+        ("monthly", 12) | ("yearly", 1) => "YRL",
+        _ => return None,
+    })
 }
 
 /// The first day of the month after `d` (an accrual's reversal).
@@ -1768,8 +1820,15 @@ async fn checked_recurring(
         }
     }
     e.opt_text("message", &d.message, 4000);
+    if let Some(sub) = d.subscription.as_mut().filter(|_| kind == "invoice") {
+        sub.plan = sub.plan.trim().to_string();
+        e.text("subscription.plan", &sub.plan, 1, 100);
+    }
     e.finish()?;
     d.last_error = None;
+    if kind != "invoice" {
+        d.subscription = None;
+    }
     match kind {
         "bill" => return checked_bill(st, ctx, d).await,
         "journal" => return checked_journal(st, ctx, d).await,
@@ -1781,6 +1840,11 @@ async fn checked_recurring(
     d.template.issue_date = d.start_date.clone();
     d.template.due_date = None;
     d.template.supply_date = None;
+    // A continuous supply's runs state the period each bills (`run_once`, B106): the template's is its first run's.
+    if let Some(start) = v::parse_date(&d.start_date).filter(|_| d.template.flag(crate::pint_ae::FLAG_CONTINUOUS)) {
+        d.template.period_start = Some(start.to_string());
+        d.template.period_end = period_end(&d, start).map(|e| e.to_string());
+    }
     invoices::normalize(&mut d.template);
     invoices::validate(&d.template)?;
     // The invoices it makes carry the template's custom fields: checked as an invoice's.
@@ -1851,13 +1915,112 @@ async fn runs_done(st: &AppState, rid: Uuid) -> AppResult<u32> {
     Ok(n as u32)
 }
 
-struct RecurringRow {
+pub(crate) struct RecurringRow {
     id: Uuid,
     kind: String,
     next_run: Option<Date>,
     paused: bool,
-    data: RecurringData,
+    pub(crate) data: RecurringData,
     created_at: OffsetDateTime,
+}
+
+/// A recurring invoice schedule (`404` for another kind or company).
+pub(crate) async fn load_one_recurring(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<RecurringRow> {
+    load_recurring(st, ctx, Some(id), "invoice").await?.pop().ok_or_else(AppError::not_found)
+}
+
+/// An invoice schedule checked as `PUT /recurring/:id` checks it.
+pub(crate) async fn checked_invoice_schedule(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    d: RecurringData,
+) -> AppResult<RecurringData> {
+    checked_recurring(st, ctx, d, "invoice").await
+}
+
+/// The period of the run that `date` falls in: from that run's date to the day before the next one.
+pub(crate) fn period_of(d: &RecurringData, date: Date) -> Option<(Date, Date)> {
+    let start = v::parse_date(&d.start_date)?;
+    let run =
+        (0..10_000).map_while(|n| run_date(start, &d.frequency, d.interval, n)).take_while(|r| *r <= date).last()?;
+    Some((run, period_end(d, run)?))
+}
+
+/// Saves a schedule's data as the app changed it (a subscription's change or cancellation), with its next run.
+pub(crate) async fn save_recurring_data(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    data: &RecurringData,
+) -> AppResult<()> {
+    let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
+        .bind(id)
+        .fetch_one(&st.db)
+        .await?;
+    let next = next_after(data, last, runs_done(st, id).await?);
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::revisions::track(&mut tx, ctx, "recurring", id, data).await?;
+    sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(next)
+        .bind(seal_doc(&ctx.dek, "recurring", id, data))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn recurring_json(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    recurring_detail(st, ctx, id, "invoice").await
+}
+
+/// The latest invoice a schedule's runs made that is issued.
+pub(crate) async fn last_issued_run(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.invoice_id FROM recurring_runs r JOIN invoices i ON i.id = r.invoice_id \
+         WHERE r.recurring_id = $1 AND i.company_id = $2 AND i.status = 'issued' ORDER BY r.run_date DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?)
+}
+
+/// Every subscription: its schedule, the schedule's name and its plan and log.
+pub(crate) async fn subscriptions(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<Vec<(Uuid, String, crate::subscriptions::Subscription)>> {
+    Ok(load_recurring(st, ctx, None, "invoice")
+        .await?
+        .into_iter()
+        .filter_map(|r| Some((r.id, r.data.name.clone(), r.data.subscription?)))
+        .collect())
+}
+
+/// The customer portal's list of a company's subscriptions: per customer, the plan, the amount and how often, the next
+/// run, and the day a cancelled one ends.
+pub(crate) async fn portal_subscriptions(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Value)>> {
+    let today = invoices::today();
+    Ok(load_recurring(st, ctx, None, "invoice")
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            let s = r.data.subscription.as_ref()?;
+            // A subscription cancelled with effect from today or earlier is over: the portal lists the live ones.
+            if s.cancelled_on.as_deref().and_then(v::parse_date).is_some_and(|d| d <= today) {
+                return None;
+            }
+            let t = &r.data.template;
+            let fx = if t.currency == "AED" { Decimal::ONE } else { t.exchange_rate.unwrap_or(Decimal::ONE) };
+            let total = calc::compute_doc(&t.lines, &t.adjustments, &[], fx).tax_inclusive;
+            let row = json!({ "plan": s.plan, "currency": t.currency, "amount": total, "frequency": r.data.frequency,
+                              "interval": r.data.interval, "next_run": r.next_run.filter(|_| !r.paused).map(|d| d.to_string()),
+                              "ends": s.cancelled_on });
+            Some((t.customer_id?, row))
+        })
+        .collect())
 }
 
 async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, kind: &str) -> AppResult<Vec<RecurringRow>> {
@@ -1883,6 +2046,40 @@ async fn load_recurring(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, kind:
             })
         })
         .collect()
+}
+
+/// What recurring invoices and bills will bring in or pay out up to `to`, for the cash-flow forecast (B152): each run
+/// of a schedule not paused, from its next one, with its total in AED (an invoice's paid on its terms after the run, a
+/// bill's on the run's day; signed: money in positive) and the schedule's name.
+pub(crate) async fn forecast(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    to: Date,
+    terms: u32,
+) -> AppResult<Vec<(Date, Decimal, String)>> {
+    let mut out = Vec::new();
+    for kind in ["invoice", "bill"] {
+        for r in load_recurring(st, ctx, None, kind).await?.into_iter().filter(|r| !r.paused) {
+            let done = runs_done(st, r.id).await?;
+            let (amount, days) = match (&r.data.bill, kind) {
+                (Some(b), "bill") => (-calc::round2(b.totals().total_aed), 0),
+                (_, "invoice") => {
+                    let t = &r.data.template;
+                    let fx = if t.currency == "AED" { Decimal::ONE } else { t.exchange_rate.unwrap_or(Decimal::ONE) };
+                    let totals = calc::compute_doc(&t.lines, &t.adjustments, &[], fx);
+                    (totals.tax_inclusive_aed, r.data.due_days.unwrap_or(terms))
+                }
+                _ => continue,
+            };
+            for date in upcoming(&r.data, r.next_run, done, 60).iter().filter_map(|d| v::parse_date(d)) {
+                if date > to {
+                    break;
+                }
+                out.push((date + Duration::days(days.into()), amount, r.data.name.clone()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A schedule as listed. `customer_name` is the invoices' customer; a bill's supplier is `supplier_name`, a journal's
@@ -1974,6 +2171,10 @@ async fn recurring_detail(st: &AppState, ctx: &CompanyCtx, id: Uuid, kind: &str)
     }
     out["upcoming"] = json!(upcoming(&r.data, r.next_run, runs, 5));
     out["history"] = json!(history);
+    if let Some(s) = &r.data.subscription {
+        out["subscription"] = json!(s);
+        out["mrr"] = json!(s.mrr_on(invoices::today()));
+    }
     Ok(out)
 }
 
@@ -1999,7 +2200,15 @@ pub async fn insert_recurring(st: &AppState, ctx: &CompanyCtx, data: RecurringDa
 /// A new schedule of `kind` (`KINDS`).
 pub async fn insert_kind(st: &AppState, ctx: &CompanyCtx, data: RecurringData, kind: &str) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let data = checked_recurring(st, ctx, data, kind).await?;
+    let mut data = checked_recurring(st, ctx, data, kind).await?;
+    // A subscription's log starts with the schedule (new MRR); what a request says of it is the app's to keep.
+    if let Some(sub) = data.subscription.as_mut() {
+        let start = v::parse_date(&data.start_date).unwrap_or_else(invoices::today);
+        let mrr =
+            crate::subscriptions::monthly(crate::subscriptions::net(&data.template).1, &data.frequency, data.interval);
+        (sub.changes, sub.cancelled_on, sub.cancel_reason) = (Vec::new(), None, None);
+        sub.record(start, mrr, None, None);
+    }
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO recurring (id, company_id, next_run, data, kind) VALUES ($1, $2, $3, $4, $5)")
@@ -2033,8 +2242,24 @@ async fn read_recurring(
 
 async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringData, kind: &str) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    load_recurring(st, ctx, Some(id), kind).await?.pop().ok_or_else(AppError::not_found)?;
-    let data = checked_recurring(st, ctx, data, kind).await?;
+    let before = load_recurring(st, ctx, Some(id), kind).await?.pop().ok_or_else(AppError::not_found)?;
+    let mut data = checked_recurring(st, ctx, data, kind).await?;
+    // A subscription's log is the app's: kept, and a new price recorded from today (`/change` prorates).
+    if let Some(sub) = data.subscription.as_mut() {
+        let mrr =
+            crate::subscriptions::monthly(crate::subscriptions::net(&data.template).1, &data.frequency, data.interval);
+        let today = invoices::today();
+        match before.data.subscription {
+            Some(old) => {
+                (sub.changes, sub.cancelled_on, sub.cancel_reason) = (old.changes, old.cancelled_on, old.cancel_reason)
+            }
+            None => sub.changes = Vec::new(),
+        }
+        if sub.cancelled_on.is_none() {
+            let from = v::parse_date(&data.start_date).filter(|s| *s > today).unwrap_or(today);
+            sub.record(from, mrr, None, None);
+        }
+    }
     let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
         .bind(id)
         .fetch_one(&st.db)
@@ -2305,6 +2530,14 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             (input.rc_declared_on, input.customs_declaration, input.tax_free_tag) = (None, None, None);
             input.issue_date_reason = None; // why one document kept another date
             input.due_date = Some(due_from(date).to_string());
+            // A continuous supply's invoice states the period it bills and how often (IBT-008, B106).
+            if input.flag(crate::pint_ae::FLAG_CONTINUOUS) {
+                input.period_start = Some(date.to_string());
+                input.period_end = period_end(&data, date).map(|d| d.to_string());
+                // The schedule's code, else what the template chose (OTH, its notes saying how often).
+                input.billing_frequency =
+                    frequency_code(&data.frequency, data.interval).map(String::from).or(input.billing_frequency.take());
+            }
             async {
                 let id = invoices::insert_draft_in(ctx, &mut tx, input).await?;
                 crate::review::consider_in(&mut tx, ctx, "invoice", id, Some("rule")).await?;
@@ -3566,6 +3799,7 @@ mod tests {
             pay_url: Some("https://pay"),
             xml: false,
             pdf: true,
+            proforma: false,
         };
         let (subject, body) = compose(&f, "both", Some("Thank you"));
         assert!(subject.starts_with("Invoice INV-00007") && subject.contains("فاتورة"));
@@ -3576,5 +3810,8 @@ mod tests {
         let (subject, body) = compose(&Facts { kind: DocKind::Quote, ..f }, "en", None);
         assert_eq!(subject, "Quotation INV-00007 from Falcon");
         assert!(!body.contains("قبل") && body.contains("A PDF copy is attached."));
+        let (subject, body) = compose(&Facts { kind: DocKind::Order, proforma: true, date: None, ..f }, "both", None);
+        assert!(subject.starts_with("Proforma invoice INV-00007 from Falcon / فاتورة مبدئية"));
+        assert!(body.contains("It is not a tax invoice.") && body.contains("هذه ليست فاتورة ضريبية."));
     }
 }

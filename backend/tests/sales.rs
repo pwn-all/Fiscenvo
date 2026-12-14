@@ -1341,3 +1341,103 @@ async fn receipt_and_payment_vouchers() {
         )
         .await;
 }
+
+/// Subscriptions (B154): a 1,000 a month plan from 1 January 2027 upgraded to 1,500 on 16 January drafts a prorated
+/// invoice of 258.06 (16/31 of 500); MRR at the end of January is 1,500 with 1,000 new and 500 expansion; a
+/// downgrade credits the period's invoice; a cancellation effective 1 April ends the schedule on 31 March and shows
+/// as churn in April. A plain schedule is no subscription.
+#[tokio::test]
+async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
+    let cust = customer(&mut ceo, &base, "Oasis", Some("ap@oasis.ae"), "100765432100003").await;
+    let line = |price: &str| {
+        json!({ "description": "Analytics plan", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                     "unit_price": price, "tax_category": "S" })
+    };
+    let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2027-01-01", "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000", "lines": [line("1000")] });
+    let plain = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring"),
+            Some(json!({ "template": template.clone(), "frequency": "monthly", "start_date": "2027-01-01" })),
+        )
+        .await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/recurring/{}/change", plain["id"].as_str().unwrap()),
+            Some(json!({ "lines": [line("1500")] })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_subscription")));
+    let sub = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring"),
+            Some(json!({ "template": template, "frequency": "monthly", "start_date": "2027-01-01",
+               "subscription": { "plan": "Analytics Basic", "changes": [{ "date": "2020-01-01", "mrr": "99" }] } })),
+        )
+        .await;
+    let id = sub["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (sub["mrr"].as_str(), sub["subscription"]["changes"].as_array().unwrap().len()),
+        (Some("0"), 1),
+        "the log is the app's: it starts with the schedule (no MRR before 1 January)"
+    );
+    let up = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring/{id}/change"),
+            Some(json!({ "lines": [line("1500")], "plan": "Analytics Pro",
+               "date": "2027-01-16", "prorate": true, "reason": "More dashboards" })),
+        )
+        .await;
+    let inv = up["prorated_document_id"].as_str().unwrap().to_string();
+    let doc = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!((doc["kind"].as_str(), doc["lines"][0]["unit_price"].as_str()), (Some("invoice"), Some("258.06")));
+    assert!(doc["lines"][0]["description"].as_str().unwrap().contains("16 of 31 days"));
+    assert_eq!(up["template"]["lines"][0]["unit_price"], "1500", "the next runs bill the new plan");
+    let mrr = ceo.ok("GET", &format!("{base}/reports/mrr?from=2027-01&to=2027-04"), None).await;
+    let jan = &mrr["months"][0];
+    assert_eq!(
+        (jan["mrr"].as_str(), jan["arr"].as_str(), jan["new"].as_str(), jan["expansion"].as_str()),
+        (Some("1500.00"), Some("18000.00"), Some("1000.00"), Some("500.00"))
+    );
+    // A downgrade with nothing issued yet to credit.
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/recurring/{id}/change"),
+            Some(json!({ "lines": [line("1200")], "date": "2027-02-10", "prorate": true })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_credit")));
+    // Cancelled from 1 April: the schedule ends on 31 March, April shows the churn.
+    let (status, _) =
+        ceo.call("POST", &format!("{base}/recurring/{id}/cancel"), Some(json!({ "date": "2027-01-01" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "not on its first day");
+    let gone = ceo
+        .ok(
+            "POST",
+            &format!("{base}/recurring/{id}/cancel"),
+            Some(json!({ "date": "2027-04-01", "reason": "Budget cuts" })),
+        )
+        .await;
+    assert_eq!(
+        (gone["end_date"].as_str(), gone["subscription"]["cancelled_on"].as_str()),
+        (Some("2027-03-31"), Some("2027-04-01"))
+    );
+    let mrr = ceo.ok("GET", &format!("{base}/reports/mrr?from=2027-01&to=2027-04"), None).await;
+    let apr = &mrr["months"][3];
+    assert_eq!(
+        (apr["mrr"].as_str(), apr["churn"].as_str(), apr["active"].as_u64()),
+        (Some("0"), Some("1500.00"), Some(0))
+    );
+    assert_eq!(mrr["months"][2]["mrr"], "1500.00", "still there in March");
+    let (status, csv) = ceo.call("GET", &format!("{base}/reports/mrr?from=2027-01&to=2027-04&format=csv"), None).await;
+    assert!(status.is_success() && csv.as_str().unwrap().contains("Churn"));
+    let (status, _) =
+        ceo.call("POST", &format!("{base}/recurring/{id}/change"), Some(json!({ "lines": [line("1")] }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a cancelled subscription changes no more");
+}

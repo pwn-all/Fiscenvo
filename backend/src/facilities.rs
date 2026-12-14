@@ -311,6 +311,34 @@ fn reminder_date(f: &Stored) -> Option<Date> {
     expiry(&f.data).max(claim)
 }
 
+/// Loan instalments still to pay from `from` to `to`, for the cash-flow forecast (B152): of each open loan, the
+/// instalments the repayments so far have not covered (earliest first, as `expected` finds the next), in AED.
+pub async fn instalments(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    from: Date,
+    to: Date,
+) -> AppResult<Vec<(Date, Decimal, String)>> {
+    let all = load_all(st, ctx).await?;
+    if !all.iter().any(|f| f.kind == "loan") {
+        return Ok(Vec::new());
+    }
+    let moved = moved(st, ctx).await?;
+    let mut out = Vec::new();
+    for f in all.iter().filter(|f| f.kind == "loan" && !closed(f)) {
+        let mut ahead = moved.get(&f.id).map(|m| m.repaid).unwrap_or_default();
+        for r in schedule(&f.data) {
+            let paid = r.principal.min(ahead);
+            ahead -= paid;
+            let Some(date) = day(&r.date).filter(|_| r.principal > paid) else { continue };
+            if date <= to {
+                out.push((date.max(from), r.principal - paid + r.interest, f.data.name.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A loan's schedule: its instalments with what each repays and its interest.
 pub fn schedule(d: &FacilityData) -> Vec<Instalment> {
     let (Some(t), Some(start), Some(end)) = (&d.loan, day(&d.start), d.expiry.as_deref().and_then(day)) else {

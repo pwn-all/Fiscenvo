@@ -416,3 +416,131 @@ async fn invoices_book_on_their_date_of_supply() {
         ceo.call("POST", &format!("{base}/invoices/{}/issue", late["id"].as_str().unwrap()), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
 }
+
+/// The cash-flow forecast (B152): from today's bank balance, an invoice due in week 2 and a bill due in week 3 land
+/// in their weeks; moving the expected receipt changes the balances after it and names the first week below the
+/// low-balance alert; a what-if item counts only in its scenario; paying the invoice moves it into the opening balance
+/// without counting it twice; nothing posts.
+#[tokio::test]
+async fn cash_forecast_from_open_documents_and_what_ifs() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("cf-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003", "tin": "1001234567",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
+    let day = |n: i64| (today + time::Duration::days(n)).to_string();
+    ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main" }))).await;
+    let opening = json!({ "date": day(0), "memo": "Capital", "lines": [{ "account": "1010", "debit": "50000" },
+                                                                       { "account": "3000", "credit": "50000" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(opening)).await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC",
+            "trn": "100765432100003", "tin": "1007654321",
+            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inv = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invoices"),
+            Some(json!({ "customer_id": customer, "issue_date": day(0), "due_date": day(9),
+            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+            "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                        "unit_price": "10000", "tax_category": "S" }] })),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let bill = json!({ "date": day(0), "supplier_name": "Gulf Office Supplies", "supplier_country": "AE",
+                       "document_number": "GOS-1", "description": "Fit-out", "category": "office", "currency": "AED",
+                       "net_amount": "28571.43", "vat_amount": "1428.57", "treatment": "standard", "recoverable_percent": "100",
+                       "due_date": day(16) });
+    ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let url = format!("{base}/ledger/reports/cash-forecast");
+    let tb_before = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={}", day(1)), None).await;
+
+    let f = ceo.ok("GET", &url, None).await;
+    let closing = |f: &Value| -> Vec<Decimal> {
+        f["periods"].as_array().unwrap().iter().take(5).map(|p| num(&p["closing"])).collect()
+    };
+    assert_eq!(num(&f["opening"]), dec("50000"), "today's bank balance");
+    assert_eq!(f["periods"].as_array().unwrap().len(), 13);
+    assert_eq!(closing(&f), [dec("50000"), dec("60500"), dec("30500"), dec("30500"), dec("30500")]);
+    assert_eq!(f["shortfall"], Value::Null);
+
+    // The low-balance alert at 40,000 names week 3; the receipt moved to week 5 makes week 2 the first below it.
+    ceo.ok("PUT", &format!("{base}/ledger/forecast-settings"), Some(json!({ "low_balance": "40000" }))).await;
+    assert_eq!(ceo.ok("GET", &url, None).await["low"], day(14));
+    ceo.ok(
+        "POST",
+        &format!("{base}/ledger/forecast-items"),
+        Some(json!({ "document_id": inv, "date": day(30), "description": "Promised end of month" })),
+    )
+    .await;
+    let late = ceo.ok("GET", &url, None).await;
+    assert_eq!(closing(&late), [dec("50000"), dec("50000"), dec("20000"), dec("20000"), dec("30500")]);
+    assert_eq!(late["low"], day(14));
+    // A what-if counts in its scenario only.
+    let what_if = json!({ "date": day(3), "amount": "-25000", "description": "New van", "scenario": "expansion" });
+    ceo.ok("POST", &format!("{base}/ledger/forecast-items"), Some(what_if)).await;
+    assert_eq!(closing(&ceo.ok("GET", &url, None).await)[0], dec("50000"));
+    let with = ceo.ok("GET", &format!("{url}?scenario=expansion"), None).await;
+    assert_eq!((closing(&with)[0], with["shortfall"].as_str()), (dec("25000"), Some(day(14).as_str())));
+    assert_eq!(with["scenarios"], json!(["expansion"]));
+
+    // Paid today: in the opening balance, out of the flows, never twice.
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{inv}/payments"),
+        Some(json!({ "date": day(0), "amount": "10500", "method": "30" })),
+    )
+    .await;
+    let paid = ceo.ok("GET", &url, None).await;
+    assert_eq!(num(&paid["opening"]), dec("60500"));
+    assert!(!paid["flows"].as_array().unwrap().iter().any(|f| f["source"] == "receivable"));
+    assert_eq!(closing(&paid)[2], dec("30500"));
+    // Six months, a download, and nothing posted by any of it.
+    assert_eq!(ceo.ok("GET", &format!("{url}?months=6"), None).await["periods"].as_array().unwrap().len(), 6);
+    let (status, _) = ceo.call("GET", &format!("{url}?weeks=27"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, csv) = ceo.call("GET", &format!("{url}?format=csv"), None).await;
+    assert!(status.is_success() && csv.as_str().unwrap().contains("Closing"), "{csv}");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={}", day(1)), None).await;
+    let cash = |tb: &Value, code: &str| {
+        tb["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["code"] == code)
+            .map(|r| num(&r["debit"]) - num(&r["credit"]))
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        (cash(&tb_before, "3000"), cash(&tb, "3000")),
+        (dec("-50000"), dec("-50000")),
+        "the forecast posts nothing"
+    );
+}

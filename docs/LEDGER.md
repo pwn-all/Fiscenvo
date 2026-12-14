@@ -37,14 +37,15 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1120 PDC receivable (cheques in hand), 1170 Undeposited funds, 1190 Margin deposits (restricted cash), 1310 Input VAT
+1105 Retention receivable, 2010 Retention payable, 1120 PDC receivable (cheques in hand), 1170 Undeposited funds, 1190 Margin deposits (restricted cash), 1310 Input VAT
 suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2060 PDC payable (cheques issued), 2310 Pension
 contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air ticket
 provision, 2610 Bank borrowings, 2620 Accrued interest payable, 4150 Interest income, 6305 Employer pension
 contributions, 6320 Staff benefits, 6330 Leave salary, 6340 Air tickets, 6950 Bad debts, 7150 Interest expense, 1520
 Right-of-use assets, 1592 Accumulated depreciation on rights of use, 2630 Current and 2640 Non-current lease
 liabilities, 7160 Lease interest, 7210 Right-of-use depreciation, 7310 Unrealised exchange differences and 7370 Tax
-penalties (`ledger::ROLE_ACCOUNTS`) are kept for a role: cheques of the register held until they clear, and those
+penalties (`ledger::ROLE_ACCOUNTS`) are kept for a role: retention customers hold back on progress invoices and
+retention held back on subcontractors' bills ([below](#retention)), cheques of the register held until they clear, and those
 issued until the bank pays them ([BANK.md](BANK.md#cheques)), cheques and cash received and not yet deposited
 ([BANK.md](BANK.md#recorded-receipts)), margins, loans and their interest accrued ([FACILITIES.md](FACILITIES.md)),
 input VAT of
@@ -63,7 +64,7 @@ chart shows every role account; `GET /ledger/accounts` gives it with `role`, its
 their codes under the same lock as `POST /ledger/accounts`, so a company's role codes never change. Every posting and
 check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
-to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
+to it is refused with `409 no_free_code` (an invoice with retention or releasing it, a bill's retention, a supplier advance or its application to a bill, a loan, a payroll run with
 pensions, instalments, savings-scheme contributions, leave or ticket provisions, a staff-benefits line without an
 account of its own, a bill to pay later, a supplier's bad-debt notice, or a bank facility's posting or bank line).
 
@@ -329,6 +330,27 @@ kept with the sale (`sale.disposal`). A return clears the register's treatment; 
 its return and their reversal is reported on the credit note's date. Any invoice or credit note with an asset line
 is refused (`409 period_locked`) when it would change a scheme entry dated in a closed period. Asset lines need full
 Accounting access ([SECURITY-MODEL.md](SECURITY-MODEL.md#access-per-area)).
+
+### Retention
+
+Retention ([SALES-ORDERS.md](SALES-ORDERS.md#retention), B151) waits in 1105 Retention receivable, accrual basis,
+source `invoice` and `retention`; the code is frozen on the document when it is issued (`InvoiceDoc::retention_account`).
+
+| Event | Entry |
+| --- | --- |
+| Invoice, retention with VAT upfront | Dr 1100 the total less what is held, Dr 1105 what is held, Cr 4000 net, Cr 2100 VAT on the whole |
+| Its release (`retention`, on its date) | Dr 1100, Cr 1105 (at the invoice's rate; the last one takes what is left in AED) |
+| Invoice, VAT on release | Dr 1100 the total due, Dr 1105 the net left off, Cr 4000 the work certified, Cr 2100 VAT on what is billed |
+| The release's tax invoice | Dr 1100 with its VAT, Cr 1105 at the rate the retention came in at, Cr 2100; a different rate is an exchange difference (7300) |
+| Write-off (`retention`) | Dr 6950 Bad debts (the company's code of it), Cr 1105 |
+
+Work certified is revenue when certified whatever is held (IFRS 15.105-107: a contract asset until the customer owes
+it). On the cash basis retention moves nothing until it is paid. On bills, retention held back is a payment
+(`method: "retention"`): Dr 2000 / Cr 2010 Retention payable, and its release Dr 2010 / Cr 2000, no money moved and
+nothing on the cash basis ([PURCHASING.md](PURCHASING.md#retention)).
+
+**Loyalty points** redeemed at the till ([POS.md](POS.md#loyalty-points)) are a payment of the sale out of 2400
+Deferred revenue and customer advances, where the points earned wait as a liability (IFRS 15.B39-B43).
 
 ## Credit notes, refunds and supplier credit notes
 

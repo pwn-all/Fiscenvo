@@ -78,6 +78,12 @@ import * as treasury from './modules/treasury.ts';
 import * as receivables from './modules/receivables.ts';
 import * as cheques from './modules/cheques.ts';
 import * as workflows from './modules/workflows.ts';
+import * as contracts from './modules/contracts.ts';
+import * as pricing from './modules/pricing.ts';
+import * as forecast from './modules/forecast.ts';
+import * as dirham from './modules/dirham.ts';
+import * as subscriptions from './modules/subscriptions.ts';
+import * as loyalty from './modules/loyalty.ts';
 import * as compliance from './modules/compliance.ts';
 import * as vatgroup from './modules/vatgroup.ts';
 import * as ctextras from './modules/ctextras.ts';
@@ -160,6 +166,12 @@ export const en = {
 	...receivables.en,
 	...cheques.en,
 	...workflows.en,
+	...contracts.en,
+	...pricing.en,
+	...forecast.en,
+	...dirham.en,
+	...subscriptions.en,
+	...loyalty.en,
 	...compliance.en,
 	...vatgroup.en,
 	...ctextras.en,
@@ -247,6 +259,12 @@ export const ar: Record<Key, string> = {
 	...receivables.ar,
 	...cheques.ar,
 	...workflows.ar,
+	...contracts.ar,
+	...pricing.ar,
+	...forecast.ar,
+	...dirham.ar,
+	...subscriptions.ar,
+	...loyalty.ar,
 	...compliance.ar,
 	...vatgroup.ar,
 	...ctextras.ar,

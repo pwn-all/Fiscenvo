@@ -34,11 +34,11 @@ use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
 use crate::custom_fields::{self as cf, Values};
 use crate::customers::{self, Customer};
 use crate::error::{AppError, AppResult};
-use crate::invoices::{self, Attribute, InvoiceInput, Line, OrderLine, Stored};
+use crate::invoices::{self, Attribute, Certificate, InvoiceInput, Line, OrderLine, Retention, Stored};
 use crate::items::{Component, Event, EventKind, LotLine};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::sales::{DocKind, DocView, SendReq};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, crypto, inventory, pdf, rfc3339};
 
 const ORDERS: &str = "sales_orders";
@@ -81,6 +81,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/sales-orders/{id}/deliver", post(deliver_route))
         .route("/api/companies/{cid}/sales-orders/{id}/invoice", post(invoice_route))
         .route("/api/companies/{cid}/sales-orders/{id}/deposit", post(deposit_route))
+        .route("/api/companies/{cid}/sales-orders/{id}/variation", post(variation_route))
         .route("/api/companies/{cid}/sales-orders/{id}/pdf", get(order_pdf))
         .route("/api/companies/{cid}/sales-orders/{id}/share", post(order_share))
         .route("/api/companies/{cid}/sales-orders/{id}/email", post(order_email))
@@ -497,7 +498,7 @@ fn progress(o: &Order, b: &Book) -> Vec<Value> {
             let to_deliver = if g { (l.quantity - t.delivered).max(Decimal::ZERO) } else { Decimal::ZERO };
             let base = if g { t.delivered } else { l.quantity };
             json!({ "line": i, "goods": g, "ordered": l.quantity, "delivered": t.delivered, "invoiced": t.invoiced,
-                    "drafted": t.drafted, "to_deliver": to_deliver,
+                    "drafted": t.drafted, "to_deliver": to_deliver, "on_hand": null, // set for catalogue items
                     "to_invoice": (base - t.invoiced - t.drafted).max(Decimal::ZERO) })
         })
         .collect()
@@ -912,6 +913,12 @@ pub async fn check_invoice(
     below_zero(s, &t, &mut e);
     e.finish()?;
     freeze_rates(&book.invoices, s);
+    // A progress certificate states the order's progress as it stands when issued (B151).
+    if let Some(o) =
+        s.doc.input.sales_order_id.and_then(|o| book.order(o)).filter(|_| s.doc.input.certificate.is_some())
+    {
+        s.doc.input.certificate = Some(certificate(o, &book.invoices, &s.doc.input.lines, Some(s.id)));
+    }
     let mut taken: HashMap<OrderLine, Decimal> = HashMap::new();
     let mut places: Vec<Uuid> = Vec::new();
     for l in s.doc.input.lines.iter_mut() {
@@ -1092,10 +1099,148 @@ fn freeze_rates(docs: &[Stored], s: &mut Stored) {
     }
 }
 
-/// A draft invoice of what an order can bill now: delivered goods and services not yet invoiced, dated
-/// today with the earliest delivery as the date of supply (Executive Regulation Art. 59(1)(f)), less what is
-/// left of the order's deposits.
-pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
+/// A progress certificate (B151): how far each order line is, cumulative to date. Without it an order bills what is
+/// delivered (goods) or ordered (services) and not yet invoiced.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProgressIn {
+    /// One cumulative percent for every line.
+    pub percent: Option<Decimal>,
+    pub lines: Vec<ProgressLine>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProgressLine {
+    pub line: usize,
+    /// Cumulative to date: a percent of the ordered quantity, a quantity, or an amount excl. VAT (billed as the
+    /// nearest quantity of four decimals).
+    pub percent: Option<Decimal>,
+    pub quantity: Option<Decimal>,
+    pub amount: Option<Decimal>,
+}
+
+impl ProgressIn {
+    fn certifies(&self) -> bool {
+        self.percent.is_some() || !self.lines.is_empty()
+    }
+}
+
+/// The cumulative quantity each certified line reaches: within what is ordered (`out_of_range`, so 100% at most), not
+/// below what invoices already bill (`below_billed`) and, for goods, not beyond what is delivered (`not_delivered`:
+/// goods are invoiced as delivered). `None` without a certificate.
+fn certified(o: &Order, b: &Book, req: &ProgressIn) -> AppResult<Option<BTreeMap<usize, Decimal>>> {
+    if !req.certifies() {
+        return Ok(None);
+    }
+    let lines = &o.doc.input.lines;
+    let asks: Vec<(String, ProgressLine)> = match req.percent {
+        Some(p) => (0..lines.len())
+            .map(|i| ("".into(), ProgressLine { line: i, percent: Some(p), ..Default::default() }))
+            .collect(),
+        None => req
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(k, x)| {
+                (
+                    format!("lines.{k}."),
+                    ProgressLine { line: x.line, percent: x.percent, quantity: x.quantity, amount: x.amount },
+                )
+            })
+            .collect(),
+    };
+    let mut e = Errors::default();
+    if asks.len() > 500 {
+        e.add("lines", "too_long");
+    }
+    let t = o.totals();
+    let mut out = BTreeMap::new();
+    for (f, x) in asks {
+        let Some(l) = lines.get(x.line) else {
+            e.add(format!("{f}line"), "invalid");
+            continue;
+        };
+        let net = t.lines[x.line].net;
+        let (field, cumulative) = match (x.percent, x.quantity, x.amount) {
+            (Some(p), None, None) => (
+                "percent",
+                (p >= Decimal::ZERO && p <= Decimal::ONE_HUNDRED).then(|| l.quantity * p / Decimal::ONE_HUNDRED),
+            ),
+            (None, Some(q), None) => ("quantity", (q >= Decimal::ZERO && q <= l.quantity).then_some(q)),
+            (None, None, Some(a)) => {
+                ("amount", (a >= Decimal::ZERO && a <= net && !net.is_zero()).then(|| l.quantity * a / net))
+            }
+            (None, None, None) => {
+                e.add(format!("{f}percent"), "required");
+                continue;
+            }
+            _ => {
+                e.add(format!("{f}percent"), "invalid");
+                continue;
+            }
+        };
+        let field = format!("{f}{field}");
+        let Some(q) =
+            cumulative.map(|q| q.round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+        else {
+            e.add(field, "out_of_range");
+            continue;
+        };
+        let tally = b.tally(o.key(x.line));
+        if q < tally.invoiced + tally.drafted {
+            e.add(field, "below_billed");
+        } else if goods(l) && q > tally.delivered {
+            e.add(field, "not_delivered");
+        } else if out.insert(x.line, q).is_some() {
+            e.add(format!("{f}line"), "duplicate");
+        }
+    }
+    e.finish()?;
+    Ok(Some(out))
+}
+
+/// The order's retention terms for one more of its invoices: its cap less what its other invoices (issued and drafts)
+/// withheld; none once the cap is reached. `skip`: an invoice left out.
+fn retention_for(o: &Order, docs: &[Stored], skip: Option<Uuid>) -> Option<Retention> {
+    let mut r = o.doc.input.retention.clone()?;
+    if let Some(cap) = r.cap {
+        let used: Decimal = docs
+            .iter()
+            .filter(|s| s.kind == "invoice" && s.doc.input.sales_order_id == Some(o.id) && Some(s.id) != skip)
+            .map(|s| s.doc.input.retention_withheld(&s.doc.totals()))
+            .sum();
+        r.cap = Some(cap - used).filter(|c| *c > Decimal::ZERO);
+        r.cap?;
+    }
+    Some(r)
+}
+
+/// The certificate an invoice of order `o` billing `lines` makes: the order's net its issued invoices billed before
+/// (`skip`: the invoice itself) and with these lines, and its number among the order's certificates.
+fn certificate(o: &Order, docs: &[Stored], lines: &[Line], skip: Option<Uuid>) -> Certificate {
+    let of_order = |l: &Line| l.order_line.is_some_and(|k| k.id == o.id);
+    let mine = calc::compute(lines, &[], Decimal::ONE);
+    let this: Decimal = lines.iter().zip(&mine.lines).filter(|(l, _)| of_order(l)).map(|(_, lt)| lt.net).sum();
+    let (mut previous, mut number) = (Decimal::ZERO, 1);
+    for s in docs.iter().filter(|s| s.issued() && s.kind == "invoice" && Some(s.id) != skip) {
+        if s.doc.input.sales_order_id != Some(o.id) || s.doc.input.debit_note.is_some() {
+            continue;
+        }
+        let t = s.doc.totals();
+        previous +=
+            s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| of_order(l)).map(|(_, lt)| lt.net).sum::<Decimal>();
+        number += u32::from(s.doc.input.certificate.is_some());
+    }
+    let contract = o.totals().line_total;
+    Certificate { number, order_number: o.number.clone(), contract, previous, to_date: previous + this }
+}
+
+/// A draft invoice of what an order can bill now, dated today with the earliest delivery as the date of supply
+/// (Executive Regulation Art. 59(1)(f)), less the order's deposits (all that is left of them, or its advance recovery
+/// share): delivered goods and services not yet invoiced, or with a progress certificate (`req`) each line's
+/// increment to its cumulative progress. The order's retention terms go with it (B151).
+pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ProgressIn) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
@@ -1104,10 +1249,18 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
     if !o.open() {
         return Err(AppError::conflict("status", "Confirm the order first"));
     }
+    let wanted = certified(o, &book, &req)?;
     let mut lines = Vec::new();
     for (i, l) in o.doc.input.lines.iter().enumerate() {
         let t = book.tally(o.key(i));
-        let base = if goods(l) { t.delivered } else { l.quantity };
+        let base = match &wanted {
+            Some(w) => match w.get(&i) {
+                Some(q) => *q,
+                None => continue,
+            },
+            None if goods(l) => t.delivered,
+            None => l.quantity,
+        };
         let qty = base - t.invoiced - t.drafted;
         if qty > Decimal::ZERO {
             lines.push(Line { quantity: qty, order_line: Some(o.key(i)), deposit_id: None, ..l.clone() });
@@ -1124,6 +1277,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
     let mut delivery = o.doc.input.delivery.clone().unwrap_or_default();
     delivery.date = delivered().map(|w| w.0.to_string()).max().or(delivery.date);
     let delivery = Some(delivery).filter(|d| *d != invoices::Delivery::default());
+    let certificate = wanted.is_some().then(|| certificate(o, &book.invoices, &lines, None));
     let lines = with_deductions(&book.invoices, o, lines);
     let input = InvoiceInput {
         issue_date: today.to_string(),
@@ -1133,6 +1287,9 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
         deposit: false,
         lines,
         delivery,
+        retention: retention_for(o, &book.invoices, None),
+        advance_recovery: None,
+        certificate,
         // The order's sales fields, as a quote's carry to its invoice.
         custom_fields: cf::copied(&cf::load(st, ctx).await?, "sales", &o.doc.input.custom_fields),
         ..o.doc.input.clone()
@@ -1144,11 +1301,16 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResu
     Ok(inv)
 }
 
-/// The lines plus what is left of the order's deposits, deducted up to the net they bill in each category.
+/// The lines plus what is left of the order's deposits, deducted up to the net they bill in each category, or up to
+/// the order's advance recovery share of it (B151: a 10% advance recovered 10% a certificate).
 fn with_deductions(docs: &[Stored], o: &Order, mut lines: Vec<Line>) -> Vec<Line> {
     let left = deposits_left(docs, None);
-    let mut room: BTreeMap<String, Decimal> =
-        calc::compute(&lines, &[], Decimal::ONE).breakdown.into_iter().map(|b| (b.category, b.taxable)).collect();
+    let share = |n: Decimal| o.doc.input.advance_recovery.map_or(n, |p| round2(n * p / Decimal::ONE_HUNDRED));
+    let mut room: BTreeMap<String, Decimal> = calc::compute(&lines, &[], Decimal::ONE)
+        .breakdown
+        .into_iter()
+        .map(|b| (b.category, share(b.taxable)))
+        .collect();
     let mut deps: Vec<&Stored> =
         docs.iter().filter(|s| left.contains_key(&s.id) && s.doc.input.sales_order_id == Some(o.id)).collect();
     deps.sort_by_key(|s| s.id);
@@ -1187,6 +1349,7 @@ async fn checked_input(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInput)
         l.deposit_id = None;
     }
     invoices::normalize(&mut input);
+    input.lines.retain(|l| !l.retention); // an order holds retention terms; its invoices withhold (B151)
     invoices::validate(&input)?;
     customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
         .await
@@ -1352,10 +1515,25 @@ async fn order_json(st: &AppState, ctx: &CompanyCtx, o: &Order, b: &Book) -> App
     let extra = json!({
         "quote": quote, "quote_id": o.quote_id, "progress": progress, "to_invoice": to_invoice,
         "deadline": due.map(|d| d.to_string()), "overdue": due.is_some_and(|d| today > d),
-        "deliveries": deliveries, "invoices": docs,
+        "deliveries": deliveries, "invoices": docs, "contract": contract(o, b).0,
     });
     out.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
     Ok(out)
+}
+
+/// Progress billing of an order (B151): its value (net), what its issued invoices certified, how much that is of the
+/// value, the retention its invoices still hold (also returned on its own) and what is left of its deposits.
+fn contract(o: &Order, b: &Book) -> (Value, Decimal) {
+    let value = o.totals().line_total;
+    let certified = certificate(o, &b.invoices, &[], None).to_date;
+    let mine = || b.invoices.iter().filter(|s| s.doc.input.sales_order_id == Some(o.id));
+    let held: Decimal = mine().filter_map(|s| crate::retention::state(s, &b.invoices)).map(|h| h.held).sum();
+    let left = deposits_left(&b.invoices, None);
+    let advance_left: Decimal = mine().filter_map(|s| left.get(&s.id)).flat_map(|m| m.values()).sum();
+    let percent = if value.is_zero() { Decimal::ZERO } else { round2(certified * Decimal::ONE_HUNDRED / value) };
+    let out = json!({ "value": value, "certified": certified, "percent": percent, "to_bill": value - certified,
+                      "retention_held": held, "advance_left": advance_left });
+    (out, held)
 }
 
 fn order_summary(o: &Order, b: &Book, waiting: &[(Date, Uuid, usize, Decimal)], today: Date) -> Value {
@@ -1591,9 +1769,66 @@ async fn invoice_route(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    InputOr(req): InputOr<ProgressIn>,
 ) -> AppResult<Response> {
-    let inv = invoice_order(&st, &ctx, id).await?;
+    let inv = invoice_order(&st, &ctx, id, req).await?;
     Ok((StatusCode::CREATED, Json(json!({ "invoice_id": inv }))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VariationIn {
+    lines: Vec<Line>,
+}
+
+/// An approved variation (B151): lines added to a confirmed order. Its lines, deliveries and invoices so far stay; the
+/// contract value grows and later certificates bill the new lines too.
+async fn variation_route(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<VariationIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    if req.lines.is_empty() {
+        return Err(AppError::field("lines", "required"));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, &ctx, &[id]).await?;
+    let mut o = load_order(&st, &ctx, id).await?;
+    if o.status != "confirmed" {
+        return Err(AppError::conflict("status", "Variations are added to confirmed orders"));
+    }
+    let before = o.doc.input.lines.len();
+    let mut input = o.doc.input.clone();
+    input.lines.extend(req.lines);
+    let checked = checked_input(&st, &ctx, input).await.map_err(|e| match e {
+        // Errors name the request's lines, not the order's.
+        AppError::Validation(fields) => AppError::Validation(
+            fields
+                .into_iter()
+                .map(|(f, c)| match f.strip_prefix("lines.").and_then(|r| r.split_once('.')) {
+                    Some((n, rest)) if n.parse::<usize>().is_ok_and(|n| n >= before) => {
+                        (format!("lines.{}.{rest}", n.parse::<usize>().unwrap_or(0) - before), c)
+                    }
+                    _ => (f, c),
+                })
+                .collect(),
+        ),
+        e => e,
+    })?;
+    // The order's own lines never change.
+    o.doc.input.lines.extend(checked.lines.into_iter().skip(before));
+    save_order(&mut tx, &ctx, &mut o).await?;
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "sales_order.variation",
+        json!({ "sales_order_id": id, "lines": o.doc.input.lines.len() - before }),
+    )
+    .await;
+    crate::rules::emit(&st, ctx.id, "sales_order", id, "updated", &[], &[]).await;
+    Ok(Json(order_out(&st, &ctx, id).await?))
 }
 
 async fn deposit_route(
@@ -2328,7 +2563,7 @@ async fn proof_file(
 pub async fn invoice_from_note(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
     if let Some(o) = load_note(st, ctx, id).await?.order_id {
-        return invoice_order(st, ctx, o).await;
+        return invoice_order(st, ctx, o, ProgressIn::default()).await;
     }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
@@ -2421,6 +2656,7 @@ fn order_print(o: &Order, seller: CompanyProfile, buyer: Option<Customer>, field
         simplified: false,
         principal: None,
         fields,
+        proforma: false,
     }
 }
 
@@ -2501,6 +2737,7 @@ fn note_print(
         simplified: false,
         principal: None,
         fields,
+        proforma: false,
     }
 }
 
@@ -2613,6 +2850,7 @@ async fn order_pdf(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<crate::sales::PrintQuery>,
 ) -> AppResult<Response> {
     let o = load_order(&st, &ctx, id).await?;
     let buyer = match (&o.doc.customer, o.doc.input.customer_id) {
@@ -2621,7 +2859,8 @@ async fn order_pdf(
         _ => None,
     };
     let fields = printed(&st, &ctx, "sales", &o.doc.input.custom_fields).await?;
-    crate::sales::pdf_response(order_print(&o, ctx.profile(&st.db).await?, buyer, fields)).await
+    let doc = order_print(&o, ctx.profile(&st.db).await?, buyer, fields);
+    crate::sales::pdf_response(pdf::Doc { proforma: q.proforma(), ..doc }).await
 }
 
 async fn note_pdf(
@@ -2849,6 +3088,34 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
             ];
             (rows, header, total)
         }
+        "progress" => {
+            let mut total = Decimal::ZERO;
+            let rows = b
+                .orders
+                .iter()
+                .filter(|o| o.open())
+                .filter(|o| o.doc.input.retention.is_some() || b.invoices.iter().any(|s| s.doc.input.sales_order_id == Some(o.id) && s.doc.input.certificate.is_some()))
+                .map(|o| {
+                    let (c, held) = contract(o, &b);
+                    total += round2(held * o.fx());
+                    let mut row = json!({ "order_id": o.id, "number": o.number, "customer_name": name(o), "currency": o.doc.input.currency });
+                    row.as_object_mut().expect("object").extend(c.as_object().expect("object").clone());
+                    row
+                })
+                .collect();
+            let header = vec![
+                ("number", "Order"),
+                ("customer_name", "Customer"),
+                ("currency", "Currency"),
+                ("value", "Contract value"),
+                ("certified", "Certified to date"),
+                ("percent", "Complete %"),
+                ("to_bill", "To bill"),
+                ("retention_held", "Retention held"),
+                ("advance_left", "Advance to recover"),
+            ];
+            (rows, header, total)
+        }
         "uninvoiced" => {
             let mut rows = Vec::new();
             for (date, note, i, qty) in b.waiting(false) {
@@ -2892,6 +3159,7 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
     let title = match view.as_str() {
         "open" => "Open sales orders",
         "backlog" => "Order backlog",
+        "progress" => "Progress billing",
         _ => "Deliveries not invoiced",
     };
     ctx.audit(&st.db, "sales_order.report_exported", json!({ "view": view, "format": format })).await;
@@ -2980,10 +3248,11 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "invoice_sales_order",
         description: "Create a draft invoice of what a sales order can bill now: delivered goods and services not \
-                      yet invoiced, less its deposits. Issuing stays a separate step.",
+                      yet invoiced, less its deposits; with `percent`, a progress certificate billing every line up to \
+                      that cumulative percent complete. Issuing stays a separate step.",
         access: Access::Write,
         min_role: Role::Accountant,
-        schema: || obj(json!({ "order": { "type": "string" } }), &["order"]),
+        schema: || obj(json!({ "order": { "type": "string" }, "percent": { "type": "number" } }), &["order"]),
     },
     Tool {
         name: "request_deposit",
@@ -3117,7 +3386,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "invoice_sales_order" => {
                 let id = find_order(st, ctx, &text(input, "order").unwrap_or_default()).await?;
-                let inv = invoice_order(st, ctx, id).await?;
+                let req = ProgressIn { percent: dec(&input["percent"]), ..Default::default() };
+                let inv = invoice_order(st, ctx, id, req).await?;
                 Ok((json!({ "invoice_draft": { "id": inv } }), card("Invoice draft from the sales order".into(), format!("{base}/invoices/{inv}"))))
             }
             "request_deposit" => {

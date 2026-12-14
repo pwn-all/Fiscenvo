@@ -115,6 +115,7 @@
 		</div>
 		{#if canWrite()}
 			<div class="row">
+				<a class="btn" href="/c/{cid}/items/price-lists"><Icon name="sliders" size={18} />{t('pl.title')}</a>
 				{#if aiOn}<button class="btn" onclick={() => (aiOpen = true)}><Icon name="chat" size={18} />{t('items.add_ai')}</button>{/if}
 				<button class="btn primary" onclick={() => (creating = true)}><Icon name="plus" size={18} />{t('items.new')}</button>
 			</div>

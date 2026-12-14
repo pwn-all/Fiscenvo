@@ -757,6 +757,10 @@ test('point of sale: tenders, change and banknotes', () => {
 	assert.deepEqual(tenderState('63.00', '40', '20'), { left: '3.00', change: '0.00', error: null });
 	assert.equal(tenderState('63.00', '70', '').error, 'card_over');
 	assert.equal(tenderState('63.00', '', '1.234').error, 'invalid');
+	// Loyalty points pay part of it (B155): cash settles the rest, with change; never more points than the total.
+	assert.deepEqual(tenderState('110.25', '', '110', undefined, '5.00'), { left: '0.00', change: '4.75', error: null });
+	assert.deepEqual(tenderState('110.25', '', '100', undefined, '5.00'), { left: '5.25', change: '0.00', error: null });
+	assert.equal(tenderState('110.25', '', '', undefined, '110.26').error, 'invalid');
 	assert.equal(tenderState('100.00', '', '200', { amount: '-10', rate: '3.6725' }).error, 'invalid', 'negative foreign cash');
 	assert.equal(tenderState('100.00', '', '-10', { amount: '50', rate: '3.6725' }).error, 'invalid', 'negative cash');
 	assert.deepEqual(tenders('40', '30'), [{ method: 'card', amount: '40' }, { method: 'cash', amount: '30' }]);
@@ -1119,6 +1123,9 @@ test('access per area: pages map to the server areas; only levels up to the role
 	assert.deepEqual(areasOf(`${c}/projects`), ['projects'], 'time tracking needs projects only (review codex#3)');
 	assert.deepEqual(areasOf(`${c}/reports/vat`), ['tax']);
 	assert.deepEqual(areasOf(`${c}/reports/cash`), ['tax', 'purchases']);
+	assert.deepEqual(areasOf(`${c}/reports/retention`), ['sales']);
+	assert.deepEqual(areasOf(`${c}/reports/forecast`), ['accounting']);
+	assert.deepEqual(areasOf(`${c}/reports/subscriptions`), ['sales']);
 	assert.deepEqual(areasOf(`${c}/suppliers/x`), ['purchases']);
 	assert.deepEqual(areasOf(`${c}/supplier-payments/x`), ['purchases', 'bank'], 'batches pay from a bank account');
 	assert.deepEqual(areasOf(`${c}/settings`), []);
@@ -1910,4 +1917,26 @@ test('ageing buckets and open items from a spreadsheet', () => {
 	assert.deepEqual([m.number, m.date, m.due_date, m.contact, m.total, m.open, m.credit], [0, 1, 2, 3, 5, 6, 7]);
 	const row = mapOpening(['INV-7', '31/12/2026', '30/01/2027', 'Oasis', 'aed', '1,050.00', '(500.00)', 'Credit Note'], m, 'DMY');
 	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', open: '500.00', credit: true });
+});
+
+import { DIRHAM, withDirham } from './dirham.ts';
+import { retentionParts } from './calc.ts';
+
+test('the Dirham sign replaces AED, left of the amount (B158)', () => {
+	const s = withDirham(1234.5, 'en-AE');
+	assert.ok(s.includes(DIRHAM) && s.includes('1,234.50') && !s.includes('AED'), s);
+	assert.ok(s.indexOf(DIRHAM) < s.indexOf('1,234.50'), 'the sign comes first');
+	assert.ok(withDirham(-5, 'en-AE').includes(`-${DIRHAM}`), 'a minus before the sign');
+});
+
+test('retention is withheld per tax category as the server does (B151)', () => {
+	const line = (price: string, cat: 'S' | 'Z', extra: Partial<Line> = {}): Line => ({ description: 'x', item_type: 'S', quantity: '1', unit_code: 'C62', unit_price: price, tax_category: cat, ...extra });
+	// 10% of 300,000 certified; the advance deduction does not count.
+	const parts = retentionParts([line('300000', 'S'), line('30000', 'S', { quantity: '-1', deposit_id: 'd' })], { percent: '10' });
+	assert.deepEqual(parts.map((p) => [p.category, fmtCents(p.cents)]), [['S', '30000.00']]);
+	// Two categories share it in proportion, the last taking the rounding; a cap limits the whole.
+	const two = retentionParts([line('100.01', 'S'), line('200', 'Z')], { percent: '10' });
+	assert.deepEqual(two.map((p) => fmtCents(p.cents)), ['10.00', '20.00']);
+	const capped = retentionParts([line('1000', 'S')], { percent: '10', cap: '50' });
+	assert.equal(fmtCents(capped[0]!.cents), '50.00');
 });

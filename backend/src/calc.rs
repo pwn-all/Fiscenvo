@@ -114,6 +114,9 @@ pub struct Totals {
     /// The charges collected for others (`Adjustment::on_behalf`), net, in the document's currency and in AED.
     pub on_behalf: Decimal,
     pub on_behalf_aed: Decimal,
+    /// Retention withheld upfront and not yet released or written off: not in `due` (B151, `InvoiceDoc::totals`).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub retention_held: Decimal,
 }
 
 /// VAT on the profit margin of one margin-scheme line: the margin is the selling price less the purchase price
@@ -210,6 +213,7 @@ pub fn compute_doc(lines: &[Line], adjustments: &[Adjustment], payments: &[Payme
         adjustments: adjusted,
         on_behalf: round2(on_behalf),
         on_behalf_aed: aed(on_behalf),
+        retention_held: Decimal::ZERO,
     }
 }
 

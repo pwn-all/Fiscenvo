@@ -92,9 +92,14 @@
 		const d = parseDec(v) ?? { v: 0n, s: 2 };
 		return d.v * 10n ** BigInt(Math.max(0, 2 - d.s));
 	};
+	// AED as the UAE Dirham sign when the company shows it (`dirham_sign`); never both (CBUAE guidelines).
+	const mark = (code: string) => (seller.dirham_sign && code === 'AED' ? '\u20C3' : code);
+	// Retention withheld upfront and not released (docs/SALES-ORDERS.md "Retention"): billed, not due yet.
+	const held = $derived(invoice.totals.retention_held ? cents(invoice.totals.retention_held) : 0n);
 	const writtenOff = $derived.by(() => {
-		if (!invoice.write_offs?.length || invoice.deemed) return 0n;
-		const left = cents(invoice.totals.tax_inclusive) - cents(invoice.totals.paid) - cents(invoice.totals.due);
+		// Retention written off (never asked for) shows here too, as on the PDF.
+		if ((!invoice.write_offs?.length && !invoice.retention_events?.some((e) => e.kind === 'write_off')) || invoice.deemed) return 0n;
+		const left = cents(invoice.totals.tax_inclusive) - cents(invoice.totals.paid) - cents(invoice.totals.due) - held;
 		return left > 0n ? left : 0n;
 	});
 </script>
@@ -190,7 +195,7 @@
 				<th class="n">{@render L('p.unit_price')}</th>
 				<th class="n">{@render L('p.discount')}</th>
 				<th class="n">{@render L('p.vat_rate')}</th>
-				<th class="n">{@render L('p.net')} ({invoice.currency})</th>
+				<th class="n">{@render L('p.net')} ({mark(invoice.currency)})</th>
 			</tr>
 		</thead>
 		<tbody>
@@ -247,7 +252,7 @@
 		</div>
 		<dl class="sums">
 			{#if margin}
-				<dt class="grand">{@render L('p.total_margin')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
+				<dt class="grand">{@render L('p.total_margin')}</dt><dd class="grand">{mark(invoice.currency)} {amt(invoice.totals.tax_inclusive)}</dd>
 			{:else}
 				{#if invoice.adjustments?.length}
 					<!-- Discounts and charges on the whole document, between the lines and the total before VAT. -->
@@ -262,21 +267,37 @@
 					<dt class="muted small">{tc('tax', b.category)} · {amt(b.taxable)}</dt><dd class="muted small">{amt(b.tax)}</dd>
 				{/each}
 				<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>
-				<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{invoice.currency} {amt(invoice.totals.tax_inclusive)}</dd>
+				<dt class="grand">{@render L('p.total')}</dt><dd class="grand">{mark(invoice.currency)} {amt(invoice.totals.tax_inclusive)}</dd>
 			{/if}
 			{#if foreign && margin}
-				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
+				<dt>{@render L('p.total_aed')}</dt><dd>{mark('AED')} {amt(invoice.totals.tax_inclusive_aed)}</dd>
 			{:else if foreign}
-				<dt>{@render L('p.vat_aed')}</dt><dd>AED {amt(invoice.totals.tax_total_aed)}</dd>
-				<dt>{@render L('p.total_aed')}</dt><dd>AED {amt(invoice.totals.tax_inclusive_aed)}</dd>
+				<dt>{@render L('p.vat_aed')}</dt><dd>{mark('AED')} {amt(invoice.totals.tax_total_aed)}</dd>
+				<dt>{@render L('p.total_aed')}</dt><dd>{mark('AED')} {amt(invoice.totals.tax_inclusive_aed)}</dd>
 			{/if}
-			{#if invoice.kind === 'invoice' && (Number(invoice.totals.paid) > 0 || writtenOff > 0n)}
+			{#if invoice.kind === 'invoice' && (Number(invoice.totals.paid) > 0 || writtenOff > 0n || held > 0n)}
 				{#if Number(invoice.totals.paid) > 0}<dt>{@render L('p.paid')}</dt><dd>{amt(invoice.totals.paid)}</dd>{/if}
 				{#if writtenOff > 0n}<dt>{@render L('p.written_off')}</dt><dd>{amt(fmtCents(writtenOff))}</dd>{/if}
+				{#if held > 0n}<dt>{@render L('p.retention_held')}</dt><dd>−{amt(fmtCents(held))}</dd>{/if}
 				<dt class="strong">{@render L('p.due')}</dt><dd class="strong">{amt(invoice.totals.due)}</dd>
 			{/if}
 		</dl>
 	</section>
+
+	<!-- A progress certificate of a sales order (docs/SALES-ORDERS.md "Progress billing"), as the PDF prints it. -->
+	{#if invoice.certificate && invoice.kind === 'invoice'}
+		{@const c = invoice.certificate}
+		{@const pct = (x: string) => (Number(c.contract) ? ` (${Math.round((Number(x) * 10000) / Number(c.contract)) / 100}%)` : '')}
+		<section class="words">
+			<div class="cap">{@render L('p.certificate')} {c.number} · {c.order_number}</div>
+			<dl class="cert small">
+				<dt>{@render L('p.contract_value')}</dt><dd>{amt(c.contract)}</dd>
+				<dt>{@render L('p.certified_to_date')}</dt><dd class="strong">{amt(c.to_date)}{pct(c.to_date)}</dd>
+				<dt>{@render L('p.certified_before')}</dt><dd>{amt(c.previous)}{pct(c.previous)}</dd>
+				<dt>{@render L('p.this_certificate')}</dt><dd class="strong">{amt(fmtCents(cents(c.to_date) - cents(c.previous)))}</dd>
+			</dl>
+		</section>
+	{/if}
 
 	<!-- The total in words, as the PDF prints it (docs/SALES.md "Amount in words"). -->
 	{#if seller.amount_in_words && invoice.totals.words}
@@ -294,6 +315,17 @@
 </article>
 
 <style>
+	.cert {
+		display: grid;
+		grid-template-columns: auto auto;
+		justify-content: start;
+		gap: 2px 24px;
+		margin: 4px 0 0;
+	}
+	.cert dd {
+		margin: 0;
+		text-align: end;
+	}
 	.words {
 		margin-top: 12px;
 	}

@@ -257,6 +257,8 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     excise::ROTATED,
     sales::ROTATED,
     crate::orders::ROTATED,
+    crate::pricing::ROTATED,
+    crate::forecast::ROTATED,
     bank::ROTATED,
     bankfeeds::ROTATED,
     payroll::ROTATED,
@@ -417,6 +419,10 @@ pub fn private_routes() -> Router<AppState> {
         .merge(inventory::routes())
         .merge(sales::routes())
         .merge(crate::orders::routes())
+        .merge(crate::retention::routes())
+        .merge(crate::pricing::routes())
+        .merge(crate::forecast::routes())
+        .merge(crate::subscriptions::routes())
         .merge(bank::routes())
         .merge(crate::facilities::routes())
         .merge(bankfeeds::routes())

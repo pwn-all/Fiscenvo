@@ -14,6 +14,8 @@ mod backup;
 mod bad_debts;
 #[path = "scenarios/concurrency.rs"]
 mod concurrency;
+#[path = "scenarios/contracting.rs"]
+mod contracting;
 #[path = "scenarios/einvoicing.rs"]
 mod einvoicing;
 #[path = "scenarios/hr.rs"]

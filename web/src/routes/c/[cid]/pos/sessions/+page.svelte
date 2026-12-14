@@ -22,6 +22,9 @@
 	let currencies = $state<PosCurrency[]>([]);
 	let registers = $state<PosRegister[]>([]);
 	let locations = $state<Locations['locations']>([]);
+	let lists = $state<{ id: string; name: string; currency: string; archived: boolean }[]>([]);
+	let tillList = $state('');
+	let loyalty = $state({ on: false, earn: '1', value: '0.05', expiry: '' });
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -32,7 +35,11 @@
 			({ prefix, cashier_refunds: refunds } = pos.settings);
 			maxDiscount = pos.settings.cashier_max_discount;
 			currencies = (pos.settings.currencies ?? []).map((c) => ({ ...c }));
-			registers = (pos.settings.registers ?? []).map((r) => ({ name: r.name, location_id: r.location_id ?? '' }));
+			registers = (pos.settings.registers ?? []).map((r) => ({ name: r.name, location_id: r.location_id ?? '', price_list_id: r.price_list_id ?? '' }));
+			tillList = pos.settings.price_list_id ?? '';
+			const l = pos.settings.loyalty;
+			loyalty = { on: !!l, earn: l?.earn ?? '1', value: l?.value ?? '0.05', expiry: l?.expiry_months ? String(l.expiry_months) : '' };
+			lists = (await get<typeof lists>(`/api/companies/${id}/price-lists`).catch(() => [])).filter((l) => !l.archived && l.currency === 'AED');
 			// A cashier cannot read the locations, nor see where registers sell from.
 			locations = (await get<Locations>(`/api/companies/${id}/stock/locations`).catch(() => null))?.locations.filter((l) => !l.archived) ?? [];
 		} catch (e) {
@@ -54,7 +61,9 @@
 				cashier_max_discount: maxDiscount.trim() || '0',
 				cashier_refunds: refunds,
 				currencies: currencies.map((c) => ({ code: c.code.trim().toUpperCase(), rate: c.rate.trim(), date: c.date })),
-				registers: registers.map((r) => ({ name: r.name.trim(), location_id: r.location_id || null }))
+				registers: registers.map((r) => ({ name: r.name.trim(), location_id: r.location_id || null, price_list_id: r.price_list_id || null })),
+				price_list_id: tillList || null,
+				loyalty: loyalty.on ? { earn: loyalty.earn.trim(), value: loyalty.value.trim(), expiry_months: loyalty.expiry.trim() ? Number(loyalty.expiry) : null } : null
 			});
 			toast(t('pos.settings_saved'));
 		} catch (err) {
@@ -169,17 +178,47 @@
 							<span class="label">{t('pos.registers')}</span>
 							<span class="hint">{t('pos.registers_hint')}</span>
 							{#each registers as r, i (i)}
-								<div class="row fx">
-									<input class="grow" bind:value={r.name} maxlength={60} placeholder={t('pos.register_hint')} aria-label={t('pos.register')} aria-invalid={!!errors[`registers.${i}.name`]} />
-									<select class="grow" bind:value={r.location_id} aria-label={t('pos.register_location')} aria-invalid={!!errors[`registers.${i}.location_id`]}>
-										<option value="">{t('pos.default_location')}</option>
-										{#each locations as l (l.id)}<option value={l.id}>{l.name || t('stk.main')}</option>{/each}
-									</select>
-									<button type="button" class="btn ghost sm icon" onclick={() => registers.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
+								<div class="stack tiny register">
+									<div class="row fx">
+										<input class="grow" bind:value={r.name} maxlength={60} placeholder={t('pos.register_hint')} aria-label={t('pos.register')} aria-invalid={!!errors[`registers.${i}.name`]} />
+										<button type="button" class="btn ghost sm icon" onclick={() => registers.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
+									</div>
+									<div class="row fx">
+										<select class="grow" bind:value={r.location_id} aria-label={t('pos.register_location')} aria-invalid={!!errors[`registers.${i}.location_id`]}>
+											<option value="">{t('pos.default_location')}</option>
+											{#each locations as l (l.id)}<option value={l.id}>{l.name || t('stk.main')}</option>{/each}
+										</select>
+										{#if lists.length}
+											<select class="grow" bind:value={r.price_list_id} aria-label={t('pl.register_list')} aria-invalid={!!errors[`registers.${i}.price_list_id`]}>
+												<option value="">{t('pl.till_default')}</option>
+												{#each lists as l (l.id)}<option value={l.id}>{l.name}</option>{/each}
+											</select>
+										{/if}
+									</div>
 								</div>
 							{/each}
-							<div><button type="button" class="btn sm" onclick={() => registers.push({ name: '', location_id: '' })}><Icon name="plus" size={16} />{t('pos.add_register')}</button></div>
+							<div><button type="button" class="btn sm" onclick={() => registers.push({ name: '', location_id: '', price_list_id: '' })}><Icon name="plus" size={16} />{t('pos.add_register')}</button></div>
 						</div>
+					{/if}
+					<div class="stack tight">
+						<label class="check"><input type="checkbox" bind:checked={loyalty.on} /><span class="stack tight"><span>{t('loy.toggle')}</span><span class="hint">{t('loy.toggle_hint')}</span></span></label>
+						{#if loyalty.on}
+							<div class="grid c2">
+								<Field id="loy-earn" label={t('loy.earn')} bind:value={loyalty.earn} inputmode="decimal" dir="ltr" error={errors['loyalty.earn']} />
+								<Field id="loy-value" label={t('loy.value')} bind:value={loyalty.value} inputmode="decimal" dir="ltr" error={errors['loyalty.value']} />
+								<Field id="loy-expiry" label={t('loy.expiry')} bind:value={loyalty.expiry} inputmode="numeric" dir="ltr" optional error={errors['loyalty.expiry_months']} />
+							</div>
+						{/if}
+					</div>
+					{#if lists.length}
+						<label class="stack tight">
+							<span class="label">{t('pl.till_list')}</span>
+							<select bind:value={tillList} aria-invalid={!!errors.price_list_id}>
+								<option value="">{t('pl.catalogue_prices')}</option>
+								{#each lists as l (l.id)}<option value={l.id}>{l.name}</option>{/each}
+							</select>
+							<span class="hint">{t('pl.till_hint')}</span>
+						</label>
 					{/if}
 				</fieldset>
 				{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button></div>{/if}
@@ -210,6 +249,10 @@
 	}
 	.fx .grow {
 		min-width: 0;
+	}
+	.register + .register {
+		padding-block-start: var(--s2);
+		border-block-start: 1px solid var(--border);
 	}
 	.fx .code {
 		width: 76px;

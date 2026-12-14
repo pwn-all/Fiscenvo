@@ -2,12 +2,13 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
-	import { computeTotals, decimalInput, suggestCategory } from '#lib/calc.ts';
+	import { computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory } from '#lib/calc.ts';
 	import { addDays, date, money, today } from '#lib/format.ts';
 	import { app, errorText, fieldErrors, level, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDate, isDecimal, lineQuantity, type Code } from '#lib/validators.ts';
 	import {
+		BILLING_FREQUENCIES,
 		CREDIT_REASONS,
 		DEBIT_REASONS,
 		CURRENCIES,
@@ -28,7 +29,8 @@
 		type Invoice,
 		type InvoiceInput,
 		type InvoiceSummary,
-		type Line
+		type Line,
+		type BillingFrequency
 	} from '#lib/types.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import Field from './Field.svelte';
@@ -80,10 +82,13 @@
 				'payment_means', 'credit_note', 'debit_note', 'lines', 'notes', 'terms', 'location_id', 'principal_id',
 				'margin_confirmed', 'sales_order_id', 'deposit', 'custom_fields', 'emirate', 'delivery', 'beneficiary',
 				'einvoice_excluded', 'rc_declared_on', 'customs_declaration', 'incoterms', 'tax_free_tag',
-				'adjustments', 'attachments', 'embed_pdf', 'issue_date_reason'
+				'adjustments', 'attachments', 'embed_pdf', 'issue_date_reason', 'retention', 'advance_recovery', 'certificate',
+				'billing_frequency', 'contract'
 			];
 			// A deep plain copy: `invoice` may be a reactive proxy, which structuredClone rejects.
 			const copy = $state.snapshot(Object.fromEntries(keys.map((k) => [k, invoice![k]]))) as unknown as InvoiceInput;
+			// Retention lines are the server's, made again from the terms on every save (docs/SALES-ORDERS.md "Retention").
+			if (copy.kind === 'invoice') copy.lines = copy.lines.filter((l) => !l.retention);
 			// Saved before the UAE payment means list: payment to bank account is a transfer, a bank card a credit card.
 			copy.payment_means = (({ '42': '30', '48': '54' }) as Record<string, InvoiceInput['payment_means']>)[copy.payment_means] ?? copy.payment_means;
 			return copy;
@@ -178,6 +183,16 @@
 		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
 		if (flags[DEEMED] && item.cost) line.unit_price = item.cost;
 		onCategory(line);
+		listPrice(line);
+	}
+
+	/** The price of the line's item on the customer's price list for its quantity (docs/ITEMS.md "Price lists"), when the
+	 * list prices it in the document's currency: picked, or a quantity break reached. A sale, never a deemed supply. */
+	async function listPrice(line: Line) {
+		if (!line.item_id || !inv.customer_id || flags[DEEMED] || selfBilled || isCredit) return;
+		const q = new URLSearchParams({ customer: inv.customer_id, quantity: decimalInput(line.quantity || '1').trim() || '1', date: inv.issue_date || today() });
+		const p = await get<{ price: string; currency: string; list: { id: string; name: string } | null }>(`/api/companies/${cid}/items/${line.item_id}/price?${q}`).catch(() => null);
+		if (p?.list && p.currency === inv.currency) line.unit_price = p.price;
 	}
 
 	// Discounts and charges on the whole document (IBG-20/21): invoices and their templates, not a margin-scheme
@@ -185,7 +200,27 @@
 	const adjustable = $derived(
 		(mode === 'invoice' || mode === 'template') && inv.transaction_flags[2] !== '1' && !inv.deposit && !inv.lines.some((l) => l.deposit_id)
 	);
-	const totals = $derived(computeTotals(inv.lines, [], inv.exchange_rate, inv.currency, adjustable ? (inv.adjustments ?? []) : []));
+	// Retention (docs/SALES-ORDERS.md "Retention"): on an invoice, order, quote or template that sells for itself; not an
+	// advance, a debit note, a margin-scheme, agent or deemed sale, nor a release of retention (the server's rule).
+	const retainable = $derived(
+		(mode !== 'invoice' || inv.kind === 'invoice') && // an order's or quote's own kind is its document's
+			!inv.deposit &&
+			!isDebit &&
+			![1, 2, 5].some((f) => inv.transaction_flags[f] === '1') && // deemed, margin scheme, agent
+			!inv.lines.some((l) => l.retention_of)
+	);
+	const retained = $derived(retainable ? retentionParts(inv.lines, inv.retention) : []);
+	const withheld = $derived(fmtCents(retained.reduce((s, p) => s + p.cents, 0n)));
+	// Left off the tax invoice: its lines, as the server will make them, are in the totals.
+	const retentionLines = $derived(
+		mode === 'invoice' && inv.retention?.vat === 'on_release'
+			? retained.map((p) => ({ description: '', item_type: 'S' as const, quantity: '-1', unit_code: 'C62', unit_price: fmtCents(p.cents), tax_category: p.category, retention: true }))
+			: []
+	);
+	const totals = $derived(computeTotals([...inv.lines, ...retentionLines], [], inv.exchange_rate, inv.currency, adjustable ? (inv.adjustments ?? []) : []));
+	function setRetention(on: boolean) {
+		inv.retention = on ? { percent: '10', vat: 'upfront', schedule: [] } : undefined;
+	}
 	const adjCategories = $derived(TAX_CATEGORIES.filter((c) => c !== 'AE' || inv.lines.some((l) => l.tax_category === 'AE')));
 	function addAdjustment(charge: boolean) {
 		const category = inv.lines.find((l) => l.tax_category !== 'N')?.tax_category ?? 'S';
@@ -443,8 +478,14 @@
 				inv.supply_date && (!isDate(inv.supply_date) || inv.supply_date >= inv.issue_date) ? 'invalid_date' : null,
 			currency: /^[A-Z]{3}$/.test(inv.currency) ? null : 'invalid',
 			exchange_rate: inv.currency !== 'AED' ? decimal(inv.exchange_rate, 6) : null,
-			period_start: flags[3] && !inv.period_start ? 'required' : null,
-			period_end: flags[3] && !inv.period_end ? 'required' : null,
+			period_start: (flags[3] || inv.billing_frequency) && !inv.period_start && mode !== 'template' ? 'required' : null,
+			period_end:
+				(flags[3] || inv.billing_frequency) && !inv.period_end && mode !== 'template'
+					? 'required'
+					: flags[3] && inv.period_start && inv.period_end && inv.period_start.slice(0, 7) !== inv.period_end.slice(0, 7)
+						? 'not_same_month'
+						: null,
+			notes: inv.billing_frequency === 'OTH' && !inv.notes?.trim() ? 'required' : null,
 			lines: inv.lines.length ? null : 'min_one_line',
 			principal_id: flags[AGENT] && !inv.principal_id ? 'required' : null,
 			'beneficiary.id': flags[FREE_ZONE] && inv.beneficiary?.name?.trim() && !inv.beneficiary.id?.trim() ? 'required' : null,
@@ -457,6 +498,19 @@
 		if (isDebit && inv.debit_note) {
 			e['debit_note.original_number'] = inv.debit_note.original_number?.trim() ? null : 'required';
 			e['debit_note.original_issue_date'] = isDate(inv.debit_note.original_issue_date ?? '') ? null : 'invalid_date';
+		}
+		if (retainable && inv.retention) {
+			const r = inv.retention;
+			e['retention.percent'] = decimal(r.percent, 2) ?? (Number(r.percent) > 100 || Number(r.percent) <= 0 ? 'out_of_range' : null);
+			e['retention.cap'] = decimal(r.cap, 2, false);
+			(r.schedule ?? []).forEach((d, i) => {
+				e[`retention.schedule.${i}.date`] = isDate(d.date) ? null : 'invalid_date';
+				e[`retention.schedule.${i}.percent`] = decimal(d.percent, 2) ?? (Number(d.percent) > 100 ? 'out_of_range' : null);
+			});
+			e['retention.schedule'] = (r.schedule ?? []).reduce((s, d) => s + Number(d.percent || 0), 0) > 100 ? 'out_of_range' : null;
+		}
+		if (mode === 'order' && inv.advance_recovery?.trim()) {
+			e.advance_recovery = decimal(inv.advance_recovery, 2) ?? (Number(inv.advance_recovery) > 100 ? 'out_of_range' : null);
 		}
 		(adjustable ? (inv.adjustments ?? []) : []).forEach((a, i) => {
 			const p = `adjustments.${i}.`;
@@ -547,7 +601,20 @@
 				: undefined,
 			attachments: attachable && inv.attachments?.length ? inv.attachments : undefined,
 			embed_pdf: attachable && inv.embed_pdf ? true : undefined,
-			issue_date_reason: mode === 'invoice' ? opt(inv.issue_date_reason) : undefined
+			issue_date_reason: mode === 'invoice' ? opt(inv.issue_date_reason) : undefined,
+			retention: retainable && inv.retention
+				? {
+						percent: decimalInput(inv.retention.percent).trim(),
+						cap: opt(decimalInput(inv.retention.cap ?? '')),
+						vat: inv.retention.vat,
+						schedule: (inv.retention.schedule ?? []).map((d) => ({ date: d.date, percent: decimalInput(d.percent).trim() }))
+					}
+				: undefined,
+			advance_recovery: mode === 'order' ? opt(decimalInput(inv.advance_recovery ?? '')) : undefined,
+			billing_frequency: flags[4] ? inv.billing_frequency || undefined : undefined,
+			contract: flags[4] && inv.contract?.reference?.trim()
+				? { reference: inv.contract.reference.trim(), value: opt(decimalInput(inv.contract.value ?? '')) }
+				: undefined
 		};
 	}
 
@@ -835,7 +902,10 @@
 									inputmode="decimal"
 									dir="ltr"
 									aria-invalid={!!lineErr(i, 'quantity')}
-									onchange={() => line.lots?.length && (line.lots = trimLots(line.lots, line.quantity))}
+									onchange={() => {
+										if (line.lots?.length) line.lots = trimLots(line.lots, line.quantity);
+										listPrice(line);
+									}}
 								/>
 								{#if lineErr(i, 'quantity')}<span class="err">{tc('v', lineErr(i, 'quantity'))}</span>{/if}
 							</div>
@@ -1022,6 +1092,50 @@
 			</section>
 		{/if}
 
+		{#if retainable && !isCredit && !selfBilled}
+			<section class="card stack">
+				<label class="check">
+					<input type="checkbox" checked={!!inv.retention} onchange={(e) => setRetention(e.currentTarget.checked)} />
+					<span class="stack tight"><span class="strong">{t('ret.toggle')}</span><span class="small muted">{t(mode === 'order' || mode === 'quote' ? 'ret.intro_order' : 'ret.intro')}</span></span>
+				</label>
+				{#if inv.retention}
+					<div class="grid c3">
+						<Field id="ret-percent" label={t('ret.percent')} bind:value={inv.retention.percent} inputmode="decimal" dir="ltr" error={errors['retention.percent']} />
+						<Field id="ret-cap" label={t('ret.cap', { currency: inv.currency })} bind:value={inv.retention.cap} inputmode="decimal" dir="ltr" optional hint={t(mode === 'order' ? 'ret.cap_order_hint' : 'ret.cap_hint')} error={errors['retention.cap']} />
+						{#if mode === 'invoice' && Number(withheld) > 0}
+							<div class="stack tight"><span class="small muted">{t('ret.withheld')}</span><span class="num strong">{money(withheld, inv.currency)}</span></div>
+						{/if}
+					</div>
+					<fieldset class="stack tight vat">
+						<legend class="small strong">{t('ret.vat')}</legend>
+						{#each ['upfront', 'on_release'] as const as v (v)}
+							<label class="check">
+								<input type="radio" name="ret-vat" value={v} bind:group={inv.retention.vat} />
+								<span class="stack tight"><span>{t(`ret.vat.${v}`)}</span><span class="small muted">{t(`ret.vat.${v}_hint`)}</span></span>
+							</label>
+						{/each}
+					</fieldset>
+					<div class="stack tight">
+						<span class="small strong">{t('ret.schedule')}</span>
+						<span class="small muted">{t('ret.schedule_hint')}</span>
+						{#each inv.retention.schedule ?? [] as d, i (i)}
+							<div class="row wrap sched">
+								<Field id="ret-due-{i}" label={t('ret.due_date')} type="date" bind:value={d.date} error={errors[`retention.schedule.${i}.date`]} />
+								<Field id="ret-due-pct-{i}" label={t('ret.due_percent')} bind:value={d.percent} inputmode="decimal" dir="ltr" error={errors[`retention.schedule.${i}.percent`]} />
+								<button type="button" class="btn sm ghost" onclick={() => inv.retention?.schedule?.splice(i, 1)} aria-label={t('ei.remove')}><Icon name="trash" size={16} /></button>
+							</div>
+						{/each}
+						{#if errors['retention.schedule']}<p class="err" role="alert">{tc('v', errors['retention.schedule'])}</p>{/if}
+						<div><button type="button" class="btn sm" onclick={() => (inv.retention!.schedule = [...(inv.retention!.schedule ?? []), { date: '', percent: '50' }])}><Icon name="plus" size={16} />{t('ret.add_due')}</button></div>
+					</div>
+				{/if}
+				{#if mode === 'order'}
+					<hr class="divider" />
+					<Field id="ret-advance" label={t('ret.advance_recovery')} bind:value={inv.advance_recovery} inputmode="decimal" dir="ltr" optional hint={t('ret.advance_recovery_hint')} error={errors.advance_recovery} />
+				{/if}
+			</section>
+		{/if}
+
 		{#if attachable}
 			<section class="card stack">
 				<div class="stack tight">
@@ -1083,7 +1197,7 @@
 			<section class="card custom"><CustomFields {cid} record="sales" bind:values={inv.custom_fields} {errors} fresh={!invoice} idp="inv-cf" /></section>
 		{/if}
 
-		<details class="card more" open={needsDelivery || flags[FREE_ZONE] || !!inv.delivery}>
+		<details class="card more" open={needsDelivery || flags[FREE_ZONE] || !!inv.delivery || flags[3] || flags[4]}>
 			<summary class="strong">{t('ed.more_options')}</summary>
 			<div class="stack" style="margin-top: 16px">
 				<fieldset class="stack tight">
@@ -1110,10 +1224,28 @@
 						/>
 					</div>
 				{/if}
-				{#if flags[3]}
+				{#if flags[3] || flags[4]}
+					<div class="grid c3">
+						<Field id="inv-ps" label={t('ed.period_start')} type="date" bind:value={inv.period_start} optional={!flags[3]} error={errors.period_start} />
+						<Field id="inv-pe" label={t('ed.period_end')} type="date" bind:value={inv.period_end} optional={!flags[3]} hint={flags[3] ? t('cs.summary_month') : undefined} error={errors.period_end} />
+						{#if flags[4]}
+							<Field
+								id="inv-freq"
+								label={t('cs.frequency')}
+								bind:value={() => inv.billing_frequency ?? '', (v) => (inv.billing_frequency = (v || undefined) as BillingFrequency | undefined)}
+								options={BILLING_FREQUENCIES.map((f) => ({ value: f, label: tc('cs.freq', f) }))}
+								placeholder={t('cs.frequency_none')}
+								optional
+								hint={inv.billing_frequency === 'OTH' ? t('cs.other_hint') : t(mode === 'template' ? 'cs.template_hint' : 'cs.frequency_hint')}
+								error={errors.billing_frequency}
+							/>
+						{/if}
+					</div>
+				{/if}
+				{#if flags[4] && !selfBilled}
 					<div class="grid c2">
-						<Field id="inv-ps" label={t('ed.period_start')} type="date" bind:value={inv.period_start} error={errors.period_start} />
-						<Field id="inv-pe" label={t('ed.period_end')} type="date" bind:value={inv.period_end} error={errors.period_end} />
+						<Field id="inv-contract" label={t('cs.contract')} bind:value={() => inv.contract?.reference ?? '', (v) => (inv.contract = v ? { ...inv.contract, reference: v } : undefined)} optional maxlength={100} hint={t('cs.contract_hint')} error={errors['contract.reference']} />
+						<Field id="inv-contract-value" label={t('cs.contract_value', { currency: inv.currency })} bind:value={() => inv.contract?.value ?? '', (v) => inv.contract && (inv.contract = { ...inv.contract, value: v || undefined })} optional inputmode="decimal" dir="ltr" error={errors['contract.value']} />
 					</div>
 				{/if}
 				{#if flags[FREE_ZONE] && !selfBilled}
@@ -1190,6 +1322,15 @@
 				<div class="row between"><span class="muted">{t('tot.vat')}</span><span class="num">{money(totals.tax_total, inv.currency)}</span></div>
 				<hr class="divider detail" style="margin: 4px 0" />
 				<div class="row between total"><span>{t('tot.total')}</span><span class="num">{money(totals.tax_inclusive, inv.currency)}</span></div>
+				{#if mode === 'invoice' && inv.retention && Number(withheld) > 0}
+					{#if inv.retention.vat === 'upfront'}
+						<!-- Amounts of calc.ts carry exactly two decimals: their digits are cents. -->
+						<div class="row between small"><span class="muted">{t('ret.held_row')}</span><span class="num">{money(`-${withheld}`, inv.currency)}</span></div>
+						<div class="row between small"><span class="muted">{t('ret.payable_now')}</span><span class="num strong">{money(fmtCents(BigInt(totals.tax_inclusive.replace('.', '')) - BigInt(withheld.replace('.', ''))), inv.currency)}</span></div>
+					{:else}
+						<div class="row between small"><span class="muted">{t('ret.left_off_row')}</span><span class="num">{money(withheld, inv.currency)}</span></div>
+					{/if}
+				{/if}
 			{/if}
 			{#if inv.currency !== 'AED'}
 				<div class="row between small"><span class="muted">{t('tot.aed_vat')}</span><span class="num">{money(flags[MARGIN] ? totals.margin_vat_aed : totals.tax_total_aed)}</span></div>
@@ -1205,6 +1346,15 @@
 </Modal>
 
 <style>
+	.vat {
+		border: 0;
+		padding: 0;
+		margin: 0;
+	}
+	.sched {
+		align-items: flex-end;
+		gap: 8px;
+	}
 	.editor {
 		display: grid;
 		gap: var(--s3);

@@ -85,6 +85,16 @@ A4, English and Arabic labels like the printed view) and is never stored. A debi
 *Tax Invoice · Debit Note* with the invoice it raises ([E-INVOICING.md](E-INVOICING.md#debit-notes)). The font is IBM Plex Sans
 Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `backend/assets/fonts/`.
 
+## The Dirham sign
+
+With **Show AED amounts with the Dirham sign** (Settings → Company → branding, `CompanyProfile.dirham_sign`; B158) the
+app and the PDFs of invoices, notes, quotes and orders write AED amounts with the UAE Dirham sign (U+20C3, encoded in
+Unicode 18.0) left of the amount instead of "AED", never both (the Central Bank's guidelines). Fonts lag behind
+Unicode, so the sign comes from a one-glyph font of its own (`scripts/dirham-font.py`): the web app loads it for that
+character only (CSS `unicode-range`), the PDFs draw it from the same glyph and map it back to U+20C3, so a copy of the
+text reads the sign. E-invoices keep the ISO code AED, receipt printers print AED, and with the option off the output
+is the same as before. An issued document prints as its seller was when it was issued.
+
 ## Amount in words
 
 With **Print the total in words** (Settings → Company → branding, `CompanyProfile.amount_in_words`) tax invoices,
@@ -123,7 +133,7 @@ posts nothing.
 RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
   interval: number /* 1–52 */; start_date: string; end_date?: string; max_runs?: number;
   due_days?: number /* default: the customer's payment terms, else the company's (SUPPLIERS.md "Payment terms") */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
-  send_to: string[]; message?: string }
+  send_to: string[]; message?: string; subscription?: { plan: string } /* the log is the app's */ }
 ```
 
 | Method | Path | |
@@ -131,6 +141,13 @@ RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"mont
 | GET/POST | `/api/companies/:cid/recurring` | list / create |
 | GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices |
 | POST | `/api/companies/:cid/recurring/:id/pause` | `{ paused: boolean }`; resuming clears the last error |
+| POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id }` |
+| POST | `/api/companies/:cid/recurring/:id/cancel` | a subscription's cancellation |
+| GET | `/api/companies/:cid/reports/mrr` | MRR, ARR, new, expansion, contraction, churn by month |
+
+A **continuous supply** schedule (transaction flag 5) gives each invoice the period it bills (from its run to the day
+before the next) and its billing frequency (IBT-008: weekly WKY, monthly MTH, quarterly QTR, half-yearly HYR, yearly
+YRL; other intervals none): [E-INVOICING.md](E-INVOICING.md#continuous-supplies-and-summary-invoices).
 
 Dates are counted from the start, so month ends never drift (31 Jan → 28/29 Feb → 31 Mar).
 Each run creates an invoice dated on its run date, due after `due_days`, issued and emailed when
@@ -139,6 +156,31 @@ the `full` scope (`403 insufficient_scope`), as the matching MCP tool does. When
 schedule issues on its own waits for it as one issued by the member the automation runs for. Recurring bills and journals
 use the same schedules (`recurring.kind`): [PURCHASING.md](PURCHASING.md#recurring-bills),
 [LEDGER.md](LEDGER.md#recurring-journals).
+
+## Subscriptions
+
+A recurring invoice can be a **subscription** (B154, `subscription: { plan }`): besides billing it, the app keeps the
+plan and a log of its monthly recurring revenue (MRR, AED excluding VAT: a run's net over its months, a week as 52/12
+of a month): its start (new), each change of plan and its cancellation.
+
+- **Change plan** (`POST /recurring/:id/change { lines, plan?, date?, prorate?, reason? }`): the next runs bill the new
+  lines, the log takes the new MRR from `date`. With `prorate`, the difference for the rest of the period the date
+  falls in is drafted, by days: an upgrade as an invoice, a downgrade as a credit note of the period's invoice (the
+  last one the schedule issued; `409 nothing_to_credit` without one), the change of consideration of Decree-Law
+  Art. 61(1)(c). 1,000 a month upgraded to 1,500 on 16 January bills 16/31 of 500 = 258.06. Editing the schedule's
+  prices records the new MRR from today, without proration.
+- **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
+  before); the log records the churn.
+- **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each
+  month's end, the active subscriptions, and what moved MRR in the month: new, expansion, contraction, churn. A
+  cancellation effective 1 April shows in April.
+- The customer portal lists the customer's subscriptions (plan, amount, how often, next invoice or the day it ends);
+  one cancelled with effect from today or earlier is no longer listed.
+
+## Proforma invoices
+
+A quote (or a sales order) prints or is emailed as a proforma invoice: [SALES-ORDERS.md](SALES-ORDERS.md#proforma-invoices).
+`SendReq` takes `proforma: true` on quotes and orders (`422 proforma: invalid` on other documents).
 
 ## Automation without server-held keys
 

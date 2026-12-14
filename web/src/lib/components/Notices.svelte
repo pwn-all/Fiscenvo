@@ -10,7 +10,7 @@
 	let { notices, cid }: { notices: Notice[]; cid: string } = $props();
 	// Notices whose link opens what they are about (the others update a date).
 	const OPENS = ['tax_unpaid', 'tax_credit_lapses', 'disclosure_due', 'vat_registration_required', 'vat_registration_expected',
-		'vat_registration_voluntary', 'vat_deregistration_due', 'ct_exemption_apply_by', 'export_evidence_due'];
+		'vat_registration_voluntary', 'vat_deregistration_due', 'ct_exemption_apply_by', 'export_evidence_due', 'retention_due', 'retention_vat_due', 'cash_low'];
 
 	const read = () => dismissedNotices(cid);
 	let dismissed = $state<string[]>(read());

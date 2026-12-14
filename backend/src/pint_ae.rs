@@ -35,6 +35,7 @@ pub const FLAG_FREE_ZONE: usize = 0;
 pub const FLAG_DEEMED: usize = 1;
 pub const FLAG_MARGIN: usize = 2;
 pub const FLAG_SUMMARY: usize = 3;
+pub const FLAG_CONTINUOUS: usize = 4;
 pub const FLAG_AGENT: usize = 5;
 pub(crate) const FLAG_ECOMMERCE: usize = 6;
 pub const FLAG_EXPORT: usize = 7;
@@ -880,10 +881,12 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
         x.leaf("cbc:TaxCurrencyCode", "AED");
     }
     x.leaf_opt("cbc:BuyerReference", input.buyer_reference.as_deref());
+    // The period, and how often a continuous supply is billed (IBT-008, the official Continuous supplies sample).
     if let (Some(s), Some(e)) = (&input.period_start, &input.period_end) {
         x.open("cac:InvoicePeriod");
         x.leaf("cbc:StartDate", s);
         x.leaf("cbc:EndDate", e);
+        x.leaf_opt("cbc:DescriptionCode", input.billing_frequency.as_deref());
         x.close("cac:InvoicePeriod");
     }
     if let (true, Some(cn)) = (credit, &input.credit_note) {
@@ -920,6 +923,13 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
         x.open("cac:StatementDocumentReference");
         x.leaf("cbc:ID", c);
         x.close("cac:StatementDocumentReference");
+    }
+    // The contract (IBT-012) and its value (BTAE-05) as the official sample writes it: "AED 1000000".
+    if let Some(c) = &input.contract {
+        x.open("cac:ContractDocumentReference");
+        x.leaf("cbc:ID", &c.reference);
+        x.leaf_opt("cbc:DocumentDescription", c.value.map(|v| format!("{cur} {}", v.normalize())).as_deref());
+        x.close("cac:ContractDocumentReference");
     }
     if cur != "AED" {
         x.open("cac:AdditionalDocumentReference");
@@ -1024,9 +1034,12 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
         x.close("cac:PayeeFinancialAccount");
     }
     x.close("cac:PaymentMeans");
-    if let Some(terms) = &input.terms {
+    // Upfront retention (B151): the e-invoice carries the whole amount, the terms say what is paid when released.
+    let retained = crate::invoices::retention_terms(input, &totals);
+    let terms: Vec<&str> = input.terms.as_deref().into_iter().chain(retained.as_deref()).collect();
+    if !terms.is_empty() {
         x.open("cac:PaymentTerms");
-        x.leaf("cbc:Note", terms);
+        x.leaf("cbc:Note", &terms.join("\n"));
         x.close("cac:PaymentTerms");
     }
     // Document-level allowances and charges (IBG-20/21) come before the exchange rate in an invoice and after it in a
@@ -1531,7 +1544,13 @@ pub mod tests {
         let mut summary = flagged("00010000", one("Card processing fees, January", "S"));
         (summary.input.period_start, summary.input.period_end) = (Some("2027-01-01".into()), Some("2027-01-31".into()));
         // Continuous supply (flag 5): a monthly retainer.
-        let continuous = flagged("00001000", one("Advisory retainer, January", "S"));
+        let mut continuous = flagged("00001000", one("Advisory retainer, January", "S"));
+        // Its period, monthly billing (IBT-008) and contract with its value (IBT-012, BTAE-05), as the official sample.
+        (continuous.input.period_start, continuous.input.period_end) =
+            (Some("2027-01-01".into()), Some("2027-01-31".into()));
+        continuous.input.billing_frequency = Some("MTH".into());
+        continuous.input.contract =
+            Some(crate::invoices::ContractRef { reference: "ZXC-CS-03".into(), value: Some(d("1000000")) });
         // E-commerce (flag 7): the deliver-to address is required (ibr-142-ae).
         let mut ecommerce = flagged("00000010", vec![l("Office printer", "G", Some("844332"), "1", "1800", None, "S")]);
         ecommerce.input.delivery = delivered(
@@ -1656,6 +1675,7 @@ pub mod tests {
             ("self-billed-discount-invoice", self_billed_discount),
         ]
         .into_iter()
+        .chain(retention_samples())
         .map(|(name, doc)| {
             check(&doc).unwrap_or_else(|e| panic!("{name} fails pre-issue check: {e:?}"));
             (name, to_xml(&format!("T-{name}"), &doc).unwrap())
@@ -1677,6 +1697,84 @@ pub mod tests {
             ("attachments-invoice", to_xml_with("T-attachments-invoice", &prepaid, &files).unwrap())
         }))
         .collect()
+    }
+
+    /// Progress certificates of a contract (B151): 30% of AED 1,000,000 less the advance recovered, 10% retention
+    /// withheld upfront or left off until released, and its release. Apart from `samples` to keep its stack frame small.
+    fn retention_samples() -> Vec<(&'static str, InvoiceDoc)> {
+        let doc = |lines: Vec<Line>| {
+            let mut d = InvoiceDoc {
+                input: InvoiceInput {
+                    kind: "invoice".into(),
+                    issue_date: "2027-01-15".into(),
+                    due_date: Some("2027-02-14".into()),
+                    currency: "AED".into(),
+                    terms: Some("30 days".into()),
+                    lines,
+                    ..Default::default()
+                },
+                uuid: Some(uuid::Uuid::from_u128(0x4b6000ca_0128_4bdc_99a6_406f2909247f)),
+                issued_at: Some("2027-01-15T08:30:00Z".into()),
+                seller: Some(Box::new(seller())),
+                customer: Some(buyer()),
+                ..Default::default()
+            };
+            d.type_code = Some(type_code(&d.input).into());
+            d
+        };
+        let certificate_lines = || {
+            vec![
+                Line { quantity: d("0.3"), ..l("Fit-out works, villa 12", "S", None, "1", "1000000", None, "S") },
+                Line {
+                    quantity: d("-1"),
+                    deposit_id: Some(uuid::Uuid::nil()),
+                    ..l("Less advance payment, tax invoice INV-00007 of 2027-01-02", "S", None, "1", "30000", None, "S")
+                },
+            ]
+        };
+        let retention =
+            |vat: &str| crate::invoices::Retention { percent: d("10"), vat: vat.into(), ..Default::default() };
+        // Upfront: billed and taxed in full, the retention in the payment terms (IBT-020).
+        let mut upfront = doc(certificate_lines());
+        upfront.input.retention = Some(retention("upfront"));
+        // On release: the retention comes off as a negative line, out of the VAT until invoiced (VATGRE1).
+        let mut on_release = doc(certificate_lines());
+        on_release.input.retention = Some(retention("on_release"));
+        crate::invoices::normalize(&mut on_release.input);
+        // Its release: a tax invoice of its own, with VAT (Decree-Law Art. 26(1)).
+        let line = l("Retention released, tax invoice INV-00012 of 2026-06-15", "S", None, "1", "30000", None, "S");
+        let release = doc(vec![Line { retention_of: Some(uuid::Uuid::nil()), ..line }]);
+        vec![
+            ("retention-upfront-invoice", upfront),
+            ("retention-on-release-invoice", on_release),
+            ("retention-release-invoice", release),
+        ]
+    }
+
+    #[test]
+    fn a_continuous_supply_states_its_frequency_and_contract() {
+        let all = samples();
+        let xml = &all.iter().find(|(n, _)| *n == "continuous-supply-invoice").unwrap().1;
+        assert!(xml.contains("<cac:InvoicePeriod><cbc:StartDate>2027-01-01</cbc:StartDate><cbc:EndDate>2027-01-31</cbc:EndDate><cbc:DescriptionCode>MTH</cbc:DescriptionCode></cac:InvoicePeriod>"));
+        assert!(xml.contains("<cac:ContractDocumentReference><cbc:ID>ZXC-CS-03</cbc:ID><cbc:DocumentDescription>AED 1000000</cbc:DocumentDescription></cac:ContractDocumentReference>"));
+    }
+
+    #[test]
+    fn retention_is_in_the_terms_upfront_and_a_negative_line_on_release() {
+        let all = samples();
+        let xml = |name: &str| all.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        let upfront = xml("retention-upfront-invoice");
+        assert!(upfront.contains("<cbc:Note>30 days\nRetention 10% (AED 30,000.00) is withheld from this amount"));
+        assert!(upfront.contains("<cbc:TaxExclusiveAmount currencyID=\"AED\">270000.00</cbc:TaxExclusiveAmount>"));
+        let on_release = xml("retention-on-release-invoice");
+        assert!(on_release.contains("<cbc:InvoicedQuantity unitCode=\"C62\">-1</cbc:InvoicedQuantity>"));
+        assert!(on_release.contains("Less retention 10% (invoiced when released)"));
+        assert!(on_release.contains("<cbc:TaxExclusiveAmount currencyID=\"AED\">240000.00</cbc:TaxExclusiveAmount>"));
+        assert!(on_release.contains("<cbc:TaxAmount currencyID=\"AED\">12000.00</cbc:TaxAmount>"));
+        assert!(
+            !on_release.contains("is withheld from this amount"),
+            "on release it is off the invoice, not in its terms"
+        );
     }
 
     #[test]

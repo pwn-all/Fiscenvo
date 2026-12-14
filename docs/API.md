@@ -18,7 +18,7 @@ Each module documents its own endpoints and behaviour:
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`, `qfzp_activities`, `mne_group_revenue`, `realisation` (irrevocable: 409 `election_irrevocable`); `PUT /ct-profile/participations`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions, foreign_tax, participation_income, ip_assets, audited, audit_opinion, auditor, qfzp_opex, qfzp_capex }` and the adjustments `interest_specific` and `exempt_income_costs`, and show `ct.interest`, `ct.interest_cap` (Schedule 19), `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule`, `ct.tp_documentation` and `ct.loss_continuity: {holds, register}`: what Art. 39 continuity was taken as, and whether the shareholder register decided it while `loss_continuity` is unanswered) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification` (with `tp_values`), `GET /filings/ct/:start/transfer-pricing`, `GET /filings/ct/:start/local-file`, `GET /filings/ct/:start/qfzp-evidence`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`, `POST/DELETE /api/groups/:id/corporate-tax/filed`, `GET/PUT /api/groups/:id/loss-transfers`) |
 | Items and inventory: locations and bins, transfers, stock counts, reorder points, stock valuation, batches and serials, expiry, kits and assembly, landed costs, per-location costing | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/options`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`, `/stock/lots`, `/stock/lots/trace`, `/stock/fefo`, `/stock/lookup`, `/stock/expiry`, `/stock/assemblies`, `/stock/assemblies/:id/cancel`, `/stock/landed-costs`, `/stock/landed-costs/expenses`, `/stock/landed-costs/:id/cancel`, `/stock/receipts`) |
-| Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
+| Point of sale: register sessions, sales (other currencies, offline sync), refunds (split cards, as loyalty points), card terminals, loyalty points, price lists, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/loyalty?customer=`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
 | Projects, time tracking, timesheets | [PROJECTS.md](PROJECTS.md) |
 | Time and attendance: schedules, calendar exceptions, clocking, corrections, leave and balances, monthly timesheets, payroll suggestions, reports | [ATTENDANCE.md](ATTENDANCE.md#api) (`/attendance/me`, `/attendance/me/{punch,requests,leave}`, `/attendance/{settings,people/:id,holidays,team,shifts,leave,timesheets,timesheets/approved,report}`, `POST /payroll/runs/:id/attendance`) |
 | Files: folders with access and retention, versions, links to records, search, shares, signature and document requests (`/files`, `/files/folders`, `/files/links`, `/files/requests`, `/files/attachments`; public `/api/file-links/:id`) | [FILES.md](FILES.md#api) |
@@ -26,7 +26,10 @@ Each module documents its own endpoints and behaviour:
 | CRM (deals, pipeline, tasks due on a day or at a time, customer timeline), contracts, bank payment justification | [CRM.md](CRM.md) (`/crm/*`, `/customers/:id/timeline`, `/contracts`, `/justification`) |
 | Notification bell: the member's tasks due today or earlier, dashboard notices, deliveries to invoice (`to_invoice: { count, overdue }`), e-invoices refused or queued (`einvoices: { refused, queued }`), attendance reminders and requests, employee documents expiring or to approve (`hr_documents`), cheques to deposit or fund within a week, stale and bounced (`cheques: { to_deposit, to_fund, stale, bounced }`) | [CRM.md](CRM.md#notification-bell) (`GET /notifications?notices=true`; [ATTENDANCE.md](ATTENDANCE.md#notification-bell)) |
 | Importing a CRM from Salesforce, HubSpot, Zoho CRM, Pipedrive, Dynamics 365, Freshsales, Bitrix24, Kommo or CSV | [CRM-IMPORT.md](CRM-IMPORT.md#api) (`/crm/import`, `/crm/import/connect`, `/crm/import/jobs/:id`, `/crm/import/jobs/:id/callback`) |
-| Quotes, recurring invoices, email, share links, reminders | [SALES.md](SALES.md) |
+| Quotes, recurring invoices, subscriptions (plan changes with proration, cancellation, MRR and ARR), email, share links, reminders, proforma invoices, the Dirham sign | [SALES.md](SALES.md) (`POST /recurring/:id/change`, `POST /recurring/:id/cancel`, `GET /reports/mrr?from=&to=&format=`, `GET /quotes/:id/pdf?proforma=1`, `CompanyProfile.dirham_sign`) |
+| Price lists: percent off or on the catalogue, item prices by quantity, validity, per customer and register | [ITEMS.md](ITEMS.md#price-lists) (`/price-lists`, `/price-lists/:id`, `GET /items/:id/price?customer=&quantity=&date=`; `Customer.price_list_id`) |
+| Cash-flow forecast (13 weeks or 6 months), what-if items and scenarios, low-balance alert | [REPORTS.md](REPORTS.md#cash-flow-forecast) (`GET /ledger/reports/cash-forecast?weeks=&months=&delay=&scenario=&format=`, `/ledger/forecast-items`, `/ledger/forecast-items/:id`, `GET/PUT /ledger/forecast-settings`; pack statement `cash_forecast`) |
+| Retention and progress billing (payment certificates, variations, retention released or written off, subcontractors' retention) | [SALES-ORDERS.md](SALES-ORDERS.md#progress-billing-certificates) (`POST /sales-orders/:id/invoice` with `percent` or `lines`, `POST /sales-orders/:id/variation`, `POST /invoices/:id/retention/{release,write-off}`, `DELETE /invoices/:id/retention/:event`, `GET /reports/retention`, `GET /sales-orders/report?view=progress`; bills: `POST /expenses/:id/retention`, `POST /expenses/:id/retention/release`, [PURCHASING.md](PURCHASING.md#retention)) |
 | Sales orders, delivery notes (proof of delivery, 14-day VAT invoice deadline), deposits (tax invoices for advances) | [SALES-ORDERS.md](SALES-ORDERS.md#api) (`/sales-orders`, `/sales-orders/:id/{status,deliver,invoice,deposit,pdf,share,email,sales}`, `/sales-orders/report?view=open\|backlog\|uninvoiced&format=`, `/quotes/:id/order`, `/delivery-notes`, `/delivery-notes/:id/{deliver,cancel,proof,invoice,pdf,share,email,sales}`) |
 | Customer portal (`/customers/:id/portal`, `/customers/:id/portal/email`; public `/api/portal/:id`, `/api/portal/:id/files/:doc`, `/api/portal/:id/quotes/:quote`) | [PORTAL.md](PORTAL.md#api) |
 | Getting paid: statements of customers and suppliers, ageing tied to 1100 and 2000, credit limits and holds, WhatsApp sends, reminder pauses (levels: [SALES.md](SALES.md#payment-reminders)) | [STATEMENTS.md](STATEMENTS.md#api) (`/customers/:id/statement?format=`, `/customers/:id/statement/email`, `/suppliers/:id/statement`, `/statements/email`, `/ledger/reports/aged-receivables`, `/ledger/reports/aged-payables`, `/invoices/:id/whatsapp`, `/quotes/:id/whatsapp`, `/sales-orders/:id/whatsapp`, `/delivery-notes/:id/whatsapp`, `/customers/:id/portal/whatsapp`, `PUT /invoices/:id/reminders`; sales settings `statements` and `credit`) |
@@ -440,6 +443,8 @@ type CompanyProfile = {
   bank?: { bank_name?: string; account_name?: string; iban?: string; swift?: string }; // iban: ISO 13616 mod-97
   invoice_footer?: string;
   brand_color?: string;            // #rrggbb
+  dirham_sign?: boolean;           // AED amounts with the Dirham sign (U+20C3) instead of "AED" in the app and on PDFs
+                                   // (SALES.md "The Dirham sign"); frozen with the seller on issue
   einvoice_batch_lines?: boolean;  // e-invoices write a line of several batches once per batch (BTAE-24; frozen
                                    // with the seller on issue; E-INVOICING.md "Batch numbers")
   tax_agency_name?: string;        // the tax agency filing for the company, with its TAN (letters/digits, ≤ 20)
@@ -532,6 +537,7 @@ type Customer = {
   trn_verified_on?: string;        // YYYY-MM-DD: its TRN last checked with the FTA's TRN verification tool
   trn_verification_file_id?: string;
   designated_zone?: string;        // the VAT designated zone it is established in, as the FTA's list names it (up to 100)
+  price_list_id?: string;          // its price list (ITEMS.md "Price lists"); 422 price_list_id: invalid
   credit_limit?: string;           // AED, two decimals: what it may owe (STATEMENTS.md "Credit control"); 422 out_of_range
   credit_hold?: boolean;           // no new invoice or confirmed order without an owner's or admin's reason
   dunning_pause?: { until?: string; reason?: string }; // payment reminders stopped (until the day, included)
@@ -592,6 +598,11 @@ type Line = {
                                    // accounting access to save, issue or draft a note of it (403 area_restricted).
                                    // 409 asset_disposed, period_locked (a capital assets scheme entry in closed books);
                                    // 422 lines.N.asset_id
+  retention?: boolean;             // read-only: on-release retention left off this tax invoice (quantity −1, set from
+                                   // `retention`, SALES-ORDERS.md "Retention")
+  retention_of?: string;           // releases the on-release retention of this issued invoice of the same customer and
+                                   // currency (at most what it still holds, checked on issue: 422 lines.N.retention_of)
+  retention_rate?: string;         // read-only, set on issue: that invoice's exchange rate (1105 leaves at it)
   would_be_taxable?: boolean;      // an out-of-scope (O) line for a supply made outside the UAE that would be taxable
                                    // here (Decree-Law Art. 54(1)(b)): a taxable supply in the supplies-based recovery
                                    // percentage (TAX-FILING.md "Partial exemption"); dropped on other lines
@@ -633,7 +644,20 @@ type Invoice = {
                                   // Bank of the UAE's rate for the date of supply (FX-RATES.md), else required
   transaction_flags: string;      // BTAE-02, 8 chars of 0/1, default "00000000"
   purchase_order?: string; buyer_reference?: string;
-  period_start?: string; period_end?: string;            // required for summary invoices (flag 4)
+  period_start?: string; period_end?: string;            // required for summary invoices (flag 4), within one calendar
+                                  // month (422 period_end: not_same_month); with billing_frequency
+  billing_frequency?: "DLY" | "WKY" | "Q15" | "MTH" | "Q45" | "Q60" | "QTR" | "YRL" | "HYR" | "OTH"; // IBT-008 of a
+                                  // continuous supply: needs the period; OTH needs notes (422 notes: required)
+  contract?: { reference: string; value?: string }; // IBT-012 and BTAE-05 (up to 100 characters; the value in the
+                                  // document's currency); on issue taken from a CRM contract linking the invoice
+  retention?: { percent: string; cap?: string; vat: "upfront" | "on_release";
+                schedule?: { date: string; percent: string }[] }; // retention held back (SALES-ORDERS.md "Retention");
+                                  // invoices only, not on advances, debit notes, margin, agent or deemed sales
+  retention_totals?: { withheld: string; held: string }; // read-only: withheld, and (upfront) still held
+  retention_events?: { id: string; date: string; amount: string; kind: "release" | "write_off"; reason?: string }[];
+                                  // read-only: upfront retention released or written off
+  certificate?: { number: number; order_number: string; contract: string; to_date: string; previous: string };
+                                  // read-only: the progress certificate of a sales order's invoice
   payment_means: "1" | "10" | "20" | "21" | "30" | "49" | "54" | "55" | "68"; // the UAE list: not defined (deemed
                                   // supplies), cash, cheque, banker's draft, credit transfer, direct debit, credit
                                   // card, debit card, online payment service; "42" and "48" of drafts saved before

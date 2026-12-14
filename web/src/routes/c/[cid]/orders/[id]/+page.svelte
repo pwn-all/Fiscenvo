@@ -8,8 +8,8 @@
 	import { overCredit } from '#lib/overcredit.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
-	import { computeTotals } from '#lib/calc.ts';
-	import type { Invoice } from '#lib/types.ts';
+	import { computeTotals, decimalInput } from '#lib/calc.ts';
+	import { EXEMPTION_CODES, type Invoice, type TaxCategory } from '#lib/types.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import type { Item, LotLine } from '#lib/items.ts';
 	import type { Values } from '#lib/custom.ts';
@@ -85,9 +85,82 @@
 		}
 	}
 
-	async function pdf() {
-		await run('pdf', async () => downloadBlob(await getBlob(`${base}/pdf`), `${order?.number ?? 'order'}.pdf`));
+	async function pdf(proforma = false) {
+		const name = `${order?.number ?? 'order'}${proforma ? '-proforma' : ''}.pdf`;
+		await run('pdf', async () => downloadBlob(await getBlob(`${base}/pdf${proforma ? '?proforma=1' : ''}`), name));
 	}
+
+	// --- Progress certificates (docs/SALES-ORDERS.md "Progress billing") ----------------------------------------
+	let progressOpen = $state(false);
+	let pg = $state<Record<number, string>>({});
+	let pgAll = $state('');
+	let pgErrors = $state<Record<string, string>>({});
+	// What is billed of each line, invoices and drafts: its cumulative percent so far.
+	const billedPct = (p: Order['progress'][number]) =>
+		Number(p.ordered) ? Math.min(100, ((Number(p.invoiced) + Number(p.drafted)) * 100) / Number(p.ordered)) : 0;
+	const lineNet = (i: number) => Number(order?.totals.lines[i]?.net ?? 0);
+	const pgRows = $derived(
+		order
+			? order.progress.map((p) => {
+					const now = Number(decimalInput(pg[p.line] ?? ''));
+					const done = billedPct(p);
+					const step = pg[p.line]?.trim() && now > done ? ((now - done) * lineNet(p.line)) / 100 : 0;
+					return { p, done, step };
+				})
+			: []
+	);
+	const pgTotal = $derived(pgRows.reduce((s, r) => s + r.step, 0));
+	function openProgress() {
+		if (!order) return;
+		pg = Object.fromEntries(order.progress.map((p) => [p.line, String(Math.round(billedPct(p) * 100) / 100)]));
+		pgAll = '';
+		pgErrors = {};
+		progressOpen = true;
+	}
+	async function certify(e: SubmitEvent) {
+		e.preventDefault();
+		const lines = pgRows
+			.filter((r) => pg[r.p.line]?.trim() && Number(decimalInput(pg[r.p.line]!)) > r.done)
+			.map((r) => ({ line: r.p.line, percent: decimalInput(pg[r.p.line]!).trim() }));
+		if (!lines.length) return void (pgErrors = { lines: 'required' });
+		busy = 'progress';
+		try {
+			const r = await post<{ invoice_id: string }>(`${base}/invoice`, { lines });
+			progressOpen = false;
+			toast(t('prog.created_toast'));
+			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
+		} catch (err) {
+			// The server names the request's lines: show each error on its order line.
+			const f = fieldErrors(err);
+			pgErrors = Object.fromEntries(Object.entries(f).map(([k, v]) => [k.replace(/^lines\.(\d+)\./, (_, n) => `line.${lines[Number(n)]?.line}.`), v]));
+			if (!Object.keys(f).length) toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+
+	// --- Variations: lines added to a confirmed order ------------------------------------------------------
+	let variationOpen = $state(false);
+	let vr = $state({ description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' as TaxCategory, exemption_code: 'DL8.46.1' });
+	let vrErrors = $state<Record<string, string>>({});
+	async function addVariation(e: SubmitEvent) {
+		e.preventDefault();
+		busy = 'variation';
+		try {
+			const line = { ...vr, item_type: 'S', unit_price: decimalInput(vr.unit_price).trim(), quantity: decimalInput(vr.quantity).trim(), exemption_code: vr.tax_category === 'E' ? vr.exemption_code : undefined };
+			order = await post<Order>(`${base}/variation`, { lines: [line] });
+			variationOpen = false;
+			vr = { description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S', exemption_code: 'DL8.46.1' };
+			toast(t('var.added_toast'));
+		} catch (err) {
+			vrErrors = fieldErrors(err);
+			if (!Object.keys(vrErrors).length) toastError(err);
+		} finally {
+			busy = null;
+		}
+	}
+	const contractShown = $derived(!!order && order.status !== 'draft' && (!!order.retention || !!order.advance_recovery || Number(order.contract?.certified ?? 0) > 0));
+	const progressable = $derived(!!order && (order.status === 'confirmed' || order.status === 'closed') && order.progress.some((p) => billedPct(p) < 100));
 
 	async function invoice() {
 		const r = await run('invoice', () => post<{ invoice_id: string }>(`${base}/invoice`));
@@ -202,7 +275,8 @@
 			</div>
 			<div class="row actions">
 				<button class="btn" onclick={() => print()}><Icon name="printer" size={18} />{t('view.print')}</button>
-				<button class="btn" onclick={pdf} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+				<button class="btn" onclick={() => pdf()} disabled={!!busy}><Icon name="download" size={18} />{t('view.pdf')}</button>
+				<button class="btn" onclick={() => pdf(true)} disabled={!!busy} title={t('pf.hint')}><Icon name="file" size={18} />{t('pf.download')}</button>
 				{#if canWrite()}
 					{#if editable}<a class="btn" href="/c/{cid}/orders/{order.id}/edit"><Icon name="edit" size={18} />{t('common.edit')}</a>{/if}
 					{#if order.status === 'draft'}
@@ -216,6 +290,12 @@
 					{/if}
 					{#if canDeliver}
 						<button class="btn primary" onclick={openDeliver} disabled={!!busy}><Icon name="box" size={18} />{t('so.deliver')}</button>
+					{/if}
+					{#if progressable}
+						<button class="btn" onclick={openProgress} disabled={!!busy}><Icon name="file" size={18} />{t('prog.bill')}</button>
+					{/if}
+					{#if order.status === 'confirmed'}
+						<button class="btn ghost" onclick={() => ((vrErrors = {}), (variationOpen = true))} disabled={!!busy}><Icon name="plus" size={18} />{t('var.add')}</button>
 					{/if}
 					{#if order.to_invoice}
 						<button class="btn primary" onclick={invoice} disabled={!!busy}>
@@ -297,6 +377,29 @@
 			</div>
 
 			<aside class="stack no-print">
+				{#if contractShown}
+					<section class="card stack tight">
+						<h2>{t('prog.contract')}</h2>
+						<dl class="preview">
+							<dt class="muted">{t('prog.value')}</dt><dd class="num">{money(order.contract.value, order.currency)}</dd>
+							<dt class="muted">{t('prog.certified')}</dt><dd class="num">{money(order.contract.certified, order.currency)}</dd>
+							<dt class="muted">{t('prog.to_bill')}</dt><dd class="num">{money(order.contract.to_bill, order.currency)}</dd>
+							<dt class="muted">{t('prog.retention_held')}</dt><dd class="num strong">{money(order.contract.retention_held, order.currency)}</dd>
+							<dt class="muted">{t('prog.advance_left')}</dt><dd class="num">{money(order.contract.advance_left, order.currency)}</dd>
+						</dl>
+						<div class="bar" aria-hidden="true"><span style="inline-size: {Math.min(100, Number(order.contract.percent))}%"></span></div>
+						<p class="small">{t('prog.complete', { percent: num(order.contract.percent, 2) })}</p>
+						{#if order.retention}
+							{@const r = order.retention}
+							<p class="small muted">
+								{[t(r.vat === 'upfront' ? 'prog.terms_upfront' : 'prog.terms_on_release', { percent: num(r.percent, 2) }), order.advance_recovery ? t('prog.terms_advance', { percent: num(order.advance_recovery, 2) }) : '']
+									.filter(Boolean)
+									.join(' · ')}
+							</p>
+						{/if}
+						<a class="small" href="/c/{cid}/reports/retention">{t('ret.report_link')}</a>
+					</section>
+				{/if}
 				<section class="card stack tight">
 					<h2>{t('so.deliveries')}</h2>
 					{#if !order.deliveries.length}
@@ -414,6 +517,64 @@
 				<div class="row end">
 					<button type="button" class="btn ghost" onclick={() => (deliverOpen = false)}>{t('common.cancel')}</button>
 					<button class="btn primary" disabled={!!busy}>{busy === 'deliver' ? t('common.loading') : dv.now ? t('so.deliver_confirm') : t('so.deliver_draft')}</button>
+				</div>
+			</form>
+		</Modal>
+
+		<Modal bind:open={progressOpen} title={t('prog.title', { number: order.number })} wide>
+			<form class="stack" onsubmit={certify} novalidate>
+				<p class="small muted">{t('prog.intro')}</p>
+				<div class="row wrap all">
+					<Field id="pg-all" label={t('prog.all_lines')} bind:value={pgAll} inputmode="decimal" dir="ltr" placeholder="60" />
+					<button type="button" class="btn" onclick={() => order && (pg = Object.fromEntries(order.progress.map((p) => [p.line, pgAll.trim()])))} disabled={!pgAll.trim()}>{t('prog.apply_all')}</button>
+				</div>
+				<div class="table-wrap">
+					<table class="table fit">
+						<thead><tr><th>{t('so.item')}</th><th class="num">{t('prog.billed')}</th><th class="num">{t('prog.to_date')}</th><th class="num">{t('prog.this')}</th></tr></thead>
+						<tbody>
+							{#each pgRows as r (r.p.line)}
+								<tr>
+									<td>{order.lines[r.p.line]?.description}{#if r.p.goods}<div class="small muted">{t('prog.goods_note')}</div>{/if}</td>
+									<td class="num">{num(r.done, 2)}%</td>
+									<td class="num qty">
+										<input aria-label={t('prog.to_date')} bind:value={pg[r.p.line]} inputmode="decimal" dir="ltr" aria-invalid={!!pgErrors[`line.${r.p.line}.percent`]} />
+										{#if pgErrors[`line.${r.p.line}.percent`]}<div class="err small">{tc('v', pgErrors[`line.${r.p.line}.percent`])}</div>{/if}
+									</td>
+									<td class="num">{money(r.step.toFixed(2), order.currency)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				{#if pgErrors.lines}<div class="alert danger" role="alert">{t('prog.nothing')}</div>{/if}
+				<dl class="preview">
+					<dt class="strong">{t('prog.this_total')}</dt><dd class="num strong">{money(pgTotal.toFixed(2), order.currency)}</dd>
+				</dl>
+				{#if order.retention || order.advance_recovery}
+					<p class="alert info small">{t('prog.deductions_note')}</p>
+				{/if}
+				<div class="row end">
+					<button type="button" class="btn ghost" onclick={() => (progressOpen = false)}>{t('common.cancel')}</button>
+					<button class="btn primary" disabled={!!busy}>{busy === 'progress' ? t('common.loading') : t('prog.create')}</button>
+				</div>
+			</form>
+		</Modal>
+
+		<Modal bind:open={variationOpen} title={t('var.title', { number: order.number })}>
+			<form class="stack" onsubmit={addVariation} novalidate>
+				<p class="small muted">{t('var.intro')}</p>
+				<Field id="vr-desc" label={t('line.description')} bind:value={vr.description} maxlength={1000} error={vrErrors['lines.0.description']} />
+				<div class="grid c2">
+					<Field id="vr-qty" label={t('line.quantity')} bind:value={vr.quantity} inputmode="decimal" dir="ltr" error={vrErrors['lines.0.quantity']} />
+					<Field id="vr-price" label={t('line.unit_price')} bind:value={vr.unit_price} inputmode="decimal" dir="ltr" error={vrErrors['lines.0.unit_price']} />
+					<Field id="vr-cat" label={t('ei.category')} bind:value={vr.tax_category} options={(['S', 'Z', 'E', 'O'] as const).map((c) => ({ value: c, label: tc('tax', c) }))} />
+					{#if vr.tax_category === 'E'}
+						<Field id="vr-ex" label={t('line.exemption')} bind:value={vr.exemption_code} options={EXEMPTION_CODES.map((c) => ({ value: c, label: tc('ex', c) }))} />
+					{/if}
+				</div>
+				<div class="row end">
+					<button type="button" class="btn ghost" onclick={() => (variationOpen = false)}>{t('common.cancel')}</button>
+					<button class="btn primary" disabled={!!busy}>{busy === 'variation' ? t('common.loading') : t('var.add')}</button>
 				</div>
 			</form>
 		</Modal>
@@ -562,6 +723,24 @@
 	}
 	.end {
 		justify-content: flex-end;
+	}
+	.all {
+		align-items: flex-end;
+		gap: 8px;
+	}
+	.bar {
+		block-size: 6px;
+		border-radius: 3px;
+		background: var(--surface-2, #e4e4e7);
+		overflow: hidden;
+	}
+	.bar span {
+		display: block;
+		block-size: 100%;
+		background: var(--accent, #0e7c66);
+	}
+	.err {
+		color: var(--danger, #dc2626);
 	}
 	.warn-text {
 		color: var(--warn, #b45309);

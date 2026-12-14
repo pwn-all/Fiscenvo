@@ -30,6 +30,7 @@
 	import History from '#lib/components/History.svelte';
 	import LinkedFiles from '#lib/components/LinkedFiles.svelte';
 	import BadDebtCard from '#lib/components/BadDebtCard.svelte';
+	import RetentionCard from '#lib/components/RetentionCard.svelte';
 	import ExportEvidenceCard from '#lib/components/ExportEvidenceCard.svelte';
 	import CustomValues from '#lib/components/CustomValues.svelte';
 	import Picker from '#lib/components/Picker.svelte';
@@ -907,6 +908,7 @@
 				{#if inv.status === 'issued' && inv.kind === 'invoice' && !inv.deemed && !inv.deposit && !inv.principal_id && (Number(inv.totals.due) > 0 || inv.write_offs?.length)}
 					<BadDebtCard {cid} {inv} onchange={(x) => (inv = x)} />
 				{/if}
+				{#if inv.status === 'issued' && inv.kind === 'invoice' && inv.retention && inv.retention_totals}<RetentionCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
 				{#if inv.export_deadline !== undefined}<ExportEvidenceCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
 				{#if inv.embedded?.length || inv.embed_pdf}
 					<!-- Supporting documents its e-invoice carries (IBG-24), as frozen on issue. -->

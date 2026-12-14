@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Icon from '#lib/components/Icon.svelte';
 	// Accounting: reports, journal, chart of accounts, fixed assets and the accounting basis.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
@@ -53,6 +54,7 @@
 			<h1>{t('lg.title')}</h1>
 			<p class="muted small">{t('lg.subtitle')}</p>
 		</div>
+		<a class="btn" href="/c/{cid}/reports/forecast"><Icon name="chart" size={18} />{t('fc.title')}</a>
 	</div>
 	<div class="tabs" role="tablist">
 		{#each TABS.filter(x=>x!=='leases'||settings?.framework==='ifrs') as x (x)}

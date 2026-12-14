@@ -23,7 +23,9 @@
 		auto_issue: existing?.auto_issue ?? false,
 		auto_send: existing?.auto_send ?? false,
 		send_to: existing?.send_to.join(', ') ?? '',
-		message: existing?.message ?? ''
+		message: existing?.message ?? '',
+		subscription: !!existing?.subscription,
+		plan: existing?.subscription?.plan ?? ''
 	});
 	let s = $state(initial());
 	let errors = $state<Record<string, string>>({});
@@ -45,7 +47,8 @@
 			auto_issue: s.auto_issue,
 			auto_send: s.auto_issue && s.auto_send,
 			send_to: splitEmails(s.send_to),
-			message: s.message.trim() || undefined
+			message: s.message.trim() || undefined,
+			subscription: s.subscription ? { plan: s.plan.trim() } : undefined
 		};
 		try {
 			const r = existing
@@ -82,6 +85,13 @@
 				error={errors.due_days}
 			/>
 		</div>
+		<label class="check">
+			<input type="checkbox" bind:checked={s.subscription} disabled={!!existing?.subscription} />
+			<span class="stack tiny"><span>{t('sub.toggle')}</span><span class="hint">{t('sub.toggle_hint')}</span></span>
+		</label>
+		{#if s.subscription}
+			<div class="grid c2"><Field id="rec-plan" label={t('sub.plan')} bind:value={s.plan} maxlength={100} error={errors.subscription} /></div>
+		{/if}
 		<h3 class="sub">{t('rec.automation')}</h3>
 		<label class="check">
 			<input type="checkbox" bind:checked={s.auto_issue} onchange={() => (s.auto_send &&= s.auto_issue)} />

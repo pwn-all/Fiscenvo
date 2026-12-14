@@ -1,0 +1,123 @@
+//! Scenario: a fit-out contractor (B151). A contract of AED 1,000,000 with a 10% advance recovered 10% a certificate
+//! and 10% retention left off the tax invoices until released; a second contract with 5% retention taxed upfront; a
+//! subcontractor's bill with 10% held back. After every phase both trial balances balance, receivables, payables and
+//! advances agree with their control accounts, and the VAT return and the FAF reconcile with the books; retention
+//! receivable and payable clear once released and paid.
+
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+fn order(customer: &str, price: &str, retention: Value) -> Value {
+    json!({ "customer_id": customer, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+            "transaction_flags": "00000000", "advance_recovery": "10", "retention": retention,
+            "lines": [{ "description": "Fit-out works", "item_type": "S", "quantity": "1", "unit_code": "LS",
+                        "unit_price": price, "tax_category": "S" }] })
+}
+
+#[tokio::test]
+async fn contractor_bills_progress_with_retention() {
+    let Some(mut co) =
+        Co::start("Rashid Al Mazrouei", profile("Gulf Interiors LLC", "الخليج للديكور ذ.م.م", "100123456700003")).await
+    else {
+        return;
+    };
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let month = today().replace_day(1).unwrap().to_string();
+    let now = today().to_string();
+    co.owner
+        .put(
+            &p("tax-settings"),
+            json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+        )
+        .await;
+    co.owner.post(&p("bank/accounts"), json!({ "name": "Emirates NBD", "opening_balance": "0" })).await;
+    let u = &mut co.owner;
+    let oasis = id(&u
+        .post(
+            &p("customers"),
+            json!({ "kind": "business", "name": "Oasis Towers", "legal_name": "Oasis Towers LLC",
+              "trn": "100765432100003", "tin": "1007654321",
+              "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } }),
+        )
+        .await);
+    let pay = |amount: &str| json!({ "date": now, "amount": amount, "method": "30" });
+    let issue = |id: &str| format!("{base}/invoices/{id}/issue");
+
+    // --- Contract 1: retention left off the tax invoices (on release) -------------------------------------
+    let so = id(&u
+        .post(&p("sales-orders"), order(&oasis, "1000000", json!({ "percent": "10", "vat": "on_release" })))
+        .await);
+    u.post(&p(&format!("sales-orders/{so}/status")), json!({ "status": "confirmed" })).await;
+    let dep = u.post(&p(&format!("sales-orders/{so}/deposit")), json!({ "percent": "10" })).await;
+    let dep = dep["invoice_id"].as_str().unwrap().to_string();
+    u.post(&issue(&dep), json!({})).await;
+    u.post(&p(&format!("invoices/{dep}/payments")), pay("105000")).await;
+    let c1 = u.post(&p(&format!("sales-orders/{so}/invoice")), json!({ "percent": "30" })).await;
+    let c1 = c1["invoice_id"].as_str().unwrap().to_string();
+    let issued = u.post(&issue(&c1), json!({})).await;
+    assert_eq!(
+        (d(&issued["totals"]["tax_exclusive"]), d(&issued["totals"]["tax_total"])),
+        (dec("240000"), dec("12000"))
+    );
+    u.post(&p(&format!("invoices/{c1}/payments")), pay("252000")).await;
+    let t = check_books(u, &base, &now, "certificate 1", Expect::default()).await;
+    assert_eq!((t.get("1105"), t.get("4000"), t.get("2400")), (dec("30000"), dec("-300000"), dec("-70000")));
+
+    // The release: its own tax invoice; revenue is not booked twice.
+    let rel = u.post(&p(&format!("invoices/{c1}/retention/release")), json!({})).await;
+    let rel = rel["invoice_id"].as_str().unwrap().to_string();
+    u.post(&issue(&rel), json!({})).await;
+    u.post(&p(&format!("invoices/{rel}/payments")), pay("31500")).await;
+    let t = check_books(u, &base, &now, "retention released", Expect::default()).await;
+    assert_eq!((t.get("1105"), t.get("4000")), (Decimal::ZERO, dec("-300000")));
+
+    // --- Contract 2: 5% retention taxed upfront ------------------------------------------------------
+    let so2 =
+        id(&u.post(&p("sales-orders"), order(&oasis, "100000", json!({ "percent": "5", "vat": "upfront" }))).await);
+    u.post(&p(&format!("sales-orders/{so2}/status")), json!({ "status": "confirmed" })).await;
+    let c2 = u.post(&p(&format!("sales-orders/{so2}/invoice")), json!({ "percent": "100" })).await;
+    let c2 = c2["invoice_id"].as_str().unwrap().to_string();
+    let issued = u.post(&issue(&c2), json!({})).await;
+    assert_eq!((d(&issued["totals"]["tax_total"]), d(&issued["totals"]["due"])), (dec("5000"), dec("100000")));
+    u.post(&p(&format!("invoices/{c2}/payments")), pay("100000")).await;
+    let t = check_books(u, &base, &now, "upfront retention held", Expect::default()).await;
+    assert_eq!(t.get("1105"), dec("5000"));
+    // The aged receivables reconcile with 1100: the retention waits in 1105, and the statement shows it on its own line.
+    let aged = u.get(&p(&format!("ledger/reports/aged-receivables?as_of={now}"))).await;
+    assert_eq!(d(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{}", aged["reconciliation"]);
+    let st = u.get(&p(&format!("customers/{oasis}/statement?from={month}&to={now}"))).await;
+    let acc = &st["accounts"][0];
+    let held: Vec<Decimal> =
+        acc["lines"].as_array().unwrap().iter().filter(|l| l["kind"] == "retention").map(|l| d(&l["amount"])).collect();
+    assert_eq!((held, d(&acc["closing"])), (vec![dec("-5000")], Decimal::ZERO), "{acc}");
+    u.post(&p(&format!("invoices/{c2}/retention/release")), json!({})).await;
+    u.post(&p(&format!("invoices/{c2}/payments")), pay("5000")).await;
+    let t = check_books(u, &base, &now, "upfront retention collected", Expect::default()).await;
+    assert_eq!((t.get("1105"), t.get("1100")), (Decimal::ZERO, Decimal::ZERO));
+
+    // --- A subcontractor's bill: 10% held in retention payable, released and paid ---------------------------
+    let bill = json!({ "date": now, "supplier_name": "Al Futtaim MEP", "supplier_trn": "100222333400003", "supplier_country": "AE",
+                       "document_number": "AFM-12", "description": "MEP works", "category": "cost_of_sales", "currency": "AED",
+                       "net_amount": "100000", "vat_amount": "5000", "treatment": "standard", "recoverable_percent": "100",
+                       "due_date": now });
+    let b = id(&u.post(&p("expenses"), bill).await);
+    u.post(&p(&format!("expenses/{b}/retention")), json!({ "percent": "10" })).await;
+    u.post(&p(&format!("expenses/{b}/payments")), json!({ "date": now, "amount": "95000", "method": "bank_transfer" }))
+        .await;
+    let t = check_books(u, &base, &now, "subcontractor retention held", Expect::default()).await;
+    assert_eq!((t.get("2010"), t.get("2000")), (dec("-10000"), Decimal::ZERO));
+    u.post(&p(&format!("expenses/{b}/retention/release")), json!({})).await;
+    u.post(&p(&format!("expenses/{b}/payments")), json!({ "date": now, "amount": "10000", "method": "bank_transfer" }))
+        .await;
+    let t = check_books(u, &base, &now, "subcontractor paid in full", Expect::default()).await;
+    assert_eq!((t.get("2010"), t.get("2000")), (Decimal::ZERO, Decimal::ZERO));
+
+    // The month's VAT return: the deposit, the certificate, the release and contract 2 once each (5,000 + 12,000 +
+    // 1,500 + 5,000), the subcontractor's 5,000 recovered; it reconciles with the books and the FAF.
+    let f = check_vat(u, &base, &month, &now, "the month").await;
+    assert_eq!((vat_box(&f, "12").1, vat_box(&f, "13").1), (dec("23500"), dec("5000")));
+    let _: Value = f;
+}

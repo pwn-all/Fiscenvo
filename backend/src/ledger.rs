@@ -45,6 +45,11 @@ pub mod acct {
     pub const ACCRUED_INCOME: &str = "1150";
     /// Money a marketplace collected for the company and has not paid out yet (docs/MARKETPLACES.md).
     pub const MARKETPLACE: &str = "1160";
+    /// Retention customers hold back on progress invoices until released (a role, `ROLE_ACCOUNTS`; B151, docs/SALES-ORDERS.md
+    /// "Retention"); its company code is frozen on each document (`InvoiceDoc::retention_account`).
+    pub const RETENTION_RECEIVABLE: &str = "1105";
+    /// Retention we hold back on subcontractors' bills until released (a role; `expenses` payment method `retention`).
+    pub const RETENTION_PAYABLE: &str = "2010";
     /// Cheques received and held until they clear, post-dated ones included (a role, `ROLE_ACCOUNTS`; docs/BANK.md
     /// "Cheques"): a cheque's payment on its invoice moves the receivable here, its clearing moves it to the bank.
     pub const PDC_RECEIVABLE: &str = "1120";
@@ -220,6 +225,8 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     ("2640", "Non-current lease liabilities", AccountType::Liability),
     ("7160", "Lease interest", AccountType::Expense),
     ("7210", "Right-of-use depreciation", AccountType::Expense),
+    (acct::RETENTION_RECEIVABLE, "Retention receivable", AccountType::Asset),
+    (acct::RETENTION_PAYABLE, "Retention payable", AccountType::Liability),
     (acct::PDC_RECEIVABLE, "PDC receivable (cheques in hand)", AccountType::Asset),
     (acct::UNDEPOSITED_FUNDS, "Undeposited funds", AccountType::Asset),
     (acct::MARGIN_DEPOSITS, "Margin deposits (restricted cash)", AccountType::Asset),
@@ -695,6 +702,8 @@ pub(crate) fn payment_account(p: &crate::invoices::Payment) -> &str {
         "10" => acct::CASH,
         m if m.eq_ignore_ascii_case("cash") => acct::CASH,
         "marketplace" => acct::MARKETPLACE,
+        // Loyalty points redeemed at the till (B155): paid out of the points' liability, deferred revenue.
+        "loyalty" => acct::DEFERRED_REVENUE,
         _ => acct::BANK,
     }
 }
@@ -1057,10 +1066,14 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     let mut out = Vec::new();
     let source = if credit_note { "credit_note" } else { "invoice" };
     let currency = s.doc.input.currency.as_str();
+    let r = Retained::of(s, &t);
     match basis {
         Basis::Accrual => {
             let mut doc = vec![
-                PostLine::debit(acct::RECEIVABLES, gross).fcy(currency, t.tax_inclusive),
+                PostLine::debit(acct::RECEIVABLES, gross - r.upfront).fcy(currency, t.tax_inclusive - r.upfront_fcy),
+                PostLine::debit(r.account, r.upfront + r.left_off),
+                PostLine::credit(r.account, r.released_at),
+                signed(acct::FX_DIFFERENCES, r.released_at - r.released),
                 PostLine::debit(acct::DEFERRED_REVENUE, advance),
                 PostLine::credit(acct::VAT_OUTPUT, vat),
             ];
@@ -1085,7 +1098,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 None => doc.push(PostLine::credit(acct::OTHER_INCOME, asset_net)),
             }
             doc.push(PostLine::credit(acct::DUE_TO_PRINCIPALS, held));
-            let net = net + advance - asset_net - held;
+            let net = net + advance - asset_net - held + r.left_off - r.released;
             match revenue_schedule(s, booked, net).filter(|_| !agent && !s.doc.input.deposit) {
                 None => doc.push(PostLine::credit(accrual_revenue, net)),
                 Some(schedule) => {
@@ -1106,6 +1119,7 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
                 }
             }
             out.insert(0, entry(booked, source, s.id, &reference, &memo, doc));
+            out.extend(retention_events(s, r.account, who, &reference));
             if credit_note {
                 let mut out: Vec<Posting> = out.into_iter().map(flipped).collect();
                 for m in payments_aed(s, gross, t.due.is_zero()) {
@@ -1196,6 +1210,82 @@ fn document_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     out
 }
 
+/// Retention of a document in AED (B151, accrual basis): withheld upfront (`upfront`, in its currency `upfront_fcy`), a
+/// part of the receivable not yet due; left off an on-release tax invoice (`left_off`), work certified and earned all the
+/// same (IFRS 15.105-107: a contract asset); released by its lines (`released` at the document's rate, `released_at` at
+/// the rate the retention came in at, the difference an exchange difference). All wait in the company's 1105.
+struct Retained<'a> {
+    account: &'a str,
+    upfront: Decimal,
+    upfront_fcy: Decimal,
+    left_off: Decimal,
+    released: Decimal,
+    released_at: Decimal,
+}
+
+impl<'a> Retained<'a> {
+    fn of(s: &'a Stored, t: &crate::calc::Totals) -> Self {
+        let (i, fx) = (&s.doc.input, s.doc.fx());
+        let upfront_fcy = match i.retention.as_ref().filter(|r| r.vat == "upfront") {
+            Some(_) => i.retention_withheld(t),
+            None => Decimal::ZERO,
+        };
+        let lines = || i.lines.iter().zip(&t.lines);
+        let left_off: Decimal = -lines().filter(|(l, _)| l.retention).map(|(_, lt)| lt.net_aed).sum::<Decimal>();
+        let released: Decimal = lines().filter(|(l, _)| l.retention_of.is_some()).map(|(_, lt)| lt.net_aed).sum();
+        let released_at: Decimal = lines()
+            .filter(|(l, _)| l.retention_of.is_some())
+            .map(|(l, lt)| l.retention_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
+            .sum();
+        Retained {
+            account: s.doc.retention_account.as_deref().unwrap_or(acct::RETENTION_RECEIVABLE),
+            upfront: round2(upfront_fcy * fx),
+            upfront_fcy,
+            left_off,
+            released,
+            released_at,
+        }
+    }
+}
+
+/// Upfront retention released (it becomes due: Dr 1100 / Cr 1105) and retention written off (Dr bad debts / Cr 1105),
+/// each on its date at the document's rate; the last one of upfront retention takes what is left of it in AED.
+fn retention_events(s: &Stored, account: &str, who: &str, reference: &str) -> Vec<Posting> {
+    let fx = s.doc.fx();
+    let t = s.doc.totals();
+    let mut left = match s.doc.input.retention.as_ref().filter(|r| r.vat == "upfront") {
+        Some(_) => round2(s.doc.input.retention_withheld(&t) * fx),
+        None => -s
+            .doc
+            .input
+            .lines
+            .iter()
+            .zip(&t.lines)
+            .filter(|(l, _)| l.retention)
+            .map(|(_, lt)| lt.net_aed)
+            .sum::<Decimal>(),
+    };
+    let mut events: Vec<&crate::invoices::RetentionEvent> = s.doc.retention_events.iter().collect();
+    events.sort_by(|a, b| a.date.cmp(&b.date));
+    let settled: Decimal = events.iter().map(|e| e.amount).sum();
+    let all_settled = settled == s.doc.input.retention_withheld(&t);
+    let n = events.len();
+    events
+        .into_iter()
+        .enumerate()
+        .filter_map(|(k, e)| {
+            let aed = if all_settled && k + 1 == n { left } else { round2(e.amount * fx) };
+            left -= aed;
+            let (to, memo) = match e.kind.as_str() {
+                "write_off" => (e.account.as_deref().unwrap_or(acct::BAD_DEBTS), "Retention written off"),
+                _ => (acct::RECEIVABLES, "Retention released"),
+            };
+            let lines = vec![PostLine::debit(to, aed), PostLine::credit(account, aed)];
+            Some(entry(v::parse_date(&e.date)?, "retention", s.id, reference, &format!("{memo}: {who}"), lines))
+        })
+        .collect()
+}
+
 /// An open document brought over from another app (docs/MIGRATION.md): the opening journal already
 /// holds its receivable, so only money moving after the cut-over posts, whatever the basis.
 fn imported_invoice_postings(s: &Stored, cutover: Date) -> Vec<Posting> {
@@ -1280,6 +1370,8 @@ struct BillMoney {
     amount: Decimal,
     cheque: bool,
     cleared: Option<(Date, String)>,
+    /// Retention held back (B151): no money moves, the cash basis counts none.
+    retention: bool,
 }
 
 /// A bill's payments that move money, in AED at its rate (what each settles), with the account each leaves and what
@@ -1307,6 +1399,7 @@ fn bill_payments_aed(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
                 amount: p.amount,
                 cheque: p.cheque.is_some(),
                 cleared: p.cleared.as_ref().and_then(|c| Some((v::parse_date(&c.date)?, c.account.clone()))),
+                retention: p.method == "retention",
             })
         })
         .collect();
@@ -1320,6 +1413,7 @@ fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
     let mut out: Vec<BillMoney> = bill_payments_aed(e, total_aed)
         .into_iter()
         .filter_map(|m| match (m.cheque, m.cleared.clone()) {
+            _ if m.retention => None,
             (false, _) => Some(m),
             (true, Some((day, account))) if m.amount > Decimal::ZERO => Some(BillMoney { day, account, ..m }),
             _ => None,
@@ -1333,7 +1427,12 @@ fn bill_cash_money(e: &StoredExpense, total_aed: Decimal) -> Vec<BillMoney> {
 /// cheque the bank paid, its clearing on that day (Dr the issued cheques' account, Cr the bank).
 fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: &str) -> Vec<Posting> {
     let reference = e.data.document_number.clone().unwrap_or_default();
-    let what = if m.amount < Decimal::ZERO { "Cheque returned" } else { "Paid" };
+    let what = match (m.retention, m.amount < Decimal::ZERO) {
+        (true, false) => "Retention held",
+        (true, true) => "Retention released",
+        (false, true) => "Cheque returned",
+        (false, false) => "Paid",
+    };
     let lines = vec![
         PostLine::debit(acct::PAYABLES, m.aed).fcy(currency, m.amount),
         PostLine::credit(&m.account, m.money).fcy(currency, m.amount),
@@ -4365,6 +4464,9 @@ mod tests {
             attributes: Vec::new(),
             origin_country: None,
             margin_sources: Vec::new(),
+            retention: false,
+            retention_of: None,
+            retention_rate: None,
         };
         Stored {
             id: Uuid::now_v7(),

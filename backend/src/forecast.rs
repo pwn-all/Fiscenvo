@@ -1,0 +1,661 @@
+//! The cash-flow forecast (B152, docs/REPORTS.md "Cash-flow forecast"): from today's cash and bank balances, the money
+//! expected in and out week by week (13 weeks) or month by month (6 months): open invoices by their due date (or moved
+//! by the customer's average days late), open bills by theirs, recurring invoices and bills, approved payroll and the
+//! months to come at the last run's net, VAT, excise and Corporate Tax assessed and the VAT of periods not filed yet,
+//! loan instalments, cheques waiting to clear, and what-if items of the user's (optionally a named scenario). It names
+//! the first period that ends below zero or below the low-balance alert. Nothing here posts to the books.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::put};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration};
+use uuid::Uuid;
+
+use crate::calc::round2;
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::error::{AppError, AppResult};
+use crate::registry::Rotated;
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, invoices};
+
+pub const ROTATED: &[Rotated] = &[
+    Rotated {
+        column: "forecast_items.data",
+        aad: "forecast_items",
+        select: "SELECT id, data FROM forecast_items WHERE company_id = $1",
+        update: "UPDATE forecast_items SET data = $2 WHERE id = $1",
+    },
+    Rotated {
+        column: "forecast_settings.data",
+        aad: "forecast_settings",
+        select: "SELECT company_id AS id, data FROM forecast_settings WHERE company_id = $1",
+        update: "UPDATE forecast_settings SET data = $2 WHERE company_id = $1",
+    },
+];
+
+/// A what-if entry of the forecast: money expected in (positive) or out (negative) on `date`, optionally only in a named
+/// scenario; or, with `document_id`, the date an open invoice or bill is now expected to be paid instead of its due date.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ItemData {
+    pub date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<Decimal>,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Alert when a period closes below this balance (AED).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_balance: Option<Decimal>,
+}
+
+/// One expected movement of cash in AED (money in positive).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Flow {
+    #[serde(serialize_with = "ymd")]
+    pub date: Date,
+    pub amount: Decimal,
+    /// `receivable`, `payable`, `recurring`, `payroll`, `tax`, `loan`, `cheque` or `manual`.
+    pub source: &'static str,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+}
+
+fn ymd<S: serde::Serializer>(d: &Date, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(d)
+}
+
+/// A week or month of the forecast.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Period {
+    #[serde(serialize_with = "ymd")]
+    pub start: Date,
+    #[serde(serialize_with = "ymd")]
+    pub end: Date,
+    pub opening: Decimal,
+    pub inflows: Decimal,
+    pub outflows: Decimal,
+    pub closing: Decimal,
+    /// In and out by source.
+    pub by_source: BTreeMap<&'static str, Decimal>,
+}
+
+/// The periods from `today`: `weeks` of seven days, or `months` calendar months (the first from today to its end).
+pub fn periods(today: Date, weeks: Option<u32>, months: Option<u32>) -> Vec<(Date, Date)> {
+    match months {
+        Some(n) => {
+            let mut out = Vec::new();
+            let mut start = today;
+            for _ in 0..n {
+                let (_, end) = crate::payroll::month_bounds(start);
+                out.push((start, end));
+                start = end + Duration::DAY;
+            }
+            out
+        }
+        None => (0..weeks.unwrap_or(13))
+            .map(|k| (today + Duration::days(7 * k as i64), today + Duration::days(7 * k as i64 + 6)))
+            .collect(),
+    }
+}
+
+/// Puts the flows in their periods (anything before the first in the first) from `opening`: each period's in, out and
+/// closing balance.
+pub fn roll(opening: Decimal, periods: &[(Date, Date)], flows: &[Flow]) -> Vec<Period> {
+    let mut balance = opening;
+    periods
+        .iter()
+        .enumerate()
+        .map(|(k, (start, end))| {
+            let mine = flows.iter().filter(|f| (k == 0 || f.date >= *start) && f.date <= *end);
+            let (mut inflows, mut outflows, mut by_source) = (Decimal::ZERO, Decimal::ZERO, BTreeMap::new());
+            for f in mine {
+                if f.amount >= Decimal::ZERO {
+                    inflows += f.amount;
+                } else {
+                    outflows -= f.amount;
+                }
+                *by_source.entry(f.source).or_insert(Decimal::ZERO) += f.amount;
+            }
+            let p = Period {
+                start: *start,
+                end: *end,
+                opening: balance,
+                inflows,
+                outflows,
+                closing: balance + inflows - outflows,
+                by_source,
+            };
+            balance = p.closing;
+            p
+        })
+        .collect()
+}
+
+/// The average days a customer paid its invoices after their due date, from those paid in full.
+fn days_late(all: &[invoices::Stored]) -> HashMap<Uuid, i64> {
+    let mut sums: HashMap<Uuid, (i64, i64)> = HashMap::new();
+    for s in all.iter().filter(|s| s.issued() && s.kind == "invoice" && s.imported.is_none()) {
+        let t = s.doc.totals();
+        let (Some(c), Some(due)) = (s.doc.input.customer_id, s.doc.input.due_date.as_deref().and_then(v::parse_date))
+        else {
+            continue;
+        };
+        let paid = s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).max();
+        if let (true, Some(paid)) = (t.due.is_zero() && !t.paid.is_zero(), paid) {
+            let e = sums.entry(c).or_default();
+            *e = (e.0 + (paid - due).whole_days().max(0), e.1 + 1);
+        }
+    }
+    sums.into_iter().map(|(c, (days, n))| (c, days / n)).collect()
+}
+
+/// The cash and bank balance today: the books' cash (1000), bank-module accounts and floats (1001-1099) and money in
+/// hand waiting to be deposited, on the accrual basis.
+async fn opening(st: &AppState, ctx: &CompanyCtx, today: Date) -> AppResult<Decimal> {
+    let postings = crate::ledger::postings(st, ctx, crate::ledger::Basis::Accrual).await?;
+    let cash = |c: &str| {
+        c == crate::ledger::acct::CASH || (crate::bank::bank_code_ok(c) && c < "2000") || crate::ledger::in_hand(c)
+    };
+    Ok(postings
+        .iter()
+        .filter(|p| p.date <= today)
+        .flat_map(|p| &p.lines)
+        .filter(|l| cash(&l.account))
+        .map(|l| l.debit - l.credit)
+        .sum())
+}
+
+/// Every expected movement from `today` to `to` (what is overdue comes in or goes out today).
+async fn flows(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery, today: Date, to: Date) -> AppResult<Vec<Flow>> {
+    let mut out = Vec::new();
+    let items = load_items(st, ctx).await?;
+    let moved: HashMap<Uuid, Date> =
+        items.iter().filter_map(|(_, i)| Some((i.document_id?, v::parse_date(&i.date)?))).collect();
+    let at = |id: Uuid, due: Option<Date>, late: i64| {
+        moved.get(&id).copied().unwrap_or_else(|| due.map_or(today, |d| d + Duration::days(late))).max(today)
+    };
+    if ctx.reaches(crate::access::Area::Sales, false) {
+        let all = invoices::load_all(st, ctx).await?;
+        let late = if q.delay { days_late(&all) } else { HashMap::new() };
+        for s in all.iter().filter(|s| s.issued() && ["invoice", "credit_note"].contains(&s.kind.as_str())) {
+            let t = s.doc.totals();
+            if t.due.is_zero() {
+                continue;
+            }
+            let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+            let due = s.doc.input.due_date.as_deref().and_then(v::parse_date);
+            let lateness = s.doc.input.customer_id.and_then(|c| late.get(&c)).copied().unwrap_or(0);
+            let who = s.doc.customer.as_ref().map(|c| c.data.name.clone()).unwrap_or_default();
+            out.push(Flow {
+                date: at(s.id, due, lateness),
+                amount: sign * round2(t.due * s.doc.fx()),
+                source: "receivable",
+                label: format!("{} {who}", s.number.clone().unwrap_or_default()),
+                id: Some(s.id),
+            });
+        }
+    }
+    if ctx.reaches(crate::access::Area::Purchases, false) {
+        for e in crate::expenses::load_range(st, ctx, None, None).await? {
+            if !e.is_bill() || !e.booked() || e.data.credit_note {
+                continue;
+            }
+            let open = e.open_balance();
+            if open <= Decimal::ZERO {
+                continue;
+            }
+            let due = e.data.due_date.as_deref().and_then(v::parse_date);
+            out.push(Flow {
+                date: at(e.id, due, 0),
+                amount: -round2(open * e.data.fx()),
+                source: "payable",
+                label: format!("{} {}", e.data.supplier_name, e.data.document_number.clone().unwrap_or_default()),
+                id: Some(e.id),
+            });
+        }
+    }
+    if ctx.reaches(crate::access::Area::Sales, false) && ctx.reaches(crate::access::Area::Purchases, false) {
+        let terms = ctx.profile(&st.db).await?.payment_terms_days;
+        for (date, amount, label) in crate::sales::forecast(st, ctx, to, terms).await? {
+            out.push(Flow { date: date.max(today), amount, source: "recurring", label, id: None });
+        }
+    }
+    let (runs, last) = crate::payroll::forecast(st, ctx).await?;
+    let mut paid_months: Vec<Date> = Vec::new();
+    for (date, net, label) in runs {
+        paid_months.push(crate::payroll::month_bounds(date).0);
+        out.push(Flow { date: date.max(today), amount: -net, source: "payroll", label, id: None });
+    }
+    // The months to come at the latest run's net, paid on the 1st of the next month (Ministerial Resolution 340/2026).
+    if let Some((month, net)) = last {
+        let mut m = crate::sales::add_months(month, 1).unwrap_or(to);
+        while let Some(pay) = crate::payroll::month_bounds(m).1.next_day().filter(|d| *d <= to) {
+            if pay >= today && !paid_months.contains(&crate::payroll::month_bounds(m).0) {
+                out.push(Flow {
+                    date: pay,
+                    amount: -net,
+                    source: "payroll",
+                    label: format!("Payroll {} (estimate)", &m.to_string()[..7]),
+                    id: None,
+                });
+            }
+            m = crate::sales::add_months(m, 1).unwrap_or(to);
+        }
+    }
+    if ctx.reaches(crate::access::Area::Tax, false) {
+        out.extend(taxes(st, ctx, today, to).await?);
+    }
+    if ctx.reaches(crate::access::Area::Bank, false) {
+        for (date, amount, label) in crate::facilities::instalments(st, ctx, today, to).await? {
+            out.push(Flow { date, amount: -amount, source: "loan", label, id: None });
+        }
+        // shortcut: cheques in another currency are left out (their AED depends on the documents they pay); count them
+        // in AED when such cheques become common.
+        for c in crate::cheques::open_for_bank(st, ctx).await?.into_iter().filter(|c| !c.by_hand && c.currency == "AED")
+        {
+            let amount = if c.incoming { c.amount } else { -c.amount };
+            let label = format!("Cheque {} {}", c.number, c.party);
+            out.push(Flow { date: c.cheque_date.max(today), amount, source: "cheque", label, id: Some(c.id) });
+        }
+    }
+    for (id, i) in items.iter().filter(|(_, i)| i.document_id.is_none()) {
+        let in_scenario = i.scenario.as_ref().is_none_or(|s| q.scenario.as_ref() == Some(s));
+        if let (true, Some(date), Some(amount)) = (in_scenario, v::parse_date(&i.date), i.amount) {
+            out.push(Flow {
+                date: date.max(today),
+                amount,
+                source: "manual",
+                label: i.description.clone(),
+                id: Some(*id),
+            });
+        }
+    }
+    out.retain(|f| f.date <= to && !f.amount.is_zero());
+    out.sort_by(|a, b| a.date.cmp(&b.date).then(b.amount.cmp(&a.amount)));
+    Ok(out)
+}
+
+/// Tax the FTA will collect: what assessed returns still owe by their due dates (VAT, excise, Corporate Tax), and the
+/// VAT of the periods not filed yet whose return falls due in the horizon (the return as it stands, Decree-Law Art. 70:
+/// payable 28 days after the period).
+async fn taxes(st: &AppState, ctx: &CompanyCtx, today: Date, to: Date) -> AppResult<Vec<Flow>> {
+    let mut out = Vec::new();
+    let account = crate::tax_account::compute(&crate::tax_account::load(&st.db, ctx.id).await?, today);
+    for o in account.obligations.iter().filter(|o| o.outstanding > Decimal::ZERO) {
+        let label = format!("{} return to {}", o.kind.to_uppercase(), o.period_end);
+        out.push(Flow { date: o.due.max(today), amount: -o.outstanding, source: "tax", label, id: None });
+    }
+    let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(out) };
+    let mut day = crate::filings::vat_period(&cal, today - Duration::days(120)).start;
+    while day <= to {
+        let p = crate::filings::vat_period(&cal, day);
+        let assessed = account.obligation("vat", p.start).is_some();
+        if p.due >= today && p.due <= to && !assessed && p.start <= today {
+            let snap = crate::filings::vat_snapshot(st, ctx, p.start, p.end).await?;
+            let payable = snap.figures["payable"].as_str().and_then(|x| x.parse::<Decimal>().ok()).unwrap_or_default();
+            if payable > Decimal::ZERO {
+                let label = format!("VAT return to {} (as it stands)", p.end);
+                out.push(Flow { date: p.due, amount: -payable, source: "tax", label, id: None });
+            }
+        }
+        day = p.end + Duration::DAY;
+    }
+    Ok(out)
+}
+
+async fn load_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, ItemData)>> {
+    let rows = sqlx::query("SELECT id, data FROM forecast_items WHERE company_id = $1 ORDER BY created_at")
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            Ok((id, open_doc(&ctx.dek, "forecast_items", id, r.get::<Vec<u8>, _>("data").as_slice())?))
+        })
+        .collect()
+}
+
+pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM forecast_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    row.map(|d| open_doc(&ctx.dek, "forecast_settings", ctx.id, &d)).transpose().map(Option::unwrap_or_default)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ForecastQuery {
+    pub weeks: Option<u32>,
+    pub months: Option<u32>,
+    /// Open invoices paid as late as their customer usually pays.
+    pub delay: bool,
+    /// Include the what-if items of this scenario.
+    pub scenario: Option<String>,
+    pub format: Option<String>,
+}
+
+/// A forecast: from the opening balance, each period, the flows, the scenarios there are and the alert.
+pub struct Forecast {
+    pub as_of: Date,
+    pub opening: Decimal,
+    pub periods: Vec<Period>,
+    pub flows: Vec<Flow>,
+    pub scenarios: Vec<String>,
+    pub low_balance: Option<Decimal>,
+}
+
+impl Forecast {
+    /// The first period that closes below `limit`.
+    pub fn below(&self, limit: Decimal) -> Option<&Period> {
+        self.periods.iter().find(|p| p.closing < limit)
+    }
+
+    /// As JSON, with the first period below zero (`shortfall`) and below the low-balance alert (`low`).
+    pub fn json(&self, q: &ForecastQuery) -> Value {
+        let start = |p: Option<&Period>| p.map(|p| p.start.to_string());
+        json!({
+            "as_of": self.as_of.to_string(), "opening": self.opening, "periods": self.periods, "flows": self.flows,
+            "scenarios": self.scenarios, "scenario": q.scenario, "delay": q.delay, "low_balance": self.low_balance,
+            "shortfall": start(self.below(Decimal::ZERO)), "low": start(self.low_balance.and_then(|l| self.below(l))),
+            "lowest": self.periods.iter().map(|p| p.closing).min(),
+        })
+    }
+}
+
+pub async fn forecast(st: &AppState, ctx: &CompanyCtx, q: &ForecastQuery) -> AppResult<Forecast> {
+    if q.weeks.is_some_and(|w| !(1..=26).contains(&w)) {
+        return Err(AppError::field("weeks", "out_of_range"));
+    }
+    if q.months.is_some_and(|m| !(1..=12).contains(&m)) {
+        return Err(AppError::field("months", "out_of_range"));
+    }
+    let today = crate::filings::today();
+    let periods = periods(today, q.weeks, q.months);
+    let to = periods.last().map_or(today, |p| p.1);
+    let opening = opening(st, ctx, today).await?;
+    let flows = flows(st, ctx, q, today, to).await?;
+    let mut scenarios: Vec<String> = load_items(st, ctx).await?.into_iter().filter_map(|(_, i)| i.scenario).collect();
+    scenarios.sort();
+    scenarios.dedup();
+    Ok(Forecast {
+        as_of: today,
+        periods: roll(opening, &periods, &flows),
+        opening,
+        flows,
+        scenarios,
+        low_balance: settings(st, ctx).await?.low_balance,
+    })
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/ledger/reports/cash-forecast", get(report))
+        .route("/api/companies/{cid}/ledger/forecast-items", get(list_items).post(create_item))
+        .route("/api/companies/{cid}/ledger/forecast-items/{id}", put(update_item).delete(delete_item))
+        .route("/api/companies/{cid}/ledger/forecast-settings", get(get_settings).put(put_settings))
+}
+
+async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ForecastQuery>) -> AppResult<Response> {
+    let f = forecast(&st, &ctx, &q).await?;
+    let Some(format) = q.format.as_deref() else { return Ok(Json(f.json(&q)).into_response()) };
+    ctx.audit(&st.db, "cash_forecast.exported", json!({ "format": format })).await;
+    crate::io::table(
+        format,
+        &format!("cash-forecast-{}", f.as_of),
+        "Cash-flow forecast",
+        vec![format!("As at {}, AED", f.as_of), format!("Opening balance {}", round2(f.opening))],
+        ["From", "To", "Opening", "In", "Out", "Closing"].map(String::from).to_vec(),
+        sheet_rows(&f.periods),
+    )
+    .await
+}
+
+/// The forecast's periods as table rows (the downloads and the report pack's sheet).
+pub fn sheet_rows(periods: &[Period]) -> Vec<Vec<String>> {
+    periods
+        .iter()
+        .map(|p| {
+            [p.start.to_string(), p.end.to_string()]
+                .into_iter()
+                .chain([p.opening, p.inflows, p.outflows, p.closing].map(|d| round2(d).to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+async fn list_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    let items = load_items(&st, &ctx).await?;
+    Ok(Json(items.into_iter().map(|(id, i)| item_json(id, &i)).collect()))
+}
+
+fn item_json(id: Uuid, i: &ItemData) -> Value {
+    let mut v = serde_json::to_value(i).expect("item serialises");
+    v["id"] = json!(id);
+    v
+}
+
+fn checked(mut i: ItemData) -> AppResult<ItemData> {
+    i.description = i.description.trim().to_string();
+    i.scenario = i.scenario.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut e = Errors::default();
+    if v::parse_date(&i.date).is_none() {
+        e.add("date", "invalid_date");
+    }
+    e.text("description", &i.description, 1, 200);
+    e.opt_text("scenario", &i.scenario, 60);
+    match (i.amount, i.document_id) {
+        (Some(a), None) => {
+            if a.is_zero() {
+                e.add("amount", "out_of_range");
+            }
+            e.decimal("amount", a.abs(), Decimal::ZERO, Decimal::from(1_000_000_000), 2);
+        }
+        (None, Some(_)) => {}
+        _ => e.add("amount", "required"),
+    }
+    e.finish()?;
+    Ok(i)
+}
+
+/// A moved date names one of the company's open documents: an issued invoice or credit note, or a booked bill.
+async fn check_document(st: &AppState, ctx: &CompanyCtx, i: &ItemData) -> AppResult<()> {
+    let Some(id) = i.document_id else { return Ok(()) };
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1 AND company_id = $2 AND status = 'issued') \
+         OR EXISTS (SELECT 1 FROM expenses WHERE id = $1 AND company_id = $2)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    if exists { Ok(()) } else { Err(AppError::field("document_id", "invalid")) }
+}
+
+async fn create_item(State(st): State<AppState>, ctx: CompanyCtx, Input(i): Input<ItemData>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let i = checked(i)?;
+    check_document(&st, &ctx, &i).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM forecast_items WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    if count >= 500 {
+        return Err(AppError::conflict("too_many", "At most 500 forecast items: delete old ones first"));
+    }
+    let id = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    // A document's date is moved once: the new date replaces an earlier one.
+    if let Some(doc) = i.document_id {
+        for (old, item) in load_items(&st, &ctx).await? {
+            if item.document_id == Some(doc) {
+                sqlx::query("DELETE FROM forecast_items WHERE id = $1 AND company_id = $2")
+                    .bind(old)
+                    .bind(ctx.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    sqlx::query("INSERT INTO forecast_items (id, company_id, data) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "forecast_items", id, &i))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "cash_forecast.item_created", json!({ "item_id": id })).await;
+    Ok((StatusCode::CREATED, Json(item_json(id, &i))).into_response())
+}
+
+async fn update_item(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(i): Input<ItemData>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let i = checked(i)?;
+    check_document(&st, &ctx, &i).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let done = sqlx::query("UPDATE forecast_items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "forecast_items", id, &i))
+        .execute(&mut *tx)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "cash_forecast.item_updated", json!({ "item_id": id })).await;
+    Ok(Json(item_json(id, &i)))
+}
+
+async fn delete_item(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Accountant)?;
+    let done = sqlx::query("DELETE FROM forecast_items WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::not_found());
+    }
+    ctx.audit(&st.db, "cash_forecast.item_deleted", json!({ "item_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
+    Ok(Json(settings(&st, &ctx).await?))
+}
+
+/// The low-balance alert (an owner's or admin's policy): the dashboard warns when the forecast falls below it.
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(s): Input<Settings>,
+) -> AppResult<Json<Settings>> {
+    ctx.require(Role::Admin)?;
+    if let Some(l) = s.low_balance {
+        let mut e = Errors::default();
+        e.decimal("low_balance", l, Decimal::ZERO, Decimal::from(1_000_000_000), 2);
+        e.finish()?;
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO forecast_settings (company_id, data) VALUES ($1, $2) \
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    )
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "forecast_settings", ctx.id, &s))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "cash_forecast.settings_updated", json!({})).await;
+    Ok(Json(s))
+}
+
+/// The dashboard's notice (`filings::overview_data`): the 13-week forecast falls below the low-balance alert, or below
+/// zero, in the week named.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if settings(st, ctx).await?.low_balance.is_none() {
+        return Ok(Vec::new());
+    }
+    let f = forecast(st, ctx, &ForecastQuery::default()).await?;
+    let Some(p) = f.low_balance.and_then(|l| f.below(l)) else { return Ok(Vec::new()) };
+    let below_zero = p.closing < Decimal::ZERO;
+    Ok(vec![json!({ "code": "cash_low", "date": p.start.to_string(), "n": round2(p.closing).to_string(),
+                    "tone": if below_zero { "danger" } else { "warn" }, "key": format!("cash_low:{}", p.start),
+                    "href": format!("/c/{}/reports/forecast", ctx.id) })])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn a_receipt_delayed_changes_the_balances_after_it_and_names_the_shortfall() {
+        // Balance 50,000; invoice 10,000 due in week 2; bill 30,000 in week 3; rent 5,000 a month; payroll 20,000 at the
+        // month end (the acceptance scenario of B152).
+        let today = Date::from_calendar_date(2027, time::Month::January, 4).unwrap();
+        let p = periods(today, Some(13), None);
+        assert_eq!((p[0], p[12].1), ((today, today + Duration::days(6)), today + Duration::days(90)));
+        let flow = |days: i64, amount: &str, source: &'static str| Flow {
+            date: today + Duration::days(days),
+            amount: d(amount),
+            source,
+            label: String::new(),
+            id: None,
+        };
+        let mut flows = vec![
+            flow(8, "10000", "receivable"),
+            flow(15, "-30000", "payable"),
+            flow(0, "-5000", "recurring"),
+            flow(28, "-5000", "recurring"),
+            flow(28, "-20000", "payroll"),
+        ];
+        let rolled = roll(d("50000"), &p, &flows);
+        let closing: Vec<Decimal> = rolled.iter().take(5).map(|r| r.closing).collect();
+        assert_eq!(closing, [d("45000"), d("55000"), d("25000"), d("25000"), d("0")]);
+        assert_eq!(rolled[1].by_source[&"receivable"], d("10000"));
+        // The receipt three weeks later: weeks 2 to 4 are 10,000 lower, the first below zero is week 3.
+        flows[0].date = today + Duration::days(29);
+        let late = roll(d("50000"), &p, &flows);
+        let closing: Vec<Decimal> = late.iter().take(5).map(|r| r.closing).collect();
+        assert_eq!(closing, [d("45000"), d("45000"), d("15000"), d("15000"), d("0")]);
+        assert_eq!(late.iter().find(|r| r.closing < d("20000")).map(|r| r.start), Some(today + Duration::days(14)));
+        // Six months: the first runs from today to the month's end.
+        let m = periods(today, None, Some(6));
+        assert_eq!(
+            (m[0].1.to_string(), m[1].0.to_string(), m[5].1.to_string()),
+            ("2027-01-31".into(), "2027-02-01".into(), "2027-06-30".into())
+        );
+    }
+}

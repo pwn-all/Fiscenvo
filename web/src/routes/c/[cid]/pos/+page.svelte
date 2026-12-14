@@ -8,7 +8,7 @@
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
-	import { computeTotals, parseDec, sumAmounts } from '#lib/calc.ts';
+	import { computeTotals, fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import {
 		AED, byCode, cardDue, cartTotals, compound, lineGross, offlineReceipt, percentOk, priceIn, quickCash, receiptNumber, reportFile,
 		sameAmount, shelfPrice, tenderState, tenders, toLine, valueIn, zNumber,
@@ -326,7 +326,12 @@
 		// The walk-in customer is the default; choosing it explicitly is the same.
 		customer = c && c.id !== pos?.settings.walk_in_customer_id ? c : null;
 		customersOpen = false;
+		// Its loyalty points, to pay with (docs/POS.md "Loyalty points").
+		points = null;
+		if (customer && pos?.settings.loyalty) get<{ points: string; worth: string }>(`${base}/loyalty?customer=${customer.id}`).then((p) => (points = p), () => {});
 	}
+	let points = $state<{ points: string; worth: string } | null>(null);
+	let usePoints = $state('');
 
 	// --- Payment and receipt ---------------------------------------------------------------------------
 	let payOpen = $state(false);
@@ -378,7 +383,11 @@
 	let fxAmount = $state('');
 	const fxRate = $derived(currencies.find((c) => c.code === fxCode)?.rate ?? '');
 	const foreign = $derived(cur === 'AED' && fxCode && fxRate ? { currency: fxCode, amount: fxAmount, rate: fxRate } : undefined);
-	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign));
+	const pay = $derived(tenderState(totals.tax_inclusive, card, cash, foreign, customer ? usePoints : ''));
+	// What card and cash settle: the total less what loyalty points pay.
+	const owed = $derived(
+		customer && Number(usePoints) > 0 && Number(usePoints) <= Number(totals.tax_inclusive) ? sumAmounts([totals.tax_inclusive, `-${usePoints.trim()}`]) : totals.tax_inclusive
+	);
 	// The till's id for the sale in the payment window, the same on every retry (`client_id`): a sale whose
 	// answer was lost, or that went to the offline queue, is never recorded twice.
 	let saleId = $state<string | null>(null);
@@ -424,6 +433,7 @@
 	function startPay() {
 		card = '';
 		cash = '';
+		usePoints = '';
 		fxAmount = '';
 		fxCode = cur === 'AED' ? (currencies[0]?.code ?? '') : '';
 		payError = '';
@@ -439,6 +449,7 @@
 		saleId ??= crypto.randomUUID();
 		if (till) queued = (await till.pending()).length; // another tab may have queued meanwhile
 		let given = tenders(card, cash, foreign);
+		if (customer && Number(usePoints) > 0) given = [{ method: 'loyalty', amount: usePoints.trim() }, ...given];
 		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves. What a
 		// terminal already approved for this sale stays its card payment; only the rest is charged.
 		const term = chosen;
@@ -561,10 +572,21 @@
 	let refundNo = $state('');
 	let sale = $state<Receipt | null>(null);
 	let back = $state<string[]>([]);
-	let refundMethod = $state<'cash' | 'card'>('cash');
+	let refundMethod = $state<'cash' | 'card' | 'loyalty'>('cash');
+	// A sale to a named customer can be paid back as points when the shop runs them.
+	const refundMethods = $derived<('cash' | 'card' | 'loyalty')[]>(
+		pos?.settings.loyalty && sale?.document.customer_id && sale.document.customer_id !== pos.settings.walk_in_customer_id ? ['cash', 'card', 'loyalty'] : ['cash', 'card']
+	);
 	let refundReason = $state('');
 	let refundError = $state('');
 	let refundId = $state<string | null>(null); // the till's id for this refund, the same on every retry
+	// Each card's terminal refund of the refund under way: its id, the same while its amount is (asked again, it answers).
+	let cardOps: Record<string, { id: string; amount: string }> = {};
+	// Amounts of the server carry at most two decimals.
+	const cents = (v: string) => {
+		const d = parseDec(v) ?? { v: 0n, s: 2 };
+		return d.s >= 2 ? d.v / 10n ** BigInt(d.s - 2) : d.v * 10n ** BigInt(2 - d.s);
+	};
 	// The last refund recording sent and not answered for sure: sent again as it was (kept across the dialog).
 	let sent = $state<{ sale: string; body: Record<string, unknown> } | null>(null);
 	const recent = $derived((session?.documents ?? []).filter((d) => d.kind === 'invoice').slice(0, 8));
@@ -617,25 +639,34 @@
 			// server replays it. A new preview would count against the quantities it may already have taken.
 			let body = sent?.sale === saleId ? sent.body : null;
 			if (!body) {
-				// Back to the card on the terminal that took it, when its plugin refunds; otherwise by hand.
-				const paid = sale!.tenders.find((x) => x.terminal)?.terminal;
-				const term = paid && terminals.find((x) => x.install === paid.install && x.id === paid.terminal && x.refunds);
-				let back: { operation: string } | undefined;
-				if (refundMethod === 'card' && term) {
+				// Back to the cards on the terminals that took them, each its own share (a sale paid on two cards), when their
+				// plugin refunds; what no terminal pays back goes back by hand.
+				const back: { operation: string }[] = [];
+				if (refundMethod === 'card') {
 					// Sent again after a failed recording, the same refund answers as approved: it is paid back once.
 					const { total } = await askTotal(refundKey); // the server's amount, never the estimate
-					const op = operation(total, sale!.document.id);
-					const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, amount: total }));
-					if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
-					attempt = { id: tx.operation, amount: total, about: sale!.document.id }; // until it is recorded
-					back = { operation: tx.operation };
+					let rest = cents(total);
+					for (const c of sale!.cards ?? []) {
+						const term = terminals.find((x) => x.install === c.install && x.id === c.terminal && x.refunds);
+						const share = rest < cents(c.left) ? rest : cents(c.left);
+						if (!term || share <= 0n) continue;
+						const amount = fmtCents(share);
+						const key = `${sale!.document.id}:${c.transaction_id}`;
+						const prev = cardOps[key];
+						const op = prev && prev.amount === amount ? prev.id : (cardOps[key] = { id: crypto.randomUUID(), amount }).id;
+						const tx = await onTerminal(() => post<TerminalTx>(`${base}/terminal/refund`, { operation: op, sale_id: sale!.document.id, card: c.transaction_id, amount }));
+						if (tx.status !== 'approved') return void (refundError = tx.message || t(`pos.terminal.${tx.status}`));
+						back.push({ operation: tx.operation });
+						rest -= share;
+					}
 				}
-				body = { lines: refundLines, method: refundMethod, terminal: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
+				body = { lines: refundLines, method: refundMethod, terminals: back, reason: refundReason.trim() || undefined, client_id: (refundId ??= crypto.randomUUID()) };
 				sent = { sale: saleId, body };
 			}
 			const r = await post<Receipt>(`${base}/sales/${saleId}/refund`, body);
 			sent = null;
 			attempt = null;
+			cardOps = {};
 			refundId = null;
 			refundOpen = false;
 			show(r, true);
@@ -968,6 +999,9 @@
 		<div class="grid c2">
 			<Field id="pay-cash" label={t('pos.cash_received')} bind:value={cash} inputmode="decimal" dir="ltr" placeholder="0.00" />
 			<Field id="pay-card" label={t('pos.card_amount')} bind:value={card} inputmode="decimal" dir="ltr" placeholder="0.00" />
+			{#if customer && points && Number(points.points) > 0}
+				<Field id="pay-points" label={t('loy.pay_with', { points: points.points, worth: money(points.worth, cur) })} bind:value={usePoints} inputmode="decimal" dir="ltr" placeholder="0.00" hint={t('loy.pay_hint')} />
+			{/if}
 		</div>
 		{#if terminals.length}
 			<Field id="pay-terminal" label={t('pos.terminal_choice')} bind:value={terminalChoice}
@@ -990,11 +1024,11 @@
 			</div>
 		{/if}
 		<div class="row">
-			<button class="btn sm" onclick={() => ((cash = sumAmounts([totals.tax_inclusive, `-${card || '0'}`])), undefined)}>{t('pos.exact_cash')}</button>
-			{#each quickCash(totals.tax_inclusive) as note (note)}
+			<button class="btn sm" onclick={() => ((cash = sumAmounts([owed, `-${card || '0'}`])), undefined)}>{t('pos.exact_cash')}</button>
+			{#each quickCash(owed) as note (note)}
 				<button class="btn sm" onclick={() => (cash = note)}>{money(note, cur)}</button>
 			{/each}
-			<button class="btn sm" onclick={() => ((card = totals.tax_inclusive), (cash = ''))}>{t('pos.all_card')}</button>
+			<button class="btn sm" onclick={() => ((card = owed), (cash = ''))}>{t('pos.all_card')}</button>
 		</div>
 		{#if pay.error === 'card_over'}
 			<p class="err" role="alert">{t('pos.card_over')}</p>
@@ -1053,7 +1087,7 @@
 				{/each}
 			</div>
 			<div class="tabs seg" role="tablist" aria-label={t('pos.refund_method')}>
-				{#each ['cash', 'card'] as const as m (m)}
+				{#each refundMethods as m (m)}
 					<button role="tab" aria-selected={refundMethod === m} onclick={() => (refundMethod = m)}>{tc('pos.tender', m)}</button>
 				{/each}
 			</div>

@@ -70,8 +70,9 @@ pub fn public_routes() -> Router<AppState> {
 #[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Entry {
     pub date: String,
-    /// "invoice", "credit_note", "payment" (received), "refund" (credit or an overpayment paid back) or "write_off"
-    /// (a bad debt the company no longer asks for, docs/TAX-FILING.md "Bad debt relief"). A supplier's account
+    /// "invoice", "credit_note", "payment" (received), "refund" (credit or an overpayment paid back), "write_off"
+    /// (a bad debt the company no longer asks for, docs/TAX-FILING.md "Bad debt relief") or "retention" (withheld
+    /// upfront, −, and released, +: docs/SALES-ORDERS.md "Retention"). A supplier's account
     /// (`statements::supplier_entries`) also has "bill" and "advance".
     pub kind: &'static str,
     pub number: String,
@@ -119,6 +120,14 @@ pub fn statement(docs: &[&Stored]) -> Vec<Entry> {
             let amount = if e.written_off { -e.amount } else { e.amount };
             out.push(entry(&e.date.to_string(), "write_off", amount));
         }
+        // Retention withheld upfront (B151): billed, asked for once released (as 1100 books it).
+        let withheld = s.doc.retention_unreleased(&s.doc.totals(), time::Date::MIN); // before any release
+        if !withheld.is_zero() {
+            out.push(entry(&i.issue_date, "retention", -withheld));
+            for e in s.doc.retention_events.iter().filter(|e| e.kind == "release") {
+                out.push(entry(&e.date, "retention", e.amount));
+            }
+        }
     }
     // By date; on the same day invoices, then credit notes, then the money that settles them.
     let rank = |e: &Entry| ["invoice", "credit_note"].iter().position(|k| *k == e.kind).unwrap_or(2);
@@ -141,6 +150,8 @@ struct Books {
     /// Confirmed orders and delivered notes (docs/SALES-ORDERS.md).
     orders: Vec<crate::orders::PortalDoc>,
     deliveries: Vec<crate::orders::PortalDoc>,
+    /// Subscriptions by customer (docs/SALES.md "Subscriptions").
+    subscriptions: Vec<(Uuid, Value)>,
 }
 
 async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
@@ -148,6 +159,7 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
     Ok(Books {
         orders,
         deliveries,
+        subscriptions: sales::portal_subscriptions(st, ctx).await?,
         at: sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?,
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
@@ -226,6 +238,7 @@ async fn snapshot(st: &AppState, ctx: &CompanyCtx, b: &Books, c: &Customer) -> A
         "logo": b.logo, "customer": { "name": c.data.name },
         "documents": rows, "quotes": quotes, "orders": orders, "deliveries": deliveries, "statement": statement(&docs),
         "receipts": receipts,
+        "subscriptions": b.subscriptions.iter().filter(|(id, _)| *id == c.id).map(|(_, row)| row).collect::<Vec<_>>(),
     });
     let plain = Zeroizing::new(serde_json::to_vec(&page).expect("portal snapshot serialises"));
     Ok(Snapshot { plain, open: Value::Array(open), prints })

@@ -121,6 +121,25 @@ tracking cannot be turned off once the item has stock history (`409 stock_histor
 instead), and turning it on or changing the cost is refused when it would change postings in a closed
 period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
 
+## Price lists
+
+Named **price lists** (B153, *Items → Price lists*, `pricing.rs`, sealed like the catalogue) give trade, wholesale,
+branch or negotiated prices: a markup or markdown of the catalogue price in percent (for items priced in the list's
+currency: -10 is 10% off, rounded to the four decimals of a unit price) and prices of single items from a quantity
+(the largest quantity break reached wins over the percent), valid between dates (from and to included) and
+archivable. A **customer** is assigned a list (`price_list_id`; `422 price_list_id: invalid` for an unknown one);
+the quote, order, invoice and recurring editors take its price when an item is picked or its quantity changes
+(`GET /items/:id/price?customer&quantity&date`), and the point of sale prices at the customer's list, else its
+register's ([POS.md](POS.md#price-lists-at-the-till)). A list prices documents in its own currency only; the VAT is
+on the price charged; issued documents keep their prices, and an expired or archived list falls back to the
+catalogue. A list a customer or register uses cannot be deleted (`409 in_use`): archive it.
+
+| Method | Path | Body | Returns |
+| ------ | ---- | ---- | ------- |
+| GET / POST | `/price-lists` | `{ name, currency, percent?, items: [{ item_id, min_quantity, price }], valid_from?, valid_to?, archived }` | lists / `201 PriceList` |
+| GET / PUT / DELETE | `/price-lists/:id` | as POST | `PriceList` / `204` |
+| GET | `/items/:id/price?customer&quantity&date` | – | `{ price, currency, list: { id, name } \| null }` |
+
 ## Valuation
 
 [IAS 2](https://www.ifrs.org/issued-standards/list-of-standards/ias-2-inventories/) paragraphs 9 and 28–33

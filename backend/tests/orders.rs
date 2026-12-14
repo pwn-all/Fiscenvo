@@ -781,3 +781,274 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
         (Decimal::ZERO, Some("DL8.48.8.2"), Some("6291234567890"))
     );
 }
+
+/// A contract order of AED 1,000,000 (B151): a 10% advance recovered 10% a certificate, 10% retention withheld
+/// upfront (VAT on the whole now). Certificates of 30% and then 70% bill 300,000 and 400,000; a cumulative value above
+/// 100% or below what is billed is refused. The retention is a part of the receivable not yet due (1105) until
+/// released; a release makes it due, a write-off books a bad debt; closed periods refuse both. A variation adds a line.
+#[tokio::test]
+async fn progress_certificates_recover_the_advance_and_hold_retention_upfront() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let mut body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "advance_recovery": "10",
+        "retention": { "percent": "10", "vat": "upfront", "schedule": [
+            { "date": (today() + Duration::days(180)).to_string(), "percent": "50" },
+            { "date": (today() + Duration::days(545)).to_string(), "percent": "50" } ] },
+        "lines": [{ "description": "Fit-out works, villa 12", "item_type": "S", "quantity": "1", "unit_code": "LS",
+                    "unit_price": "1000000", "tax_category": "S" }] });
+    let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body.clone())).await;
+    let o = format!("{base}/sales-orders/{}", so["id"].as_str().unwrap());
+    assert_eq!(so["retention"]["vat"], "upfront");
+    assert_eq!(so["lines"].as_array().unwrap().len(), 1, "an order keeps terms, never retention lines");
+    b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+    // The proforma of an order (B157): a PDF, no document and no entry.
+    let (status, pdf) = b.call("GET", &format!("{o}/pdf?proforma=1"), None).await;
+    assert!(status.is_success() && pdf.as_str().unwrap().starts_with("%PDF"));
+
+    let dep = b.ok("POST", &format!("{o}/deposit"), Some(json!({ "percent": "10" }))).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok("POST", &format!("{base}/invoices/{dep}/issue"), None).await;
+
+    // --- Certificate 1 at 30%: 300,000 less 30,000 advance; retention 30,000 withheld, VAT on 270,000 -----------
+    let c1 = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "percent": "30" }))).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft = b.ok("GET", &format!("{base}/invoices/{c1}"), None).await;
+    let lines = draft["lines"].as_array().unwrap();
+    assert_eq!((lines.len(), dec(&lines[0]["quantity"]), dec(&lines[1]["unit_price"])), (2, d("0.3"), d("30000")));
+    assert_eq!(draft["certificate"]["number"], 1);
+    let issued = b.ok("POST", &format!("{base}/invoices/{c1}/issue"), None).await;
+    let t = &issued["totals"];
+    assert_eq!(
+        (dec(&t["tax_exclusive"]), dec(&t["tax_total"]), dec(&t["tax_inclusive"]), dec(&t["due"])),
+        (d("270000"), d("13500"), d("283500"), d("253500"))
+    );
+    assert_eq!(dec(&issued["retention_totals"]["held"]), d("30000"));
+    assert_eq!(
+        (dec(&issued["certificate"]["previous"]), dec(&issued["certificate"]["to_date"])),
+        (d("0"), d("300000"))
+    );
+    let xml = b.call("GET", &format!("{base}/invoices/{c1}/xml"), None).await.1;
+    assert!(xml.as_str().unwrap().contains("Retention 10% (AED 30,000.00) is withheld"), "said in the payment terms");
+    // Dr 1100 253,500 + 1105 30,000 + 2400 30,000 / Cr 4000 300,000 + 2100 13,500 (and the advance's own entry).
+    let tb = trial(&mut b, &base).await;
+    assert_eq!(
+        (account(&tb, "1100"), account(&tb, "1105"), account(&tb, "2400"), account(&tb, "4000"), account(&tb, "2100")),
+        (d("358500"), d("30000"), d("-70000"), d("-300000"), d("-18500"))
+    );
+
+    // --- Certificate 2 at 70% bills the 40% increment; above 100% or below what is billed: 422 -------------------
+    for (percent, code) in [("100.01", "out_of_range"), ("20", "below_billed")] {
+        let (status, err) = b.call("POST", &format!("{o}/invoice"), Some(json!({ "percent": percent }))).await;
+        assert_eq!((status, err["fields"]["percent"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)));
+    }
+    let c2 = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "lines": [{ "line": 0, "amount": "700000" }] }))).await
+        ["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let issued2 = b.ok("POST", &format!("{base}/invoices/{c2}/issue"), None).await;
+    assert_eq!(
+        (dec(&issued2["totals"]["tax_exclusive"]), dec(&issued2["retention_totals"]["held"])),
+        (d("360000"), d("40000"))
+    );
+    assert_eq!(
+        (issued2["certificate"]["number"].as_u64(), dec(&issued2["certificate"]["to_date"])),
+        (Some(2), d("700000"))
+    );
+    let order = b.ok("GET", &o, None).await;
+    assert_eq!((order["invoiced"].as_str(), dec(&order["contract"]["percent"])), (Some("partial"), d("70")));
+    assert_eq!(dec(&order["contract"]["retention_held"]), d("70000"));
+
+    // --- Release, write-off, closed periods ---------------------------------------------------------------------
+    let (status, err) =
+        b.call("POST", &format!("{base}/invoices/{c1}/retention/release"), Some(json!({ "amount": "30000.01" }))).await;
+    assert_eq!((status, err["fields"]["amount"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    let released =
+        b.ok("POST", &format!("{base}/invoices/{c1}/retention/release"), Some(json!({ "amount": "15000" }))).await;
+    assert_eq!(
+        (dec(&released["totals"]["due"]), dec(&released["retention_totals"]["held"])),
+        (d("268500"), d("15000"))
+    );
+    let written = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{c2}/retention/write-off"),
+            Some(json!({ "amount": "5000", "reason": "Dispute settled" })),
+        )
+        .await;
+    assert_eq!(dec(&written["retention_totals"]["held"]), d("35000"));
+    // Written off, it is never asked for: the balance due stays the total less all of the retention (378,000 - 40,000).
+    assert_eq!(dec(&written["totals"]["due"]), d("338000"));
+    let tb = trial(&mut b, &base).await;
+    assert_eq!((account(&tb, "1105"), account(&tb, "6950")), (d("50000"), d("5000")));
+    // The aged receivables tie to 1100: retention not yet released is outside both (1105).
+    let aged = b.ok("GET", &format!("{base}/ledger/reports/aged-receivables"), None).await;
+    assert_eq!(dec(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{}", aged["reconciliation"]);
+    // A credit note of an invoice holding retention upfront waits for its release.
+    let cn = b.ok("POST", &format!("{base}/invoices/{c1}/credit-note"), None).await["id"].as_str().unwrap().to_string();
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{cn}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("retention_held")));
+    b.ok("DELETE", &format!("{base}/invoices/{cn}"), None).await;
+    let report = b.ok("GET", &format!("{base}/reports/retention"), None).await;
+    let held: Vec<(String, Decimal)> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["vat"].as_str().unwrap().to_string(), dec(&r["held"])))
+        .collect();
+    assert_eq!(held, vec![("upfront".to_string(), d("15000")), ("upfront".to_string(), d("35000"))]);
+    assert_eq!(dec(&report["total_aed"]), d("50000"));
+    let closed = today();
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": closed.to_string() }))).await;
+    let back = json!({ "amount": "100", "date": closed.to_string() });
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{c2}/retention/release"), Some(back)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+
+    // --- A variation adds a line; later certificates bill it ---------------------------------------------------
+    let extra = json!({ "lines": [{ "description": "Variation 1: extra joinery", "item_type": "S", "quantity": "1",
+                                   "unit_code": "LS", "unit_price": "50000", "tax_category": "S" }] });
+    let varied = b.ok("POST", &format!("{o}/variation"), Some(extra)).await;
+    assert_eq!((varied["lines"].as_array().unwrap().len(), dec(&varied["contract"]["value"])), (2, d("1050000")));
+    let c3 = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "lines": [{ "line": 1, "percent": "100" }] }))).await
+        ["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft3 = b.ok("GET", &format!("{base}/invoices/{c3}"), None).await;
+    assert_eq!(dec(&draft3["lines"][0]["unit_price"]), d("50000"));
+    body["lines"][0]["unit_price"] = json!("1");
+    let (status, _) = b.call("PUT", &o, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "its own lines never change once billed");
+}
+
+/// Retention left off the tax invoice (B151, VATGRE1): a certificate of AED 100,000 with 10% retention invoices
+/// 90,000 now (VAT 4,500) and books the whole 100,000 as revenue with 10,000 in 1105; the release is a tax invoice of
+/// its own for 10,000 with VAT 500 that clears 1105 without revenue again. Across both the VAT is on 100,000 once.
+/// A subcontractor's bill holds 10% back in retention payable (2010) until released.
+#[tokio::test]
+async fn retention_on_release_is_invoiced_with_its_vat_and_bills_hold_retention_payable() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "on_release" },
+        "lines": [{ "description": "MEP works", "item_type": "S", "quantity": "1", "unit_code": "LS",
+                    "unit_price": "100000", "tax_category": "S" }] });
+    let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let o = format!("{base}/sales-orders/{}", so["id"].as_str().unwrap());
+    b.ok("POST", &format!("{o}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let inv = b.ok("POST", &format!("{o}/invoice"), Some(json!({ "percent": "100" }))).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let issued = b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let last = issued["lines"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (last["retention"].as_bool(), dec(&last["quantity"]), dec(&last["unit_price"])),
+        (Some(true), d("-1"), d("10000"))
+    );
+    let t = &issued["totals"];
+    assert_eq!(
+        (dec(&t["tax_exclusive"]), dec(&t["tax_total"]), dec(&t["tax_inclusive"]), dec(&t["due"])),
+        (d("90000"), d("4500"), d("94500"), d("94500"))
+    );
+    let tb = trial(&mut b, &base).await;
+    assert_eq!(
+        (account(&tb, "1100"), account(&tb, "1105"), account(&tb, "4000"), account(&tb, "2100")),
+        (d("94500"), d("10000"), d("-100000"), d("-4500"))
+    );
+    let report = b.ok("GET", &format!("{base}/reports/retention"), None).await;
+    let row = &report["rows"][0];
+    assert_eq!((row["vat"].as_str(), dec(&row["held"])), (Some("on_release"), d("10000")));
+    let a_year = row["vat_by"].as_str().unwrap().to_string();
+    assert!(a_year > today().to_string(), "its VAT waits at most a year after the work (Art. 26(1)(d))");
+
+    // The release: a tax invoice of its own, VAT 500; over-releasing is refused.
+    let rel = b.ok("POST", &format!("{base}/invoices/{inv}/retention/release"), None).await["invoice_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) =
+        b.call("POST", &format!("{base}/invoices/{inv}/retention/release"), Some(json!({ "amount": "1" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the draft release already bills it all");
+    let rel_doc = b.ok("POST", &format!("{base}/invoices/{rel}/issue"), None).await;
+    assert_eq!(
+        (dec(&rel_doc["totals"]["tax_exclusive"]), dec(&rel_doc["totals"]["tax_total"])),
+        (d("10000"), d("500"))
+    );
+    let tb = trial(&mut b, &base).await;
+    assert_eq!(
+        (account(&tb, "1100"), account(&tb, "1105"), account(&tb, "4000"), account(&tb, "2100")),
+        (d("105000"), d("0"), d("-100000"), d("-5000"))
+    );
+    // A second release invoice made by hand for more than is held is refused on issue.
+    let mut extra = b.ok("GET", &format!("{base}/invoices/{rel}"), None).await;
+    extra["lines"][0]["unit_price"] = json!("1");
+    let fields: Vec<&str> =
+        ["customer_id", "issue_date", "currency", "payment_means", "transaction_flags", "lines"].to_vec();
+    let draft: serde_json::Map<String, Value> = fields.iter().map(|k| (k.to_string(), extra[*k].clone())).collect();
+    let more =
+        b.ok("POST", &format!("{base}/invoices"), Some(Value::Object(draft))).await["id"].as_str().unwrap().to_string();
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{more}/issue"), None).await;
+    assert_eq!(
+        (status, err["fields"]["lines.0.retention_of"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    b.ok("DELETE", &format!("{base}/invoices/{more}"), None).await;
+
+    // --- Credit notes: crediting the release puts the retention back in 1105; crediting the invoice gives back what
+    // it left off, after which it holds nothing to release (nor to credit twice) ---------------------------------------
+    let credit = |id: &str| format!("{base}/invoices/{id}/credit-note");
+    let back = b.ok("POST", &credit(&rel), None).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{back}/issue"), None).await;
+    let report = b.ok("GET", &format!("{base}/reports/retention"), None).await;
+    assert_eq!(dec(&report["rows"][0]["held"]), d("10000"));
+    let whole = b.ok("POST", &credit(&inv), None).await["id"].as_str().unwrap().to_string();
+    let again = b.ok("POST", &credit(&inv), None).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{whole}/issue"), None).await;
+    let tb = trial(&mut b, &base).await;
+    assert_eq!(
+        (account(&tb, "1100"), account(&tb, "1105"), account(&tb, "4000"), account(&tb, "2100")),
+        (d("0"), d("0"), d("0"), d("0"))
+    );
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{inv}/retention/release"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("no_retention")));
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{again}/issue"), None).await;
+    let last = err["fields"].as_object().map(|f| f.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    assert_eq!(
+        (status, last.contains(&"lines.1.retention".to_string())),
+        (StatusCode::UNPROCESSABLE_ENTITY, true),
+        "{err}"
+    );
+
+    // --- A subcontractor's bill: 10% held in retention payable, released, then paid ---------------------------------
+    let bill = json!({ "date": today().to_string(), "supplier_name": "Gulf MEP Subcontracting", "supplier_trn": "100222333400003",
+                       "supplier_country": "AE", "document_number": "GM-77", "description": "MEP works, certificate 1",
+                       "category": "cost_of_sales", "currency": "AED", "net_amount": "50000", "vat_amount": "2500",
+                       "treatment": "standard", "recoverable_percent": "100",
+                       "due_date": (today() + Duration::days(30)).to_string() });
+    let e = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
+    let held = b.ok("POST", &format!("{base}/expenses/{e}/retention"), Some(json!({ "percent": "10" }))).await;
+    assert_eq!(dec(&held["open_balance"]), d("47500"));
+    let tb = trial(&mut b, &base).await;
+    assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-47500"), d("-5000")));
+    let (status, _) =
+        b.call("POST", &format!("{base}/expenses/{e}/retention/release"), Some(json!({ "amount": "5000.01" }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let released = b.ok("POST", &format!("{base}/expenses/{e}/retention/release"), Some(json!({}))).await;
+    assert_eq!(dec(&released["open_balance"]), d("52500"));
+    let tb = trial(&mut b, &base).await;
+    assert_eq!((account(&tb, "2000"), account(&tb, "2010")), (d("-52500"), d("0")));
+}

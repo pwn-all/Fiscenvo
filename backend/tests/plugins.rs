@@ -2452,6 +2452,62 @@ async fn the_till_records_a_terminal_card_only_once_approved() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "paid back in full already");
 
+    // --- A sale paid on two cards (B156): each card gets back its own share, never more ------------------
+    let (c1, c2) = ("0192f000-0000-7000-8000-0000000000a1", "0192f000-0000-7000-8000-0000000000a2");
+    answer(json!({ "status": "approved", "transaction_id": "T-21", "amount": "42.00", "currency": "AED" }));
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(c1, "42.00"))).await;
+    answer(json!({ "status": "approved", "transaction_id": "T-22", "amount": "63.00", "currency": "AED" }));
+    cashier.ok("POST", &format!("{pos}/terminal/sale"), Some(charge(c2, "63.00"))).await;
+    let two = json!([{ "item_id": mug, "quantity": "2" }]);
+    let split = cashier
+        .ok("POST", &format!("{pos}/sales"), Some(sale(two, json!([card(c1, "42.00"), card(c2, "63.00")]))))
+        .await;
+    let split_id = split["document"]["id"].as_str().unwrap().to_string();
+    let left = |r: &Value| -> Vec<(String, String)> {
+        let cards = r["cards"].as_array().unwrap();
+        cards
+            .iter()
+            .map(|c| (c["transaction_id"].as_str().unwrap().into(), c["left"].as_str().unwrap().into()))
+            .collect()
+    };
+    let pair = |a: &str, b: &str| vec![("T-21".to_string(), a.to_string()), ("T-22".to_string(), b.to_string())];
+    assert_eq!(left(&split), pair("42.00", "63.00"));
+    let to = |op: &str, card: &str, amount: &str| json!({ "operation": op, "sale_id": split_id, "card": card, "amount": amount });
+    let (d1, d2) = ("0192f000-0000-7000-8000-0000000000b1", "0192f000-0000-7000-8000-0000000000b2");
+    let (status, _) = cashier.call("POST", &format!("{pos}/terminal/refund"), Some(to(d1, "T-21", "42.01"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "more than this card paid, though the sale paid more");
+    answer(json!({ "status": "approved", "transaction_id": "R-21", "amount": "42.00", "currency": "AED" }));
+    cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(to(d1, "T-21", "42.00"))).await;
+    let sent = calls(&w).last().cloned().unwrap();
+    assert_eq!(sent["body"]["input"]["transaction_id"].as_str(), Some("T-21"));
+    // The first card's refund is not recorded yet: the second card is paid back all the same, to itself.
+    answer(json!({ "status": "approved", "transaction_id": "R-22", "amount": "63.00", "currency": "AED" }));
+    cashier.ok("POST", &format!("{pos}/terminal/refund"), Some(to(d2, "T-22", "63.00"))).await;
+    let sent = calls(&w).last().cloned().unwrap();
+    assert_eq!(sent["body"]["input"]["transaction_id"].as_str(), Some("T-22"));
+    let both = json!({ "lines": [{ "line": 0, "quantity": "2" }], "method": "card", "client_id": "0192f000-0000-7000-8000-0000000000b9",
+                       "terminals": [{ "operation": d1 }, { "operation": d2 }] });
+    let cn = cashier.ok("POST", &format!("{pos}/sales/{split_id}/refund"), Some(both)).await;
+    let tenders: Vec<(&str, &str, &str)> = cn["tenders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let r = &t["terminal"];
+            (r["transaction_id"].as_str().unwrap(), r["refunds"].as_str().unwrap(), t["amount"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(tenders, [("R-21", "T-21", "42.00"), ("R-22", "T-22", "63.00")]);
+    assert_eq!(left(&cashier.ok("GET", &format!("{pos}/sales/{split_id}"), None).await), pair("0.00", "0.00"));
+    let (status, _) = cashier
+        .call(
+            "POST",
+            &format!("{pos}/terminal/refund"),
+            Some(to("0192f000-0000-7000-8000-0000000000b3", "T-22", "1.00")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "paid back in full already");
+
     // --- An approval no sale recorded (the till reloaded) is shown, paid back, and holds the closing ---------
     answer(json!({ "status": "approved", "transaction_id": "T-12", "amount": "20.00", "currency": "AED",
                    "reference": "PSP-12" }));

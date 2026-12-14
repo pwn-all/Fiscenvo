@@ -114,6 +114,9 @@ pub struct CustomerData {
     /// distributor's agreed-upon procedures sample (FTA Decision 6/2026), e.g. a trade licence and a resale declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reseller_evidence: Option<String>,
+    /// The price list it buys at (B153, `pricing.rs`): its prices in quotes, orders, invoices and at the till.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_list_id: Option<Uuid>,
 }
 
 /// Identification kept on the customer for a cash or wire movement at the AML threshold.
@@ -519,6 +522,7 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
+    crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let now: OffsetDateTime =
@@ -598,6 +602,7 @@ pub async fn update(
     }
     data.normalize();
     data.validate()?;
+    crate::pricing::check_list(&st, &ctx, data.price_list_id, "price_list_id").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     let saved = store(&st, &ctx, id, data, version).await?;

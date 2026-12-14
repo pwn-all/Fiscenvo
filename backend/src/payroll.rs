@@ -2467,6 +2467,26 @@ pub(crate) async fn record_return(
     Ok(label)
 }
 
+/// What payroll will pay, for the cash-flow forecast (B152): approved runs not paid yet, each with the day its pay is
+/// due and its net, and the latest regular run's month and net as the estimate of a month to come. Nothing without a
+/// view of payroll totals.
+pub(crate) async fn forecast(
+    st: &AppState,
+    ctx: &CompanyCtx,
+) -> AppResult<(Vec<(Date, Decimal, String)>, Option<(Date, Decimal)>)> {
+    if !ctx.payroll_totals {
+        return Ok((Vec::new(), None));
+    }
+    let runs = load_runs(st, ctx).await?;
+    let open = runs
+        .iter()
+        .filter(|r| r.status == "approved")
+        .map(|r| (r.due_on(), totals(&r.data.lines).2, format!("Payroll {}", month_key(r.month))))
+        .collect();
+    let last = runs.iter().filter(|r| r.kind == "regular" && r.status != "draft").max_by_key(|r| r.month);
+    Ok((open, last.map(|r| (r.month, totals(&r.data.lines).2))))
+}
+
 /// Approved and paid runs a money-out bank line could be the payment of: the run's net in AED.
 pub(crate) async fn payable_runs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, Date, Decimal)>> {
     if !ctx.payroll_totals {

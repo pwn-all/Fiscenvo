@@ -155,6 +155,8 @@ export type CompanyProfile = {
 	invoice_footer?: string;
 	/** Print the total in words (English and Arabic) on invoices, notes, quotes and orders (docs/SALES.md). */
 	amount_in_words?: boolean;
+	/** Show AED amounts with the UAE Dirham sign instead of "AED" (in the app and on PDFs; e-invoices keep AED). */
+	dirham_sign?: boolean;
 	brand_color?: string;
 	/** Tax agency (TAN) and tax agent (TAAN) filing for the company: the head of the FTA Audit File. */
 	tax_agency_name?: string;
@@ -225,6 +227,8 @@ export type Customer = {
 	custom_fields?: Record<string, unknown>;
 	/** When this customer pays; absent: the company's payment terms. */
 	payment_terms?: PaymentTerms | null;
+	/** The price list it buys at (docs/ITEMS.md "Price lists"). */
+	price_list_id?: string | null;
 	/** A member of our VAT Tax Group: its invoices are excluded from e-invoicing until 31 December 2028. */
 	same_vat_group?: boolean;
 	/** Its written declarations for the domestic reverse charge (not metal scrap: declared on each invoice). */
@@ -321,7 +325,23 @@ export type Line = {
 	origin_country?: string;
 	/** Profit margin scheme: the purchase of the goods and the costs of buying them (their cost is the purchase price). */
 	margin_sources?: string[];
+	/** Retention left off this tax invoice until released (a negative line the server makes from `retention`). */
+	retention?: boolean;
+	/** Bills the retention released of this earlier invoice (no revenue again). */
+	retention_of?: string | null;
 };
+
+/** Retention a customer holds back (docs/SALES-ORDERS.md "Retention"): upfront (VAT now, released without VAT) or
+ * left off the tax invoice and invoiced with VAT when released. */
+export type Retention = {
+	percent: string;
+	cap?: string;
+	vat: 'upfront' | 'on_release';
+	schedule?: { date: string; percent: string }[];
+};
+/** A progress certificate of a sales order: the order's net certified before and with this invoice. */
+export type Certificate = { number: number; order_number: string; contract: string; to_date: string; previous: string };
+export type RetentionEvent = { id: string; date: string; amount: string; kind: 'release' | 'write_off'; reason?: string };
 
 /** On a credit note an entry without `applied_with` is a refund; `applied_with` links both sides of applied credit. */
 export type Payment = {
@@ -378,6 +398,8 @@ export type Totals = {
 	lines: { net: string; tax: string; net_aed: string; tax_aed: string }[];
 	/** The total in words, English and Arabic (printed when the company asks: `CompanyProfile.amount_in_words`). */
 	words?: { en: string; ar: string };
+	/** Retention withheld upfront, not yet released: not in `due`. */
+	retention_held?: string;
 };
 
 export type EinvoiceStatus = 'not_sent' | 'queued' | 'submitted' | 'accepted' | 'rejected' | 'failed';
@@ -483,7 +505,20 @@ export type InvoiceInput = {
 	embed_pdf?: boolean;
 	/** Why an e-invoice is dated another day than the one it is issued (a paper invoice issued during an outage). */
 	issue_date_reason?: string;
+	/** Retention held back on this invoice (on an order or quote: on each of its invoices). */
+	retention?: Retention;
+	/** A sales order: the share of each invoice's net its deposits recover. */
+	advance_recovery?: string;
+	/** A progress certificate of its sales order (set by the server). */
+	certificate?: Certificate;
+	/** How often a continuous supply is billed (IBT-008). */
+	billing_frequency?: BillingFrequency;
+	/** The contract it bills under (IBT-012, BTAE-05). */
+	contract?: { reference: string; value?: string };
 };
+/** PINT AE FreqBilling codes (IBT-008). */
+export const BILLING_FREQUENCIES = ['DLY', 'WKY', 'Q15', 'MTH', 'Q45', 'Q60', 'QTR', 'YRL', 'HYR', 'OTH'] as const;
+export type BillingFrequency = (typeof BILLING_FREQUENCIES)[number];
 /** A bad debt written off (Decree-Law Art. 64): the claim's date, the amount (VAT included) and the notice. */
 export type WriteOff = { id: string; date: string; amount: string; reason?: string | null; notified_on: string; notice_file_id?: string };
 /** An export's evidence (Executive Regulation Art. 30), recorded after issue. */
@@ -561,6 +596,9 @@ export type Invoice = InvoiceInput & {
 	created_at: string;
 	updated_at: string;
 	issued_at?: string;
+	/** Retention released or written off, and what it withholds and still holds (upfront). */
+	retention_events?: RetentionEvent[];
+	retention_totals?: { withheld: string; held: string };
 	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
 	write_offs?: WriteOff[];
 	relief_from?: string | null;
@@ -842,6 +880,8 @@ export type Expense = ExpenseInput & {
 	payments?: BillPayment[];
 	/** A bill's (or an advance's) amount still open, in its currency. */
 	open_balance?: string;
+	/** Retention held back on a subcontractor's bill (in retention payable until released). */
+	retention_held?: string;
 	overdue?: boolean;
 	/** The day it enters the books and the VAT return. */
 	tax_point?: string;

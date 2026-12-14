@@ -14,6 +14,7 @@
 	import StepTax from '#lib/components/StepTax.svelte';
 	import StepAddress from '#lib/components/StepAddress.svelte';
 	import StepBranding from '#lib/components/StepBranding.svelte';
+	import { useDirhamSign } from '#lib/format.ts';
 	import LogoPicker from '#lib/components/LogoPicker.svelte';
 	import PasswordMeter from '#lib/components/PasswordMeter.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -92,6 +93,7 @@
 		savingProfile = true;
 		try {
 			app.company = await put<Company>(`/api/companies/${cid}`, { profile: normalizeProfile(profile) });
+			useDirhamSign(!!app.company.profile.dirham_sign);
 			await loadMe();
 			toast(t('set.company_saved'));
 		} catch (err) {

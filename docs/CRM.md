@@ -139,6 +139,9 @@ Terms: title, parties, subject, value and currency, start and end date, renewal 
 date reads as `expired`). Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
 contracts (each is checked to exist, at most 200). An edit is partial: a field left out keeps its
 value, while `null` or an empty string clears it (the end date and notice period with their reminder).
+An invoice a customer contract links takes, when issued, the contract's title as its contract reference and its
+value when in the invoice's currency (PINT AE IBT-012 and BTAE-05, [E-INVOICING.md](E-INVOICING.md#continuous-supplies-and-summary-invoices)),
+unless its draft names a contract; keep the value current after a change of the contract (MoF guidelines §12.2(18)).
 
 **AI reading** (`POST /contracts/:id/read`, AI switched on and configured) sends the file to the
 company's AI provider and stores the result as a `suggestion` only. AI output is untrusted: values are

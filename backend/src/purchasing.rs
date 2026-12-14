@@ -732,6 +732,7 @@ fn pdf_doc(po: &Po, us: crate::company::CompanyProfile) -> crate::pdf::Doc {
         simplified: false,
         principal: None,
         fields: Vec::new(),
+        proforma: false,
     }
 }
 

@@ -76,6 +76,24 @@
 		}
 	}
 
+	// Retention held back from a subcontractor (docs/PURCHASING.md "Retention"): payable once released.
+	const held = $derived(Number(expense.retention_held ?? 0));
+	let retain = $state('10');
+	async function retention(release: boolean) {
+		busy = release ? 'release' : 'retain';
+		errors = {};
+		try {
+			const body = release ? {} : { percent: decimalInput(retain).trim() };
+			onchange(await post<Expense>(`${base}/retention${release ? '/release' : ''}`, body));
+			toast(t(release ? 'bret.released_toast' : 'bret.held_toast'));
+		} catch (err) {
+			errors = fieldErrors(err);
+			if (!Object.keys(errors).length) toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
 	async function apply() {
 		if (!pick) return;
 		busy = 'apply';
@@ -188,6 +206,23 @@
 		</ul>
 	{:else}
 		<p class="small muted">{t('pay.none')}</p>
+	{/if}
+	{#if isBill && (held > 0 || (canWrite() && open > 0))}
+		<div class="stack tight">
+			<strong>{t('bret.title')}</strong>
+			{#if held > 0}
+				<div class="row between wrap">
+					<span class="badge info">{t('bret.held', { amount: money(expense.retention_held, expense.currency) })}</span>
+					{#if canWrite()}<button type="button" class="btn sm" disabled={!!busy} onclick={() => retention(true)}>{busy === 'release' ? t('common.loading') : t('bret.release')}</button>{/if}
+				</div>
+			{:else}
+				<p class="small muted">{t('bret.hint')}</p>
+				<div class="row wrap apply">
+					<Field id="bret-percent" label={t('bret.percent')} bind:value={retain} inputmode="decimal" dir="ltr" error={errors.percent ?? (busy ? undefined : errors.amount)} />
+					<button type="button" class="btn sm" disabled={!!busy || !retain.trim()} onclick={() => retention(false)}>{busy === 'retain' ? t('common.loading') : t('bret.hold')}</button>
+				</div>
+			{/if}
+		</div>
 	{/if}
 	{#if canWrite() && isBill && open > 0}
 		<form class="stack tight" onsubmit={record} novalidate>

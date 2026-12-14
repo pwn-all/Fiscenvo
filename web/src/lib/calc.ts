@@ -203,3 +203,27 @@ export function suggestCategory(
 	if (sellerZone && buyer.zone) return { category: 'O', reason: 'zone_to_zone' };
 	return { category: 'S', reason: buyer.zone ? 'mainland_to_zone' : 'zone_to_mainland' };
 }
+
+/** What retention withholds of the work a document certifies (`invoices::withheld` on the server): its percent of the
+ * lines' net (advance deductions, retention lines and releases not counted), rounded, at most its cap; in cents, per tax
+ * category in proportion, the last category taking the rounding (`invoices::retention_lines`). */
+export function retentionParts(lines: Line[], r: { percent: string; cap?: string } | undefined | null): { category: TaxCategory; cents: bigint }[] {
+	const pct = parseDec(r?.percent);
+	if (!r || !pct || pct.v <= 0n) return [];
+	const base = new Map<TaxCategory, bigint>();
+	for (const l of lines) {
+		if (l.deposit_id || l.retention || l.retention_of) continue;
+		base.set(l.tax_category, (base.get(l.tax_category) ?? 0n) + lineNet(l));
+	}
+	const parts = [...base].filter(([, b]) => b > 0n);
+	const whole = parts.reduce((s, [, b]) => s + b, 0n);
+	let total = round2({ v: whole * pct.v, s: 2 + pct.s + 2 });
+	const cap = parseDec(r.cap);
+	if (cap && round2(cap) < total) total = round2(cap);
+	let given = 0n;
+	return parts.map(([category, b], k) => {
+		const cents = k + 1 === parts.length ? total - given : (2n * total * b + whole) / (2n * whole); // half up
+		given += cents;
+		return { category, cents };
+	});
+}

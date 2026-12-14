@@ -110,6 +110,18 @@ pub struct Line {
     /// input tax was not recovered (Executive Regulation Art. 29(5)); their cost is the purchase price.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub margin_sources: Vec<Uuid>,
+    /// Retention left off this tax invoice (B151, `Retention::vat` "on_release"): quantity −1, what is withheld as the
+    /// price, in one tax category. Set by the app from the invoice's `retention` (`normalize`); work certified all the
+    /// same, so the ledger books it in retention receivable (1105), not as less revenue.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retention: bool,
+    /// Bills retention withheld on this earlier invoice ("on_release"), released now: the ledger takes it out of
+    /// retention receivable instead of booking revenue again (docs/SALES-ORDERS.md "Retention").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_of: Option<Uuid>,
+    /// The exchange rate of that invoice, set on issue: the retention leaves 1105 at the rate it came in at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_rate: Option<Decimal>,
 }
 
 /// A line of a sales order (or of a standalone delivery note): the document's id and the line's index.
@@ -231,6 +243,80 @@ pub struct Beneficiary {
     pub id: String,
 }
 
+/// Retention (B151, docs/SALES-ORDERS.md "Retention"): a share of the work certified on an invoice (the net of its
+/// lines before advance deductions) that the customer holds back until the work is complete or the defects-liability
+/// period ends. On a sales order, the terms each of its invoices takes.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Retention {
+    pub percent: Decimal,
+    /// At most this much withheld, in the document's currency: on one invoice, or on an order on all its invoices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap: Option<Decimal>,
+    /// `upfront`: VAT on the whole amount now; the retention is a part of the receivable not yet due (1105), released
+    /// later without VAT. `on_release`: left off this tax invoice and out of its VAT, invoiced with VAT when it is
+    /// released, due or paid, and at the latest a year after the work (Decree-Law Art. 26(1); FTA guide VATGRE1).
+    pub vat: String,
+    /// When it is due back: shares of it by date (half at completion, half when the defects-liability period ends).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub schedule: Vec<RetentionDue>,
+}
+
+pub const RETENTION_VAT: [&str; 2] = ["upfront", "on_release"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RetentionDue {
+    pub date: String,
+    pub percent: Decimal,
+}
+
+/// A progress certificate (B151): the work certified on the order to date, before this invoice, and so this
+/// invoice's part, net of VAT in the order's currency. Set by the app when an order's progress is invoiced, and again
+/// on issue.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Certificate {
+    pub number: u32,
+    pub order_number: String,
+    /// The order's net (the contract value).
+    pub contract: Decimal,
+    pub to_date: Decimal,
+    pub previous: Decimal,
+}
+
+/// The contract an invoice bills under (B106; PINT AE IBT-012 and BTAE-05, MoF guidelines §12.2(18)): its reference
+/// and value, typed on the document, or on issue taken from a customer contract of the CRM that links the invoice.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ContractRef {
+    pub reference: String,
+    /// In the document's currency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Decimal>,
+}
+
+/// The billing frequencies of PINT AE's FreqBilling code list (IBT-008, ibr-005-ae): daily, weekly, every 15 days,
+/// monthly, every 45 and 60 days, quarterly, yearly, half-yearly and other (which a note must explain, ibr-160-ae).
+pub const BILLING_FREQUENCIES: [&str; 10] = ["DLY", "WKY", "Q15", "MTH", "Q45", "Q60", "QTR", "YRL", "HYR", "OTH"];
+
+/// What became of retention withheld "upfront" (B151): released (it is due now) or written off (never to be paid).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct RetentionEvent {
+    pub id: Uuid,
+    pub date: String,
+    /// In the document's currency.
+    pub amount: Decimal,
+    /// `release` or `write_off`.
+    pub kind: String,
+    /// A write-off's bad-debts account (role 6950, `ledger::role_code`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The editable part of an invoice (`InvoiceInput` in docs/API.md).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -312,6 +398,22 @@ pub struct InvoiceInput {
     /// e-invoicing system was down, MoF e-invoicing guidelines App. 3 §15.3): without it, such a date is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_date_reason: Option<String>,
+    /// Retention held back on this invoice (or, on a sales order, on each of its invoices): [`Retention`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
+    /// A sales order: the share of each invoice's net its deposits recover (B151), instead of all that is left of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advance_recovery: Option<Decimal>,
+    /// A progress certificate of its sales order ([`Certificate`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Certificate>,
+    /// How often a continuous supply is billed (IBT-008, `BILLING_FREQUENCIES`), with the period it covers
+    /// (`period_start`, `period_end`). Recurring runs of a continuous supply set it from their schedule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_frequency: Option<String>,
+    /// The contract it bills under ([`ContractRef`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractRef>,
 }
 
 /// At most this many files, PDF included, and this many bytes of attachments in one e-invoice (IBG-24).
@@ -364,11 +466,98 @@ impl Default for InvoiceInput {
             attachments: Vec::new(),
             embed_pdf: false,
             issue_date_reason: None,
+            retention: None,
+            advance_recovery: None,
+            certificate: None,
+            billing_frequency: None,
+            contract: None,
         }
     }
 }
 
+/// The payment terms of upfront retention (B151), for the e-invoice (IBT-020) and the PDF: the invoice is taxed and
+/// billed in full, this part of it is paid when released.
+pub fn retention_terms(input: &InvoiceInput, t: &Totals) -> Option<String> {
+    let r = input.retention.as_ref().filter(|r| r.vat == "upfront")?;
+    let amount = input.retention_withheld(t);
+    let due: Vec<String> = r.schedule.iter().map(|d| format!("{}% on {}", d.percent.normalize(), d.date)).collect();
+    let due = if due.is_empty() { String::new() } else { format!(": {}", due.join(", ")) };
+    Some(format!(
+        "Retention {}% ({} {}) is withheld from this amount and payable when released{due}",
+        r.percent.normalize(),
+        input.currency,
+        crate::sales::grouped(amount)
+    ))
+}
+
+/// What retention withholds of the work certified `base` (B151): its percent, rounded, at most its cap.
+pub fn withheld(r: &Retention, base: Decimal) -> Decimal {
+    let amount = round2(base * r.percent / Decimal::ONE_HUNDRED);
+    r.cap.map_or(amount, |c| amount.min(round2(c))).max(round2(Decimal::ZERO))
+}
+
+/// The work a document certifies per tax category: the net of its lines, advance deductions, retention left off and
+/// retention released not counted.
+fn certified(lines: &[Line], t: &[calc::LineTotals]) -> Vec<(String, Decimal)> {
+    let mut out: Vec<(String, Decimal)> = Vec::new();
+    for (l, lt) in lines.iter().zip(t) {
+        if l.deposit_id.is_some() || l.retention || l.retention_of.is_some() {
+            continue;
+        }
+        match out.iter_mut().find(|(c, _)| *c == l.tax_category) {
+            Some((_, b)) => *b += lt.net,
+            None => out.push((l.tax_category.clone(), lt.net)),
+        }
+    }
+    out
+}
+
+/// The lines that leave on-release retention off a tax invoice: one per tax category, in proportion to the work it
+/// certifies there, the last taking the rounding (as `orders::deposit_amounts` splits an advance).
+fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
+    let t = calc::compute(lines, &[], Decimal::ONE);
+    let parts: Vec<(String, Decimal)> =
+        certified(lines, &t.lines).into_iter().filter(|(_, b)| *b > Decimal::ZERO).collect();
+    let base: Decimal = parts.iter().map(|(_, b)| *b).sum();
+    let total = withheld(r, base);
+    let mut given = Decimal::ZERO;
+    let n = parts.len();
+    let mut out = Vec::new();
+    for (k, (category, b)) in parts.into_iter().enumerate() {
+        let amount = if k + 1 == n { total - given } else { round2(total * b / base) };
+        given += amount;
+        if amount > Decimal::ZERO {
+            out.push(Line {
+                description: format!("Less retention {}% (invoiced when released)", r.percent.normalize()),
+                item_type: "S".into(),
+                quantity: Decimal::NEGATIVE_ONE,
+                unit_code: "C62".into(),
+                unit_price: amount,
+                exemption_code: lines
+                    .iter()
+                    .find(|l| l.tax_category == category)
+                    .and_then(|l| l.exemption_code.clone()),
+                tax_category: category,
+                retention: true,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
 impl InvoiceInput {
+    /// What its retention withholds (B151), in its currency: upfront, `withheld` of the work it certifies; on release,
+    /// what its retention lines leave off.
+    pub fn retention_withheld(&self, t: &Totals) -> Decimal {
+        match self.retention.as_ref().filter(|r| r.vat == "upfront") {
+            Some(r) => withheld(r, certified(&self.lines, &t.lines).iter().map(|(_, b)| *b).sum()),
+            None => {
+                -self.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention).map(|(_, lt)| lt.net).sum::<Decimal>()
+            }
+        }
+    }
+
     /// Transaction flag `i` (BTAE-02, `pint_ae::FLAG_*`).
     pub fn flag(&self, i: usize) -> bool {
         self.transaction_flags.as_bytes().get(i) == Some(&b'1')
@@ -690,6 +879,13 @@ pub struct InvoiceDoc {
     /// Payment reminders stopped for this invoice (a dispute, a promise to pay).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dunning_pause: Option<crate::customers::DunningPause>,
+    /// Retention withheld "upfront" released or written off (B151).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retention_events: Vec<RetentionEvent>,
+    /// Set on issue when it withholds or releases retention: the company's retention receivable (role 1105,
+    /// `ledger::role_code`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_account: Option<String>,
 }
 
 /// The evidence of an export of goods (Executive Regulation Art. 30(1)-(5), as amended by Cabinet Decision 100/2024).
@@ -822,8 +1018,33 @@ impl InvoiceDoc {
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
+    /// Retention withheld upfront and neither released nor written off (B151), in its currency: not due yet.
+    pub fn retention_held(&self, t: &Totals) -> Decimal {
+        if !self.input.retention.as_ref().is_some_and(|r| r.vat == "upfront") {
+            return Decimal::ZERO;
+        }
+        self.input.retention_withheld(t) - self.retention_events.iter().map(|e| e.amount).sum::<Decimal>()
+    }
+
+    /// Retention withheld upfront that no release made due by the end of `as_of` (B151), in its currency: never asked
+    /// for, whether still held or written off (Dr bad debts / Cr 1105), so outside 1100, `due` and statements.
+    pub fn retention_unreleased(&self, t: &Totals, as_of: Date) -> Decimal {
+        if !self.input.retention.as_ref().is_some_and(|r| r.vat == "upfront") {
+            return Decimal::ZERO;
+        }
+        let released = self.retention_events.iter().filter(|e| e.kind == "release");
+        let released = released.filter(|e| v::parse_date(&e.date).is_some_and(|d| d <= as_of)).map(|e| e.amount);
+        self.input.retention_withheld(t) - released.sum::<Decimal>()
+    }
+
     pub fn totals(&self) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
+        // Retention withheld upfront is not due until released (B151), and never once written off.
+        let unreleased = self.retention_unreleased(&t, Date::MAX);
+        if !unreleased.is_zero() {
+            t.due = (t.due - unreleased).max(round2(Decimal::ZERO));
+            t.retention_held = self.retention_held(&t);
+        }
         // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
         if self.deemed {
             t.due = round2(Decimal::ZERO);
@@ -933,8 +1154,12 @@ impl InvoiceDoc {
         if self.deemed {
             return (round2(Decimal::ZERO), vat);
         }
-        // Charges collected for others wait in 2050, not in sales (`ledger::document_postings`).
-        (t.tax_inclusive_aed - vat - t.on_behalf_aed, vat)
+        // Charges collected for others wait in 2050, not in sales (`ledger::document_postings`). Retention left off an
+        // on-release tax invoice is revenue all the same, and its release is no revenue again (B151).
+        let lines = || self.input.lines.iter().zip(&t.lines);
+        let left_off: Decimal = -lines().filter(|(l, _)| l.retention).map(|(_, lt)| lt.net_aed).sum::<Decimal>();
+        let released: Decimal = lines().filter(|(l, _)| l.retention_of.is_some()).map(|(_, lt)| lt.net_aed).sum();
+        (t.tax_inclusive_aed - vat - t.on_behalf_aed + left_off - released, vat)
     }
 }
 
@@ -1026,6 +1251,14 @@ impl Stored {
         }
         if goods_export(self) {
             obj.insert("export_deadline".into(), json!(export_deadline(self).map(|d| d.to_string())));
+        }
+        // Retention withheld (B151), and upfront what is still held; on release, `GET /reports/retention` has the rest.
+        let withheld = self.doc.input.retention_withheld(&totals);
+        if !withheld.is_zero() {
+            obj.insert(
+                "retention_totals".into(),
+                json!({ "withheld": withheld, "held": self.doc.retention_held(&totals) }),
+            );
         }
         obj.insert("created_at".into(), json!(rfc3339(self.created_at)));
         obj.insert("updated_at".into(), json!(rfc3339(self.updated_at)));
@@ -1455,6 +1688,37 @@ pub fn normalize(input: &mut InvoiceInput) {
         l.margin_sources.dedup();
         crate::items::LotLine::normalize(&mut l.lots);
         l.components.clear(); // the server's, frozen on issue
+        l.retention_rate = None; // the app's, set on issue
+    }
+    // Retention (B151): an invoice's (or an order's), never an advance's, a debit note's, a margin-scheme, agent or
+    // deemed sale's, or a release's; on-release retention becomes the invoice's retention lines. A credit note keeps the
+    // retention lines it copied, so it reverses the VAT and the 1105 of what it credits.
+    let release = input.lines.iter().any(|l| l.retention_of.is_some());
+    if input.kind != "invoice" || input.deposit || debit || margin || input.agent() || input.deemed() || release {
+        input.retention = None;
+        input.advance_recovery = None;
+    }
+    input.billing_frequency =
+        input.billing_frequency.take().map(|f| f.trim().to_ascii_uppercase()).filter(|f| !f.is_empty());
+    if let Some(c) = &mut input.contract {
+        c.reference = c.reference.trim().to_string();
+    }
+    if input.contract.as_ref().is_some_and(|c| c.reference.is_empty()) {
+        input.contract = None;
+    }
+    if let Some(r) = &mut input.retention {
+        r.vat = r.vat.trim().to_ascii_lowercase();
+        r.schedule.sort_by(|a, b| a.date.cmp(&b.date));
+    }
+    if !input.lines.iter().any(|l| l.order_line.is_some()) {
+        input.certificate = None;
+    }
+    if input.kind == "invoice" {
+        input.lines.retain(|l| !l.retention);
+        if let Some(r) = input.retention.clone().filter(|r| r.vat == "on_release") {
+            let extra = retention_lines(&input.lines, &r);
+            input.lines.extend(extra);
+        }
     }
 }
 
@@ -1530,6 +1794,29 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
     if let (Some(s), Some(en)) = (start, end) {
         if en < s {
             e.add("period_end", "out_of_range");
+        }
+        // A summary tax invoice covers the supplies of one calendar month, and is due 14 days after it (Executive
+        // Regulation Art. 59(6), 59(13)(b)): 1 January to 5 February is two invoices.
+        if input.transaction_flags.as_bytes().get(3) == Some(&b'1') && (s.year(), s.month()) != (en.year(), en.month())
+        {
+            e.add("period_end", "not_same_month");
+        }
+    }
+    // IBT-008 sits in the invoice period, which needs a date (ibr-co-19); "other" needs a note saying how (ibr-160-ae).
+    if let Some(f) = &input.billing_frequency {
+        if !BILLING_FREQUENCIES.contains(&f.as_str()) {
+            e.add("billing_frequency", "invalid");
+        } else if start.is_none() || end.is_none() {
+            e.add(if start.is_none() { "period_start" } else { "period_end" }, "required");
+        }
+        if f == "OTH" && input.notes.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            e.add("notes", "required");
+        }
+    }
+    if let Some(c) = &input.contract {
+        e.text("contract.reference", &c.reference, 1, 100);
+        if let Some(v) = c.value {
+            e.decimal("contract.value", v, Decimal::ZERO, Decimal::from(1_000_000_000_000u64), 2);
         }
     }
     for (field, value, max) in [
@@ -1621,8 +1908,8 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         if l.hs_code.as_ref().is_some_and(|h| !(4..=12).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_digit())) {
             e.add(f("hs_code"), "invalid");
         }
-        // A deduction of an advance is the one negative line (EN 16931 BR-27 keeps prices positive).
-        let quantity = if l.deposit_id.is_some() { -l.quantity } else { l.quantity };
+        // A deduction of an advance and retention left off are the negative lines (EN 16931 BR-27 keeps prices positive).
+        let quantity = if l.deposit_id.is_some() || l.retention { -l.quantity } else { l.quantity };
         if quantity <= Decimal::ZERO {
             e.add(f("quantity"), "out_of_range");
         } else {
@@ -1654,8 +1941,20 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             }
         }
         // A discount on a negative line would be a negative allowance in the e-invoice.
-        if l.deposit_id.is_some() && l.discount_percent.is_some_and(|d| !d.is_zero()) {
+        if (l.deposit_id.is_some() || l.retention) && l.discount_percent.is_some_and(|d| !d.is_zero()) {
             e.add(f("discount_percent"), "invalid");
+        }
+        // Retention lines and releases bill no goods, order line, advance or asset (B151).
+        if (l.retention || l.retention_of.is_some())
+            && (l.item_id.is_some()
+                || l.order_line.is_some()
+                || l.deposit_id.is_some()
+                || l.asset_id.is_some()
+                || (l.retention && l.retention_of.is_some())
+                || input.deposit
+                || input.kind == "self_billed")
+        {
+            e.add(f(if l.retention { "retention" } else { "retention_of" }), "invalid");
         }
         e.decimal(&f("unit_price"), l.unit_price, Decimal::ZERO, max, 4);
         if let Some(d) = l.discount_percent {
@@ -1698,6 +1997,36 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                 _ => {}
             }
         }
+    }
+    if let Some(r) = &input.retention {
+        if !RETENTION_VAT.contains(&r.vat.as_str()) {
+            e.add("retention.vat", "invalid");
+        }
+        e.decimal("retention.percent", r.percent, Decimal::new(1, 2), Decimal::ONE_HUNDRED, 2);
+        if let Some(c) = r.cap {
+            e.decimal("retention.cap", c, Decimal::new(1, 2), max, 2);
+        }
+        if r.schedule.len() > 10 {
+            e.add("retention.schedule", "too_long");
+        }
+        for (i, d) in r.schedule.iter().enumerate() {
+            if v::parse_date(&d.date).is_none() {
+                e.add(format!("retention.schedule.{i}.date"), "invalid_date");
+            }
+            e.decimal(
+                &format!("retention.schedule.{i}.percent"),
+                d.percent,
+                Decimal::new(1, 2),
+                Decimal::ONE_HUNDRED,
+                2,
+            );
+        }
+        if r.schedule.iter().map(|d| d.percent).sum::<Decimal>() > Decimal::ONE_HUNDRED {
+            e.add("retention.schedule", "out_of_range");
+        }
+    }
+    if let Some(a) = input.advance_recovery {
+        e.decimal("advance_recovery", a, Decimal::new(1, 2), Decimal::ONE_HUNDRED, 2);
     }
     validate_adjustments(input, &mut e);
     if input.attachments.len() + usize::from(input.embed_pdf) > ATTACHMENTS_MAX.0 {
@@ -2283,6 +2612,10 @@ pub async fn issue_with(
     if s.kind != "self_billed" {
         crate::custom_fields::freeze(st, ctx, &mut s.doc).await?;
     }
+    // The contract it bills under, typed on it or linked to it in the CRM (B106: IBT-012, BTAE-05).
+    if s.kind == "invoice" && s.doc.input.contract.is_none() {
+        s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
+    }
     // A self-billed invoice paid by credit transfer names the supplier's account (ibr-192-ae): its profile's IBAN.
     if self_billed && !credit && s.doc.input.payment_means == "30" {
         let profiles = crate::suppliers::load_all(st, ctx).await?;
@@ -2333,6 +2666,8 @@ pub async fn issue_with(
     }
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
     crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
+    // Retention it releases: within what is held (those invoices locked); where its retention waits (B151).
+    crate::retention::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // The tax invoices of the advances it deducts, which its e-invoice references (MoF guidelines App. 5 §17.1).
     s.doc.advances.clear();
     if s.kind == "invoice" {

@@ -33,6 +33,7 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("profit_and_loss", "Profit and loss"),
     ("balance_sheet", "Balance sheet"),
     ("cash_flow", "Cash flow"),
+    ("cash_forecast", "Cash-flow forecast (13 weeks)"),
     ("aged_receivables", "Aged receivables"),
     ("aged_payables", "Aged payables"),
     ("vat_summary", "VAT summary"),
@@ -278,6 +279,19 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
                 bs_sheet(&books.balance_sheet(&postings, to, year_start, basis), at.clone())
             }
             "cash_flow" => cash_sheet(&postings, from, to, note.clone()),
+            // The next 13 weeks from the day the pack is made (B152): what is expected in and out, never posted.
+            "cash_forecast" => {
+                let f = crate::forecast::forecast(st, ctx, &Default::default()).await?;
+                let mut s = sheet(
+                    "Cash-flow forecast",
+                    format!("From {} · expected, not booked", f.as_of),
+                    &["From", "To", "Opening (AED)", "In (AED)", "Out (AED)", "Closing (AED)"],
+                );
+                for row in crate::forecast::sheet_rows(&f.periods) {
+                    push(&mut s, row, false);
+                }
+                s
+            }
             // Open documents at the end of the period by due date, reconciled with 1100 or 2000 (`statements::aging`).
             "aged_receivables" | "aged_payables" => {
                 let payables = *key == "aged_payables";
