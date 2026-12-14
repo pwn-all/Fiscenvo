@@ -1,0 +1,194 @@
+<script lang="ts">
+	// A bill's payments (docs/PURCHASING.md "Bills and payments"): what is still owed and since when it is due, each
+	// payment and credit applied, a payment recorded by hand and an open credit note or advance of the supplier applied.
+	// Payments a bank line or a payment batch recorded are undone where they were made.
+	import { del, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date, money, today } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import { isDate, isDecimal } from '#lib/validators.ts';
+	import { fold } from '#lib/suppliers.ts';
+	import type { BillPayment, Expense } from '#lib/types.ts';
+	import Field from './Field.svelte';
+	import Icon from './Icon.svelte';
+
+	let { cid, expense, others, onchange }: { cid: string; expense: Expense; others: Expense[]; onchange: (e: Expense) => void } = $props();
+
+	const base = $derived(`/api/companies/${cid}/expenses/${expense.id}`);
+	const advance = $derived(expense.category === 'supplier_advance');
+	const isBill = $derived(!expense.credit_note && !advance);
+	const open = $derived(Number(expense.open_balance ?? 0));
+	const sameSupplier = (o: Expense) =>
+		o.supplier_id && expense.supplier_id
+			? o.supplier_id === expense.supplier_id
+			: o.supplier_trn && expense.supplier_trn
+				? o.supplier_trn === expense.supplier_trn
+				: fold(o.supplier_name) === fold(expense.supplier_name);
+	// Open supplier credit notes and advances of this supplier, in this currency.
+	const credits = $derived(
+		others.filter(
+			(o) =>
+				o.id !== expense.id &&
+				!o.approval &&
+				!o.reversal &&
+				o.currency === expense.currency &&
+				Number(o.open_balance ?? 0) > 0 &&
+				((o.credit_note && !!o.due_date) || o.category === 'supplier_advance') &&
+				sameSupplier(o)
+		)
+	);
+	const METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
+	// svelte-ignore state_referenced_locally
+	let form = $state({ date: today(), amount: expense.open_balance ?? '', method: 'bank_transfer', reference: '' });
+	let pick = $state('');
+	let errors = $state<Record<string, string>>({});
+	let busy = $state('');
+
+	async function record(e: SubmitEvent) {
+		e.preventDefault();
+		const amount = decimalInput(form.amount).trim();
+		errors = {};
+		if (!isDate(form.date)) errors.date = 'invalid_date';
+		if (!isDecimal(amount, 2) || Number(amount) <= 0) errors.amount = 'invalid_decimal';
+		else if (Number(amount) > open) errors.amount = 'amount_exceeds_due';
+		if (Object.keys(errors).length) return;
+		busy = 'record';
+		try {
+			const saved = await post<Expense>(`${base}/payments`, {
+				date: form.date,
+				amount,
+				method: form.method,
+				reference: form.reference.trim() || undefined
+			});
+			toast(t('pay.saved'));
+			form = { date: today(), amount: saved.open_balance ?? '', method: form.method, reference: '' };
+			onchange(saved);
+		} catch (err) {
+			errors = fieldErrors(err);
+			if (!Object.keys(errors).length) toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function apply() {
+		if (!pick) return;
+		busy = 'apply';
+		try {
+			const saved = await post<Expense>(`${base}/apply-credit`, { credit_note_id: pick });
+			toast(t('pay.applied_toast'));
+			pick = '';
+			onchange(saved);
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function remove(p: BillPayment) {
+		if (!(await ask({ title: t('pay.delete_title'), body: t('pay.delete_body'), confirm: t('pay.delete'), danger: true }))) return;
+		try {
+			onchange(await del<Expense>(`${base}/payments/${p.id}`));
+			toast(t('pay.deleted'));
+		} catch (err) {
+			toastError(err);
+		}
+	}
+
+	const payments = $derived(expense.payments ?? []);
+	const label = (p: BillPayment) => others.find((o) => o.id === p.applied_with)?.document_number;
+</script>
+
+<section class="card stack" aria-labelledby="pay-title-{expense.id}">
+	<div class="row between wrap">
+		<h3 id="pay-title-{expense.id}">{t('pay.title')}</h3>
+		<div class="row wrap badges">
+			{#if open > 0}
+				<span class="badge {expense.overdue ? 'danger' : 'warn'}">
+					{advance ? t('pay.open_advance') : expense.credit_note ? t('pay.open_credit') : t('pay.open')}: {money(expense.open_balance, expense.currency)}
+				</span>
+				{#if expense.due_date && isBill}<span class="badge {expense.overdue ? 'danger' : ''}">{expense.overdue ? t('pay.overdue') : t('pay.due', { date: date(expense.due_date) })}</span>{/if}
+			{:else}
+				<span class="badge ok">{t('pay.settled')}</span>
+			{/if}
+		</div>
+	</div>
+	{#if payments.length}
+		<ul class="list">
+			{#each payments as p (p.id)}
+				<li class="row between wrap pay">
+					<span class="stack tight">
+						<span class="strong">{tc('pay.method', p.method)}</span>
+						<span class="small muted">{date(p.date)}{#if p.reference ?? label(p)}{' · '}{p.reference ?? label(p)}{/if}{#if p.by}{' · '}{p.method === 'set_off' ? t('pay.by_batch') : t('pay.by_line')}{/if}</span>
+					</span>
+					<span class="row">
+						<span class="num strong">{money(p.amount, expense.currency)}</span>
+						{#if canWrite() && !p.by}
+							<button type="button" class="btn sm ghost icon" aria-label={t('pay.delete')} title={t('pay.delete')} onclick={() => remove(p)}><Icon name="trash" size={16} /></button>
+						{/if}
+					</span>
+				</li>
+			{/each}
+		</ul>
+	{:else}
+		<p class="small muted">{t('pay.none')}</p>
+	{/if}
+	{#if canWrite() && isBill && open > 0}
+		<form class="stack tight" onsubmit={record} novalidate>
+			<strong>{t('pay.record')}</strong>
+			<div class="grid c2">
+				<Field id="pay-date" label={t('pay.date')} type="date" bind:value={form.date} error={errors.date} />
+				<Field id="pay-amount" label={t('pay.amount')} bind:value={form.amount} inputmode="decimal" dir="ltr" error={errors.amount} />
+				<Field id="pay-method" label={t('pay.method')} bind:value={form.method} options={METHODS.map((m) => ({ value: m, label: t(`pay.method.${m}`) }))} />
+				<Field id="pay-ref" label={t('pay.reference')} bind:value={form.reference} optional dir="ltr" error={errors.reference} />
+			</div>
+			<div class="row end"><button class="btn primary" type="submit" disabled={!!busy}>{busy === 'record' ? t('common.loading') : t('pay.record')}</button></div>
+		</form>
+		<div class="stack tight">
+			<strong>{t('pay.apply')}</strong>
+			{#if credits.length}
+				<div class="row wrap apply">
+					<div class="grow">
+						<Field
+							id="pay-credit"
+							label={t('pay.apply_pick')}
+							bind:value={pick}
+							options={[
+								{ value: '', label: t('common.select') },
+								...credits.map((c) => ({
+									value: c.id,
+									label: `${c.category === 'supplier_advance' ? t('cat.supplier_advance') : t('exp.doc.credit_note')} ${c.document_number ?? date(c.date)} · ${money(c.open_balance, c.currency)}`
+								}))
+							]}
+						/>
+					</div>
+					<button type="button" class="btn" disabled={!pick || !!busy} onclick={apply}>{t('pay.apply_btn')}</button>
+				</div>
+			{:else}
+				<p class="small muted">{t('pay.apply_none')}</p>
+			{/if}
+		</div>
+	{/if}
+</section>
+
+<style>
+	.pay {
+		padding-block: var(--s1);
+		gap: var(--s1) var(--s2);
+	}
+	.apply {
+		align-items: end;
+	}
+	.grow {
+		flex: 1 1 14rem;
+	}
+	.end {
+		justify-content: flex-end;
+	}
+	h3 {
+		margin: 0;
+	}
+</style>

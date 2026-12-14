@@ -324,6 +324,8 @@ async fn convert(
     }
     let mut data = req.expense.data;
     data.normalize();
+    data.payments = Some(Vec::new());
+    expenses::plan_bill(&st, &ctx, &mut data, req.expense.pay_later).await?;
     let date = data.validate().map_err(|e| match e {
         AppError::Validation(fields) => {
             AppError::Validation(fields.into_iter().map(|(f, c)| (format!("expense.{f}"), c)).collect())

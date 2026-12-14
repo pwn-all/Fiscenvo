@@ -2030,7 +2030,13 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     // the commit leaves this date due, never claimed without its invoice.
     let mut input = data.template.clone();
     input.issue_date = date.to_string();
-    input.due_date = Some((date + Duration::days(data.due_days.unwrap_or(terms).into())).to_string());
+    // The schedule's own days, else the customer's payment terms, else the company's.
+    let customer_terms = match (data.due_days, input.customer_id) {
+        (None, Some(c)) => crate::customers::load(&st.db, ctx, c).await.ok().and_then(|c| c.data.payment_terms),
+        _ => None,
+    };
+    let due = customer_terms.map_or(date + Duration::days(data.due_days.unwrap_or(terms).into()), |t| t.due(date));
+    input.due_date = Some(due.to_string());
     let inv = match invoices::insert_draft_in(ctx, &mut tx, input).await {
         Ok(id) => id,
         Err(e) => {

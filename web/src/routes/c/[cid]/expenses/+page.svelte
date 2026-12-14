@@ -16,6 +16,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
 	import PayeePicker from '#lib/components/PayeePicker.svelte';
+	import BillPayments from '#lib/components/BillPayments.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let items = $state<Expense[] | null>(null);
@@ -121,7 +122,8 @@
 	const byId = (id: string | null | undefined) => (items ?? []).find((x) => x.id === id);
 
 	// Pending, rejected and reversed expenses are listed but not counted.
-	const booked = $derived((items ?? []).filter((e) => !e.approval && !e.reversal));
+	// An advance to a supplier is money held, no cost.
+	const booked = $derived((items ?? []).filter((e) => !e.approval && !e.reversal && e.category !== 'supplier_advance'));
 	const net = $derived(sumAmounts(booked.map((e) => e.totals.net_aed)));
 	const recoverable = $derived(sumAmounts(booked.map((e) => e.totals.recoverable_vat_aed)));
 </script>
@@ -178,7 +180,11 @@
 								<span class="row badges">
 									<span class="badge">{tc('cat', e.category)}</span>
 									<span class="badge info">{tc('treat', e.treatment)}</span>
+									{#if e.lines?.length}<span class="badge">{t('bill.lines_count', { n: e.lines.length })}</span>{/if}
 									{#if e.approval}<span class="badge {e.approval === 'pending' ? 'warn' : 'danger'}">{tc('aprs', e.approval)}</span>{/if}
+									{#if e.due_date && Number(e.open_balance ?? 0) > 0}
+										<span class="badge {e.overdue ? 'danger' : 'warn'}">{e.overdue ? t('pay.overdue') : t('bill.badge_due', { date: date(e.due_date) })} · {t('bill.badge_open', { amount: money(e.open_balance, e.currency) })}</span>
+									{/if}
 									{#if e.reversal}<span class="badge">{t('exp.reversed_badge')}</span>{/if}
 									{#if e.corrects}<span class="badge info">{t('exp.correction_badge')}</span>{/if}
 								</span>
@@ -224,6 +230,9 @@
 			oncancel={() => (open = false)}
 			ondelete={editing && canWrite() && !editing.locked && !editing.reversal && !editing.adjusting_only ? () => remove(editing!) : undefined}
 		/>
+		{#if editing && !correcting && editing.open_balance !== undefined && !editing.approval && !editing.reversal}
+			<BillPayments {cid} expense={editing} others={items ?? []} onchange={relinked} />
+		{/if}
 		{#if editing && payee && !payee.linked && payee.fits.length}
 			<div class="card stack tight">
 				<p class="small muted">{t('spay.payee_admin')}</p>

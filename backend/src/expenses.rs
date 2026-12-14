@@ -52,7 +52,7 @@ pub const ATTRIBUTIONS: [&str; 3] = ["taxable", "exempt", "residual"];
 /// it in the return (reverse charge), it was paid at customs, or the goods are under a customs suspension or in a
 /// designated zone and no VAT is due until they are released into the UAE.
 pub const CUSTOMS: [&str; 3] = ["reverse_charge", "paid_at_customs", "suspended"];
-pub const CATEGORIES: [&str; 14] = [
+pub const CATEGORIES: [&str; 16] = [
     "cost_of_sales",
     // Digital tax stamps for excise goods: capitalised into stock when a stamp range carries their cost.
     "tax_stamps",
@@ -68,8 +68,188 @@ pub const CATEGORIES: [&str; 14] = [
     "office",
     "bank_charges",
     "other",
+    // Goods and services employees use free of charge for their personal benefit: input VAT blocked unless an
+    // exception applies (Executive Regulation Art. 53(1)(c); `EmployeeBenefit`).
+    "employee_benefits",
+    // Money paid to a supplier ahead of its bill, without a tax invoice yet: held in 1450 and applied to the bills
+    // (`apply_credit`). No VAT: an advance that is itself a supply (the supplier's tax invoice for it, imported
+    // services paid ahead) is entered as a purchase, and the final bill deducts it on a line of its own.
+    "supplier_advance",
 ];
+/// Categories whose input tax is blocked by default (Executive Regulation Art. 53(1)): entertainment, cars
+/// available for private use, staff benefits.
+pub const BLOCKED_CATEGORIES: [&str; 3] = ["entertainment", "vehicles", "employee_benefits"];
+/// Exceptions to the block on employee benefits, Executive Regulation Art. 53(1)(c)(1)-(4) as amended by Cabinet
+/// Decision 149/2026: required by labour law, a contract or documented policy (from 1 Oct 2026 only in a case
+/// of FTA Decision 17/2026, `POLICY_CASES`), health insurance of the employee and family, a deemed supply.
+pub const BENEFIT_EXCEPTIONS: [&str; 5] =
+    ["none", "labour_law", "contract_or_policy", "health_insurance", "deemed_supply"];
+/// The cases and conditions of FTA Decision 17/2026 under which a contract or documented policy restores recovery:
+/// transport (home-work, clients, duties), food in remote areas and accommodation the work requires (each with no
+/// cash alternative), new-hire accommodation (up to 30 days), phones and internet (a usage policy with monitoring),
+/// business parking (a reimbursement policy).
+pub const POLICY_CASES: [&str; 6] =
+    ["transport", "remote_food", "work_accommodation", "new_hire_accommodation", "phone_internet", "parking"];
+/// Cabinet Decision 149/2026 amended Art. 53(1)(c) from this day; purchases earlier keep the old rule.
+pub fn benefits_rule_from() -> Date {
+    Date::from_calendar_date(2026, time::Month::October, 1).expect("valid date")
+}
+/// How a bill payment was made; `set_off` and `credit_note` apply credit (no money moves), `advance` applies a
+/// supplier advance (from 1450).
+pub const BILL_PAYMENT_METHODS: [&str; 7] =
+    ["bank_transfer", "cheque", "cash", "card", "set_off", "credit_note", "advance"];
+/// The methods of a payment that moves money (`add_payment`); the others of `BILL_PAYMENT_METHODS` apply credit.
+pub const MONEY_METHODS: [&str; 4] = ["bank_transfer", "cheque", "cash", "card"];
+/// Payment methods that settle a purchase when it is made (not a bill to pay later).
+const PAID_WHEN_BOUGHT: [&str; 5] = ["cash", "card", "credit_card", "employee", "marketplace"];
 const FILE_MAX: usize = 5 * 1024 * 1024;
+
+/// One line of a purchase document (docs/PURCHASING.md "Lines"): its own amounts, VAT treatment, account and
+/// Corporate Tax tag. Negative amounts deduct (an advance invoiced earlier) while the document stays positive.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct PurchaseLine {
+    pub description: String,
+    pub category: String,
+    /// A ledger expense account of the chart for its cost instead of the category's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub net_amount: Decimal,
+    pub vat_amount: Decimal,
+    pub treatment: String,
+    pub customs: String,
+    pub recoverable_percent: Decimal,
+    pub attribution: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deductibility: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub employee_benefit: Option<EmployeeBenefit>,
+}
+
+impl Default for PurchaseLine {
+    fn default() -> Self {
+        Self {
+            description: String::new(),
+            category: "other".into(),
+            account: None,
+            net_amount: Decimal::ZERO,
+            vat_amount: Decimal::ZERO,
+            treatment: "standard".into(),
+            customs: "reverse_charge".into(),
+            recoverable_percent: Decimal::ONE_HUNDRED,
+            attribution: "taxable".into(),
+            project_id: None,
+            deductibility: None,
+            employee_benefit: None,
+        }
+    }
+}
+
+/// Why the input tax of an employee benefit is recoverable (`BENEFIT_EXCEPTIONS`), with what the exception needs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EmployeeBenefit {
+    pub exception: String,
+    /// `contract_or_policy`: the case of FTA Decision 17/2026 (`POLICY_CASES`).
+    pub policy_case: Option<String>,
+    /// Employees get no cash instead (transport, remote food, work accommodation).
+    pub no_cash_alternative: bool,
+    /// Where the contract or documented policy is kept (a file reference).
+    pub policy_file: Option<String>,
+    /// Health insurance: family members covered (recoverable up to one spouse and three children under 18).
+    pub spouses: u8,
+    pub children: u8,
+}
+
+impl Default for EmployeeBenefit {
+    fn default() -> Self {
+        Self {
+            exception: "none".into(),
+            policy_case: None,
+            no_cash_alternative: false,
+            policy_file: None,
+            spouses: 0,
+            children: 0,
+        }
+    }
+}
+
+impl EmployeeBenefit {
+    /// Whether the exception holds for a purchase whose tax point is `on`, and what to review if it holds only in
+    /// part: `Err` for no exception, `Ok(Some(reason))` for one to check (family beyond the limit, a new hire housed
+    /// over 30 days), `Ok(None)` when it holds.
+    pub fn assess(&self, on: Date, days: Option<i64>) -> Result<Option<&'static str>, &'static str> {
+        let new_rule = on >= benefits_rule_from();
+        match self.exception.as_str() {
+            "labour_law" | "deemed_supply" => Ok(None),
+            "health_insurance" if self.spouses > 1 || self.children > 3 => Ok(Some("family_beyond_limit")),
+            "health_insurance" => Ok(None),
+            "contract_or_policy" if !new_rule => Ok(None),
+            "contract_or_policy" => match self.policy_case.as_deref() {
+                Some("transport" | "remote_food" | "work_accommodation") if self.no_cash_alternative => Ok(None),
+                Some("new_hire_accommodation") if days.is_some_and(|d| d > 30) => Ok(Some("over_30_days")),
+                Some("new_hire_accommodation") => Ok(None),
+                Some("phone_internet" | "parking") if self.policy_file.is_some() => Ok(None),
+                _ => Err("no_exception"),
+            },
+            _ => Err("no_exception"),
+        }
+    }
+}
+
+/// A payment of a bill, or money back on a supplier credit note; with `applied_with`, credit applied between two
+/// documents (a credit note or an advance and a bill), recorded on both.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct BillPayment {
+    pub id: Uuid,
+    pub date: String,
+    /// In the bill's currency, posted at its exchange rate.
+    pub amount: Decimal,
+    /// `BILL_PAYMENT_METHODS`; `applied` on the credit note or advance side of an application.
+    pub method: String,
+    pub reference: Option<String>,
+    /// The ledger code the money left from: a bank-module account, 1000 cash, or the advance's account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_with: Option<Uuid>,
+    /// The bank line or payment batch that recorded it: undone there, never deleted by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<Uuid>,
+}
+
+impl Default for BillPayment {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            date: String::new(),
+            amount: Decimal::ZERO,
+            method: "bank_transfer".into(),
+            reference: None,
+            account: None,
+            applied_with: None,
+            by: None,
+        }
+    }
+}
+
+impl BillPayment {
+    /// The ledger account it moves money from, `None` for credit applied (it moves none).
+    pub fn ledger_account(&self) -> Option<&str> {
+        match self.method.as_str() {
+            "set_off" | "credit_note" | "applied" => None,
+            "advance" => Some(self.account.as_deref().unwrap_or(crate::ledger::acct::SUPPLIER_ADVANCES)),
+            _ => Some(match self.account.as_deref() {
+                Some(c) if crate::bank::bank_code_ok(c) || c == crate::ledger::acct::CASH => c,
+                _ if self.method == "cash" => crate::ledger::acct::CASH,
+                _ => crate::ledger::acct::BANK,
+            }),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -148,6 +328,31 @@ pub struct ExpenseData {
     /// that version (`purchasing::decide`). Set by the server only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrects_version: Option<String>,
+    /// A ledger expense account of the chart for the cost instead of the category's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The document's lines (`parts`). Empty: the purchase is one line, its header (every purchase recorded before
+    /// lines). With lines, the header's amounts are their totals and its tax fields the first line's (`normalize`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<PurchaseLine>,
+    /// Employee benefits only (`EmployeeBenefit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub employee_benefit: Option<EmployeeBenefit>,
+    /// The day the tax invoice (a credit note: the credit note) was received; `None`: on its date. Input tax is
+    /// recovered from then (Decree-Law Art. 55(1)), a credit note reduces it then (Art. 63(2)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_on: Option<String>,
+    /// A later day whose VAT return claims the input tax (VATP017: the period after the first one allowed; later
+    /// needs a voluntary disclosure, check `input_tax_recovered_late`). Not on credit notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vat_date: Option<String>,
+    /// A bill: owed from its tax point until its payments settle it, due on this day (docs/PURCHASING.md "Bills").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    /// What paid the bill (set by the server only). `None` only in a purchase stored before bills had payments,
+    /// read as one by `decode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payments: Option<Vec<BillPayment>>,
 }
 
 impl Default for ExpenseData {
@@ -191,6 +396,13 @@ impl Default for ExpenseData {
             reversal: None,
             corrects: None,
             corrects_version: None,
+            account: None,
+            lines: Vec::new(),
+            employee_benefit: None,
+            received_on: None,
+            vat_date: None,
+            due_date: None,
+            payments: None,
         }
     }
 }
@@ -226,9 +438,39 @@ impl ExpenseData {
         self.treatment == "reverse_charge" || (self.treatment == "import_goods" && self.customs == "reverse_charge")
     }
 
+    /// The purchase line by line, each as a one-line purchase: the header with the line's amounts, tax, account and
+    /// tags. VAT boxes, the ledger, Corporate Tax and the FAF read these. Without lines, the purchase itself.
+    pub fn parts(&self) -> Vec<ExpenseData> {
+        if self.lines.is_empty() {
+            return vec![self.clone()];
+        }
+        let head = ExpenseData { lines: Vec::new(), payments: None, ..self.clone() };
+        self.lines
+            .iter()
+            .map(|l| ExpenseData {
+                description: l.description.clone(),
+                category: l.category.clone(),
+                account: l.account.clone(),
+                net_amount: l.net_amount,
+                vat_amount: l.vat_amount,
+                treatment: l.treatment.clone(),
+                customs: l.customs.clone(),
+                recoverable_percent: l.recoverable_percent,
+                attribution: l.attribution.clone(),
+                project_id: l.project_id.or(self.project_id),
+                deductibility: l.deductibility.clone(),
+                employee_benefit: l.employee_benefit.clone(),
+                ..head.clone()
+            })
+            .collect()
+    }
+
     /// Input VAT in AED before it is attributed: blocked input tax (Executive Regulation Art. 53) is the share
     /// `recoverable_percent` leaves out.
     pub fn claimable_vat_aed(&self) -> Decimal {
+        if !self.lines.is_empty() {
+            return self.parts().iter().map(ExpenseData::claimable_vat_aed).sum();
+        }
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         if self.claims_vat() {
             round2(sign * round2(self.vat_amount * self.fx()) * self.recoverable_percent / Decimal::ONE_HUNDRED)
@@ -237,7 +479,25 @@ impl ExpenseData {
         }
     }
 
+    /// The document's totals: its lines' added up, each line rounded in AED as the VAT return reports it.
     pub fn totals(&self) -> ExpenseTotals {
+        if !self.lines.is_empty() {
+            let zero = round2(Decimal::ZERO);
+            let init = ExpenseTotals {
+                net_aed: zero,
+                vat_aed: zero,
+                recoverable_vat_aed: zero,
+                residual_vat_aed: zero,
+                total_aed: zero,
+            };
+            return self.parts().iter().map(ExpenseData::totals).fold(init, |a, t| ExpenseTotals {
+                net_aed: a.net_aed + t.net_aed,
+                vat_aed: a.vat_aed + t.vat_aed,
+                recoverable_vat_aed: a.recoverable_vat_aed + t.recoverable_vat_aed,
+                residual_vat_aed: a.residual_vat_aed + t.residual_vat_aed,
+                total_aed: a.total_aed + t.total_aed,
+            });
+        }
         let sign = if self.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
         let net_aed = sign * round2(self.net_amount * self.fx());
         let vat_aed = sign * round2(self.vat_amount * self.fx());
@@ -254,6 +514,99 @@ impl ExpenseData {
         ExpenseTotals { net_aed, vat_aed, recoverable_vat_aed, residual_vat_aed, total_aed }
     }
 
+    /// What the document asks to be paid, in its currency (positive on a credit note too): `totals().total_aed`
+    /// before conversion.
+    pub fn gross(&self) -> Decimal {
+        self.parts()
+            .iter()
+            .map(|p| {
+                let vat = if p.self_assessed() || !p.claims_vat() { Decimal::ZERO } else { p.vat_amount };
+                if p.customs_release { vat } else { p.net_amount + vat }
+            })
+            .sum()
+    }
+
+    /// The day the purchase enters the books and the VAT return (docs/TAX-FILING.md "When input tax is
+    /// recovered"): its VAT date, else the later of its date and the day its tax invoice was received.
+    pub fn tax_point(&self) -> Option<Date> {
+        let date = v::parse_date(&self.date)?;
+        let received = self.received_on.as_deref().and_then(v::parse_date).map_or(date, |r| r.max(date));
+        Some(self.vat_date.as_deref().and_then(v::parse_date).map_or(received, |c| c.max(received)))
+    }
+
+    /// The ledger account of a one-line purchase's cost: its own account, else its category's.
+    pub fn cost_account(&self) -> String {
+        self.account.clone().unwrap_or_else(|| crate::ledger::expense_account(&self.category).to_string())
+    }
+
+    /// The net in AED of its lines charged to `project` (a line without one follows the document), `None` if none is.
+    /// An advance is money held, no cost: the bill it is applied to brings the cost.
+    pub fn project_net_aed(&self, project: Uuid) -> Option<Decimal> {
+        if self.category == "supplier_advance" {
+            return None;
+        }
+        let parts: Vec<ExpenseData> = self.parts().into_iter().filter(|p| p.project_id == Some(project)).collect();
+        (!parts.is_empty()).then(|| parts.iter().map(|p| p.totals().net_aed).sum())
+    }
+
+    /// The payments recorded on it (a bill's).
+    pub fn paid(&self) -> &[BillPayment] {
+        self.payments.as_deref().unwrap_or_default()
+    }
+
+    /// A purchase entered before bills had payments (`payments` absent), read as one (`cut`: the day the company
+    /// moved to recorded payments, `companies.bills_open_from`): a payment date still to come then is the bill's due
+    /// date, and it stays open until a payment is recorded; one already passed stays paid on that date, so filed
+    /// periods and closed books never move, and so does one of that very day a bank line or a payment batch recorded
+    /// (`paid_account` set): its bank line stays matched to it. An open bill brought over from another app
+    /// (`imported`) that a bank line paid has that payment, under the purchase's own id.
+    pub fn upgrade(&mut self, id: Uuid, imported: bool, cut: Option<Date>) {
+        if self.payments.is_some() {
+            return;
+        }
+        let mut payments = Vec::new();
+        let paid = self.paid_at.as_deref().and_then(v::parse_date);
+        if imported {
+            if let Some(p) = paid {
+                // Out of the account the books paid it from (`ledger::paid_from`): cash, else the bank.
+                let cash = self.payment_method.as_deref() == Some("cash");
+                payments.push(BillPayment {
+                    id,
+                    date: p.to_string(),
+                    amount: self.net_amount + self.vat_amount,
+                    method: if cash { "cash" } else { "bank_transfer" }.into(),
+                    account: self.paid_account.clone(),
+                    ..Default::default()
+                });
+                self.paid_at = None;
+            }
+        } else if let (Some(p), Some(cut)) = (paid, cut)
+            && (p > cut || (p == cut && self.paid_account.is_none()))
+            && v::parse_date(&self.date).is_some_and(|d| p > d)
+            && !self.payment_method.as_deref().is_some_and(|m| PAID_WHEN_BOUGHT.contains(&m))
+        {
+            (self.due_date, self.paid_at, self.paid_account) = (Some(p.to_string()), None, None);
+        }
+        self.payments = Some(payments);
+    }
+
+    /// A purchase saved with a payment date still to come is a bill due then: it is paid when a payment is
+    /// recorded, never by the date passing (`today`). An advance is money paid, never a bill.
+    pub fn plan_as_bill(&mut self, today: Date) {
+        let later = self.paid_at.as_deref().and_then(v::parse_date).is_some_and(|p| p > today);
+        if self.due_date.is_none()
+            && later
+            && self.category != "supplier_advance"
+            && !self.payment_method.as_deref().is_some_and(|m| PAID_WHEN_BOUGHT.contains(&m))
+        {
+            self.due_date = self.paid_at.take();
+            self.paid_account = None;
+        }
+        if self.due_date.is_some() {
+            self.paid_at = None;
+        }
+    }
+
     pub fn normalize(&mut self) {
         self.supplier_trn = self.supplier_trn.take().map(|t| v::compact_upper(&t)).filter(|t| !t.is_empty());
         self.supplier_country = self.supplier_country.to_ascii_uppercase();
@@ -267,15 +620,66 @@ impl ExpenseData {
         if !self.credit_note && !self.debit_note {
             self.original_document = None;
         }
-        if self.treatment != "import_goods" {
+        let point = self.tax_point();
+        let days = self.service_period().map(|(s, e)| (e - s).whole_days() + 1);
+        // A single line is the header itself: stored as every one-line purchase is.
+        if self.lines.len() == 1 {
+            let l = self.lines.remove(0);
+            if !l.description.trim().is_empty() {
+                self.description = l.description;
+            }
+            (self.category, self.account, self.net_amount, self.vat_amount) =
+                (l.category, l.account, l.net_amount, l.vat_amount);
+            (self.treatment, self.customs, self.recoverable_percent, self.attribution) =
+                (l.treatment, l.customs, l.recoverable_percent, l.attribution);
+            (self.project_id, self.deductibility, self.employee_benefit) =
+                (l.project_id.or(self.project_id), l.deductibility, l.employee_benefit);
+        }
+        for l in &mut self.lines {
+            l.description = l.description.trim().to_string();
+            l.account = l.account.take().filter(|a| !a.is_empty());
+            if l.treatment != "import_goods" {
+                l.customs = "reverse_charge".into();
+            }
+            benefit_rule(&l.category, &mut l.employee_benefit, &mut l.recoverable_percent, point, days);
+        }
+        benefit_rule(&self.category, &mut self.employee_benefit, &mut self.recoverable_percent, point, days);
+        // With lines the header carries their totals, and the first line's tax fields for lists and older readers.
+        if let Some(first) = self.lines.first().cloned() {
+            self.net_amount = self.lines.iter().map(|l| l.net_amount).sum();
+            self.vat_amount = self.lines.iter().map(|l| l.vat_amount).sum();
+            (self.category, self.account, self.treatment, self.customs) =
+                (first.category, first.account, first.treatment, first.customs);
+            (self.recoverable_percent, self.attribution, self.deductibility, self.employee_benefit) =
+                (first.recoverable_percent, first.attribution, first.deductibility, first.employee_benefit);
+            self.customs_release = false; // a release books only import VAT: one line
+        }
+        self.account = self.account.take().filter(|a| !a.is_empty());
+        if self.treatment != "import_goods" && !self.lines.iter().any(|l| l.treatment == "import_goods") {
             self.permit_no = None;
+        }
+        if self.treatment != "import_goods" {
             self.customs = "reverse_charge".into();
         }
         if self.treatment != "import_goods" || self.customs == "suspended" {
             self.customs_release = false;
         }
-        for s in [&mut self.original_document, &mut self.permit_no] {
+        for s in [
+            &mut self.original_document,
+            &mut self.permit_no,
+            &mut self.received_on,
+            &mut self.vat_date,
+            &mut self.due_date,
+        ] {
             *s = s.take().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        }
+        // Received on its date, or claimed when received: nothing to keep.
+        if self.received_on.as_deref().is_some_and(|r| r == self.date) {
+            self.received_on = None;
+        }
+        let received = self.received_on.clone().unwrap_or_else(|| self.date.clone());
+        if self.vat_date.as_deref().is_some_and(|c| c == received) {
+            self.vat_date = None;
         }
     }
 
@@ -289,17 +693,26 @@ impl ExpenseData {
             (None, None, None, Decimal::ZERO, false);
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
         (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
+        // A bill's due date and payments are its settlement too; the benefit record is a tag (its share posts).
+        (d.due_date, d.payments, d.employee_benefit) = (None, None, None);
         // "1000" and "1000.00" are the same amount.
         for x in [&mut d.net_amount, &mut d.vat_amount, &mut d.recoverable_percent] {
             *x = x.normalize();
+        }
+        for l in &mut d.lines {
+            (l.project_id, l.deductibility, l.employee_benefit) = (None, None, None);
+            for x in [&mut l.net_amount, &mut l.vat_amount, &mut l.recoverable_percent] {
+                *x = x.normalize();
+            }
         }
         d.exchange_rate = d.exchange_rate.map(|r| r.normalize());
         serde_json::to_value(d).expect("expense serialises")
     }
 
-    /// The day the expense was paid: `paid_at`, else its date.
+    /// The day a purchase paid when bought was paid: `paid_at`, else the day it entered the books (its date, or the
+    /// later day its tax invoice was received: a payment never lands in a period that had no tax invoice for it).
     pub fn paid_date(&self) -> Option<Date> {
-        self.paid_at.as_deref().and_then(v::parse_date).or_else(|| v::parse_date(&self.date))
+        self.paid_at.as_deref().and_then(v::parse_date).or_else(|| self.tax_point())
     }
 
     /// The Corporate Tax tag in force: client entertainment is the default for entertainment.
@@ -329,18 +742,33 @@ impl ExpenseData {
         }
         e.opt_text("document_number", &self.document_number, 100);
         e.text("description", &self.description, 1, 500);
-        if !CATEGORIES.contains(&self.category.as_str()) {
+        if self.lines.len() > MAX_LINES {
+            e.add("lines", "out_of_range");
+        }
+        let max = Decimal::from(1_000_000_000);
+        // A line may deduct (a negative amount, e.g. an advance invoiced earlier); the document never goes negative.
+        let min = if self.lines.is_empty() { Decimal::ZERO } else { -max };
+        if self.lines.is_empty() {
+            self.validate_line("", &mut e, min, max);
+        }
+        let parts = if self.lines.is_empty() { Vec::new() } else { self.parts() };
+        for (i, (l, part)) in self.lines.iter().zip(&parts).enumerate() {
+            let p = format!("lines.{i}.");
+            e.text(&format!("{p}description"), &l.description, 1, 500);
+            part.validate_line(&p, &mut e, min, max);
+        }
+        // An advance is money held with the supplier: one amount, no VAT, no cost, and paid (never a bill to pay
+        // later: applied to a bill, its open balance would read as settled while 2000 still owed it).
+        if self.category == "supplier_advance"
+            && (!self.lines.is_empty()
+                || self.treatment != "out_of_scope"
+                || self.capitalize
+                || self.credit_note
+                || self.due_date.is_some())
+        {
             e.add("category", "invalid");
         }
-        if !TREATMENTS.contains(&self.treatment.as_str()) {
-            e.add("treatment", "invalid");
-        }
-        if !ATTRIBUTIONS.contains(&self.attribution.as_str()) {
-            e.add("attribution", "invalid");
-        }
-        if !CUSTOMS.contains(&self.customs.as_str()) {
-            e.add("customs", "invalid");
-        }
+        e.opt("account", &self.account, is_code, "invalid");
         if self.customs_release && (self.capitalize || self.service_start.is_some()) {
             e.add("customs_release", "invalid"); // only VAT is booked: there is no cost to capitalise or spread
         }
@@ -352,13 +780,8 @@ impl ExpenseData {
             Some(r) => e.decimal("exchange_rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6),
             None => {}
         }
-        let max = Decimal::from(1_000_000_000);
         e.decimal("net_amount", self.net_amount, Decimal::ZERO, max, 2);
         e.decimal("vat_amount", self.vat_amount, Decimal::ZERO, max, 2);
-        if !self.claims_vat() && !self.vat_amount.is_zero() {
-            e.add("vat_amount", "out_of_range"); // zero-rated, exempt and out-of-scope purchases carry no VAT
-        }
-        e.decimal("recoverable_percent", self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
         e.opt_text("notes", &self.notes, 2000);
         let (start, end) = (self.service_start.as_deref(), self.service_end.as_deref());
         match (start.map(v::parse_date), end.map(v::parse_date)) {
@@ -386,10 +809,36 @@ impl ExpenseData {
         if self.payment_method.as_deref().is_some_and(|m| !PAYMENT_METHODS.contains(&m)) {
             e.add("payment_method", "invalid");
         }
-        if self.deductibility.as_deref().is_some_and(|d| !DEDUCTIBILITY.contains(&d)) {
-            e.add("deductibility", "invalid");
-        }
         e.decimal("private_percent", self.private_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        let days = |d: Date, x: Date| (x - d).whole_days();
+        let received = match (self.received_on.as_deref().map(v::parse_date), date) {
+            (Some(None), _) => {
+                e.add("received_on", "invalid_date");
+                None
+            }
+            (Some(Some(r)), Some(d)) if r < d || days(d, r) > 366 * 5 => {
+                e.add("received_on", "out_of_range"); // received before it was issued
+                None
+            }
+            (r, d) => r.flatten().or(d),
+        };
+        match (self.vat_date.as_deref().map(v::parse_date), received) {
+            (None, _) => {}
+            (Some(_), _) if self.credit_note => e.add("vat_date", "invalid"), // reduced when received (Art. 63(2))
+            (Some(None), _) => e.add("vat_date", "invalid_date"),
+            (Some(Some(c)), Some(r)) if c < r || days(r, c) > 366 * 5 => e.add("vat_date", "out_of_range"),
+            _ => {}
+        }
+        match (self.due_date.as_deref().map(v::parse_date), date) {
+            (None, _) => {}
+            (Some(None), _) => e.add("due_date", "invalid_date"),
+            (Some(Some(due)), Some(d)) if due < d || days(d, due) > 366 * 5 => e.add("due_date", "out_of_range"),
+            // Paid when bought (cash, card, an employee, a marketplace): never a bill to pay later.
+            _ if self.payment_method.as_deref().is_some_and(|m| PAID_WHEN_BOUGHT.contains(&m)) => {
+                e.add("due_date", "invalid")
+            }
+            _ => {}
+        }
         if self.capitalize && self.credit_note {
             e.add("capitalize", "invalid"); // a supplier credit note reduces costs; it is never an asset
         }
@@ -409,7 +858,82 @@ impl ExpenseData {
             }
         }
         e.finish()?;
-        Ok(date.expect("validated"))
+        Ok(self.tax_point().expect("validated"))
+    }
+
+    /// The checks of one line (`prefix` "lines.{i}.") or of a one-line purchase (no prefix).
+    fn validate_line(&self, prefix: &str, e: &mut Errors, min: Decimal, max: Decimal) {
+        let f = |name: &str| format!("{prefix}{name}");
+        if !CATEGORIES.contains(&self.category.as_str()) {
+            e.add(f("category"), "invalid");
+        }
+        if !TREATMENTS.contains(&self.treatment.as_str()) {
+            e.add(f("treatment"), "invalid");
+        }
+        if !ATTRIBUTIONS.contains(&self.attribution.as_str()) {
+            e.add(f("attribution"), "invalid");
+        }
+        if !CUSTOMS.contains(&self.customs.as_str()) {
+            e.add(f("customs"), "invalid");
+        }
+        e.opt(&f("account"), &self.account, is_code, "invalid");
+        e.decimal(&f("net_amount"), self.net_amount, min, max, 2);
+        e.decimal(&f("vat_amount"), self.vat_amount, min, max, 2);
+        if (!self.claims_vat() && !self.vat_amount.is_zero())
+            || (self.vat_amount.is_sign_negative() != self.net_amount.is_sign_negative() && !self.vat_amount.is_zero())
+        {
+            e.add(f("vat_amount"), "out_of_range"); // zero-rated, exempt and out-of-scope purchases carry no VAT
+        }
+        e.decimal(&f("recoverable_percent"), self.recoverable_percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        if self.deductibility.as_deref().is_some_and(|d| !DEDUCTIBILITY.contains(&d)) {
+            e.add(f("deductibility"), "invalid");
+        }
+        if let Some(b) = &self.employee_benefit {
+            if !BENEFIT_EXCEPTIONS.contains(&b.exception.as_str()) {
+                e.add(f("employee_benefit.exception"), "invalid");
+            }
+            if b.policy_case.as_deref().is_some_and(|c| !POLICY_CASES.contains(&c)) {
+                e.add(f("employee_benefit.policy_case"), "invalid");
+            }
+            e.opt_text(&f("employee_benefit.policy_file"), &b.policy_file, 200);
+            if b.spouses > 4 || b.children > 30 {
+                e.add(f("employee_benefit.children"), "out_of_range");
+            }
+        }
+    }
+}
+
+/// Lines of one purchase at most.
+pub const MAX_LINES: usize = 200;
+
+/// A four-digit ledger code (`ledger::check_accounts` checks the chart has it).
+fn is_code(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0')
+}
+
+/// Employee benefits recover input tax only under an exception (Executive Regulation Art. 53(1)(c)): without one
+/// the recoverable share is 0; other categories carry no benefit record.
+fn benefit_rule(
+    category: &str,
+    benefit: &mut Option<EmployeeBenefit>,
+    recoverable: &mut Decimal,
+    on: Option<Date>,
+    days: Option<i64>,
+) {
+    if category != "employee_benefits" {
+        *benefit = None;
+        return;
+    }
+    let b = benefit.get_or_insert_with(EmployeeBenefit::default);
+    b.policy_file = b.policy_file.take().map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+    if b.exception != "contract_or_policy" {
+        (b.policy_case, b.no_cash_alternative) = (None, false);
+    }
+    if b.exception != "health_insurance" {
+        (b.spouses, b.children) = (0, 0);
+    }
+    if on.is_none_or(|on| b.assess(on, days).is_err()) {
+        *recoverable = Decimal::ZERO;
     }
 }
 
@@ -438,13 +962,50 @@ impl StoredExpense {
     pub fn booked(&self) -> bool {
         self.approval.is_none() && self.data.reversal.is_none()
     }
+
+    /// A bill (or a supplier credit note) settled by the payments recorded on it: one with a due date, or an open
+    /// bill brought over from another app. Any other purchase is paid when bought (`paid_at`, else its date).
+    pub fn is_bill(&self) -> bool {
+        self.imported.is_some() || self.data.due_date.is_some()
+    }
+
+    /// What it asks to be paid in its currency: an open bill brought over owes its net and VAT, as its opening
+    /// balance holds them.
+    pub fn payable_amount(&self) -> Decimal {
+        let d = &self.data;
+        if self.imported.is_some() { d.net_amount + d.vat_amount } else { d.gross() }
+    }
+
+    /// What is still owed on a bill (still to come back on a supplier credit note, still to apply of an advance),
+    /// in its currency.
+    pub fn open_balance(&self) -> Decimal {
+        round2(self.payable_amount() - self.data.paid().iter().map(|p| p.amount).sum::<Decimal>())
+    }
+
+    /// The day a bill was settled: its last payment once nothing is left; a purchase paid when bought, `paid_at`.
+    pub fn settled_on(&self) -> Option<Date> {
+        if !self.is_bill() {
+            return self.data.paid_date();
+        }
+        if !self.open_balance().is_zero() {
+            return None;
+        }
+        self.data.paid().iter().filter_map(|p| v::parse_date(&p.date)).max()
+    }
 }
+
+/// `SELECT` list of a stored expense, with the day its company moved to recorded bill payments (`upgrade`).
+const COLUMNS: &str = "id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, \
+    created_at, updated_at, (SELECT bills_open_from FROM companies c WHERE c.id = expenses.company_id) AS bills_open_from";
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpense> {
     let id: Uuid = r.get("id");
+    let imported: Option<Date> = r.get("imported_cutover");
+    let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    data.upgrade(id, imported.is_some(), r.get("bills_open_from"));
     Ok(StoredExpense {
         id,
-        data: open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        data,
         attachment_type: r.get("attachment_type"),
         approval: r.get("approval"),
         ever_booked: r.get("ever_booked"),
@@ -453,7 +1014,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<StoredExpens
             .get::<Option<Vec<u8>>, _>("approval_enc")
             .map(|b| open_doc(&ctx.dek, "expenses-approval", id, &b))
             .transpose()?,
-        imported: r.get("imported_cutover"),
+        imported,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -501,10 +1062,10 @@ async fn load(
     all: bool,
     ids: Option<&[Uuid]>,
 ) -> AppResult<Vec<StoredExpense>> {
-    let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND ($4 OR approval IS NULL) \
          AND ($2::date IS NULL OR date >= $2) AND ($3::date IS NULL OR date <= $3) AND ($5::uuid[] IS NULL OR id = ANY($5)) ORDER BY date DESC, created_at DESC"
-    )
+    )))
     .bind(ctx.id)
     .bind(from)
     .bind(to)
@@ -519,10 +1080,10 @@ async fn load(
 
 /// Expenses waiting for approval or rejected, newest first (the approval queue).
 pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
-    let rows = sqlx::query(
-        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval IS NOT NULL \
          ORDER BY date DESC, created_at DESC LIMIT 500"
-    )
+    )))
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
@@ -577,10 +1138,10 @@ async fn ensure_not_recorded(
     }
     let all = documents_locked(tx, ctx).await?;
     let recorded = |e: &&StoredExpense| Some(e.id) != except && e.data.reversal.is_none();
-    if all.iter().filter(recorded).any(|e| same_document(document_of(d), document_of(&e.data))) {
+    if let Some(e) = all.iter().filter(recorded).find(|e| same_document(document_of(d), document_of(&e.data))) {
         return Err(AppError::conflict(
             "duplicate",
-            "A purchase with this supplier and document number is already recorded",
+            format!("A purchase with this supplier and document number is already recorded: {}", e.id),
         ));
     }
     Ok(())
@@ -607,6 +1168,9 @@ pub struct ExpenseIn {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub allow_duplicate: bool,
+    /// A bill to pay later: without a due date it is due on the supplier's payment terms (else on its date).
+    #[serde(default)]
+    pub pay_later: bool,
 }
 
 /// `frozen`: corrections by adjusting entries only applies to it (posted, the setting on): only the fields
@@ -618,6 +1182,19 @@ fn out(e: &StoredExpense, locked: bool, frozen: bool) -> Value {
     o.insert("has_attachment".into(), json!(e.attachment_type.is_some()));
     o.insert("attachment_type".into(), json!(e.attachment_type));
     o.insert("totals".into(), json!(e.data.totals()));
+    o.insert("tax_point".into(), json!(e.data.tax_point().map(|d| d.to_string())));
+    if e.is_bill() {
+        // A bill's paid date is the payment that settled it, and the account it left from.
+        let settled = e.settled_on();
+        let last = e.data.paid().iter().rev().find(|p| p.ledger_account().is_some()).filter(|_| settled.is_some());
+        o.insert("paid_at".into(), json!(settled.map(|d| d.to_string())));
+        o.insert("paid_account".into(), json!(last.and_then(|p| p.account.clone())));
+        o.insert("open_balance".into(), json!(e.open_balance()));
+        let overdue = e.data.due_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < crate::invoices::today());
+        o.insert("overdue".into(), json!(overdue && e.open_balance() > Decimal::ZERO));
+    } else if e.data.category == "supplier_advance" {
+        o.insert("open_balance".into(), json!(e.open_balance())); // what is left to apply
+    }
     o.insert("locked".into(), json!(locked));
     o.insert("adjusting_only".into(), json!(frozen && e.booked()));
     o.insert("imported_cutover".into(), json!(e.imported.map(|d| d.to_string())));
@@ -636,6 +1213,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/expenses/extract", post(extract))
         .route("/api/companies/{cid}/expenses/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/expenses/{id}/reverse", post(reverse))
+        .route("/api/companies/{cid}/expenses/{id}/payments", post(add_payment))
+        .route("/api/companies/{cid}/expenses/{id}/payments/{pid}", axum::routing::delete(delete_payment))
+        .route("/api/companies/{cid}/expenses/{id}/apply-credit", post(apply_credit))
         .route("/api/companies/{cid}/expenses/{id}/attachment", put(put_attachment).get(get_attachment))
 }
 
@@ -653,14 +1233,14 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
     let locked_until = filings::locked_until(&st.db, ctx.id).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let all = load_range_all(&st, &ctx, from, to).await?;
-    let locked = |e: &StoredExpense| locked_until.is_some_and(|l| v::parse_date(&e.data.date).is_some_and(|d| d <= l));
+    let locked = |e: &StoredExpense| locked_until.is_some_and(|l| e.data.tax_point().is_some_and(|d| d <= l));
     Ok(Json(all.iter().map(|e| out(e, locked(e), frozen)).collect()))
 }
 
 pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<StoredExpense> {
-    let r = sqlx::query(
-        "SELECT id, data, attachment_type, approval, ever_booked, submitted_by, approval_enc, imported_cutover, created_at, updated_at FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
-    )
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL"
+    )))
     .bind(id)
     .bind(ctx.id)
     .fetch_optional(&st.db)
@@ -675,7 +1255,7 @@ async fn read(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     let e = load_one(&st, &ctx, id).await?;
-    let locked = filings::is_locked(&st.db, ctx.id, v::parse_date(&e.data.date)).await?;
+    let locked = filings::is_locked(&st.db, ctx.id, e.data.tax_point()).await?;
     Ok(Json(out(&e, locked, filings::adjusting_only(&st.db, ctx.id).await?)))
 }
 
@@ -706,6 +1286,7 @@ pub async fn insert_tx(
     allow_duplicate: bool,
 ) -> AppResult<(StoredExpense, sqlx::Transaction<'static, sqlx::Postgres>)> {
     ensure_open(st, ctx, &data, None).await?;
+    crate::ledger::check_accounts(st, ctx, &mut data).await?;
     (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
@@ -727,6 +1308,8 @@ pub(crate) async fn insert_row(
     submitted_by: Option<Uuid>,
 ) -> AppResult<StoredExpense> {
     data.reversal = None; // a new purchase is in the books until `reverse` takes it out
+    data.plan_as_bill(crate::invoices::today());
+    data.payments = Some(Vec::new()); // recorded afterwards only (`change_payments`), never taken from a body
     crate::suppliers::link_new(&mut *conn, ctx, &mut data).await?;
     let id = Uuid::now_v7();
     let r = sqlx::query(
@@ -782,6 +1365,8 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     data.normalize();
     data.paid_account = None;
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
+    data.payments = Some(Vec::new()); // recorded by `add_payment`, bank lines and payment batches only
+    plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
@@ -799,23 +1384,43 @@ pub async fn update(
     let mut data = body.data;
     data.normalize();
     data.fx_source = crate::fx::vat_rate(&st, &ctx, &data.currency, &data.date, &mut data.exchange_rate).await?;
-    let date = data.validate()?;
-    let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     let mut e = load_one(&st, &ctx, id).await?;
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
+    // Payments are recorded on their own (`add_payment`, bank lines, payment batches); an edit keeps them.
+    data.payments = e.data.payments.clone();
+    if e.imported.is_some() {
+        data.paid_at = e.data.paid_at.clone();
+    }
+    plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    let paid: Decimal = e.data.paid().iter().map(|p| p.amount).sum();
+    // With payments or credit applied (an advance: what was applied of it) it keeps what they count on: a bill stays
+    // a bill (they would vanish from the books), its currency (they are amounts in it) and its kind (the other
+    // document of an application, or 1450, would be left behind).
+    let advance = |d: &ExpenseData| d.category == "supplier_advance";
+    if !paid.is_zero() {
+        if data.due_date.is_none() && e.imported.is_none() && !advance(&e.data) {
+            return Err(AppError::field("due_date", "has_payments"));
+        }
+        if data.currency != e.data.currency {
+            return Err(AppError::field("currency", "has_payments"));
+        }
+        if advance(&data) != advance(&e.data) || data.credit_note != e.data.credit_note {
+            return Err(AppError::field("category", "has_payments"));
+        }
+        if (StoredExpense { data: data.clone(), ..e.clone() }).payable_amount() < paid {
+            return Err(AppError::field("net_amount", "below_paid"));
+        }
+    }
+    let date = data.validate()?;
+    crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+    let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     (data.reversal, data.corrects, data.corrects_version) = (None, e.data.corrects, e.data.corrects_version.clone());
     // Without the client's version, at least nothing written since this request read the expense is lost.
     // Checked by the UPDATE itself, so a locked period is reported as such first.
     let version = v::version(&body.updated_at)?.unwrap_or(e.updated_at);
     let claimed = crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, Some(&mut data)).await?;
-    // A bill brought over at a cut-over can only be paid after it (the opening journal holds the rest).
-    if let Some(c) = e.imported
-        && data.paid_at.as_deref().and_then(v::parse_date).is_some_and(|p| p <= c)
-    {
-        return Err(AppError::field("paid_at", "before_cutover"));
-    }
     // The bank account a reconciliation paid it from stays while the payment does.
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     // Its supplier profile stays with its supplier; another supplier is linked as a new bill's would be.
@@ -921,7 +1526,7 @@ pub(crate) fn posting_dates(data: &ExpenseData, imported: Option<Date>) -> Vec<D
         .into_iter()
         .flat_map(|b| crate::ledger::expense_postings(&e, b))
         .map(|p| p.date);
-    posted.chain(v::parse_date(&data.date)).collect()
+    posted.chain(data.tax_point()).collect()
 }
 
 /// An expense's payment fields: when it was paid, how, and from which bank account (its ledger code).
@@ -944,6 +1549,19 @@ impl Paid {
 /// `undo` (a match undone) reaches a bill in the trash too, or restoring it would bring the payment back.
 pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Paid, undo: bool) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    set_paid_tx(&mut tx, ctx, id, paid, undo).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `set_paid` inside the caller's transaction.
+pub(crate) async fn set_paid_tx(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    paid: Paid,
+    undo: bool,
+) -> AppResult<()> {
     // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
     // write fails its version check (`expense_changed`) instead of dropping the paid date.
     let sealed: Vec<u8> = sqlx::query_scalar(
@@ -957,7 +1575,11 @@ pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Pa
     .ok_or_else(AppError::not_found)?;
     let mut data: ExpenseData = open_doc(&ctx.dek, "expenses", id, &sealed)?;
     (data.paid_at, data.payment_method, data.paid_account) = (paid.at, paid.method, paid.account);
-    crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
+    // A planned date restored by an undo is a bill's due date again, never a payment by the date passing.
+    if data.payments.is_some() {
+        data.plan_as_bill(crate::invoices::today());
+    }
+    crate::revisions::track(&mut *tx, ctx, "expenses", id, &data).await?;
     sqlx::query(
         "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2",
@@ -967,8 +1589,333 @@ pub(crate) async fn set_paid(st: &AppState, ctx: &CompanyCtx, id: Uuid, paid: Pa
     .bind(seal_doc(&ctx.dek, "expenses", id, &data))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(())
+}
+
+/// A purchase to pay later is a bill (`StoredExpense::is_bill`): a payment date still to come makes it one due then,
+/// and `pay_later` without a due date takes the supplier's payment terms, else its date (docs/SUPPLIERS.md "Payment
+/// terms").
+pub(crate) async fn plan_bill(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    data: &mut ExpenseData,
+    pay_later: bool,
+) -> AppResult<()> {
+    data.plan_as_bill(crate::invoices::today());
+    if pay_later && data.due_date.is_none() {
+        data.due_date = Some(crate::suppliers::due_date(st, ctx, data).await?);
+        (data.paid_at, data.paid_account) = (None, None);
+    }
+    Ok(())
+}
+
+/// The dates of the ledger entries (either basis) that differ between two versions of a purchase.
+pub(crate) fn changed_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Date> {
+    let entries = |e: &StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
+        [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
+            .into_iter()
+            .flat_map(|b| crate::ledger::expense_postings(e, b))
+            .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
+            .collect()
+    };
+    entries(old).symmetric_difference(&entries(new)).map(|e| e.0).collect()
+}
+
+/// Takes the row locks of these purchases in one order, so two requests changing the same pair never deadlock.
+pub(crate) async fn lock_rows(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    sqlx::query("SELECT id FROM expenses WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// Purchase `id` read under its row lock inside `tx` (`undo`: one in the trash too).
+pub(crate) async fn load_locked(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    undo: bool,
+) -> AppResult<StoredExpense> {
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3) FOR UPDATE"
+    )))
+    .bind(id)
+    .bind(ctx.id)
+    .bind(undo)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    decode(ctx, &r)
+}
+
+/// Changes the payments of purchase `id` under its row lock inside `tx`: `f` edits them; nothing may be paid beyond
+/// what it asks, and every ledger date the change reaches must be open. Returns it before and after.
+pub(crate) async fn change_payments(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    undo: bool,
+    f: impl FnOnce(&StoredExpense, &mut Vec<BillPayment>) -> AppResult<()>,
+) -> AppResult<(StoredExpense, StoredExpense)> {
+    let before = load_locked(&mut *tx, ctx, id, undo).await?;
+    let mut after = before.clone();
+    let mut list = after.data.payments.take().unwrap_or_default();
+    f(&before, &mut list)?;
+    after.data.payments = Some(list);
+    if after.open_balance() < Decimal::ZERO {
+        return Err(AppError::field("amount", "amount_exceeds_due"));
+    }
+    filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
+    crate::revisions::track(&mut *tx, ctx, "expenses", id, &after.data).await?;
+    after.updated_at = sqlx::query_scalar(
+        "UPDATE expenses SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "expenses", id, &after.data))
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok((before, after))
+}
+
+/// `409 bill_has_payments` while payments or applied credit are recorded on it: they would leave the books with it (a
+/// reversal or a deletion), the other document of an application still counting it. Remove them first.
+fn ensure_no_payments(e: &StoredExpense) -> AppResult<()> {
+    if e.is_bill() && e.imported.is_none() && !e.data.paid().is_empty()
+        || e.data.paid().iter().any(|p| p.applied_with.is_some())
+    {
+        return Err(AppError::conflict(
+            "bill_has_payments",
+            "Payments or credit are recorded on this purchase: remove them (or undo their bank match) first",
+        ));
+    }
+    Ok(())
+}
+
+/// `409` unless `e` is a bill in the books that a payment can settle.
+fn ensure_payable(e: &StoredExpense) -> AppResult<()> {
+    if !e.booked() {
+        return Err(AppError::conflict("not_posted", "This purchase is not in the books"));
+    }
+    if !e.is_bill() {
+        return Err(AppError::conflict("not_a_bill", "This purchase was paid when bought: it is not a bill to pay"));
+    }
+    Ok(())
+}
+
+/// Whether a payment batch not paid yet holds one of these documents: it pays (or sets off) what it froze, so a
+/// payment or credit recorded beside it would pay the bill twice, or stop the batch (`Item::pays`).
+pub(crate) async fn in_open_batch(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<bool> {
+    let items = crate::supplier_payments::live_items(st, ctx).await?;
+    Ok(ids.iter().any(|id| items.get(id).is_some_and(|i| i.status != "paid")))
+}
+
+async fn ensure_not_batched(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+    if in_open_batch(st, ctx, ids).await? {
+        return Err(AppError::conflict(
+            "in_payment_batch",
+            "A payment batch pays this purchase: wait for it, or cancel the batch first",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PaymentIn {
+    date: String,
+    amount: Decimal,
+    method: Option<String>,
+    /// A bank account's ledger code (`bank.rs`) or 1000 cash; else the method decides.
+    account: Option<String>,
+    reference: Option<String>,
+}
+
+/// Records a payment of a bill made outside the bank reconciliation (a cheque handed over, cash): docs/API.md "Bill
+/// payments". A part payment leaves the rest open.
+async fn add_payment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<PaymentIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    let date = v::parse_date(&req.date);
+    if date.is_none() {
+        e.add("date", if req.date.is_empty() { "required" } else { "invalid_date" });
+    }
+    e.decimal("amount", req.amount, Decimal::new(1, 2), Decimal::from(1_000_000_000), 2);
+    let method = req.method.unwrap_or_else(|| "bank_transfer".into());
+    if !MONEY_METHODS.contains(&method.as_str()) {
+        e.add("method", "invalid");
+    }
+    e.opt_text("reference", &req.reference, 100);
+    let codes: Vec<String> = crate::bank::ledger_codes(&st, &ctx).await?.into_iter().map(|(c, _)| c).collect();
+    if req.account.as_ref().is_some_and(|c| c != crate::ledger::acct::CASH && !codes.contains(c)) {
+        e.add("account", "invalid");
+    }
+    e.finish()?;
+    let date = date.expect("validated");
+    ensure_not_batched(&st, &ctx, &[id]).await?;
+    let pid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
+        ensure_payable(b)?;
+        if b.imported.is_some_and(|c| date <= c) {
+            return Err(AppError::field("date", "before_cutover")); // the opening balance holds what was paid then
+        }
+        if req.amount > b.open_balance() {
+            return Err(AppError::field("amount", "amount_exceeds_due"));
+        }
+        list.push(BillPayment {
+            id: pid,
+            date: date.to_string(),
+            amount: req.amount,
+            method,
+            reference: req.reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+            account: req.account,
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    Ok((StatusCode::CREATED, Json(out(&after, false, frozen))).into_response())
+}
+
+/// Removes a payment recorded by hand, or credit applied (from both documents). One a bank line or a payment batch
+/// recorded is undone there.
+async fn delete_payment(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, pid)): Path<(Uuid, Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let other = load_one(&st, &ctx, id).await?.data.paid().iter().find(|p| p.id == pid).and_then(|p| p.applied_with);
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_rows(&mut tx, &ctx, &[Some(id), other].into_iter().flatten().collect::<Vec<_>>()).await?;
+    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
+        let p = list.iter().find(|p| p.id == pid).ok_or_else(AppError::not_found)?;
+        if p.by.is_some() {
+            return Err(AppError::conflict(
+                "payment_linked",
+                "A bank line or a payment batch recorded this payment: undo it there",
+            ));
+        }
+        if p.applied_with != other {
+            return Err(changed());
+        }
+        list.retain(|p| p.id != pid);
+        Ok(())
+    })
+    .await?;
+    // Credit applied sits on both documents under one id.
+    if let Some(o) = other {
+        change_payments(&st, &mut tx, &ctx, o, true, |_, list| {
+            list.retain(|p| p.id != pid);
+            Ok(())
+        })
+        .await?;
+    }
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await;
+    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CreditIn {
+    /// An open supplier credit note of the bill's supplier, or a supplier advance.
+    credit_note_id: Option<Uuid>,
+    /// Default: as much as both still have.
+    amount: Option<Decimal>,
+}
+
+/// Applies an open supplier credit note or a supplier advance to bill `id`, today (docs/PURCHASING.md "Applying
+/// credit"): the bill owes that much less and the credit has that much less left. A credit note moves no money
+/// (its own entry reduced the payable); an advance's share moves from 1450 to the bill.
+async fn apply_credit(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CreditIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let credit_id = req.credit_note_id.ok_or_else(|| AppError::field("credit_note_id", "required"))?;
+    if credit_id == id {
+        return Err(AppError::field("credit_note_id", "invalid"));
+    }
+    ensure_not_batched(&st, &ctx, &[id, credit_id]).await?;
+    let today = crate::invoices::today().to_string();
+    let pid = Uuid::now_v7();
+    let mut tx = ctx.begin(&st.db).await?;
+    lock_rows(&mut tx, &ctx, &[id, credit_id]).await?;
+    let credit =
+        load_locked(&mut tx, &ctx, credit_id, false).await.map_err(|_| AppError::field("credit_note_id", "invalid"))?;
+    let advance = credit.data.category == "supplier_advance";
+    let bill = load_locked(&mut tx, &ctx, id, false).await?;
+    ensure_payable(&bill)?;
+    let (b, c) = (&bill.data, &credit.data);
+    let same_supplier = match (b.supplier_id, c.supplier_id) {
+        (Some(x), Some(y)) => x == y,
+        _ => crate::suppliers::same(
+            b.supplier_trn.as_deref(),
+            &b.supplier_name,
+            c.supplier_trn.as_deref(),
+            &c.supplier_name,
+        ),
+    };
+    if b.credit_note
+        || !credit.booked()
+        || !(advance || (c.credit_note && credit.is_bill()))
+        || !same_supplier
+        || b.currency != c.currency
+    {
+        return Err(AppError::field("credit_note_id", "not_applicable"));
+    }
+    let most = bill.open_balance().min(credit.open_balance());
+    let amount = req.amount.map(round2).unwrap_or(most);
+    if amount <= Decimal::ZERO || amount > most {
+        return Err(AppError::field("amount", "amount_exceeds_due"));
+    }
+    let on_bill = BillPayment {
+        id: pid,
+        date: today.clone(),
+        amount,
+        method: if advance { "advance" } else { "credit_note" }.into(),
+        reference: c.document_number.clone(),
+        account: advance.then(|| c.cost_account()),
+        applied_with: Some(credit_id),
+        by: None,
+    };
+    let on_credit = BillPayment {
+        method: "applied".into(),
+        reference: b.document_number.clone(),
+        account: None,
+        applied_with: Some(id),
+        ..on_bill.clone()
+    };
+    let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {
+        list.push(on_bill);
+        Ok(())
+    })
+    .await?;
+    change_payments(&st, &mut tx, &ctx, credit_id, false, |_, list| {
+        list.push(on_credit);
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "expense.credit_applied", json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }))
+        .await;
+    Ok(Json(out(&after, false, filings::adjusting_only(&st.db, ctx.id).await?)))
 }
 
 /// Links the expense to supplier profile `supplier` if it is still the version read at `version`; returns whether
@@ -1024,6 +1971,7 @@ pub async fn remove(
         return Err(filings::adjusting_entries_only("purchase"));
     }
     crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
+    ensure_no_payments(&e)?;
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
     if e.data.capitalize {
         crate::ledger::ensure_not_sold_id(&st, &ctx, id).await?;
@@ -1157,6 +2105,7 @@ pub(crate) async fn ensure_reversible(st: &AppState, ctx: &CompanyCtx, e: &Store
         ));
     }
     crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
+    ensure_no_payments(e)?;
     // shortcut: the bank line would stay matched to the reversed purchase; moving the match to the copy is left to
     // the user (reset, then match the copy).
     if crate::bank::linked_expenses(st, ctx).await?.contains(&e.id) {
@@ -1222,6 +2171,9 @@ async fn corrected(
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
     data.supplier_id = e.data.supplier_id.filter(|_| same_supplier);
     (data.reversal, data.corrects, data.corrects_version) = (None, Some(e.id), Some(rfc3339(e.updated_at)));
+    data.payments = Some(Vec::new());
+    plan_bill(st, ctx, &mut data, body.pay_later).await?;
+    crate::ledger::check_accounts(st, ctx, &mut data).await?;
     ensure_open(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());
     Ok((data, date, approval, body.allow_duplicate))
@@ -1287,7 +2239,7 @@ async fn put_attachment(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let e = load_one(&st, &ctx, id).await?;
-    if let Some(d) = v::parse_date(&e.data.date) {
+    if let Some(d) = e.data.tax_point() {
         filings::ensure_unlocked(&st.db, ctx.id, d).await?;
     }
     let file = req.file.as_deref().map(parse_file).transpose()?;
@@ -1339,7 +2291,8 @@ fn extract_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "required": ["supplier_name", "supplier_trn", "supplier_country", "document_number", "date", "description",
-                     "currency", "net_amount", "vat_amount", "total_amount", "treatment", "category", "confidence", "notes"],
+                     "currency", "net_amount", "vat_amount", "total_amount", "treatment", "category", "lines", "confidence",
+                     "notes"],
         "properties": {
             "supplier_name": nullable("Seller's legal or trade name as printed"),
             "supplier_trn": nullable("Seller's UAE TRN: 15 digits, starts with 1, ends with 03. Null if absent"),
@@ -1353,6 +2306,22 @@ fn extract_schema() -> Value {
             "total_amount": nullable("Total including VAT as a plain decimal"),
             "treatment": { "type": "string", "enum": TREATMENTS },
             "category": { "type": "string", "enum": CATEGORIES },
+            "lines": {
+                "type": "array",
+                "description": "The document's lines when they differ in VAT treatment or kind of cost (e.g. a standard-rated and an exempt line); otherwise empty",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["description", "net_amount", "vat_amount", "treatment", "category"],
+                    "properties": {
+                        "description": nullable("What the line is for"),
+                        "net_amount": nullable("Line total excluding VAT as a plain decimal"),
+                        "vat_amount": nullable("VAT on the line as a plain decimal; 0.00 if none"),
+                        "treatment": { "type": "string", "enum": TREATMENTS },
+                        "category": { "type": "string", "enum": CATEGORIES },
+                    }
+                }
+            },
             "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
             "notes": nullable("Anything the accountant should double-check (unreadable fields, not a tax invoice, etc.)"),
         }
@@ -1364,7 +2333,9 @@ Copy values exactly as printed; never guess a TRN or an amount you cannot read (
 Treatment: 'standard' when a UAE supplier charges 5% VAT on a tax invoice; 'zero', 'exempt' or 'out_of_scope' when no VAT applies; \
 'reverse_charge' for services bought from a supplier outside the UAE (or domestic reverse-charge goods such as gold or mobile phones \
 sold to a VAT-registered buyer); 'import_goods' for goods cleared through UAE customs. \
-Category 'entertainment' covers hospitality for clients or staff (meals, events), whose input VAT is usually blocked. \
+Category 'entertainment' covers hospitality for clients or staff (meals, events), whose input VAT is usually blocked; \
+'employee_benefits' covers what staff use for their own benefit (accommodation, transport, phones, gym, insurance). \
+When lines differ in VAT treatment or kind of cost, list each line; otherwise leave lines empty. \
 Set confidence low if the image is blurry, partial, or not an invoice.";
 
 async fn extract(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<FileIn>) -> AppResult<Json<Value>> {
@@ -1414,10 +2385,42 @@ pub fn sanitize(raw: &Value) -> Value {
     put("vat_amount", vat.map(|x| json!(x)));
     put("treatment", s("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).map(|x| json!(x)));
     let category = s("category").filter(|x| CATEGORIES.contains(&x.as_str()));
-    if matches!(category.as_deref(), Some("entertainment" | "vehicles")) {
+    if category.as_deref().is_some_and(|c| BLOCKED_CATEGORIES.contains(&c)) {
         put("recoverable_percent", Some(json!("0"))); // blocked input tax by default; the accountant can change it
     }
     put("category", category.map(|x| json!(x)));
+    // Lines only when the document mixes treatments or costs: each with its net and an allowed treatment.
+    let lines: Vec<Value> = raw["lines"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(MAX_LINES)
+                .filter_map(|l| {
+                    let t = |k: &str| l[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+                    let amount = |k: &str| {
+                        t(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok())
+                            .filter(|d| *d >= Decimal::ZERO && *d <= Decimal::from(1_000_000_000))
+                            .map(round2)
+                    };
+                    let category =
+                        t("category").filter(|x| CATEGORIES.contains(&x.as_str()) && x != "supplier_advance");
+                    let category = category.unwrap_or_else(|| "other".into());
+                    let blocked = BLOCKED_CATEGORIES.contains(&category.as_str());
+                    Some(json!({
+                        "description": t("description").unwrap_or_default().chars().take(500).collect::<String>(),
+                        "net_amount": amount("net_amount")?,
+                        "vat_amount": amount("vat_amount").unwrap_or_default(),
+                        "treatment": t("treatment").filter(|x| TREATMENTS.contains(&x.as_str())).unwrap_or_else(|| "standard".into()),
+                        "category": category,
+                        "recoverable_percent": if blocked { "0" } else { "100" },
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.len() > 1 {
+        put("lines", Some(json!(lines)));
+    }
     let confidence = s("confidence").filter(|c| ["high", "medium", "low"].contains(&c.as_str()));
     json!({
         "suggestion": suggestion,
@@ -1553,6 +2556,272 @@ mod tests {
         assert!(exempt.validate().is_err(), "exempt purchases cannot carry VAT");
         let fx = ExpenseData { currency: "USD".into(), ..base };
         assert!(fx.validate().is_err(), "foreign currency needs a rate");
+    }
+
+    fn line(treatment: &str, net: &str, vat: &str) -> PurchaseLine {
+        PurchaseLine {
+            description: format!("{treatment} line"),
+            treatment: treatment.into(),
+            net_amount: d(net),
+            vat_amount: d(vat),
+            ..Default::default()
+        }
+    }
+
+    fn bill(lines: Vec<PurchaseLine>) -> ExpenseData {
+        let mut e = ExpenseData {
+            date: "2027-01-20".into(),
+            supplier_name: "Gulf Supplies".into(),
+            description: "Bill".into(),
+            lines,
+            ..Default::default()
+        };
+        e.normalize();
+        e
+    }
+
+    /// B001: a bill mixing treatments is the sum of its lines, each in its own box; the header carries the totals.
+    #[test]
+    fn lines_add_up_by_treatment() {
+        let e = bill(vec![line("standard", "1000", "50"), line("exempt", "500", "0")]);
+        assert_eq!((e.net_amount, e.vat_amount, e.treatment.as_str()), (d("1500"), d("50"), "standard"));
+        let t = e.totals();
+        assert_eq!(
+            (t.net_aed, t.vat_aed, t.recoverable_vat_aed, t.total_aed),
+            (d("1500"), d("50"), d("50"), d("1550"))
+        );
+        assert_eq!(e.gross(), d("1550"));
+        assert!(e.validate().is_ok());
+        let parts = e.parts();
+        assert_eq!(parts.iter().map(|p| p.treatment.as_str()).collect::<Vec<_>>(), ["standard", "exempt"]);
+        // Abroad: reverse-charge VAT on the services line only, nothing paid to the supplier for it.
+        let mut abroad = bill(vec![line("reverse_charge", "1000", "50"), line("zero", "1000", "0")]);
+        abroad.supplier_country = "DE".into();
+        let t = abroad.totals();
+        assert_eq!((t.vat_aed, t.total_aed, abroad.gross()), (d("50"), d("2000"), d("2000")));
+        // Every line is checked on its own; a deduction line may be negative while the document stays positive.
+        let bad = bill(vec![line("standard", "1000", "50"), line("exempt", "500", "25")]);
+        assert!(bad.validate().is_err(), "an exempt line carries no VAT");
+        let deduction = bill(vec![line("standard", "8000", "400"), line("standard", "-5000", "-250")]);
+        assert!(deduction.validate().is_ok());
+        let over = bill(vec![line("standard", "1000", "50"), line("standard", "-5000", "-250")]);
+        assert!(over.validate().is_err(), "the document never goes negative");
+        let sign = bill(vec![line("standard", "1000", "-50"), line("zero", "10", "0")]);
+        assert!(sign.validate().is_err(), "VAT goes the line's way");
+        let lines = (0..=MAX_LINES).map(|_| line("zero", "1", "0")).collect();
+        assert!(bill(lines).validate().is_err(), "at most {MAX_LINES} lines");
+    }
+
+    /// B039: input tax is recovered from the day the tax invoice is received (or a later VAT date the user picks),
+    /// never before; a credit note reduces it when received, with no choice.
+    #[test]
+    fn tax_point_follows_receipt() {
+        let mut e = ExpenseData {
+            date: "2027-01-20".into(),
+            supplier_name: "Gulf Supplies".into(),
+            description: "Bill".into(),
+            net_amount: d("100"),
+            vat_amount: d("5"),
+            ..Default::default()
+        };
+        assert_eq!(e.tax_point(), v::parse_date("2027-01-20"));
+        e.received_on = Some("2027-03-05".into());
+        assert_eq!(e.validate().ok(), v::parse_date("2027-03-05"), "the stored date is the tax point");
+        e.vat_date = Some("2027-04-01".into());
+        assert_eq!(e.validate().ok(), v::parse_date("2027-04-01"));
+        e.vat_date = Some("2027-03-04".into());
+        assert!(e.validate().is_err(), "not before it was received");
+        e.vat_date = None;
+        e.received_on = Some("2027-01-19".into());
+        assert!(e.validate().is_err(), "not received before it was issued");
+        let mut credit = ExpenseData { credit_note: true, received_on: Some("2027-04-02".into()), ..e.clone() };
+        credit.date = "2027-03-31".into();
+        assert_eq!(credit.validate().ok(), v::parse_date("2027-04-02"));
+        credit.vat_date = Some("2027-05-01".into());
+        assert!(credit.validate().is_err(), "a credit note reduces input tax when received");
+        // Received on its date, or claimed when received: nothing is kept, the purchase is as before.
+        let mut same = ExpenseData { received_on: Some("2027-01-20".into()), ..e.clone() };
+        same.normalize();
+        assert_eq!(same.received_on, None);
+    }
+
+    /// B006: a purchase stored before bills had payments is read as it was booked: a payment date on or before the day
+    /// the company moved (`cut`) stays its payment; one after it is the bill's due date and it stays owed.
+    #[test]
+    fn purchases_from_before_payments() {
+        let id = Uuid::now_v7();
+        let cut = v::parse_date("2026-12-14");
+        let legacy = |paid_at: Option<&str>, method: Option<&str>| ExpenseData {
+            date: "2026-11-01".into(),
+            net_amount: d("1000"),
+            vat_amount: d("50"),
+            paid_at: paid_at.map(str::to_string),
+            payment_method: method.map(str::to_string),
+            ..Default::default()
+        };
+        let mut past = legacy(Some("2026-11-15"), Some("bank_transfer"));
+        let stored = |d: &ExpenseData, imported: Option<Date>| StoredExpense {
+            id,
+            data: d.clone(),
+            attachment_type: None,
+            approval: None,
+            ever_booked: true,
+            submitted_by: None,
+            decision: None,
+            imported,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let entries = |d: &ExpenseData| -> Vec<_> {
+            [crate::ledger::Basis::Accrual, crate::ledger::Basis::Cash]
+                .into_iter()
+                .flat_map(|b| crate::ledger::expense_postings(&stored(d, None), b))
+                .map(|p| (p.date, p.source, p.lines))
+                .collect()
+        };
+        let before = entries(&past);
+        past.upgrade(id, false, cut);
+        assert_eq!((past.due_date.as_deref(), past.paid_at.as_deref()), (None, Some("2026-11-15")), "paid then");
+        assert_eq!(entries(&past), before, "re-derived, the closed months post as they did");
+        let mut future = legacy(Some("2026-12-20"), Some("bank_transfer"));
+        future.upgrade(id, false, cut);
+        assert_eq!((future.due_date.as_deref(), future.paid_at.as_deref()), (Some("2026-12-20"), None), "owed");
+        // Paid (a bank line or a batch set-off) on the very day the company moved: paid then, as the books posted it.
+        let mut on_cut = legacy(Some("2026-12-14"), Some("bank_transfer"));
+        on_cut.paid_account = Some("1011".into());
+        let before = entries(&on_cut);
+        on_cut.upgrade(id, false, cut);
+        assert_eq!((on_cut.due_date.as_deref(), entries(&on_cut)), (None, before), "never owed again");
+        let mut planned = legacy(Some("2026-12-14"), None);
+        planned.upgrade(id, false, cut);
+        assert_eq!(planned.due_date.as_deref(), Some("2026-12-14"), "only planned for that day: still owed");
+        let mut card = legacy(Some("2026-12-20"), Some("credit_card"));
+        card.upgrade(id, false, cut);
+        assert_eq!(card.due_date, None, "paid by card when bought");
+        let mut unknown = legacy(Some("2026-12-20"), None);
+        unknown.upgrade(id, false, None);
+        assert_eq!(unknown.due_date, None, "no cut (a company created later): kept as it was");
+        // An imported bill a bank line paid: that payment, under the purchase's own id.
+        let mut imported = legacy(Some("2026-12-02"), Some("bank_transfer"));
+        imported.paid_account = Some("1011".into());
+        imported.upgrade(id, true, cut);
+        let p = &imported.paid()[0];
+        assert_eq!(
+            (p.id, p.date.as_str(), p.amount, p.account.as_deref()),
+            (id, "2026-12-02", d("1050"), Some("1011"))
+        );
+        // One paid in cash by hand after its cut-over stays paid out of 1000 Cash, as the books posted it.
+        let mut cash = legacy(Some("2026-12-03"), Some("cash"));
+        cash.upgrade(id, true, cut);
+        let lines: Vec<_> =
+            crate::ledger::expense_postings(&stored(&cash, v::parse_date("2026-11-30")), crate::ledger::Basis::Accrual)
+                .into_iter()
+                .flat_map(|p| p.lines.into_iter().map(move |l| (p.date.to_string(), l.account, l.debit, l.credit)))
+                .collect();
+        let row = |code: &str, dr: &str, cr: &str| ("2026-12-03".to_string(), code.to_string(), d(dr), d(cr));
+        assert_eq!(lines, [row("2000", "1050", "0"), row("1000", "0", "1050")]);
+        // Upgraded once: a stored list is never read again.
+        let mut again = future.clone();
+        again.paid_at = Some("2026-12-30".into());
+        again.upgrade(id, false, cut);
+        assert_eq!(again.due_date.as_deref(), Some("2026-12-20"));
+        // Saved now: a payment date still to come is a bill due then, never a payment by the date passing.
+        let mut plan = legacy(Some("2026-12-20"), Some("cheque"));
+        plan.plan_as_bill(v::parse_date("2026-12-14").unwrap());
+        assert_eq!((plan.due_date.as_deref(), plan.paid_at.as_deref()), (Some("2026-12-20"), None));
+        // An advance is money paid to the supplier, never a bill to pay later.
+        let mut advance = ExpenseData {
+            date: "2026-12-14".into(),
+            supplier_name: "Gulf Supplies".into(),
+            description: "Advance".into(),
+            category: "supplier_advance".into(),
+            treatment: "out_of_scope".into(),
+            net_amount: d("5000"),
+            paid_at: Some("2026-12-20".into()),
+            ..Default::default()
+        };
+        advance.plan_as_bill(v::parse_date("2026-12-14").unwrap());
+        assert_eq!((advance.due_date.as_deref(), advance.paid_at.as_deref()), (None, Some("2026-12-20")));
+        assert!(advance.validate().is_ok());
+        let project = Uuid::now_v7();
+        advance.project_id = Some(project);
+        assert_eq!(advance.project_net_aed(project), None, "money held, not a cost of the project");
+        advance.due_date = Some("2026-12-20".into());
+        assert!(advance.validate().is_err(), "an advance to pay later");
+    }
+
+    /// B003: Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026 from 1 October 2026.
+    #[test]
+    fn employee_benefit_exceptions() {
+        let (before, from) = (v::parse_date("2026-09-30").unwrap(), v::parse_date("2026-10-01").unwrap());
+        let b = |exception: &str, case: Option<&str>, tick: bool, file: bool| EmployeeBenefit {
+            exception: exception.into(),
+            policy_case: case.map(str::to_string),
+            no_cash_alternative: tick,
+            policy_file: file.then(|| "HR-POL-7".into()),
+            ..Default::default()
+        };
+        assert!(b("none", None, false, false).assess(from, None).is_err());
+        assert!(b("none", None, false, false).assess(before, None).is_err(), "blocked under the old rule too");
+        assert_eq!(b("labour_law", None, false, false).assess(from, None), Ok(None));
+        // A contract or policy: any before the decision, only an FTA Decision 17/2026 case and its conditions after.
+        assert_eq!(b("contract_or_policy", None, false, true).assess(before, None), Ok(None));
+        assert!(b("contract_or_policy", None, false, true).assess(from, None).is_err());
+        assert_eq!(b("contract_or_policy", Some("transport"), true, false).assess(from, None), Ok(None));
+        assert!(b("contract_or_policy", Some("transport"), false, false).assess(from, None).is_err());
+        assert_eq!(b("contract_or_policy", Some("phone_internet"), false, true).assess(from, None), Ok(None));
+        assert!(b("contract_or_policy", Some("phone_internet"), false, false).assess(from, None).is_err());
+        let hire = b("contract_or_policy", Some("new_hire_accommodation"), false, false);
+        assert_eq!(hire.assess(from, Some(30)), Ok(None));
+        assert_eq!(hire.assess(from, Some(31)), Ok(Some("over_30_days")));
+        // Health insurance: the employee, one spouse and three children under 18.
+        let family = |spouses: u8, children: u8| EmployeeBenefit {
+            spouses,
+            children,
+            ..b("health_insurance", None, false, false)
+        };
+        assert_eq!(family(1, 3).assess(from, None), Ok(None));
+        assert_eq!(family(1, 4).assess(from, None), Ok(Some("family_beyond_limit")));
+        // Without a valid exception the share recovered is nil, whatever was entered.
+        let mut staff = ExpenseData {
+            date: "2026-10-01".into(),
+            category: "employee_benefits".into(),
+            recoverable_percent: d("100"),
+            employee_benefit: Some(b("contract_or_policy", Some("transport"), false, false)),
+            ..Default::default()
+        };
+        staff.normalize();
+        assert_eq!(staff.recoverable_percent, d("0"));
+        staff.employee_benefit = Some(b("contract_or_policy", Some("transport"), true, false));
+        staff.recoverable_percent = d("100");
+        staff.normalize();
+        assert_eq!(staff.recoverable_percent, d("100"));
+        let mut other =
+            ExpenseData { employee_benefit: Some(b("labour_law", None, false, false)), ..Default::default() };
+        other.normalize();
+        assert_eq!(other.employee_benefit, None, "only employee benefits carry the record");
+    }
+
+    #[test]
+    fn suggested_lines_are_sanitized() {
+        let raw = json!({
+            "category": "office",
+            "lines": [
+                { "description": "Paper", "net_amount": "1,000.00", "vat_amount": "50", "treatment": "standard", "category": "office" },
+                { "description": "Insurance", "net_amount": "500", "vat_amount": null, "treatment": "bogus", "category": "employee_benefits" },
+                { "description": "No amount", "net_amount": null, "vat_amount": "1", "treatment": "zero", "category": "other" },
+                { "description": "Negative", "net_amount": "-5", "vat_amount": "0", "treatment": "zero", "category": "other" }
+            ]
+        });
+        let lines = sanitize(&raw)["suggestion"]["lines"].clone();
+        assert_eq!(lines.as_array().unwrap().len(), 2, "{lines}");
+        assert_eq!(
+            (lines[0]["net_amount"].as_str(), lines[1]["treatment"].as_str()),
+            (Some("1000.00"), Some("standard"))
+        );
+        assert_eq!(lines[1]["recoverable_percent"], "0", "a staff benefit is blocked by default");
+        let one = json!({ "lines": [{ "description": "Paper", "net_amount": "10", "vat_amount": "0.5", "treatment": "standard", "category": "office" }] });
+        assert!(sanitize(&one)["suggestion"].get("lines").is_none(), "one line is the purchase itself");
     }
 
     #[test]

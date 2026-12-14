@@ -83,6 +83,9 @@ pub struct Receipt {
     pub project_id: Option<Uuid>,
     /// What it was for.
     pub notes: Option<String>,
+    /// Category `employee_benefits`: the exception that lets the company recover its VAT (`expenses::EmployeeBenefit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub employee_benefit: Option<expenses::EmployeeBenefit>,
 }
 
 impl Default for Receipt {
@@ -102,6 +105,7 @@ impl Default for Receipt {
             vat_document: "none".into(),
             project_id: None,
             notes: None,
+            employee_benefit: None,
         }
     }
 }
@@ -130,8 +134,20 @@ impl Receipt {
             e.add("supplier_country", "invalid");
         }
         e.opt_text("document_number", &self.document_number, 100);
-        if !expenses::CATEGORIES.contains(&self.category.as_str()) {
+        if !expenses::CATEGORIES.contains(&self.category.as_str()) || self.category == "supplier_advance" {
             e.add("category", "invalid");
+        }
+        if let Some(b) = &self.employee_benefit {
+            if !expenses::BENEFIT_EXCEPTIONS.contains(&b.exception.as_str()) {
+                e.add("employee_benefit.exception", "invalid");
+            }
+            if b.policy_case.as_deref().is_some_and(|c| !expenses::POLICY_CASES.contains(&c)) {
+                e.add("employee_benefit.policy_case", "invalid");
+            }
+            e.opt_text("employee_benefit.policy_file", &b.policy_file, 200);
+            if b.spouses > 4 || b.children > 30 {
+                e.add("employee_benefit.children", "out_of_range"); // as on a purchase: refused at approval otherwise
+            }
         }
         if !v::is_currency(&self.currency) {
             e.add("currency", "invalid");
@@ -166,13 +182,22 @@ impl Receipt {
     /// No. 100 of 2024), so only an AED one counts; a full one in another currency counts with the rate
     /// it states for the AED tax (`tax_exchange_rate`).
     /// Entertainment and motor vehicles stay blocked (Executive Regulation Art. 53(1)(a)-(b)) as for
-    /// any expense; an accountant can change the booked expense where an exception applies.
+    /// any expense; an accountant can change the booked expense where an exception applies. An employee
+    /// benefit only under an exception of Art. 53(1)(c) (`expenses::EmployeeBenefit`).
     pub fn recoverable(&self, registered: bool) -> bool {
+        let benefit_ok = || {
+            let (b, on) = (self.employee_benefit.clone().unwrap_or_default(), v::parse_date(&self.date));
+            on.is_some_and(|on| b.assess(on, None).is_ok())
+        };
         registered
             && self.vat_amount > Decimal::ZERO
             && self.supplier_country == "AE"
             && self.supplier_trn.is_some()
-            && !matches!(self.category.as_str(), "entertainment" | "vehicles")
+            && match self.category.as_str() {
+                "entertainment" | "vehicles" => false,
+                "employee_benefits" => benefit_ok(),
+                _ => true,
+            }
             && match self.vat_document.as_str() {
                 "full" => self.currency == "AED" || self.tax_exchange_rate.is_some(),
                 "simplified" => self.currency == "AED" && self.amount <= Decimal::from(SIMPLIFIED_MAX_AED),
@@ -206,6 +231,7 @@ impl Receipt {
             notes: Some(format!("Expense claim {number} by {claimant}")),
             payment_method: Some("employee".into()),
             project_id: self.project_id,
+            employee_benefit: self.employee_benefit.clone().filter(|_| self.category == "employee_benefits"),
             ..Default::default()
         }
     }
@@ -768,6 +794,7 @@ async fn approve(
         let mut data = r.data.expense(&c.number, &claimant, registered);
         data.normalize();
         let date = data.validate()?;
+        crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
         // Like an expense approval: never into a filed VAT period.
         filings::ensure_unlocked(&st.db, ctx.id, date).await?;
         booked.push((r.id, data, date));
@@ -1266,6 +1293,24 @@ mod tests {
         assert!(!receipt("105", "5", "full").recoverable(false), "an unregistered company recovers nothing");
         assert!(!Receipt { supplier_trn: None, ..receipt("105", "5", "full") }.recoverable(true), "no seller TRN");
         assert!(!Receipt { category: "entertainment".into(), ..receipt("105", "5", "full") }.recoverable(true));
+        // An employee's mobile under a usage policy with monitoring (FTA Decision 17/2026): recoverable from 1 October
+        // 2026 with the policy on file; without an exception, blocked (Executive Regulation Art. 53(1)(c)).
+        let phone = |file: Option<&str>| Receipt {
+            date: "2026-10-15".into(),
+            category: "employee_benefits".into(),
+            employee_benefit: Some(expenses::EmployeeBenefit {
+                exception: "contract_or_policy".into(),
+                policy_case: Some("phone_internet".into()),
+                policy_file: file.map(str::to_string),
+                ..Default::default()
+            }),
+            ..receipt("105", "5", "full")
+        };
+        assert!(phone(Some("HR-POL-9")).recoverable(true));
+        assert!(!phone(None).recoverable(true), "no usage policy on file");
+        let booked = phone(Some("HR-POL-9")).expense("EC-7", "Omar", true);
+        assert_eq!((booked.recoverable_percent, booked.employee_benefit.is_some()), (d("100"), true));
+        assert!(!Receipt { category: "employee_benefits".into(), ..receipt("105", "5", "full") }.recoverable(true));
         // Art. 59(5)(b): a simplified tax invoice only up to AED 10,000 for a registered recipient.
         assert!(receipt("10000", "476.19", "simplified").recoverable(true));
         assert!(!receipt("10000.01", "476.19", "simplified").recoverable(true));

@@ -227,12 +227,11 @@ covering credit notes too (the conservative reading: one written agreement, whic
   attached and the invoice's number as the original document: its cost and input VAT count negative, so box 9
   of the return falls in the period of its date and the FTA Audit File lists it as an `AP Credit Note`. How it
   is settled follows the invoice's purchase, as a sales credit note first settles its invoice:
-  - **applied**: while that purchase is still to be paid (*paid later*, with a payment date not passed), the
-    credit note takes the same payment date and method, so the payable (2000) falls by the credit at once and
-    the payment on that date takes only the rest from the bank. A payment batch with the purchase sets the
-    credit note against it and pays the rest; matching its bank line settles both on the line's date
-    ([SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)). Paid by hand on another date, or matched to a bank line
-    without the credit note, move the credit note's payment date too (or match both);
+  - **applied**: while that purchase is a bill still owed, the credit note is applied to it when issued, in the
+    same transaction (credit applied on both documents, [PURCHASING.md](PURCHASING.md#bills-and-payments)): the
+    payable (2000) falls by the credit and only the rest is paid, whenever and however the bill is paid (by hand,
+    a bank line, a payment batch); no payment date is copied, so nothing is left behind when the bill's payment
+    moves;
   - **refunded**: once the purchase is paid, the supplier owes the credit back; it counts as received on the
     credit note's date until its purchase is given the day the money arrives (*Open the purchase*).
 - PDF and print: headed by the supplier, titled **Tax Credit Note created by buyer** / إشعار دائن ضريبي صادر

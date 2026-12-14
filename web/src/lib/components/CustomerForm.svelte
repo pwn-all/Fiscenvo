@@ -10,6 +10,7 @@
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
 	import CustomFields from './CustomFields.svelte';
+	import PaymentTermsField from './PaymentTermsField.svelte';
 
 	let {
 		cid,
@@ -73,7 +74,8 @@
 			address: normalizeAddress(c.address),
 			notes: opt(c.notes),
 			self_billing_agreed: opt(c.self_billing_agreed),
-			custom_fields: c.custom_fields
+			custom_fields: c.custom_fields,
+			payment_terms: c.payment_terms ?? null
 		};
 		busy = true;
 		error = '';
@@ -138,6 +140,8 @@
 			<Field id="cu-sb" label={t('cust.sb_date')} type="date" bind:value={c.self_billing_agreed} optional error={errors.self_billing_agreed} />
 		</div>
 	</fieldset>
+
+	<PaymentTermsField id="cu-terms" section bind:value={c.payment_terms} hint={t('terms.customer_hint')} error={errors['payment_terms.days']} />
 
 	<CustomFields {cid} record="customer" bind:values={c.custom_fields} {errors} fresh={!customer} idp="cu-cf" />
 

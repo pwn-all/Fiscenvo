@@ -10,7 +10,7 @@ exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accou
 ## Chart of accounts
 
 Default codes (`ledger::acct`): 1000 Cash, 1010 Bank, 1100 Receivables, 1150 Accrued income,
-1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1500 Property and equipment,
+1160 Marketplace clearing (money a marketplace collected and has not paid out, [MARKETPLACES.md](MARKETPLACES.md)), 1200 Inventory, 1300 VAT recoverable, 1400 Prepaid expenses, 1450 Advances to suppliers ([PURCHASING.md](PURCHASING.md#supplier-advances)), 1500 Property and equipment,
 1590 Accumulated depreciation, 2000 Payables (also stock received and landed costs owed until their purchase posts, [ITEMS.md](ITEMS.md#ledger-postings-itemspostings)), 2050 Due to principals (what a disclosed agent billed for its
 principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries payable,
 2210 Employee reimbursements payable, 2300 Gratuity provision, 2400 Deferred revenue and customer advances, 2500 Accrued expenses,
@@ -18,11 +18,15 @@ principals, below), 2100 VAT payable, 2150 Excise tax payable, 2200 Salaries pay
 4000 Sales, 4100 Other income, 5000 Cost of sales, 5100 Stock adjustments, 5150 Excise tax, 5160 Digital
 tax stamps ([EXCISE.md](EXCISE.md#ledger)), 5180 Production costs absorbed (labour and overhead an assembly order
 adds to the cost of the goods it makes, IAS 2.12, [ITEMS.md](ITEMS.md#kits-and-assembly)), 6100–7900 operating
-costs (one per expense category, 7200 Depreciation, 7250 Capital purchases expensed on the cash
+costs (one per expense category, 6320 Staff benefits among them, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
 session closes), 8000 Corporate Tax. Each bank account of the bank module has its own code (1010, 1011,
 …, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (not a
 code a bank account has); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
+A purchase (or each of its lines) can book its cost on a custom expense account instead of its category's
+([PURCHASING.md](PURCHASING.md#lines)). A company whose custom account already holds a standard code added later
+(1450, 6320) keeps it; that role gets its own account at the next free code, named after the role, the first time
+a purchase needs it, so its postings never land on the unrelated account.
 
 ## Two bases
 
@@ -61,10 +65,15 @@ invoice's months, which may be filed.
 
 ### Expense payments
 
-An expense paid on its date credits the bank (or cash when `payment_method` is `cash`). With a later
-`paid_at` the accrual books go through **2000 Payables**; the cash basis uses `paid_at` only: the
-day a transfer left, a cheque cleared, or a credit card bill was settled. `paid_at` is a posting date like
-the expense date: neither may lie in a closed period.
+A purchase **paid when bought** credits the bank (or cash when `payment_method` is `cash`) on its tax point, or
+on its `paid_at` (the day a cheque cleared, a credit card bill was settled) through **2000 Payables** on the
+accrual basis; the cash basis uses that payment day only. A **bill** ([PURCHASING.md](PURCHASING.md#bills-and-payments))
+credits 2000 on its tax point and each payment recorded on it debits 2000 and credits the account it left (a bank
+account's code, 1000 cash, 1450 for an advance applied) on its own day; credit applied moves no money (the credit
+note's own entry reduced 2000). Unpaid, a bill stays in 2000 whatever the date. On the cash basis each payment of
+a bill recognises the same share of every line's cost and of its input and self-assessed VAT, each rounded on the
+running total paid so the shares add up to the whole, the last payment taking the rest. Every posting date (tax
+point, payment days, spread months) must lie in an open period.
 
 **Which bank account.** Payments the bank reconciliation records post to the ledger account of the
 statement's bank account (1010, 1011…): an invoice payment from a matched line (`Payment.account`), the
@@ -201,10 +210,9 @@ Postings for the scenarios of [E-INVOICING.md](E-INVOICING.md#profit-margin-sche
   supplier, net, VAT), whose postings are those of any purchase (Dr cost and 1300 input VAT / Cr bank,
   or 2000 when paid later). The self-billed document itself posts nothing, so it is never counted twice.
   A self-billed credit note books a supplier credit note expense (the same postings reversed: Dr bank or
-  2000 / Cr cost and 1300). While its invoice's purchase is still to be paid it takes that purchase's payment
-  date, so 2000 falls by the credit at once and the payment takes only the rest from the bank (a payment batch
-  sets it against the purchase and its bank match settles both on one date); otherwise the refund counts on its
-  own date (E-INVOICING.md "Self-billed credit notes").
+  2000 / Cr cost and 1300). While its invoice's purchase is a bill still owed, the credit is applied to it when
+  issued, so 2000 falls by the credit at once and the bill's payments take only the rest from the bank; otherwise
+  the refund counts on its own date (E-INVOICING.md "Self-billed credit notes").
 
 ## Journals
 

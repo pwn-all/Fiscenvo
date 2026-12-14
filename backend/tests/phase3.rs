@@ -166,7 +166,8 @@ async fn trash_documents_import_export() {
     let exp_rows = json!([
         { "date": "2026-11-03", "supplier_name": "Etisalat", "supplier_trn": "100222333444003", "document_number": "E-1", "description": "Internet",
           "category": "utilities", "currency": "AED", "net_amount": "500", "vat_amount": "25", "treatment": "standard", "recoverable_percent": "100" },
-        { "date": "2026-11-03", "supplier_name": "Etisalat", "supplier_trn": "100222333444003", "document_number": "E-1", "description": "Internet (dup)",
+        // The same row again: the document twice (rows that differ would be its lines), skipped as a duplicate.
+        { "date": "2026-11-03", "supplier_name": "Etisalat", "supplier_trn": "100222333444003", "document_number": "E-1", "description": "Internet",
           "category": "utilities", "currency": "AED", "net_amount": "500", "vat_amount": "25", "treatment": "standard", "recoverable_percent": "100" }
     ]);
     let r = ceo.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": exp_rows }))).await;

@@ -866,11 +866,17 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
         }
         "expenses" => {
             let projects = project_names().await?;
+            // A row per purchase line: each has its own category, treatment and project. Paid: a bill once its payments
+            // settled it, else when bought.
             expenses::load_range(st, ctx, None, None)
                 .await?
                 .iter()
-                .map(|e| {
-                    let (x, tot) = (&e.data, e.data.totals());
+                .flat_map(|e| {
+                    let paid = e.settled_on();
+                    e.data.parts().into_iter().map(move |x| (x, paid))
+                })
+                .map(|(x, paid)| {
+                    let (x, tot) = (&x, x.totals());
                     let sign = if x.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
                     let project = x.project_id.and_then(|id| projects.get(&id));
                     let mut r = rec([
@@ -889,7 +895,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         ("vat_aed", n(tot.vat_aed)),
                         ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
                         ("total_aed", n(tot.total_aed)),
-                        ("paid_date", x.paid_date().map_or(Cell::Empty, Cell::Date)),
+                        ("paid_date", paid.map_or(Cell::Empty, Cell::Date)),
                     ]);
                     add_custom(&mut r, src, &x.custom_fields);
                     r
@@ -1013,17 +1019,19 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                 }
             }
             for e in expenses::load_range(st, ctx, None, None).await?.iter().filter(|e| e.imported.is_none()) {
-                let tot = e.data.totals();
-                out.push(rec([
-                    ("date", day(&e.data.date)),
-                    ("side", t("input")),
-                    ("number", opt(&e.data.document_number)),
-                    ("party", t(&e.data.supplier_name)),
-                    ("category", t(&e.data.treatment)),
-                    ("taxable_aed", n(tot.net_aed)),
-                    ("vat_aed", n(tot.vat_aed)),
-                    ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
-                ]));
+                for x in e.data.parts() {
+                    let tot = x.totals();
+                    out.push(rec([
+                        ("date", day(&x.date)),
+                        ("side", t("input")),
+                        ("number", opt(&x.document_number)),
+                        ("party", t(&x.supplier_name)),
+                        ("category", t(&x.treatment)),
+                        ("taxable_aed", n(tot.net_aed)),
+                        ("vat_aed", n(tot.vat_aed)),
+                        ("recoverable_vat_aed", n(tot.recoverable_vat_aed)),
+                    ]));
+                }
             }
             out
         }

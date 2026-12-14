@@ -220,13 +220,35 @@ pub async fn receivables(u: &mut User, base: &str) -> Decimal {
     report_sum(u, base, "invoices", "balance_aed").await
 }
 
-/// Payables by document at `as_of`: approved purchases dated by then and paid (`paid_at`) after it, at what
-/// the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the bills list counts them.
+/// Payables by document at `as_of`, at what the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the
+/// bills list counts them: a bill (`open_balance` given) from its tax point until payments made by then cover it (a
+/// supplier credit note the other way round; credit applied moves no money and nets through the credit note itself);
+/// a purchase paid when bought, between its date and `paid_at`.
 pub async fn payables(u: &mut User, base: &str, as_of: &str) -> Decimal {
     let mut total = Decimal::ZERO;
     for e in u.get(&format!("{base}/expenses")).await.as_array().unwrap() {
         let not_bill = ["cash", "employee", "marketplace", "card", "credit_card"];
-        if !e["approval"].is_null() || e["payment_method"].as_str().is_some_and(|m| not_bill.contains(&m)) {
+        if !e["approval"].is_null()
+            || e["payment_method"].as_str().is_some_and(|m| not_bill.contains(&m))
+            || e["category"] == "supplier_advance"
+        {
+            continue; // an advance is held in 1450, never owed
+        }
+        if e.get("due_date").is_some_and(|d| !d.is_null()) || e["imported_cutover"].is_string() {
+            if e["tax_point"].as_str().unwrap() > as_of {
+                continue;
+            }
+            let rate = e["exchange_rate"].as_str().map_or(Decimal::ONE, |r| r.parse().unwrap());
+            let sign = if e["credit_note"] == true { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+            let paid: Decimal = e["payments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| !["set_off", "credit_note", "applied"].contains(&p["method"].as_str().unwrap()))
+                .filter(|p| p["date"].as_str().unwrap() <= as_of)
+                .map(|p| (d(&p["amount"]) * rate).round_dp(2))
+                .sum();
+            total += d(&e["totals"]["total_aed"]) - sign * paid;
             continue;
         }
         let (date, paid) = (e["date"].as_str().unwrap(), e["paid_at"].as_str().unwrap_or(""));

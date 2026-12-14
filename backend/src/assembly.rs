@@ -393,7 +393,7 @@ pub fn booked_cost(e: &StoredExpense) -> Option<Decimal> {
     if e.data.credit_note || e.data.capitalize || !e.booked() {
         return None;
     }
-    let account = ledger::expense_account(&e.data.category);
+    let account = e.data.cost_account();
     Some(
         ledger::expense_postings(e, Basis::Accrual)
             .iter()
@@ -721,7 +721,7 @@ pub async fn postings(
         if amount.is_zero() {
             continue;
         }
-        let account = ledger::expense_account(&e.data.category);
+        let account = e.data.cost_account();
         for (basis, when) in items::clearing_dates(e, date) {
             out.push((
                 Some(basis),
@@ -731,7 +731,7 @@ pub async fn postings(
                     source_id: Some(l.id),
                     reference: l.number.clone(),
                     memo: format!("Landed cost ({}) cleared", l.doc.charge),
-                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(account, amount)],
+                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(&account, amount)],
                 },
             ));
         }

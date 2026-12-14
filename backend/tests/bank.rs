@@ -412,13 +412,14 @@ async fn bank_match_is_exact_and_once() {
     let line = |r: &str| tx[r]["id"].as_str().unwrap().to_string();
     let matching = |r: &str| format!("{bank}/transactions/{}/match", line(r));
 
-    // Money out: an imported bill is paid only by exactly what it owes.
+    // Money out: an imported bill is paid by what a line allocates to it, never more than it owes (a part payment
+    // leaves the rest open: tests/suppliers.rs).
     let to_bill = |amount: Option<&str>| json!({ "links": [{ "kind": "expense", "id": bill_id, "amount": amount }] });
-    let (status, err) = ceo.call("POST", &matching("P1"), Some(to_bill(None))).await;
+    let (status, err) = ceo.call("POST", &matching("P3"), Some(to_bill(Some("1500")))).await;
     assert_eq!(
         (status, err["fields"]["links"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_amount_mismatch")),
-        "AED 100 does not pay an AED 1,050 bill"
+        "AED 1,500 is more than the AED 1,050 it owes"
     );
     let (status, err) = ceo.call("POST", &matching("P1"), Some(to_bill(Some("1050")))).await;
     assert_eq!(

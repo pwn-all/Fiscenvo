@@ -542,10 +542,11 @@ async fn suppliers_portal_and_payments() {
     );
     assert_eq!(state(&ceo.ok("GET", &format!("{sup}/{gulf_id}"), None).await, &b1), "paid");
     assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
-    // Undoing the match restores each bill's planned payment and the batch is sent again.
+    // Undoing the match takes each bill's payment back: owed again, due when planned; the batch is sent again.
     ceo.ok("POST", &format!("{bank}/transactions/{line_id}/reset"), None).await;
     let e1 = ceo.ok("GET", &format!("{exp}/{b1}"), None).await;
-    assert_eq!((e1["paid_at"].as_str(), e1["paid_account"].as_str()), (Some(day(10).as_str()), None));
+    assert_eq!((e1["paid_at"].as_str(), e1["paid_account"].as_str()), (None, None));
+    assert_eq!((e1["due_date"].as_str(), e1["open_balance"].as_str()), (Some(day(10).as_str()), Some("1050.00")));
     assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "sent");
     ceo.ok(
         "POST",
@@ -1282,9 +1283,11 @@ async fn bills_from_before_links() {
     assert_eq!(mu1["supplier_id"], Value::Null);
 }
 
-/// A supplier's open credit notes are set against its bills in a payment batch: oldest first, whole notes, while
-/// something is left to pay; the transfer and the bank file pay the rest; the bank match settles bills and credit
-/// notes on its date (payables of the batch net to zero, the bank shows the net transfer) and its undo restores them.
+/// A supplier's open credit notes are set against its bills in a payment batch, oldest first, up to what is left to
+/// pay (a larger one in part, the rest kept open: B010); the transfer and the bank file pay the rest. Transfers the
+/// credit notes cover are settled when the batch is sent by credit applied on both sides (no money moves); their
+/// bills are never matched to a bank line on their own (B009). Sending, cancelling and settling run in one
+/// transaction under the batch's row lock, period lock included (B008).
 #[tokio::test]
 async fn batches_net_supplier_credit_notes() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -1317,10 +1320,16 @@ async fn batches_net_supplier_credit_notes() {
     let main = json!({ "name": "Current", "iban": "AE950210000000693123456" });
     let main_id = id(&ceo.ok("POST", &format!("{bank}/accounts"), Some(main)).await);
     let profile = |name: &str, iban: &str| json!({ "name": name, "iban": iban });
-    ceo.ok("POST", &sup, Some(profile("Nu Paper", "AE070331234567890123456"))).await;
-    ceo.ok("POST", &sup, Some(profile("Xi Inks", "AE750350000000123456789"))).await;
-    ceo.ok("POST", &sup, Some(profile("Omicron Ltd", "AE110300000000555666777"))).await;
-    // Bills and credit notes "paid later": a credit note's money is still to come back until its date.
+    for (name, iban) in [
+        ("Nu Paper", "AE070331234567890123456"),
+        ("Xi Inks", "AE750350000000123456789"),
+        ("Omicron Ltd", "AE110300000000555666777"),
+        ("Pi Paper", "AE580260001015333439201"),
+        ("Sigma Office", "AE930440000000987654321"),
+    ] {
+        ceo.ok("POST", &sup, Some(profile(name, iban))).await;
+    }
+    // Bills and credit notes to pay later (a credit note's money still to come back), due in ten days.
     let doc = |name: &str, number: &str, date: i64, net: &str, vat: &str, credit: bool, later: bool| {
         json!({ "date": day(date), "supplier_name": name, "document_number": number, "description": "Paper",
                 "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat, "treatment": "standard",
@@ -1335,6 +1344,8 @@ async fn batches_net_supplier_credit_notes() {
     let c3 = add(&mut ceo, doc("Nu Paper", "NU-C3", -6, "2000", "100", true, true)).await; // more than is left
     add(&mut ceo, doc("Nu Paper", "NU-C4", -7, "50", "2.5", true, false)).await; // refunded on its date already
     add(&mut ceo, doc("Xi Inks", "XI-C1", -9, "10", "0.5", true, true)).await; // another supplier's
+    let sg = add(&mut ceo, doc("Sigma Office", "SG-1", -3, "500", "25", false, true)).await;
+    let sg_c = add(&mut ceo, doc("Sigma Office", "SG-C1", -4, "100", "5", true, true)).await;
     let tb = async |ceo: &mut Browser, as_of: String| {
         let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
         let rows = tb["rows"].as_array().unwrap();
@@ -1344,12 +1355,26 @@ async fn batches_net_supplier_credit_notes() {
         assert_eq!(rows.iter().map(|r| dec(&r["debit"]) - dec(&r["credit"])).sum::<Decimal>(), Decimal::ZERO, "{tb}");
         (bal("2000"), bal("1010"))
     };
-    // Open: bills 1,575 owed, credit notes 2,425.50 to come back; NU-C4 came back into the bank.
+    let state = async |ceo: &mut Browser, e: &str| {
+        let e = ceo.ok("GET", &format!("{exp}/{e}"), None).await;
+        (e["open_balance"].as_str().unwrap_or_default().to_string(), e["paid_at"].as_str().map(str::to_string))
+    };
+    let open = |amount: &str| (amount.to_string(), None);
+    let settled = |on: i64| ("0.00".to_string(), Some(day(on)));
+    // Open: bills 2,100 owed, credit notes 2,530.50 to come back; NU-C4 came back into the bank.
     let before = tb(&mut ceo, day(0)).await;
-    assert_eq!(before, (Decimal::new(85050, 2), Decimal::new(5250, 2)));
+    assert_eq!(before, (Decimal::new(43050, 2), Decimal::new(5250, 2)));
 
-    let batch = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1, b2] }))).await;
+    // NU-C1 and NU-C2 whole, then 1,260 of NU-C3's 2,100: Nu Paper's transfer is covered. Sigma pays 525 less 105.
+    let batch = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1, b2, sg] }))).await;
     let batch_id = id(&batch);
+    // A bill or credit note the batch holds takes no payment or credit beside it: the batch pays what it froze.
+    let (status, err) =
+        ceo.call("POST", &format!("{exp}/{sg}/payments"), Some(json!({ "date": day(0), "amount": "1" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("in_payment_batch")));
+    let (status, err) =
+        ceo.call("POST", &format!("{exp}/{sg}/apply-credit"), Some(json!({ "credit_note_id": sg_c }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("in_payment_batch")));
     let items: Vec<(String, String)> = batch["items"]
         .as_array()
         .unwrap()
@@ -1359,143 +1384,484 @@ async fn batches_net_supplier_credit_notes() {
     let item = |id: &str, amount: &str| (id.to_string(), amount.to_string());
     assert_eq!(
         items,
-        [item(&b1, "1050.00"), item(&b2, "525.00"), item(&c1, "-105.00"), item(&c2, "-210.00")],
-        "oldest first; NU-C3 would leave nothing to pay"
+        [
+            item(&b1, "1050.00"),
+            item(&b2, "525.00"),
+            item(&sg, "525.00"),
+            item(&c1, "-105.00"),
+            item(&c2, "-210.00"),
+            item(&c3, "-1260.00"),
+            item(&sg_c, "-105.00")
+        ],
+        "oldest first, the last credit in part"
     );
     assert_eq!(
         (batch["total"].as_str(), &batch["bills"], &batch["credit_notes"]),
-        (Some("1260.00"), &json!(2), &json!(2))
+        (Some("420.00"), &json!(3), &json!(4))
     );
-    assert_eq!(batch["items"][2]["end_to_end"], batch["items"][0]["end_to_end"], "one transfer");
-    // The bank file pays the net amount, as one transfer.
+    // The bank file pays Sigma's 420 only, as one transfer.
     let (_, csv) = ceo.call("GET", &format!("{batches}/{batch_id}/file?format=csv"), None).await;
     let csv = csv.as_str().unwrap().to_string();
     assert_eq!(csv.lines().count(), 2, "{csv}");
-    assert!(csv.contains("\"1260.00\"") && csv.contains("NU-C1"), "{csv}");
+    assert!(csv.contains("\"420.00\"") && csv.contains("SG-1") && !csv.contains("NU-1"), "{csv}");
     let (_, xml) = ceo.call("GET", &format!("{batches}/{batch_id}/file?format=pain001"), None).await;
-    assert!(xml.as_str().unwrap().contains("<CtrlSum>1260.00</CtrlSum>"), "{xml}");
+    assert!(xml.as_str().unwrap().contains("<NbOfTxs>1</NbOfTxs><CtrlSum>420.00</CtrlSum>"), "{xml}");
     // A credit note changed since is no longer what the batch sets off: no file until it is restored.
     ceo.ok("PUT", &format!("{exp}/{c1}"), Some(doc("Nu Paper", "NU-C1", -20, "90", "4.5", true, true))).await;
     let (status, err) = ceo.call("GET", &format!("{batches}/{batch_id}/file?format=csv"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")));
     ceo.ok("PUT", &format!("{exp}/{c1}"), Some(doc("Nu Paper", "NU-C1", -20, "100", "5", true, true))).await;
-    ceo.ok("POST", &format!("{batches}/{batch_id}/mark-sent"), None).await;
 
-    // The bank pays 1,260: bills and credit notes are settled on its date from this account.
-    let statement =
-        format!("Date,Description,Amount\n{},BULK {},-1260.00\n", day(0), batch["number"].as_str().unwrap());
+    // B009: before it is sent, a covered bill is not paid by a bank line of its own, nor suggested for one.
+    let statement = format!("Date,Description,Amount\n{},NU PAPER NU-1,-1050.00\n", day(0));
     ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
-    let line = id(&ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await["items"][0]);
-    let to_batch = json!({ "links": [{ "kind": "batch", "id": batch_id }] });
-    let paid = async |ceo: &mut Browser, e: &str| {
-        let e = ceo.ok("GET", &format!("{exp}/{e}"), None).await;
-        (e["paid_at"].as_str().unwrap_or_default().to_string(), e["paid_account"].as_str().map(str::to_string))
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+    let lone = id(lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == "-1050.00").unwrap());
+    let refused = async |ceo: &mut Browser, line: &str, links: Value, code: &str| {
+        let (status, err) =
+            ceo.call("POST", &format!("{bank}/transactions/{line}/match"), Some(json!({ "links": links }))).await;
+        assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
     };
+    refused(&mut ceo, &lone, json!([{ "kind": "expense", "id": b1 }]), "batch_not_payable").await;
+    let sugg = ceo.ok("GET", &format!("{bank}/transactions/{lone}/suggestions"), None).await;
+    assert!(!sugg.as_array().unwrap().iter().any(|c| c["id"] == b1.as_str()), "{sugg}");
+
+    // B008 (1): two tabs mark it sent at once: one wins, the other is told the batch changed; the set-off is once.
+    let sent = format!("{batches}/{batch_id}/mark-sent");
+    let mut tab = ceo.clone();
+    let (a, b) = tokio::join!(ceo.call("POST", &sent, None), tab.call("POST", &sent, None));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "sent");
+    for e in [&b1, &b2, &c1, &c2] {
+        assert_eq!(state(&mut ceo, e).await, settled(0), "set off when sent");
+    }
+    assert_eq!(state(&mut ceo, &c3).await, open("840.00"), "the rest of NU-C3 stays to come back");
+    assert_eq!(state(&mut ceo, &sg).await, open("525.00"), "Sigma waits for the bank");
+    assert_eq!(tb(&mut ceo, day(0)).await, before, "credit applied moves no money");
+    // ...nor once it is sent.
+    refused(&mut ceo, &lone, json!([{ "kind": "expense", "id": b1 }]), "batch_not_payable").await;
+
+    // The bank pays Sigma's 420: the batch is paid; undone, Sigma's go back, the set-off stays.
+    let number = batch["number"].as_str().unwrap();
+    let statement = format!("Date,Description,Amount\n{},BULK {number},-420.00\n", day(0));
+    ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
+    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
+    let line = id(lines["items"].as_array().unwrap().iter().find(|l| l["amount"] == "-420.00").unwrap());
+    let to_batch = json!({ "links": [{ "kind": "batch", "id": batch_id }] });
     for round in 0..2 {
-        assert_eq!(
-            ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_batch.clone())).await["status"],
-            "matched"
-        );
+        let m = ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_batch.clone())).await;
+        assert_eq!(m["status"], "matched", "round {round}");
         assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "paid");
-        for e in [&b1, &b2, &c1, &c2] {
-            assert_eq!(paid(&mut ceo, e).await, (day(0), Some("1010".to_string())), "round {round}");
-        }
-        assert_eq!(paid(&mut ceo, &c3).await, (day(10), None), "not in the batch");
-        // Payables of the batch net to zero (left: NU-C3 and XI-C1 to come back); the bank shows the transfer.
-        assert_eq!(tb(&mut ceo, day(0)).await, (Decimal::new(211050, 2), Decimal::new(5250 - 126000, 2)));
-        // Undone: every bill and credit note is back to its planned date, the books as before, the batch sent.
+        assert_eq!((state(&mut ceo, &sg).await, state(&mut ceo, &sg_c).await), (settled(0), settled(0)));
+        assert_eq!(tb(&mut ceo, day(0)).await, (before.0 + Decimal::from(420), before.1 - Decimal::from(420)));
         ceo.ok("POST", &format!("{bank}/transactions/{line}/reset"), None).await;
         assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["status"], "sent");
-        for e in [&b1, &c1] {
-            assert_eq!(paid(&mut ceo, e).await, (day(10), None));
-        }
+        assert_eq!(state(&mut ceo, &sg).await, open("525.00"));
         assert_eq!(tb(&mut ceo, day(0)).await, before);
     }
 
-    // Credit notes that cover a supplier's bills: Omicron 105 less 105 (its later credit of 315 is more than is
-    // left), Pi 1,050 less 420 then 630; Sigma pays 525 less 105. Only Sigma's transfer is in the files.
-    ceo.ok("POST", &sup, Some(profile("Pi Paper", "AE580260001015333439201"))).await;
-    ceo.ok("POST", &sup, Some(profile("Sigma Office", "AE930440000000987654321"))).await;
+    // B008 (5): cancelling takes the set-off back, so it needs the day it was made open.
+    let ledger = format!("{base}/ledger/settings");
+    ceo.ok("PUT", &ledger, Some(json!({ "books_closed_until": day(0) }))).await;
+    let (status, err) = ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    assert_eq!(state(&mut ceo, &b1).await, settled(0), "nothing moved");
+    ceo.ok("PUT", &ledger, Some(json!({ "books_closed_until": null, "reason": "Batch cancelled" }))).await;
+    // Cancelled: every covered bill and credit note is owed again, the books as before.
+    ceo.ok("POST", &format!("{batches}/{batch_id}/cancel"), None).await;
+    for (e, amount) in [(&b1, "1050.00"), (&b2, "525.00"), (&c1, "105.00"), (&c2, "210.00"), (&c3, "2100.00")] {
+        assert_eq!(state(&mut ceo, e).await, open(amount));
+    }
+    assert_eq!(tb(&mut ceo, day(0)).await, before);
+
+    // B008 (2): sending and cancelling at once end sent with the set-off, or cancelled with nothing settled.
+    let race = |ids: &[&String]| json!({ "account_id": main_id, "expense_ids": ids });
+    for _ in 0..3 {
+        let b = id(&ceo.ok("POST", &batches, Some(race(&[&b1, &b2, &sg]))).await);
+        let mut tab = ceo.clone();
+        let (send, cancel) = (format!("{batches}/{b}/mark-sent"), format!("{batches}/{b}/cancel"));
+        let _ = tokio::join!(ceo.call("POST", &send, None), tab.call("POST", &cancel, None));
+        let status = ceo.ok("GET", &format!("{batches}/{b}"), None).await["status"].as_str().unwrap().to_string();
+        match status.as_str() {
+            "sent" => {
+                assert_eq!(state(&mut ceo, &b1).await, settled(0));
+                ceo.ok("POST", &cancel, None).await;
+            }
+            "cancelled" => {}
+            other => panic!("unexpected status {other}"),
+        }
+        assert_eq!(state(&mut ceo, &b1).await, open("1050.00"), "never cancelled with the bills paid");
+        assert_eq!(tb(&mut ceo, day(0)).await, before);
+    }
+
+    // B008 (4): the bank pays Sigma's transfer before the batch is marked sent: it is paid, its covered transfer set
+    // off then; the line reset and the batch cancelled, all is owed again.
+    let b = id(&ceo.ok("POST", &batches, Some(race(&[&b1, &b2, &sg]))).await);
+    let to_b = json!({ "links": [{ "kind": "batch", "id": b }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_b)).await;
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{b}"), None).await["status"], "paid");
+    assert_eq!((state(&mut ceo, &b1).await, state(&mut ceo, &sg).await), (settled(0), settled(0)));
+    ceo.ok("POST", &format!("{bank}/transactions/{line}/reset"), None).await;
+    ceo.ok("POST", &format!("{batches}/{b}/cancel"), None).await;
+    for (e, amount) in [(&b1, "1050.00"), (&c3, "2100.00"), (&sg, "525.00")] {
+        assert_eq!(state(&mut ceo, e).await, open(amount));
+    }
+    assert_eq!(tb(&mut ceo, day(0)).await, before);
+
+    // B008 (3): a credit note gone between the batch and sending it: refused, nothing settled.
     let om = add(&mut ceo, doc("Omicron Ltd", "OM-1", -3, "100", "5", false, true)).await;
     let om_c = add(&mut ceo, doc("Omicron Ltd", "OM-C1", -4, "100", "5", true, true)).await;
-    let om_big = add(&mut ceo, doc("Omicron Ltd", "OM-C2", -4, "300", "15", true, true)).await;
-    let pi = add(&mut ceo, doc("Pi Paper", "PI-1", -3, "1000", "50", false, true)).await;
-    let pi_c1 = add(&mut ceo, doc("Pi Paper", "PI-C1", -5, "400", "20", true, true)).await;
-    let pi_c2 = add(&mut ceo, doc("Pi Paper", "PI-C2", -4, "600", "30", true, true)).await;
-    let sg = add(&mut ceo, doc("Sigma Office", "SG-1", -3, "500", "25", false, true)).await;
-    let sg_c = add(&mut ceo, doc("Sigma Office", "SG-C1", -4, "100", "5", true, true)).await;
-    let mixed = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [om, pi, sg] }))).await;
-    let mixed_id = id(&mixed);
-    assert_eq!(
-        (mixed["total"].as_str(), &mixed["bills"], &mixed["credit_notes"]),
-        (Some("420.00"), &json!(3), &json!(4)),
-        "{mixed}"
-    );
-    let (_, csv) = ceo.call("GET", &format!("{batches}/{mixed_id}/file?format=csv"), None).await;
-    let csv = csv.as_str().unwrap().to_string();
-    assert_eq!(csv.lines().count(), 2, "Sigma's transfer only: {csv}");
-    assert!(csv.contains("\"420.00\"") && csv.contains("AE930440000000987654321"), "{csv}");
-    let (_, xml) = ceo.call("GET", &format!("{batches}/{mixed_id}/file?format=pain001"), None).await;
-    let xml = xml.as_str().unwrap().to_string();
-    assert!(xml.contains("<NbOfTxs>1</NbOfTxs><CtrlSum>420.00</CtrlSum>"), "{xml}");
-    assert!(!xml.contains("AE580260001015333439201") && !xml.contains("AE110300000000555666777"), "{xml}");
-    // Sent: the covered bills and credit notes are settled that day from the batch's account; the books do not
-    // move (each bill and its credit cancel out in 2000 and the bank), the rest waits for the bank line.
-    let books = tb(&mut ceo, day(0)).await;
-    ceo.ok("POST", &format!("{batches}/{mixed_id}/mark-sent"), None).await;
-    assert_eq!(ceo.ok("GET", &format!("{batches}/{mixed_id}"), None).await["status"], "sent");
-    let covered = [&om, &om_c, &pi, &pi_c1, &pi_c2];
-    for e in covered {
-        assert_eq!(paid(&mut ceo, e).await, (day(0), Some("1010".to_string())));
-    }
-    for e in [&sg, &sg_c, &om_big] {
-        assert_eq!(paid(&mut ceo, e).await, (day(10), None));
-    }
-    assert_eq!(tb(&mut ceo, day(0)).await, books);
-    // The bank pays Sigma's 420: the batch is paid; undone, only Sigma's go back.
-    let number = mixed["number"].as_str().unwrap();
-    let statement = format!("Date,Description,Amount\n{},MIXED {number},-420.00\n", day(0));
-    ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
-    let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
-    let line =
-        id(lines["items"].as_array().unwrap().iter().find(|l| l["description"] == format!("MIXED {number}")).unwrap());
-    let to_mixed = json!({ "links": [{ "kind": "batch", "id": mixed_id }] });
-    ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(to_mixed)).await;
-    assert_eq!(ceo.ok("GET", &format!("{batches}/{mixed_id}"), None).await["status"], "paid");
-    assert_eq!(paid(&mut ceo, &sg_c).await, (day(0), Some("1010".to_string())));
-    assert_eq!(tb(&mut ceo, day(0)).await, (books.0 + Decimal::new(420, 0), books.1 - Decimal::new(420, 0)));
-    ceo.ok("POST", &format!("{bank}/transactions/{line}/reset"), None).await;
-    assert_eq!(ceo.ok("GET", &format!("{batches}/{mixed_id}"), None).await["status"], "sent");
-    assert_eq!((paid(&mut ceo, &sg).await, paid(&mut ceo, &pi).await.0), ((day(10), None), day(0)));
-    // Cancelled: the covered ones are back to their planned payment, the books as before.
-    ceo.ok("POST", &format!("{batches}/{mixed_id}/cancel"), None).await;
-    for e in covered {
-        assert_eq!(paid(&mut ceo, e).await, (day(10), None));
-    }
-    assert_eq!(tb(&mut ceo, day(0)).await, books);
-    // A batch its credit notes cover entirely has no file and is paid when marked sent.
-    let zero = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [om] }))).await;
+    let zero = ceo.ok("POST", &batches, Some(race(&[&om]))).await;
     let zero_id = id(&zero);
     assert_eq!((zero["total"].as_str(), &zero["credit_notes"]), (Some("0.00"), &json!(1)));
     let (status, err) = ceo.call("GET", &format!("{batches}/{zero_id}/file?format=pain001"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_pay")));
-    // No bank line pays it, nor its bill and credit note (netting to zero) instead of what the line paid.
-    let statement = format!("Date,Description,Amount\n{},UNRELATED,-77.00\n", day(0));
+    let books = tb(&mut ceo, day(0)).await;
+    sqlx::query("UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid").bind(&om_c).execute(&db).await.unwrap();
+    let (status, err) = ceo.call("POST", &format!("{batches}/{zero_id}/mark-sent"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("batch_changed")), "{err}");
+    assert_eq!(state(&mut ceo, &om).await, open("105.00"));
+    sqlx::query("UPDATE expenses SET deleted_at = NULL WHERE id = $1::uuid").bind(&om_c).execute(&db).await.unwrap();
+    assert_eq!(tb(&mut ceo, day(0)).await, books);
+    // B009 for a batch its credit notes cover entirely: no line pays it, nor its bill or credit note alone, nor the
+    // pair netting to zero instead of what the line paid; the suggestions for 105 do not offer the bill.
+    let statement = format!("Date,Description,Amount\n{},OMICRON,-105.00\n{},UNRELATED,-77.00\n", day(0), day(0));
     ceo.ok("POST", &format!("{bank}/accounts/{main_id}/import"), Some(json!({ "content": statement }))).await;
     let lines = ceo.ok("GET", &format!("{bank}/transactions?account_id={main_id}"), None).await;
-    let other = id(lines["items"].as_array().unwrap().iter().find(|l| l["description"] == "UNRELATED").unwrap());
-    let matching = format!("{bank}/transactions/{other}/match");
-    let refused = async |ceo: &mut Browser, links: Value, code: &str| {
-        let (status, err) = ceo.call("POST", &matching, Some(json!({ "links": links }))).await;
-        assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
-    };
-    refused(&mut ceo, json!([{ "kind": "batch", "id": zero_id }]), "batch_not_payable").await;
+    let by = |d: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["description"] == d).unwrap());
+    let (omicron, other) = (by("OMICRON"), by("UNRELATED"));
+    refused(&mut ceo, &other, json!([{ "kind": "batch", "id": zero_id }]), "batch_not_payable").await;
+    refused(&mut ceo, &omicron, json!([{ "kind": "expense", "id": om }]), "batch_not_payable").await;
     let pair =
         json!([{ "kind": "expense", "id": om, "amount": "105" }, { "kind": "expense", "id": om_c, "amount": "-105" }]);
-    refused(&mut ceo, pair, "allocations_must_equal_amount").await;
-    assert_eq!(paid(&mut ceo, &om).await, (day(10), None), "nothing settled");
+    refused(&mut ceo, &other, pair, "batch_not_payable").await;
+    let sugg = ceo.ok("GET", &format!("{bank}/transactions/{omicron}/suggestions"), None).await;
+    assert!(!sugg.as_array().unwrap().iter().any(|c| c["id"] == om.as_str()), "{sugg}");
+    // Its set-off is made today: not in closed books (a cancel could not take it back).
+    ceo.ok("PUT", &ledger, Some(json!({ "books_closed_until": day(0) }))).await;
+    let (status, err) = ceo.call("POST", &format!("{batches}/{zero_id}/mark-sent"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    ceo.ok("PUT", &ledger, Some(json!({ "books_closed_until": null, "reason": "Batch to send" }))).await;
     assert_eq!(ceo.ok("POST", &format!("{batches}/{zero_id}/mark-sent"), None).await["status"], "paid");
-    for e in [&om, &om_c] {
-        assert_eq!(paid(&mut ceo, e).await, (day(0), Some("1010".to_string())));
+    assert_eq!((state(&mut ceo, &om).await, state(&mut ceo, &om_c).await), (settled(0), settled(0)));
+    refused(&mut ceo, &omicron, json!([{ "kind": "expense", "id": om }]), "batch_not_payable").await;
+    assert_eq!(tb(&mut ceo, day(0)).await, books, "no money moved");
+
+    // B010: an AED 100 credit against AED 40 of the supplier's bills: 40 set off, 60 left; nothing in the file.
+    let pi = add(&mut ceo, doc("Pi Paper", "PI-1", -3, "40", "0", false, true)).await;
+    let pi_c = add(&mut ceo, doc("Pi Paper", "PI-C1", -5, "100", "0", true, true)).await;
+    let small = ceo.ok("POST", &batches, Some(race(&[&pi]))).await;
+    assert_eq!((small["total"].as_str(), small["items"][1]["amount"].as_str()), (Some("0.00"), Some("-40.00")));
+    let (status, _) = ceo.call("GET", &format!("{batches}/{}/file?format=csv", id(&small)), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the payment file pays nothing to that supplier");
+    ceo.ok("POST", &format!("{batches}/{}/mark-sent", id(&small)), None).await;
+    assert_eq!((state(&mut ceo, &pi).await, state(&mut ceo, &pi_c).await), (settled(0), open("60.00")));
+}
+
+/// A company for the bill tests, with a bank account, and its base path.
+async fn bills_company(app: &axum::Router, tag: &str) -> (Browser, String, String) {
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(app);
+    ceo.register("Aisha", &format!("{tag}-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100765432100003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE950210000000693123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let main = json!({ "name": "Current", "iban": "AE950210000000693123456" });
+    let account =
+        ceo.ok("POST", &format!("{base}/bank/accounts"), Some(main)).await["id"].as_str().unwrap().to_string();
+    (ceo, base, account)
+}
+
+/// Debit less credit of `code` in the trial balance at `as_of` (`basis`: accrual unless given), which must balance.
+async fn balance_of(ceo: &mut Browser, base: &str, code: &str, as_of: &str, basis: &str) -> Decimal {
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}&basis={basis}"), None).await;
+    let rows = tb["rows"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| dec(&r["debit"]) - dec(&r["credit"])).sum::<Decimal>(), Decimal::ZERO, "{tb}");
+    rows.iter().find(|r| r["code"] == code).map_or(Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
+}
+
+/// B006: a bill stays owed until payments recorded on it settle it (by hand, by bank lines in parts, by credit notes
+/// or advances applied), past its due date too; the cash basis recognises each payment's share of every line.
+#[tokio::test]
+async fn bills_stay_open_until_paid() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, account) = bills_company(&app, "bills").await;
+    let exp = format!("{base}/expenses");
+    let bill = |number: &str, date: i64, net: &str, vat: &str, extra: Value| {
+        let mut b = json!({ "date": day(date), "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100222333444003",
+                            "document_number": number, "description": "Stock", "category": "office", "currency": "AED",
+                            "net_amount": net, "vat_amount": vat, "treatment": "standard", "payment_method": "bank_transfer" });
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let bal = async |ceo: &mut Browser, code: &str| balance_of(ceo, &base, code, &day(0), "accrual").await;
+
+    // (1) Unpaid and due ten days ago: still owed, no bank movement, overdue; a payment today clears it.
+    let late = ceo.ok("POST", &exp, Some(bill("GS-1", -40, "10000", "500", json!({ "due_date": day(-10) })))).await;
+    assert_eq!(
+        (late["overdue"].as_bool(), late["open_balance"].as_str(), late["paid_at"].as_str()),
+        (Some(true), Some("10500.00"), None)
+    );
+    assert_eq!((bal(&mut ceo, "2000").await, bal(&mut ceo, "1010").await), (dec(&json!("-10500")), Decimal::ZERO));
+    let rows = ceo.ok("GET", &format!("{base}/payment-batches/bills?account_id={account}"), None).await;
+    let row = rows["bills"].as_array().unwrap().iter().find(|b| b["id"] == id(&late).as_str()).unwrap().clone();
+    assert_eq!((row["state"].as_str(), row["overdue"].as_bool()), (Some("unpaid"), Some(true)));
+    let pay = |date: i64, amount: &str| json!({ "date": day(date), "amount": amount, "reference": "TT-1" });
+    let paid = ceo.ok("POST", &format!("{exp}/{}/payments", id(&late)), Some(pay(0, "10500"))).await;
+    assert_eq!(
+        (paid["open_balance"].as_str(), paid["paid_at"].as_str(), paid["overdue"].as_bool()),
+        (Some("0.00"), Some(day(0).as_str()), Some(false))
+    );
+    assert_eq!((bal(&mut ceo, "2000").await, bal(&mut ceo, "1010").await), (Decimal::ZERO, dec(&json!("-10500"))));
+    let (status, err) = ceo.call("POST", &format!("{exp}/{}/payments", id(&late)), Some(pay(0, "0.01"))).await;
+    assert_eq!(
+        (status, err["fields"]["amount"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("amount_exceeds_due"))
+    );
+
+    // (2) AED 10,000: 4,000 and 5,000 in two periods, then 1,000 of a 1,500 credit note: settled; 500 left to come back.
+    let ten = id(&ceo.ok("POST", &exp, Some(bill("GS-2", -60, "10000", "0", json!({ "due_date": day(-30) })))).await);
+    ceo.ok("POST", &format!("{exp}/{ten}/payments"), Some(pay(-45, "4000"))).await;
+    ceo.ok("POST", &format!("{exp}/{ten}/payments"), Some(pay(-5, "5000"))).await;
+    let credit = bill("GS-C1", -4, "1500", "0", json!({ "credit_note": true, "pay_later": true }));
+    let credit = id(&ceo.ok("POST", &exp, Some(credit)).await);
+    let applied = ceo
+        .ok("POST", &format!("{exp}/{ten}/apply-credit"), Some(json!({ "credit_note_id": credit, "amount": "1000" })))
+        .await;
+    assert_eq!((applied["open_balance"].as_str(), applied["paid_at"].as_str()), (Some("0.00"), Some(day(0).as_str())));
+    let c = ceo.ok("GET", &format!("{exp}/{credit}"), None).await;
+    assert_eq!(c["open_balance"].as_str(), Some("500.00"), "the unapplied rest stays available");
+    // Its payments are amounts in its currency: it keeps it.
+    let mut usd = ceo.ok("GET", &format!("{exp}/{ten}"), None).await;
+    (usd["currency"], usd["exchange_rate"]) = (json!("USD"), json!("3.6725"));
+    let (status, err) = ceo.call("PUT", &format!("{exp}/{ten}"), Some(usd)).await;
+    assert_eq!((status, err["fields"]["currency"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("has_payments")));
+    let (status, _) =
+        ceo.call("POST", &format!("{exp}/{ten}/apply-credit"), Some(json!({ "credit_note_id": credit }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "nothing left to apply it to");
+    // Each payment in its own period; the bill owed in between.
+    let owed = async |ceo: &mut Browser, on: i64| balance_of(ceo, &base, "2000", &day(on), "accrual").await;
+    assert_eq!(owed(&mut ceo, -50).await, dec(&json!("-10000")));
+    assert_eq!(owed(&mut ceo, -10).await, dec(&json!("-16500")), "6,000 left of it, and GS-1 owed then");
+    // Credit applied sits on both documents: removed from either, both owe again; a payment a bank line recorded is
+    // undone there, and a bill with payments is neither reversed nor deleted.
+    let pid =
+        applied["payments"].as_array().unwrap().iter().find(|p| p["method"] == "credit_note").unwrap()["id"].clone();
+    ceo.ok("DELETE", &format!("{exp}/{credit}/payments/{}", pid.as_str().unwrap()), None).await;
+    let (b, c) =
+        (ceo.ok("GET", &format!("{exp}/{ten}"), None).await, ceo.ok("GET", &format!("{exp}/{credit}"), None).await);
+    assert_eq!((b["open_balance"].as_str(), c["open_balance"].as_str()), (Some("1000.00"), Some("1500.00")));
+    let (status, err) = ceo.call("DELETE", &format!("{exp}/{ten}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bill_has_payments")));
+    let (status, err) = ceo.call("POST", &format!("{exp}/{ten}/reverse"), Some(json!({}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("bill_has_payments")));
+    // A purchase paid when bought is no bill to pay.
+    let cash = id(&ceo.ok("POST", &exp, Some(bill("GS-3", -1, "100", "5", json!({ "payment_method": "cash" })))).await);
+    let (status, err) = ceo.call("POST", &format!("{exp}/{cash}/payments"), Some(pay(0, "10"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_a_bill")));
+
+    // (3) An imported bill of AED 1,000: a bank line of 400 leaves 600; a second of 600 settles it; 1,001 is refused.
+    let imported = id(&ceo.ok("POST", &exp, Some(bill("OLD-1", -90, "1000", "0", json!({})))).await);
+    sqlx::query("UPDATE expenses SET imported_cutover = $2::date WHERE id = $1::uuid")
+        .bind(&imported)
+        .bind(day(-80))
+        .execute(&db)
+        .await
+        .unwrap();
+    let statement = format!(
+        "Date,Description,Amount\n{},GULF A,-400.00\n{},GULF B,-600.00\n{},GULF C,-1001.00\n",
+        day(-3),
+        day(-2),
+        day(-1)
+    );
+    ceo.ok("POST", &format!("{base}/bank/accounts/{account}/import"), Some(json!({ "content": statement }))).await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={account}"), None).await;
+    let line = |d: &str| id(lines["items"].as_array().unwrap().iter().find(|l| l["description"] == d).unwrap());
+    let to = |e: &str| json!({ "links": [{ "kind": "expense", "id": e }] });
+    let matching = |l: &str| format!("{base}/bank/transactions/{l}/match");
+    let (status, err) = ceo.call("POST", &matching(&line("GULF C")), Some(to(&imported))).await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("bill_amount_mismatch"))
+    );
+    ceo.ok("POST", &matching(&line("GULF A")), Some(to(&imported))).await;
+    let e = ceo.ok("GET", &format!("{exp}/{imported}"), None).await;
+    assert_eq!((e["open_balance"].as_str(), e["paid_at"].as_str()), (Some("600.00"), None));
+    let sugg = ceo.ok("GET", &format!("{base}/bank/transactions/{}/suggestions", line("GULF B")), None).await;
+    let offered = sugg.as_array().unwrap().iter().find(|c| c["id"] == imported.as_str()).unwrap().clone();
+    assert_eq!(offered["amount"].as_str(), Some("600.00"), "suggested for what is left");
+    ceo.ok("POST", &matching(&line("GULF B")), Some(to(&imported))).await;
+    let e = ceo.ok("GET", &format!("{exp}/{imported}"), None).await;
+    assert_eq!((e["open_balance"].as_str(), e["paid_at"].as_str()), (Some("0.00"), Some(day(-2).as_str())));
+    let recorded = e["payments"][0]["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo.call("DELETE", &format!("{exp}/{imported}/payments/{recorded}"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payment_linked")));
+    ceo.ok("POST", &format!("{base}/bank/transactions/{}/reset", line("GULF A")), None).await;
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{imported}"), None).await["open_balance"].as_str(), Some("400.00"));
+
+    // One transfer for two bills, matched to both without amounts: each takes what is left of it.
+    let g4 = id(&ceo.ok("POST", &exp, Some(bill("GS-4", -6, "300", "0", json!({ "pay_later": true })))).await);
+    let g5 = id(&ceo.ok("POST", &exp, Some(bill("GS-5", -6, "200", "0", json!({ "pay_later": true })))).await);
+    let statement = format!("Date,Description,Amount\n{},GULF TWO BILLS,-500.00\n", day(-1));
+    ceo.ok("POST", &format!("{base}/bank/accounts/{account}/import"), Some(json!({ "content": statement }))).await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={account}"), None).await;
+    let both = id(lines["items"].as_array().unwrap().iter().find(|l| l["description"] == "GULF TWO BILLS").unwrap());
+    let pair = json!({ "links": [{ "kind": "expense", "id": g4 }, { "kind": "expense", "id": g5 }] });
+    ceo.ok("POST", &matching(&both), Some(pair)).await;
+    for g in [&g4, &g5] {
+        assert_eq!(ceo.ok("GET", &format!("{exp}/{g}"), None).await["open_balance"].as_str(), Some("0.00"));
     }
+
+    // (4) An advance of AED 5,000 (held in 1450) applied to a later bill of AED 8,000: 1450 back to 0, 3,000 left.
+    let advance = json!({ "date": day(-20), "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100222333444003",
+                          "description": "Advance for the March order", "category": "supplier_advance", "currency": "AED",
+                          "net_amount": "5000", "vat_amount": "0", "treatment": "out_of_scope", "payment_method": "bank_transfer" });
+    let advance = id(&ceo.ok("POST", &exp, Some(advance)).await);
+    assert_eq!(bal(&mut ceo, "1450").await, dec(&json!("5000")));
+    let order = id(&ceo.ok("POST", &exp, Some(bill("GS-8", -2, "8000", "0", json!({ "pay_later": true })))).await);
+    let left = ceo.ok("POST", &format!("{exp}/{order}/apply-credit"), Some(json!({ "credit_note_id": advance }))).await;
+    assert_eq!(left["open_balance"].as_str(), Some("3000.00"));
+    assert_eq!(bal(&mut ceo, "1450").await, Decimal::ZERO);
+    let a = ceo.ok("GET", &format!("{exp}/{advance}"), None).await;
+    assert_eq!(a["open_balance"].as_str(), Some("0.00"), "the advance is used up");
+    // An advance is not a purchase: no VAT, no cost.
+    let (status, err) =
+        ceo.call("POST", &exp, Some(bill("ADV-X", -1, "100", "5", json!({ "category": "supplier_advance" })))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+}
+
+/// B006 with B001 on the cash basis: a bill with two lines (rent 1,000 + VAT 50 on 6100, insurance 500 exempt on a
+/// custom 6450) paid 1,000 then 550: each payment posts the same share of every line, the last one the rest.
+#[tokio::test]
+async fn cash_basis_recognises_each_payment_line_by_line() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "cashbills").await;
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "basis": "cash" }))).await;
+    let custom = json!({ "code": "6450", "name": "Insurance", "type": "expense" });
+    ceo.ok("POST", &format!("{base}/ledger/accounts"), Some(custom)).await;
+    let bill = json!({ "date": "2027-01-20", "supplier_name": "Tower Properties LLC", "supplier_trn": "100222333444003",
+        "document_number": "TP-1", "description": "Rent and insurance", "currency": "AED", "due_date": "2027-02-28",
+        "lines": [
+            { "description": "Rent", "category": "rent", "net_amount": "1000.00", "vat_amount": "50.00", "treatment": "standard" },
+            { "description": "Insurance", "category": "other", "account": "6450", "net_amount": "500.00", "vat_amount": "0", "treatment": "exempt" }
+        ] });
+    let b = ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let id = b["id"].as_str().unwrap();
+    assert_eq!((b["open_balance"].as_str(), b["lines"].as_array().unwrap().len()), (Some("1550.00"), 2));
+    for (date, amount) in [("2027-02-10", "1000.00"), ("2027-03-10", "550.00")] {
+        let p = json!({ "date": date, "amount": amount });
+        ceo.ok("POST", &format!("{base}/expenses/{id}/payments"), Some(p)).await;
+    }
+    let at = async |ceo: &mut Browser, code: &str, as_of: &str| balance_of(ceo, &base, code, as_of, "cash").await;
+    let feb = (
+        at(&mut ceo, "6100", "2027-02-28").await,
+        at(&mut ceo, "1300", "2027-02-28").await,
+        at(&mut ceo, "6450", "2027-02-28").await,
+    );
+    assert_eq!(feb, (dec(&json!("645.16")), dec(&json!("32.26")), dec(&json!("322.58"))));
+    let mar = (
+        at(&mut ceo, "6100", "2027-03-31").await,
+        at(&mut ceo, "1300", "2027-03-31").await,
+        at(&mut ceo, "6450", "2027-03-31").await,
+    );
+    assert_eq!(mar, (dec(&json!("1000")), dec(&json!("50")), dec(&json!("500"))));
+    // A custom account must be an expense account of the chart.
+    let mut wrong = ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await;
+    wrong["lines"][1]["account"] = json!("6451");
+    let (status, err) = ceo.call("PUT", &format!("{base}/expenses/{id}"), Some(wrong)).await;
+    assert_eq!(
+        (status, err["fields"]["lines.1.account"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
+    );
+}
+
+/// B007: payment terms per customer and per supplier set due dates: an invoice's when issued (else the company's
+/// terms), a bill's to pay later; end of month plus days counts from the month's last day.
+#[tokio::test]
+async fn payment_terms_set_due_dates() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "terms").await;
+    let customer = |name: &str, terms: Value| {
+        json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": "100765432100003",
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+                "payment_terms": terms })
+    };
+    let mut due_of = async |terms: Value| {
+        let c = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Oasis", terms))).await;
+        let doc = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": day(0), "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000",
+                          "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                      "unit_price": "500", "tax_category": "S" }] });
+        let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(doc)).await;
+        let issued = ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+        issued["due_date"].as_str().unwrap().to_string()
+    };
+    let t = today();
+    let month_end = time::Date::from_calendar_date(t.year(), t.month(), t.month().length(t.year())).unwrap();
+    assert_eq!(due_of(json!({ "days": 7 })).await, day(7));
+    assert_eq!(due_of(Value::Null).await, day(30), "the company's 30 days");
+    assert_eq!(due_of(json!({ "days": 30, "end_of_month": true })).await, (month_end + Duration::days(30)).to_string());
+    // A recurring schedule without days of its own takes the customer's terms.
+    let c = ceo.ok("POST", &format!("{base}/customers"), Some(customer("Mirage", json!({ "days": 7 })))).await;
+    let template = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": day(0), "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000",
+                           "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                       "unit_price": "500", "tax_category": "S" }] });
+    let schedule = json!({ "template": template, "frequency": "monthly", "start_date": day(0) });
+    let rid = ceo.ok("POST", &format!("{base}/recurring"), Some(schedule)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let run = ceo.ok("GET", &format!("{base}/recurring/{rid}"), None).await;
+    let draft = run["history"][0]["invoice_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/invoices/{draft}"), None).await["due_date"].as_str(),
+        Some(day(7).as_str())
+    );
+    let (status, err) =
+        ceo.call("POST", &format!("{base}/customers"), Some(customer("X", json!({ "days": 400 })))).await;
+    assert_eq!(
+        (status, err["fields"]["payment_terms.days"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+    );
+    // A supplier on 45 days: a bill to pay later is due 45 days after its date; one without terms on its date.
+    let s = json!({ "name": "Gulf Supplies LLC", "trn": "100222333444003", "payment_terms": { "days": 45 } });
+    ceo.ok("POST", &format!("{base}/suppliers"), Some(s)).await;
+    let bill = |supplier: &str, trn: Option<&str>| {
+        json!({ "date": day(-1), "supplier_name": supplier, "supplier_trn": trn, "description": "Stock", "category": "office",
+                "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard", "pay_later": true })
+    };
+    let b = ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Supplies LLC", Some("100222333444003")))).await;
+    assert_eq!(b["due_date"].as_str(), Some(day(44).as_str()));
+    let b = ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Corner Shop", None))).await;
+    assert_eq!(b["due_date"].as_str(), Some(day(-1).as_str()), "due on receipt");
 }

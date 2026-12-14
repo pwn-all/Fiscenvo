@@ -338,36 +338,39 @@ async fn build(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built>
     let snap: VatSnapshot = filings::vat_snapshot(st, ctx, from, to).await?;
     let mut out = company_table(&profile, profile.trn.as_deref(), from, to);
 
-    // 2. Purchase listing: one line per purchase document, by invoice date.
-    let mut expenses: Vec<_> = snap.expenses.iter().collect();
+    // 2. Purchase listing: one line per purchase document line (RD Appendix 5 `LineNo`), by invoice date: the
+    // supplier's date, whichever return claims it (`received_on`). An advance to a supplier is no purchase.
+    let mut expenses: Vec<_> = snap.expenses.iter().filter(|e| e.data.category != "supplier_advance").collect();
     expenses.sort_by(|a, b| (&a.data.date, &a.data.document_number).cmp(&(&b.data.date, &b.data.document_number)));
     let (mut p_net, mut p_vat, mut p_recoverable) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+    let mut p_count = 0;
     out += "PurcDataStart\r\n";
     for e in &expenses {
-        let d = &e.data;
-        let t = d.totals();
-        let foreign = d.currency != "AED";
-        let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        (p_net, p_vat, p_recoverable) = (p_net + t.net_aed, p_vat + t.vat_aed, p_recoverable + t.recoverable_vat_aed);
-        out += &row(vec![
-            text(&d.supplier_name, 100),
-            text(d.supplier_trn.as_deref().unwrap_or(""), 15),
-            v::parse_date(&d.date).map(date).unwrap_or_else(|| "31-12-9999".into()),
-            text(d.document_number.as_deref().unwrap_or(""), 50),
-            text(d.permit_no.as_deref().unwrap_or(""), 20),
-            "1".into(),
-            text(&d.description, 250),
-            money(t.net_aed),
-            money(t.vat_aed),
-            purchase_code(d).into(),
-            if foreign { text(&d.currency, 3) } else { "XXX".into() },
-            money(if foreign { sign * d.net_amount } else { Decimal::ZERO }),
-            money(if foreign { sign * d.vat_amount } else { Decimal::ZERO }),
-        ]);
+        for (n, d) in e.data.parts().iter().enumerate() {
+            let t = d.totals();
+            let foreign = d.currency != "AED";
+            let sign = if d.credit_note { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
+            (p_net, p_vat) = (p_net + t.net_aed, p_vat + t.vat_aed);
+            (p_recoverable, p_count) = (p_recoverable + t.recoverable_vat_aed, p_count + 1);
+            out += &row(vec![
+                text(&d.supplier_name, 100),
+                text(d.supplier_trn.as_deref().unwrap_or(""), 15),
+                v::parse_date(&d.date).map(date).unwrap_or_else(|| "31-12-9999".into()),
+                text(d.document_number.as_deref().unwrap_or(""), 50),
+                text(d.permit_no.as_deref().unwrap_or(""), 20),
+                (n + 1).to_string(),
+                text(&d.description, 250),
+                money(t.net_aed),
+                money(t.vat_aed),
+                purchase_code(d).into(),
+                if foreign { text(&d.currency, 3) } else { "XXX".into() },
+                money(if foreign { sign * d.net_amount } else { Decimal::ZERO }),
+                money(if foreign { sign * d.vat_amount } else { Decimal::ZERO }),
+            ]);
+        }
     }
     // Corrections of earlier returns reported in these returns: input tax (`IA`, boxes 9 and 10) and the output tax of
     // the reverse charge (`OA`, boxes 3 and 6), dated on the last day of the return reporting them.
-    let mut p_count = expenses.len();
     for (i, (reported, c)) in
         snap.corrections.iter().enumerate().filter(|(_, (_, c))| ["3", "6", "9", "10"].contains(&c.box_id.as_str()))
     {

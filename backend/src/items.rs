@@ -1339,7 +1339,7 @@ fn billed_receipts(
             continue;
         }
         for (basis, date) in clearing_dates(e, a.date) {
-            let account = ledger::expense_account(&e.data.category);
+            let account = e.data.cost_account();
             out.push((
                 Some(basis),
                 Posting {
@@ -1348,7 +1348,7 @@ fn billed_receipts(
                     source_id: Some(a.source_id),
                     reference: e.data.document_number.clone().unwrap_or_default(),
                     memo: format!("Stock received, billed: {}", item.data.name),
-                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(account, amount)],
+                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(&account, amount)],
                 },
             ));
         }

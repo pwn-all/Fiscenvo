@@ -90,7 +90,7 @@ Arabic (Latin and Arabic glyphs, SIL OFL 1.1), embedded in the binary from `back
 ```ts
 RecurringIn = { name?: string; template: InvoiceInput; frequency: "weekly"|"monthly"|"quarterly"|"yearly";
   interval: number /* 1–52 */; start_date: string; end_date?: string; max_runs?: number;
-  due_days?: number /* default: payment terms */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
+  due_days?: number /* default: the customer's payment terms, else the company's (SUPPLIERS.md "Payment terms") */; auto_issue: boolean; auto_send: boolean /* needs auto_issue */;
   send_to: string[]; message?: string }
 ```
 

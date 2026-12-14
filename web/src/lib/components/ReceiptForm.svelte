@@ -7,7 +7,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length, optTrn } from '#lib/validators.ts';
-	import { CURRENCIES, EXPENSE_CATEGORIES } from '#lib/types.ts';
+	import { CURRENCIES, EXPENSE_CATEGORIES, type EmployeeBenefit } from '#lib/types.ts';
+	import BenefitFields from './BenefitFields.svelte';
 	import type { ProjectList } from '#lib/projects.ts';
 	import { fromScan, VAT_DOCUMENTS, type Claim, type ClaimReceipt, type ReceiptInput } from '#lib/claims.ts';
 	import { readReceipt, ReceiptError } from '#lib/receipts/reader.ts';
@@ -54,6 +55,8 @@
 		notes: receipt?.notes ?? ''
 	});
 	let x = $state(initial());
+	// svelte-ignore state_referenced_locally
+	let benefit = $state<EmployeeBenefit>({ exception: 'none', ...(receipt?.employee_benefit ?? {}) });
 	let filled = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -159,6 +162,7 @@
 			vat_document: x.vat_document as ReceiptInput['vat_document'],
 			project_id: x.project_id || null,
 			notes: opt(x.notes),
+			employee_benefit: x.category === 'employee_benefits' ? benefit : null,
 			...(pending ? { file: pending.dataUrl } : {})
 		};
 		busy = true;
@@ -175,7 +179,8 @@
 	}
 
 	const docs = $derived(VAT_DOCUMENTS.map((d) => ({ value: d, label: t(`ecl.doc.${d}`), hint: t(`ecl.doc.${d}_hint`) })));
-	const categories = $derived(EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) })));
+	// An advance to a supplier is no expense an employee paid.
+	const categories = $derived(EXPENSE_CATEGORIES.filter((c) => c !== 'supplier_advance').map((c) => ({ value: c, label: tc('cat', c) })));
 	const currencies = CURRENCIES.map((c) => ({ value: c, label: c }));
 	const hl = (k: string) => filled.includes(k);
 	// Only a full tax invoice in another currency states an AED tax at its own rate (Art. 59(1)(k)).
@@ -226,6 +231,7 @@
 				/>
 			{/if}
 			<div class="span2" class:ai={hl('notes')}><Field id="rc-notes" label={t('ecl.r.notes')} bind:value={x.notes} optional error={errors.notes} /></div>
+			{#if x.category === 'employee_benefits'}<div class="span2"><BenefitFields id="rc-benefit" bind:value={benefit} disabled={readOnly} /></div>{/if}
 		</div>
 		<details class="more" bind:open={moreOpen}>
 			<summary>{t('ecl.r.trn')}, {t('ecl.r.number').toLowerCase()}, {t('ecl.r.currency').toLowerCase()}</summary>

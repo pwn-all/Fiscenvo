@@ -747,13 +747,38 @@ To record a purchase:
 
    For imported goods, enter the **Customs declaration number** (the import permit); it goes in the
    FAF.
-5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment and vehicle costs default to 0,
-   because their input tax is blocked.
+5. Set **Recoverable VAT (%)**. It is 100 by default. Entertainment, vehicle and **employee benefit** costs
+   default to 0, because their input tax is blocked. For an employee benefit, choose the **exception** that
+   allows recovery, if one applies (required by labour law; a contract or documented policy in a case of FTA
+   Decision 17/2026, with its condition; health insurance for the employee, one spouse and three children; a
+   deemed supply). Without one the recoverable share stays 0.
 6. If your company also makes exempt supplies (6.8), choose what the purchase is **used for**.
 7. Attach the receipt (JPEG, PNG, WebP or PDF, up to 5 MB) and save.
 
 Standard-rated VAT can only be recovered with a valid tax invoice: enter the supplier's TRN. The VAT
 return warns you when the TRN is missing.
+
+**Several lines.** When one supplier invoice mixes VAT treatments or kinds of cost (a standard-rated item and an
+exempt one, imported services and zero-rated samples), choose **Split into lines** and give each line its
+description, category, VAT treatment, amounts and recoverable share, and, when your chart has your own expense
+accounts, the account. Each line goes to its own VAT return box, its own FTA Audit File line and its own account;
+the document is recorded once. **Back to one line** adds the lines up again.
+
+**Received later.** If the tax invoice reached you after its date, enter **Tax invoice received on**: its VAT is
+recovered in the return of the day it arrived, even when its own date's return is already filed. To claim it in
+the following return instead, tick **Claim the VAT in a later return** and choose the day. A claim later than that
+is flagged in the VAT return: correct it by voluntary disclosure.
+
+**Bills to pay later.** Tick **Pay later (a bill)**: the purchase is owed to the supplier until you record its
+payment, and shows as **overdue** after its due date (empty: the supplier's payment terms, else its date). Open
+the purchase to see **Payments**: what is still to pay, each payment, **Record a payment** (a cheque or cash: the
+date, amount and how) and **Apply a credit note or advance** of the same supplier. Bank reconciliation and payment
+batches record payments themselves, also in parts. A payment recorded by a bank line or a payment batch is undone
+there.
+
+**Advances to suppliers.** Money paid to a supplier before its bill is recorded with the category **Advance to
+a supplier**: it is held as an asset (no VAT, no cost) and applied to the supplier's bill when it comes, from the
+bill's **Payments**.
 
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
@@ -774,9 +799,10 @@ open it again to see their change, and make yours. Customers and items work the 
 
 Record a supplier's credit note as an expense and choose **Document → Credit note**. Enter the amounts
 as printed. Fiscenvo counts them as negative, so they reduce your costs and your input VAT. They reduce the
-input VAT of the period in which you received the credit note (VAT Decree-Law Art. 63(2)): enter its date,
-or the day it arrived if that period is already filed. A received e-credit note dated in a filed period is
-recorded on the day it arrived.
+input VAT of the period in which you received the credit note (VAT Decree-Law Art. 63(2)): enter its date and,
+when it arrived later, **received on**. A received e-credit note dated in a filed period is recorded on the day
+it arrived. A credit note the supplier will settle later (tick **Pay later**) can be applied to one of its bills
+from that bill's **Payments**, or set off in a payment batch.
 
 A supplier's debit note (an extra invoice that raises an earlier one) is recorded the same way with
 **Document → Debit note**: enter only the increase. It counts like any purchase.
@@ -834,10 +860,10 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
 1. Open **Purchases → Supplier payments** and choose **New payment batch**.
 2. Pick the bank account to pay from (it needs its IBAN), the payment date and "bills due by".
 3. Tick the bills to pay (a bill can be paid by file when its supplier has an IBAN on file) and create the
-   batch. Open credit notes of those suppliers (entered with **Paid later**, or self-billed credit notes of
-   purchases still to be paid) are set against their bills, oldest first, up to what they owe: the batch lists
-   them as negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer:
-   they are settled against each other when you mark the batch sent.
+   batch. Open credit notes of those suppliers (entered with **Pay later**) are set against their bills, oldest
+   first, up to what they owe (a larger one in part, the rest stays to come back): the batch lists them as
+   negative lines and pays the rest. A supplier whose credit notes cover its bills gets no transfer: they are
+   applied to each other when you mark the batch sent (no money moves; cancelling the batch takes that back).
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
    approves it first.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules), upload it in your
@@ -847,7 +873,11 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
    line: each bill becomes paid, and each credit note settled, on that date from that account.
 
 A batch the bank has not paid can be cancelled. If a bill or the supplier's bank details change after the batch
-was made, the file is refused: cancel the batch and make a new one. Details:
+was made, the file is refused: cancel the batch and make a new one.
+
+**Payment terms.** On a supplier's page (and in a customer's details) set **Payment terms**: days to pay, counted
+from the document's date or from the end of its month. A bill to pay later is then due on the supplier's terms, an
+invoice on the customer's (else the company's). Details:
 [SUPPLIERS.md](../SUPPLIERS.md#paying-suppliers).
 
 ### 5.9 Credit cards

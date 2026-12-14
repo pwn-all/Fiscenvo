@@ -218,6 +218,8 @@ Total AED 88.00`,
 	assert.deepEqual([r.net_amount, r.vat_amount, r.total_amount], ['83.81', '4.19', '88.00']);
 	assert.equal(r.category, 'entertainment');
 	assert.equal(toSuggestion(r).suggestion.recoverable_percent, '0');
+	// A staff benefit read on the device is blocked by default too (Executive Regulation Art. 53(1)(c)).
+	assert.equal(toSuggestion({ category: 'employee_benefits' }).suggestion.recoverable_percent, '0');
 });
 
 test('receipt: foreign SaaS invoice becomes a reverse-charge suggestion', () => {

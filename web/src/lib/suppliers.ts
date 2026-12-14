@@ -13,6 +13,8 @@ export type Supplier = {
 	bic: string | null;
 	portal?: boolean;
 	custom_fields?: Record<string, unknown>;
+	/** When its bills are due; absent: on their date. */
+	payment_terms?: import('./types.ts').PaymentTerms | null;
 };
 
 /** A name as the server compares it (`validate::fold`): NFKC, without invisible characters, spaces collapsed, lower-cased. */
@@ -44,6 +46,8 @@ export type Bill = {
 	amount: string;
 	state: BillState;
 	paid_at: string | null;
+	/** Unpaid past its due date. */
+	overdue?: boolean;
 	batch: { id: string; number: string; status: BatchStatus } | null;
 	/** In the bills-to-pay list only. */
 	supplier_id?: string | null;

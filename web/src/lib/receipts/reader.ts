@@ -98,7 +98,7 @@ const NANO_SCHEMA = {
 		total_amount: { type: 'string' },
 		category: {
 			type: 'string',
-			enum: ['cost_of_sales', 'rent', 'utilities', 'salaries', 'travel', 'entertainment', 'vehicles', 'professional_fees', 'software', 'marketing', 'office', 'bank_charges', 'other']
+			enum: ['cost_of_sales', 'rent', 'utilities', 'salaries', 'travel', 'entertainment', 'vehicles', 'professional_fees', 'software', 'marketing', 'office', 'bank_charges', 'other', 'employee_benefits']
 		}
 	}
 } as const;

@@ -925,3 +925,332 @@ async fn selling_a_fixed_asset_on_an_invoice() {
         assert_eq!(balance(&mut b, &base, account, &back).await, dec(want), "{account} after the credit note");
     }
 }
+
+/// The FAF purchase rows of `[from, to]`: (InvoiceNo, LineNo, PurchaseValueAED, VATValueAED, TaxCode).
+async fn faf_purchases(
+    b: &mut Browser,
+    base: &str,
+    from: &str,
+    to: &str,
+) -> Vec<(String, String, String, String, String)> {
+    let faf = b.ok("GET", &format!("{base}/faf?from={from}&to={to}"), None).await;
+    let content = faf["content"].as_str().unwrap();
+    let start = content.find("PurcDataStart").unwrap();
+    let rows = &content[start..content.find("PurcDataEnd").unwrap()];
+    rows.split("\r\n")
+        .skip(1)
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let cells: Vec<String> = r.split(',').map(|c| c.trim_matches('"').to_string()).collect();
+            (cells[3].clone(), cells[5].clone(), cells[7].clone(), cells[8].clone(), cells[9].clone())
+        })
+        .collect()
+}
+
+/// B001: one supplier document with lines of different VAT treatments and accounts: each line in its own box, its own
+/// FAF purchase line (LineNo 1..n, the same InvoiceNo) and its own ledger account; the payable is the document's total.
+#[tokio::test]
+async fn bills_with_lines_report_each_line() {
+    let Some((mut b, base)) = setup().await else { return };
+    let custom = json!({ "code": "6450", "name": "Insurance", "type": "expense" });
+    b.ok("POST", &format!("{base}/ledger/accounts"), Some(custom)).await;
+    let line = |description: &str, net: &str, vat: &str, treatment: &str, extra: Value| {
+        let mut l = json!({ "description": description, "category": "office", "net_amount": net, "vat_amount": vat,
+                            "treatment": treatment });
+        for (k, v) in extra.as_object().unwrap() {
+            l[k] = v.clone();
+        }
+        l
+    };
+    // A UAE supplier: rent standard rated (6100), insurance exempt on a custom account.
+    let lines = json!([
+        line("Rent", "1000", "50", "standard", json!({ "category": "rent" })),
+        line("Insurance", "500", "0", "exempt", json!({ "account": "6450" }))
+    ]);
+    let e = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(purchase("2026-04-10", "0", "0", "taxable", json!({ "document_number": "GS-100", "lines": lines }))),
+        )
+        .await;
+    assert_eq!([&e["net_amount"], &e["vat_amount"], &e["totals"]["total_aed"]].map(n), ["1500", "50", "1550"]);
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "9"), ("1000".into(), "50".into(), "0".into()), "the exempt line is in no input box");
+    let rows = faf_purchases(&mut b, &base, "2026-04-01", "2026-06-30").await;
+    assert_eq!(
+        rows,
+        [
+            ("GS-100".into(), "1".into(), "1000.00".into(), "50.00".into(), "SR".into()),
+            ("GS-100".into(), "2".into(), "500.00".into(), "0.00".into(), "EX".into())
+        ]
+    );
+    let check = b.ok("GET", &format!("{base}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(check["purchases"]["ok"], true, "the FAF purchases equal boxes 9 and 10: {check}");
+    let (rent, insurance) =
+        (balance(&mut b, &base, "6100", "2026-04-30").await, balance(&mut b, &base, "6450", "2026-04-30").await);
+    assert_eq!((rent, insurance), (dec("1000"), dec("500")));
+    assert_eq!(balance(&mut b, &base, "1010", "2026-04-30").await, dec("-1550"), "paid the document's total");
+    // The duplicate rule stays per document.
+    let (status, err) = b
+        .call(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(purchase("2026-04-11", "10", "0.5", "taxable", json!({ "document_number": "GS-100" }))),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")));
+    // A purchase file is checked like the form: a line's account must be an expense account of the chart.
+    let row = purchase(
+        "2026-04-12",
+        "0",
+        "0",
+        "taxable",
+        json!({ "document_number": "GS-101", "lines": [
+        line("Rent", "100", "5", "standard", json!({ "account": "1010" })),
+        line("Insurance", "50", "0", "exempt", json!({ "account": "6450" }))
+    ] }),
+    );
+    let r = b.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "dry_run": true, "rows": [row] }))).await;
+    assert_eq!(r["errors"][0]["fields"]["lines.0.account"], "invalid", "{r}");
+
+    // One document, four lines as a PINT AE invoice gives them: S 1,000/50, Z 500, E 200, a domestic reverse charge
+    // of 2,000: box 9 1,000/50, boxes 3 and 10 2,000/100, four FAF lines.
+    let lines = json!([
+        line("Cables", "1000", "50", "standard", json!({})),
+        line("Export packing", "500", "0", "zero", json!({})),
+        line("Bank fee", "200", "0", "exempt", json!({})),
+        line("Gold", "2000", "100", "reverse_charge", json!({}))
+    ]);
+    b.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(purchase("2026-07-10", "0", "0", "taxable", json!({ "document_number": "PA-7", "lines": lines }))),
+    )
+    .await;
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&q3, "9"), ("1000".into(), "50".into(), "0".into()));
+    assert_eq!((vat_box(&q3, "3").0, vat_box(&q3, "3").1), ("2000".into(), "100".into()));
+    assert_eq!((vat_box(&q3, "10").0, vat_box(&q3, "10").1), ("2000".into(), "100".into()));
+    let rows = faf_purchases(&mut b, &base, "2026-07-01", "2026-09-30").await;
+    assert_eq!(
+        rows.iter().map(|r| (r.1.as_str(), r.4.as_str())).collect::<Vec<_>>(),
+        [("1", "SR"), ("2", "ZR"), ("3", "EX"), ("4", "RC")]
+    );
+    // A foreign supplier: reverse charge on the services line only, the zero-rated line carries no VAT.
+    let lines = json!([
+        line("Consulting", "1000", "50", "reverse_charge", json!({})),
+        line("Shipped samples", "1000", "0", "zero", json!({}))
+    ]);
+    let abroad = json!({ "document_number": "DE-1", "supplier_name": "Berlin Consulting GmbH", "supplier_trn": null,
+                         "supplier_country": "DE", "lines": lines });
+    b.ok("POST", &format!("{base}/expenses"), Some(purchase("2026-10-10", "0", "0", "taxable", abroad))).await;
+    let q4 = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(
+        (vat_box(&q4, "3").0, vat_box(&q4, "3").1, vat_box(&q4, "10").1),
+        ("1000".into(), "50".into(), "50".into())
+    );
+    // Paid: 1,550, then 3,750 (the reverse-charge VAT is owed to the FTA, not paid), then 2,000.
+    assert_eq!(balance(&mut b, &base, "1010", "2026-10-31").await, dec("-7300"), "the supplier of DE-1 is paid 2,000");
+}
+
+/// B039: input tax is recovered in the period the tax invoice is received (or the next, by choice; later is flagged
+/// for a voluntary disclosure), and a supplier credit note reduces it when received, whether the earlier period is
+/// open or filed. The FAF keeps the supplier's date.
+#[tokio::test]
+async fn input_tax_follows_the_tax_invoice() {
+    let Some((mut b, base)) = setup().await else { return };
+    let monthly = json!({ "vat_period_months": 1, "vat_first_period_start": "2027-01-01", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(monthly)).await;
+    let vat = async |b: &mut Browser, month: &str| b.ok("GET", &format!("{base}/filings/vat/{month}"), None).await;
+    let late_check = |f: &Value| {
+        f["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == "input_tax_recovered_late")
+            .map(|c| c["refs"].clone())
+    };
+    // Dated 20 January, received 5 March: in March, never in January.
+    let received = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-20",
+            "1000",
+            "50",
+            "taxable",
+            json!({ "document_number": "R-1", "received_on": "2027-03-05" }),
+        ),
+    )
+    .await;
+    assert_eq!(vat_box(&vat(&mut b, "2027-01-01").await, "9").1, "0");
+    assert_eq!(vat_box(&vat(&mut b, "2027-03-01").await, "9").1, "50");
+    let rows = faf_purchases(&mut b, &base, "2027-03-01", "2027-03-31").await;
+    assert_eq!(rows.len(), 1);
+    let faf = b.ok("GET", &format!("{base}/faf?from=2027-03-01&to=2027-03-31"), None).await;
+    assert!(faf["content"].as_str().unwrap().contains("20-01-2027"), "the FAF keeps the supplier's date");
+    // April by choice (the period after), no check; May needs a voluntary disclosure instead: flagged.
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-21",
+            "100",
+            "5",
+            "taxable",
+            json!({ "document_number": "R-2", "received_on": "2027-03-05", "vat_date": "2027-04-10" }),
+        ),
+    )
+    .await;
+    let april = vat(&mut b, "2027-04-01").await;
+    assert_eq!((vat_box(&april, "9").1, late_check(&april)), ("5".into(), None));
+    let may = post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-22",
+            "200",
+            "10",
+            "taxable",
+            json!({ "document_number": "R-3", "received_on": "2027-03-05", "vat_date": "2027-05-10" }),
+        ),
+    )
+    .await;
+    assert_eq!(late_check(&vat(&mut b, "2027-05-01").await), Some(json!([may])));
+    let _ = received;
+    // January filed: a tax invoice dated then but received in February is recorded in February; dated and received
+    // then, it is refused.
+    file_vat(&base, "2027-01-01", "2027-01-31").await;
+    post(
+        &mut b,
+        &base,
+        purchase(
+            "2027-01-25",
+            "300",
+            "15",
+            "taxable",
+            json!({ "document_number": "R-4", "received_on": "2027-02-03" }),
+        ),
+    )
+    .await;
+    assert_eq!(vat_box(&vat(&mut b, "2027-02-01").await, "9").1, "15");
+    let refused = b
+        .call(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(purchase("2027-01-25", "300", "15", "taxable", json!({ "document_number": "R-5" }))),
+        )
+        .await;
+    assert_eq!((refused.0, refused.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    // A credit note dated 31 March, received 2 April, reduces April's input tax, March open or filed.
+    let credit = |n: &str| {
+        purchase(
+            "2027-03-31",
+            "100",
+            "5",
+            "taxable",
+            json!({ "document_number": n, "credit_note": true, "received_on": "2027-04-02" }),
+        )
+    };
+    post(&mut b, &base, credit("CN-1")).await;
+    assert_eq!(vat_box(&vat(&mut b, "2027-03-01").await, "9").1, "50", "March as it was");
+    file_vat(&base, "2027-03-01", "2027-03-31").await;
+    post(&mut b, &base, credit("CN-2")).await;
+    assert_eq!(vat_box(&vat(&mut b, "2027-04-01").await, "9").1, "-5", "5 claimed less two credits of 5");
+}
+
+/// B003: goods and services employees use for their own benefit recover no input tax unless an exception of Executive
+/// Regulation Art. 53(1)(c) holds (Cabinet Decision 149/2026 from 1 October 2026, FTA Decision 17/2026).
+#[tokio::test]
+async fn employee_benefits_recover_only_under_an_exception() {
+    let Some((mut b, base)) = setup().await else { return };
+    let benefit = |date: &str, number: &str, exception: Value, extra: Value| {
+        let mut e = purchase(
+            date,
+            "10000",
+            "500",
+            "taxable",
+            json!({ "document_number": number, "category": "employee_benefits",
+                                                                         "description": "Staff accommodation", "employee_benefit": exception }),
+        );
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    };
+    let checks = |f: &Value| -> Vec<String> {
+        f["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == "employee_benefit_input_claimed")
+            .map_or(Vec::new(), |c| {
+                c["refs"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect()
+            })
+    };
+    // No exception: recoverable 0 by default, box 9 leaves its VAT out.
+    let none =
+        b.ok("POST", &format!("{base}/expenses"), Some(benefit("2026-10-01", "A-1", Value::Null, json!({})))).await;
+    assert_eq!((n(&none["recoverable_percent"]), n(&none["totals"]["recoverable_vat_aed"])), ("0".into(), "0".into()));
+    // A documented policy in an FTA Decision 17/2026 case with its condition (no cash alternative): recoverable.
+    let policy = json!({ "exception": "contract_or_policy", "policy_case": "work_accommodation", "no_cash_alternative": true, "policy_file": "HR-POL-7" });
+    let ok = b.ok("POST", &format!("{base}/expenses"), Some(benefit("2026-10-01", "A-2", policy, json!({})))).await;
+    assert_eq!(n(&ok["totals"]["recoverable_vat_aed"]), "500");
+    // Without the condition after the decision, nothing; the day before, the old rule takes any policy.
+    let bare = json!({ "exception": "contract_or_policy", "policy_file": "HR-POL-7" });
+    let after =
+        b.ok("POST", &format!("{base}/expenses"), Some(benefit("2026-10-01", "A-3", bare.clone(), json!({})))).await;
+    assert_eq!(n(&after["totals"]["recoverable_vat_aed"]), "0");
+    let before = b.ok("POST", &format!("{base}/expenses"), Some(benefit("2026-09-30", "A-4", bare, json!({})))).await;
+    assert_eq!(n(&before["totals"]["recoverable_vat_aed"]), "500");
+    assert!(
+        checks(&b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await).is_empty(),
+        "no check under the old rule"
+    );
+    // Health insurance: the employee, one spouse and three children; a fourth child is flagged. A new hire housed for
+    // 45 days is flagged too (30 at most).
+    let family = |children: u8| json!({ "exception": "health_insurance", "spouses": 1, "children": children });
+    let three = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(benefit("2026-10-05", "H-3", family(3), json!({ "description": "Medical cover" }))),
+        )
+        .await;
+    let four = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(benefit("2026-10-05", "H-4", family(4), json!({ "description": "Medical cover" }))),
+        )
+        .await;
+    let hire = json!({ "exception": "contract_or_policy", "policy_case": "new_hire_accommodation" });
+    let long = b
+        .ok(
+            "POST",
+            &format!("{base}/expenses"),
+            Some(benefit(
+                "2026-10-06",
+                "N-1",
+                hire,
+                json!({ "service_start": "2026-10-06", "service_end": "2026-11-19" }),
+            )),
+        )
+        .await;
+    let q4 = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    let flagged = checks(&q4);
+    assert!(
+        flagged.contains(&four["id"].as_str().unwrap().to_string())
+            && flagged.contains(&long["id"].as_str().unwrap().to_string()),
+        "{flagged:?}"
+    );
+    assert!(
+        !flagged.contains(&three["id"].as_str().unwrap().to_string())
+            && !flagged.contains(&ok["id"].as_str().unwrap().to_string())
+    );
+    // Box 9 of Q4: the policy's 500, the family's 2 × 500, the new hire's 500; the blocked ones none.
+    assert_eq!(vat_box(&q4, "9").1, "2000");
+    // 6320 Staff benefits: six purchases of 10,000 (the two blocked ones with their 500), the new hire's 26 of 45 days.
+    assert_eq!(balance(&mut b, &base, "6320", "2026-10-31").await, dec("66777.78"), "blocked VAT is a cost");
+}

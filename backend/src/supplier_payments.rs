@@ -156,32 +156,22 @@ pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
 // Bills
 // ---------------------------------------------------------------------------
 
-/// What a bill owes the supplier in its currency: self-assessed VAT goes to the FTA, not to the supplier. An
-/// open bill brought over from another app owes its net and VAT, as the bank match pays it (`bank.rs`).
+/// What a bill still owes the supplier in its currency: what its payments and applied credit left (a supplier credit
+/// note: what is still to come back). A purchase paid when bought, its total less self-assessed VAT (owed to the FTA).
 pub fn payable(e: &StoredExpense) -> Decimal {
-    let d = &e.data;
-    round2(if e.imported.is_some() { d.net_amount + d.vat_amount } else { crate::bank::to_supplier(d) })
+    round2(if e.is_bill() { e.open_balance() } else { crate::bank::to_supplier(&e.data) })
 }
 
 /// When a bill is still owed by the books: `Some(due date)` (none for a bill brought over without one).
-pub fn owed(e: &StoredExpense, today: Date) -> Option<Option<String>> {
-    if e.data.credit_note { None } else { open(e, today) }
+pub fn owed(e: &StoredExpense) -> Option<Option<String>> {
+    if e.data.credit_note { None } else { open(e) }
 }
 
 /// When a purchase is still open in the books, a bill still owed or a supplier credit note whose money is still
-/// to come back: approved, to be paid by bank on a date not passed (`Some(date)`), or brought over unpaid.
-fn open(e: &StoredExpense, today: Date) -> Option<Option<String>> {
-    let d = &e.data;
-    if !e.booked()
-        || matches!(d.payment_method.as_deref(), Some("cash" | "employee" | "marketplace" | "card" | "credit_card"))
-    {
-        return None;
-    }
-    if e.imported.is_some() {
-        return d.paid_at.is_none().then_some(None);
-    }
-    let (date, paid) = (v::parse_date(&d.date)?, v::parse_date(d.paid_at.as_deref()?)?);
-    (paid > date && paid >= today).then(|| Some(paid.to_string()))
+/// to come back: approved, a bill (`StoredExpense::is_bill`) with something left, `Some(due date)`. It stays open
+/// past its due date until a payment is recorded.
+fn open(e: &StoredExpense) -> Option<Option<String>> {
+    (e.booked() && e.is_bill() && e.open_balance() > Decimal::ZERO).then(|| e.data.due_date.clone())
 }
 
 #[derive(Clone, Debug)]
@@ -210,23 +200,23 @@ impl BillRow {
         json!({
             "id": self.e.id, "supplier_name": d.supplier_name, "supplier_trn": d.supplier_trn,
             "number": d.document_number, "date": d.date, "due_date": self.due, "currency": d.currency,
-            "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| d.paid_date().map(|p| p.to_string())).flatten(),
+            "amount": self.amount, "state": self.state, "paid_at": (self.state == "paid").then(|| self.e.settled_on().map(|p| p.to_string())).flatten(),
+            "overdue": self.state == "unpaid" && self.due.as_deref().and_then(v::parse_date).is_some_and(|d| d < invoices::today()),
             "batch": self.batch.as_ref().map(|b| json!({ "id": b.id, "number": b.number, "status": b.status })),
         })
     }
 }
 
-/// Approved purchases (not supplier credit notes) with their payment state, newest first.
+/// Approved purchases (not supplier credit notes, nor advances: money held, no bill) with their payment state,
+/// newest first.
 pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
-    let today = invoices::today();
-    let linked = crate::bank::linked_expenses(st, ctx).await?;
     let items = live_items(st, ctx).await?;
     Ok(expenses::load_range(st, ctx, None, None)
         .await?
         .into_iter()
-        .filter(|e| !e.data.credit_note)
+        .filter(|e| !e.data.credit_note && e.data.category != "supplier_advance")
         .map(|e| {
-            let due = owed(&e, today);
+            let due = owed(&e);
             let batch = items.get(&e.id).map(|i| BatchRef {
                 id: i.batch_id,
                 number: i.number.clone(),
@@ -240,7 +230,6 @@ pub async fn bills(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<BillRow>> {
                 Some("paid") => "paid",
                 Some("sent") => "in_progress",
                 Some(_) => "scheduled",
-                None if linked.contains(&e.id) => "paid",
                 None if due.is_some() => "unpaid",
                 None => "paid",
             };
@@ -262,14 +251,11 @@ async fn open_credits(
     ctx: &CompanyCtx,
     profiles: &[suppliers::Profile],
 ) -> AppResult<Vec<(StoredExpense, Uuid)>> {
-    let today = invoices::today();
-    let (linked, items) = (crate::bank::linked_expenses(st, ctx).await?, live_items(st, ctx).await?);
+    let items = live_items(st, ctx).await?;
     let mut out: Vec<(StoredExpense, Uuid)> = expenses::load_range(st, ctx, None, None)
         .await?
         .into_iter()
-        .filter(|e| {
-            e.data.credit_note && open(e, today).is_some() && !linked.contains(&e.id) && !items.contains_key(&e.id)
-        })
+        .filter(|e| e.data.credit_note && open(e).is_some() && !items.contains_key(&e.id))
         .filter_map(|e| {
             let d = &e.data;
             let p = d
@@ -309,7 +295,8 @@ pub struct Item {
     pub amount: Decimal,
     /// The transfer that pays it: one per supplier account, `{batch number}-{n}`.
     pub end_to_end: String,
-    /// Its payment before a transfer its credit notes cover was settled when the batch was sent (`set_off`).
+    /// A batch sent before bills had payments: its payment before a transfer its credit notes cover was settled
+    /// then, restored by a cancel. Now `set_off` applies the credit notes and a cancel takes that back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<expenses::Paid>,
 }
@@ -336,9 +323,13 @@ impl Item {
     /// link) would pay the wrong one.
     pub fn pays(&self, e: &StoredExpense, currency: &str) -> bool {
         let d = &e.data;
-        // A credit note set against the bills is a negative item.
-        let amount = if d.credit_note { -payable(e) } else { payable(e) };
-        e.booked() && d.currency == currency && amount == self.amount && self.same_supplier(d)
+        // A credit note set against the bills is a negative item, of what was left of it or a part.
+        let fits = if d.credit_note {
+            self.amount < Decimal::ZERO && -self.amount <= payable(e)
+        } else {
+            self.amount == payable(e)
+        };
+        e.booked() && d.currency == currency && fits && self.same_supplier(d)
     }
 
     /// The bill is linked to this item's profile; one from before links (none yet) is still the supplier the batch
@@ -399,24 +390,91 @@ fn covered(items: &[Item]) -> HashSet<String> {
     transfers(items).iter().filter(|t| t.amount.is_zero()).map(|t| t.first().end_to_end.clone()).collect()
 }
 
-/// Settles the bills and credit notes of covered transfers on the day the batch is sent (or paid without being
-/// marked sent), from its account: no bank line ever pays them. Their planned payment is kept for a cancel.
-async fn set_off(st: &AppState, ctx: &CompanyCtx, b: &mut Batch) -> AppResult<()> {
+/// Sets the credit notes of covered transfers (nothing to pay) against their bills on the day the batch is sent (or
+/// paid without being marked sent), inside the transaction that writes the batch: credit applied on both documents,
+/// recorded by the batch, so no money moves and no bank line ever pays them. A cancel takes it back.
+async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
     let covered = covered(&b.data.items);
-    if covered.is_empty() {
+    let mine = |i: &&Item| covered.contains(&i.end_to_end) && i.planned.is_none();
+    let ids: Vec<Uuid> = b.data.items.iter().filter(mine).map(|i| i.expense_id).collect();
+    if ids.is_empty() {
         return Ok(());
     }
-    let code = crate::bank::payer(st, ctx, b.account_id).await?.code;
-    let paid = expenses::Paid {
-        at: Some(invoices::today().to_string()),
-        method: Some("bank_transfer".into()),
-        account: Some(code),
-    };
-    for i in b.data.items.iter_mut().filter(|i| covered.contains(&i.end_to_end) && i.planned.is_none()) {
-        i.planned = Some(expenses::Paid::of(&expenses::load_one(st, ctx, i.expense_id).await?.data));
-        expenses::set_paid(st, ctx, i.expense_id, paid.clone(), false).await?;
+    // Settled today: never in closed books, as a cancel (`unset_off`) could not take it back there.
+    crate::filings::ensure_unlocked(&st.db, ctx.id, invoices::today()).await?;
+    expenses::lock_rows(&mut *tx, ctx, &ids).await?;
+    let today = invoices::today().to_string();
+    for e2e in &covered {
+        let of = |credit: bool| -> Vec<(Uuid, Decimal)> {
+            let items = b.data.items.iter().filter(mine).filter(|i| i.end_to_end == *e2e);
+            items.filter(|i| (i.amount < Decimal::ZERO) == credit).map(|i| (i.expense_id, i.amount.abs())).collect()
+        };
+        let mut credits = of(true);
+        for (bill, mut need) in of(false) {
+            for (credit, left) in credits.iter_mut().filter(|c| !c.1.is_zero()) {
+                let amount = need.min(*left);
+                if amount.is_zero() {
+                    break;
+                }
+                let applied = expenses::BillPayment {
+                    id: Uuid::now_v7(),
+                    date: today.clone(),
+                    amount,
+                    method: "set_off".into(),
+                    reference: Some(b.number.clone()),
+                    account: None,
+                    applied_with: Some(*credit),
+                    by: Some(b.id),
+                };
+                let other = expenses::BillPayment { applied_with: Some(bill), ..applied.clone() };
+                for (id, p) in [(bill, applied), (*credit, other)] {
+                    expenses::change_payments(st, &mut *tx, ctx, id, false, |e, list| {
+                        if p.amount > e.open_balance() || !e.booked() {
+                            return Err(batch_changed());
+                        }
+                        list.push(p);
+                        Ok(())
+                    })
+                    .await?;
+                }
+                (need, *left) = (need - amount, *left - amount);
+            }
+        }
     }
     Ok(())
+}
+
+/// Takes back what the batch recorded on its bills and credit notes (`set_off`), and restores the payments a batch
+/// sent before bills had payments kept in `planned`; every day these reach must be open.
+async fn unset_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
+    let ids: Vec<Uuid> = b.data.items.iter().map(|i| i.expense_id).collect();
+    expenses::lock_rows(&mut *tx, ctx, &ids).await?;
+    for i in &b.data.items {
+        if let Some(p) = &i.planned {
+            let now = expenses::load_locked(&mut *tx, ctx, i.expense_id, true).await?;
+            let days = [now.data.paid_date(), p.at.as_deref().and_then(v::parse_date)];
+            crate::filings::ensure_unlocked_all(&st.db, ctx.id, days.into_iter().flatten()).await?;
+            expenses::set_paid_tx(&mut *tx, ctx, i.expense_id, p.clone(), true).await?;
+            continue;
+        }
+        let now = expenses::load_locked(&mut *tx, ctx, i.expense_id, true).await?;
+        let days: Vec<Date> =
+            now.data.paid().iter().filter(|p| p.by == Some(b.id)).filter_map(|p| v::parse_date(&p.date)).collect();
+        if days.is_empty() {
+            continue;
+        }
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
+        expenses::change_payments(st, &mut *tx, ctx, i.expense_id, true, |_, list| {
+            list.retain(|p| p.by != Some(b.id));
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn batch_changed() -> AppError {
+    AppError::conflict("batch_changed", "This payment batch was changed meanwhile; reload it")
 }
 
 /// Bills of one supplier account travel as one transfer, in the order they were added.
@@ -487,10 +545,40 @@ async fn load_batch(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Batc
 
 /// Moves a batch from one of `from` to `to` with its data, unless someone changed it since it was read.
 async fn transition(st: &AppState, ctx: &CompanyCtx, b: &mut Batch, from: &[&str], to: &str) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, ctx, b).await?;
+    transition_tx(&mut tx, ctx, b, from, to).await?;
+    tx.commit().await?;
+    b.status = to.into();
+    Ok(())
+}
+
+/// The batch's row lock inside `tx`, taken before anything the batch decides is written: `409 batch_changed` unless it
+/// is still the version `b` was read at.
+async fn lock(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b: &Batch) -> AppResult<()> {
+    let at: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT updated_at FROM payment_batches WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(b.id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if at != Some(b.updated_at) {
+        return Err(batch_changed());
+    }
+    Ok(())
+}
+
+/// `transition`'s write inside `tx`, the batch locked (`lock`); the caller commits and sets `b.status`.
+async fn transition_tx(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    b: &mut Batch,
+    from: &[&str],
+    to: &str,
+) -> AppResult<()> {
     if !from.contains(&b.status.as_str()) {
         return Err(AppError::conflict("batch_status", format!("Not possible for a batch that is {}", b.status)));
     }
-    let mut tx = ctx.begin(&st.db).await?;
     b.updated_at = sqlx::query_scalar(
         "UPDATE payment_batches SET status = $3, approved_by = $4, data = $5, \
          updated_at = greatest(now(), updated_at + interval '1 microsecond') \
@@ -504,15 +592,13 @@ async fn transition(st: &AppState, ctx: &CompanyCtx, b: &mut Batch, from: &[&str
     .bind(b.updated_at)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| AppError::conflict("batch_changed", "This payment batch was changed meanwhile; reload it"))?;
+    .ok_or_else(batch_changed)?;
     if to == "cancelled" {
         sqlx::query("UPDATE payment_batch_items SET live = false WHERE batch_id = $1")
             .bind(b.id)
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
-    b.status = to.into();
     Ok(())
 }
 
@@ -557,6 +643,8 @@ pub struct LiveItem {
     pub account_id: Uuid,
     pub currency: String,
     pub item: Item,
+    /// In a transfer its credit notes cover: settled when the batch is sent, never by a bank line.
+    pub covered: bool,
 }
 
 /// Bills in live batches, by expense id.
@@ -570,6 +658,7 @@ pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
     let mut out = HashMap::new();
     for r in &rows {
         let b = decode(ctx, r)?;
+        let covered = covered(&b.data.items);
         for i in &b.data.items {
             out.insert(
                 i.expense_id,
@@ -580,6 +669,7 @@ pub async fn live_items(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uu
                     account_id: b.account_id,
                     currency: b.data.currency.clone(),
                     item: i.clone(),
+                    covered: covered.contains(&i.end_to_end),
                 },
             );
         }
@@ -627,7 +717,7 @@ pub async fn batch_bills(st: &AppState, ctx: &CompanyCtx, id: Uuid, account: Uui
 }
 
 /// After a bank line matched or released bills of these batches: a batch whose bills are all matched is
-/// paid, one with a bill released is sent again.
+/// paid, one with a bill released is sent again. Each batch in one transaction under its row lock.
 pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>) -> AppResult<()> {
     if ids.is_empty() {
         return Ok(());
@@ -640,13 +730,16 @@ pub async fn settle_batches(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>
             b.data.items.iter().filter(|i| !covered.contains(&i.end_to_end)).all(|i| linked.contains(&i.expense_id));
         let (from, to): (&[&str], &str) = if all { (&["approved", "sent"], "paid") } else { (&["paid"], "sent") };
         if from.contains(&b.status.as_str()) {
-            if all {
-                set_off(st, ctx, &mut b).await?; // paid before it was marked sent
+            let mut tx = ctx.begin(&st.db).await?;
+            lock(&mut tx, ctx, &b).await?;
+            if all && b.status == "approved" {
+                set_off(st, &mut tx, ctx, &b).await?; // paid before it was marked sent
             }
             if b.data.sent_at.is_none() {
                 b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc())); // the bank paid it: it was sent
             }
-            transition(st, ctx, &mut b, from, to).await?;
+            transition_tx(&mut tx, ctx, &mut b, from, to).await?;
+            tx.commit().await?;
             ctx.audit(
                 &st.db,
                 &format!("payment_batch.{}", if all { "paid" } else { "unpaid" }),
@@ -929,17 +1022,18 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
         });
     }
     e.finish()?;
-    // Open credit notes of these suppliers, oldest first, set against their bills up to their total (a transfer
-    // they cover pays nothing: `set_off`). shortcut: whole notes only, so a note larger than what is left waits
-    // for a later batch; part-apply notes when bills carry their own payments.
+    // Open credit notes of these suppliers, oldest first, set against their bills up to what is left to pay (a
+    // transfer they cover pays nothing: `set_off`); a larger one is set off in part and keeps the rest.
     let mut left: HashMap<Uuid, Decimal> = HashMap::new();
     for i in &items {
         *left.entry(i.supplier_id.expect("a profile")).or_default() += i.amount;
     }
     for (c, p) in open_credits(st, ctx, &profiles).await? {
-        let amount = payable(&c);
-        let fits = |rest: &&mut Decimal| c.data.currency == a.currency && amount > Decimal::ZERO && **rest >= amount;
+        let open = payable(&c);
+        let fits =
+            |rest: &&mut Decimal| c.data.currency == a.currency && open > Decimal::ZERO && **rest > Decimal::ZERO;
         let Some(rest) = left.get_mut(&p).filter(fits) else { continue };
+        let amount = open.min(*rest);
         *rest -= amount;
         booked_aed -= round2(amount * c.data.fx());
         let bill = items.iter().find(|i| i.supplier_id == Some(p)).expect("a bill of that profile");
@@ -1148,10 +1242,16 @@ async fn mark_sent(
         unchanged(&st, &ctx, &b).await?;
     }
     b.data.sent_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    // The set-off and the new status commit together, under the batch's row lock: a second tab or a cancel at once
+    // waits, then finds the batch changed.
+    let mut tx = ctx.begin(&st.db).await?;
+    lock(&mut tx, &ctx, &b).await?;
     if b.status == "approved" {
-        set_off(&st, &ctx, &mut b).await?;
+        set_off(&st, &mut tx, &ctx, &b).await?;
     }
-    transition(&st, &ctx, &mut b, &["approved"], "sent").await?;
+    transition_tx(&mut tx, &ctx, &mut b, &["approved"], "sent").await?;
+    tx.commit().await?;
+    b.status = "sent".into();
     ctx.audit(&st.db, "payment_batch.sent", json!({ "batch_id": id })).await;
     if !covered(&b.data.items).is_empty() {
         // Covered transfers alone leave nothing for a bank line: the batch is paid now.
@@ -1188,13 +1288,16 @@ async fn cancel(
                 "A bank line paid bills of this batch; undo that match first",
             ));
         }
-        transition(&st, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
-        // Covered transfers settled when it was sent go back to their planned payment.
-        for i in &b.data.items {
-            if let Some(p) = &i.planned {
-                expenses::set_paid(&st, &ctx, i.expense_id, p.clone(), true).await?;
-            }
+        // The set-off is taken back and the batch cancelled together, under its row lock.
+        let mut tx = ctx.begin(&st.db).await?;
+        lock(&mut tx, &ctx, &b).await?;
+        if !["pending", "approved", "sent"].contains(&b.status.as_str()) {
+            return Err(AppError::conflict("batch_status", format!("Not possible for a batch that is {}", b.status)));
         }
+        unset_off(&st, &mut tx, &ctx, &b).await?;
+        transition_tx(&mut tx, &ctx, &mut b, &["pending", "approved", "sent"], "cancelled").await?;
+        tx.commit().await?;
+        b.status = "cancelled".into();
         Ok(())
     }
     .await;
@@ -1608,13 +1711,23 @@ mod tests {
 
     #[test]
     fn owed_bills() {
-        let today = Date::from_calendar_date(2026, time::Month::December, 12).unwrap();
-        let bill = |paid_at: Option<&str>, method: Option<&str>| StoredExpense {
+        // A bill is owed until its payments settle it, past its due date too; a purchase paid when bought never is.
+        let bill = |due: Option<&str>, paid: &[&str]| StoredExpense {
             id: Uuid::new_v4(),
             data: expenses::ExpenseData {
                 date: "2026-12-01".into(),
-                paid_at: paid_at.map(str::to_string),
-                payment_method: method.map(str::to_string),
+                net_amount: d("100"),
+                vat_amount: d("5"),
+                due_date: due.map(str::to_string),
+                payments: Some(
+                    paid.iter()
+                        .map(|a| expenses::BillPayment {
+                            amount: d(a),
+                            date: "2026-12-05".into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
                 ..Default::default()
             },
             attachment_type: None,
@@ -1626,20 +1739,17 @@ mod tests {
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
         };
-        assert_eq!(owed(&bill(Some("2026-12-20"), None), today), Some(Some("2026-12-20".into())));
-        assert_eq!(
-            owed(&bill(Some("2026-12-12"), Some("bank_transfer")), today),
-            Some(Some("2026-12-12".into())),
-            "due today"
-        );
-        assert_eq!(owed(&bill(Some("2026-12-10"), None), today), None, "the books paid it on its date");
-        assert_eq!(owed(&bill(None, None), today), None, "paid when bought");
-        assert_eq!(owed(&bill(Some("2026-12-20"), Some("credit_card")), today), None);
-        let mut pending = bill(Some("2026-12-20"), None);
+        assert_eq!(owed(&bill(Some("2026-12-20"), &[])), Some(Some("2026-12-20".into())));
+        assert_eq!(owed(&bill(Some("2026-12-10"), &[])), Some(Some("2026-12-10".into())), "overdue: still owed");
+        let part = bill(Some("2026-12-10"), &["40"]);
+        assert_eq!((owed(&part).is_some(), payable(&part)), (true, d("65.00")), "a part payment leaves the rest");
+        assert_eq!(owed(&bill(Some("2026-12-10"), &["40", "65"])), None, "paid in two parts");
+        assert_eq!(owed(&bill(None, &[])), None, "paid when bought");
+        let mut pending = bill(Some("2026-12-20"), &[]);
         pending.approval = Some("pending".into());
-        assert_eq!(owed(&pending, today), None, "approved bills only");
-        let mut imported = bill(None, None);
-        imported.imported = Some(today);
-        assert_eq!(owed(&imported, today), Some(None), "an open bill brought over");
+        assert_eq!(owed(&pending), None, "approved bills only");
+        let mut imported = bill(None, &[]);
+        imported.imported = Some(Date::from_calendar_date(2026, time::Month::December, 1).unwrap());
+        assert_eq!(owed(&imported), Some(None), "an open bill brought over");
     }
 }

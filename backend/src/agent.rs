@@ -220,7 +220,9 @@ pub const TOOLS: &[Tool] = &[
                     "currency": { "type": "string" }, "exchange_rate": { "type": "string" },
                     "net_amount": { "type": "string", "description": "excl. VAT" }, "vat_amount": { "type": "string" },
                     "recoverable_percent": { "type": "string", "description": "0-100, 0 for entertainment and private vehicles" },
-                    "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left; default the expense date" },
+                    "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
+                    "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
+                    "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
                     "payment_method": { "type": "string", "enum": expenses::PAYMENT_METHODS },
                     "service_start": { "type": "string", "description": "YYYY-MM-DD, first day the cost covers" },
                     "service_end": { "type": "string", "description": "YYYY-MM-DD, last day the cost covers" },
@@ -833,7 +835,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "create_expense" => {
                 stringify_numbers(&mut input);
                 // Input VAT on entertainment and passenger vehicles is blocked unless said otherwise, as for receipts.
-                if matches!(input["category"].as_str(), Some("entertainment" | "vehicles")) && input.get("recoverable_percent").is_none() {
+                if input["category"].as_str().is_some_and(|c| expenses::BLOCKED_CATEGORIES.contains(&c)) && input.get("recoverable_percent").is_none() {
                     input["recoverable_percent"] = json!("0");
                 }
                 let mut data: ExpenseData = serde_json::from_value(input.clone()).map_err(|_| AppError::field("_", "invalid"))?;
@@ -982,7 +984,12 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let id = uuid_of(&input, "expense_id")?;
                 let e = expenses::load_one(st, ctx, id).await?;
                 let data = patched(&e.data, &input["changes"])?;
-                let body = expenses::ExpenseIn { data, updated_at: Some(rfc3339(e.updated_at)), allow_duplicate: false };
+                let body = expenses::ExpenseIn {
+                    data,
+                    updated_at: Some(rfc3339(e.updated_at)),
+                    allow_duplicate: false,
+                    pay_later: false,
+                };
                 let v = Box::pin(expenses::update(State(st.clone()), ctx.clone(), Path((ctx.id, id)), Input(body))).await?.0;
                 Ok((
                     json!({ "updated": { "id": id, "totals": v["totals"] } }),

@@ -109,7 +109,7 @@ filing reference stay encrypted.
 | 5 | Exempt (`E`) sales, and income booked from a bank line as exempt (the default, e.g. deposit interest). |
 | 6 | Imported goods whose VAT you declare in the return (reverse charge). **The FTA prefills this from customs**; our figure is for reconciliation. Imports under a customs suspension are not in it ([Imported goods](#imported-goods)). |
 | 7 | Manual adjustment to imports. |
-| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment and private-use vehicles default to 0% recoverable), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
+| 9 | Standard-rated expenses with a recoverable share (blocked costs such as entertainment, private-use vehicles and employee benefits default to 0% recoverable), each line of a purchase with lines in its own box ([PURCHASING.md](PURCHASING.md#lines)), import VAT paid at customs, the recovered part of residual input tax ([Partial exemption](#partial-exemption)), and the purchase price of goods bought for the profit margin scheme (treatment `margin_goods`, amount column only, in the period they are bought: VATGPM1 section 6.3). Adjustment column: your adjustment plus the yearly partial exemption correction, the actual-use adjustment and the [capital assets scheme](#capital-assets-scheme). |
 | 10 | Recovery of the VAT in boxes 3 and 6, the residual part at the period's percentage. |
 | 12–14 | Totals; box 14 = payable (negative = refundable, then box 15 asks whether to request a refund). |
 
@@ -150,9 +150,20 @@ increase was identified" (Art. 62(1)). The original supply's period is never reo
   is saved, and when it is issued. Its tax point is its issue date, so the return, the VAT summary, the FTA
   Audit File (its `InvoiceDate`), the reports and the ledger all put it in the period it is issued. A debit
   note was already handled the same way.
-- A supplier credit note is a purchase marked *Credit note*: its date is the day it is dated or, when it
-  reaches you after that period was filed, the day you received it. It reduces box 9 (or 3, 6 and 10) of
-  that period.
+- A supplier credit note is a purchase marked *Credit note* with the day it was received (`received_on`): it
+  reduces box 9 (or 3, 6 and 10) of the period it was received in (Art. 63(2)), whether its own date's period is
+  open, approved or filed.
+
+### When input tax is recovered
+
+A purchase counts in the return of its **tax point**: its date or, when its tax invoice arrived later, the day it
+was received (`received_on`); the FAF keeps the supplier's date. Input tax is recovered in the first period the
+tax invoice is held and payment is intended, or in the next one (Decree-Law Art. 55(1); Executive Regulation Art.
+54(2); FTA public clarification VATP017): `vat_date` moves the claim to that next return. A later claim raises
+`input_tax_recovered_late`: correct one of the first two returns by voluntary disclosure instead. A tax invoice
+dated in a filed period but received after it is recorded in the open one. Purchases recorded before
+`received_on` existed keep their date, so no filed figure moves. Not yet: the six-month rule for unpaid bills
+(reducing input tax six months after the agreed date) builds on the bills' due dates and payments.
 - A filed period keeps its figures (the snapshot taken when it was approved), and nothing can be issued or
   recorded into it (`409 period_locked`). Credit notes issued before 13 December 2026 with a date of supply
   keep counting in that date's period, as they were reported; new ones never do.
@@ -183,6 +194,8 @@ with box 1 as a whole.
 | `expense_missing_trn` | Input VAT claimed without a supplier TRN: not recoverable without a valid tax invoice. |
 | `expense_vat_mismatch` | VAT on a standard-rated expense is not 5% of the net amount (±AED 1). |
 | `blocked_input_claimed` | Entertainment or vehicle costs with recoverable VAT. |
+| `employee_benefit_input_claimed` | Employee benefits dated from 1 October 2026 claiming input tax without an exception that fully holds (a larger family than the employee, one spouse and three children; a new hire housed over 30 days): Executive Regulation Art. 53(1)(c) as amended by Cabinet Decision 149/2026, FTA Decision 17/2026 ([PURCHASING.md](PURCHASING.md#employee-benefits)). |
+| `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. |
 | `customer_missing_trn` | Standard-rated sales to UAE businesses without a TRN on file. |
 | `einvoice_not_sent` | Invoices after 1 Jan 2027 not yet accepted by your e-invoicing provider. |
 | `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies; check how to report them. |

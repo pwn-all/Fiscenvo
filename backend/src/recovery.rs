@@ -541,14 +541,14 @@ fn in_range(d: Option<Date>, start: Date, end: Date) -> bool {
 
 impl Docs<'_> {
     fn expenses(&self, start: Date, end: Date) -> impl Iterator<Item = &StoredExpense> {
-        self.expenses.iter().filter(move |e| e.imported.is_none() && in_range(v::parse_date(&e.data.date), start, end))
+        self.expenses.iter().filter(move |e| e.imported.is_none() && in_range(e.data.tax_point(), start, end))
     }
 
     pub fn input_tax(&self, start: Date, end: Date) -> InputTax {
         let mut out = InputTax::default();
-        for e in self.expenses(start, end) {
-            let d = &e.data;
-            let t = d.totals();
+        // Line by line: each line of a bill has its own attribution.
+        for d in self.expenses(start, end).flat_map(|e| e.data.parts()) {
+            let (d, t) = (&d, d.totals());
             match d.attribution.as_str() {
                 "exempt" => out.exempt += d.claimable_vat_aed(),
                 // Only residual input tax is apportioned (Art. 55(6)(c)): a purchase without any (zero-rated, out of
@@ -973,7 +973,8 @@ pub struct Figures {
 /// The figures of the return for `[start, end]`, or `None` for a company that apportions nothing (it has not said it
 /// makes exempt supplies, no purchase of the period uses anything but "taxable", and it reports no adjustment).
 pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Option<Figures> {
-    let used = s.exempt_supplies || docs.expenses(start, end).any(|e| e.data.attribution != "taxable");
+    let used = s.exempt_supplies
+        || docs.expenses(start, end).any(|e| e.data.parts().iter().any(|d| d.attribution != "taxable"));
     let annual = year_reported_in(s, cal, start, end).and_then(|y| annual(s, cal, docs, y));
     let capital_assets: Vec<CapitalAdjustment> =
         capital_adjustments(s, cal, docs, |on| start <= on && on <= end).into_iter().map(|x| x.1).collect();
@@ -1010,7 +1011,7 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
         .expenses
         .iter()
         .filter(|e| e.imported.is_none() && !e.data.totals().residual_vat_aed.is_zero())
-        .filter_map(|e| v::parse_date(&e.data.date))
+        .filter_map(|e| e.data.tax_point())
         .map(|d| filings::vat_period(cal, d).start)
         .collect();
     let mut out = Vec::new();

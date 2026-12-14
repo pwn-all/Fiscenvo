@@ -401,7 +401,7 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     body["self_billing_agreed"] = json!("2026-01-01");
     let supplier = add_contact(&mut ceo, &base, body).await;
 
-    // 1. Applied: the invoice's purchase is still to be paid in 30 days, so the credit note is set against it.
+    // 1. Applied: the invoice's purchase is a bill due in 30 days, so the credit note is applied to it at once.
     let (sb, bill) = self_billed_invoice(&mut ceo, &base, &supplier, &day).await;
     let mut e = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
     (e["paid_at"], e["payment_method"]) = (json!(later), json!("bank_transfer"));
@@ -415,8 +415,15 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     );
     assert_eq!((num(&credit["net_amount"]), num(&credit["vat_amount"])), (dec("3000"), dec("150")));
     assert_eq!(
-        (credit["paid_at"].as_str(), credit["payment_method"].as_str()),
-        (Some(later.as_str()), Some("bank_transfer"))
+        (credit["paid_at"].as_str(), credit["open_balance"].as_str(), credit["payment_method"].as_str()),
+        (Some(day.as_str()), Some("0.00"), Some("bank_transfer")),
+        "applied to the bill: no money moves"
+    );
+    let owed = ceo.ok("GET", &format!("{base}/expenses/{bill}"), None).await;
+    assert_eq!(
+        (owed["open_balance"].as_str(), owed["paid_at"].as_str()),
+        (Some("9450.00"), None),
+        "only the rest is owed"
     );
 
     // XML: the Self-Billing specification's CreditNote 261, naming the self-billed invoice; the supplier sells.
@@ -437,6 +444,8 @@ async fn self_billed_credit_notes_reverse_the_purchase() {
     assert_eq!((balance(&tb, "2000"), balance(&tb, "1010")), (dec("-9450"), dec("0")));
     assert_eq!((balance(&tb, "4000"), balance(&tb, "2100"), balance(&tb, "1100")), (dec("0"), dec("0"), dec("0")));
     assert_eq!(unbalanced(&tb), dec("0"));
+    // Paid when it is due: the rest leaves the bank.
+    ceo.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(json!({ "date": later, "amount": "9450" }))).await;
     let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={later}"), None).await;
     assert_eq!((balance(&tb, "2000"), balance(&tb, "1010")), (dec("0"), dec("-9450")));
 

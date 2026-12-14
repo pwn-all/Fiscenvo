@@ -507,6 +507,7 @@ pub const KEYS: &[&str] = &[
     "documents/",
     "employees/",
     "expenses/",
+    "expenses/{id}/payments/",
     "export/",
     "files/",
     "files/folders/",
@@ -721,10 +722,16 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         "expenses",
         json!({ "date": "2026-11-20", "supplier_name": format!("{m} DEWA"), "document_number": "DW-1",
                 "description": format!("{m} electricity"), "category": "utilities", "currency": "AED", "net_amount": "1000",
-                "vat_amount": "50", "treatment": "standard" })
+                "vat_amount": "50", "treatment": "standard", "due_date": "2026-12-20" })
     );
     let exp = id_of(&expense);
     ids.insert("expenses/".into(), exp.clone());
+    // A bill paid in part: its payment record (B006).
+    let paid_bill = post!(
+        format!("expenses/{exp}/payments"),
+        json!({ "date": "2026-11-25", "amount": "100", "reference": format!("{m} cheque 17") })
+    );
+    ids.insert("expenses/{id}/payments/".into(), paid_bill["payments"][0]["id"].as_str().unwrap().to_string());
     let po = post!(
         "purchase-orders",
         json!({ "supplier": { "name": format!("{m} Gulf Office Supplies LLC"), "trn": "100222333444003", "email": "po@gulf.ae" },

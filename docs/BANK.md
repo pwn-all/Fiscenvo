@@ -42,15 +42,17 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
   account's code (a credit card's 202x, a second bank account's), so the entries that changes must be in open
-  periods (`409 period_locked`); undoing the match restores it. A bill planned to be paid later (its `paid_at`
-  after the line's date) is paid on the line's date the same way, so the books show the money leaving when the
-  statement does (a bill dated in closed books moves only its payment, between open periods). An open bill brought over
-  from another app ([MIGRATION.md](MIGRATION.md)) is paid by the match, in full, by a line dated after the
-  cut-over (it was open then: `422 links: before_cutover`): the line (or its
-  allocation) must equal what the bill owes, in its currency (`422 links: bill_amount_mismatch`), and
-  the bills plus the other expenses matched with them (at what the supplier is paid: self-assessed
-  VAT is left out; supplier credit notes count negative) must add up to the line
-  (`422 links: allocations_must_equal_amount`). Only expenses whose payment the ledger books on the
+  periods (`409 period_locked`); undoing the match restores it. A **bill** (a purchase to pay later, or an open
+  bill brought over from another app, [MIGRATION.md](MIGRATION.md), [PURCHASING.md](PURCHASING.md#bills-and-payments))
+  is paid by the match: it records a payment of what the line allocates to it (unsaid: the line's amount when it
+  names one bill, what is left of each when it names several), from this account on the line's date, up to what is
+  still owed, so a bill can be paid **in parts** by
+  several lines and stays open for the rest; more than it owes is refused (`422 links: bill_amount_mismatch`). An
+  imported bill only by a line dated after the cut-over (`422 links: before_cutover`). The bills plus the other
+  expenses matched with them (at what the supplier is paid: self-assessed VAT is left out; supplier credit notes
+  count negative) must add up to the line (`422 links: allocations_must_equal_amount`). Suggestions offer a bill for
+  what is left of it; a bill its credit notes cover in a payment batch is never matched or suggested alone
+  (`422 links: batch_not_payable`). Undoing the match removes the payment it recorded. Only expenses whose payment the ledger books on the
   bank count: not one paid or refunded in cash, nor one pending approval or rejected. Each document is
   listed once (`422 links: duplicate`). An expense can be created from the line in one step (net and 5% VAT split from the amount paid,
   editable; for reverse charge and imports the amount paid is the net and 5% of it is self-assessed);
@@ -66,8 +68,8 @@ reference: undoing the line removes it, and matching again reuses it instead of 
 - **Matched to a supplier payment batch** (money out, [SUPPLIERS.md](SUPPLIERS.md#paying-suppliers)): a
   line of exactly an approved or sent batch's total, from the batch's account, is suggested as *Payment batch*;
   accepting it (`{ links: [{ kind: "batch", id }] }`) matches the line to each bill of the batch for what the
-  batch pays it, and each bill's payment date and bank account become the line's (undoing the match restores
-  the planned ones). A bill of a batch can also be matched on its own (a bank that books each transfer as its
+  batch pays it, recording each bill's payment from the line's account on its date (undoing the match removes
+  them). A bill of a batch can also be matched on its own (a bank that books each transfer as its
   own line), for exactly what the batch pays it. A batch whose bills are all matched is paid. A bill edited
   since the batch was made (amount, supplier) or sent back for approval is not what the bank paid
   (`422 links: bill_changed`), nor is a batch cancelled while the match ran (`batch_not_payable`).

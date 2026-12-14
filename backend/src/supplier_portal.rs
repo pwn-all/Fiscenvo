@@ -152,7 +152,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
             let state = if r.state == "scheduled" { "unpaid" } else { r.state }; // a batch not sent is not news to them
             json!({ "id": r.e.id, "number": r.e.data.document_number, "date": r.e.data.date, "due_date": r.due,
                     "currency": r.e.data.currency, "amount": r.amount, "state": state,
-                    "paid_at": (state == "paid").then(|| r.e.data.paid_date().map(|d| d.to_string())).flatten() })
+                    "paid_at": (state == "paid").then(|| r.e.settled_on().map(|d| d.to_string())).flatten() })
         })
         .collect();
     let mut remittances = Vec::new();

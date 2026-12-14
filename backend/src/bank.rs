@@ -1026,8 +1026,6 @@ pub(crate) struct Payer {
     pub bic: Option<String>,
     pub currency: String,
     pub rate: Decimal,
-    /// Its ledger code.
-    pub code: String,
 }
 
 pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Payer> {
@@ -1035,7 +1033,7 @@ pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
     if a.card() || a.archived {
         return Err(AppError::field("account_id", "invalid"));
     }
-    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency, code: a.ledger_code })
+    Ok(Payer { rate: a.rate(), name: a.name, iban: a.iban, bic: a.bic, currency: a.currency })
 }
 
 /// The company's bank accounts (id, name, currency), for mapping feed accounts.
@@ -1275,17 +1273,19 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
         // An employee paid an expense claim's receipts: the claim is what the bank pays back. A marketplace
         // kept its fees from the payout: the payout is what reaches the bank. A bill in a payment batch that
         // waits for its approval is not paid yet.
+        // A bill is suggested while something is left to pay (lines may pay it in parts), for what is left; a bill a
+        // batch's credit notes cover is settled when the batch is sent, never by a line of its own.
         .filter(|e| {
-            !linked.contains(&e.id)
+            (if e.is_bill() { e.open_balance() > Decimal::ZERO } else { !linked.contains(&e.id) })
                 && !e.data.credit_note
                 && !matches!(e.data.payment_method.as_deref(), Some("employee" | "marketplace"))
-                && batched.get(&e.id).is_none_or(|i| i.status != "pending")
+                && batched.get(&e.id).is_none_or(|i| i.status != "pending" && !i.covered)
         })
         .map(|e| ExpenseCandidate {
             id: e.id,
             supplier: e.data.supplier_name.clone(),
             number: e.data.document_number.clone(),
-            gross: to_supplier(&e.data),
+            gross: if e.is_bill() { e.open_balance() } else { to_supplier(&e.data) },
             currency: e.data.currency.clone(),
             date: v::parse_date(&e.data.date).unwrap_or(Date::MIN),
         })
@@ -1322,7 +1322,7 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
 
 /// What the supplier is paid, in the expense's currency: self-assessed VAT is owed to the FTA instead.
 pub(crate) fn to_supplier(d: &ExpenseData) -> Decimal {
-    d.net_amount + if d.treatment == "standard" { d.vat_amount } else { Decimal::ZERO }
+    d.parts().iter().map(|p| p.net_amount + if p.treatment == "standard" { p.vat_amount } else { Decimal::ZERO }).sum()
 }
 
 /// Whether the ledger books the expense's payment on the bank (`ledger::expense_postings`): not while it
@@ -1735,14 +1735,17 @@ async fn match_locked(
             if l.kind != "expense" {
                 return Err(AppError::field("links", "money_out_matches_expenses"));
             }
-            if linked.contains(&l.id) {
+            let e = expenses::load_one(st, ctx, l.id).await?;
+            // A bill may be paid in parts, by as many lines as it takes; anything else by one line.
+            if linked.contains(&l.id) && !(e.is_bill() && e.open_balance() > Decimal::ZERO) {
                 return Err(AppError::field("links", "already_linked"));
             }
-            let e = expenses::load_one(st, ctx, l.id).await?;
             // A bill of a supplier payment batch is paid by this line from the batch's account, as the batch
-            // pays it; one waiting for its approval is not paid yet.
+            // pays it; one waiting for its approval is not paid yet, and one its credit notes cover is settled when the
+            // batch is sent (no line pays it).
             let batch = match batched.get(&e.id) {
                 Some(i) if i.status == "pending" => return Err(AppError::field("links", "in_payment_batch")),
+                Some(i) if i.covered => return Err(AppError::field("links", "batch_not_payable")),
                 Some(i) if i.account_id != t.account_id => return Err(AppError::field("links", "wrong_account")),
                 // The bank paid what the batch froze: a bill edited since (amount, supplier, approval) is not it.
                 Some(i) if !i.item.pays(&e, &i.currency) => return Err(AppError::field("links", "bill_changed")),
@@ -1756,24 +1759,27 @@ async fn match_locked(
             if e.imported.is_some_and(|c| t.date <= c) {
                 return Err(AppError::field("links", "before_cutover"));
             }
-            // An imported bill posts only its payment, and only once it has a paid date: the match is it.
-            let settle = batch.is_some() || (e.imported.is_some() && e.data.paid_at.is_none());
+            // A bill (an imported one too) is paid by the payments recorded on it: this line records one, of what it
+            // allocates to the bill (a part payment leaves the rest open), from this bank account on its date. A batch
+            // pays each bill what it froze; a supplier credit note of a batch is set against its bills, negative.
+            let settle = e.is_bill();
+            let mut amount = Decimal::ZERO;
             if settle {
-                // The ledger then pays what the bill owes out of this bank account: the money must be that.
-                // shortcut: no part payments of imported bills; add them when bills carry their own payments.
-                // A supplier credit note of a batch is set against its bills: settled with them, negative.
-                let owed = batch.map_or_else(|| round2(e.data.net_amount + e.data.vat_amount), |i| i.item.amount);
-                if (e.data.credit_note && batch.is_none())
-                    || e.data.currency != a.currency
-                    || round2(l.amount.unwrap_or(paid)) != owed
-                {
+                let open = e.open_balance();
+                // Unsaid, a bill matched alone takes what the line paid (a part payment when less); bills matched
+                // together take what is left of each, and the line must pay their total (checked below).
+                amount = match batch {
+                    Some(i) => i.item.amount,
+                    None => round2(l.amount.unwrap_or(if links.len() == 1 { paid } else { open })),
+                };
+                let fits = match batch {
+                    Some(_) => round2(l.amount.unwrap_or(paid)) == amount,
+                    None => amount > Decimal::ZERO && amount <= open,
+                };
+                if (e.data.credit_note && batch.is_none()) || e.data.currency != a.currency || !fits {
                     return Err(AppError::field("links", "bill_amount_mismatch"));
                 }
-                // Its payment moves from the planned date to the line's: both must be open periods.
-                if let Some(planned) = e.data.paid_at.as_deref().and_then(v::parse_date).filter(|_| batch.is_some()) {
-                    crate::filings::ensure_unlocked(&st.db, ctx.id, planned).await?;
-                }
-                settling += owed;
+                settling += amount;
                 settles = true;
             } else if e.data.currency == a.currency && books_on_bank(&e) {
                 let gross = round2(to_supplier(&e.data));
@@ -1795,17 +1801,17 @@ async fn match_locked(
                 if early {
                     after.data.paid_at = Some(t.date.to_string());
                 }
-                crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&e, &after)).await?;
+                crate::filings::ensure_unlocked_all(&st.db, ctx.id, expenses::changed_dates(&e, &after)).await?;
             }
             out.push(Link {
                 kind: "expense".into(),
                 id: e.id,
                 payment_id: None,
-                amount: e.data.totals().total_aed,
+                amount: if settle { amount } else { e.data.totals().total_aed },
                 label: format!("{} · {}", e.data.supplier_name, e.data.date),
                 settled: settle,
                 batch: batch.map(|i| i.batch_id),
-                before: (batch.is_some() || moved).then(|| expenses::Paid::of(&e.data)),
+                before: (!settle && moved).then(|| expenses::Paid::of(&e.data)),
             });
         }
         // Settling a bill pays it out of this line: the line must be fully accounted for, by the bills
@@ -1877,21 +1883,40 @@ async fn record_links(
         retired.extend(link);
         l.payment_id = saved.doc.payments.last().map(|p| p.id);
     }
-    for l in t.data.links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
-        let paid = match (&l.before, l.settled) {
-            (Some(b), false) => expenses::Paid {
-                at: match &b.at {
-                    Some(at) if *at > date => Some(date.clone()),
-                    at => at.clone(),
-                },
-                account: Some(ledger_code.into()),
-                ..b.clone()
+    for l in t.data.links.iter_mut().filter(|l| l.kind == "expense" && l.settled && l.payment_id.is_none()) {
+        // The bill's payment of what this line allocates to it, recorded by the line (a credit note's: money back).
+        let payment = expenses::BillPayment {
+            id: Uuid::now_v7(),
+            date: date.clone(),
+            amount: l.amount.abs(),
+            method: "bank_transfer".into(),
+            reference: Some(reference.clone()),
+            account: Some(ledger_code.into()),
+            applied_with: None,
+            by: Some(t.id),
+        };
+        let pid = payment.id;
+        let mut tx = ctx.begin(&st.db).await?;
+        expenses::change_payments(st, &mut tx, ctx, l.id, false, |b, list| {
+            if payment.amount > b.open_balance() {
+                return Err(AppError::field("links", "bill_amount_mismatch")); // paid meanwhile
+            }
+            list.push(payment);
+            Ok(())
+        })
+        .await?;
+        tx.commit().await?;
+        l.payment_id = Some(pid);
+    }
+    for l in t.data.links.iter().filter(|l| l.kind == "expense" && !l.settled && l.before.is_some()) {
+        let b = l.before.clone().unwrap_or_default();
+        let paid = expenses::Paid {
+            at: match &b.at {
+                Some(at) if *at > date => Some(date.clone()),
+                at => at.clone(),
             },
-            _ => expenses::Paid {
-                at: Some(date.clone()),
-                method: Some("bank_transfer".into()),
-                account: Some(ledger_code.into()),
-            },
+            account: Some(ledger_code.into()),
+            ..b
         };
         expenses::set_paid(st, ctx, l.id, paid, false).await?;
     }
@@ -1937,6 +1962,12 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         payments.push((l.id, pid));
     }
     let paid: Vec<&Link> = links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())).collect();
+    // The payment this line recorded on a bill: by its id; a match from before bills had payments recorded an imported
+    // bill's under the bill's own id (`ExpenseData::upgrade`).
+    let recorded = |l: &Link, e: &expenses::StoredExpense| {
+        let id = l.payment_id.unwrap_or(l.id);
+        e.data.paid().iter().any(|p| p.id == id).then_some(id)
+    };
     // The expenses' payments go back (date, account): no entry of a closed period may change.
     for l in &paid {
         let now = match expenses::load_one(st, ctx, l.id).await {
@@ -1945,16 +1976,43 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
             Err(e) => return Err(e),
         };
         let mut back = now.clone();
-        let p = l.before.clone().unwrap_or_default();
-        (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&now, &back)).await?;
+        match recorded(l, &now) {
+            Some(pid) => back.data.payments = Some(now.data.paid().iter().filter(|p| p.id != pid).cloned().collect()),
+            None => {
+                let p = l.before.clone().unwrap_or_default();
+                (back.data.paid_at, back.data.payment_method, back.data.paid_account) = (p.at, p.method, p.account);
+            }
+        }
+        crate::filings::ensure_unlocked_all(&st.db, ctx.id, expenses::changed_dates(&now, &back)).await?;
     }
     let claims: Vec<Uuid> = links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
         crate::claims::settle_bank(st, ctx, &claims, line, None).await?;
     }
     for l in paid {
-        match expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await {
+        let now = match expenses::load_one(st, ctx, l.id).await {
+            Ok(e) => Some(e),
+            Err(AppError::Api { code: "not_found", .. }) => None, // in the trash: undone below
+            Err(e) => return Err(e),
+        };
+        let pid = l.payment_id.or_else(|| now.as_ref().and_then(|e| recorded(l, e)));
+        let done = match pid {
+            Some(pid) => {
+                async {
+                    let mut tx = ctx.begin(&st.db).await?;
+                    expenses::change_payments(st, &mut tx, ctx, l.id, true, |_, list| {
+                        list.retain(|p| p.id != pid);
+                        Ok(())
+                    })
+                    .await?;
+                    tx.commit().await?;
+                    Ok(())
+                }
+                .await
+            }
+            None => expenses::set_paid(st, ctx, l.id, l.before.clone().unwrap_or_default(), true).await,
+        };
+        match done {
             Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {} // a bill purged from the trash
             Err(e) => return Err(e),
         }
@@ -1972,18 +2030,6 @@ async fn undo_links(st: &AppState, ctx: &CompanyCtx, line: Uuid, links: &[Link])
         }
     }
     Ok(())
-}
-
-/// The dates of the ledger entries (either basis) that differ between two versions of an expense.
-fn changed_dates(old: &expenses::StoredExpense, new: &expenses::StoredExpense) -> Vec<Date> {
-    let entries = |e: &expenses::StoredExpense| -> std::collections::BTreeSet<(Date, &'static str, String)> {
-        [ledger::Basis::Accrual, ledger::Basis::Cash]
-            .into_iter()
-            .flat_map(|b| ledger::expense_postings(e, b))
-            .map(|p| (p.date, p.source, format!("{:?}", p.lines)))
-            .collect()
-    };
-    entries(old).symmetric_difference(&entries(new)).map(|e| e.0).collect()
 }
 
 async fn match_tx(
@@ -2240,7 +2286,7 @@ fn expense_draft(t: &Tx, a: &AccountData, supplier: &str, category: &str, treatm
         vat_amount: vat,
         treatment: treatment.into(),
         // Input VAT on entertainment and private vehicles is blocked by default.
-        recoverable_percent: if matches!(category, "entertainment" | "vehicles") {
+        recoverable_percent: if expenses::BLOCKED_CATEGORIES.contains(&category) {
             Decimal::ZERO
         } else {
             Decimal::ONE_HUNDRED

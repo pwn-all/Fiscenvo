@@ -112,18 +112,25 @@ wait for an update.
 
 ## Paying suppliers
 
-Purchases → **Supplier payments**. A **bill** is an approved purchase that is still owed:
+Purchases → **Supplier payments**. A **bill** is an approved purchase to pay later that is still owed
+([PURCHASING.md](PURCHASING.md#bills-and-payments)): entered with a due date (or *pay later*, due on the supplier's
+payment terms), billed from a purchase order, or an open bill brought over from another app
+([MIGRATION.md](MIGRATION.md)). It stays owed until payments recorded on it settle it, past its due date too
+(*overdue*); a part-paid bill is listed for what is left. Purchases paid in cash, by card, by an employee or from a
+marketplace payout are paid already. A bill appears with its due date and what is left to pay (net plus VAT;
+reverse-charge VAT is owed to the FTA, not paid to the supplier).
 
-- entered as *paid later* with a payment date (its due date) today or later, or
-- an open bill brought over from another app ([MIGRATION.md](MIGRATION.md)).
+A supplier **credit note** is **open** while its money is still to come back: entered to be settled later (a due
+date), or an open one brought over from another app. A self-billed credit note of a bill still owed is applied to
+that bill when issued ([E-INVOICING.md](E-INVOICING.md#self-billed-credit-notes)).
 
-Purchases paid in cash, by card, by an employee or from a marketplace payout are paid already. A bill appears
-with its due date and the amount owed to the supplier (net plus VAT; reverse-charge VAT is owed to the FTA, not
-paid to the supplier).
+### Payment terms
 
-A supplier **credit note** is **open** while its money is still to come back: entered as *paid later* with a
-date today or later (a credit the supplier will settle), a self-billed credit note of a purchase still to be paid
-([E-INVOICING.md](E-INVOICING.md#self-billed-credit-notes)), or an open one brought over from another app.
+A supplier's profile (and a customer's) can carry **payment terms**: days to pay, counted from the document's date
+or from the end of its month (`payment_terms: { days, end_of_month }`). A bill to pay later without a due date is
+due on its supplier's terms, else on its date; an invoice is due on its customer's terms, else the company's
+(Settings → payment terms), also when a recurring schedule sets no days of its own. End of month + 30 days on 10
+January is 2 March. Documents keep the due dates they were saved with.
 
 ### A batch, step by step
 
@@ -134,13 +141,18 @@ date today or later (a credit the supplier will settle), a self-billed credit no
    show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
-   against those bills at once, oldest first and whole, up to their total: one supplier's transfer is never
-   negative, and a credit note larger than what is left waits for a later batch. The batch lists each credit
-   note as a negative line of that supplier's transfer, and its total is what leaves the bank. A transfer its
-   credit notes cover exactly pays nothing: it is left out of the bank files, and its bills and credit notes
-   are settled when the batch is marked sent, that day from the batch's account (a cancel restores their
-   planned payment). A batch they cover entirely has no file (`409 nothing_to_pay`) and is paid when marked
-   sent; no bank line can be matched to it (`422 links: batch_not_payable`).
+   against those bills at once, oldest first, up to what is left to pay: one supplier's transfer is never
+   negative, and a credit note larger than that is set off in part and keeps the rest for later. The batch lists
+   each credit note as a negative line of that supplier's transfer, and its total is what leaves the bank. A
+   transfer its credit notes cover exactly pays nothing: it is left out of the bank files, and when the batch is
+   marked sent its credit notes are applied to its bills (credit applied on both documents, recorded by the
+   batch: no money moves); a cancel takes that back, in the same transaction, and needs that day open (`409
+   period_locked`). A covered bill is never paid by a bank line of its own, nor suggested for one (`422 links:
+   batch_not_payable`). A batch they cover entirely has no file (`409 nothing_to_pay`) and is paid when marked
+   sent; no bank line can be matched to it (`422 links: batch_not_payable`). Sending, cancelling and the bank's
+   paying it each run in one transaction under the batch's row lock: two tabs sending at once get one 200 and one
+   `409 batch_changed`, and a cancel racing a send ends either sent with the set-off or cancelled with nothing
+   settled.
 
 **Maker-checker.** The owner sets an amount (Payment rules, AED). A batch whose total in AED (at the paying
 account's rate, or at the rates its bills and credit notes were booked at when that is more: an account's rate
@@ -179,14 +191,14 @@ is being matched to its bills gets `409 already_reconciled` (and a match of a ba
 links: batch_not_payable`), so a batch the bank paid is never cancelled.
 
 **Reconciliation** ([BANK.md](BANK.md#reconciliation)). When the statement shows the batch's debit, the bank
-line suggests the batch (exact total, near its date, its number in the text) and matching it pays **each bill
-from that account on the line's date**: the bill's payment date and bank account are set, so the ledger moves
-it out of 2000 Accounts payable on the day the money left, from the right bank account. Its credit notes are
-settled the same way on the same date (the credit comes back into that account), so the bills and credit notes
-of the batch leave nothing in 2000 and the bank shows the net transfer. A bank that lists each
-transfer separately: match each line to the bills and credit notes of that transfer (each for what the batch
-pays it, a credit note negative). When all its bills and credit notes are matched the batch is **paid**;
-undoing a match restores each one's planned payment date and the batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
+line suggests the batch (exact total, near its date, its number in the text) and matching it records **a
+payment on each bill from that account on the line's date**, of what the batch pays it, so the ledger moves it
+out of 2000 Accounts payable on the day the money left, from the right bank account. Its credit notes get the
+same on the same date (the credit comes back into that account), so the bills and credit notes of the batch leave
+nothing in 2000 and the bank shows the net transfer. A bank that lists each transfer separately: match each line
+to the bills and credit notes of that transfer (each for what the batch pays it, a credit note negative). When all
+its bills and credit notes are matched the batch is **paid**; undoing a match removes those payments (the bills
+are owed again) and the batch is sent again. A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
 (`bill_amount_mismatch`), nor once it is no longer what the batch paid (edited to another amount or supplier,
 or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
@@ -220,8 +232,8 @@ or name to a profile with them: admin):
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
-| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields? }` | `201` profile, or `200` the existing profile of that supplier |
-| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `batch`) |
+| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month } }` | `201` profile, or `200` the existing profile of that supplier. `422 payment_terms.days: out_of_range` (over 365) |
+| GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
 | PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile | profile / `204`. `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
@@ -284,8 +296,9 @@ in the inbox.
 
 ## Limitations
 
-- A bill is paid in full (no part payments), and a credit note is set off whole: one larger than what is left to
-  pay waits for a later batch, and one of a supplier without bills in the batch is not used.
+- A batch pays each bill what is left of it (no part of a bill), and a credit note of a supplier without bills
+  in the batch is not used; record a part payment by hand or by a bank line, or apply a credit note to one bill
+  (`apply-credit`).
 - A PDF invoice from the portal is not linked to its order once in the document inbox; bill the order from the
   order page (an XML invoice offers it).
 - The portal page is a snapshot (see above); a supplier's answer reaches the order on the next member request.

@@ -163,8 +163,12 @@ export type Customer = {
 	self_billing_agreed?: string;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
+	/** When this customer pays; absent: the company's payment terms. */
+	payment_terms?: PaymentTerms | null;
 };
 export type CustomerInput = Omit<Customer, 'id' | 'created_at' | 'updated_at'>;
+/** Payment terms of a customer or a supplier: due `days` after the document's date, or after the end of its month. */
+export type PaymentTerms = { days: number; end_of_month: boolean };
 
 export type Line = {
 	description: string;
@@ -413,11 +417,53 @@ export const EXPENSE_CATEGORIES = [
 	'marketing',
 	'office',
 	'bank_charges',
-	'other'
+	'other',
+	'employee_benefits',
+	'supplier_advance'
 ] as const;
 export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
 /** Categories where UAE input VAT is normally blocked (Art. 53 Executive Regulation). */
-export const BLOCKED_CATEGORIES: ExpenseCategory[] = ['entertainment', 'vehicles'];
+export const BLOCKED_CATEGORIES: ExpenseCategory[] = ['entertainment', 'vehicles', 'employee_benefits'];
+/** Exceptions that restore recovery on employee benefits (Executive Regulation Art. 53(1)(c), Cabinet Decision 149/2026). */
+export const BENEFIT_EXCEPTIONS = ['none', 'labour_law', 'contract_or_policy', 'health_insurance', 'deemed_supply'] as const;
+/** The cases of FTA Decision 17/2026 under which a contract or documented policy restores recovery. */
+export const POLICY_CASES = ['transport', 'remote_food', 'work_accommodation', 'new_hire_accommodation', 'phone_internet', 'parking'] as const;
+export type EmployeeBenefit = {
+	exception: (typeof BENEFIT_EXCEPTIONS)[number];
+	policy_case?: (typeof POLICY_CASES)[number] | null;
+	no_cash_alternative?: boolean;
+	policy_file?: string | null;
+	spouses?: number;
+	children?: number;
+};
+/** One line of a purchase document (docs/PURCHASING.md "Lines"). */
+export type PurchaseLine = {
+	description: string;
+	category: ExpenseCategory;
+	/** A custom expense account of the chart instead of the category's. */
+	account?: string | null;
+	net_amount: string;
+	vat_amount: string;
+	treatment: ExpenseTreatment;
+	customs?: (typeof IMPORT_CUSTOMS)[number];
+	recoverable_percent: string;
+	attribution?: (typeof EXPENSE_ATTRIBUTIONS)[number];
+	project_id?: string | null;
+	deductibility?: string | null;
+	employee_benefit?: EmployeeBenefit | null;
+};
+/** A payment of a bill, or credit applied to it (docs/PURCHASING.md "Bills and payments"). */
+export type BillPayment = {
+	id: string;
+	date: string;
+	amount: string;
+	method: 'bank_transfer' | 'cheque' | 'cash' | 'card' | 'set_off' | 'credit_note' | 'advance' | 'applied';
+	reference?: string | null;
+	account?: string | null;
+	applied_with?: string | null;
+	/** The bank line or payment batch that recorded it. */
+	by?: string | null;
+};
 
 export type ExpenseInput = {
 	date: string;
@@ -461,8 +507,27 @@ export type ExpenseInput = {
 	project_id?: string | null;
 	/** Custom fields of purchases (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
+	/** A custom expense account of the chart for the cost. */
+	account?: string | null;
+	/** The document's lines when it has more than one (each with its own VAT treatment and account). */
+	lines?: PurchaseLine[];
+	employee_benefit?: EmployeeBenefit | null;
+	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
+	received_on?: string | null;
+	/** A later day whose VAT return claims the input tax (the period after; later is flagged). */
+	vat_date?: string | null;
+	/** A bill to pay later: owed until payments settle it. */
+	due_date?: string | null;
+	/** Request only: a bill to pay later, due on the supplier's terms when no due date is given. */
+	pay_later?: boolean;
 };
 export type Expense = ExpenseInput & {
+	payments?: BillPayment[];
+	/** A bill's (or an advance's) amount still open, in its currency. */
+	open_balance?: string;
+	overdue?: boolean;
+	/** The day it enters the books and the VAT return. */
+	tax_point?: string;
 	/** The Central Bank publication its exchange rate is (docs/FX-RATES.md); absent when typed by hand. */
 	fx_source?: { provider: string; date: string };
 	id: string;

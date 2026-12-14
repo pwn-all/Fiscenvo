@@ -315,7 +315,7 @@ pub fn expense_from(
 ) -> ExpenseData {
     let treatment = treatment.unwrap_or_else(|| suggest_treatment(p).into());
     let category = category.unwrap_or_else(|| suggest_category(p).into());
-    let blocked = matches!(category.as_str(), "entertainment" | "vehicles");
+    let blocked = crate::expenses::BLOCKED_CATEGORIES.contains(&category.as_str());
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
         supplier_name: p.supplier.name.chars().take(200).collect(),

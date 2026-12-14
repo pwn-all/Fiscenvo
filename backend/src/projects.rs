@@ -778,8 +778,8 @@ impl Book {
         let costs: Vec<Cost> = self
             .expenses
             .iter()
-            .filter(|e| e.data.project_id == Some(p.id))
-            .map(|e| Cost { aed: e.data.totals().net_aed, billed: self.billed_expenses.contains_key(&e.id) })
+            .filter_map(|e| Some((e, e.data.project_net_aed(p.id)?)))
+            .map(|(e, aed)| Cost { aed, billed: self.billed_expenses.contains_key(&e.id) })
             .collect();
         let billed: Vec<Billed> = self
             .invoices
@@ -901,7 +901,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
         match all_expenses.iter().find(|e| e.id == *eid) {
             // A supplier credit note lowers the project's cost but is not re-billed; a customs release adds none.
             Some(e)
-                if e.data.project_id == Some(id)
+                if e.data.project_net_aed(id).is_some()
                     && !e.data.credit_note
                     && !e.data.customs_release
                     && !billed.contains_key(&e.id)
@@ -925,7 +925,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
             // A zero or absurdly small rate gives no price here; the invoice's own checks refuse the rate.
-            unit_price: e.data.totals().net_aed.checked_div(fx).map(round2).unwrap_or_default(),
+            unit_price: e.data.project_net_aed(id).unwrap_or_default().checked_div(fx).map(round2).unwrap_or_default(),
             tax_category: p.data.tax_category.clone(),
             exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
@@ -1191,9 +1191,9 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     out["expenses"] = json!(
         book.expenses
             .iter()
-            .filter(|e| e.data.project_id == Some(id))
-            .map(|e| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
-                             "description": e.data.description, "net_aed": e.data.totals().net_aed,
+            .filter_map(|e| Some((e, e.data.project_net_aed(id)?)))
+            .map(|(e, net)| json!({ "id": e.id, "date": e.data.date, "supplier_name": e.data.supplier_name,
+                             "description": e.data.description, "net_aed": net,
                              "credit_note": e.data.credit_note, "invoice_id": book.billed_expenses.get(&e.id) }))
             .collect::<Vec<_>>()
     );
@@ -1589,7 +1589,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             .await?
                             .iter()
                             .filter(|e| {
-                                e.data.project_id == Some(p.id)
+                                e.data.project_net_aed(p.id).is_some()
                                     && !e.data.credit_note
                                     && !e.data.customs_release
                                     && !billed.contains_key(&e.id)
