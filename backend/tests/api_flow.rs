@@ -517,8 +517,7 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
         (&issued.1["number"], &issued.1["uuid"], &issued.1["issued_at"])
     );
 
-    // A credit at another exchange rate cannot be applied: the AED amounts would not clear. A credit note
-    // for an invoice must use its rate (refused before it is issued) ...
+    // A credit note for an invoice must use its rate (refused before it is issued), so its VAT adjustment matches ...
     let eur = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("EUR", Some("4")))).await;
     let eur_id = eur["id"].as_str().unwrap().to_string();
     let issued = ceo.ok("POST", &format!("{base}/invoices/{eur_id}/issue"), None).await;
@@ -528,7 +527,7 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     cn = ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn.clone())).await; // the saved version, edited below
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")), "{err}");
-    // ... and an open credit cannot be applied to another invoice at another rate.
+    // ... while an open credit is applied to another invoice at another rate, its exchange difference booked (B063).
     let due = issued["totals"]["due"].as_str().unwrap().to_string();
     let today = time::OffsetDateTime::now_utc().date().to_string();
     ceo.ok(
@@ -544,10 +543,12 @@ async fn concurrent_writes_fx_credit_and_provider_errors() {
     let other = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice("EUR", Some("4.2")))).await;
     let other_id = other["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &format!("{base}/invoices/{other_id}/issue"), None).await;
-    let (status, err) = ceo
-        .call("POST", &format!("{base}/invoices/{cn_id}/apply-credit"), Some(json!({ "invoice_id": other_id })))
-        .await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("exchange_rate_mismatch")));
+    let applied =
+        ceo.ok("POST", &format!("{base}/invoices/{cn_id}/apply-credit"), Some(json!({ "invoice_id": other_id }))).await;
+    assert_eq!(
+        (applied["payments"][0]["rate"].as_str(), applied["totals"]["due"].as_str()),
+        (Some("4.2"), Some("0.00"))
+    );
 
     // A provider answering 200 with an HTML page records nothing but the attempt: the document is queued for a
     // retry, which reuses the same key.

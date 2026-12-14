@@ -35,6 +35,7 @@ use crate::error::{AppError, AppResult};
 use crate::invoices::{self, Payment, Stored};
 use crate::validate::{Errors, Input};
 use crate::{AppState, crypto, rfc3339};
+use time::macros::offset;
 
 /// Stored on the invoice document (encrypted with it).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -133,6 +134,9 @@ pub struct OnlineRefund {
     pub recorded: Option<Uuid>,
     /// Closed by an owner or admin who checked the provider's dashboard: their note.
     pub note: Option<String>,
+    /// The provider's clearing account it was paid back from, set when it was booked (B062); else 1010.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -140,11 +144,17 @@ pub struct OnlineRefund {
 pub struct PaymentSettings {
     pub provider: String,
     pub secret_key: Option<String>,
+    /// Stripe balance transactions read so far (B062, `sync_balance`): the `created` time (Unix seconds) of the last
+    /// one, and when they were last read. Kept by the server (`put_settings` copies only the provider and the key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_cursor: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_read_at: Option<String>,
 }
 
 impl Default for PaymentSettings {
     fn default() -> Self {
-        Self { provider: "none".into(), secret_key: None }
+        Self { provider: "none".into(), secret_key: None, balance_cursor: None, balance_read_at: None }
     }
 }
 
@@ -155,6 +165,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/refunds", post(refund))
         .route("/api/companies/{cid}/invoices/{id}/refunds/{refund}/resolve", post(resolve_refund))
         .route("/api/companies/{cid}/payments/sync", post(sync_all))
+        .route("/api/companies/{cid}/payments/balance-sync", post(balance_sync))
 }
 
 /// The customer's side of an on-demand provider's stable link (no session: the link is the key).
@@ -733,6 +744,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // A charge dated in a closed period (its return filed before the sync saw it) is booked on the first open
     // day after it, as a refund confirmed then is: the filed period's books stay as they were filed.
     let locked = if found.is_empty() { Vec::new() } else { crate::filings::filed_vat_periods(&st.db, ctx.id).await? };
+    // From its switch date a provider's receipts go to its clearing account (B062), paid out net of fees later.
+    let clearing = if found.is_empty() { None } else { Some(crate::bank::Clearing::load(st, ctx).await?) };
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
     // balance holds what came before), and from the issue date to today.
     let issued = crate::validate::parse_date(&s.doc.input.issue_date);
@@ -791,6 +804,7 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             date = crate::filings::first_open_day(&locked, d).to_string();
         }
         let id = Uuid::now_v7();
+        let account = clearing.as_ref().and_then(|c| c.code(&provider, &date));
         s.doc.payments.push(Payment {
             id,
             date,
@@ -800,7 +814,9 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             online: true,
             provider: Some(provider),
             applied_with: None,
-            account: None,
+            account,
+            rate: None,
+            deposit: None,
         });
         added.push(id);
     }
@@ -1324,12 +1340,17 @@ async fn store_refund(
         (None, true) => confirmed_on(st, ctx).await?,
         (None, false) => String::new(),
     };
+    // Paid back out of the provider's clearing account from its switch date (B062).
+    let account = match r.status.as_str() {
+        "refunded" => crate::bank::Clearing::load(st, ctx).await?.code(&r.provider, &date),
+        _ => None,
+    };
     for _ in 0..3 {
         let mut inv = invoices::load(st, ctx, inv_id).await?;
         let Some(i) = inv.doc.online_refunds.iter().position(|x| x.id == r.id && x.status == "pending") else {
             return Ok(());
         };
-        inv.doc.online_refunds[i] = r.clone();
+        inv.doc.online_refunds[i] = OnlineRefund { account: account.clone(), ..r.clone() };
         let mut ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": r.id });
         let saved = if let (Some(cn_id), "refunded") = (r.credit_note_id, r.status.as_str()) {
             let pid = Uuid::now_v7();
@@ -1344,7 +1365,9 @@ async fn store_refund(
                 online: true,
                 provider: Some(r.provider.clone()),
                 applied_with: None,
-                account: None,
+                account: account.clone(),
+                rate: None,
+                deposit: None,
             });
             invoices::save_all(st, ctx, &mut [&mut inv, &mut cn]).await.map(|_| Some((pid, cn)))
         } else {
@@ -1372,6 +1395,157 @@ async fn store_refund(
         return Ok(());
     }
     Err(AppError::conflict("invoice_changed", "The invoice changed meanwhile; the refund is checked again shortly"))
+}
+
+// ---------------------------------------------------------------------------
+// Stripe balance: the statement of the Stripe clearing account (B062)
+// ---------------------------------------------------------------------------
+
+/// How long opening the app waits before reading Stripe's balance transactions again (`automate`).
+const BALANCE_EVERY: time::Duration = time::Duration::minutes(10);
+
+/// Stripe balance transactions as statement lines of the Stripe clearing account: each transaction once (its id is
+/// the line's key), a charge for its gross with the payment intent as reference (the receipt recorded from the
+/// Checkout Session has it: the bank reconciliation matches them), its fee as a line of its own (`<id>:fee`, booked
+/// by `bank::book_fees`), refunds, disputes, adjustments and payouts as they are. A malformed entry is skipped.
+pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
+    let mut out = Vec::new();
+    for x in page["data"].as_array().into_iter().flatten() {
+        let (Some(id), Some(created), Some(amount)) = (x["id"].as_str(), x["created"].as_i64(), x["amount"].as_i64())
+        else {
+            continue;
+        };
+        let Some(date) = OffsetDateTime::from_unix_timestamp(created).ok().map(|t| t.to_offset(offset!(+4)).date())
+        else {
+            continue;
+        };
+        let currency: String =
+            x["currency"].as_str().unwrap_or_default().chars().take(3).collect::<String>().to_ascii_uppercase();
+        let scale = stripe_scale(&currency);
+        let kind: String = x["type"].as_str().unwrap_or("adjustment").chars().take(40).collect();
+        let source = &x["source"];
+        let source_id = source.as_str().or(source["id"].as_str()).unwrap_or(id);
+        let reference = match kind.as_str() {
+            "charge" | "payment" => source["payment_intent"].as_str().unwrap_or(source_id),
+            _ => source_id,
+        };
+        let line = |key: String, amount: i64, description: String, reference: &str| crate::bank::FeedLine {
+            id: key,
+            currency: currency.clone(),
+            line: crate::bank::Line {
+                date,
+                amount: Decimal::new(amount, scale),
+                description,
+                reference: Some(reference.chars().take(200).collect()),
+                counterparty: Some("Stripe".into()),
+                balance: None,
+            },
+        };
+        let what = match kind.as_str() {
+            "charge" | "payment" => "Stripe charge".to_string(),
+            "refund" | "payment_refund" => "Stripe refund".to_string(),
+            "payout" => "Stripe payout".to_string(),
+            // Stripe's fees billed on their own (Billing, Radar, conversion, Stripe Tax) are booked as a charge's fee.
+            "stripe_fee" | "stripe_fx_fee" | "tax_fee" => format!("Stripe fee {kind}"),
+            other => format!("Stripe {}", other.replace('_', " ")),
+        };
+        out.push(line(id.into(), amount, what, reference));
+        if let Some(fee) = x["fee"].as_i64().and_then(i64::checked_neg).filter(|f| *f != 0) {
+            out.push(line(format!("{id}:fee"), fee, format!("Stripe fee {kind}"), id));
+        }
+    }
+    out
+}
+
+/// Reads Stripe's balance transactions since the last read into the Stripe clearing account (`balance_lines`, never
+/// twice), books its fees (`bank::book_fees`) and reconciles what is clear (`bank::automate`: a charge with its
+/// receipt). Only transactions from the account's switch date are read. One read at a time per company; unless
+/// `force`, at most every 10 minutes. The restricted key needs "Balance transactions: read".
+pub async fn sync_balance(st: &AppState, ctx: &CompanyCtx, force: bool) -> AppResult<Value> {
+    if ctx.role < Role::Accountant {
+        return Ok(json!({ "skipped": "role" }));
+    }
+    let settings = load_settings(st, ctx).await?;
+    let (Ok(key), Some((account, _, since))) =
+        (require_stripe(&settings), crate::bank::clearing_account(st, ctx, "stripe").await?)
+    else {
+        return Ok(json!({ "skipped": "not_configured" }));
+    };
+    let recent = settings
+        .balance_read_at
+        .as_deref()
+        .and_then(|t| OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok())
+        .is_some_and(|t| OffsetDateTime::now_utc() - t < BALANCE_EVERY);
+    if recent && !force {
+        return Ok(json!({ "skipped": "recent" }));
+    }
+    let Some(lease) = crate::try_lock(&st.db, &format!("stripe-balance:{}", ctx.id)).await? else {
+        return Ok(json!({ "skipped": "busy" }));
+    };
+    let key = key.to_string();
+    let done = async {
+        let start = since.midnight().assume_offset(offset!(+4)).unix_timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Stripe lists newest first: the time since the cursor is read a week at a time, oldest week first, each week
+        // to its last page, so a read cut short never skips older transactions. At most 26 weeks a read; the rest next
+        // time. The last hour is read again each time (a transaction listed late is still found; its key skips it).
+        const WEEK: i64 = 7 * 86_400;
+        let (mut from, mut lines) = (settings.balance_cursor.unwrap_or(start).max(start), Vec::new());
+        for _ in 0..26 {
+            if from > now {
+                break;
+            }
+            let mut after = None::<String>;
+            loop {
+                let mut asked = vec![
+                    ("limit", "100".to_string()),
+                    ("created[gte]", from.to_string()),
+                    ("created[lt]", (from + WEEK).to_string()),
+                    ("expand[]", "data.source".into()),
+                ];
+                if let Some(a) = &after {
+                    asked.push(("starting_after", a.clone()));
+                }
+                let page = stripe(st, &key, reqwest::Method::GET, "/v1/balance_transactions", &asked, None).await?;
+                lines.extend(balance_lines(&page));
+                after =
+                    page["data"].as_array().and_then(|d| d.last()).and_then(|x| x["id"].as_str()).map(str::to_string);
+                if page["has_more"] != true || after.is_none() {
+                    break;
+                }
+            }
+            from += WEEK;
+        }
+        let last = from.min(now - 3600).max(start);
+        let (imported, duplicates, skipped) = crate::bank::feed_import(st, ctx, account, "stripe", &lines).await?;
+        // Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts (stripe.com/ae/legal/ssa, s. 12).
+        let fees = crate::bank::book_fees(st, ctx, account, "Stripe fee", ("Stripe", "IE")).await?;
+        let mut tx = ctx.begin(&st.db).await?;
+        // Read again under the row's lock: a key saved meanwhile (`put_settings`) is kept, only the cursor moves.
+        sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
+        let mut current = load_settings(st, ctx).await?;
+        (current.balance_cursor, current.balance_read_at) = (Some(last), Some(rfc3339(OffsetDateTime::now_utc())));
+        sqlx::query("UPDATE companies SET payments_enc = $2 WHERE id = $1")
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "companies-payments", ctx.id, &current))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok::<_, AppError>(json!({ "imported": imported, "duplicates": duplicates, "skipped": skipped, "fees": fees }))
+    }
+    .await;
+    lease.release().await;
+    let mut out = done?;
+    // Automation matches right after this (`registry::automate`); a read a member asked for matches here.
+    if force {
+        out["matched"] = crate::bank::automate(st, ctx).await?;
+    }
+    Ok(out)
+}
+
+async fn balance_sync(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    Ok(Json(sync_balance(&st, &ctx, true).await?))
 }
 
 /// Asks the providers again about the invoice's pending refunds (each at most once a minute) and stores

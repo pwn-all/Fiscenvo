@@ -44,6 +44,7 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("ledger_settings", "ledger"),
     ("fixed_assets", "ledger"),
     ("budgets", "ledger"),
+    ("fx_revaluations", "ledger"),
     ("filings", "tax"),
     ("reminder_log", "tax"),
     ("company_holidays", "tax"),

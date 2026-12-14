@@ -129,7 +129,7 @@ Partly.
 | Payments: payment date | Yes | GL `Cash Receipt` / `Cash Disbursement` rows on the payment date |
 | GL: source type (AR, AR cancel, AP, AP cancel, cash book, journals) | Yes | `SourceType` (FAF.md "General ledger"); receivables written off as bad debts are `AR Cancel` (`faf.rs` `source_type`) |
 | GL: customer and supplier GL/ID, source document ID | Yes | `Name` and `SourceDocumentID` in the GL; the cross-reference maps each document's `TransactionID`s to its party id |
-| GL: debit and credit in actual currency and AED; VAT amounts | Partly | AED only; VAT as postings to 1300/2100 |
+| GL: debit and credit in actual currency and AED; VAT amounts | Yes | The FAF GL section is AED (its columns are fixed); the in-app general ledger (`GET /ledger/reports/general-ledger`, its CSV export) shows each receivable, payable and payment line's amount in the document's currency beside the AED (`fcy`). VAT as postings to 1300/2100 |
 | Product file: product/service reference, description, VAT code | Yes | Items' id, SKU, description and tax category: companion file `ProdMasterStart`; the cross-reference gives each supply line its `ProductID` |
 | VAT rounding statement | Yes | [checklist.md → VAT rounding](checklist.md#requirements-document-section-3-summary); `calc.rs` `round2` |
 

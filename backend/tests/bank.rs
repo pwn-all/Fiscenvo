@@ -978,3 +978,290 @@ async fn bank_payments_post_to_the_line_account() {
     assert_eq!(balance(&code).as_deref(), Some("-105.00"), "in 1,050, out 1,050 and 105: {tb}");
     assert_eq!(balance("1010"), None, "nothing moved on the main account: {tb}");
 }
+
+/// A signed-in owner's company (Falcon Trading, Dubai), its first bank account (1010, AED) and a customer.
+async fn falcon(app: &axum::Router, who: &str) -> (Browser, String, Value, String) {
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(app);
+    ceo.register("Aisha", &format!("{who}-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" }
+    });
+    let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/companies/{cid}");
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await;
+    let acc = json!({ "name": "Current", "iban": "AE070331234567890123456" });
+    let acc = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(acc)).await;
+    (ceo, base, customer, acc["id"].as_str().unwrap().to_string())
+}
+
+/// The debit-less-credit balance of `code` in the accrual trial balance at `as_of`.
+async fn balance(b: &mut Browser, base: &str, as_of: &str, code: &str) -> rust_decimal::Decimal {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={as_of}"), None).await;
+    let d = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    tb["rows"].as_array().unwrap().iter().filter(|r| r["code"] == code).map(|r| d(&r["debit"]) - d(&r["credit"])).sum()
+}
+
+fn dec(s: &str) -> rust_decimal::Decimal {
+    s.parse().unwrap()
+}
+
+/// B011: a write runs to its end when the client goes away. A bank match whose request is dropped after 1 ms still
+/// records the payment with the line (the line matched and the invoice paid together); a second match of the same
+/// invoice is answered `already_linked`-style (`amount_exceeds_due`), never "being matched". Mark-sent of a batch its
+/// credit note covers, dropped at once, still ends paid.
+#[tokio::test]
+async fn bank_writes_finish_when_the_client_disconnects() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, customer, acc) = falcon(&app, "disconnect").await;
+    let (bank, inv) = (format!("{base}/bank"), issue(&mut ceo, &base, &customer).await);
+    let statement = "Date,Description,Amount\n2026-12-05,TT OASIS RETAIL,1050.00\n2026-12-06,TT OASIS AGAIN,1050.00\n";
+    ceo.ok("POST", &format!("{bank}/accounts/{acc}/import"), Some(json!({ "content": statement }))).await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = tx["TT OASIS RETAIL"]["id"].as_str().unwrap().to_string();
+    let body = json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] }).to_string();
+    let req = ceo.request("POST", &format!("{bank}/transactions/{line}/match"), &body, true);
+    use tower::ServiceExt;
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(1), app.clone().oneshot(req)).await;
+    assert!(cut.is_err(), "the client went away before the answer");
+    let inv_url = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    let mut done = false;
+    for _ in 0..200 {
+        let l = ceo.ok("GET", &format!("{bank}/transactions?status=matched"), None).await;
+        let paid = ceo.ok("GET", &inv_url, None).await["payment_status"] == "paid";
+        let matched = l["items"].as_array().unwrap().iter().any(|t| t["id"] == line.as_str());
+        if matched && paid {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(done, "the match ran to its end");
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1010").await, dec("1050.00"));
+    let again = tx["TT OASIS AGAIN"]["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{again}/match"),
+            Some(json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["links"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("amount_exceeds_due"))
+    );
+
+    // A batch its credit note covers (nothing for a bank line to pay): sent and dropped at once, it ends paid.
+    ceo.ok(
+        "POST",
+        &format!("{base}/suppliers"),
+        Some(json!({ "name": "Omicron Ltd", "iban": "AE110300000000555666777" })),
+    )
+    .await;
+    let doc = |number: &str, credit: bool| {
+        json!({ "date": "2026-12-01", "supplier_name": "Omicron Ltd", "document_number": number,
+        "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5",
+        "treatment": "standard", "credit_note": credit, "paid_at": "2026-12-30", "payment_method": "bank_transfer" })
+    };
+    let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(doc("OM-1", false))).await;
+    ceo.ok("POST", &format!("{base}/expenses"), Some(doc("OM-C1", true))).await;
+    let batch = ceo
+        .ok("POST", &format!("{base}/payment-batches"), Some(json!({ "account_id": acc, "expense_ids": [bill["id"]] })))
+        .await;
+    assert_eq!(batch["total"], "0.00", "{batch}");
+    let b = batch["id"].as_str().unwrap();
+    let req = ceo.request("POST", &format!("{base}/payment-batches/{b}/mark-sent"), "", true);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), app.clone().oneshot(req)).await;
+    let mut status = String::new();
+    for _ in 0..200 {
+        status =
+            ceo.ok("GET", &format!("{base}/payment-batches/{b}"), None).await["status"].as_str().unwrap().to_string();
+        if status == "paid" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, "paid", "sent and settled, though nobody waited for the answer");
+}
+
+/// B064 and B063 on the bank side. Cheques recorded into undeposited funds (1170) on 5 and 6 December are deposited
+/// by one line on 8 December: suggested together, matched as recorded payments (`payment`), 1170 nets to zero and
+/// the bank is debited on the 8th; a second line cannot reconcile them again (`409 already_reconciled`); undoing the
+/// line puts them back in 1170. A transfer typed on its invoice (1010) moves to the line's account and date. A USD
+/// invoice at 3.6725 paid AED 3,680 into the AED account books a 7.50 gain.
+#[tokio::test]
+async fn bank_matches_recorded_receipts_and_other_currencies() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let (mut ceo, base, customer, acc) = falcon(&app, "receipts").await;
+    let bank = format!("{base}/bank");
+    let second = ceo.ok("POST", &format!("{bank}/accounts"), Some(json!({ "name": "Savings" }))).await;
+    assert_eq!(second["ledger_code"], "1011");
+    let (a, b, c) = (
+        issue(&mut ceo, &base, &customer).await,
+        issue(&mut ceo, &base, &customer).await,
+        issue(&mut ceo, &base, &customer).await,
+    );
+    let pay = |inv: &Value| format!("{base}/invoices/{}/payments", inv["id"].as_str().unwrap());
+    // Deposit accounts: a bank account, cash, undeposited funds; nothing else.
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &pay(&a),
+            Some(json!({ "date": "2026-12-05", "amount": "1050", "method": "20", "account": "1100" })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["account"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let (status, err) = ceo
+        .call("POST", &pay(&a), Some(json!({ "date": "2026-12-05", "amount": "1050", "method": "20", "rate": "3.7" })))
+        .await;
+    assert_eq!(
+        (status, err["fields"]["rate"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "AED: no rate"
+    );
+    ceo.ok("POST", &pay(&a), Some(json!({ "date": "2026-12-05", "amount": "1050", "method": "20", "reference": "CHQ 101", "account": "1170" }))).await;
+    ceo.ok("POST", &pay(&b), Some(json!({ "date": "2026-12-06", "amount": "1050", "method": "20", "reference": "CHQ 102", "account": "1170" }))).await;
+    ceo.ok(
+        "POST",
+        &pay(&c),
+        Some(json!({ "date": "2026-12-03", "amount": "1050", "method": "30", "reference": "TT-77" })),
+    )
+    .await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-07", "1170").await, dec("2100.00"));
+    let statement =
+        "Date,Description,Amount\n2026-12-08,CHEQUE DEPOSIT 2 ITEMS,2100.00\n2026-12-09,CHEQUE DEPOSIT AGAIN,2100.00\n";
+    ceo.ok("POST", &format!("{bank}/accounts/{acc}/import"), Some(json!({ "content": statement }))).await;
+    let savings = "Date,Description,Amount\n2026-12-04,TT-77 OASIS RETAIL,1050.00\n";
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{}/import", second["id"].as_str().unwrap()),
+        Some(json!({ "content": savings })),
+    )
+    .await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let id = |d: &str| tx[d]["id"].as_str().unwrap().to_string();
+    let sugg = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", id("CHEQUE DEPOSIT 2 ITEMS")), None).await;
+    let set = sugg
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "payment" && s["links"].is_array())
+        .unwrap_or_else(|| panic!("{sugg}"));
+    let links = set["links"].clone();
+    assert_eq!(links.as_array().unwrap().len(), 2, "{set}");
+    ceo.ok(
+        "POST",
+        &format!("{bank}/transactions/{}/match", id("CHEQUE DEPOSIT 2 ITEMS")),
+        Some(json!({ "links": links })),
+    )
+    .await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-07", "1170").await, dec("2100.00"), "in hand until the deposit");
+    assert_eq!(balance(&mut ceo, &base, "2026-12-08", "1170").await, dec("0"));
+    assert_eq!(balance(&mut ceo, &base, "2026-12-08", "1010").await, dec("2100.00"));
+    // A deposited payment is taken back by undoing the line, not deleted on its own.
+    let pid = format!(
+        "{base}/invoices/{}/payments/{}",
+        links[0]["id"].as_str().unwrap(),
+        links[0]["payment_id"].as_str().unwrap()
+    );
+    let (status, err) = ceo.call("DELETE", &pid, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("payment_linked")));
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{}/match", id("CHEQUE DEPOSIT AGAIN")),
+            Some(json!({ "links": links })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")), "{err}");
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("CHEQUE DEPOSIT 2 ITEMS")), None).await;
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1170").await, dec("2100.00"), "undone: in hand again");
+    // The transfer typed on its invoice (1010, 3 December) arrived in savings on the 4th: its reference is in the
+    // bank's text, so the import's automation matched it, moving it to the line's account and date.
+    assert_eq!(
+        (tx["TT-77 OASIS RETAIL"]["status"].as_str(), tx["TT-77 OASIS RETAIL"]["by"].as_str()),
+        (Some("matched"), Some("auto"))
+    );
+    let c_url = format!("{base}/invoices/{}", c["id"].as_str().unwrap());
+    let moved = ceo.ok("GET", &c_url, None).await;
+    assert_eq!(
+        (moved["payments"][0]["date"].as_str(), moved["payments"][0]["account"].as_str()),
+        (Some("2026-12-04"), Some("1011"))
+    );
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1011").await, dec("1050.00"));
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("TT-77 OASIS RETAIL")), None).await;
+    let back = ceo.ok("GET", &c_url, None).await;
+    assert_eq!(
+        (back["payments"][0]["date"].as_str(), back["payments"][0]["account"].as_str()),
+        (Some("2026-12-03"), None)
+    );
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "1011").await, dec("0"));
+    let tt = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", id("TT-77 OASIS RETAIL")), None).await;
+    assert_eq!((tt[0]["kind"].as_str(), tt[0]["confidence"].as_str()), (Some("payment"), Some("high")), "{tt}");
+
+    // B063: a USD invoice paid in dirhams. Matched without its dollar amount: refused.
+    let usd = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-01", "currency": "USD",
+                      "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000000",
+                      "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                 "unit_price": "952.38", "tax_category": "S" }] });
+    let d = ceo.ok("POST", &format!("{base}/invoices"), Some(usd)).await;
+    let inv = ceo.ok("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await;
+    assert_eq!(inv["totals"]["tax_inclusive"], "1000.00");
+    ceo.ok(
+        "POST",
+        &format!("{bank}/accounts/{acc}/import"),
+        Some(json!({ "content": "Date,Description,Amount\n2026-12-10,USD CLIENT,3680.00\n" })),
+    )
+    .await;
+    let tx = lines_by_ref(&ceo.ok("GET", &format!("{bank}/transactions"), None).await);
+    let line = tx["USD CLIENT"]["id"].as_str().unwrap().to_string();
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{bank}/transactions/{line}/match"),
+            Some(json!({ "links": [{ "kind": "invoice", "id": inv["id"] }] })),
+        )
+        .await;
+    assert_eq!((status, err["fields"]["links"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("amount_required")));
+    let body = json!({ "links": [{ "kind": "invoice", "id": inv["id"], "amount": "1000" }] });
+    ceo.ok("POST", &format!("{bank}/transactions/{line}/match"), Some(body)).await;
+    let paid = ceo.ok("GET", &format!("{base}/invoices/{}", inv["id"].as_str().unwrap()), None).await;
+    assert_eq!(paid["payment_status"], "paid");
+    assert_eq!(balance(&mut ceo, &base, "2026-12-31", "7300").await, dec("-7.50"), "a gain of 7.50");
+    let report = ceo.ok("GET", &format!("{base}/ledger/reports/fx?from=2026-12-01&to=2026-12-31"), None).await;
+    assert_eq!(
+        (report["currencies"][0]["currency"].as_str(), report["currencies"][0]["realised"].as_str()),
+        (Some("USD"), Some("7.50")),
+        "{report}"
+    );
+    let gl = ceo
+        .ok("GET", &format!("{base}/ledger/reports/general-ledger?account=1100&from=2026-12-01&to=2026-12-31"), None)
+        .await;
+    let fcy: Vec<&Value> = gl["lines"].as_array().unwrap().iter().filter_map(|l| l.get("fcy")).collect();
+    assert!(fcy.iter().any(|f| f["currency"] == "USD" && f["amount"] == "1000.00"), "{gl}");
+}

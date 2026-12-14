@@ -28,13 +28,15 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 
 ### Accounts reserved for a role
 
-1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions
-payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6950 Bad debts and 7150
-Interest expense (`ledger::ROLE_ACCOUNTS`) are kept for a role: input VAT of bills unpaid six months after their due
-date or written off by their supplier ([below](#input-vat-of-unpaid-bills)), supplier advances and the
-`employee_benefits` category ([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)),
-receivables written off ([Bad debts](#bad-debts); the code is computed when written off and kept on the write-off),
-and interest, where journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310
+Pension contributions payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6950 Bad
+debts, 7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are kept for a role:
+cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of bills unpaid six
+months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)), revaluation runs
+([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
+([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)), receivables written off
+([Bad debts](#bad-debts); the code is computed when written off and kept on the write-off), and interest, where
+journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
 that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
@@ -69,7 +71,7 @@ default account stays out of that company's chart. Moving them now would move po
 
 | | Accrual (default, IFRS / IFRS for SMEs) | Cash (Ministerial Decision No. 114 of 2023) |
 |---|---|---|
-| Revenue | On the invoice date, or spread by days over the invoice's service period (`period_start`–`period_end`), or on an earlier/later date of supply | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
+| Revenue | On the date of supply ([below](#date-of-supply)), or spread by days over the invoice's service period (`period_start`–`period_end`) | When the payment is received, earliest receipt first whatever order they were recorded in, each split into sales and VAT in the invoice's proportion (the receipt that completes the invoice takes the rounding, so the parts add up to its sales and VAT); money beyond the amount still due (e.g. two payment links both paid) is a credit on the customer (1100), not revenue or VAT, on both bases |
 | Costs | On the expense date, or spread by days over the expense's service period | On `paid_at` (default: the expense date) |
 | Capital purchases | Fixed asset (1500), depreciated monthly | Cost when paid (no depreciation) |
 | Payroll | Pay at the run's month end through 2200 Salaries payable; gratuity provision (2300) | Net pay when the run is paid; no provision: gratuity is a cost when, and only as far as, money leaves a bank or cash account (10xx) against it, paid from 2300 or from another liability a journal moved it to first (e.g. 2200); money coming back (e.g. a reversed payment) undoes the cost |
@@ -77,6 +79,21 @@ default account stays out of that company's chart. Moving them now would move po
 | Availability | Always | Revenue measured on the cash basis up to AED 3,000,000 |
 
 The company setting is the default; every report and `profit_and_loss` can show either basis.
+
+### Date of supply
+
+An invoice's entry (receivable, output VAT, revenue) is booked on its **date of supply** (`supply_date`, else the issue
+date: `filings::tax_date`), the day its VAT return counts it (Federal Decree-Law No. 8 of 2017, Art. 25-26). An invoice
+supplied on 28 December 2026 and issued on 5 January 2027 books its 2100 credit on 28 December: the Q4 2026 return and
+the Q4 movement of 2100 agree, and the return's reconciliation with the books shows no timing difference
+([TAX-FILING.md](TAX-FILING.md#reconciliation-with-the-books)). A deemed supply books its VAT on that day too. The date
+of supply is never after the issue date (`422 supply_date: out_of_range`), and a credit or debit note has none: it is
+booked on its own date. Issuing is refused (`409 period_locked`) when the date of supply is in a closed period.
+
+The rule is recorded on each document when it is issued (`booked_on_supply`); documents issued before it keep their
+entry on the issue date (with their revenue moved to an earlier date of supply through 1150 Accrued income, and a fixed
+asset's income on its date of supply, `asset_income_on_supply`), so closed books never move. The cash basis is
+unchanged: revenue when received.
 
 ### Service periods ("advance payments")
 
@@ -114,8 +131,14 @@ point, payment days, spread months) must lie in an open period.
 
 **Which bank account.** Payments the bank reconciliation records post to the ledger account of the
 statement's bank account (1010, 1011…): an invoice payment from a matched line (`Payment.account`), the
-payment of an imported bill a line settles and an expense made from a line (`paid_account`). Other payments
-use 1010 (or cash, 1160, 2210 by their method).
+payment of an imported bill a line settles and an expense made from a line (`paid_account`). A payment typed
+on an invoice can name the account it went to (`account`: a bank account, 1000 cash or 1170 Undeposited funds;
+[BANK.md](BANK.md#recorded-receipts)), and a payment provider's receipts from its switch date go to its clearing
+account ([BANK.md](BANK.md#payment-providers)). Other payments use 1010 (or cash, 1160, 2210 by their method).
+
+**Deposits.** Money in hand (1000 Cash, 1170 Undeposited funds) that a bank line deposits stays on its own day in
+its account, and a deposit entry (source `deposit`) moves it to the line's bank account on the line's date: Dr 101x /
+Cr 1170, on either basis. A receipt typed as a bank payment moves instead to the line's account and date.
 
 An expense paid by an employee (`payment_method: "employee"`, the receipts of an approved expense claim)
 credits **2210 Employee reimbursements payable** on its date. The reimbursement (a matched bank line or a
@@ -147,6 +170,42 @@ These entries (source `vat_recovery`, SourceType `General Journal` in the FAF) a
 purchases, invoices and VAT calendar like every other posting, on both bases, and use the same figures as
 the VAT return; without a VAT calendar they are not made and residual VAT stays in 1300.
 
+## Exchange differences
+
+Documents and their VAT stay at the document's rate (Decree-Law Art. 69). A payment carries the rate it was worth
+(`rate`, AED per unit): typed, implied by the bank line that recorded it, or the day's rate of the company's provider
+([FX-RATES.md](FX-RATES.md#exchange-differences)). What it settles of the receivable or payable is at the document's rate;
+what reached or left the bank at its own; the difference is a **realised exchange difference** on **7300** (IAS 21.28),
+in the payment's entry, on both bases:
+
+| Paid | Debit | Credit |
+| --- | --- | --- |
+| A USD 1,000 invoice at 3.6725, received at 3.6700 | Bank 3,670.00, 7300 2.50 | 1100 3,672.50 |
+| The same received at 3.6800 | Bank 3,680.00 | 1100 3,672.50, 7300 7.50 |
+| A USD 100 bill at 3.6725, paid at 3.7000 | 2000 367.25, 7300 2.75 | Bank 370.00 |
+
+A refund on a credit note and a supplier credit note's money back work the other way round. **Credit applied**
+between an invoice and a credit note at different rates is accepted: the invoice books the difference on the day it is
+applied (its receivable at its rate against the credit at the credit note's), so 1100 nets to zero once both are
+settled; a supplier credit note applied to a bill (by hand or set off in a payment batch) the same on the bill's side
+(2000), and an advance applied leaves 1450 at the advance's rate, the difference in the bill's entry. On the cash basis
+applied credit books nothing. Payments recorded before rates were kept have none and post at
+the document's rate as before.
+
+**Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
+of a day, what the books hold in other currencies (IAS 21.23 monetary items): open invoices and credit notes (1100) and
+open bills and supplier credit notes (2000) at their document's rate, and the balances of foreign-currency bank, card
+and clearing accounts at the account's rate (their opening balance and the lines matched or posted, not lines still to
+reconcile), all at the run's closing rate (typed, else the Central Bank of the UAE's
+for that day). The difference posts to **7310 Unrealised exchange differences** (source `fx_revaluation`, one entry per
+currency) and is **reversed the next day**, so the settlement later books the whole difference as realised. Example:
+an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to 7310 that day and takes it back on
+1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only (the cash basis books money only),
+one per day (`409 conflict`), and refused (and kept) when the day or the next is in a closed period
+(`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange differences) gives the
+realised and unrealised amounts per currency with what makes them up; the general ledger shows each receivable,
+payable and payment line's amount in the document's currency (`fcy`).
+
 ## Fixed assets
 
 The register holds manual assets (cost, acquisition date, residual value, useful life in months,
@@ -167,7 +226,7 @@ invoice** in the asset's form opens such an invoice. When the invoice is issued,
 
 | Where | What |
 | ----- | ---- |
-| Invoice (accrual) | Receivable and VAT (2100) as on any invoice; the line's net to **4100 Other income**, not 4000 Sales, on the date of supply: supplied in another month than the invoice, it waits in 1150 Accrued income until the invoice (or 2400 until a later supply) |
+| Invoice (accrual) | Receivable and VAT (2100) as on any invoice, on the date of supply ([Date of supply](#date-of-supply)); the line's net to **4100 Other income**, not 4000 Sales (an invoice issued before entries were booked on the date of supply kept its entry on the issue date and its asset income waited in 1150 Accrued income) |
 | Register | The asset is disposed of at the invoice's tax date with the line's net (AED) as proceeds (`sale` on the asset). The disposal entry debits 4100 with those proceeds instead of the bank, and books cost (1500), accumulated depreciation (1590) and the gain (4100) or loss (7900) as before: 4100 keeps only the gain |
 | Cash basis | The receipts credit the line's share to 4100 (no sales); the register posts no disposal of its own |
 
@@ -471,7 +530,11 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/reports/profit-and-loss?from&to&basis` | viewer | `ProfitAndLoss` |
 | GET | `/reports/balance-sheet?as_of&basis` | viewer | `BalanceSheet` (earnings of earlier and current financial years shown separately) |
 | GET | `/reports/trial-balance?as_of&basis` | viewer | `TrialBalance` |
-| GET | `/reports/general-ledger?account&from&to&basis` | viewer | opening, lines with running balance, closing |
+| GET | `/reports/general-ledger?account&from&to&basis` | viewer | opening, lines with running balance and `fcy` (`{ currency, amount }` in the document's currency, on receivable, payable and payment lines), closing |
+| GET | `/reports/fx?from&to` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
+| GET | `/fx-revaluations` | viewer | runs, newest first: `{ id, date, rates, sources, effect }` (`effect`: the gain per currency on its day) |
+| POST | `/fx-revaluations` | accountant | `{ date, rates?: { USD: "3.68" } }` → `201` run; each currency the books hold that day at the rate given, else the Central Bank's (`422 rates.<CUR>: required` when none); `422 date: out_of_range` (future); `409 conflict` (the day has one); `409 period_locked`; `409 no_free_code` (7310) |
+| DELETE | `/fx-revaluations/:id` | accountant | `204`; `409 period_locked` when its day or the next is closed |
 
 `capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
 first_use?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal?, transferred?, continues? }`.
@@ -507,9 +570,12 @@ bank import that have revisions are voided and kept with them ([BANK.md](BANK.md
 
 ## Known limits
 
-- Payments in a foreign currency use the invoice rate: no realised exchange differences yet. For the
-  same reason credit is applied only between documents with the same exchange rate
-  (`409 exchange_rate_mismatch`); otherwise record a refund on the credit note and a payment on the invoice.
+- A credit note must use the rate of the invoice it corrects (`409 exchange_rate_mismatch` on issue), so its VAT
+  adjustment matches the VAT charged; credit between other documents at different rates is applied with its exchange
+  difference ([Exchange differences](#exchange-differences)).
+- A payment batch pays bills at their own rates; a bill in AED is not paid from an account in another currency. A
+  revaluation restates a bank account's balance at the account's rate (lines categorised at an older rate are not
+  restated one by one).
 - Other modules may post to account codes outside the chart; they appear under their code.
 - An expense recorded as paid before a bank line is matched to it keeps the account of its payment method
   (1010 for a bank transfer), whichever bank account the line is on; only payments the reconciliation

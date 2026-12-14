@@ -1569,12 +1569,16 @@ async fn the_return_reconciles_with_the_vat_accounts() {
     assert_eq!(accounts["input"]["books"], "5.00");
     assert_eq!((&accounts["ok"], &accounts["basis"]), (&json!(true), &json!("accrual")));
     assert_eq!(accounts["output"]["unexplained"], "0.00");
-    // Delivered in Q1, invoiced in Q2: in the Q1 return, in the Q2 books.
+    // Delivered in Q1, invoiced in Q2: in the Q1 return and, booked on its date of supply (B179), in the Q1 books.
     sell(&mut b, &base, "2026-04-02", Some("2026-03-30"), "2000").await;
     let f = b.ok("GET", &q2, None).await;
-    assert_eq!((&f["vat_accounts"]["output"]["timing"], &f["vat_accounts"]["ok"]), (&json!("-100.00"), &json!(true)));
+    assert_eq!((&f["vat_accounts"]["output"]["timing"], &f["vat_accounts"]["ok"]), (&json!("0.00"), &json!(true)));
     let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
-    assert_eq!((&q1["vat_accounts"]["output"]["timing"], &q1["vat_accounts"]["ok"]), (&json!("100.00"), &json!(true)));
+    assert_eq!(
+        (&q1["vat_accounts"]["output"]["books"], &q1["vat_accounts"]["output"]["timing"]),
+        (&json!("100.00"), &json!("0.00"))
+    );
+    assert_eq!(q1["vat_accounts"]["ok"], true);
     // A correction of an earlier return and a bad debt adjustment book nothing.
     let corrections =
         json!([{ "period": "2026-01-01", "box": "1b", "amount": "400", "vat": "20", "note": "Left out" }]);

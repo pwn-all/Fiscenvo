@@ -249,6 +249,10 @@ pub struct BillPayment {
     /// The bank line or payment batch that recorded it: undone there, never deleted by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<Uuid>,
+    /// AED per unit of the bill's currency when it was paid (B063): the difference from the bill's rate is a realised
+    /// exchange difference (`ledger::bill_payments_aed`). `None`: the bill's rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Decimal>,
 }
 
 impl Default for BillPayment {
@@ -262,6 +266,7 @@ impl Default for BillPayment {
             account: None,
             applied_with: None,
             by: None,
+            rate: None,
         }
     }
 }
@@ -2132,6 +2137,9 @@ struct PaymentIn {
     /// A bank account's ledger code (`bank.rs`) or 1000 cash; else the method decides.
     account: Option<String>,
     reference: Option<String>,
+    /// AED per unit of a foreign-currency bill's currency (`BillPayment::rate`, B063); unsaid, the day's rate of the
+    /// company's provider, else the bill's own.
+    rate: Option<Decimal>,
 }
 
 /// Records a payment of a bill made outside the bank reconciliation (a cheque handed over, cash): docs/API.md "Bill
@@ -2158,9 +2166,20 @@ async fn add_payment(
     if req.account.as_ref().is_some_and(|c| c != crate::ledger::acct::CASH && !codes.contains(c)) {
         e.add("account", "invalid");
     }
+    if let Some(r) = req.rate {
+        e.decimal("rate", r, Decimal::new(1, 6), Decimal::from(100_000), 6);
+    }
     e.finish()?;
     let date = date.expect("validated");
     ensure_not_batched(&st, &ctx, &[id]).await?;
+    // A payment in another currency is worth the day's rate of the company's provider unless given (IAS 21.21-22).
+    let bill = load_one(&st, &ctx, id).await?;
+    let rate = match (req.rate, bill.data.currency.as_str()) {
+        (_, "AED") => None,
+        (Some(r), _) => Some(r),
+        (None, c) => crate::fx::lookup(&st, &ctx, false, c, date).await.ok().map(|q| q.rate),
+    }
+    .filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
@@ -2178,6 +2197,7 @@ async fn add_payment(
             method,
             reference: req.reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
             account: req.account,
+            rate,
             ..Default::default()
         });
         Ok(())
@@ -2300,12 +2320,16 @@ async fn apply_credit(
         account,
         applied_with: Some(credit_id),
         by: None,
+        // At another exchange rate the bill keeps the credit's: the difference is booked on the bill (B063,
+        // `ledger::applied_bill_fx`); an advance leaves its account at its own rate.
+        rate: (c.fx() != b.fx()).then(|| c.fx()),
     };
     let on_credit = BillPayment {
         method: "applied".into(),
         reference: b.document_number.clone(),
         account: None,
         applied_with: Some(id),
+        rate: None,
         ..on_bill.clone()
     };
     let (_, after) = change_payments(&st, &mut tx, &ctx, id, false, |_, list| {

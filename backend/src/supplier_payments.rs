@@ -425,13 +425,19 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
                     account: None,
                     applied_with: Some(*credit),
                     by: Some(b.id),
+                    rate: None,
                 };
                 let other = expenses::BillPayment { applied_with: Some(bill), ..applied.clone() };
-                for (id, p) in [(bill, applied), (*credit, other)] {
+                // The credit note first: at another exchange rate its rate goes on the bill's entry, and the bill books
+                // the difference (B063, `ledger::applied_bill_fx`).
+                let mut rate = None;
+                for (id, mut p) in [(*credit, other), (bill, applied)] {
                     expenses::change_payments(st, &mut *tx, ctx, id, false, |e, list| {
                         if p.amount > e.open_balance() || !e.booked() {
                             return Err(batch_changed());
                         }
+                        p.rate = rate.filter(|r| *r != e.data.fx());
+                        rate = Some(e.data.fx());
                         list.push(p);
                         Ok(())
                     })

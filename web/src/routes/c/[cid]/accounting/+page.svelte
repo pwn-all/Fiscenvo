@@ -12,6 +12,7 @@
 	import FixedAssets from '#lib/components/ledger/FixedAssets.svelte';
 	import CloseBooks from '#lib/components/ledger/CloseBooks.svelte';
 	import AdjustingEntries from '#lib/components/ledger/AdjustingEntries.svelte';
+	import FxRevaluation from '#lib/components/ledger/FxRevaluation.svelte';
 	import History from '#lib/components/History.svelte';
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
 	import CustomReports from '#lib/components/CustomReports.svelte';
@@ -67,6 +68,7 @@
 		<Accounts {cid} {accounts} basis={settings.basis} limit={settings.cash_basis_limit} mode={tab === 'accounts' ? 'chart' : 'settings'} onchange={() => load(cid)} />
 		{#if tab === 'settings'}
 			<CloseBooks {cid} closed={settings.books_closed_until} onchange={() => load(cid)} />
+			<FxRevaluation {cid} />
 			<AdjustingEntries {cid} on={settings.adjusting_entries_only} onchange={() => load(cid)} />
 		{/if}
 		{#key settings}<History {cid} kind="ledger_settings" id={cid} />{/key}

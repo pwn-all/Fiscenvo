@@ -2,8 +2,8 @@
 	// Settings → Payments: card payments through the company's own Stripe account (restricted key, write-only).
 	// Self-contained (company id, on-done callback) so onboarding can embed it.
 	import { onMount } from 'svelte';
-	import { get, put } from '#lib/api.ts';
-	import { allowed, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { get, post, put } from '#lib/api.ts';
+	import { allowed, canWrite, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { PaymentSettings } from '#lib/types.ts';
 	import Field from './Field.svelte';
@@ -20,6 +20,20 @@
 			toastError(e);
 		}
 	});
+
+	// Stripe's balance as the statement of its clearing account (docs/BANK.md "Payment providers").
+	let reading = $state(false);
+	async function readBalance() {
+		reading = true;
+		try {
+			const r = await post<{ skipped?: string; imported?: number; fees?: number }>(`/api/companies/${cid}/payments/balance-sync`);
+			toast(r.skipped === 'not_configured' ? t('mny.balance_none') : t('mny.balance_synced', { imported: r.imported ?? 0, fees: r.fees ?? 0 }));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			reading = false;
+		}
+	}
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -73,6 +87,10 @@
 				/>
 				<p class="small muted">{t('paym.guidance')}</p>
 				{#if paySet.has_secret_key}<p class="small muted">{paySet.on_demand ? t('paym.on_demand') : t('paym.links')}</p>{/if}
+				<p class="small muted">{t('mny.balance_hint')}</p>
+				{#if paySet.has_secret_key && canWrite()}
+					<div class="row"><button class="btn sm" type="button" onclick={readBalance} disabled={reading}>{t('mny.balance_sync')}</button></div>
+				{/if}
 			{/if}
 			{#if isAdmin()}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 		</form>

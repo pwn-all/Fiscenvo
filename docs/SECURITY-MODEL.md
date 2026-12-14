@@ -614,10 +614,17 @@ in by the host, not trusted:
     issue an invoice or delete anything.
 - **Online payments (Stripe)**: the company's Stripe key is stored encrypted with the company key. A
   restricted key is recommended, with only *Prices: write*, *Payment Links: write* and
-  *Checkout Sessions: read*. There are no webhooks, so no inbound endpoint and no webhook secret: the app
+  *Checkout Sessions: read* (and *Balance transactions: read* for a Stripe clearing account, whose statement
+  is read from Stripe's balance under a lease, once per transaction id, at most every 10 minutes when an
+  accountant opens the app; docs/BANK.md "Payment providers"). There are no webhooks, so no inbound endpoint and no webhook secret: the app
   polls Stripe for completed checkout sessions when invoices are opened (at most once a minute per
   invoice). A payment is recorded once per Stripe payment intent. Stripe sees your company name, the invoice
   number and UUID, and the amount; never the customer's details.
+- **Writes run to their end.** A request that changes something (any method but GET and HEAD) runs in a task of its
+  own (`auth::require_session`): a client that disconnects, a closed tab or a proxy's timeout (Cloudflare's 100 s) only
+  loses the answer, never stops a write between its steps (a bank line saved as matched before its payment is
+  recorded, a payment batch sent before it is settled). A handler that panics answers `500`. Leases are released on
+  every path; dropping one outside a runtime leaves it to expire.
 - **Upstream errors** from AI, Stripe, the ASP or the integrator return `424` with the provider's message
   (for example "credit balance is too low"), not `502`, which reverse proxies such as Cloudflare replace
   with their own page.

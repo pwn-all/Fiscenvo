@@ -2077,3 +2077,49 @@ mod feeds {
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stripe balance transactions (the statement of the Stripe clearing account, B062)
+// ---------------------------------------------------------------------------
+
+mod stripe_balance {
+    use super::*;
+
+    /// Stripe's answer is the provider's word on money: a malformed or hostile page yields lines or none, never a
+    /// panic, at most two lines (a transaction and its fee) per entry, with bounded text.
+    #[test]
+    fn fuzz_stripe_balance_transactions() {
+        let page = r#"{"object":"list","has_more":false,"data":[
+            {"id":"txn_1","type":"charge","amount":105000,"fee":3300,"currency":"aed","created":1794823200,
+             "source":{"id":"ch_1","payment_intent":"pi_1"}},
+            {"id":"txn_2","type":"payout","amount":-356300,"fee":0,"currency":"aed","created":1794996000,"source":"po_1"},
+            {"id":"txn_3","type":"refund","amount":-5000,"fee":0,"currency":"kwd","created":1794996001,"source":{"id":"re_1"}}]}"#;
+        const D: &[&[u8]] = &[
+            b"\"amount\":",
+            b"9223372036854775807",
+            b"-9223372036854775808",
+            b"\"created\":",
+            b"253402300800",
+            b"\"source\":",
+            b"null",
+            b"\"type\":",
+            b"\"fee\":",
+            b"{}",
+            b"[]",
+        ];
+        fuzz("stripe balance", seeds(&[page]), D, nasty_texts(), 3000, |b| {
+            let Ok(v) = serde_json::from_slice::<Value>(b) else { return };
+            let entries = v["data"].as_array().map_or(0, Vec::len);
+            let lines = crate::payments::balance_lines(&v);
+            assert!(lines.len() <= 2 * entries);
+            for l in &lines {
+                assert!(l.line.reference.as_ref().is_none_or(|r| r.chars().count() <= 200));
+                assert!(l.line.description.chars().count() <= 60 && l.currency.chars().count() <= 3);
+            }
+        });
+        let lines = crate::payments::balance_lines(&serde_json::from_str(page).unwrap());
+        assert_eq!(lines.len(), 4, "a charge, its fee, a payout and a refund");
+        assert_eq!((lines[0].line.amount, lines[1].line.amount), (Decimal::new(105000, 2), Decimal::new(-3300, 2)));
+        assert_eq!(lines[3].line.amount, Decimal::new(-5000, 3), "thousandths in KWD");
+    }
+}

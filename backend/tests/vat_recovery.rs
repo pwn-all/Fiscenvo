@@ -734,8 +734,10 @@ async fn asset_sale_income_on_the_date_of_supply() {
     assert_eq!((amount(&y26, "4100"), amount(&y26, "7900")), (Decimal::ZERO, dec("5000")), "{y26}");
     let y27 = b.ok("GET", &pl("2027-01-01", "2027-12-31"), None).await;
     assert_eq!((amount(&y27, "4100"), amount(&y27, "7900")), (Decimal::ZERO, Decimal::ZERO), "{y27}");
-    // Accrued income holds the sale between the delivery and the invoice; the trial balance balances on both dates.
-    assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, dec("50000"));
+    // Its entry is booked on the date of supply (docs/LEDGER.md "Date of supply"): the receivable holds the sale from 28
+    // December and nothing waits in accrued income; the trial balance balances on both dates.
+    assert_eq!(balance(&mut b, &base, "1100", "2026-12-31").await, dec("52500"));
+    assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
 }
 

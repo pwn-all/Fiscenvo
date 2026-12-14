@@ -698,10 +698,22 @@ original invoice and the reason, and counts in the VAT return of the period of i
 
 1. Open an issued invoice and choose **Record payment**.
 2. Enter the date, amount, method and reference. The amount cannot be more than what is due.
+3. Optionally choose **Received into**: a bank account, cash, or **Undeposited funds** for a cheque you have not
+   taken to the bank yet. When the deposit appears on the bank statement, the reconciliation suggests the cheques
+   together and moves them to the bank on the statement's date; nothing is recorded twice.
+4. For an invoice in another currency, the **AED per 1 … when paid** field shows the day's rate. The difference from
+   the invoice's rate is booked as an exchange gain or loss; the invoice's VAT does not change.
 
 Accountants, admins and owners can remove a recorded payment. The removal is recorded in the audit log as
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
 automatically when the provider reports them paid.
+
+**Card payments paid out later (Stripe, the till's card terminal).** An owner or admin adds a **Payment provider
+balance** account in **Bank → Add account**, chooses the provider, how its fees are taxed (reverse charge for Stripe,
+which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received
+earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
+payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
+transfer when it arrives in your bank.
 
 ### 4.7 Recurring invoices
 
@@ -738,6 +750,13 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   documents always use the Central Bank's rate.
 - At the point of sale, **Use today's Central Bank rates** in the till settings fills in each currency's
   rate. Save them each day.
+- A payment in another currency is worth the day's rate: the difference from the document's rate is a realised
+  exchange gain or loss (account 7300). A credit note at one rate can be applied to an invoice at another; the
+  difference is booked the same way.
+- At a period end, **Accounting → Settings → Exchange revaluation** restates open invoices, bills and foreign-currency
+  account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
+  reversed the next day. **Accounting → Reports → Exchange differences** shows realised and unrealised differences per
+  currency, and the general ledger shows each line's amount in its own currency.
 
 ### 4.9 Online store orders (Shopify, WooCommerce)
 

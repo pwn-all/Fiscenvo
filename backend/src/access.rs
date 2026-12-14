@@ -236,6 +236,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             | "marketplaces",
             ..,
         ] => one(Sales),
+        // Stripe's balance becomes lines of its clearing account and its fees purchases (docs/BANK.md).
+        ["payments", "balance-sync"] => Some(Scope::In(Bank, &[Sales, Purchases])),
         ["payments", ..] => one(Sales),
         // Delivering an order makes a delivery note (stock leaves): as the delivery note routes.
         ["sales-orders", _, "deliver"] => Some(Scope::In(Sales, &[Inventory])),

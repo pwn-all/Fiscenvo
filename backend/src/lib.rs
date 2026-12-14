@@ -307,9 +307,12 @@ impl Drop for Lease {
             return; // already released
         }
         let (db, key, owner) = (self.db.clone(), std::mem::take(&mut self.key), self.owner);
-        tokio::spawn(async move {
-            let _ = release_lease(&db, &key, owner).await;
-        });
+        // The last resort (every path releases its leases itself); outside a runtime it expires on its own.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = release_lease(&db, &key, owner).await;
+            });
+        }
     }
 }
 

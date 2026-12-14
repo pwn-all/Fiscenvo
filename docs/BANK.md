@@ -38,7 +38,13 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   transfer", reference = bank reference and the line id). One line can settle several invoices;
   allocations must add up to the line. Undoing the match removes those payments again. Not on a credit
   card: money in there is a refund or the card's payment (`422 links: card_money_in`; categorise it), and
-  its suggestions list no invoices or payouts.
+  its suggestions list no invoices or payouts. On an account in another currency the payment is worth the
+  account's rate. An invoice in **another currency than the account** (a USD invoice paid in dirhams) is matched
+  alone, with its amount in its own currency (`{ kind: "invoice", id, amount: "1000" }`; `422 links:
+  amount_required` without it): the line's AED makes the payment's rate, and the difference from the invoice's rate is
+  a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)).
+- **Matched to recorded payments** (`payment`, see [Recorded receipts](#recorded-receipts)).
+- **A transfer between own accounts** (`transfer`): see [Payment providers](#payment-providers).
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
   account's code (a credit card's 202x, a second bank account's), so the entries that changes must be in open
@@ -123,6 +129,60 @@ A WPS transfer leaves the bank as one debit for the run's net pay
   payroll area. Either pays salaries as **Mark as paid** does: through an API token, matching or undoing them
   needs the `full` scope (`403 insufficient_scope`).
 
+## Recorded receipts
+
+A cheque or transfer typed on its invoice ([API.md](API.md#payments)) is reconciled with its statement line without
+recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
+a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
+
+- **Where it was recorded.** A payment typed on an invoice can name the account the money went to (`account`):
+  a bank account, 1000 Cash or **1170 Undeposited funds** (cheques and cash waiting to be deposited;
+  `GET /invoices/deposit-accounts` lists them). Unsaid, the payment means decide (cash or 1010).
+- **Deposited.** Money in hand (cash, undeposited funds) stays on its own day there; the match deposits it: Dr the
+  line's account / Cr 1170 on the line's date. A cheque received into 1170 on 5 March and deposited on 8 March: 1170
+  holds it from the 5th to the 8th, then nets to zero.
+- **Moved.** A payment typed as a bank payment moves to the line's account and date (its old and new dates must be
+  open, `409 period_locked`).
+- **Once.** A payment a line already reconciled (or recorded) cannot be reconciled by another (`409
+  already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was.
+- **Suggestions** offer a recorded payment of exactly the line's amount (higher with its reference or the invoice
+  number in the bank text, the customer's name, a near date, the same account), and **sets**: the payments in hand of
+  the 30 days before a deposit (or those of the line's day on its own account, a provider's day of card payments) when
+  they add up to the line. Automation matches a payment whose reference is in the bank text by itself (a provider's
+  charge with its payment intent).
+
+## Payment providers
+
+Stripe, payment plugins (Tabby, Tamara, N-Genius…) and card terminals pay out later, net of their fees. A **payment
+provider balance** account (Add account → Payment provider balance; owners and admins) is a clearing account for one
+provider (`stripe`, `pos` for card payments at the till, `plugin:<install>`): a bank-module account with its own code
+(1011…), so its statement is reconciled like any other.
+
+- **Switch date.** The provider's receipts (online payments, card tenders at the till) and refunds dated from the
+  account's opening date ("Receipts booked here from") are booked to it instead of 1010; earlier ones stay where they
+  were, so filed periods never change.
+- **Its statement.** For Stripe it is read from Stripe's balance transactions (Settings → Payments → "Read the
+  Stripe balance now", and whenever an accountant opens the app, at most every 10 minutes; `POST /payments/balance-sync`):
+  each transaction once, by its id, from the switch date. A charge is a line of its gross with its payment intent as
+  reference (automation reconciles it with the recorded payment), its fee a line of its own, booked as a purchase from
+  Stripe (bank charges, 7100) paid from the clearing account, as are Stripe's fees billed on their own (`stripe_fee`,
+  `stripe_fx_fee`, `tax_fee`); refunds (reconciled with the refund recorded on the credit note), disputes, adjustments
+  and payouts are lines as they are. Stripe Payments Europe, Limited (Ireland) is the Stripe of UAE accounts, so its
+  fees are an imported service. Another provider's settlement report is imported as a statement of the clearing
+  account (CSV), its fee lines turned into purchases with a rule or by hand.
+- **Fees' VAT** (`fee_vat`): `reverse_charge` for a provider abroad that holds the company's TRN and charges no VAT
+  (Stripe's UAE terms): the company accounts for 5% (boxes 3 and 10, Federal Decree-Law No. 8 of 2017 Art. 48);
+  `standard` for one charging 5%, recovered only with its tax invoice (`fee_tax_invoice`, Art. 55(1)(a)).
+- **The payout** leaves the clearing account and arrives in the bank: the bank line's suggestions offer the clearing
+  account's payout line of the same amount within five days (`transfer`); accepting it categorises each line to the
+  other's account, so the transfer posts once. The clearing account then holds what the provider has not paid out yet,
+  as its balance at the provider.
+
+Example (tested in `tests/scenarios/online_payments.rs`): three card payments of 3,675 with 112 of fees and a 3,563
+payout: 1011 nets to zero, 7100 holds 112, boxes 3 and 10 show 5.60, the bank equals its statement. A credit note's
+refund through Stripe then leaves 1011 (the fee stays in 7100), and a fee with 5% VAT is recovered only with the tax
+invoice.
+
 ## Automation
 
 Runs after every import and whenever an accountant opens the app (the server never holds company keys,
@@ -132,7 +192,8 @@ so it cannot run on its own):
    expense with a supplier, category and VAT treatment. Rules marked automatic apply without asking;
    "Always post lines containing this text the same way" in the reconcile panel creates one.
 2. **Invoice payments**: a line paid in full whose text contains exactly one open invoice number is
-   matched and the payment recorded. Everything else waits for a person.
+   matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
+   amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
 
 ## Credit cards
 
@@ -200,15 +261,15 @@ All under `/api/companies/:cid/bank`.
 | Method | Path | Body | Result |
 | ------ | ---- | ---- | ------ |
 | GET | `/accounts` | – | `{ accounts: Account[], ledger_accounts: { code, name }[] }` with balances and counts |
-| POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date? }` (`kind` only when adding: `422 kind: locked` later) | `Account` (with `kind`, `bic`) |
-| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead; 409 `payment_batches` while a supplier payment batch pays from it) |
+| POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
+| DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while payments are recorded into it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount? }] }` | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id? }] }`; `kind` also `payment` (a recorded payment, `payment_id`) and `transfer` (`id`: the other own account's line) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat? }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise. `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | expense fields | `{ transaction, expense }` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
@@ -225,5 +286,9 @@ Agent and MCP tools: `list_bank_accounts`, `list_bank_transactions`, `suggest_ba
 
 - The reconcile panel accepts one suggestion at a time; splitting one transfer over several invoices
   is available through the API and the assistant.
+- Set suggestions of recorded payments cover all payments in hand of a deposit's 30 days, or one day of a provider's;
+  any other combination is linked through the API.
+- A Stripe dispute is a line of the clearing account the accountant books by hand (the invoice's payment stays
+  recorded). Payment plugins have no payout export yet: their settlement reports are imported as statements.
 - Rules match plain text, not regular expressions or amounts.
 - Bank feeds (direct connections to UAE banks) are not available; statements are imported as files.

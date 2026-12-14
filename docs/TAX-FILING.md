@@ -397,8 +397,13 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 | Column | What it holds |
 | ------ | ------------- |
 | Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, and on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column) |
-| Timing | The VAT of this return's documents booked in another period (a date of supply in an earlier period than the invoice; on the cash basis, a sale or purchase not paid yet), less other returns' documents booked in this period |
+| Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
+
+An invoice's entry is booked on its date of supply ([LEDGER.md](LEDGER.md#date-of-supply)), the date the return counts
+it by (Decree-Law Art. 25-26): supplied on 28 September and issued on 5 October, its output VAT is in the Q3 return and
+in Q3's 2100, with no timing difference. Documents issued before this rule keep their entry on the issue date and show
+such a difference.
 
 The FTA Audit File's summary carries the same reconciliation for its dates (`vat_accounts`), the reverse charge listed
 (rows `RC` and corrections of boxes 3 and 6) against boxes 3 and 6 (`reverse_charge`), and the warning

@@ -18,6 +18,8 @@ mod concurrency;
 mod einvoicing;
 #[path = "scenarios/hr.rs"]
 mod hr;
+#[path = "scenarios/online_payments.rs"]
+mod online_payments;
 #[path = "scenarios/payables.rs"]
 mod payables;
 #[path = "scenarios/retail.rs"]
