@@ -216,6 +216,7 @@ with box 1 as a whole.
 | `input_tax_recovered_late` | Input tax claimed later than the return after the one its tax invoice was received in (VATP017): needs a voluntary disclosure instead. |
 | `customer_missing_trn` | Standard-rated sales to UAE businesses without a TRN on file. |
 | `einvoice_not_sent` | Invoices after 1 Jan 2027 not yet accepted by your e-invoicing provider. |
+| `einvoice_not_reported` | E-invoices handed to a live provider whose report of the tax data to the FTA (corner 5) is not confirmed yet ([E-INVOICING.md](E-INVOICING.md#transmission)): make sure the FTA has them before filing. |
 | `domestic_reverse_charge_sales` | You made domestic reverse-charge supplies; check how to report them. |
 | `expense_recovery_percent_unknown` | Residual input tax, but no input tax attributed to only taxable or only exempt supplies (or no supplies, from 2028): the percentage cannot be worked out, so nothing of it is recovered this period; the yearly correction catches up. |
 | `expense_import_suspended` | Imports under a customs suspension or in a designated zone: no VAT yet; record the release when the goods enter the UAE. |

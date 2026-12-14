@@ -27,7 +27,8 @@ CREATE TABLE company_holidays (
 -- Cabinet Resolution 27/2024 Art. 1 (New Year, Eid Al Fitr 1-3 Shawwal, Arafah Day, Eid Al Adha 10-12 Dhu Al Hijjah,
 -- Hijri New Year, the Prophet's birthday, National Day 2-3 December; Art. 2 lets the Cabinet move all but the Eids to
 -- the start or end of the week), as the Federal Authority for Government Human Resources (FAHR) announced them for
--- ministries and federal entities. 2027: the fixed dates, and the expected Islamic ones (Umm al-Qura, 1448-1449 AH).
+-- ministries and federal entities (which in 2026 added 4 December to National Day). 2027: the fixed dates, and the
+-- expected Islamic ones (Umm al-Qura, 1448-1449 AH).
 INSERT INTO public_holidays (day, name, source, confirmed) VALUES
     ('2026-01-01', 'New Year''s Day', 'Cabinet Resolution 27/2024', true),
     ('2026-03-19', 'Eid Al Fitr', 'FAHR circular 2/2026', true),
@@ -43,6 +44,7 @@ INSERT INTO public_holidays (day, name, source, confirmed) VALUES
     ('2026-08-28', 'Prophet''s Birthday', 'FAHR circular 11/2026', true),
     ('2026-12-02', 'National Day', 'Cabinet Resolution 27/2024', true),
     ('2026-12-03', 'National Day', 'Cabinet Resolution 27/2024', true),
+    ('2026-12-04', 'National Day (federal government)', 'FAHR, 13 November 2026', true),
     ('2027-01-01', 'New Year''s Day', 'Cabinet Resolution 27/2024', true),
     ('2027-03-09', 'Eid Al Fitr', 'expected', false),
     ('2027-03-10', 'Eid Al Fitr', 'expected', false),
