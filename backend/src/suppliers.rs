@@ -74,6 +74,22 @@ pub struct SupplierData {
     /// 78(1)(j): records of such supplies "including any declarations provided"); metal scrap one per purchase.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rc_declarations_given: Vec<crate::customers::RcDeclaration>,
+    /// It performs core income-generating activities a Qualifying Free Zone Person outsourced (Cabinet Decision
+    /// 100/2023 Art. 8(2)-(3); CT return fields 12.1.25-12.1.32).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outsourcing: Option<Outsourcing>,
+}
+
+/// An outsourcing provider's details the Free Zone schedule asks for; its spend comes from the period's purchases.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Outsourcing {
+    /// Its Corporate Tax registration number (not the VAT one).
+    pub ct_trn: Option<String>,
+    /// Full-time employees it provides, on average over the Tax Period ((N1 + N2) / 2).
+    pub fte: Option<Decimal>,
+    /// The company supervises the outsourced activities adequately (12.1.32).
+    pub supervised: bool,
 }
 
 /// An office of a supplier, and the copy a purchase keeps of the address it was dealt with
@@ -149,6 +165,9 @@ impl SupplierData {
         if let Some(r) = &mut self.representative {
             r.id_number = v::compact_upper(&r.id_number);
         }
+        if let Some(o) = &mut self.outsourcing {
+            compact(&mut o.ct_trn);
+        }
     }
 
     fn validate(&self) -> AppResult<()> {
@@ -166,6 +185,12 @@ impl SupplierData {
         }
         if let Some(a) = &self.address {
             a.validate(&mut e, "address."); // in the UAE: its emirate
+        }
+        if let Some(o) = &self.outsourcing {
+            e.opt("outsourcing.ct_trn", &o.ct_trn, v::is_trn, "invalid_trn");
+            if let Some(n) = o.fte {
+                e.decimal("outsourcing.fte", n, Decimal::ZERO, Decimal::from(100_000), 1);
+            }
         }
         if self.offices.len() > MAX_OFFICES {
             e.add("offices", "too_long");

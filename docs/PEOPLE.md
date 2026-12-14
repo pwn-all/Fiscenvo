@@ -81,6 +81,7 @@ issued. Payroll still requires it for the WPS file.
 | Last working day | The payroll end date. Once it is set, the employee's document reminders stop (see below). |
 | Login | A member of the company, linked to one employee at most (`user_id: taken`). |
 | Skilled job | Whether the job is skilled as MoHRE classifies the work permit's occupation (`skilled`): the [Emiratisation](#emiratisation) targets of companies of 50 or more count these. |
+| Work location | Where the employee spends most of the working time, from each date: the emirate and whether in a Free Zone (`work_locations: [{ from, emirate, free_zone }]`, up to 50). A Qualifying Free Zone Person's Corporate Tax return counts its full-time employees in a Free Zone and its salaries per emirate from it ([CORPORATE-TAX.md](CORPORATE-TAX.md#qualifying-free-zone-persons)); only counts and payroll totals leave People. |
 
 **Org chart.** `GET /people/org-chart` returns the current employees as a tree under their managers. Someone
 whose manager left or is unknown appears at the top.

@@ -47,6 +47,8 @@ export type Person = {
 	notice_days?: number | string | null;
 	/** A skilled job (MoHRE's classification of the work permit), which the Emiratisation targets count. */
 	skilled?: boolean;
+	/** Where the employee works from each date: the emirate and whether in a Free Zone (CT return 12.1.20-22, 12.1.39). */
+	work_locations?: { from: string; emirate: string; free_zone: boolean }[];
 	personal: Contact;
 	checklist: Task[];
 	assets: Asset[];

@@ -2,11 +2,13 @@
 	// Tax Group: a parent and its 95% subsidiaries file one Corporate Tax return (docs/CORPORATE-TAX.md).
 	// Defined on one of the user's consolidation groups; needs the Owner role in every member.
 	import { untrack } from 'svelte';
-	import { del, downloadBlob, get, getBlob, put } from '#lib/api.ts';
+	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money } from '#lib/format.ts';
+	import { date, money, today } from '#lib/format.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
 	import type { TaxGroupDef, TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
@@ -124,6 +126,65 @@
 			toastError(e);
 		}
 	}
+	// --- A group return marked filed: its figures and what it carries forward are kept (CT Law Art. 42) ----------
+	let filing = $state<{ filed_on: string; reference: string } | null>(null);
+	let fileErrs = $state<Record<string, string>>({});
+	async function markFiled(e: SubmitEvent) {
+		e.preventDefault();
+		fileErrs = {};
+		try {
+			await post(`/api/groups/${selected}/corporate-tax/filed`, { start, filed_on: filing!.filed_on, reference: filing!.reference.trim() || null });
+			filing = null;
+			toast(t('ctx.tg_filed_toast'));
+			await loadReport(selected, start);
+		} catch (err) {
+			fileErrs = fieldErrors(err);
+			toastError(err);
+		}
+	}
+	async function unfile() {
+		if (!(await ask({ title: t('ctx.tg_unfile_title'), body: t('ctx.tg_unfile_body'), confirm: t('ctx.tg_unfile') }))) return;
+		try {
+			await del(`/api/groups/${selected}/corporate-tax/filed?start=${start}`);
+			await loadReport(selected, start);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// --- Tax Losses moved between two companies of the group (CT Law Art. 38) ------------------------------------
+	type Transfer = { from: string; to: string; amount: string; ownership: string };
+	let ltStart = $state(`${new Date().getFullYear()}-01-01`);
+	let transfers = $state<Transfer[]>([]);
+	let lt = $state({ from: '', to: '', amount: '', ownership: '100', confirmed: false });
+	let ltErrs = $state<Record<string, string>>({});
+	async function loadTransfers(id: string, s: string) {
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return;
+		try {
+			transfers = (await get<{ transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers?start=${s}`)).transfers;
+		} catch {
+			transfers = [];
+		}
+	}
+	$effect(() => {
+		const id = group?.id;
+		const s = ltStart;
+		if (id) untrack(() => loadTransfers(id, s));
+	});
+	async function transfer(e?: SubmitEvent, body?: Record<string, unknown>) {
+		e?.preventDefault();
+		ltErrs = {};
+		try {
+			const sent = body ?? { ...lt, amount: decimalInput(lt.amount), ownership: decimalInput(lt.ownership), period_start: ltStart };
+			transfers = (await put<{ transfers: Transfer[] }>(`/api/groups/${selected}/loss-transfers`, sent)).transfers;
+			lt = { ...lt, amount: '', confirmed: false };
+			toast(t('ctx.lt_saved'));
+		} catch (err) {
+			ltErrs = fieldErrors(err);
+			toastError(err);
+		}
+	}
+
 	const adjustments = (m: TaxGroupReport['members'][number]) => String(Number(m.add_backs) - Number(m.exempt_income) - Number(m.other_deductions));
 	const removed = (m: TaxGroupReport['members'][number]) => String(Number(m.eliminated_costs) - Number(m.eliminated_income));
 	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
@@ -158,7 +219,7 @@
 				{#if group?.tax_group && !setup}
 					<div class="row wrap">
 						{#if report}
-							<Field id="tg-period" label={t('tp.period')} bind:value={start} options={report.periods.map((p) => ({ value: p.start, label: `${date(p.start)} – ${date(p.end)}` }))} oninput={() => loadReport(selected, start)} />
+							<Field id="tg-period" label={t('tp.period')} bind:value={start} options={report.periods.map((p) => ({ value: p.start, label: `${date(p.start)} – ${date(p.end)}${p.filed ? ` · ${t('fstatus.filed')}` : ''}` }))} oninput={() => loadReport(selected, start)} />
 						{/if}
 					</div>
 				{/if}
@@ -232,7 +293,13 @@
 				<section class="card flush" class:dim={loading} aria-busy={loading}>
 					<div class="head row between wrap">
 						<h2>{group.name}{#if report} · {date(report.period.start)} – {date(report.period.end)}{/if}</h2>
-						<span class="row nowrap">
+						<span class="row">
+							{#if report?.filed}
+								<span class="badge ok">{t('ctx.tg_filed_on', { date: date(report.filed.filed_on), ref: report.filed.reference ?? '—' })}</span>
+								<button class="btn sm ghost" onclick={unfile}>{t('ctx.tg_unfile')}</button>
+							{:else if report && report.period.end < today()}
+								<button class="btn sm" onclick={() => (filing = { filed_on: today(), reference: '' })}><Icon name="check" size={16} />{t('fw.mark_filed')}</button>
+							{/if}
 							{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
 								<button class="btn sm ghost" onclick={() => exportAs(f)} disabled={!report}><Icon name="download" size={16} />{f.toUpperCase()}</button>
 							{/each}
@@ -299,9 +366,53 @@
 					<button class="btn ghost" onclick={remove}><Icon name="trash" size={18} />{t('tg.remove')}</button>
 				</div>
 			{/if}
+			{#if group && !group.tax_group}
+				<section class="card stack">
+					<h2>{t('ctx.lt_title')}</h2>
+					<p class="small muted">{t('ctx.lt_intro')}</p>
+					<div class="pick"><Field id="lt-start" label={t('ctx.lt_period')} type="date" bind:value={ltStart} hint={t('ctx.lt_period_hint')} error={ltErrs.period_start} /></div>
+					{#if transfers.length}
+						<ul class="list">
+							{#each transfers as x (x.from + x.to)}
+								<li class="row between">
+									<span class="grow">{t('ctx.lt_line', { from: companyName(x.from), to: companyName(x.to), amount: money(x.amount), pct: x.ownership })}</span>
+									<button class="btn sm ghost" onclick={() => transfer(undefined, { from: x.from, to: x.to, period_start: ltStart, amount: '0', ownership: x.ownership, confirmed: true })}>{t('ctx.lt_remove')}</button>
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<p class="small muted">{t('ctx.lt_none')}</p>
+					{/if}
+					<form class="stack" onsubmit={transfer} novalidate>
+						<div class="grid c2">
+							<Field id="lt-from" label={t('ctx.lt_from_label')} bind:value={lt.from} options={[{ value: '', label: '—' }, ...group.companies.map((c) => ({ value: c, label: companyName(c) }))]} error={ltErrs.from} />
+							<Field id="lt-to" label={t('ctx.lt_to_label')} bind:value={lt.to} options={[{ value: '', label: '—' }, ...group.companies.filter((c) => c !== lt.from).map((c) => ({ value: c, label: companyName(c) }))]} error={ltErrs.to} />
+							<Field id="lt-amount" label={t('ctx.lt_amount')} bind:value={lt.amount} inputmode="decimal" dir="ltr" hint={t('ctx.lt_amount_hint')} error={ltErrs.amount} />
+							<Field id="lt-own" label={t('ctx.lt_ownership')} bind:value={lt.ownership} inputmode="decimal" dir="ltr" hint={t('ctx.lt_ownership_hint')} error={ltErrs.ownership} />
+						</div>
+						<label class="check"><input type="checkbox" bind:checked={lt.confirmed} /><span>{t('ctx.lt_confirm')}</span></label>
+						{#if ltErrs.confirmed}<span class="err" role="alert">{tc('v', ltErrs.confirmed)}</span>{/if}
+						<div class="row end"><button class="btn primary" type="submit" disabled={!lt.from || !lt.to || !lt.amount}>{t('ctx.lt_submit')}</button></div>
+					</form>
+				</section>
+			{/if}
 		{/if}
 	</div>
 </div>
+
+<Modal open={!!filing} onclose={() => (filing = null)} title={t('fw.mark_filed')}>
+	{#if filing}
+		<form class="stack" onsubmit={markFiled} novalidate>
+			<p class="small muted">{t('ctx.tg_mark_hint')}</p>
+			<Field id="tg-filed-on" label={t('ctx.tg_filed_date')} type="date" bind:value={filing.filed_on} error={fileErrs.filed_on} />
+			<Field id="tg-filed-ref" label={t('ctx.tg_reference')} bind:value={filing.reference} optional maxlength={60} dir="ltr" error={fileErrs.reference} />
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={() => (filing = null)}>{t('common.cancel')}</button>
+				<button class="btn primary" type="submit">{t('fw.mark_filed')}</button>
+			</div>
+		</form>
+	{/if}
+</Modal>
 
 <style>
 	.back {
@@ -311,11 +422,13 @@
 	.wrap {
 		flex-wrap: wrap;
 	}
-	.nowrap {
-		flex-wrap: nowrap;
-	}
 	.pick {
 		min-inline-size: 220px;
+		max-inline-size: 320px;
+	}
+	.err {
+		color: var(--danger);
+		font-size: 0.86rem;
 	}
 	.empty {
 		align-items: flex-start;

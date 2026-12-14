@@ -298,6 +298,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["tax-account", ..] => Some(Scope::In(Tax, &[Bank])),
         // A refund application's support lists the period's purchases one by one (tax_account.rs).
         ["filings", "vat", _, "refund-documents"] => Some(Scope::In(Tax, &[Purchases])),
+        // A Designated Zone distributor's evidence lists its sales and imports one by one (docs/CORPORATE-TAX.md).
+        ["filings", "ct", _, "qfzp-evidence"] => Some(Scope::In(Tax, &[Sales, Purchases])),
         ["filings" | "tax-settings" | "ct-profile" | "excise" | "filing-provider" | "reports" | "disclosures", ..] => {
             one(Tax)
         }

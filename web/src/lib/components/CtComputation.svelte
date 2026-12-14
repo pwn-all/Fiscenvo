@@ -1,10 +1,15 @@
 <script lang="ts">
 	// Corporate Tax computation for one Tax Period, step by step (rules: docs/CORPORATE-TAX.md).
 	// Toggles (basis, relief, continuity) save at once through `onchange`; amounts use the Save button.
+	import { onMount } from 'svelte';
+	import { get } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money } from '#lib/format.ts';
-	import { CT_ADD_BACKS, CT_ADJUSTMENTS, type CtFigures, type CtInputs } from '#lib/types.ts';
+	import { AUDIT_OPINIONS, CT_ADD_BACKS, CT_ADJUSTMENTS, type CtFigures, type CtInputs, type CtProfile } from '#lib/types.ts';
+	import { PARTICIPATION_KINDS, type Participation } from '#lib/ct.ts';
 	import Field from './Field.svelte';
+	import CountrySelect from './CountrySelect.svelte';
+	import Icon from './Icon.svelte';
 
 	let {
 		cid,
@@ -28,7 +33,21 @@
 
 	const LIMIT = 3_000_000;
 	const overLimit = $derived(Number(ct.revenue_cash) > LIMIT);
-	const autoAddBacks = $derived(CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'interest_specific', 'other'].includes(k) && Number(ct.add_backs[k]) !== 0));
+	const autoAddBacks = $derived(
+		CT_ADD_BACKS.filter((k) => !['connected_excess', 'pension_excess', 'interest_specific', 'exempt_income_costs', 'other'].includes(k) && Number(ct.add_backs[k] ?? 0) !== 0)
+	);
+	// The single foreign tax amount of returns before sources: shown only while a return still holds one.
+	const adjustments = $derived(CT_ADJUSTMENTS.filter((k) => (k !== 'qfzp_non_qualifying_income' || ct.qfzp) && (k !== 'foreign_tax_credit' || Number(adj[k] ?? 0) !== 0)));
+
+	// The profile's participations, for the income lines of this return.
+	let held = $state<Participation[]>([]);
+	onMount(() => {
+		get<CtProfile>(`/api/companies/${cid}/ct-profile`).then((p) => (held = p.participations ?? []), () => {});
+	});
+	const sources = $derived(inputs.foreign_tax ?? []);
+	const lines = $derived(inputs.participation_income ?? []);
+	const credit = (i: number) => ct.foreign_credits?.[i];
+	const result = (i: number) => ct.participations?.lines[i];
 	const reason = $derived(ct.warnings.find((w) => ['period_before_ct', 'natural_person_below_threshold', 'exempt_person'].includes(w)));
 
 	// A QFZP's own figure is for the income taxed at 9%: its excluded revenue's (Cabinet Decision 100/2023 Art. 3(1)(d)).
@@ -94,7 +113,7 @@
 			<p class="small muted">{t('ct.connected_paid', { amount: money(ct.connected_persons_paid) })}</p>
 		{/if}
 		<div class="grid c2">
-			{#each CT_ADJUSTMENTS.filter((k) => k !== 'qfzp_non_qualifying_income' || ct.qfzp) as k (k)}
+			{#each adjustments as k (k)}
 				{#if editable}
 					<Field id="ct-{k}" label={adjLabel(k)} bind:value={adj[k]} inputmode="decimal" dir="ltr" error={adjErrors[k]} optional />
 				{:else if Number(adj[k] ?? 0) !== 0}
@@ -102,10 +121,34 @@
 				{/if}
 			{/each}
 		</div>
+		{#if held.length || lines.length}
+			<h3>{t('ctx.part_income')}</h3>
+			<p class="small muted">{t('ctx.part_income_hint')}</p>
+			{#each lines as l, i (i)}
+				<div class="row line">
+					<Field id="ctp-pi-p-{i}" label={t('ctx.part_name')} bind:value={l.participation} options={[{ value: '', label: '—' }, ...held.map((p) => ({ value: p.id ?? '', label: p.name }))]} disabled={!editable} />
+					<Field id="ctp-pi-k-{i}" label={t('ctx.part_kind')} bind:value={l.kind} options={PARTICIPATION_KINDS.map((k) => ({ value: k, label: tc('ctx.part_kind', k) }))} disabled={!editable} />
+					<Field id="ctp-pi-d-{i}" label={t('ctx.part_date')} type="date" bind:value={l.date} readonly={!editable} />
+					<Field id="ctp-pi-a-{i}" label={t('ctx.part_amount')} bind:value={l.amount} inputmode="decimal" dir="ltr" readonly={!editable} />
+					{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.participation_income = lines.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
+				</div>
+				{#if result(i)}
+					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
+				{/if}
+			{/each}
+			{#if editable && held.length}
+				<div><button type="button" class="btn sm" onclick={() => (inputs.participation_income = [...lines, { participation: held[0].id ?? '', kind: 'dividend', date: '', amount: '' }])}><Icon name="plus" size={16} />{t('ctx.part_income_add')}</button></div>
+			{/if}
+		{/if}
+
 		<dl class="ct">
 			<dt>{t('ct.total_add_backs')}</dt><dd class="num">+ {money(ct.add_backs.total)}</dd>
 			{#if Number(ct.exempt_income)}<dt>{tc('ct.adj', 'exempt_income')}</dt><dd class="num">− {money(ct.exempt_income)}</dd>{/if}
+			{#if Number(ct.participations?.exempt ?? 0)}<dt>{t('ctx.part_exempt_total')}</dt><dd class="num">− {money(ct.participations!.exempt)}</dd>{/if}
+			{#if ct.realisation && Number(ct.realisation.unrealised)}<dt>{t('ctx.realisation_line')}</dt><dd class="num">− {money(ct.realisation.unrealised)}</dd>{/if}
+			{#if Number(ct.transfer_pricing?.downward ?? 0)}<dt>{t('ctx.tp_downward_line')}</dt><dd class="num">− {money(ct.transfer_pricing!.downward!)}</dd>{/if}
 			{#if Number(ct.other_deductions)}<dt>{tc('ct.adj', 'other_deductions')}</dt><dd class="num">− {money(ct.other_deductions)}</dd>{/if}
+			{#if ct.interest_cap && Number(ct.interest_cap.adjustment)}<dt>{t('ctx.interest_line')}</dt><dd class="num">{Number(ct.interest_cap.adjustment) > 0 ? '+' : '−'} {money(String(Math.abs(Number(ct.interest_cap.adjustment))))}</dd>{/if}
 			<dt class="strong">{t('ct.income_before_losses')}</dt><dd class="num strong">{money(ct.income_before_losses)}</dd>
 		</dl>
 
@@ -119,6 +162,22 @@
 			</dl>
 			<p class="small muted">{ct.interest.excluded ? t('ct.interest_excluded') : t('ct.interest_hint')}</p>
 		{/if}
+		{#if ct.interest_cap}
+			{@const c = ct.interest_cap}
+			<h3>{t('ctx.cap_title')}</h3>
+			<dl class="ct">
+				<dt>{t('ctx.cap_net')}</dt><dd class="num">{money(c.net)}</dd>
+				{#if Number(c.brought_forward)}<dt class="muted">{t('ctx.cap_brought')}</dt><dd class="num muted">{money(c.brought_forward)}</dd>{/if}
+				<dt>{t('ctx.cap_ebitda')}</dt><dd class="num">{money(c.ebitda)}</dd>
+				<dt>{t('ctx.cap_limit')}</dt><dd class="num">{money(c.limit)}</dd>
+				<dt>{t('ctx.cap_deductible')}</dt><dd class="num">{money(c.deductible)}</dd>
+				{#if Number(c.disallowed)}<dt>{t('ctx.cap_disallowed')}</dt><dd class="num over">{money(c.disallowed)}</dd>{/if}
+				{#if Number(c.brought_forward_used)}<dt>{t('ctx.cap_used')}</dt><dd class="num">{money(c.brought_forward_used)}</dd>{/if}
+				{#if Number(c.expired)}<dt>{t('ctx.cap_expired')}</dt><dd class="num over">{money(c.expired)}</dd>{/if}
+				<dt>{t('ctx.cap_carried')}</dt><dd class="num">{money(c.carried_forward)}</dd>
+			</dl>
+			<p class="small muted">{c.applies ? t('ctx.cap_applies') : t('ctx.cap_within')}</p>
+		{/if}
 
 		<h3>{t('ct.losses')}</h3>
 		<dl class="ct">
@@ -126,8 +185,20 @@
 			{#if Number(ct.losses.used)}<dt>{t('ct.loss.used')}</dt><dd class="num">− {money(ct.losses.used)}</dd>{/if}
 			{#if Number(ct.losses.created)}<dt>{t('ct.loss.created')}</dt><dd class="num">{money(ct.losses.created)}</dd>{/if}
 			{#if Number(ct.losses.forfeited)}<dt>{t('ct.loss.forfeited')}</dt><dd class="num over">{money(ct.losses.forfeited)}</dd>{/if}
+			{#if ct.loss_transfers}
+				{#if Number(ct.loss_transfers.received_used)}<dt>{t('ctx.lt_received')}</dt><dd class="num">− {money(ct.loss_transfers.received_used)}</dd>{/if}
+				{#if Number(ct.loss_transfers.received_unused)}<dt>{t('ctx.lt_unused')}</dt><dd class="num over">{money(ct.loss_transfers.received_unused)}</dd>{/if}
+				{#if Number(ct.loss_transfers.transferred)}<dt>{t('ctx.lt_transferred')}</dt><dd class="num">{money(ct.loss_transfers.transferred)}</dd>{/if}
+			{/if}
 			<dt>{t('ct.loss.carried_forward')}</dt><dd class="num">{money(ct.losses.carried_forward)}</dd>
 		</dl>
+		{#if ct.loss_transfers}
+			<ul class="small plain">
+				{#each ct.loss_transfers.lines as x, i (i)}
+					<li>{x.direction === 'in' ? t('ctx.lt_from', { name: x.name, amount: money(x.amount) }) : t('ctx.lt_to', { name: x.name, amount: money(x.amount) })}{#if x.trn} · <bdi>{x.trn}</bdi>{/if}</li>
+				{/each}
+			</ul>
+		{/if}
 		{#if ct.entity !== 'natural_person'}
 			<label class="check">
 				<input type="checkbox" checked={inputs.loss_continuity ?? ct.loss_continuity?.holds ?? true} disabled={!editable} onchange={(e) => ((inputs.loss_continuity = e.currentTarget.checked), onchange())} />
@@ -149,6 +220,37 @@
 
 		{#if ct.entity === 'natural_person' && editable}
 			<Field id="ct-turnover" label={t('ct.turnover')} hint={t('ct.turnover_hint')} bind:value={inputs.turnover as string} inputmode="decimal" dir="ltr" />
+		{/if}
+
+		<h3>{t('ctx.ftc_title')}</h3>
+		<p class="small muted">{t('ctx.ftc_hint')}</p>
+		{#each sources as x, i (i)}
+			<div class="row line">
+				<CountrySelect id="ftc-c-{i}" label={t('ctx.ftc_country')} bind:value={x.country} disabled={!editable} />
+				<Field id="ftc-i-{i}" label={t('ctx.ftc_income')} bind:value={x.income as string} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.foreign_tax.${i}.income`]} />
+				<Field id="ftc-t-{i}" label={t('ctx.ftc_paid')} bind:value={x.tax_paid} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.foreign_tax.${i}.tax_paid`]} />
+				<Field id="ftc-e-{i}" label={t('ctx.ftc_evidence')} bind:value={x.evidence as string} optional maxlength={200} readonly={!editable} />
+				{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.foreign_tax = sources.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
+			</div>
+			{#if credit(i)}<p class="small muted">{t('ctx.ftc_credit', { attributable: money(credit(i)!.attributable), credit: money(credit(i)!.credit) })}</p>{/if}
+		{/each}
+		{#if editable}
+			<div><button type="button" class="btn sm" onclick={() => (inputs.foreign_tax = [...sources, { country: '', income: '', tax_paid: '', evidence: '' }])}><Icon name="plus" size={16} />{t('ctx.ftc_add')}</button></div>
+		{/if}
+
+		<h3>{t('ctx.audit_title')}</h3>
+		<div class="yn" role="radiogroup" aria-label={t('ctx.audited')}>
+			<span>{t('ctx.audited')}</span>
+			<span class="row">
+				<label class="check"><input type="radio" name="ct-audited" checked={inputs.audited === true} disabled={!editable} onchange={() => (inputs.audited = true)} /><span>{t('common.yes')}</span></label>
+				<label class="check"><input type="radio" name="ct-audited" checked={inputs.audited === false} disabled={!editable} onchange={() => (inputs.audited = false)} /><span>{t('common.no')}</span></label>
+			</span>
+		</div>
+		{#if inputs.audited}
+			<div class="grid c2">
+				<Field id="ct-opinion" label={t('ctx.audit_opinion')} bind:value={inputs.audit_opinion as string} options={[{ value: '', label: '—' }, ...AUDIT_OPINIONS.map((o) => ({ value: o, label: tc('ctx.opinion', o) }))]} disabled={!editable} />
+				<Field id="ct-auditor" label={t('ctx.auditor')} bind:value={inputs.auditor as string} optional maxlength={200} readonly={!editable} />
+			</div>
 		{/if}
 
 		<dl class="ct result">
@@ -196,5 +298,34 @@
 	}
 	h3 {
 		margin-block-start: var(--s1);
+	}
+	.line {
+		align-items: flex-end;
+		flex-wrap: wrap;
+		gap: var(--s1);
+	}
+	.line > :global(.field) {
+		flex: 1;
+		min-inline-size: 130px;
+	}
+	@media (max-width: 639px) {
+		.line > :global(.field) {
+			flex-basis: 100%;
+		}
+	}
+	.yn {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		align-items: center;
+		gap: 8px var(--s2);
+	}
+	.ok {
+		color: var(--ok);
+	}
+	.plain {
+		list-style: none;
+		margin: 0;
+		padding: 0;
 	}
 </style>

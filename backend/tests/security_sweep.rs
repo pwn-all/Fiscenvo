@@ -696,6 +696,7 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "trn": "100765432100003", "email": "buyer@oasis.ae", "phone": "+971 50 123 4567", "address": addr,
                 "einvoicing_status": "on_peppol", "foreign_tax_id": "OM1100123456",
                 "designated_zone": format!("{m} zone"), "trn_verified_on": "2026-01-02",
+                "free_zone_person": true, "beneficial_recipient": true, "reseller_evidence": format!("{m} resale declaration"),
                 "rc_declarations": [{ "goods_types": ["DL8.48.8.2"], "received_on": "2026-01-02", "valid_until": "2027-12-31" }],
                 "ship_to": [{ "party_name": format!("{m} site"), "party_id": "100222333400003",
                               "address": { "street": format!("{m} yard"), "city": "Sharjah", "emirate": "SHJ", "country": "AE" } }] })
@@ -804,7 +805,8 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
                 "address": { "street": format!("{m} Al Quoz"), "city": "Dubai", "emirate": "DXB", "country": "AE" },
                 "offices": [{ "label": format!("{m} Jebel Ali"), "address": { "street": "JAFZA", "city": "Dubai", "emirate": "DXB", "country": "AE" } }],
                 "licence": { "number": "CN-1", "activities": format!("{m} paper") },
-                "representative": { "name": format!("{m} Omar"), "id_type": "passport", "id_number": "P123" } })
+                "representative": { "name": format!("{m} Omar"), "id_type": "passport", "id_number": "P123" },
+                "outsourcing": { "ct_trn": "100222333444003", "fte": "2.5", "supervised": true } })
     );
     let sid = id_of(&supplier);
     ids.insert("suppliers/".into(), sid.clone());
@@ -1008,8 +1010,13 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     let person = post!(
         "people",
         json!({ "name": format!("{m} Mona"), "nationality": "EG", "joining_date": "2027-02-01", "department": "Sales",
-                "work_email": "mona@falcon.ae" })
+                "work_email": "mona@falcon.ae", "work_locations": [{ "from": "2027-02-01", "emirate": "DXB", "free_zone": true }] })
     );
+    // The Corporate Tax participations register (CT Law Art. 23).
+    let held = json!({ "participations": [{ "name": format!("{m} Gulf Holdings"), "country": "SA", "percent": "10",
+                                            "acquired_on": "2025-01-01", "tax_rate": "20", "rights_5": true, "asset_test": true }] });
+    b.ok("PUT", &url("ct-profile/participations"), Some(held.clone())).await;
+    bodies.push(("PUT", "ct-profile/participations".into(), held));
     let pid = id_of(&person);
     ids.insert("people/".into(), pid.clone());
     let pdoc = post!(

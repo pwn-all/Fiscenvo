@@ -15,6 +15,11 @@
 //! - Losses (Art. 37-39): mandatory use, capped at 75% of taxable income before relief, kept only with
 //!   ownership continuity (or the same business); natural persons are not tested.
 //! - Rate (Cabinet Decision 116/2022): 0% up to AED 375,000 per Tax Period, never pro-rated; 9% above.
+//! - Interest (Art. 30; MD 126/2023): above the de minimis, net interest is deductible up to the higher of AED 12m and
+//!   30% of EBITDA; the rest is carried forward ten Tax Periods, used oldest first.
+//! - Foreign tax credit (Art. 47): per source of income, up to the UAE tax on that income.
+//! - Participations (Art. 22-23, `participations`), the realisation basis (Art. 20(3)), transfer pricing adjustments
+//!   (Art. 34, 36) and losses transferred between group companies (Art. 38).
 use std::collections::BTreeMap;
 
 use axum::extract::State;
@@ -26,15 +31,16 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::{Date, Month};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::ledger::{self, ProfitAndLoss};
 use crate::registry::Rotated;
 use crate::validate::{Errors, Input as Body};
-use crate::{qfzp, transfer_pricing};
+use crate::{participations, qfzp, transfer_pricing};
 
 pub const ZERO_RATE_BAND: i64 = 375_000;
 /// The rate above the band (CT Law Art. 3(1)(b); Cabinet Decision 116/2022).
@@ -97,7 +103,7 @@ pub struct AddBacks {
     pub private_use: Decimal,
     /// Payments to connected persons above market value (user assessment).
     pub connected_excess: Decimal,
-    /// Costs of earning exempt income.
+    /// Costs of earning exempt income (Art. 28(2)(b)), entered by the user (adjustment `exempt_income_costs`).
     pub exempt_income_costs: Decimal,
     /// Interest on loans from Related Parties that is not deductible (Art. 31; return field 9.2.6), entered by the user.
     pub interest_specific: Decimal,
@@ -106,6 +112,10 @@ pub struct AddBacks {
     /// Errors of earlier Tax Periods with a tax impact of AED 10,000 or less, corrected here (return fields 9.5.1-9.5.4,
     /// FTA guide CTGTXR1 §9.5; `filings::CtError`).
     pub prior_period_errors: Decimal,
+    /// Upward transfer pricing adjustments from the values recorded in the return: Related Party transactions brought
+    /// to arm's length (Art. 34; return field 16.1.9) and payments to Connected Persons above Market Value (Art. 36;
+    /// 16.2.7). `transfer_pricing::Schedule`.
+    pub transfer_pricing: Decimal,
 }
 
 impl AddBacks {
@@ -130,6 +140,7 @@ impl AddBacks {
             + self.interest_specific
             + self.other
             + self.prior_period_errors
+            + self.transfer_pricing
     }
 }
 
@@ -152,6 +163,14 @@ pub struct BasisFigures {
     /// Net interest expenditure (Art. 30(2)): the expenditure, less what another rule disallows (the Art. 31 add-back,
     /// Art. 30(5)), less the income; negative for net interest income.
     pub net_interest: Decimal,
+    /// Depreciation and amortisation in the P&L, for EBITDA (MD 126/2023 Art. 9(1)(b); `ledger::Books::depreciation_codes`).
+    pub depreciation: Decimal,
+    /// Income from participations the exemption takes out (Art. 22-23; `participations::exempt`): gains less losses.
+    pub participation: Decimal,
+    /// Unrealised gains (positive) less losses the realisation basis election takes out (Art. 20(3); `unrealised`).
+    pub unrealised: Decimal,
+    /// Downward transfer pricing adjustments the FTA approved (CTGTXR1 16.1.9: nil unless approved).
+    pub tp_downward: Decimal,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -196,6 +215,92 @@ pub struct LossBlock {
     pub amount: Decimal,
 }
 
+/// The Tax Periods a disallowed Net Interest Expenditure may be deducted in after its own (Art. 30(4)).
+pub const INTEREST_CARRY_PERIODS: u8 = 10;
+
+/// Net Interest Expenditure disallowed in the Tax Period ending `origin_end`, still to deduct in `periods_left` of the
+/// next Tax Periods (Art. 30(4)); none left: it expired at the end of the last one (return field 19.3.4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InterestBlock {
+    #[serde(with = "iso_date")]
+    pub origin_end: Date,
+    pub amount: Decimal,
+    pub periods_left: u8,
+}
+
+/// The General Interest Deduction Limitation Rule for one Tax Period, as Schedule 19 of the return shows it (CTGTXR1
+/// §19.2-19.3; Art. 30; MD 126/2023 Art. 8-9).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct InterestCap {
+    /// 19.2.1-19.2.2: interest expenditure (less what Art. 31 disallows, Art. 30(5)) and income of the period.
+    pub expense: Decimal,
+    pub income: Decimal,
+    /// 19.2.3: disallowed Net Interest Expenditure brought forward, still within its ten periods.
+    pub brought_forward: Decimal,
+    /// 19.2.4: Net Interest Expenditure with what was brought forward.
+    pub net: Decimal,
+    /// 19.2.5: taxable income before this rule and losses, plus the period's net interest and depreciation (nil if
+    /// negative).
+    pub ebitda: Decimal,
+    /// 19.2.6: the higher of AED 12m (in proportion for a period of more or less than 12 months) and 30% of EBITDA.
+    pub limit: Decimal,
+    /// The limitation applies: net interest above the de minimis (Art. 30(3); MD 126/2023 Art. 8(1)).
+    pub applies: bool,
+    /// 19.2.7-19.2.9: deductible, disallowed of this period's own, brought forward deducted now.
+    pub deductible: Decimal,
+    pub disallowed: Decimal,
+    pub brought_forward_used: Decimal,
+    /// 19.3.4: brought forward more than ten periods ago and never deducted.
+    pub expired: Decimal,
+    /// 19.3.8: carried into the next period.
+    pub carried_forward: Decimal,
+    /// What the rule changes taxable income by: plus what is disallowed, minus what was brought forward and deducted.
+    pub adjustment: Decimal,
+}
+
+/// A source of foreign income in the period and the foreign tax paid on it (Art. 47; return Schedule "Foreign Tax
+/// Credit"). Amounts in AED.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ForeignSource {
+    /// Where the income arose, ISO alpha-2; empty for the single amount returns held before sources existed.
+    pub country: String,
+    /// The foreign income included in this period's taxable income; `None`: not given (that single amount), limited by
+    /// the whole tax as it was.
+    pub income: Option<Decimal>,
+    pub tax_paid: Decimal,
+    /// What proves the tax paid (Art. 47(4)): a certificate, an assessment.
+    pub evidence: Option<String>,
+}
+
+/// One source's credit: the foreign tax paid up to the UAE tax attributable to its income.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ForeignCredit {
+    pub country: String,
+    pub income: Decimal,
+    pub tax_paid: Decimal,
+    /// The period's tax at its average rate on this income (tax x income / taxable income).
+    pub attributable: Decimal,
+    pub credit: Decimal,
+}
+
+/// A Tax Loss transferred between two companies of the user's group for one Tax Period (Art. 38; return schedules 17.2
+/// and 17.3), written into both companies' returns by `tax_group::put_loss_transfer` only.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct LossTransfer {
+    /// "in" (received from `company`) or "out" (transferred to it).
+    pub direction: String,
+    pub company: Uuid,
+    pub name: String,
+    pub trn: Option<String>,
+    pub amount: Decimal,
+    /// The common ownership declared (Art. 38(1)(c)), in percent.
+    pub ownership: Decimal,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Input {
     pub start: Date,
@@ -221,7 +326,13 @@ pub struct Input {
     pub losses: Vec<LossBlock>,
     /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
     pub loss_continuity: bool,
-    pub foreign_tax_credit: Decimal,
+    /// Foreign income and the foreign tax paid on it, per source (Art. 47).
+    pub foreign_tax: Vec<ForeignSource>,
+    /// Disallowed Net Interest Expenditure of earlier periods, oldest first (Art. 30(4)).
+    pub interest_carried: Vec<InterestBlock>,
+    /// Tax Losses another company transfers to this one for this period, and this one transfers away (Art. 38).
+    pub losses_received: Decimal,
+    pub losses_transferred: Decimal,
     /// A Bank or Insurance Provider: the interest limitation rule does not apply (Art. 30(6)).
     pub interest_excluded: bool,
     /// Tax Group: members' pre-grouping losses usable this period, already limited to the income
@@ -267,6 +378,31 @@ pub struct Result {
     pub tax_without_sbr: Option<Decimal>,
     /// Warning codes for the user (accountant to review).
     pub warnings: Vec<String>,
+    // Fields below are left out while empty: results approved before they existed compare equal.
+    /// The interest limitation, when it applies or interest was brought forward or expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interest: Option<InterestCap>,
+    /// Disallowed Net Interest Expenditure to carry into the next period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interest_after: Vec<InterestBlock>,
+    /// The credit of each source of foreign income with an income given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_credits: Vec<ForeignCredit>,
+    /// What the participation exemption, the realisation basis and transfer pricing (upward less approved downward)
+    /// change taxable income by, as `BasisFigures` hold them.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub participation_exempt: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub unrealised_excluded: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub tp_adjustment: Decimal,
+    /// Art. 38: losses received and used (17.2.3), received beyond the cap (lost, CTGTXR1 17.3.4), transferred (17.3.4).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub losses_received: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub losses_received_unused: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub losses_transferred: Decimal,
 }
 
 fn date(y: i32, m: Month, d: u8) -> Date {
@@ -288,6 +424,7 @@ pub fn compute(inp: &Input) -> Result {
     let mut out = Result {
         zero_rate_band: round2(Decimal::from(ZERO_RATE_BAND)),
         losses_after: inp.losses.clone(),
+        interest_after: inp.interest_carried.clone(),
         foreign_tax_credit: zero,
         ..Default::default()
     };
@@ -343,23 +480,42 @@ pub fn compute(inp: &Input) -> Result {
     if inp.accrual.revenue > Decimal::from(IFRS_FOR_SMES_LIMIT) {
         w.push("full_ifrs_and_audit_required".into());
     }
+
+    // 3. Taxable income before losses: every adjustment, then the interest limitation, which comes after all of them
+    // and before the loss rules (FTA guide CTGIDL1 §4.1; MD 126/2023 Art. 10).
+    out.revenue = round2(f.revenue);
+    out.accounting_income = round2(f.accounting_income);
+    out.add_backs = f.add_backs.total();
+    out.exempt_income = round2(f.exempt_income.max(Decimal::ZERO));
+    out.other_deductions = round2(f.other_deductions.max(Decimal::ZERO));
+    out.participation_exempt = round2(f.participation);
+    out.unrealised_excluded = round2(f.unrealised);
+    let downward = round2(f.tp_downward.max(Decimal::ZERO));
+    out.tp_adjustment = round2(f.add_backs.transfer_pricing) - downward;
+    let before_interest = round2(
+        out.accounting_income + out.add_backs
+            - out.exempt_income
+            - out.other_deductions
+            - out.participation_exempt
+            - out.unrealised_excluded
+            - downward,
+    );
     // AED 12m, in proportion to the length of a Tax Period of more or less than 12 months (MD 126/2023 Art. 8(1), (3)):
     // a 12-month period of a leap year keeps the 12m.
     let days = Decimal::from((inp.end - inp.start).whole_days() + 1);
     let de_minimis =
         Decimal::from(INTEREST_DE_MINIMIS) * if len == 12 { Decimal::ONE } else { days / Decimal::from(365) };
     // Natural persons, banks and insurers are outside the rule (Art. 30(6)).
-    if inp.entity == Entity::Juridical && !inp.interest_excluded && f.net_interest > de_minimis {
+    let (cap, carried) = if inp.entity == Entity::Juridical && !inp.interest_excluded {
+        let (cap, carried) = interest_cap(inp, f, before_interest, de_minimis);
+        (Some(cap), carried)
+    } else {
+        (None, inp.interest_carried.clone())
+    };
+    if cap.as_ref().is_some_and(|c| c.applies) {
         w.push("interest_limitation_applies".into());
     }
-
-    // 3. Taxable income before losses.
-    out.revenue = round2(f.revenue);
-    out.accounting_income = round2(f.accounting_income);
-    out.add_backs = f.add_backs.total();
-    out.exempt_income = round2(f.exempt_income.max(Decimal::ZERO));
-    out.other_deductions = round2(f.other_deductions.max(Decimal::ZERO));
-    let before = round2(out.accounting_income + out.add_backs - out.exempt_income - out.other_deductions);
+    let before = before_interest + cap.as_ref().map_or(zero, |c| c.adjustment);
     out.income_before_losses = before;
 
     // 4. Small Business Relief.
@@ -397,33 +553,55 @@ pub fn compute(inp: &Input) -> Result {
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
     // 5. Losses and tax.
-    let (taxable, used, created, forfeited, after, pre) = apply_losses(inp, before);
+    let a = apply_losses(inp, before);
     if out.sbr_applied {
-        // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4).
-        out.tax_without_sbr = Some(tax_on(taxable));
+        // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4), deductions and loss relief
+        // (interest limitation, transfers of losses) do not apply (Art. 21(2)).
+        out.tax_without_sbr = Some(tax_on(a.taxable));
         if before < Decimal::ZERO {
             w.push("sbr_forfeits_loss".into());
+        }
+        if !(inp.losses_received.is_zero() && inp.losses_transferred.is_zero()) {
+            w.push("loss_transfer_under_sbr".into());
         }
         out.taxable_income = zero;
         out.losses_used = zero;
         out.loss_created = zero;
         // Earlier losses are kept only while continuity holds (CTL Art. 39), relief year or not.
-        out.losses_forfeited = forfeited;
-        out.losses_after = if forfeited.is_zero() { inp.losses.clone() } else { Vec::new() };
+        out.losses_forfeited = a.forfeited;
+        out.losses_after = if a.forfeited.is_zero() { inp.losses.clone() } else { Vec::new() };
+        out.losses_received_unused = round2(inp.losses_received.max(Decimal::ZERO));
         out.tax = zero;
+        out.interest_after = inp
+            .interest_carried
+            .iter()
+            .filter(|b| b.periods_left > 0)
+            .map(|b| InterestBlock { periods_left: b.periods_left - 1, ..b.clone() })
+            .collect();
     } else {
-        out.taxable_income = taxable;
-        out.losses_used = used;
-        out.pre_grouping_used = pre;
-        out.loss_created = created;
-        out.losses_forfeited = forfeited;
-        out.losses_after = after;
-        out.tax = tax_on(taxable);
+        out.taxable_income = a.taxable;
+        out.losses_used = a.used;
+        out.pre_grouping_used = a.pre;
+        out.loss_created = a.created;
+        out.losses_forfeited = a.forfeited;
+        out.losses_after = a.after;
+        out.losses_received = a.received;
+        out.losses_received_unused = a.received_unused;
+        out.losses_transferred = a.transferred;
+        out.tax = tax_on(a.taxable);
+        out.interest_after = carried;
+        out.interest = cap.filter(|c| c.applies || !c.brought_forward.is_zero() || !c.expired.is_zero());
+        if a.received_unused > Decimal::ZERO {
+            w.push("loss_transfer_unused".into());
+        }
+        if a.transferred < round2(inp.losses_transferred.max(Decimal::ZERO)) {
+            w.push("loss_transfer_exceeds_available".into());
+        }
     }
     if out.losses_forfeited > Decimal::ZERO {
         w.push("losses_forfeited_continuity".into());
     }
-    out.foreign_tax_credit = round2(inp.foreign_tax_credit.max(Decimal::ZERO).min(out.tax));
+    (out.foreign_tax_credit, out.foreign_credits) = foreign_tax_credit(&inp.foreign_tax, out.tax, out.taxable_income);
     out.payable = out.tax - out.foreign_tax_credit;
     if !out.sbr_applied && out.sbr_eligible && out.tax > Decimal::ZERO {
         w.push("sbr_available".into());
@@ -431,11 +609,121 @@ pub fn compute(inp: &Input) -> Result {
     out
 }
 
-/// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of
-/// taxable income, provided continuity holds (natural persons are not tested). A Tax Group's
-/// pre-grouping losses go first (MD 301/2024 Art. 7(2)).
-/// Returns (taxable income, used, created, forfeited, pool after, pre-grouping used).
-fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Decimal, Vec<LossBlock>, Decimal) {
+/// The Foreign Tax Credit (Art. 47(2)-(3)): per source, the foreign tax paid up to the UAE tax due on that income, taken
+/// as the period's tax at its average rate (`tax` x income / taxable income, the income at most the taxable income); a
+/// source without an income given is limited by the whole tax (the single amount of returns before sources). The
+/// total never exceeds the tax, and what a source cannot use is lost, never carried forward or back (Art. 47(3)).
+/// Judgement: the law says "Corporate Tax due on the relevant income"; the average rate is the method this app uses
+/// for it, for the adviser to confirm (docs/CORPORATE-TAX.md "Foreign tax credit").
+pub fn foreign_tax_credit(
+    sources: &[ForeignSource],
+    tax: Decimal,
+    taxable_income: Decimal,
+) -> (Decimal, Vec<ForeignCredit>) {
+    let zero = round2(Decimal::ZERO);
+    let mut total = Decimal::ZERO;
+    let mut lines = Vec::new();
+    for s in sources {
+        let paid = round2(s.tax_paid.max(Decimal::ZERO));
+        let attributable = match s.income {
+            None => tax,
+            Some(_) if taxable_income <= Decimal::ZERO => zero,
+            Some(i) => round2(tax * i.max(Decimal::ZERO).min(taxable_income) / taxable_income),
+        };
+        let credit = paid.min(attributable);
+        total += credit;
+        if let Some(i) = s.income {
+            lines.push(ForeignCredit {
+                country: s.country.clone(),
+                income: round2(i),
+                tax_paid: paid,
+                attributable,
+                credit,
+            });
+        }
+    }
+    (round2(total.min(tax).max(Decimal::ZERO)), lines)
+}
+
+/// The interest limitation of one period (Art. 30; MD 126/2023 Art. 8-9; CTGTXR1 §19), from taxable income before it
+/// and losses (`before`), with the interest carried in. Net interest deducted is the higher of the de minimis and 30%
+/// of EBITDA once the period's net interest, with what was brought forward, exceeds the de minimis; what is left stays
+/// on the newest amounts, as the oldest are deducted first (Art. 30(4); CTGIDL1 example 21). Returns the schedule and
+/// the blocks to carry forward.
+fn interest_cap(
+    inp: &Input,
+    f: &BasisFigures,
+    before: Decimal,
+    de_minimis: Decimal,
+) -> (InterestCap, Vec<InterestBlock>) {
+    let zero = round2(Decimal::ZERO);
+    let (live, gone): (Vec<InterestBlock>, Vec<InterestBlock>) =
+        inp.interest_carried.iter().cloned().partition(|b| b.periods_left > 0);
+    let brought: Decimal = live.iter().map(|b| b.amount).sum();
+    let current = round2(f.net_interest);
+    let net = (current + brought).max(Decimal::ZERO);
+    let ebitda = round2((before + current + f.depreciation).max(Decimal::ZERO));
+    let limit = round2(de_minimis).max(round2(ebitda * Decimal::new(30, 2)));
+    let applies = net > de_minimis;
+    let deductible = if applies { net.min(limit) } else { net };
+    // The newest first: this period's own amount, then the blocks brought forward from the latest.
+    let mut left = net - deductible;
+    let mut own = zero;
+    if current > Decimal::ZERO {
+        own = current.min(left);
+        left -= own;
+    }
+    let mut after = Vec::new();
+    for b in live.iter().rev() {
+        let keep = b.amount.min(left);
+        left -= keep;
+        if keep > Decimal::ZERO {
+            after.push(InterestBlock { amount: keep, periods_left: b.periods_left - 1, ..b.clone() });
+        }
+    }
+    after.reverse();
+    let kept: Decimal = after.iter().map(|b| b.amount).sum();
+    if own > Decimal::ZERO {
+        after.push(InterestBlock { origin_end: inp.end, amount: own, periods_left: INTEREST_CARRY_PERIODS });
+    }
+    let cap = InterestCap {
+        expense: round2(f.interest_expense - f.add_backs.interest_specific),
+        income: round2(f.interest_income),
+        brought_forward: round2(brought),
+        net: round2(net),
+        ebitda,
+        limit,
+        applies,
+        deductible: round2(deductible),
+        disallowed: round2(own),
+        brought_forward_used: round2(brought - kept),
+        expired: round2(gone.iter().map(|b| b.amount).sum()),
+        carried_forward: round2(kept + own),
+        adjustment: round2(own - (brought - kept)),
+    };
+    (cap, after)
+}
+
+/// What `apply_losses` decided.
+struct Applied {
+    taxable: Decimal,
+    /// Own and pre-grouping losses used.
+    used: Decimal,
+    created: Decimal,
+    forfeited: Decimal,
+    after: Vec<LossBlock>,
+    pre: Decimal,
+    /// Losses received from another company: used, and beyond what this period could take (lost: CTGTXR1 17.3.4).
+    received: Decimal,
+    received_unused: Decimal,
+    transferred: Decimal,
+}
+
+/// Art. 37-39: a loss joins the pool; otherwise the pool must be used (oldest first) up to 75% of taxable income,
+/// provided continuity holds (natural persons are not tested). A Tax Group's pre-grouping losses go first (MD 301/2024
+/// Art. 7(2)). Losses received from another company come after the company's own, within what is left of the 75%
+/// (Art. 37(4), 38(2)(b)); losses transferred away leave the pool after its own use, oldest first (Art. 38(2)(c)).
+fn apply_losses(inp: &Input, before: Decimal) -> Applied {
     let zero = round2(Decimal::ZERO);
     let mut pool = inp.losses.clone();
     pool.sort_by_key(|l| l.origin_end);
@@ -444,25 +732,49 @@ fn apply_losses(inp: &Input, before: Decimal) -> (Decimal, Decimal, Decimal, Dec
     if !continuity {
         pool.clear();
     }
+    let received = round2(inp.losses_received.max(Decimal::ZERO));
+    let mut out = Applied {
+        taxable: zero,
+        used: zero,
+        created: zero,
+        forfeited,
+        after: Vec::new(),
+        pre: zero,
+        received: zero,
+        received_unused: received,
+        transferred: zero,
+    };
     if before <= Decimal::ZERO {
-        let created = round2(-before);
-        if created > Decimal::ZERO {
-            pool.push(LossBlock { origin_end: inp.end, amount: created });
+        out.created = round2(-before);
+        if out.created > Decimal::ZERO {
+            pool.push(LossBlock { origin_end: inp.end, amount: out.created });
         }
-        return (zero, zero, created, forfeited, pool, zero);
+    } else {
+        let mut room = round2(before * Decimal::new(75, 2));
+        let pre = if continuity { round2(inp.pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
+        room -= pre;
+        let mut used = pre;
+        for block in pool.iter_mut() {
+            let take = block.amount.min(room);
+            block.amount -= take;
+            room -= take;
+            used += take;
+        }
+        pool.retain(|l| l.amount > Decimal::ZERO);
+        out.received = received.min(room);
+        out.received_unused = received - out.received;
+        (out.taxable, out.used, out.pre) = (round2(before - used - out.received), round2(used), pre);
     }
-    let mut room = round2(before * Decimal::new(75, 2));
-    let pre = if continuity { round2(inp.pre_grouping.max(Decimal::ZERO).min(room)) } else { zero };
-    room -= pre;
-    let mut used = pre;
+    let mut give = round2(inp.losses_transferred.max(Decimal::ZERO));
     for block in pool.iter_mut() {
-        let take = block.amount.min(room);
+        let take = block.amount.min(give);
         block.amount -= take;
-        room -= take;
-        used += take;
+        give -= take;
+        out.transferred += take;
     }
     pool.retain(|l| l.amount > Decimal::ZERO);
-    (round2(before - used), round2(used), zero, forfeited, pool, pre)
+    out.after = pool;
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -496,7 +808,39 @@ pub struct Profile {
     pub related_parties: Vec<transfer_pricing::Party>,
     /// How revenue is classified while a Qualifying Free Zone Person (own endpoint).
     pub qfzp_rules: Vec<qfzp::Rule>,
+    /// A Qualifying Free Zone Person's Qualifying Activities (`qfzp::ACTIVITIES`; return field 12.1.18).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub qfzp_activities: Vec<String>,
+    /// Consolidated revenue of the multinational group the company is a member of, AED, for the master file and local
+    /// file test (MD 97/2023 Art. 2(1)(a)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mne_group_revenue: Option<Decimal>,
+    /// The election to take gains and losses into account on a realisation basis (Art. 20(3); MD 134/2023 Art. 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realisation: Option<Realisation>,
+    /// Holdings in other juridical persons (`participations`; own endpoint).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub participations: Vec<participations::Participation>,
 }
+
+/// The realisation basis election (Art. 20(3); MD 134/2023 Art. 2(3)-(4), 8): made in the first Tax Period, irrevocable
+/// except with the FTA's approval. Unrealised gains and losses in its scope are taken out of taxable income; the
+/// realisation books the whole gain or loss, which is taxed then.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Realisation {
+    /// `REALISATION_OPTIONS`: "fair_value" (Art. 20(3)(a): assets and liabilities at fair value or subject to
+    /// impairment accounting) or "capital_account" ((b): those held on capital account; revenue account items stay
+    /// taxed as booked).
+    pub option: String,
+    /// First day of the Tax Period the election applies from.
+    pub from: String,
+    /// Accounts holding unrealised gains and losses in its scope, reversed when realised (docs/CORPORATE-TAX.md), besides
+    /// the unrealised exchange differences of the revaluation runs (7310), which "fair_value" covers.
+    pub accounts: Vec<String>,
+}
+
+pub const REALISATION_OPTIONS: [&str; 2] = ["fair_value", "capital_account"];
 
 impl Default for Profile {
     fn default() -> Self {
@@ -514,6 +858,10 @@ impl Default for Profile {
             history: vec![],
             related_parties: vec![],
             qfzp_rules: vec![],
+            qfzp_activities: vec![],
+            mne_group_revenue: None,
+            realisation: None,
+            participations: vec![],
         }
     }
 }
@@ -548,12 +896,45 @@ pub struct PeriodInputs {
     /// A Qualifying Free Zone Person's answers for this Tax Period (`qfzp::CONDITIONS` → met); one not answered is
     /// taken as met and reported (`ct_qfzp_conditions_unanswered`), as before the question existed.
     pub qfzp_conditions: BTreeMap<String, bool>,
+    // Fields below are left out while empty: returns approved before they existed keep comparing equal.
+    /// Foreign income and the foreign tax paid on it, per source (Art. 47); replaces the single `foreign_tax_credit`
+    /// adjustment, which still counts as one source when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub foreign_tax: Vec<ForeignSource>,
+    /// Income from the participations of the profile in this period (Art. 22-23).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub participation_income: Vec<participations::Income>,
+    /// A Qualifying Free Zone Person's Qualifying Intellectual Property (MD 229/2025 Art. 4; return schedule 12.2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ip_assets: Vec<qfzp::IpAsset>,
+    /// The period's financial statements were audited (return; MD 84/2025), with the opinion (`AUDIT_OPINIONS`) and
+    /// the auditor. A Qualifying Free Zone Person's `audited_accounts` condition follows it when not answered itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_opinion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auditor: Option<String>,
+    /// A Qualifying Free Zone Person's operating and capital expenditure in deriving Qualifying Income (return fields
+    /// 12.1.23-24) as the adviser allocates it; `None`: the qualifying share of revenue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qfzp_opex: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qfzp_capex: Option<Decimal>,
+    /// Tax Losses transferred with another company of the group (Art. 38): written by the group endpoint only, kept
+    /// when the return is saved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loss_transfers: Vec<LossTransfer>,
 }
+
+pub const AUDIT_OPINIONS: [&str; 4] = ["unmodified", "qualified", "adverse", "disclaimer"];
 
 /// Manual adjustments a CT return accepts (all positive AED). `qfzp_non_qualifying_income` is a
 /// Qualifying Free Zone Person's own figure for the taxable income taxed at 9% (its excluded revenue's);
-/// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6).
-pub const ADJUSTMENTS: [&str; 8] = [
+/// `interest_specific` the interest on Related Party loans Art. 31 disallows (return field 9.2.6);
+/// `exempt_income_costs` what earning exempt income cost (Art. 28(2)(b)). `foreign_tax_credit` is the single amount
+/// of returns before foreign income was entered per source (`PeriodInputs::foreign_tax`).
+pub const ADJUSTMENTS: [&str; 9] = [
     "exempt_income",
     "other_addbacks",
     "other_deductions",
@@ -562,6 +943,7 @@ pub const ADJUSTMENTS: [&str; 8] = [
     "foreign_tax_credit",
     "qfzp_non_qualifying_income",
     "interest_specific",
+    "exempt_income_costs",
 ];
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -584,6 +966,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/ct-profile", get(get_profile).put(put_profile))
         .route("/api/companies/{cid}/ct-profile/related-parties", put(put_related_parties))
         .route("/api/companies/{cid}/ct-profile/qfzp-rules", put(put_qfzp_rules))
+        .route("/api/companies/{cid}/ct-profile/participations", put(put_participations))
 }
 
 async fn get_profile(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Profile>> {
@@ -610,8 +993,38 @@ async fn put_profile(
         e.add("interest_accounts", "too_many");
     }
     for (i, c) in p.interest_accounts.iter().enumerate() {
-        if c.len() != 4 || !c.bytes().all(|b| b.is_ascii_digit()) || !(c.starts_with('4') || c.as_str() >= "5000") {
-            e.add(format!("interest_accounts.{i}"), "invalid"); // an income (4xxx) or cost (5xxx-9xxx) account
+        if !pl_code(c) {
+            e.add(format!("interest_accounts.{i}"), "invalid");
+        }
+    }
+    p.qfzp_activities.sort();
+    p.qfzp_activities.dedup();
+    if p.qfzp_activities.iter().any(|a| !qfzp::ACTIVITIES.contains(&a.as_str())) {
+        e.add("qfzp_activities", "invalid");
+    }
+    if let Some(r) = p.mne_group_revenue {
+        e.decimal("mne_group_revenue", r, Decimal::ZERO, Decimal::from(10_000_000_000_000i64), 2);
+    }
+    if let Some(r) = &mut p.realisation {
+        if !REALISATION_OPTIONS.contains(&r.option.as_str()) {
+            e.add("realisation.option", "invalid");
+        }
+        match (crate::validate::parse_date(&r.from), crate::filings::settings(&st.db, ctx.id).await?) {
+            (None, _) => e.add("realisation.from", "invalid_date"),
+            (Some(d), Some(cal)) if crate::filings::ct_period(&cal, d).start != d => {
+                e.add("realisation.from", "not_period_start")
+            }
+            _ => {}
+        }
+        r.accounts.sort();
+        r.accounts.dedup();
+        if r.accounts.len() > 50 {
+            e.add("realisation.accounts", "too_many");
+        }
+        for (i, c) in r.accounts.iter().enumerate() {
+            if !pl_code(c) {
+                e.add(format!("realisation.accounts.{i}"), "invalid");
+            }
         }
     }
     if p.history.len() > 20 {
@@ -637,15 +1050,47 @@ async fn put_profile(
         e.opt_text("exemption.approved_ref", &x.approved_ref, 50);
     }
     e.finish()?;
-    // The tags and classification rules have their own endpoints (and role).
+    // The election is made once (MD 134/2023 Art. 8(3)): no change reaches a Tax Period whose return is approved or filed.
+    // Its accounts may change: they map the assets and liabilities it covers, which a later acquisition adds to, and
+    // an approved return keeps its snapshot.
+    let before = load_profile(&st, &ctx).await?.realisation;
+    let election = |r: &Option<Realisation>| r.as_ref().map(|r| (r.option.clone(), r.from.clone()));
+    if election(&before) != election(&p.realisation) {
+        let froms = [&before, &p.realisation].map(|r| r.as_ref().and_then(|r| crate::validate::parse_date(&r.from)));
+        if let Some(from) = froms.into_iter().flatten().min() {
+            let closed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'ct' AND period_end >= $2 \
+                 AND status IN ('approved', 'submitted', 'filed'))",
+            )
+            .bind(ctx.id)
+            .bind(from)
+            .fetch_one(&st.db)
+            .await?;
+            if closed {
+                return Err(AppError::conflict(
+                    "election_irrevocable",
+                    "A Corporate Tax return from that period is approved or filed: the realisation basis election cannot change",
+                ));
+            }
+        }
+    }
+    // The tags, classification rules and participations have their own endpoints (and role).
     let p = update_profile(&st, &ctx, |old| {
-        (p.related_parties, p.qfzp_rules) =
-            (std::mem::take(&mut old.related_parties), std::mem::take(&mut old.qfzp_rules));
+        (p.related_parties, p.qfzp_rules, p.participations) = (
+            std::mem::take(&mut old.related_parties),
+            std::mem::take(&mut old.qfzp_rules),
+            std::mem::take(&mut old.participations),
+        );
         *old = p;
     })
     .await?;
     ctx.audit(&st.db, "tax.ct_profile_updated", json!({})).await;
     Ok(Json(p))
+}
+
+/// An income (4xxx) or cost (5xxx-9xxx) account code.
+fn pl_code(c: &str) -> bool {
+    c.len() == 4 && c.bytes().all(|b| b.is_ascii_digit()) && (c.starts_with('4') || c >= "5000")
 }
 
 /// Changes the profile under the company row's lock (also when there is no profile yet): the profile, the
@@ -700,6 +1145,27 @@ struct RulesIn {
     rules: Vec<qfzp::Rule>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ParticipationsIn {
+    participations: Vec<participations::Participation>,
+}
+
+/// The register of participations is bookkeeping, like the related-party tags: accountants may keep it.
+async fn put_participations(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Body(mut req): Body<ParticipationsIn>,
+) -> AppResult<Json<Profile>> {
+    ctx.require(Role::Accountant)?;
+    let mut e = Errors::default();
+    participations::validate(&mut req.participations, &mut e);
+    e.finish()?;
+    let p = update_profile(&st, &ctx, |p| p.participations = req.participations).await?;
+    ctx.audit(&st.db, "tax.participations_updated", json!({ "count": p.participations.len() })).await;
+    Ok(Json(p))
+}
+
 async fn put_qfzp_rules(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -714,7 +1180,8 @@ async fn put_qfzp_rules(
     Ok(Json(p))
 }
 
-/// Add-backs derived from the expense tags in the P&L, plus the manual ones.
+/// Add-backs derived from the expense tags in the P&L, plus the manual ones. `tp_upward` is the return's transfer
+/// pricing schedule's (`filings` puts it in), never a user's adjustment.
 pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> AddBacks {
     let tag = |k: &str| tax.by_deductibility.get(k).copied().unwrap_or_default();
     let manual = |k: &str| adj.get(k).copied().unwrap_or_default();
@@ -730,10 +1197,11 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
         pension_excess: manual("pension_excess"),
         private_use: tax.private_use,
         connected_excess: manual("connected_excess"),
-        exempt_income_costs: Decimal::ZERO,
+        exempt_income_costs: manual("exempt_income_costs"),
         interest_specific: manual("interest_specific"),
         other: manual("other_addbacks"),
         prior_period_errors: manual("prior_period_errors"),
+        transfer_pricing: manual("tp_upward"),
     }
 }
 
@@ -755,11 +1223,31 @@ pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) ->
     })
 }
 
-/// The period's figures on one basis, from the ledger, with its interest `(expense, income)`.
+/// Unrealised gains less losses in the P&L that the realisation basis election in force for a period starting `start`
+/// takes out (Art. 20(3); MD 134/2023 Art. 2(3)-(4)): the accounts it names and, for "fair_value", the revaluation runs'
+/// unrealised exchange differences (7310). Those runs are reversed the next day, so a settlement books the whole
+/// difference as realised (7300) and it is taxed then; the accounts named must be kept the same way.
+pub fn unrealised(books: &ledger::Books, pl: &ProfitAndLoss, r: Option<&Realisation>, start: Date) -> Decimal {
+    let Some(r) = r.filter(|r| crate::validate::parse_date(&r.from).is_some_and(|from| from <= start)) else {
+        return Decimal::ZERO;
+    };
+    let fair_value = r.option == "fair_value";
+    pl.lines
+        .iter()
+        .filter_map(|l| {
+            let a = books.account(&l.code);
+            let covered = r.accounts.contains(&l.code) || (fair_value && a.role == Some(ledger::acct::FX_UNREALISED));
+            covered.then(|| if a.kind == ledger::AccountType::Income { l.amount } else { -l.amount })
+        })
+        .sum()
+}
+
+/// The period's figures on one basis, from the ledger, with its interest `(expense, income)` and depreciation.
 pub fn basis_figures(
     pl: &ProfitAndLoss,
     adj: &BTreeMap<String, Decimal>,
     interest: (Decimal, Decimal),
+    depreciation: Decimal,
 ) -> BasisFigures {
     let revenue = match pl.basis {
         ledger::Basis::Cash => pl.income_cash_basis,
@@ -775,11 +1263,16 @@ pub fn basis_figures(
         interest_expense: interest.0,
         interest_income: interest.1,
         net_interest: interest.0 - add_backs.interest_specific - interest.1,
+        depreciation,
+        tp_downward: adj.get("tp_downward").copied().unwrap_or_default(),
         add_backs,
+        ..Default::default()
     }
 }
 
-/// Everything the computation needs for one period.
+/// Everything the computation needs for one period. `adj` holds the return's adjustments and what `filings` adds
+/// (prior-period errors, the transfer pricing schedule's `tp_upward` and `tp_downward`); `interest` the disallowed
+/// Net Interest Expenditure carried in.
 #[allow(clippy::too_many_arguments)]
 pub fn period_input(
     books: &ledger::Books,
@@ -792,6 +1285,7 @@ pub fn period_input(
     sbr_elected: bool,
     losses: Vec<LossBlock>,
     prior_periods: Vec<PriorPeriod>,
+    interest_carried: Vec<InterestBlock>,
 ) -> (Input, ProfitAndLoss) {
     let basis = period.basis.unwrap_or(profile.basis);
     // The details count only while the profile says Exempt Person; without them it is pending.
@@ -799,6 +1293,29 @@ pub fn period_input(
     let exemption = exemption.as_ref();
     let accrual = books.profit_and_loss(start, end, ledger::Basis::Accrual);
     let cash = books.profit_and_loss(start, end, ledger::Basis::Cash);
+    let codes = books.depreciation_codes();
+    let depreciation = |pl: &ProfitAndLoss| pl.lines.iter().filter(|l| codes.contains(&l.code)).map(|l| l.amount).sum();
+    let participation =
+        participations::exempt(&participations::lines(&profile.participations, &period.participation_income));
+    let figures = |pl: &ProfitAndLoss| BasisFigures {
+        participation,
+        ..basis_figures(pl, adj, interest(books, pl, &profile.interest_accounts), depreciation(pl))
+    };
+    // The election is for financial statements on the accrual basis only (Art. 20(3)).
+    let accrual_figures = BasisFigures {
+        unrealised: unrealised(books, &accrual, profile.realisation.as_ref(), start),
+        ..figures(&accrual)
+    };
+    // Sources per income; before them, one amount limited by the whole tax.
+    let legacy = adj.get("foreign_tax_credit").copied().filter(|a| *a > Decimal::ZERO);
+    let foreign_tax = match (&period.foreign_tax, legacy) {
+        (sources, _) if !sources.is_empty() => sources.clone(),
+        (_, Some(amount)) => vec![ForeignSource { tax_paid: amount, ..Default::default() }],
+        _ => vec![],
+    };
+    let transfers = |direction: &str| -> Decimal {
+        period.loss_transfers.iter().filter(|t| t.direction == direction).map(|t| t.amount).sum()
+    };
     let input = Input {
         start,
         end,
@@ -810,13 +1327,16 @@ pub fn period_input(
         turnover: period.turnover,
         basis,
         cash_basis_approved: period.cash_basis_approved,
-        accrual: basis_figures(&accrual, adj, interest(books, &accrual, &profile.interest_accounts)),
-        cash: Some(basis_figures(&cash, adj, interest(books, &cash, &profile.interest_accounts))),
+        accrual: accrual_figures,
+        cash: Some(figures(&cash)),
         sbr_elected,
         prior_periods,
         losses,
         loss_continuity: period.loss_continuity.unwrap_or(true),
-        foreign_tax_credit: adj.get("foreign_tax_credit").copied().unwrap_or_default(),
+        foreign_tax,
+        interest_carried,
+        losses_received: transfers("in"),
+        losses_transferred: transfers("out"),
         interest_excluded: profile.bank_or_insurer,
         pre_grouping: Decimal::ZERO,
         exempt_from: exemption.and_then(|x| x.effective_from.as_deref()).and_then(crate::validate::parse_date),
@@ -867,7 +1387,10 @@ mod tests {
             prior_periods: vec![],
             losses: vec![],
             loss_continuity: true,
-            foreign_tax_credit: Decimal::ZERO,
+            foreign_tax: vec![],
+            interest_carried: vec![],
+            losses_received: Decimal::ZERO,
+            losses_transferred: Decimal::ZERO,
             interest_excluded: false,
             pre_grouping: Decimal::ZERO,
             exempt_from: None,
@@ -1091,8 +1614,206 @@ mod tests {
     fn foreign_tax_credit_capped_at_tax() {
         let (s, e) = year(2026);
         let mut i = input(s, e, "475000", "5000000");
-        i.foreign_tax_credit = d("50000");
+        i.foreign_tax = vec![ForeignSource { tax_paid: d("50000"), ..Default::default() }];
         let r = compute(&i);
         assert_eq!((r.tax, r.foreign_tax_credit, r.payable), (d("9000.00"), d("9000.00"), d("0.00")));
+        assert!(r.foreign_credits.is_empty(), "a single amount without its income lists no source");
+    }
+
+    /// Taxable income 575,000 (tax 9% x 200,000 = 18,000) with two foreign sources of 100,000 each: source A paid
+    /// 20,000, B nothing. A's credit is the UAE tax on its income at the average rate, 18,000 x 100,000 / 575,000 =
+    /// 3,130.43, not 18,000; B's share is not used by A's excess, and nothing is carried (Art. 47(2)-(3)).
+    #[test]
+    fn foreign_tax_credit_per_source() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "575000", "5000000");
+        let src = |c: &str, income: &str, paid: &str| ForeignSource {
+            country: c.into(),
+            income: Some(d(income)),
+            tax_paid: d(paid),
+            evidence: None,
+        };
+        i.foreign_tax = vec![src("GB", "100000", "20000"), src("IN", "100000", "0")];
+        let r = compute(&i);
+        assert_eq!((r.tax, r.foreign_tax_credit, r.payable), (d("18000.00"), d("3130.43"), d("14869.57")));
+        assert_eq!(
+            r.foreign_credits.iter().map(|c| (c.attributable, c.credit)).collect::<Vec<_>>(),
+            [(d("3130.43"), d("3130.43")), (d("3130.43"), d("0.00"))]
+        );
+        // Paying less than the attributable tax: the tax paid is the credit.
+        i.foreign_tax[0].tax_paid = d("3130.42");
+        assert_eq!(compute(&i).foreign_tax_credit, d("3130.42"));
+        // Income above the taxable income counts only up to it; a loss period has no tax to credit.
+        let (total, lines) = foreign_tax_credit(&[src("GB", "900000", "90000")], d("18000.00"), d("575000"));
+        assert_eq!((total, lines[0].attributable), (d("18000.00"), d("18000.00")));
+        assert_eq!(foreign_tax_credit(&[src("GB", "1000", "90")], d("0.00"), d("0")).0, d("0.00"));
+    }
+
+    fn with_interest(start: Date, end: Date, profit: &str, net: &str) -> Input {
+        let mut i = input(start, end, profit, "50000000");
+        i.accrual.net_interest = d(net);
+        i.accrual.interest_expense = d(net);
+        i
+    }
+
+    /// MD 126/2023 Art. 8(2): above AED 12m, net interest is deductible up to the higher of 12m and 30% of EBITDA.
+    /// Net interest of 12,000,001 with EBITDA of 10,000,000: one dirham is disallowed and carried; 12,000,000: nothing.
+    #[test]
+    fn interest_cap_at_the_de_minimis() {
+        let (s, e) = year(2026);
+        // EBITDA = income before interest and losses + net interest + depreciation = -2,000,001 + 12,000,001.
+        let r = compute(&with_interest(s, e, "-2000001", "12000001"));
+        let c = r.interest.clone().unwrap();
+        assert_eq!(
+            (c.ebitda, c.limit, c.deductible, c.disallowed),
+            (d("10000000.00"), d("12000000.00"), d("12000000.00"), d("1.00"))
+        );
+        assert_eq!((c.adjustment, r.income_before_losses), (d("1.00"), d("-2000000.00")));
+        assert_eq!(r.interest_after, [InterestBlock { origin_end: e, amount: d("1.00"), periods_left: 10 }]);
+        assert!(r.warnings.contains(&"interest_limitation_applies".to_string()));
+        let r = compute(&with_interest(s, e, "-2000000", "12000000"));
+        assert!(r.interest.is_none() && r.interest_after.is_empty(), "exactly AED 12m: the rule does not apply");
+        assert_eq!(r.income_before_losses, d("-2000000.00"));
+    }
+
+    /// Net interest of 20m with EBITDA of 40m: 12m deductible, 8m carried; the next year 2m with EBITDA of 100m is
+    /// within the de minimis even with the 8m brought forward, so all 10m are deducted.
+    #[test]
+    fn interest_carried_forward_and_deducted() {
+        let (s, e) = year(2026);
+        // EBITDA 40m = 20m of accounting income after interest + 20m net interest; 30% of it is the 12m.
+        let r = compute(&with_interest(s, e, "20000000", "20000000"));
+        let c = r.interest.unwrap();
+        assert_eq!(
+            (c.ebitda, c.deductible, c.disallowed, c.adjustment),
+            (d("40000000.00"), d("12000000.00"), d("8000000.00"), d("8000000.00"))
+        );
+        assert_eq!(r.income_before_losses, d("28000000.00"));
+        let (s2, e2) = year(2027);
+        let mut next = with_interest(s2, e2, "98000000", "2000000");
+        next.interest_carried = r.interest_after.clone();
+        let r2 = compute(&next);
+        let c = r2.interest.unwrap();
+        assert!(!c.applies);
+        assert_eq!(
+            (c.brought_forward_used, c.adjustment, c.carried_forward),
+            (d("8000000.00"), d("-8000000.00"), d("0.00"))
+        );
+        assert_eq!(r2.income_before_losses, d("90000000.00"));
+        assert!(r2.interest_after.is_empty());
+    }
+
+    /// The FTA's example 21 (CTGIDL1): 22.6m brought forward and 19m of the year's own, EBITDA 77m: 23.1m deductible,
+    /// the oldest first, so 18.5m of the year's own is carried and the brought-forward is used up.
+    #[test]
+    fn interest_oldest_first() {
+        let (s, e) = year(2026);
+        // EBITDA 77m = 52m + 19m + 6m depreciation.
+        let mut i = with_interest(s, e, "52000000", "19000000");
+        i.accrual.depreciation = d("6000000");
+        i.interest_carried = vec![InterestBlock {
+            origin_end: date(2025, Month::December, 31),
+            amount: d("22600000"),
+            periods_left: 10,
+        }];
+        let r = compute(&i);
+        let c = r.interest.unwrap();
+        assert_eq!((c.ebitda, c.limit, c.net), (d("77000000.00"), d("23100000.00"), d("41600000.00")));
+        assert_eq!(
+            (c.brought_forward_used, c.disallowed, c.adjustment),
+            (d("22600000.00"), d("18500000.00"), d("-4100000.00"))
+        );
+        assert_eq!(r.interest_after, [InterestBlock { origin_end: e, amount: d("18500000.00"), periods_left: 10 }]);
+    }
+
+    /// A disallowed amount is deducted in the next ten Tax Periods at most; unused in the tenth, it expires (Art. 30(4)).
+    /// A six-month period has the 12m in proportion; natural persons and banks are outside the rule.
+    #[test]
+    fn interest_expires_after_ten_periods_and_exclusions() {
+        // 200m brought forward, no EBITDA: 12m a year is deducted (the de minimis) for ten years, 80m is left.
+        let block =
+            InterestBlock { origin_end: date(2025, Month::December, 31), amount: d("200000000"), periods_left: 10 };
+        let mut carried = vec![block];
+        for y in 2026..=2035 {
+            let (s, e) = year(y);
+            let mut i = with_interest(s, e, "0", "0");
+            i.interest_carried = carried.clone();
+            let r = compute(&i);
+            let c = r.interest.as_ref().unwrap();
+            assert_eq!(
+                (c.brought_forward_used, c.expired, r.income_before_losses),
+                (d("12000000.00"), d("0.00"), d("-12000000.00")),
+                "{y}"
+            );
+            carried = r.interest_after;
+        }
+        assert_eq!((carried[0].amount, carried[0].periods_left), (d("80000000.00"), 0));
+        let (s, e) = year(2036);
+        let mut i = with_interest(s, e, "0", "0");
+        i.interest_carried = carried;
+        let r = compute(&i);
+        assert_eq!((r.interest.as_ref().unwrap().expired, r.income_before_losses), (d("80000000.00"), d("0.00")));
+        assert!(r.interest_after.is_empty());
+
+        let mut half =
+            with_interest(date(2026, Month::July, 1), date(2026, Month::December, 31), "-6049315", "6049315.07");
+        half.first_period = true;
+        let c = compute(&half).interest.unwrap();
+        assert_eq!((c.limit, c.disallowed), (d("6049315.07"), d("0.00")), "12m x 184 / 365 = 6,049,315.07");
+        let (s, e) = year(2026);
+        let mut np = with_interest(s, e, "0", "20000000");
+        (np.entity, np.turnover) = (Entity::NaturalPerson, Some(d("5000000")));
+        let mut bank = with_interest(s, e, "0", "20000000");
+        bank.interest_excluded = true;
+        assert!(compute(&np).interest.is_none() && compute(&bank).interest.is_none());
+        assert_eq!(compute(&bank).income_before_losses, d("0.00"));
+    }
+
+    /// Art. 38: A has 1,000,000 of losses and B 800,000 of taxable income: 600,000 (75%) can move. A's pool falls by
+    /// 600,000 after its own use; B uses its own losses first and the received ones within what is left of the cap.
+    #[test]
+    fn losses_transferred_between_companies() {
+        let (s, e) = year(2026);
+        let mut a = input(s, e, "0", "5000000");
+        a.losses = vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("1000000") }];
+        a.losses_transferred = d("600000");
+        let r = compute(&a);
+        assert_eq!((r.losses_transferred, r.losses_after[0].amount), (d("600000.00"), d("400000.00")));
+        let mut b = input(s, e, "800000", "5000000");
+        b.losses_received = d("600000");
+        let r = compute(&b);
+        assert_eq!((r.losses_received, r.taxable_income, r.tax), (d("600000.00"), d("200000.00"), d("0.00")));
+        // Own losses of 500,000 first: 100,000 of the 600,000 cap is left, the other 500,000 received are lost.
+        b.losses = vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("500000") }];
+        let r = compute(&b);
+        assert_eq!(
+            (r.losses_used, r.losses_received, r.losses_received_unused),
+            (d("500000.00"), d("100000.00"), d("500000.00"))
+        );
+        assert!(r.warnings.contains(&"loss_transfer_unused".to_string()));
+        // More than A has: only what is there leaves, and the return says so.
+        a.losses_transferred = d("1000000.01");
+        let r = compute(&a);
+        assert_eq!((r.losses_transferred, r.losses_after.len()), (d("1000000.00"), 0));
+        assert!(r.warnings.contains(&"loss_transfer_exceeds_available".to_string()));
+    }
+
+    /// Participation income, unrealised gains under the realisation basis and approved downward transfer pricing
+    /// adjustments come out of taxable income; upward adjustments go in.
+    #[test]
+    fn other_adjustments_before_losses() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "1000000", "5000000");
+        i.accrual.participation = d("100000");
+        i.accrual.unrealised = d("-3000");
+        i.accrual.add_backs.transfer_pricing = d("20000");
+        i.accrual.tp_downward = d("5000");
+        let r = compute(&i);
+        // 1,000,000 + 20,000 - 100,000 + 3,000 - 5,000
+        assert_eq!(r.income_before_losses, d("918000.00"));
+        assert_eq!(
+            (r.participation_exempt, r.unrealised_excluded, r.tp_adjustment),
+            (d("100000.00"), d("-3000.00"), d("15000.00"))
+        );
     }
 }

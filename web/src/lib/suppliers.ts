@@ -30,6 +30,8 @@ export type Supplier = {
 	einvoicing_since?: string | null;
 	/** Reverse charge declarations the company gave this supplier (docs/TAX-FILING.md "Domestic reverse charge"). */
 	rc_declarations_given?: import('./types.ts').RcDeclaration[];
+	/** It performs core income-generating activities a Qualifying Free Zone Person outsourced (CT return 12.1.25-32). */
+	outsourcing?: { ct_trn?: string | null; fte?: string | null; supervised: boolean } | null;
 	updated_at?: string;
 };
 

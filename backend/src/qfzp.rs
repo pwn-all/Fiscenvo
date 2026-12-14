@@ -32,10 +32,128 @@ use crate::validate::Errors;
 
 pub const DE_MINIMIS_PERCENT: i64 = 5;
 pub const DE_MINIMIS_AMOUNT: i64 = 5_000_000;
-pub const CLASSES: [&str; 3] = ["qualifying", "non_qualifying", "excluded"];
+/// `qualifying_ip`: income from Qualifying Intellectual Property, Qualifying Income only in the proportion of the
+/// nexus fraction (CD 100/2023 Art. 7; MD 229/2025 Art. 4; [`nexus`]); the rest is taxed like excluded revenue.
+pub const CLASSES: [&str; 4] = ["qualifying", "non_qualifying", "excluded", "qualifying_ip"];
 /// The conditions other than the de minimis a CT return answers for its Tax Period (CT Law Art. 18(1)(a), (c), (d);
-/// MD 229/2025 Art. 5(1)(b)); `false` is a failure.
-pub const CONDITIONS: [&str; 4] = ["substance", "audited_accounts", "no_election", "transfer_pricing"];
+/// MD 229/2025 Art. 5(1)(b); CD 100/2023 Art. 8), as the return's confirmations 12.1.33-12.1.38 ask them; `false` is
+/// a failure. Returns answered before they were asked one by one hold `substance` (the three adequacy answers) and
+/// `transfer_pricing` (with the documentation): [`answer`].
+pub const CONDITIONS: [&str; 7] = [
+    "adequate_assets",
+    "adequate_employees",
+    "adequate_opex",
+    "audited_accounts",
+    "no_election",
+    "transfer_pricing",
+    "tp_documentation",
+];
+/// Keys a return may still send: the conditions and the earlier `substance`.
+pub const ANSWER_KEYS: [&str; 8] = [
+    "adequate_assets",
+    "adequate_employees",
+    "adequate_opex",
+    "audited_accounts",
+    "no_election",
+    "transfer_pricing",
+    "tp_documentation",
+    "substance",
+];
+/// Qualifying Activities, MD 229/2025 Art. 2(1)(a)-(n) (return field 12.1.18).
+pub const ACTIVITIES: [&str; 14] = [
+    "manufacturing",
+    "processing",
+    "commodities_trading",
+    "holding_shares",
+    "ships",
+    "reinsurance",
+    "fund_management",
+    "wealth_management",
+    "headquarter_services",
+    "treasury_financing",
+    "aircraft_financing",
+    "distribution",
+    "logistics",
+    "ancillary",
+];
+
+/// The return's answer to condition `c`: its own, else the one it was part of before it was asked on its own, else the
+/// audit answer of the return for the audited financial statements (`PeriodInputs::audited`).
+pub fn answer(conditions: &BTreeMap<String, bool>, audited: Option<bool>, c: &str) -> Option<bool> {
+    conditions.get(c).copied().or_else(|| match c {
+        "adequate_assets" | "adequate_employees" | "adequate_opex" => conditions.get("substance").copied(),
+        "tp_documentation" => conditions.get("transfer_pricing").copied(),
+        "audited_accounts" => audited,
+        _ => None,
+    })
+}
+
+/// A Qualifying Intellectual Property asset of the Tax Period (return schedule 12.2; amounts in AED).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct IpAsset {
+    pub name: String,
+    /// Royalties and other income from it, embedded income from products and processes included (MD 229/2025
+    /// Art. 4(2)(c)).
+    pub overall_income: Decimal,
+    /// Research and development for it done by the person itself or outsourced to anyone but a Related Party.
+    pub qualifying_expenditure: Decimal,
+    /// All such expenditure, acquisition costs included (Art. 4(2)(b)).
+    pub overall_expenditure: Decimal,
+    /// The records Art. 4(4) asks for are kept: ownership, the expenditures, the income and the link between them.
+    pub records_kept: bool,
+}
+
+/// One asset's Qualifying Income (return fields 12.2.5-12.2.7).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct IpResult {
+    pub name: String,
+    pub overall_income: Decimal,
+    pub uplift: Decimal,
+    pub qualifying_income: Decimal,
+    pub excess: Decimal,
+}
+
+/// MD 229/2025 Art. 4: Qualifying Income = (qualifying expenditure + uplift) / overall expenditure x overall income. The
+/// uplift is 30% of the qualifying expenditure, only as far as the two together stay within the overall expenditure
+/// (Art. 4(2)(d), (3)); no overall expenditure, no Qualifying Income.
+pub fn nexus(a: &IpAsset) -> IpResult {
+    let (qe, oe, income) = (a.qualifying_expenditure.max(Decimal::ZERO), a.overall_expenditure, a.overall_income);
+    let uplift = round2((qe * Decimal::new(30, 2)).min((oe - qe).max(Decimal::ZERO)));
+    let qualifying = if oe > Decimal::ZERO {
+        round2(((qe + uplift) / oe).min(Decimal::ONE) * income)
+    } else {
+        round2(Decimal::ZERO)
+    };
+    IpResult {
+        name: a.name.clone(),
+        overall_income: round2(income),
+        uplift,
+        qualifying_income: qualifying,
+        excess: round2(income) - qualifying,
+    }
+}
+
+pub fn validate_ip(list: &[IpAsset], e: &mut Errors) {
+    if list.len() > 50 {
+        e.add("ct.ip_assets", "too_many");
+    }
+    let max = Decimal::from(1_000_000_000_000i64);
+    for (i, a) in list.iter().enumerate() {
+        let f = |name: &str| format!("ct.ip_assets.{i}.{name}");
+        e.text(&f("name"), a.name.trim(), 1, 200);
+        e.decimal(&f("overall_income"), a.overall_income, Decimal::ZERO, max, 2);
+        e.decimal(&f("overall_expenditure"), a.overall_expenditure, Decimal::ZERO, max, 2);
+        e.decimal(
+            &f("qualifying_expenditure"),
+            a.qualifying_expenditure,
+            Decimal::ZERO,
+            a.overall_expenditure.min(max),
+            2,
+        );
+    }
+}
 /// What a rule matches, strongest first after a choice on the document itself.
 pub const RULE_KINDS: [&str; 4] = ["item", "customer", "item_type", "account"];
 
@@ -75,6 +193,9 @@ pub struct Line {
     pub source: &'static str,
     pub reference: String,
     pub customer: Option<String>,
+    /// The customer's id, for the split by Free Zone Person ([`Schedule`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<Uuid>,
     /// `None`: unclassified.
     pub class: Option<String>,
     /// "document", "item", "customer", "item_type", "account" or "none".
@@ -146,6 +267,7 @@ pub fn classify(
                     ),
                     None => (p.source, p.reference.clone(), None),
                 };
+                let customer_id = invoice.and_then(|s| s.doc.customer.as_ref()).map(|c| c.id);
                 let key =
                     p.source_id.map(|id| id.to_string()).unwrap_or_else(|| format!("{}:{}", p.source, p.reference));
                 let line = out.entry((key, class.clone(), by)).or_insert_with(|| Line {
@@ -153,6 +275,7 @@ pub fn classify(
                     source,
                     reference,
                     customer,
+                    customer_id,
                     class: class.clone(),
                     by,
                     amount: Decimal::ZERO,
@@ -196,6 +319,15 @@ pub struct Result {
     pub status_lost_from: Option<String>,
     pub status_lost_reason: Option<String>,
     pub status_lost_until: Option<String>,
+    /// Revenue classified as income from Qualifying IP, the part of it that is Qualifying Income by the nexus fraction
+    /// (return field 12.1.19; the rest is in `excluded`), and each asset (schedule 12.2). Left out while empty, so
+    /// figures approved before keep comparing equal.
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub ip_revenue: Decimal,
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub ip_qualifying: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_assets: Vec<IpResult>,
 }
 
 impl Result {
@@ -212,11 +344,25 @@ impl Result {
 /// Income as well (CD 100/2023 Art. 3(1)(d)): only the share of the excluded revenue is taxed at 9%, unless `manual`
 /// gives the adviser's own figure for it (costs are rarely spread evenly; CD 100/2023 leaves the method to the
 /// taxpayer). Not met, `tax` is `None`: the caller records the loss ([`Result::lose`]).
-pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>) -> Result {
+/// Revenue classified as income from Qualifying IP is split by the assets' nexus fractions taken together (their
+/// Qualifying Income over their overall income): that part is Qualifying Income and counts in the de minimis test, the
+/// rest is taxed at 9% and left out of it like excluded revenue (CD 100/2023 Art. 4(3)(c), 7(2)).
+pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>, ip: &[IpAsset]) -> Result {
     let sum = |class: Option<&str>| {
         round2(lines.iter().filter(|l| l.class.as_deref() == class).map(|l| l.amount).sum::<Decimal>())
     };
-    let (q, nq, ex, unc) = (sum(Some("qualifying")), sum(Some("non_qualifying")), sum(Some("excluded")), sum(None));
+    let assets: Vec<IpResult> = ip.iter().map(nexus).collect();
+    let (overall, qualifying): (Decimal, Decimal) =
+        assets.iter().fold((Decimal::ZERO, Decimal::ZERO), |(o, q), a| (o + a.overall_income, q + a.qualifying_income));
+    let ip_revenue = sum(Some("qualifying_ip"));
+    let ip_qualifying =
+        if overall > Decimal::ZERO { round2(ip_revenue * qualifying / overall) } else { round2(Decimal::ZERO) };
+    let (q, nq, ex, unc) = (
+        sum(Some("qualifying")) + ip_qualifying,
+        sum(Some("non_qualifying")),
+        sum(Some("excluded")) + ip_revenue - ip_qualifying,
+        sum(None),
+    );
     let total = q + nq + unc;
     let numerator = nq + unc;
     // Rounded down to the fils: "does not exceed" 5% must not gain the half fils rounding up would add.
@@ -253,8 +399,107 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>)
         taxable_non_qualifying: taxable_nq,
         allocation: if manual.is_some() { "manual" } else { "revenue_share" }.into(),
         tax: met.then(|| round2(taxable_nq * Decimal::new(9, 2))),
+        ip_revenue,
+        ip_qualifying,
+        ip_assets: assets,
         ..Default::default()
     }
+}
+
+/// What the Free Zone Person schedule of the return asks besides the de minimis test (CTGTXR1 §12.1, fields
+/// 12.1.11-12.1.39), from the classified revenue, the customers' flags, the people and the payroll.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Schedule {
+    /// 12.1.11-12.1.12: non-qualifying revenue (unclassified included) from Non-Free Zone Persons, and from Free Zone
+    /// Persons that are its Beneficial Recipient (an Excluded Activity, since anything else from them qualifies).
+    pub non_qualifying_other: Decimal,
+    /// 12.1.13: non-qualifying revenue from Free Zone Persons that are not the Beneficial Recipient.
+    pub non_qualifying_not_beneficial: Decimal,
+    /// 12.1.16: revenue from Free Zone Persons; with the de minimis met, their non-qualifying revenue too (CD 100/2023
+    /// Art. 3(1)(a), (d); CTGTXR1 §12.1.16).
+    pub fzp_revenue: Decimal,
+    /// 12.1.17: qualifying revenue from Non-Free Zone Persons (Qualifying Activities, Art. 3(1)(b)).
+    pub non_fzp_qualifying: Decimal,
+    /// 12.1.18 (the profile's) and 12.1.19.
+    pub activities: Vec<String>,
+    pub qualifying_ip: Decimal,
+    /// 12.1.20-12.1.22: (N1 + N2) / 2 with N1, N2 the full-time employees on the first and last day (CTGTXR1 §12.1.21);
+    /// `None`: nobody employed.
+    pub all_in_free_zone: Option<bool>,
+    pub fte: Decimal,
+    pub fte_free_zone: Decimal,
+    /// 12.1.23-12.1.24 and how they were found: "revenue_share" (the qualifying share of revenue) or "manual".
+    pub opex: Decimal,
+    pub capex: Decimal,
+    pub costs_by: String,
+    /// 12.1.25-12.1.32.
+    pub outsourcing: Vec<Provider>,
+    /// 12.1.33-12.1.38: the return's answers ([`answer`]); `None` not answered.
+    pub confirmations: BTreeMap<String, Option<bool>>,
+    /// 12.1.39: EBITDA and salaries per emirate (salaries only for members who see payroll totals).
+    pub emirates: Vec<EmirateRow>,
+    /// FTA Decision 6/2026: a distributor in or from a Designated Zone files an agreed-upon procedures report 30 days
+    /// after the return is due (Tax Periods from 1 January 2026).
+    pub aup_due: Option<String>,
+}
+
+/// An outsourcing provider of core income-generating activities (12.1.27-12.1.32).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Provider {
+    pub name: String,
+    pub address: Option<String>,
+    pub ct_trn: Option<String>,
+    /// What the period's expenses from it come to, AED net of VAT.
+    pub spend: Decimal,
+    pub fte: Option<Decimal>,
+    pub supervised: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct EmirateRow {
+    pub emirate: String,
+    pub ebitda: Decimal,
+    pub salaries: Option<Decimal>,
+}
+
+/// The revenue fields of the schedule from the classified lines: `fzp(customer)` is `Some(beneficial recipient)` for a
+/// customer flagged as a Free Zone Person. Excluded and Qualifying IP revenue have fields of their own.
+pub fn revenue_split(s: &mut Schedule, lines: &[Line], fzp: impl Fn(Uuid) -> Option<bool>, de_minimis_met: bool) {
+    for l in lines {
+        let who = l.customer_id.and_then(&fzp);
+        match (l.class.as_deref(), who) {
+            (Some("qualifying"), Some(_)) => s.fzp_revenue += l.amount,
+            (Some("qualifying"), None) => s.non_fzp_qualifying += l.amount,
+            (Some("non_qualifying") | None, Some(beneficial)) => {
+                if de_minimis_met {
+                    s.fzp_revenue += l.amount;
+                }
+                if beneficial {
+                    s.non_qualifying_other += l.amount;
+                } else {
+                    s.non_qualifying_not_beneficial += l.amount;
+                }
+            }
+            (Some("non_qualifying") | None, None) => s.non_qualifying_other += l.amount,
+            _ => {}
+        }
+    }
+    for x in [
+        &mut s.fzp_revenue,
+        &mut s.non_fzp_qualifying,
+        &mut s.non_qualifying_other,
+        &mut s.non_qualifying_not_beneficial,
+    ] {
+        *x = round2(*x);
+    }
+}
+
+/// (N1 + N2) / 2 to one decimal (CTGTXR1 §12.1.21): an average of two whole counts is exact at one decimal.
+pub fn average(n1: usize, n2: usize) -> Decimal {
+    (Decimal::from(n1 + n2) / Decimal::TWO).round_dp(1)
 }
 
 /// Whether the last of consecutive Tax Periods (oldest first) has lost the status, and to which failure:
@@ -288,6 +533,7 @@ mod tests {
             source: "journal",
             reference: String::new(),
             customer: None,
+            customer_id: None,
             class: class.map(String::from),
             by: "account",
             amount: d(amount),
@@ -303,7 +549,7 @@ mod tests {
             line(Some("non_qualifying"), "5000000"),
             line(Some("excluded"), "7000000"),
         ];
-        let r = compute(&pass, d("10700000"), None);
+        let r = compute(&pass, d("10700000"), None, &[]);
         assert_eq!((r.total_revenue, r.de_minimis_limit, r.de_minimis_met), (d("100000000.00"), d("5000000.00"), true));
         // Within the de minimis the 5m is Qualifying Income too (CD 100/2023 Art. 3(1)(d)): 9% on the excluded
         // revenue's share only, 7m / 107m of 10.7m = 700k.
@@ -314,18 +560,18 @@ mod tests {
         assert_eq!(r.status_lost_until, None);
 
         let fail = [line(Some("qualifying"), "94999999.99"), line(Some("non_qualifying"), "5000000.01")];
-        let r = compute(&fail, d("1000000"), None);
+        let r = compute(&fail, d("1000000"), None, &[]);
         assert!(!r.de_minimis_met && r.tax.is_none(), "taxed at the normal rates");
 
         // AED 40m of revenue: 5% = 2m is the lower limit. Unclassified revenue counts as non-qualifying.
         let small =
             [line(Some("qualifying"), "38000000"), line(Some("non_qualifying"), "1500000"), line(None, "500000")];
-        let r = compute(&small, d("0"), None);
+        let r = compute(&small, d("0"), None, &[]);
         assert_eq!(
             (r.de_minimis_limit, r.de_minimis_revenue, r.de_minimis_met),
             (d("2000000.00"), d("2000000.00"), true)
         );
-        let r = compute(&[line(Some("qualifying"), "38000000"), line(None, "2000000.01")], d("0"), None);
+        let r = compute(&[line(Some("qualifying"), "38000000"), line(None, "2000000.01")], d("0"), None, &[]);
         assert!(!r.de_minimis_met);
     }
 
@@ -333,41 +579,55 @@ mod tests {
     fn de_minimis_revenue_is_qualifying_and_the_advisers_allocation_wins() {
         let lines = [line(Some("qualifying"), "980000"), line(Some("non_qualifying"), "20000")];
         // 20k of other revenue within the de minimis is Qualifying Income: nothing is taxed.
-        let r = compute(&lines, d("300000"), None);
+        let r = compute(&lines, d("300000"), None, &[]);
         assert_eq!((r.non_qualifying_share, r.taxable_non_qualifying, r.tax), (d("0.00"), d("0.00"), Some(d("0.00"))));
         // A permanent establishment's 7m (excluded) is taxed at 9% from the first dirham: no AED 375,000 band.
         let pe = [lines[0].clone(), lines[1].clone(), line(Some("excluded"), "7000000")];
-        let r = compute(&pe, d("300000"), None);
+        let r = compute(&pe, d("300000"), None, &[]);
         assert!(r.de_minimis_met, "excluded revenue is outside the test");
         assert_eq!(
             (r.non_qualifying_share, r.taxable_non_qualifying, r.tax),
             (d("87.50"), d("262500.00"), Some(d("23625.00")))
         );
-        let r = compute(&pe, d("300000"), Some(d("50000")));
+        let r = compute(&pe, d("300000"), Some(d("50000")), &[]);
         assert_eq!((r.allocation.as_str(), r.tax), ("manual", Some(d("4500.00"))));
         // A loss leaves nothing to tax.
-        assert_eq!(compute(&pe, d("-5000"), None).tax, Some(d("0.00")));
+        assert_eq!(compute(&pe, d("-5000"), None, &[]).tax, Some(d("0.00")));
     }
 
     #[test]
     fn negative_classes_and_the_limit_to_the_fils() {
         // Credit notes leave non-qualifying revenue negative: nothing is taxed, never a negative tax.
-        let r =
-            compute(&[line(Some("qualifying"), "1000000"), line(Some("non_qualifying"), "-50000")], d("200000"), None);
+        let r = compute(
+            &[line(Some("qualifying"), "1000000"), line(Some("non_qualifying"), "-50000")],
+            d("200000"),
+            None,
+            &[],
+        );
         assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
         // Negative qualifying revenue cannot tax more than the whole taxable income.
-        let r = compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None);
+        let r =
+            compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None, &[]);
         assert_eq!((r.taxable_non_qualifying, r.tax), (d("200000.00"), Some(d("18000.00"))));
         // A negative total must not flip the split: excluded income with qualifying credit notes is taxed...
-        let r = compute(&[line(Some("qualifying"), "-200000"), line(Some("excluded"), "100000")], d("80000"), None);
+        let r =
+            compute(&[line(Some("qualifying"), "-200000"), line(Some("excluded"), "100000")], d("80000"), None, &[]);
         assert_eq!((r.non_qualifying_share, r.tax), (d("100.00"), Some(d("7200.00"))));
         // ...and qualifying income is not taxed because non-qualifying credit notes exceed it.
-        let r =
-            compute(&[line(Some("qualifying"), "100000"), line(Some("non_qualifying"), "-200000")], d("80000"), None);
+        let r = compute(
+            &[line(Some("qualifying"), "100000"), line(Some("non_qualifying"), "-200000")],
+            d("80000"),
+            None,
+            &[],
+        );
         assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
         // 5% of 1,000,000.11 is 50,000.0055: 50,000.01 exceeds it.
-        let r =
-            compute(&[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")], d("0"), None);
+        let r = compute(
+            &[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")],
+            d("0"),
+            None,
+            &[],
+        );
         assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("50000.00"), false));
     }
 
@@ -546,5 +806,62 @@ mod tests {
         assert!(
             ls.iter().any(|l| l.class.as_deref() == Some("excluded") && l.by == "document" && l.amount == d("1000"))
         );
+    }
+
+    /// MD 229/2025 Art. 4: qualifying expenditure 70 of 100 overall and 1,000 of income: the uplift is 21 (30% of 70,
+    /// within the 100), so (70 + 21) / 100 x 1,000 = 910 is Qualifying Income. Without qualifying expenditure, nothing;
+    /// the uplift never takes the fraction above one.
+    #[test]
+    fn ip_nexus_fraction() {
+        let asset = |qe: &str, oe: &str| IpAsset {
+            name: "Patent".into(),
+            overall_income: d("1000"),
+            qualifying_expenditure: d(qe),
+            overall_expenditure: d(oe),
+            records_kept: true,
+        };
+        let r = nexus(&asset("70", "100"));
+        assert_eq!((r.uplift, r.qualifying_income, r.excess), (d("21.00"), d("910.00"), d("90.00")));
+        assert_eq!(nexus(&asset("0", "100")).qualifying_income, d("0.00"));
+        let r = nexus(&asset("80", "100"));
+        assert_eq!((r.uplift, r.qualifying_income), (d("20.00"), d("1000.00")), "capped at the overall expenditure");
+        assert_eq!(nexus(&asset("0", "0")).qualifying_income, d("0.00"));
+        // Revenue classified as Qualifying IP income splits by that fraction: 91% qualifying, 9% taxed at 9%.
+        let lines = [line(Some("qualifying"), "1000000"), line(Some("qualifying_ip"), "100000")];
+        let r = compute(&lines, d("110000"), None, &[asset("70", "100")]);
+        assert_eq!(
+            (r.ip_revenue, r.ip_qualifying, r.qualifying, r.excluded),
+            (d("100000.00"), d("91000.00"), d("1091000.00"), d("9000.00"))
+        );
+        // 9,000 of 1,100,000 revenue: that share of the taxable income is taxed.
+        assert_eq!((r.taxable_non_qualifying, r.tax), (d("900.00"), Some(d("81.00"))));
+        // No assets entered: none of it qualifies.
+        assert_eq!(compute(&lines, d("110000"), None, &[]).excluded, d("100000.00"));
+    }
+
+    /// Revenue from a customer flagged as a Free Zone Person goes to 12.1.16, mainland revenue for a Qualifying Activity
+    /// to 12.1.17; 10 employees on both days, 6 then 8 of them in a Free Zone, average 10 of which 7.
+    #[test]
+    fn schedule_revenue_split_and_averages() {
+        let (fz, reseller, mainland) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let with = |class: Option<&str>, amount: &str, c: Uuid| Line { customer_id: Some(c), ..line(class, amount) };
+        let lines = [
+            with(Some("qualifying"), "500000", fz),
+            with(Some("qualifying"), "300000", mainland),
+            with(Some("non_qualifying"), "20000", mainland),
+            with(None, "10000", reseller),
+            with(Some("excluded"), "70000", fz),
+        ];
+        let flags = |c: Uuid| (c == fz).then_some(true).or((c == reseller).then_some(false));
+        let mut s = Schedule::default();
+        revenue_split(&mut s, &lines, flags, true);
+        assert_eq!(
+            (s.fzp_revenue, s.non_fzp_qualifying, s.non_qualifying_other, s.non_qualifying_not_beneficial),
+            (d("510000.00"), d("300000.00"), d("20000.00"), d("10000.00"))
+        );
+        let mut s = Schedule::default();
+        revenue_split(&mut s, &lines, flags, false);
+        assert_eq!(s.fzp_revenue, d("500000.00"), "beyond the de minimis only qualifying revenue counts");
+        assert_eq!((average(10, 10), average(6, 8), average(6, 7)), (d("10"), d("7"), d("6.5")));
     }
 }

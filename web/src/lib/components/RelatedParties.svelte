@@ -8,7 +8,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { isDecimal } from '#lib/validators.ts';
-	import { TP_BASES, TP_TYPES, type Classification, type Party, type TpManual, type TpSchedule } from '#lib/ct.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import { TP_BASES, TP_METHODS, TP_TYPES, type Classification, type Party, type TpManual, type TpSchedule, type TpValue } from '#lib/ct.ts';
 	import type { CtProfile, Customer, Filing, FilingSummary } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import CountrySelect from './CountrySelect.svelte';
@@ -24,6 +25,8 @@
 	let schedule = $state<TpSchedule | null>(null);
 	let docs = $state<Classification | null>(null);
 	let busy = $state(false);
+	// Master file and local file required for the period (MD 97/2023 Art. 2(1)): why.
+	let documentation = $state<string | null>(null);
 
 	$effect(() => {
 		const b = base;
@@ -46,6 +49,7 @@
 			const [f, c] = await Promise.all([get<Filing>(`${base}/filings/ct/${s}`), get<Classification>(`${base}/filings/ct/${s}/classification`)]);
 			if (s !== start) return;
 			schedule = f.ct?.transfer_pricing ?? null;
+			documentation = f.ct?.tp_documentation ?? null;
 			docs = c;
 		} catch (e) {
 			toastError(e);
@@ -64,8 +68,41 @@
 	let draft = $state<Party>(blank());
 	let errs = $state<Record<string, string>>({});
 	function blank(): Party {
-		return { name: '', customer_id: null, trn: '', tin: '', country: 'AE', related_party: true, connected_person: false, basis: 'ownership' };
+		return { name: '', customer_id: null, trn: '', tin: '', country: 'AE', related_party: true, connected_person: false, basis: 'ownership', related_parties: [] };
 	}
+	// The other saved parties a Connected Person can be linked to (its Related Parties).
+	const linkable = $derived((parties ?? []).filter((p) => p.id && p.id !== draft.id));
+	function link(id: string, on: boolean) {
+		const now = draft.related_parties ?? [];
+		draft.related_parties = on ? [...now, id] : now.filter((x) => x !== id);
+	}
+
+	// --- What a schedule row records: method, arm's length or market value, evidence -----------------------
+	let valueKey = $state<string | null>(null);
+	let value = $state<TpValue>({});
+	let valueRow = $state<{ income: boolean; expenditure: boolean }>({ income: true, expenditure: true });
+	function openValue(key: string, income: boolean, expenditure: boolean) {
+		const v = docs?.tp_values?.[key] ?? {};
+		value = { method: v.method ?? '', method_other: v.method_other ?? '', market_income: v.market_income ?? '', market_expenditure: v.market_expenditure ?? '', evidence: v.evidence ?? '', downward_approved: !!v.downward_approved };
+		valueRow = { income, expenditure };
+		valueKey = key;
+	}
+	async function saveValue(e: SubmitEvent) {
+		e.preventDefault();
+		const blankish = (x?: string | null) => (x?.trim() ? x.trim() : null);
+		const v = {
+			method: blankish(value.method),
+			method_other: value.method === 'other' ? blankish(value.method_other) : null,
+			market_income: blankish(value.market_income) ? decimalInput(value.market_income!) : null,
+			market_expenditure: blankish(value.market_expenditure) ? decimalInput(value.market_expenditure!) : null,
+			evidence: blankish(value.evidence),
+			downward_approved: !!value.downward_approved
+		};
+		const empty = !v.method && !v.market_income && !v.market_expenditure && !v.evidence;
+		await classify({ tp_values: { [valueKey!]: empty ? null : v } });
+		valueKey = null;
+	}
+	const recorded = (key: string) => docs?.tp_values?.[key];
 	let customerPick = $state('');
 	function open(i: number | null) {
 		draft = i === null ? blank() : { ...parties![i], trn: parties![i].trn ?? '', tin: parties![i].tin ?? '' };
@@ -109,7 +146,12 @@
 	}
 	async function remove(i: number) {
 		if (!(await ask({ title: t('rp.delete_confirm'), body: parties![i].name, confirm: t('common.delete'), danger: true }))) return;
-		saveParties(parties!.filter((_, j) => j !== i), -1);
+		// A Connected Person linked to it loses the link: the server refuses links to parties that are not there.
+		const gone = parties![i].id;
+		saveParties(
+			parties!.filter((_, j) => j !== i).map((p) => ({ ...p, related_parties: (p.related_parties ?? []).filter((x) => x !== gone) })),
+			-1
+		);
 	}
 
 	// --- Document types and manual lines ---------------------------------------------------------
@@ -135,9 +177,9 @@
 		manual = { ...manual, amount: '', description: '' };
 	}
 
-	async function exportAs(format: 'csv' | 'xlsx' | 'pdf') {
+	async function exportAs(format: 'csv' | 'xlsx' | 'pdf', what: 'transfer-pricing' | 'local-file' = 'transfer-pricing') {
 		try {
-			downloadBlob(await getBlob(`${base}/filings/ct/${start}/transfer-pricing?format=${format}`), `tp-disclosure-${start}.${format}`);
+			downloadBlob(await getBlob(`${base}/filings/ct/${start}/${what}?format=${format}`), `${what === 'local-file' ? 'tp-local-file' : 'tp-disclosure'}-${start}.${format}`);
 		} catch (e) {
 			toastError(e);
 		}
@@ -166,7 +208,7 @@
 							<span class="row tags">
 								{#if p.related_party}<span class="badge accent">{t('rp.related_party')}</span>{/if}
 								{#if p.connected_person}<span class="badge info">{t('rp.connected_person')}</span>{/if}
-								<span class="small muted">{tc('rp.basis', p.basis)} · {p.country}{#if p.trn} · <bdi>{p.trn}</bdi>{/if}</span>
+								<span class="small muted">{tc('rp.basis', p.basis)} · {p.country}{#if p.trn} · <bdi>{p.trn}</bdi>{/if}{#if p.related_parties?.length} · {t('ctx.rp_with', { names: p.related_parties.map(partyName).join(', ') })}{/if}</span>
 							</span>
 						</span>
 						{#if canWrite()}
@@ -211,6 +253,18 @@
 				<div class="alert {schedule.connected_required ? 'warn' : ''}">
 					{schedule.connected_required ? t('tp.connected_required', { limit: fmt(schedule.connected_threshold) }) : t('tp.connected_not_required', { limit: fmt(schedule.connected_threshold) })}
 				</div>
+				{#if schedule.related_total_market}<p class="small">{t('ctx.tp_market_total', { amount: money(schedule.related_total_market) })}</p>{/if}
+				{#if Number(schedule.upward ?? 0) || Number(schedule.downward ?? 0) || Number(schedule.downward_pending ?? 0)}
+					<p class="small">{t('ctx.tp_adjustments', { up: money(schedule.upward ?? '0'), down: money(schedule.downward ?? '0'), pending: money(schedule.downward_pending ?? '0') })}</p>
+				{/if}
+				<div class="alert {documentation ? 'warn' : ''} stack tight">
+					<span>{documentation ? tc('ctx.tp_doc', documentation) : t('ctx.tp_doc_none')}</span>
+					<span class="row">
+						{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
+							<button class="btn sm ghost" onclick={() => exportAs(f, 'local-file')}><Icon name="download" size={16} />{t('ctx.tp_local_file')} {f.toUpperCase()}</button>
+						{/each}
+					</span>
+				</div>
 
 				{#if schedule.rows.length || schedule.connected.length}
 					<div class="table-wrap">
@@ -222,27 +276,42 @@
 									<th class="num">{t('tp.income')}</th>
 									<th class="num">{t('tp.expenditure')}</th>
 									<th>{t('tp.disclose')}</th>
+									<th>{t('ctx.tp_value')}</th>
 								</tr>
 							</thead>
 							<tbody>
 								{#each schedule.rows as r, i (i)}
+									{@const key = `${r.party}:${r.type}`}
 									<tr>
 										<td>{partyName(r.party)}</td>
 										<td>{tc('tp.type', r.type)}</td>
 										<td class="num">{money(r.income)}</td>
 										<td class="num">{money(r.expenditure)}</td>
 										<td>{#if r.disclose}<span class="badge warn">{t('common.yes')}</span>{:else}<span class="muted">{t('common.no')}</span>{/if}</td>
+										<td>
+											{#if r.type !== 'dividends'}
+												{#if recorded(key)?.method}<span class="small">{tc('ctx.method', recorded(key)!.method!)}</span>{/if}
+												{#if Number(r.upward ?? 0)}<span class="small block over">{t('ctx.tp_up', { amount: money(r.upward!) })}</span>{/if}
+												{#if Number(r.downward ?? 0)}<span class="small block">{t(r.recorded?.downward_approved ? 'ctx.tp_down_ok' : 'ctx.tp_down', { amount: money(r.downward!) })}</span>{/if}
+												{#if editable}<button class="linkish small" onclick={() => openValue(key, Number(r.income) !== 0, Number(r.expenditure) !== 0)}>{recorded(key) ? t('common.edit') : t('ctx.tp_record')}</button>{/if}
+											{/if}
+										</td>
 									</tr>
 								{/each}
 								{#if schedule.connected.length}
-									<tr class="group"><th colspan="5">{t('tp.connected_title')}</th></tr>
+									<tr class="group"><th colspan="6">{t('tp.connected_title')}</th></tr>
 									{#each schedule.connected as c (c.party)}
+										{@const key = `${c.party}:connected`}
 										<tr>
-											<td>{partyName(c.party)}</td>
+											<td>{partyName(c.party)}{#if Number(c.related ?? 0)}<span class="small muted block">{t('ctx.tp_with_related', { amount: money(c.related!) })}</span>{/if}</td>
 											<td>{t('tp.value')}</td>
 											<td class="num"></td>
 											<td class="num">{money(c.value)}</td>
 											<td>{#if c.disclose}<span class="badge warn">{t('common.yes')}</span>{:else}<span class="muted">{t('common.no')}</span>{/if}</td>
+											<td>
+												{#if Number(c.upward ?? 0)}<span class="small block over">{t('ctx.tp_up', { amount: money(c.upward!) })}</span>{/if}
+												{#if editable}<button class="linkish small" onclick={() => openValue(key, false, true)}>{recorded(key) ? t('common.edit') : t('ctx.tp_record_market')}</button>{/if}
+											</td>
 										</tr>
 									{/each}
 								{/if}
@@ -345,6 +414,23 @@
 			{#if errs.related_party}<span class="err" role="alert">{tc('v', errs.related_party)}</span>{/if}
 		</div>
 		<Field id="rp-basis" label={t('rp.basis')} bind:value={draft.basis} options={TP_BASES.map((b) => ({ value: b, label: tc('rp.basis', b) }))} error={errs.basis} />
+		{#if draft.connected_person && linkable.length}
+			<fieldset class="stack tight">
+				<legend class="strong small">{t('ctx.rp_links')}</legend>
+				<p class="small muted">{t('ctx.rp_links_hint')}</p>
+				{#each linkable as o (o.id)}
+					<label class="check"><input type="checkbox" checked={draft.related_parties?.includes(o.id!)} onchange={(e) => link(o.id!, e.currentTarget.checked)} /><span>{o.name}</span></label>
+				{/each}
+				{#if errs.related_parties}<span class="err" role="alert">{tc('v', errs.related_parties)}</span>{/if}
+			</fieldset>
+		{/if}
+		<fieldset class="stack tight">
+			<legend class="strong small">{t('ctx.rp_local')}</legend>
+			<label class="check"><input type="checkbox" bind:checked={draft.exempt} /><span>{t('ctx.rp_exempt')}</span></label>
+			<label class="check"><input type="checkbox" bind:checked={draft.sbr} /><span>{t('ctx.rp_sbr')}</span></label>
+			<label class="check"><input type="checkbox" bind:checked={draft.other_rate} /><span>{t('ctx.rp_other_rate')}</span></label>
+			<label class="check"><input type="checkbox" bind:checked={draft.independent} /><span>{t('ctx.rp_independent')}</span></label>
+		</fieldset>
 		<div class="row end">
 			<button type="button" class="btn ghost" onclick={() => (editing = null)}>{t('common.cancel')}</button>
 			<button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button>
@@ -352,7 +438,32 @@
 	</form>
 </Modal>
 
+<Modal open={valueKey !== null} onclose={() => (valueKey = null)} title={t('ctx.tp_value_title')}>
+	<form class="stack" onsubmit={saveValue} novalidate>
+		<p class="small muted">{t('ctx.tp_value_hint')}</p>
+		{#if !valueKey?.endsWith(':connected')}
+			<Field id="tpv-method" label={t('ctx.tp_method')} bind:value={value.method as string} options={[{ value: '', label: '—' }, ...TP_METHODS.map((m) => ({ value: m, label: tc('ctx.method', m) }))]} />
+			{#if value.method === 'other'}<Field id="tpv-other" label={t('ctx.tp_method_other')} bind:value={value.method_other as string} maxlength={200} />{/if}
+		{/if}
+		<div class={valueRow.income && valueRow.expenditure ? 'grid c2' : 'stack'}>
+			{#if valueRow.income}<Field id="tpv-mi" label={t('ctx.tp_market_income')} bind:value={value.market_income as string} optional inputmode="decimal" dir="ltr" />{/if}
+			{#if valueRow.expenditure}<Field id="tpv-me" label={valueKey?.endsWith(':connected') ? t('ctx.tp_market_value') : t('ctx.tp_market_expenditure')} bind:value={value.market_expenditure as string} optional inputmode="decimal" dir="ltr" />{/if}
+		</div>
+		<Field id="tpv-ev" label={t('ctx.tp_evidence')} bind:value={value.evidence as string} optional maxlength={300} />
+		{#if !valueKey?.endsWith(':connected')}
+			<label class="check"><input type="checkbox" bind:checked={value.downward_approved} /><span>{t('ctx.tp_down_approved')}</span></label>
+		{/if}
+		<div class="row end">
+			<button type="button" class="btn ghost" onclick={() => (valueKey = null)}>{t('common.cancel')}</button>
+			<button class="btn primary" type="submit" disabled={busy}>{t('common.save')}</button>
+		</div>
+	</form>
+</Modal>
+
 <style>
+	.over {
+		color: var(--warn);
+	}
 	.party {
 		gap: var(--s1);
 		padding-block: 10px;
@@ -369,7 +480,7 @@
 	}
 	.sched,
 	.docs {
-		min-width: 560px;
+		min-width: 640px;
 	}
 	.sched .group th {
 		background: var(--surface-2);

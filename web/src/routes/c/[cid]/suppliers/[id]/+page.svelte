@@ -52,7 +52,8 @@
 		representative: blankRep(),
 		expected: '',
 		einvoicing_since: '',
-		rc_declarations_given: [] as RcDeclaration[]
+		rc_declarations_given: [] as RcDeclaration[],
+		outsourcing: { on: false, ct_trn: '', fte: '', supervised: false }
 	});
 	// The registered address takes the profile's country.
 	$effect(() => {
@@ -84,7 +85,8 @@
 				representative: { ...blankRep(), ...(s.representative ?? {}) },
 				expected: s.expected_annual_aed ?? '',
 				einvoicing_since: s.einvoicing_since ?? '',
-				rc_declarations_given: (s.rc_declarations_given ?? []).map((d) => ({ ...d, valid_until: d.valid_until ?? '' }))
+				rc_declarations_given: (s.rc_declarations_given ?? []).map((d) => ({ ...d, valid_until: d.valid_until ?? '' })),
+				outsourcing: { on: !!s.outsourcing, ct_trn: s.outsourcing?.ct_trn ?? '', fte: s.outsourcing?.fte ?? '', supervised: !!s.outsourcing?.supervised }
 			};
 		} catch (e) {
 			error = errorText(e);
@@ -119,7 +121,10 @@
 				representative: blank(r.name) || blank(r.id_number) ? { name: r.name.trim(), id_type: r.id_type, id_number: r.id_number.trim(), id_expiry: blank(r.id_expiry) } : null,
 				expected_annual_aed: blank(decimalInput(form.expected)),
 				einvoicing_since: form.einvoicing_since || null,
-				rc_declarations_given: $state.snapshot(form.rc_declarations_given).map((d) => ({ ...d, valid_until: d.valid_until || undefined }))
+				rc_declarations_given: $state.snapshot(form.rc_declarations_given).map((d) => ({ ...d, valid_until: d.valid_until || undefined })),
+				outsourcing: form.outsourcing.on
+					? { ct_trn: blank(form.outsourcing.ct_trn), fte: blank(decimalInput(form.outsourcing.fte)), supervised: form.outsourcing.supervised }
+					: null
 			});
 			toast(t('sup.saved'));
 		} catch (err) {
@@ -225,6 +230,18 @@
 				</fieldset>
 
 				<Field id="sup-expected" label={t('sup.expected')} bind:value={form.expected} optional inputmode="decimal" dir="ltr" hint={t('sup.expected_hint')} error={errors.expected_annual_aed} readonly={!write} />
+				<fieldset class="stack tight section" disabled={!write}>
+					<legend class="strong">{t('ctx.outsourcing')}</legend>
+					<label class="check"><input type="checkbox" bind:checked={form.outsourcing.on} /><span>{t('ctx.outsourcing_on')}</span></label>
+					{#if form.outsourcing.on}
+						<p class="small muted">{t('ctx.outsourcing_hint')}</p>
+						<div class="grid two-tight">
+							<Field id="sup-out-trn" label={t('ctx.ct_trn')} bind:value={form.outsourcing.ct_trn} optional dir="ltr" inputmode="numeric" error={errors['outsourcing.ct_trn']} />
+							<Field id="sup-out-fte" label={t('ctx.provider_fte')} bind:value={form.outsourcing.fte} optional dir="ltr" inputmode="decimal" hint={t('ctx.fte_hint')} error={errors['outsourcing.fte']} />
+						</div>
+						<label class="check"><input type="checkbox" bind:checked={form.outsourcing.supervised} /><span>{t('ctx.supervised')}</span></label>
+					{/if}
+				</fieldset>
 				{#if write || form.rc_declarations_given.length}
 					<details open={!!form.rc_declarations_given.length}>
 						<summary class="strong small">{t('rcd.given_title')}</summary>

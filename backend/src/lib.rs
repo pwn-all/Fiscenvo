@@ -63,6 +63,7 @@ pub mod opening;
 pub mod orders;
 pub mod outreach;
 pub mod packs;
+pub mod participations;
 pub mod passkeys;
 pub mod payments;
 pub mod payroll;

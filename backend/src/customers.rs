@@ -103,6 +103,17 @@ pub struct CustomerData {
     /// Customer due diligence for a DPMS or a broker (docs/COMPLIANCE.md "AML"). Absent on every customer saved before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdd: Option<Cdd>,
+    /// A Free Zone Person, and the Beneficial Recipient of what it buys (uses it, with no obligation to supply it on):
+    /// a Qualifying Free Zone Person's revenue from it is Qualifying Income (Cabinet Decision 100/2023 Art. 3(1)(a),
+    /// (2)-(3)); docs/CORPORATE-TAX.md "Qualifying Free Zone Persons".
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub free_zone_person: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub beneficial_recipient: bool,
+    /// What shows it buys to resell, process or alter the goods (MD 229/2025 Art. 2(3)(l)(1)): the evidence a
+    /// distributor's agreed-upon procedures sample (FTA Decision 6/2026), e.g. a trade licence and a resale declaration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reseller_evidence: Option<String>,
 }
 
 /// Identification kept on the customer for a cash or wire movement at the AML threshold.
@@ -309,6 +320,9 @@ impl CustomerData {
         if self.self_billing_agreed.is_none() {
             (self.self_billing_until, self.self_billing_invoices_only) = (None, false);
         }
+        if !self.free_zone_person {
+            self.beneficial_recipient = false;
+        }
     }
 
     pub fn validate(&self) -> AppResult<()> {
@@ -322,6 +336,7 @@ impl CustomerData {
         }
         e.opt_text("legal_name", &self.legal_name, 200);
         e.opt_text("legal_name_ar", &self.legal_name_ar, 200);
+        e.opt_text("reseller_evidence", &self.reseller_evidence, 300);
         e.opt("trn", &self.trn, v::is_trn, "invalid_trn");
         e.opt("tin", &self.tin, v::is_tin, "invalid_tin");
         if let Some(t) = &self.legal_id_type {

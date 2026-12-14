@@ -103,6 +103,28 @@ pub struct HrData {
     pub personal: Contact,
     pub checklist: Vec<Task>,
     pub assets: Vec<Asset>,
+    /// Where the employee works, from each date on (the emirate, and whether in a Free Zone): a Qualifying Free Zone
+    /// Person's employees located in a Free Zone and salaries per emirate (CT return fields 12.1.20-12.1.22, 12.1.39).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub work_locations: Vec<WorkLocation>,
+}
+
+/// Where an employee works from `from` on: where they spend most of their working time (FTA guide CTGTXR1 §12.1.20).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct WorkLocation {
+    pub from: String,
+    /// `validate::EMIRATES`.
+    pub emirate: String,
+    pub free_zone: bool,
+}
+
+impl HrData {
+    /// The work location on `day`: the latest that started by then.
+    pub fn location_on(&self, day: Date) -> Option<&WorkLocation> {
+        let started = |w: &'_ WorkLocation| v::parse_date(&w.from).filter(|f| *f <= day);
+        self.work_locations.iter().filter_map(|w| started(w).map(|f| (f, w))).max_by_key(|(f, _)| *f).map(|(_, w)| w)
+    }
 }
 
 fn check_contact(c: &Contact, e: &mut Errors, p: &str) {
@@ -152,6 +174,17 @@ impl HrData {
                 e.add(format!("checklist.{i}.kind"), "invalid");
             }
             e.text(&format!("checklist.{i}.title"), &t.title, 1, 200);
+        }
+        if self.work_locations.len() > 50 {
+            e.add("work_locations", "too_long");
+        }
+        for (i, w) in self.work_locations.iter().enumerate() {
+            if v::parse_date(&w.from).is_none() {
+                e.add(format!("work_locations.{i}.from"), "invalid_date");
+            }
+            if !v::EMIRATES.contains(&w.emirate.as_str()) {
+                e.add(format!("work_locations.{i}.emirate"), "invalid");
+            }
         }
         if self.assets.len() > 50 {
             e.add("assets", "too_long");

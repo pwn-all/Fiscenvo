@@ -6,6 +6,8 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
 	import { EXEMPTION_CATEGORIES, type CtProfile, type Exemption } from '#lib/types.ts';
+	import { QFZP_ACTIVITIES } from '#lib/ct.ts';
+	import { decimalInput } from '#lib/calc.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
@@ -16,12 +18,17 @@
 	let ex = $state<Exemption>({ category: 'f', applied_on: '', approved_ref: '', effective_from: '' });
 	let accounts = $state<Account[]>([]);
 	let pick = $state('');
+	// The realisation basis election as edited: none, or an option with its first period and accounts.
+	let election = $state({ option: '', from: '', accounts: [] as string[] });
+	let realPick = $state('');
 
 	onMount(async () => {
 		try {
 			p = await get<CtProfile>(`/api/companies/${cid}/ct-profile`);
 			p.interest_accounts ??= [];
+			p.qfzp_activities ??= [];
 			if (p.exemption) ex = { ...p.exemption };
+			if (p.realisation) election = { ...p.realisation, accounts: [...p.realisation.accounts] };
 		} catch (e) {
 			toastError(e);
 		}
@@ -46,9 +53,12 @@
 				...p,
 				exemption: p.exempt ? ex : null,
 				opening_losses: p.opening_losses.filter((l) => l.origin_end && l.amount),
-				history: p.history.filter((h) => h.start && h.end && h.revenue)
+				history: p.history.filter((h) => h.start && h.end && h.revenue),
+				mne_group_revenue: p.mne_member && p.mne_group_revenue ? decimalInput(String(p.mne_group_revenue)) : null,
+				realisation: election.option ? election : null
 			});
 			p.interest_accounts ??= [];
+			p.qfzp_activities ??= [];
 			toast(t('ctp.saved'));
 		} catch (err) {
 			errs = fieldErrors(err);
@@ -90,6 +100,9 @@
 					<label class="check"><input type="checkbox" bind:checked={p.resident} /><span>{t('ctp.resident')}</span></label>
 					<label class="check"><input type="checkbox" bind:checked={p.qualifying_free_zone} /><span>{t('ctp.qfzp')}</span></label>
 					<label class="check"><input type="checkbox" bind:checked={p.mne_member} /><span>{t('ctp.mne')}</span></label>
+					{#if p.mne_member}
+						<div class="sub"><Field id="ctp-mne-rev" label={t('ctx.mne_revenue')} hint={t('ctx.mne_revenue_hint')} bind:value={p.mne_group_revenue as string} optional inputmode="decimal" dir="ltr" error={errs.mne_group_revenue} /></div>
+					{/if}
 					<label class="check"><input type="checkbox" bind:checked={p.exempt} /><span>{t('ctp.exempt')}</span></label>
 				</div>
 				{#if p.exempt}
@@ -102,6 +115,20 @@
 						</div>
 						<p class="small muted">{t('ctp.ex_duties')}</p>
 					</div>
+				{/if}
+
+				{#if p.qualifying_free_zone}
+					<span class="section-title">{t('ctx.activities')}</span>
+					<p class="small muted">{t('ctx.activities_hint')}</p>
+					<div class="acts">
+						{#each QFZP_ACTIVITIES as a (a)}
+							<label class="check">
+								<input type="checkbox" checked={p.qfzp_activities?.includes(a)} onchange={(e) => (p!.qfzp_activities = e.currentTarget.checked ? [...(p!.qfzp_activities ?? []), a] : (p!.qfzp_activities ?? []).filter((x) => x !== a))} />
+								<span>{tc('ctx.activity', a)}</span>
+							</label>
+						{/each}
+					</div>
+					{#if errs.qfzp_activities}<span class="err" role="alert">{tc('v', errs.qfzp_activities)}</span>{/if}
 				{/if}
 
 				<span class="section-title">{t('ctp.interest')}</span>
@@ -124,6 +151,38 @@
 					<div class="row line">
 						<Field id="ctp-int-acc" label={t('ctp.interest_account')} bind:value={pick} options={[{ value: '', label: '—' }, ...taggable.map((a) => ({ value: a.code, label: label(a.code) }))]} error={errs['interest_accounts']} />
 						<button type="button" class="btn sm" disabled={!pick} onclick={() => ((p!.interest_accounts = [...p!.interest_accounts, pick]), (pick = ''))}><Icon name="plus" size={16} />{t('ctp.add_interest_account')}</button>
+					</div>
+				{/if}
+
+				<span class="section-title">{t('ctx.realisation')}</span>
+				<p class="small muted">{t('ctx.realisation_hint')}</p>
+				<Field
+					id="ctp-real"
+					label={t('ctx.realisation_option')}
+					bind:value={election.option}
+					options={[{ value: '', label: t('ctx.realisation.none') }, ...['fair_value', 'capital_account'].map((o) => ({ value: o, label: tc('ctx.realisation', o) }))]}
+					error={errs['realisation.option']}
+				/>
+				{#if election.option}
+					<div class="sub stack">
+						<Field id="ctp-real-from" label={t('ctx.realisation_from')} type="date" bind:value={election.from} hint={t('ctx.realisation_from_hint')} error={errs['realisation.from']} />
+						{#if election.accounts.length}
+							<ul class="tags row" aria-label={t('ctx.realisation_accounts')}>
+								{#each election.accounts as code (code)}
+									<li class="badge info">
+										<span dir="auto">{label(code)}</span>
+										{#if isAdmin()}<button type="button" class="btn ghost sm icon" aria-label={t('common.delete')} onclick={() => (election.accounts = election.accounts.filter((c) => c !== code))}><Icon name="x" size={14} /></button>{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						{#if taggable.length}
+							<div class="row line">
+								<Field id="ctp-real-acc" label={t('ctx.realisation_account')} bind:value={realPick} options={[{ value: '', label: '—' }, ...taggable.filter((a) => !election.accounts.includes(a.code)).map((a) => ({ value: a.code, label: label(a.code) }))]} error={errs['realisation.accounts']} />
+								<button type="button" class="btn sm" disabled={!realPick} onclick={() => ((election.accounts = [...election.accounts, realPick]), (realPick = ''))}><Icon name="plus" size={16} />{t('ctx.realisation_add')}</button>
+							</div>
+						{/if}
+						<p class="small muted">{election.option === 'fair_value' ? t('ctx.realisation_fair_value_hint') : t('ctx.realisation_capital_hint')}</p>
 					</div>
 				{/if}
 
@@ -179,6 +238,15 @@
 	.line {
 		align-items: flex-end;
 		flex-wrap: nowrap;
+	}
+	.acts {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+		gap: 6px var(--s2);
+	}
+	.err {
+		color: var(--danger);
+		font-size: 0.86rem;
 	}
 	.line > :global(.field) {
 		flex: 1;

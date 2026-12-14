@@ -1665,7 +1665,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let books = ledger::Books::load(st, ctx).await?;
     let ct_start = corporate_tax::sbr_window().0;
 
-    // Earlier Tax Periods, oldest first (at most 8; none before CT started or before the first period).
+    // Earlier Tax Periods, oldest first (at most 8; none before CT started or before the first period). An approved or
+    // filed one carries its snapshot's pools forward, so a loss or interest older than the eight still arrives.
     let mut earlier = Vec::new();
     let mut cursor = f.period.start;
     while earlier.len() < 8 {
@@ -1683,6 +1684,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     let mut losses = profile.opening_losses.clone();
     let mut prior = profile.history.clone();
+    let mut interest: Vec<corporate_tax::InterestBlock> = Vec::new();
     // A Qualifying Free Zone Person's revenue is classified in every period replayed: postings derived once per basis.
     let derived: [Vec<ledger::Posting>; 2] = if profile.qualifying_free_zone {
         [books.postings(ledger::Basis::Accrual), books.postings(ledger::Basis::Cash)]
@@ -1703,6 +1705,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             Some(r) => r,
             None => {
                 let first = s.ct_first.is_some_and(|(a, _)| a == q.start);
+                // shortcut: a period worked out again here has no transfer pricing adjustments (they need its
+                // documents) nor prior-period errors; approving it keeps them in its snapshot.
                 let (mut input, _) = corporate_tax::period_input(
                     &books,
                     &profile,
@@ -1714,6 +1718,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                     past.data.sbr_elected,
                     losses.clone(),
                     prior.clone(),
+                    interest.clone(),
                 );
                 if let Some(keep) = register_continuity(st, ctx, &s, &past.data.ct, &input).await? {
                     input.loss_continuity = keep;
@@ -1725,21 +1730,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             // Filed periods keep what their approved figures say; the others are worked out again.
             failed.push(match approved {
                 Some(a) if a["qfzp"].is_object() => {
-                    let conditions = serde_json::from_value(a["inputs"]["qfzp_conditions"].clone()).unwrap_or_default();
-                    qfzp_failure(a["qfzp"]["de_minimis_met"].as_bool().unwrap_or(true), &conditions)
+                    let inputs: corporate_tax::PeriodInputs =
+                        serde_json::from_value(a["inputs"].clone()).unwrap_or_default();
+                    qfzp_failure(a["qfzp"]["de_minimis_met"].as_bool().unwrap_or(true), &inputs)
                 }
                 None if result.taxable_person => {
                     let lines = qfzp_lines(&books, postings(result.basis), &q, &profile, &past.data.qfzp_overrides);
-                    qfzp_failure(
-                        qfzp::compute(&lines, Decimal::ZERO, None).de_minimis_met,
-                        &past.data.ct.qfzp_conditions,
-                    )
+                    let q = qfzp::compute(&lines, Decimal::ZERO, None, &past.data.ct.ip_assets);
+                    qfzp_failure(q.de_minimis_met, &past.data.ct)
                 }
                 _ => None,
             });
         }
         if result.taxable_person {
-            losses = result.losses_after.clone();
+            (losses, interest) = (result.losses_after.clone(), result.interest_after.clone());
             if !prior.iter().any(|p| p.start == q.start) {
                 prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
             }
@@ -1777,6 +1781,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if !errors_total.is_zero() {
         adjustments.insert("prior_period_errors".into(), errors_total);
     }
+
+    // Transfer pricing disclosure from the tagged counterparties, with what the return recorded of each row
+    // (docs/CORPORATE-TAX.md): its upward adjustments raise taxable income, its downward ones once the FTA approved them.
+    let parties = &profile.related_parties;
+    let txns =
+        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
+    let tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
+    for (key, amount) in [("tp_upward", tp.upward), ("tp_downward", tp.downward)] {
+        if !amount.is_zero() {
+            adjustments.insert(key.into(), amount);
+        }
+    }
+
     let (mut input, pl) = corporate_tax::period_input(
         &books,
         &profile,
@@ -1788,6 +1806,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         f.data.sbr_elected,
         losses,
         prior,
+        interest,
     );
     // A filed or approved return is not rewritten (it keeps its snapshot).
     let mut from_register = false;
@@ -1805,20 +1824,13 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     let mut r = corporate_tax::compute(&input);
 
-    // Transfer pricing disclosure from the tagged counterparties (docs/CORPORATE-TAX.md).
-    let parties = &profile.related_parties;
-    let txns =
-        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
-    let tp = transfer_pricing::schedule(parties, &txns);
-    let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
-
     // A Qualifying Free Zone Person: 0% on Qualifying Income, 9% on the excluded revenue's share, unless this or
     // one of the four Tax Periods before failed a condition (CT Law Art. 18(2); MD 229/2025 Art. 5(2)).
     let q = (profile.qualifying_free_zone && r.taxable_person).then(|| {
         let lines = qfzp_lines(&books, postings(r.basis), &f.period, &profile, &f.data.qfzp_overrides);
         let manual = f.data.adjustments.get("qfzp_non_qualifying_income").copied();
-        let mut q = qfzp::compute(&lines, r.taxable_income, manual);
-        failed.push(qfzp_failure(q.de_minimis_met, &f.data.ct.qfzp_conditions));
+        let mut q = qfzp::compute(&lines, r.taxable_income, manual, &f.data.ct.ip_assets);
+        failed.push(qfzp_failure(q.de_minimis_met, &f.data.ct));
         if let Some((i, why)) = qfzp::lost(&failed) {
             let from = earlier.get(i).map_or(f.period.start, |p| p.start);
             let mut until = ct_period(&s, from);
@@ -1833,7 +1845,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         r.tax = tax;
         r.zero_rate_band = zero();
         // Limited by this tax (Art. 47(2)), not by the tax at the normal rates it replaces.
-        r.foreign_tax_credit = round2(input.foreign_tax_credit.max(Decimal::ZERO).min(tax));
+        (r.foreign_tax_credit, r.foreign_credits) =
+            corporate_tax::foreign_tax_credit(&input.foreign_tax, tax, r.taxable_income);
         r.payable = r.tax - r.foreign_tax_credit;
     }
     let figures_on = if r.basis == corporate_tax::Basis::Cash {
@@ -1842,6 +1855,11 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         &input.accrual
     };
     let ab = &figures_on.add_backs;
+    let schedule = match &q {
+        Some((qr, lines)) => Some(qfzp_schedule(st, ctx, f, inp, &profile, qr, lines, figures_on, &pl).await?),
+        None => None,
+    };
+    let participation_lines = crate::participations::lines(&profile.participations, &f.data.ct.participation_income);
 
     let mut checks = Vec::new();
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
@@ -1856,6 +1874,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             .contains(&w.as_str())
         {
             "info"
+        } else if w == "loss_transfer_exceeds_available" {
+            "error"
         } else {
             "warning"
         };
@@ -1863,7 +1883,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     let connected_paid: Decimal = tp.connected.iter().map(|c| c.value).sum();
     let connected_paid = pl.tax.connected_persons.max(connected_paid);
-    if connected_paid > Decimal::ZERO && !f.data.adjustments.contains_key("connected_excess") {
+    let market_values =
+        tp.connected.iter().any(|c| c.recorded.as_ref().is_some_and(|v| v.market_expenditure.is_some()));
+    if connected_paid > Decimal::ZERO && !f.data.adjustments.contains_key("connected_excess") && !market_values {
         check(&mut checks, "ct_connected_persons_review", "warning", vec![connected_paid.to_string()]);
     }
     check(&mut checks, "ct_connected_untagged", "warning", untagged.iter().map(Uuid::to_string).collect());
@@ -1873,6 +1895,20 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     }
     if tp.connected_required {
         check(&mut checks, "ct_connected_disclosure_required", "info", vec!["connected".into()]);
+    }
+    if !tp.downward_pending.is_zero() {
+        check(&mut checks, "ct_tp_downward_not_approved", "info", vec![tp.downward_pending.to_string()]);
+    }
+    let documentation =
+        transfer_pricing::documentation_required(r.revenue, profile.mne_member, profile.mne_group_revenue);
+    check(&mut checks, "ct_tp_documentation_required", "info", documentation.iter().map(|w| w.to_string()).collect());
+    let not_exempt = participation_lines.iter().filter(|l| !l.exempt).map(|l| l.reason.clone()).collect();
+    check(&mut checks, "ct_participation_not_exempt", "warning", not_exempt);
+    let clawbacks = crate::participations::clawbacks(&profile.participations);
+    check(&mut checks, "ct_participation_clawback", "warning", clawbacks.iter().map(Uuid::to_string).collect());
+    let barred = profile.qualifying_free_zone || profile.exempt || !profile.resident;
+    if barred && !f.data.ct.loss_transfers.is_empty() {
+        check(&mut checks, "ct_loss_transfer_not_allowed", "error", vec!["loss_transfers".into()]);
     }
     if let Some((q, lines)) = &q {
         let unclassified: Vec<String> = lines
@@ -1887,10 +1923,19 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         // Taxed at the normal rates: names the Tax Period that failed (this one or an earlier one).
         check(&mut checks, "ct_qfzp_status_lost", "warning", q.status_lost_from.iter().cloned().collect());
         // Asked only while the status holds: a period it is lost for is taxed at the normal rates whatever the answers.
+        let ct = &f.data.ct;
         let unanswered = qfzp::CONDITIONS
             .iter()
-            .filter(|c| q.status_lost_from.is_none() && !f.data.ct.qfzp_conditions.contains_key(**c));
+            .filter(|c| q.status_lost_from.is_none() && qfzp::answer(&ct.qfzp_conditions, ct.audited, c).is_none());
         check(&mut checks, "ct_qfzp_conditions_unanswered", "warning", unanswered.map(|c| c.to_string()).collect());
+        if q.ip_revenue > Decimal::ZERO && ct.ip_assets.is_empty() {
+            check(&mut checks, "ct_qfzp_ip_assets_missing", "warning", vec![q.ip_revenue.to_string()]);
+        }
+        let unkept = ct.ip_assets.iter().filter(|a| !a.records_kept).map(|a| a.name.clone()).collect();
+        check(&mut checks, "ct_qfzp_ip_records", "warning", unkept);
+    }
+    if let Some(due) = schedule.as_ref().and_then(|s| s.aup_due.clone()) {
+        check(&mut checks, "ct_qfzp_aup_due", "info", vec![due]);
     }
     if pl.tax.by_deductibility.get("pension").is_some_and(|v| *v > Decimal::ZERO) {
         check(&mut checks, "ct_pension_review", "info", vec!["pension".into()]);
@@ -1962,7 +2007,177 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if !errors.is_empty() {
         figures["prior_period_errors"] = json!({ "total": round2(errors_total), "periods": errors });
     }
+    for (key, amount) in [("transfer_pricing", ab.transfer_pricing), ("exempt_income_costs", ab.exempt_income_costs)] {
+        if !amount.is_zero() {
+            figures["add_backs"][key] = json!(round2(amount));
+        }
+    }
+    if let Some(cap) = &r.interest {
+        figures["interest_cap"] = json!(cap); // Schedule 19 (CTGTXR1 §19)
+    }
+    if !r.foreign_credits.is_empty() {
+        figures["foreign_credits"] = json!(r.foreign_credits);
+    }
+    if !participation_lines.is_empty() {
+        let exempt = crate::participations::exempt(&participation_lines);
+        figures["participations"] = json!({ "lines": participation_lines, "exempt": exempt });
+    }
+    if let Some(e) =
+        profile.realisation.as_ref().filter(|e| v::parse_date(&e.from).is_some_and(|d| d <= f.period.start))
+    {
+        figures["realisation"] =
+            json!({ "option": e.option, "from": e.from, "unrealised": round2(input.accrual.unrealised) });
+    }
+    if !f.data.ct.loss_transfers.is_empty() {
+        // Return schedules 17.2 (received) and 17.3 (transferred).
+        figures["loss_transfers"] = json!({
+            "lines": f.data.ct.loss_transfers, "received_used": r.losses_received,
+            "received_unused": r.losses_received_unused, "transferred": r.losses_transferred,
+        });
+    }
+    if let Some(sch) = &schedule {
+        figures["qfzp_schedule"] = json!(sch);
+    }
+    if documentation.is_some() {
+        figures["tp_documentation"] = json!(documentation);
+    }
     Ok((figures, checks))
+}
+
+/// The Free Zone schedule of a Qualifying Free Zone Person's return besides the de minimis (CTGTXR1 §12.1.11-12.1.39;
+/// docs/CORPORATE-TAX.md "Free Zone schedule"): revenue by counterparty from the customers' flags, full-time employees
+/// on the period's first and last day from their work locations, costs in deriving Qualifying Income, outsourcing
+/// providers from the suppliers, the confirmations, EBITDA and salaries per emirate and the AUP report's due date.
+#[allow(clippy::too_many_arguments)]
+async fn qfzp_schedule(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    f: &Ctx,
+    inp: &Inputs,
+    profile: &corporate_tax::Profile,
+    q: &qfzp::Result,
+    lines: &[qfzp::Line],
+    figures: &corporate_tax::BasisFigures,
+    pl: &ledger::ProfitAndLoss,
+) -> AppResult<qfzp::Schedule> {
+    use std::collections::HashMap;
+    let ct = &f.data.ct;
+    let mut s = qfzp::Schedule {
+        activities: profile.qfzp_activities.clone(),
+        qualifying_ip: q.ip_qualifying,
+        ..Default::default()
+    };
+    let customers = crate::customers::load_all(&st.db, ctx).await?;
+    let flags: HashMap<Uuid, bool> =
+        customers.iter().filter(|c| c.data.free_zone_person).map(|c| (c.id, c.data.beneficial_recipient)).collect();
+    qfzp::revenue_split(&mut s, lines, |id| flags.get(&id).copied(), q.de_minimis_met);
+
+    // Full-time employees (not part-time or job sharing) employed on a day, and those located in a Free Zone then.
+    let people = crate::people::load_all(st, ctx).await?;
+    let count = |day: Date| {
+        let on = people.iter().filter(|p| {
+            let (from, to) = (v::parse_date(&p.data.joining_date), p.data.end_date.as_deref().and_then(v::parse_date));
+            let part = matches!(p.hr.contract_type.as_deref(), Some("part_time" | "job_sharing"));
+            !part && from.is_some_and(|d| d <= day) && to.is_none_or(|d| d >= day)
+        });
+        on.fold((0, 0), |(n, fz), p| (n + 1, fz + usize::from(p.hr.location_on(day).is_some_and(|w| w.free_zone))))
+    };
+    let ((n1, z1), (n2, z2)) = (count(f.period.start), count(f.period.end));
+    (s.fte, s.fte_free_zone) = (qfzp::average(n1, n2), qfzp::average(z1, z2));
+    s.all_in_free_zone = (n1 + n2 > 0).then_some(z1 == n1 && z2 == n2);
+
+    // Costs in deriving Qualifying Income: the adviser's figures, else the qualifying share of the period's operating
+    // costs (interest, a financing cost, and depreciation, of capital spent, left out) and of its capitalised purchases
+    // (the share the computation taxes at 0%).
+    let share = (Decimal::ONE_HUNDRED - q.non_qualifying_share) / Decimal::ONE_HUNDRED;
+    let capex: Decimal = inp.expenses.iter().filter(|e| e.data.capitalize).map(|e| e.data.totals().net_aed).sum();
+    let operating = pl.cost_of_sales + pl.operating_expenses - figures.interest_expense - figures.depreciation;
+    s.opex = round2(ct.qfzp_opex.unwrap_or(operating.max(Decimal::ZERO) * share));
+    s.capex = round2(ct.qfzp_capex.unwrap_or(capex * share));
+    s.costs_by = if ct.qfzp_opex.is_some() || ct.qfzp_capex.is_some() { "manual" } else { "revenue_share" }.into();
+
+    for p in crate::suppliers::load_all(st, ctx).await? {
+        let Some(o) = &p.data.outsourcing else { continue };
+        let theirs = |e: &&StoredExpense| match e.data.supplier_id {
+            Some(id) => id == p.id,
+            None => p.data.is(e.data.supplier_trn.as_deref(), &e.data.supplier_name),
+        };
+        let address = p.data.address.as_ref().map(|a| {
+            [
+                Some(a.street.as_str()),
+                a.building.as_deref(),
+                Some(a.city.as_str()),
+                a.emirate.as_deref(),
+                Some(a.country.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+        });
+        s.outsourcing.push(qfzp::Provider {
+            name: p.data.name.clone(),
+            address,
+            ct_trn: o.ct_trn.clone(),
+            spend: round2(inp.expenses.iter().filter(theirs).map(|e| e.data.totals().net_aed).sum()),
+            fte: o.fte,
+            supervised: o.supervised,
+        });
+    }
+    for c in qfzp::CONDITIONS {
+        s.confirmations.insert(c.into(), qfzp::answer(&ct.qfzp_conditions, ct.audited, c));
+    }
+
+    // 12.1.39: salaries by each employee's emirate in the month paid; EBITDA in proportion to the period's sales by the
+    // emirate of the establishment that made them (the VAT return's, Executive Regulation Art. 72(2)), the rest in the
+    // company's emirate. The FTA gives no method: this is the app's, for the adviser to confirm.
+    let home = ctx.profile(&st.db).await?.address.emirate.unwrap_or_else(|| "DXB".into());
+    let mut sales: BTreeMap<String, Decimal> = BTreeMap::new();
+    for i in &inp.invoices {
+        *sales.entry(i.doc.input.emirate.clone().unwrap_or_else(|| home.clone())).or_default() +=
+            sign(i) * i.doc.booked_aed().0;
+    }
+    let payroll = crate::payroll::cost_by_employee(st, ctx, f.period.start, f.period.end).await?;
+    let mut salaries: BTreeMap<String, Decimal> = BTreeMap::new();
+    for (id, month, amount) in &payroll {
+        let at = people.iter().find(|p| p.id == *id).and_then(|p| p.hr.location_on(*month)).map(|w| w.emirate.clone());
+        *salaries.entry(at.unwrap_or_else(|| home.clone())).or_default() += *amount;
+    }
+    let ebitda =
+        round2(figures.accounting_income + figures.interest_expense - figures.interest_income + figures.depreciation);
+    let total: Decimal = sales.values().filter(|x| **x > Decimal::ZERO).sum();
+    let mut emirates: Vec<String> = sales.keys().chain(salaries.keys()).cloned().collect();
+    emirates.push(home.clone());
+    emirates.sort();
+    emirates.dedup();
+    let mut left = ebitda;
+    let last = emirates.len() - 1;
+    for (i, e) in emirates.iter().enumerate() {
+        let part = match (total > Decimal::ZERO, i == last) {
+            (false, _) => {
+                if *e == home {
+                    ebitda
+                } else {
+                    round2(Decimal::ZERO)
+                }
+            }
+            (true, true) => left,
+            (true, false) => round2(ebitda * sales.get(e).copied().unwrap_or_default().max(Decimal::ZERO) / total),
+        };
+        left -= part;
+        let pay = ctx.payroll_totals.then(|| round2(salaries.get(e).copied().unwrap_or_default()));
+        if !part.is_zero() || pay.is_some_and(|p| !p.is_zero()) {
+            s.emirates.push(qfzp::EmirateRow { emirate: e.clone(), ebitda: part, salaries: pay });
+        }
+    }
+
+    // FTA Decision 6/2026: Tax Periods from 1 January 2026 of a distributor in or from a Designated Zone.
+    let decision_6 = Date::from_calendar_date(2026, Month::January, 1).expect("valid");
+    if profile.qfzp_activities.iter().any(|a| a == "distribution") && f.period.start >= decision_6 {
+        s.aup_due = Some((f.period.due + Duration::days(30)).to_string());
+    }
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2232,9 @@ struct FilingData {
     tp_overrides: BTreeMap<Uuid, String>,
     /// CT: related-party transactions that have no document (loans, interest, benefits).
     tp_manual: Vec<transfer_pricing::Manual>,
+    /// CT: the transfer pricing method and arm's length or Market Value recorded per schedule row
+    /// (`transfer_pricing::value_key`).
+    tp_values: BTreeMap<String, transfer_pricing::TpValue>,
     /// VAT: errors of earlier returns corrected in this one.
     corrections: Vec<Correction>,
     /// VAT: boxes 2 and 6 as EmaraTax prefills them (`Prefilled`).
@@ -2377,12 +2595,12 @@ fn qfzp_lines(
 }
 
 /// Why a Qualifying Free Zone Person's Tax Period failed (CT Law Art. 18(1); MD 229/2025 Art. 5(1)), if it did: the
-/// de minimis, or a condition its return answered "not met" (an unanswered one counts as met).
-fn qfzp_failure(de_minimis_met: bool, conditions: &BTreeMap<String, bool>) -> Option<&'static str> {
+/// de minimis, or a condition its return answered "not met" (an unanswered one counts as met; `qfzp::answer`).
+fn qfzp_failure(de_minimis_met: bool, inputs: &corporate_tax::PeriodInputs) -> Option<&'static str> {
     if !de_minimis_met {
         return Some("de_minimis");
     }
-    qfzp::CONDITIONS.into_iter().find(|c| conditions.get(*c) == Some(&false))
+    qfzp::CONDITIONS.into_iter().find(|c| qfzp::answer(&inputs.qfzp_conditions, inputs.audited, c) == Some(false))
 }
 
 /// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
@@ -2426,13 +2644,30 @@ fn current_form(figures: &Value) -> Value {
     out
 }
 
+/// Whether live figures differ from approved ones in what the approval held. For Corporate Tax, a part a later version
+/// shows that the snapshot never had (a new schedule) is no change: its effect on the tax is in `ct_result`, which is
+/// compared. VAT and Excise compare everything, as their optional parts carry amounts of their own.
+fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
+    let mut live = live.clone();
+    if let (true, Some(l), Some(a)) = (kind == "ct", live.as_object_mut(), approved.as_object()) {
+        l.retain(|k, _| a.contains_key(k));
+    }
+    current_form(approved) != live
+}
+
 async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let (live, checks, inp) = figures(st, ctx, f).await?;
     let frozen = ["approved", "submitted", "filed"].contains(&f.status.as_str());
-    let shown = match (&f.data.approved, frozen) {
+    let mut shown = match (&f.data.approved, frozen) {
         (Some(a), true) => a.figures.clone(),
         _ => live.clone(),
     };
+    // Salaries per emirate are payroll totals: not shown from a snapshot to a member live figures leave them out for.
+    if !ctx.payroll_totals {
+        for row in shown.pointer_mut("/qfzp_schedule/emirates").and_then(Value::as_array_mut).into_iter().flatten() {
+            row["salaries"] = Value::Null;
+        }
+    }
     let vat_accounts = match f.kind.as_str() {
         // Read from the whole books: a record that cannot be read leaves the return itself shown, without it.
         "vat" => vat_accounts_of(st, ctx, f, &shown, &inp).await.unwrap_or_else(|e| {
@@ -2473,7 +2708,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         "prefilled": f.data.prefilled, "box7": f.data.box7,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
-        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live),
+        "changed_since_approval": frozen && f.data.approved.as_ref().is_some_and(|a| changed_since(&f.kind, &a.figures, &live)),
         "unverified_input_tax": (!inp.unverified.is_empty()).then_some(unverified),
         // Deferred until verified (B177): what this return keeps out of box 9 and what it takes back in.
         "deferred_input_tax": shown["input_vat"]["deferred"].clone(),
@@ -2515,6 +2750,8 @@ pub fn routes() -> Router<AppState> {
             get(get_classification).put(put_classification),
         )
         .route("/api/companies/{cid}/filings/ct/{start}/transfer-pricing", get(export_tp))
+        .route("/api/companies/{cid}/filings/ct/{start}/local-file", get(export_local_file))
+        .route("/api/companies/{cid}/filings/ct/{start}/qfzp-evidence", get(export_qfzp_evidence))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -3155,8 +3392,23 @@ async fn registration_data(
                                  "tone": if today > by { "danger" } else { "warn" }, "href": format!("/c/{}/settings?tab=tax", ctx.id),
                                  "key": format!("ct_exemption_apply_by:{end}") }));
         }
+        if let Some(p) = aup_period(&profile, cal, today) {
+            let by = p.due + Duration::days(30);
+            notices.push(json!({ "code": "ct_qfzp_aup_due", "date": by.to_string(), "period_end": p.end.to_string(),
+                                 "tone": "warn", "href": format!("/c/{}/tax/ct/{}", ctx.id, p.start),
+                                 "key": format!("ct_qfzp_aup_due:{}", p.end) }));
+        }
     }
     Ok((block, notices))
+}
+
+/// A Designated Zone distributor's Tax Period whose agreed-upon procedures report is still to come (FTA Decision
+/// 6/2026: Tax Periods from 1 January 2026, due 30 days after the return): the last one that ended, until then.
+fn aup_period(profile: &corporate_tax::Profile, cal: &Settings, today: Date) -> Option<Period> {
+    let distributor = profile.qualifying_free_zone && profile.qfzp_activities.iter().any(|a| a == "distribution");
+    let p = ct_period(cal, ct_period(cal, today).start.previous_day()?);
+    let from = Date::from_calendar_date(2026, Month::January, 1).expect("valid");
+    (distributor && p.start >= from && today <= p.due + Duration::days(30)).then_some(p)
 }
 
 /// One email to owners and admins for each registration notice and Exempt Person deadline, the first time it shows
@@ -3207,6 +3459,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
                 format!("بقيت توريداتك الخاضعة للضريبة دون 187,500 درهم خلال 12 شهرًا: قدّم طلب إلغاء التسجيل قبل {date}."),
+            ),
+            "ct_qfzp_aup_due" => (
+                format!("Agreed-upon procedures report due {date}: as a Qualifying Free Zone Person distributing goods in or from a Designated Zone, you file it 30 days after the Corporate Tax return (FTA Decision 6/2026)."),
+                format!("الموعد النهائي لتقديم تقرير الإجراءات المتفق عليها {date}: بصفتك «شخصًا مؤهلاً في المنطقة الحرة» يقوم بتوزيع البضائع داخل «المنطقة المحددة» أو منها، يتعين عليك تقديم التقرير بعد 30 يومًا من تقديم الإقرار الضريبي للشركات (قرار الهيئة الضريبية الاتحادية رقم 6/2026)."),
             ),
             _ => (
                 format!("As an Exempt Person you apply to the FTA for the exemption by {date} (90 Business Days after the Tax Period)."),
@@ -3540,8 +3796,39 @@ async fn update(
     if let Some(t) = req.ct.as_ref().and_then(|c| c.turnover) {
         e.decimal("ct.turnover", t, Decimal::ZERO, max, 2);
     }
-    if req.ct.as_ref().is_some_and(|c| c.qfzp_conditions.keys().any(|k| !qfzp::CONDITIONS.contains(&k.as_str()))) {
-        e.add("ct.qfzp_conditions", "invalid");
+    if let Some(c) = &req.ct {
+        if c.qfzp_conditions.keys().any(|k| !qfzp::ANSWER_KEYS.contains(&k.as_str())) {
+            e.add("ct.qfzp_conditions", "invalid");
+        }
+        if c.foreign_tax.len() > 50 {
+            e.add("ct.foreign_tax", "too_many");
+        }
+        for (i, x) in c.foreign_tax.iter().enumerate() {
+            let field = |name: &str| format!("ct.foreign_tax.{i}.{name}");
+            if !v::is_country(&x.country.to_ascii_uppercase()) {
+                e.add(field("country"), "invalid");
+            }
+            match x.income {
+                Some(income) => e.decimal(&field("income"), income, Decimal::ZERO, max, 2),
+                // The credit is limited by the UAE tax on this income (Art. 47(2)); only the single amount of returns
+                // before sources (`adjustments.foreign_tax_credit`) goes without one.
+                None => e.add(field("income"), "required"),
+            }
+            e.decimal(&field("tax_paid"), x.tax_paid, Decimal::ZERO, max, 2);
+            e.opt_text(&field("evidence"), &x.evidence, 200);
+        }
+        let profile = corporate_tax::load_profile(&st, &ctx).await?;
+        crate::participations::validate_income(&c.participation_income, &profile.participations, &mut e);
+        qfzp::validate_ip(&c.ip_assets, &mut e);
+        if c.audit_opinion.as_deref().is_some_and(|o| !corporate_tax::AUDIT_OPINIONS.contains(&o)) {
+            e.add("ct.audit_opinion", "invalid");
+        }
+        e.opt_text("ct.auditor", &c.auditor, 200);
+        for (field, value) in [("ct.qfzp_opex", c.qfzp_opex), ("ct.qfzp_capex", c.qfzp_capex)] {
+            if let Some(x) = value {
+                e.decimal(field, x, Decimal::ZERO, max, 2);
+            }
+        }
     }
     let ct_errors = req.ct_errors.unwrap_or_else(|| f.data.ct_errors.clone());
     if kind != "ct" && !ct_errors.is_empty() {
@@ -3596,7 +3883,12 @@ async fn update(
     if let Some(refund) = req.refund_requested {
         f.data.refund_requested = refund;
     }
-    if let Some(ct) = req.ct {
+    if let Some(mut ct) = req.ct {
+        // Transfers of losses are the group's to write (`tax_group::put_loss_transfer`): kept as they are.
+        ct.loss_transfers = std::mem::take(&mut f.data.ct.loss_transfers);
+        for x in &mut ct.foreign_tax {
+            x.country = x.country.to_ascii_uppercase();
+        }
         f.data.ct = ct;
     }
     let mut tx = ctx.begin(&st.db).await?;
@@ -3814,6 +4106,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
             false,
             vec![],
             vec![],
+            vec![],
         );
         let postings = books.postings(ledger_basis(corporate_tax::compute_basis(&input)));
         qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides)
@@ -3823,7 +4116,7 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
     Ok(json!({
         "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(), "status": f.status,
         "qualifying_free_zone": profile.qualifying_free_zone, "revenue": revenue,
-        "related": related, "tp_manual": f.data.tp_manual,
+        "related": related, "tp_manual": f.data.tp_manual, "tp_values": f.data.tp_values,
     }))
 }
 
@@ -3846,6 +4139,8 @@ struct ClassifyIn {
     tp: BTreeMap<Uuid, Option<String>>,
     /// Replaces the manual transactions when given.
     tp_manual: Option<Vec<transfer_pricing::Manual>>,
+    /// Row key (`transfer_pricing::value_key`) → what is recorded for it; `null` removes it.
+    tp_values: BTreeMap<String, Option<transfer_pricing::TpValue>>,
 }
 
 async fn put_classification(
@@ -3870,9 +4165,12 @@ async fn put_classification(
             e.add(format!("tp.{id}"), "invalid");
         }
     }
-    if let Some(lines) = &req.tp_manual {
+    if req.tp_manual.is_some() || !req.tp_values.is_empty() {
         let profile = corporate_tax::load_profile(&st, &ctx).await?;
-        transfer_pricing::validate_manual(lines, &profile.related_parties, &mut e);
+        if let Some(lines) = &req.tp_manual {
+            transfer_pricing::validate_manual(lines, &profile.related_parties, &mut e);
+        }
+        transfer_pricing::validate_values(&req.tp_values, &profile.related_parties, &mut e);
     }
     let apply = |map: &mut BTreeMap<Uuid, String>, changes: BTreeMap<Uuid, Option<String>>| {
         for (id, value) in changes {
@@ -3884,6 +4182,12 @@ async fn put_classification(
     };
     apply(&mut f.data.qfzp_overrides, req.qfzp);
     apply(&mut f.data.tp_overrides, req.tp);
+    for (key, value) in req.tp_values {
+        match value {
+            Some(x) => f.data.tp_values.insert(key, x),
+            None => f.data.tp_values.remove(&key),
+        };
+    }
     if f.data.qfzp_overrides.len() + f.data.tp_overrides.len() > 20_000 {
         e.add("qfzp", "too_many");
     }
@@ -3918,11 +4222,11 @@ async fn export_tp(
         .map_err(|_| AppError::conflict("conflict", "Reopen and approve the return again to include the schedule"))?;
     let profile = corporate_tax::load_profile(&st, &ctx).await?;
     let company = ctx.profile(&st.db).await?;
-    let (header, rows) = transfer_pricing::table(&profile.related_parties, &schedule, p.start, p.end);
+    let (header, rows) = transfer_pricing::table(&profile.related_parties, &schedule, p.start, p.end, true);
     let title = format!("Transfer Pricing Disclosure - {}", company.display_name());
     let notes = vec![
         format!("Tax Period {} to {} · status {}", p.start, p.end, f.status),
-        "Thresholds: FTA guide CTGTXR1 (Nov 2024) §9.3 and §16. TP method, arm's length and market values are for your adviser.".into(),
+        "Thresholds: FTA guide CTGTXR1 (Nov 2024) §9.3 and §16. TP method, arm's length and market values as recorded in the return, for your adviser.".into(),
     ];
     let format = q.format.as_deref().unwrap_or("csv");
     let key = crate::return_file::key(&st.db).await?;
@@ -3935,6 +4239,185 @@ async fn export_tp(
     )
     .await;
     Ok(res)
+}
+
+/// The local file's transactions (MD 97/2023 Art. 2(2)-(3)): the schedule's rows of the non-resident, exempt, relief
+/// and differently taxed parties, from the figures the return shows. Sealed like every return file.
+async fn export_local_file(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<Response> {
+    let p = resolve(&st, &ctx, "ct", &start).await?;
+    let f = load(&st, &ctx, "ct", p).await?;
+    let shown = render(&st, &ctx, &f).await?;
+    let schedule: transfer_pricing::Schedule = serde_json::from_value(shown["ct"]["transfer_pricing"].clone())
+        .map_err(|_| AppError::conflict("conflict", "Reopen and approve the return again to include the schedule"))?;
+    let profile = corporate_tax::load_profile(&st, &ctx).await?;
+    let local = transfer_pricing::local_file(&profile.related_parties, &schedule);
+    let (header, rows) = transfer_pricing::table(&profile.related_parties, &local, p.start, p.end, false);
+    let company = ctx.profile(&st.db).await?;
+    let title = format!("Transfer Pricing Local File - {}", company.display_name());
+    let required = shown["ct"]["tp_documentation"].as_str().map_or(
+        "not required by MD 97/2023 Art. 2(1) for this period",
+        |why| {
+            if why == "revenue" {
+                "required: revenue of AED 200m or more"
+            } else {
+                "required: MNE group revenue of AED 3.15bn or more"
+            }
+        },
+    );
+    let notes = vec![
+        format!("Tax Period {} to {} · master file and local file {required}", p.start, p.end),
+        "Parties: non-resident, Exempt Persons, residents under Small Business Relief or taxed at another rate (MD 97/2023 Art. 2(2)-(3)).".into(),
+    ];
+    let format = q.format.as_deref().unwrap_or("csv");
+    let key = crate::return_file::key(&st.db).await?;
+    let name = format!("TP-local-file-{}-{}", p.start, p.end);
+    let res = crate::return_file::table(&key, format, &name, &title, notes, header, rows).await?;
+    ctx.audit(
+        &st.db,
+        "filing.exported",
+        json!({ "kind": "ct", "period_start": start, "schedule": "local_file", "format": format }),
+    )
+    .await;
+    Ok(res)
+}
+
+/// A Designated Zone distributor's evidence for the agreed-upon procedures of FTA Decision 6/2026 (docs/CORPORATE-TAX.md
+/// "Designated Zone distributors"): every sale of goods of the Tax Period from a location in a Designated Zone with
+/// the buyer's reseller evidence, then the goods imported in the period with their customs declarations, for the
+/// auditor to sample. Sealed like every return file.
+async fn export_qfzp_evidence(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, start)): Path<(Uuid, String)>,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<Response> {
+    let p = resolve(&st, &ctx, "ct", &start).await?;
+    let inp = inputs(&st, &ctx, &p).await?;
+    let zones: std::collections::HashMap<Uuid, String> = crate::inventory::load_locations(&st, &ctx)
+        .await?
+        .into_iter()
+        .filter_map(|l| l.data.designated_zone.clone().map(|z| (l.id, z)))
+        .collect();
+    let customers = crate::customers::load_all(&st.db, &ctx).await?;
+    let header = [
+        "Document",
+        "Date",
+        "Customer",
+        "Customer TRN",
+        "Reseller evidence",
+        "Goods",
+        "Quantity",
+        "Net (AED)",
+        "Designated Zone / customs declaration",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut rows = Vec::new();
+    for i in &inp.invoices {
+        let Some(zone) = i.doc.input.location_id.and_then(|l| zones.get(&l)) else { continue };
+        let buyer = i.doc.customer.as_ref();
+        let evidence = buyer
+            .and_then(|b| customers.iter().find(|c| c.id == b.id))
+            .and_then(|c| c.data.reseller_evidence.clone())
+            .unwrap_or_else(|| "none recorded".into());
+        for (line, t) in i.doc.input.lines.iter().zip(i.doc.totals().lines).filter(|(l, _)| l.item_type == "G") {
+            rows.push(vec![
+                i.number.clone().unwrap_or_default(),
+                tax_date(i).map(|d| d.to_string()).unwrap_or_default(),
+                buyer.map(|b| b.data.name.clone()).unwrap_or_default(),
+                buyer.and_then(|b| b.data.trn.clone()).unwrap_or_default(),
+                evidence.clone(),
+                line.description.clone(),
+                (sign(i) * line.quantity).to_string(),
+                (sign(i) * (t.net_aed - t.margin_vat_aed)).to_string(),
+                zone.clone(),
+            ]);
+        }
+    }
+    rows.push(vec![]);
+    rows.push(vec!["Goods imported in the period".into()]);
+    for e in inp.expenses.iter().filter(|e| e.data.treatment == "import_goods" && !e.data.customs_release) {
+        rows.push(vec![
+            e.data.document_number.clone().unwrap_or_default(),
+            e.data.date.clone(),
+            e.data.supplier_name.clone(),
+            e.data.supplier_trn.clone().unwrap_or_default(),
+            String::new(),
+            e.data.description.clone(),
+            String::new(),
+            e.data.totals().net_aed.to_string(),
+            e.data.permit_no.clone().unwrap_or_else(|| "no declaration recorded".into()),
+        ]);
+    }
+    let company = ctx.profile(&st.db).await?;
+    let title = format!("Designated Zone distribution evidence - {}", company.display_name());
+    let notes = vec![
+        format!("Tax Period {} to {} · agreed-upon procedures report due 30 days after the return (FTA Decision 6/2026)", p.start, p.end),
+        "Sales of goods from Designated Zone locations, then imports with their customs declarations (MD 229/2025 Art. 2(3)(l)).".into(),
+    ];
+    let format = q.format.as_deref().unwrap_or("csv");
+    let key = crate::return_file::key(&st.db).await?;
+    let name = format!("QFZP-distribution-evidence-{}-{}", p.start, p.end);
+    let res = crate::return_file::table(&key, format, &name, &title, notes, header, rows).await?;
+    ctx.audit(
+        &st.db,
+        "filing.exported",
+        json!({ "kind": "ct", "period_start": start, "schedule": "qfzp_evidence", "format": format }),
+    )
+    .await;
+    Ok(res)
+}
+
+/// Writes one transfer of a Tax Loss into both companies' Corporate Tax returns, in one transaction (Art. 38;
+/// `tax_group::put_loss_transfer`): `out` into the transferor's return for `from`, `into` into the receiver's for `to`.
+/// Both returns must be open; an amount of zero takes the transfer back.
+pub(crate) async fn set_loss_transfer(
+    st: &AppState,
+    (from, pa): (&CompanyCtx, Period),
+    (to, pb): (&CompanyCtx, Period),
+    out: corporate_tax::LossTransfer,
+    into: corporate_tax::LossTransfer,
+) -> AppResult<()> {
+    let mut a = load(st, from, "ct", pa).await?;
+    let mut b = load(st, to, "ct", pb).await?;
+    editable(&a)?;
+    editable(&b)?;
+    let giving = !out.amount.is_zero();
+    for (f, t) in [(&mut a, out), (&mut b, into)] {
+        let list = &mut f.data.ct.loss_transfers;
+        list.retain(|x| !(x.company == t.company && x.direction == t.direction));
+        if !t.amount.is_zero() {
+            list.push(t);
+        }
+    }
+    // Only what is left of the transferor's losses after its own use can go (Art. 37(4), 38(2)(c); CTGTXR1 17.3.4):
+    // the receiver would otherwise use losses the transferor never gave up. Taking a transfer back is always possible.
+    if giving {
+        let asked: Decimal = a.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
+        let (live, _, _) = figures(st, from, &a).await?;
+        let given = live["ct_result"]["losses_transferred"].as_str().and_then(|x| x.parse::<Decimal>().ok());
+        if given.unwrap_or_default() < asked {
+            return Err(AppError::field("amount", "exceeds_available"));
+        }
+    }
+    let mut tx = begin_for(st, from, &a).await?;
+    // The receiver's return is sealed with its own key: the same check `begin` makes for the transferor's.
+    let version: i32 = sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1 FOR KEY SHARE")
+        .bind(to.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if version != to.key_version {
+        return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
+    }
+    save_in(&mut tx, from, &a).await?;
+    save_in(&mut tx, to, &b).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn mark_filed(
@@ -3974,7 +4457,7 @@ async fn mark_filed(
     // stock location) were created when the return was approved.
     if kind != "ct" && !req.accept_changes {
         let (live, _, _) = figures(&st, &ctx, &f).await?;
-        if f.data.approved.as_ref().is_some_and(|a| current_form(&a.figures) != live) {
+        if f.data.approved.as_ref().is_some_and(|a| changed_since(&kind, &a.figures, &live)) {
             return Err(AppError::conflict(
                 "changed_since_approval",
                 "The books changed after the return was approved: reopen it and approve it again, or confirm that the approved figures were filed",
@@ -4516,6 +4999,35 @@ mod tests {
             rc_declarations: "refuse".into(),
             holidays: Holidays::default(),
         }
+    }
+
+    /// FTA Decision 6/2026: a Designated Zone distributor's report for a Tax Period from 2026 is due 30 days after its
+    /// return; the reminder runs from the period's end until that day.
+    #[test]
+    fn aup_reminder_window() {
+        let cal = settings(3, date!(2025 - 01 - 01), 12);
+        let mut p = corporate_tax::Profile {
+            qualifying_free_zone: true,
+            qfzp_activities: vec!["distribution".into()],
+            ..Default::default()
+        };
+        assert_eq!(aup_period(&p, &cal, date!(2026 - 12 - 31)), None, "the 2025 period is before the decision");
+        let got = aup_period(&p, &cal, date!(2027 - 01 - 01)).unwrap();
+        assert_eq!((got.start, got.due + Duration::days(30)), (date!(2026 - 01 - 01), date!(2027 - 10 - 30)));
+        assert!(aup_period(&p, &cal, date!(2027 - 10 - 30)).is_some());
+        assert_eq!(aup_period(&p, &cal, date!(2027 - 10 - 31)), None);
+        p.qfzp_activities = vec!["logistics".into()];
+        assert_eq!(aup_period(&p, &cal, date!(2027 - 01 - 01)), None, "not a distributor");
+    }
+
+    /// A part of the figures a later version adds is no change to an approved return; a change in what it held is.
+    #[test]
+    fn approved_figures_compare_by_their_own_parts() {
+        let approved = json!({ "tax_due": "10.00" });
+        assert!(!changed_since("ct", &approved, &json!({ "tax_due": "10.00", "qfzp_schedule": { "fte": "2" } })));
+        assert!(changed_since("ct", &approved, &json!({ "tax_due": "11.00" })));
+        // A VAT return's optional part that appears is a change (`input_vat`, `bad_debt_relief` carry amounts).
+        assert!(changed_since("vat", &approved, &json!({ "tax_due": "10.00", "bad_debt_relief": [] })));
     }
 
     #[test]

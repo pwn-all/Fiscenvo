@@ -80,6 +80,7 @@ import * as cheques from './modules/cheques.ts';
 import * as workflows from './modules/workflows.ts';
 import * as compliance from './modules/compliance.ts';
 import * as vatgroup from './modules/vatgroup.ts';
+import * as ctextras from './modules/ctextras.ts';
 
 export const en = {
 	...coreEn,
@@ -160,6 +161,7 @@ export const en = {
 	...workflows.en,
 	...compliance.en,
 	...vatgroup.en,
+	...ctextras.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -245,4 +247,5 @@ export const ar: Record<Key, string> = {
 	...workflows.ar,
 	...compliance.ar,
 	...vatgroup.ar,
+	...ctextras.ar,
 };

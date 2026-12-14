@@ -1787,19 +1787,45 @@ What the computation includes:
   the start of the year the oldest loss was made to the end of this year. If more than 50% changed hands but
   the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins;
 - 0% on the first AED 375,000 and 9% above;
-- for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying or excluded, the
-  de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded revenue is
-  taxed at 0%), the other conditions you answer for the year (adequate substance, audited financial statements, no
-  election, transfer pricing), and the loss of the status for the failing year and the next four: those years are
-  taxed at the normal rates even if they meet the conditions;
+- for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying, excluded or Qualifying IP
+  income, the de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded
+  revenue is taxed at 0%), the confirmations you answer for the year (adequate assets, employees and operating
+  expenditure in a Free Zone, audited financial statements, no election, arm's length prices and transfer pricing
+  documentation), and the loss of the status for the failing year and the next four: those years are taxed at the
+  normal rates even if they meet the conditions. Also:
+  - **Qualifying IP**: list each patent or copyrighted software with its income and research spending; only the
+    nexus fraction of its income is Qualifying Income (Ministerial Decision 229/2025 Art. 4);
+  - the **Free Zone schedule** of the return: revenue from Free Zone Persons (tick *A Free Zone Person* and *the
+    Beneficial Recipient* on the customer), the Qualifying Activities (ticked in the Corporate Tax profile),
+    full-time employees in total and in a Free Zone (from each employee's **Work location** in People), the costs in
+    deriving Qualifying Income, the outsourcing providers (mark the supplier, with its Corporate Tax TRN, employees
+    and your supervision), and EBITDA and salaries per emirate;
+  - for a distributor in or from a Designated Zone (from 2026): the date of the agreed-upon procedures report, 30
+    days after the return, and an **Evidence** file of the period's sales from your Designated Zone locations with
+    each buyer's reseller evidence and the imports with their customs declarations;
 - interest (return section 9.2): interest expenditure and income from the interest accounts, an add-back for
-  interest on related-party loans (Art. 31), and a warning when net interest is above AED 12 million (in
-  proportion for a shorter or longer year), where the 30% of EBITDA limit may apply;
-- **Tax → Related parties**: transactions with related parties and payments to connected persons, and
-  whether the transfer pricing disclosure is required; export to CSV, Excel or PDF;
+  interest on related-party loans (Art. 31), and, when net interest with what was carried forward is above AED 12
+  million (in proportion for a shorter or longer year), the limitation: deductible up to the higher of AED 12
+  million and 30% of adjusted EBITDA, the rest carried forward ten years, the oldest used first (Schedule 19);
+- **foreign tax credit**: each source of foreign income with the tax paid on it; each source's credit is at most
+  the UAE tax on its income;
+- **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
+  conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
+  exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;
+- **realisation basis** (in the Corporate Tax profile): the election to tax unrealised gains and losses only
+  when realised, with the accounts that hold them; once a return under it is approved it cannot change;
+- **Tax → Related parties**: transactions with related parties and payments to connected persons (a connected
+  person counted together with the related parties you link to it), and whether the transfer pricing disclosure is
+  required. Per row, **Record** the transfer pricing method and the arm's length value with its evidence: an
+  increase is added to taxable income, a decrease only once you tick that the FTA approved it. Export the schedule,
+  and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
+  AED 3.15 billion); CSV, Excel or PDF;
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
   computed as one return, with trade between members removed. Defining a group needs the owner role in
-  every member.
+  every member. **Mark as filed** keeps a filed group return as it was, and later years start from what it carried
+  forward. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
+  common ownership, both returns open, at most what the first has left after its own use): both returns show it,
+  and the receiver uses it after its own losses within 75% of its taxable income.
 
 The Corporate Tax return is due nine months after the financial year ends. Marking a Corporate Tax
 return as filed does not lock any period.

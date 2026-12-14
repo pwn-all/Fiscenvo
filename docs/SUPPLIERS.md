@@ -69,6 +69,12 @@ deducted rest on (Requirements Document Appendix 1 "Supplier file"; FTA Decision
 
 All of these are optional: profiles from before, and suppliers added in a hurry, work as before.
 
+**Outsourcing provider (Corporate Tax).** A supplier that performs core income-generating activities a Qualifying Free
+Zone Person outsourced (Cabinet Decision 100/2023 Art. 8(2)-(3)) is marked as such (`outsourcing: { ct_trn, fte,
+supervised }`: its Corporate Tax TRN, the full-time employees it provides on average, and your adequate supervision).
+The Free Zone schedule of the Corporate Tax return lists it with the period's purchases from it (fields 12.1.25-12.1.32;
+[CORPORATE-TAX.md](CORPORATE-TAX.md#qualifying-free-zone-persons)).
+
 **Each purchase keeps the address it was dealt with.** A purchase saved with a supplier that has a profile copies,
 into the purchase, the office it names (the purchase form offers the supplier's offices; `supplier_office: {
 label }`, `422 supplier_office: invalid` for one the profile does not have), else the profile's address. The copy
