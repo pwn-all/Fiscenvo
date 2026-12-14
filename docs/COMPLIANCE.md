@@ -268,3 +268,151 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
 - Design documents: [SECURITY-MODEL.md](SECURITY-MODEL.md), [OPERATIONS.md](OPERATIONS.md),
   [INTEGRATIONS.md](INTEGRATIONS.md).
 - Runtime: the audit log, the `security` log stream and the start-up posture line.
+
+## Registers, review, AML, sanctions and UAE PASS
+
+### Registers of shareholders and beneficial owners
+
+Cabinet Decision No. 109 of 2023, Articles 3, 5, 8, 10, 11 and 15 (`backend/src/registers.rs`). Owners and admins
+keep the register. Each save is the register from a date: the rows in force on that day end there, and a change dated
+before a later one becomes history that ends where the later change starts (the company row is held while saving, so a
+double submit cannot add the register twice). Rows are sealed with the company key; the dates are plaintext.
+
+A beneficial owner is a natural person who owns 25% or more through any chain of legal persons, or who controls the
+company by other means, or, when nobody is identified, the senior manager (Article 5(1), (5), (6)). Exactly 25% counts;
+24.99% does not. A legal person is not listed: its stake is walked through the people who own it; a nominee's stake
+goes to the person represented (Article 10(2)-(3)). The company's own shareholders add up to 100%; the owners of a
+legal person add up to at most 100% (the rest identifies nobody). The register warns when there is nobody to list.
+
+A change creates a task due 15 days later (Articles 8(1), 10(1) and 15(2)), except for DIFC, ADGM and other financial
+free zones and companies wholly owned by government (Article 3(2)). A register row cannot be deleted within 1,825
+days of entering it, or a longer period an admin sets (Articles 11(8) and 15(1)): a mistake is corrected by saving
+the register again on the same date, which supersedes it and keeps it in the history.
+
+Export: the current register, or the register as of a date (the rows that had started on that day and had not yet
+ended), as a spreadsheet or a PDF, in English or Arabic (`lang=ar`; the PDF uses the report font, which draws Arabic
+names).
+
+**Corporate Tax loss continuity** (Federal Decree-Law No. 47 of 2022, Article 39(1)(a)). Losses carried forward stay
+when the same person or persons continuously owned at least 50% from the start of the Tax Period in which the loss was
+incurred to the end of the period that uses it. The return takes the start of the period of the oldest loss still
+carried, and the register on that day and after every change up to the period's end; for each person the smallest
+share they held counts. Every holder counts at any size, looked through companies that hold shares (Article 39(2)
+counts a change in the direct or the indirect ownership); the part of a company's stake whose owners are not entered
+stays with that company. Exactly 50% keeps the losses; 49.99% forfeits them (warning `losses_forfeited_continuity`).
+The register decides only when it covers that first day and the return has no answer of its own: the box "the same
+business continues" (Article 39(1)(b), a judgement only the user can make) wins when ticked or unticked (when it says
+the losses continue against a register that shows a change of more than 50%, the data check
+`ct_register_ownership_changed` points at it), and a filed or approved return keeps its snapshot. Earlier periods that are not approved are worked out the same way, so a loss
+forfeited in one year is not carried into the next. A listed company (Article 39(3)) should not keep the register here
+for this purpose. A Tax Group member with no ownership figure is prefilled from the register (the direct holding of
+the parent's legal name); it is not forced to 95%. `GET /registers/related-parties` suggests holders of 50% or more as
+related parties and connected persons; nothing is saved onto the transfer pricing profile.
+
+### Review
+
+A purchase created with an API token, or by a member below accountant, is flagged when it is created
+(`backend/src/review.rs`; other record kinds and the assistant, imports and rules are not flagged yet). The queue shows
+only the record kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is
+sealed; a mention gives that member a task. Marking an item reviewed records who and when. Purging the record removes
+the flag. The audit stores the kind and the record id, never the note.
+
+### Practice work
+
+The practice row shows the next excise return, the WPS payday and a GPSSA date. Wages are due on the 1st of the next
+month (Ministerial Resolution 340/2026); on the 1st, that day. The GPSSA date is the 15th of this month, or of the next
+month once the 15th has passed: the pension fund's usual employer payment date, not a date in a statute.
+
+`POST /api/practice/jobs` creates one task per company and kind for the next unfiled period
+(`practice:<kind>:<period>`), sealed with that company's key; generating again does not add a second task. The board
+reads each company with that membership's key; status changes use the existing task routes. Copying a template
+(accounts, custom fields, rules, folders, report packs) is for an admin of both companies, re-seals with the target
+key, and audits both. Account codes and custom fields the target already has are skipped. Copied automation rules
+arrive switched off (their emails, webhooks and assignees were the template's) and keep filters that name the
+template's records. Copying twice copies the rules, folders and packs twice.
+
+### AML
+
+Optional (`backend/src/aml.rs`): `none` until an owner or admin chooses `dpms` (dealer in precious metals and stones) or
+`broker` (real estate). Movements dated before the day it was turned on are ignored. Amounts are compared in AED at
+the rate the money was worth (the payment's rate, else the document's). AED 55,000 is the threshold (MoE Circular
+08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3); 54,999 is under it. A card never counts; a cheque
+counts as cash. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
+virtual-asset part of a property deal (the deal's `property_cash` and `property_virtual_asset`, in AED).
+
+A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
+customer has identification under due diligence (`409 cdd_required`): an ID number for an individual, a trade licence
+for a business. The walk-in customer is nobody and is refused. A purchase (a bill or its payment) is recorded and can
+open a case, but is never refused: the seller's identification is kept outside the app. Movements of one contact
+within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due in 14 days, and the
+linked movements join it. A movement without a contact is never linked to another. A payment removed or replaced
+before it joined a case leaves the window; a deal edited before it joined a case takes its new amount.
+
+Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
+years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
+schema; nothing is sent to goAML. One reminder email a week before the due date carries a count, not the case.
+Members restricted from the AML area get `403`.
+
+### Sanctions screening
+
+`backend/src/sanctions.rs`. An admin loads a list (the UN Consolidated List XML, or a spreadsheet whose first sheet has
+`name` and `dob` columns; an unpacked part over 64 MB is refused) with a version label. The rows are stored on the
+server, but only the company that loaded a list screens with it: another company's upload never screens or holds this
+company's contacts. Loading a list turns screening on and screens every customer and supplier again; a contact is also
+screened when it is created or edited.
+
+Names are folded (the same letters, Arabic letter forms, Mohamed/Muhammad, token order) and compared with Jaro-Winkler
+at 0.92, or an exact key. A different date of birth does not match; a missing one still can. A potential hit holds
+issuing that customer's invoice and recording their payment (`409 sanctions_hold`) until an admin clears it as a false
+positive with a reason; a new list version opens a false positive again. A confirmed hit also blocks approving a
+supplier payment batch. The reason is sealed; the audit stores the decision and the hit id. A potential match has five
+UAE business days (Saturday and Sunday are not business days) for the partial name match report (Cabinet Decision
+74/2020). Matching runs on the server: no name is sent anywhere, and the server never downloads a list itself.
+
+### UAE PASS
+
+Partly built (`backend/src/uaepass.rs`, docs [FILES.md](FILES.md)). A company stores its UAE PASS service-provider
+credentials (the secret is write-only and is not in backups), a signature request can be marked `uaepass`, and
+`POST /uaepass/complete` exchanges an authorisation code with the company's provider host and stores the returned PDF
+as a new version only when the provider reports SOP2 (advanced) or SOP3 (qualified, the only kind equal to a
+handwritten signature: Decree-Law 46/2021, Article 18(3)) and a verified signature; SOP1 is refused. The signer's own
+flow (being sent to UAE PASS from the signing page and back) is not built, and the exchange follows the app's own
+contract, not the UAE PASS API: it needs an adapter for the provider before it can be offered. A UAE PASS Service
+Provider Agreement is organisational and is not obtained by the app.
+
+### API
+
+Company routes under `/api/companies/:cid`. Registers, screening and UAE PASS are owner and admin; AML needs the AML
+area; review needs the record's area (writes: accountant). API tokens need the `full` scope for any write here.
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET/PUT | `/registers/settings` | `{jurisdiction: "mainland"\|"difc"\|"adgm"\|"financial_free_zone"\|"government", retention_days?: 1825..36500}` | `{jurisdiction, retention_days}` |
+| GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (`as_of` absent: the latest register) |
+| PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, filing}` (`422 people: percent_total`) |
+| DELETE | `/registers/shareholders/:id` | – | `204` (`409 register_retained` within the retention period) |
+| GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior"}], warn, as_of}` |
+| GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
+| GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
+| GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
+| PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
+| GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
+| GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at}]` |
+| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required`) |
+| DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` within five years) |
+| GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
+| POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`, `409 version_exists`) |
+| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |
+| PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
+| GET/PUT | `/uaepass/settings`, POST `/uaepass/complete` | see [FILES.md](FILES.md#api) | |
+
+```ts
+type Person = { name: string; kind: "natural" | "legal"; percent: string; control?: boolean; senior?: boolean;
+  nationality?: string; birth?: string; address?: string; id_number?: string;
+  owners?: Person[]; represented?: Person };
+```
+
+Customers carry `cdd?: {id_number?, expiry?, nationality?, dob?, address?, purpose?, trade_licence?, representative?}`;
+a broker's CRM deals carry `property_price?, property_unit?, property_cash?, property_virtual_asset?` (AED).
+`409 cdd_required` and `409 sanctions_hold` come from the sales and payment routes named above.
+

@@ -4,6 +4,7 @@ pub mod access;
 pub mod agent;
 pub mod ai;
 pub mod alerts;
+pub mod aml;
 pub mod asp;
 pub mod assembly;
 pub mod attendance;
@@ -70,12 +71,15 @@ pub mod purchasing;
 pub mod qfzp;
 pub mod recovery;
 pub mod recruit;
+pub mod registers;
 pub mod registry;
 pub mod reports;
 pub mod return_file;
+pub mod review;
 pub mod revisions;
 pub mod rules;
 pub mod sales;
+pub mod sanctions;
 pub mod setup;
 pub mod smtp;
 pub mod supplier_payments;
@@ -85,6 +89,7 @@ pub mod tax_group;
 pub mod team;
 pub mod transfer_pricing;
 pub mod trash;
+pub mod uaepass;
 pub mod validate;
 pub mod vat_records;
 pub mod verification;
@@ -455,6 +460,16 @@ async fn housekeeping_round(st: &AppState) {
         Ok(0) => {}
         Ok(n) => tracing::info!("sent {n} contract reminder(s)"),
         Err(e) => tracing::warn!("contract reminders failed: {e:?}"),
+    }
+    match files::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} file expiry reminder(s)"),
+        Err(e) => tracing::warn!("file expiry reminders failed: {e:?}"),
+    }
+    match aml::send_reminders(st).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("sent {n} AML reminder(s)"),
+        Err(e) => tracing::warn!("AML reminders failed: {e:?}"),
     }
     // Today's public exchange rates of the keyless providers, once published (docs/FX-RATES.md).
     fx::refresh(st).await;

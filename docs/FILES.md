@@ -198,6 +198,16 @@ equal to a handwritten one: use a qualified signature from a TDRA-licensed provi
 paper. The app never calls this signature qualified or reliable, and says so on the request form, the signing
 page and the audit trail.
 
+**UAE PASS (partly built).** A signature request can be marked for UAE PASS (`method: "uaepass"`), and the
+company stores its own UAE PASS client id and secret (the secret is write-only and is not in backups).
+`POST /uaepass/complete` sends an authorisation code to the company's provider host (through the outbound
+allow-list in residency mode) and stores the PDF it returns as a new version only when the provider reports
+SOP2 (stored as an advanced signature) or SOP3 (a qualified one: Decree-Law 46/2021 Art. 18(3), the only kind
+equal to a handwritten signature) and a verified signature; SOP1 is refused and a PDF that does not verify is
+not kept. Not built yet: sending the signer from the signing page to UAE PASS and back, and an adapter for the
+UAE PASS signing API (the exchange above is the app's own contract). Offering this needs a Service Provider
+Agreement with the UAE PASS operator, which is organisational.
+
 **Open point for the operator**: Art. 17(1)(a) lists "creating an electronic signature" among trust services,
 which need a TDRA licence (Art. 15(1); penalties in Art. 45). Here the signer makes their own simple signature
 and no certificate is issued; whether a software service that records it falls under that article is not
@@ -292,7 +302,7 @@ type RecordLink = { kind: "customer" | "invoice" | "sales_order" | "delivery_not
 type FileItem = {
   id: string; folder_id: string | null; folder: string; name: string; tags: string[]; description: string | null;
   date: string | null; links: RecordLink[] /* those the member sees */; archived: boolean; uploaded_by: string;
-  mime: string; size: number; custom_fields?: Record<string, unknown>;
+  mime: string; size: number; expires_on: string | null; custom_fields?: Record<string, unknown>;
   versions: number; version_id: string; keep_until: string | null; can_write: boolean; created_at: string; updated_at: string;
 };
 type Folder = { id: string; parent_id: string | null; name: string; path: string; area: Area | null; members: string[];
@@ -307,9 +317,9 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/files?folder=&q=&tag=&link=kind[:id]&from=&to=&archived=true&all=true` | – | `FileItem[]`: one folder's files (none: the top level), or a search across folders when `q`, `tag`, `link`, `from`, `to` or `all` is given |
-| POST | `/files` | `{folder_id?, filename, file: dataUrl, name?, tags?, date?, description?, links?: [{kind, id}], custom_fields?}` | `201 FileItem` (`422 file: file_type \| file_too_large`, `links.N: not_found`, `custom_fields.<key>: …`; `403 area_restricted` for a record area not seen) |
+| POST | `/files` | `{folder_id?, filename, file: dataUrl, name?, tags?, date?, description?, expires_on?, links?: [{kind, id}], custom_fields?}` | `201 FileItem` (`422 file: file_type \| file_too_large`, `links.N: not_found`, `custom_fields.<key>: …`; `403 area_restricted` for a record area not seen). `expires_on` is a plaintext date. Reminders at 60, 30 and 7 days go to the owners and to admins with the Files area, as a count only; the bell counts only files in folders the member sees. |
 | GET | `/files/:id` | – | `FileItem & {history: Version[], public_links: PublicLink[]}` |
-| PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links, custom_fields}` | `FileItem` (`409 retention` for a move to a shorter retention) |
+| PUT | `/files/:id` | `{name, folder_id, tags, date, description, archived, links, custom_fields, expires_on?}` | `FileItem` (`409 retention` for a move to a shorter retention). `expires_on` absent keeps the expiry, `""` clears it; a new date or taking the file out of the archive starts the reminders again |
 | DELETE | `/files/:id` | – | `204` to the trash (`409 retention`) |
 | GET | `/files/:id/content?version=` | – | the bytes (current version by default) |
 | POST | `/files/:id/versions` | `{filename, file: dataUrl}` | `FileItem & {history}` |
@@ -323,7 +333,11 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | DELETE | `/files/links/:id` | – | `204` (revoked; `403 area_restricted` unless `can_write`) |
 | POST | `/files/:id/share` | `{days?: 1..365, password?}` | `PublicLink` |
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
-| POST | `/files/:id/signature` | `{name, email?, message?, days?, send}` | `PublicLink & {emailed?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s) |
+| POST | `/files/:id/signature` | `{name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 file_type` unless a PDF or image, or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s) |
+| GET | `/files/expiring` | – | `FileItem[]` expiring within 60 days that this member can see |
+| PUT | `/uaepass/settings` | `{base_url, client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one) |
+| GET | `/uaepass/settings` | – | `{base_url, client_id, secret}` (never the secret) |
+| POST | `/uaepass/complete` | `{link_id, code}` | `{level: "advanced" \| "qualified", valid: true}` (`403 sop1_refused`, `409 verification_failed`, `403 residency_blocked` when the host is not allow-listed) |
 | POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |
 
 Public, without a session (header `X-Link-Proof`, and `X-Link-Password` for a protected share):

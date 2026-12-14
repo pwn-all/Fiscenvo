@@ -144,13 +144,14 @@ struct Stored {
     data: FileData,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+    expires_on: Option<Date>,
     version_id: Uuid,
     mime: String,
     size: i32,
     versions: i64,
 }
 
-const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, v.id AS version_id, v.mime, v.size, \
+const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, f.expires_on, v.id AS version_id, v.mime, v.size, \
      (SELECT count(*) FROM file_versions c WHERE c.file_id = f.id) AS versions FROM files f \
      JOIN LATERAL (SELECT id, mime, size FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
      WHERE f.company_id = $1 AND f.deleted_at IS NULL";
@@ -163,6 +164,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
         data: open_doc(&ctx.dek, "files", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        expires_on: r.get("expires_on"),
         version_id: r.get("version_id"),
         mime: r.get("mime"),
         size: r.get("size"),
@@ -609,6 +611,9 @@ pub struct FileIn {
     pub archived: bool,
     pub links: Vec<LinkIn>,
     pub custom_fields: crate::custom_fields::Values,
+    /// Optional expiry. Plaintext on the row (`files.expires_on`); housekeeping has no company key. On an edit,
+    /// absent keeps the file's date and `""` clears it.
+    pub expires_on: Option<String>,
 }
 
 impl FileIn {
@@ -636,6 +641,9 @@ impl FileIn {
         if self.date.as_deref().is_some_and(|d| v::parse_date(d).is_none()) {
             e.add("date", "invalid_date");
         }
+        if self.expires_on.as_deref().is_some_and(|d| !d.trim().is_empty() && v::parse_date(d.trim()).is_none()) {
+            e.add("expires_on", "invalid_date");
+        }
         e.finish()
     }
 }
@@ -649,6 +657,7 @@ fn file_json(tree: &Tree, ctx: &CompanyCtx, f: &Stored) -> Value {
         "description": f.data.description, "date": f.data.date, "links": links, "archived": f.data.archived,
         "custom_fields": f.data.custom_fields,
         "uploaded_by": f.data.uploaded_by, "mime": f.mime, "size": f.size, "versions": f.versions,
+        "expires_on": f.expires_on.map(|d| d.to_string()),
         "version_id": f.version_id, "keep_until": file_keep(tree, f).map(|d| d.to_string()),
         "can_write": can_write(ctx, tree, f.folder_id),
         "created_at": rfc3339(f.created_at), "updated_at": rfc3339(f.updated_at),
@@ -665,6 +674,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/files/folders", get(list_folders).post(create_folder))
         .route("/api/companies/{cid}/files/folders/{id}", axum::routing::put(update_folder).delete(remove_folder))
         .route("/api/companies/{cid}/files/attachments", get(attachments))
+        .route("/api/companies/{cid}/files/expiring", get(expiring_list))
         .route("/api/companies/{cid}/files/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/files/{id}/content", get(content))
         .route("/api/companies/{cid}/files/{id}/versions", post(add_version))
@@ -876,6 +886,13 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     };
     let version = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
     let id = insert(&st, &ctx, m.folder_id, &data, &bytes, mime, &version).await?;
+    let expires = expiry_date(&m.expires_on);
+    sqlx::query("UPDATE files SET expires_on = $3 WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(expires)
+        .execute(&st.db)
+        .await?;
     ctx.audit(&st.db, "file.uploaded", json!({ "file_id": id, "folder_id": m.folder_id, "mime": mime })).await;
     crate::rules::emit(&st, ctx.id, "file", id, "created", &[], &[]).await;
     let f = load(&st, &ctx, &tree, id, false).await?;
@@ -956,14 +973,25 @@ async fn update(
         uploaded_by: f.data.uploaded_by.clone(),
         custom_fields: req.custom_fields,
     };
+    let expires = match req.expires_on.as_deref() {
+        None => f.expires_on,
+        Some(_) => expiry_date(&req.expires_on),
+    };
+    // Archived: no more reminders. A new date, or the file taken out of the archive: the stages start again.
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE files SET folder_id = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(req.folder_id)
-        .bind(seal_doc(&ctx.dek, "files", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE files SET folder_id = $3, data = $4, expires_on = $5, \
+         reminded = CASE WHEN $6 THEN 0 WHEN expires_on IS DISTINCT FROM $5 OR reminded = 0 THEN NULL ELSE reminded END, \
+         updated_at = now() WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.folder_id)
+    .bind(seal_doc(&ctx.dek, "files", id, &data))
+    .bind(expires)
+    .bind(data.archived)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "file.updated", json!({ "file_id": id, "folder_id": req.folder_id, "archived": data.archived }))
         .await;
@@ -986,6 +1014,10 @@ async fn remove(
     }
     crate::trash::move_to_trash(&st, &ctx, "file", id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn expiry_date(s: &Option<String>) -> Option<Date> {
+    s.as_deref().map(str::trim).filter(|d| !d.is_empty()).and_then(v::parse_date)
 }
 
 /// A version's bytes; the current one unless `version` names another.
@@ -1555,6 +1587,115 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
     }
     .await;
     Some(result)
+}
+
+/// Files whose expiry is inside 60 days, for the automation event `file.expiring`.
+pub async fn expiring_files(st: &AppState, ctx: &CompanyCtx) -> AppResult<std::collections::BTreeSet<Uuid>> {
+    let today = crate::invoices::today();
+    let rows = sqlx::query(
+        "SELECT id, folder_id FROM files WHERE company_id = $1 AND deleted_at IS NULL AND reminded IS DISTINCT FROM 0 \
+         AND expires_on IS NOT NULL AND expires_on <= $2 + 60",
+    )
+    .bind(ctx.id)
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let tree = Tree::load(st, ctx, false).await?;
+    let mut out = std::collections::BTreeSet::new();
+    for r in rows {
+        let folder: Option<Uuid> = r.get("folder_id");
+        if tree.reaches(ctx, folder, false) {
+            out.insert(r.get("id"));
+        }
+    }
+    Ok(out)
+}
+
+/// One bell line: how many visible files expire within 60 days. Members who cannot see the folder get nothing.
+pub async fn expiry_notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    // The role too: a cashier or an employee reaches no files.
+    if !crate::access::Scope::In(Area::Files, &[]).allows_member(ctx.role, &ctx.limits, false) {
+        return Ok(Vec::new());
+    }
+    let n = expiring_files(st, ctx).await?.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![json!({
+        "code": "files_expiring", "n": n, "tone": "warn",
+        "href": format!("/c/{}/files?tab=expiring", ctx.id),
+    })])
+}
+
+async fn expiring_list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Viewer)?;
+    let tree = Tree::load(&st, &ctx, false).await?;
+    let ids = expiring_files(&st, &ctx).await?;
+    let all = load_all(&st, &ctx).await?;
+    Ok(Json(all.iter().filter(|f| ids.contains(&f.id)).map(|f| file_json(&tree, &ctx, f)).collect()))
+}
+
+/// Emails owners and admins who reach Files, once per file and stage (60, 30, 7). The body is a count.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = crate::invoices::today();
+    let stages = [60, 30, 7];
+    let rows = sqlx::query(
+        "SELECT id, company_id, (expires_on - $1)::int8 AS days_left, reminded FROM files \
+         WHERE deleted_at IS NULL AND expires_on IS NOT NULL AND reminded IS DISTINCT FROM 0 AND expires_on <= $1 + 60",
+    )
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let mut due: HashMap<Uuid, Vec<(Uuid, i32)>> = HashMap::new();
+    for r in &rows {
+        if let Some(stage) = crate::people::due_stage(r.get("days_left"), &stages, r.get("reminded")) {
+            due.entry(r.get("company_id")).or_default().push((r.get("id"), stage));
+        }
+    }
+    let mut sent = 0;
+    for (company, docs) in due {
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'files' IS DISTINCT FROM 'none')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let n = docs.len();
+        let body = format!(
+            "{n} file(s) expire soon or have expired. Open Fiscenvo → Files → Expiring to see which.\n\n{n} ملف (ملفات) تنتهي صلاحيتها قريبًا أو انتهت. افتح Fiscenvo ← الملفات ← قاربت على الانتهاء لمعرفتها.{}",
+            crate::mail::FOOTER
+        );
+        if to.is_empty() || !crate::mail::send_later(st, to, "Files expiring / ملفات تنتهي صلاحيتها".into(), body)
+        {
+            continue;
+        }
+        sent += 1;
+        for (id, stage) in docs {
+            sqlx::query("UPDATE files SET reminded = $2 WHERE id = $1").bind(id).bind(stage).execute(&st.db).await?;
+        }
+        crate::audit(&st.db, Some(company), None, "file.expiry_reminder", json!({ "files": n }), "").await;
+    }
+    Ok(sent)
+}
+
+/// Stores a signed PDF as the file's newest version. The signature evidence is sealed on that version.
+pub async fn add_signed_version(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    file: Uuid,
+    bytes: &[u8],
+    signature: Value,
+) -> AppResult<Uuid> {
+    ctx.require(Role::Accountant)?;
+    let tree = Tree::load(st, ctx, false).await?;
+    let _ = load(st, ctx, &tree, file, true).await?;
+    let version =
+        VersionData { filename: "signed.pdf".into(), uploaded_by: ctx.auth.name.clone(), signature: Some(signature) };
+    let mut tx = ctx.begin(&st.db).await?;
+    let vid = add_version_in(&mut tx, ctx, file, bytes, "application/pdf", &version).await?;
+    tx.commit().await?;
+    Ok(vid)
 }
 
 #[cfg(test)]

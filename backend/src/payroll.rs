@@ -35,7 +35,7 @@ pub(crate) mod payslip;
 pub(crate) mod pension;
 pub(crate) mod provisions;
 mod settlement;
-mod wps;
+pub(crate) mod wps;
 
 pub(crate) use settlement::certificate_fields;
 pub(crate) use wps::notices;

@@ -14,7 +14,7 @@ Each module documents its own endpoints and behaviour:
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
-| Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions }` and the adjustment `interest_specific`, and show `ct.interest`) |
+| Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions }` and the adjustment `interest_specific`, and show `ct.interest` and `ct.loss_continuity: {holds, register}`: what Art. 39 continuity was taken as, and whether the shareholder register decided it while `loss_continuity` is unanswered) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory: locations and bins, transfers, stock counts, reorder points, stock valuation, batches and serials, expiry, kits and assembly, landed costs, per-location costing | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/options`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`, `/stock/lots`, `/stock/lots/trace`, `/stock/fefo`, `/stock/lookup`, `/stock/expiry`, `/stock/assemblies`, `/stock/assemblies/:id/cancel`, `/stock/landed-costs`, `/stock/landed-costs/expenses`, `/stock/landed-costs/:id/cancel`, `/stock/receipts`) |
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
@@ -48,6 +48,7 @@ Each module documents its own endpoints and behaviour:
 | AI outreach campaigns (email, calls, replies) | [OUTREACH.md](OUTREACH.md) (endpoints below) |
 | Plugins: packages, consent, actions, widgets, providers, webhooks in (`/plugins`, `/api/plugin-hooks`; session only) | [PLUGINS.md](PLUGINS.md#api) |
 | Moving from Zoho Books, QuickBooks Online, Xero or Tally | [MIGRATION.md](MIGRATION.md) (endpoints below under "Import and export") |
+| Registers of shareholders and beneficial owners (also Corporate Tax loss continuity), review queue, AML for dealers and brokers, sanctions screening, UAE PASS settings | [COMPLIANCE.md](COMPLIANCE.md#api) (`/registers/{settings,shareholders,shareholders/:id,beneficial,export,related-parties}`, `/review`, `/review/:kind/:id`, `/aml/settings`, `/aml/cases`, `/aml/cases/:id`, `/aml/cases/:id/{goaml.xml,pack}`, `/screening/lists`, `/screening/hits`, `/screening/hits/:id`, `/uaepass/settings`, `/uaepass/complete`; token writes need the `full` scope) |
 | Custom fields and automation rules (custom fields on sales documents and orders, delivery notes, purchases, supplier profiles, employees in Payroll and People, files…; rule events of every module) | [CUSTOMIZATION.md](CUSTOMIZATION.md#api) (`GET/PUT /custom-fields`, `PUT /custom-fields/values/:object/:id`, `/automation-rules`, `/automation-rules/:id`, `POST /automation-rules/test`, `DELETE /notifications/:id`) |
 
 `POST /api/companies/:cid/automation/run` runs due work that needs the company key: recurring invoices,
@@ -974,6 +975,7 @@ notifications go through it, and `email_enabled` on sales cards and settings is 
 | DELETE | `/api/companies/:cid/invitations/:id` | – | `204` |
 | POST | `/api/invitations/preview` | `{token}` | `{company_name, email, role, invited_by, expires_at}` (no auth) |
 | POST | `/api/invitations/accept` | `{token}` | `{company_id}` (signed; the user's email must match) |
+| PUT | `/api/companies/:cid/members/:uid/role` | `{role, password}` | `{user_id, role}` (owner only, browser session; `403` for an admin, a token, or a self-promotion; `409 last_owner` when the only owner steps down). Keeps the member's area restrictions that still lower the new role (none for an owner). Does not rotate the key. Audited `member.role_changed` and emailed to the owners |
 | DELETE | `/api/companies/:cid/members/:uid` | – | `204` (revokes access **and rotates the company key**) |
 | POST | `/api/companies/:cid/members/:uid/regrant` | – | `204` |
 | POST | `/api/companies/:cid/members/:uid/require-password-change` | – | `204`: the member must change their password at the next sign-in (FTA checklist 2.14): their sessions end now, and until they change it their sessions get `403 password_change_required` except for `/api/me`, sign-out and the password change. The password and sessions are the account's, so this reaches all their companies; their API tokens, connectors, messenger links and plugin grants lose **this** company for good (as on revocation), and keep their other companies (docs/SECURITY-MODEL.md "Passwords"). Owner or admin, for members they manage (`403` otherwise, `400` for yourself); audited as `member.password_change_required` `{user_id, role}` |
@@ -1982,15 +1984,22 @@ Errors as above, with the fields named `target_url` and `event`; `403 insufficie
 | Method | Path | Body | Response |
 | ------ | ---- | ---- | -------- |
 | GET | `/api/practice` | – | `{companies: PracticeRow[], total, truncated}` (first 200 companies) |
+| POST | `/api/practice/jobs` | `{companies: uuid[], kinds: ("vat"\|"ct"\|"excise"\|"wps"\|"gpssa"\|"reconciliation"\|"close"\|"pack")[]}` | `{tasks: [{id, company_id, kind, due_date, source}]}`: one task per company and kind for the next unfiled period (accountant in each company). A second call returns the same tasks |
+| GET | `/api/practice/board` | – | `{companies: [{id, name, available, tasks?}]}`: the practice tasks, each company read with that membership's key (`available: false` without a key) |
+| POST | `/api/practice/template-copy` | `{from, to, parts: ("accounts"\|"fields"\|"rules"\|"folders"\|"packs")[]}` | `{copied}`: copies onto the target and re-seals with its key (admin of both; audited in both). Existing account codes and custom fields are skipped; copied rules arrive switched off |
+| POST | `/api/practice/requests` | `{companies: uuid[], title, message?, name?, email?}` | `{requests: [{company_id, id}]}`: the same document request in each company (admin of each), as `POST /files/requests` |
 
 ```ts
 type Due = { period_start: string; due_date: string; days_left: number; status: string; state: string } | null;
 type PracticeRow = { id: string; name: string; role: Role; available: boolean; // false: key not granted yet
   ai_enabled?: boolean; receivable?: string; overdue?: string; overdue_count?: number; draft_count?: number;
-  tax_configured?: boolean; vat?: Due; ct?: Due; // the next unfiled period of each
-  approvals?: number; // expenses waiting for a decision (owners and admins; 0 for others)
+  tax_configured?: boolean; vat?: Due; ct?: Due; excise?: Due; // the next unfiled period of each
+  wps?: { due_date: string }; // the 1st, Ministerial Resolution 340/2026
+  gpssa?: { due_date: string }; // the 15th, the pension fund's usual employer date, not a statute
+  notices?: unknown[]; approvals?: number; // expenses waiting for a decision (owners and admins; 0 for others)
   last_bank_import?: string | null };
 ```
 
 Only the signed-in person's own memberships, each read with their own keys. Browser sessions only
-(`403` for API tokens and messengers).
+(`403` for API tokens and messengers). Registers, review, AML, sanctions and UAE PASS are in
+[COMPLIANCE.md](COMPLIANCE.md).

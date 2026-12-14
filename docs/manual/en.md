@@ -242,6 +242,19 @@ role cannot be given by invitation.
 | Require a member to change their password at the next sign-in | Yes | Yes | | |
 | Invite and revoke admins | Yes | | | |
 | Rotate the company key, create a new recovery key | Yes | | | |
+| Change a member's role (the last owner cannot step down) | Yes | | | |
+
+Changing a role asks for the owner's password, does not rotate the company key, and tells the other
+owners. Revoking a member still rotates the key. After someone becomes an owner, issue a new recovery
+key from the Team page.
+
+An accountant with view access to projects can record their own time. They cannot record someone
+else's time, and they cannot create a project. A viewer can run a report preview and read a payment
+justification. Creating an invoice still needs the sales area in full.
+
+**Review queue** (Compliance → Review): a purchase recorded with an API token or by a member below
+accountant waits there for an accountant. Add internal notes (mention a member to give them a task), then
+**Mark reviewed**: the queue records who reviewed it and when.
 
 Notes:
 
@@ -845,6 +858,22 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
   also needs inventory, an employee People, a file its folder).
 
 ---
+
+### 4.12 AML and sanctions screening (optional)
+
+Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
+profile on under **Compliance → AML**. From then on a sale paid in cash (or by cheque) of AED 55,000 or
+more is refused until the customer has its identification under **Due diligence** on the customer, and
+cash payments from one customer that add up to AED 55,000 within 30 days open a case due in 14 days, as
+does a wire from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
+Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
+filed the report in goAML yourself: the app prepares a data pack and sends nothing.
+
+**Sanctions screening** (Settings → Compliance) checks customers and suppliers against a list your
+company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
+runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
+until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
+supplier in a payment batch.
 
 ## 5. Purchases
 
@@ -1460,7 +1489,10 @@ To prepare it:
 What the computation includes:
 
 - tax losses carried forward: used oldest first, at most 75% of taxable income, lost when the
-  ownership continuity test fails;
+  ownership continuity test fails. When you keep the **Registers** (below), the return reads the test from
+  them: the same persons, looked through any companies that hold shares, must have held at least 50% from
+  the start of the year the oldest loss was made to the end of this year. If more than 50% changed hands but
+  the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins;
 - 0% on the first AED 375,000 and 9% above;
 - for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying or excluded, the
   de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded revenue is
@@ -1478,6 +1510,17 @@ What the computation includes:
 
 The Corporate Tax return is due nine months after the financial year ends. Marking a Corporate Tax
 return as filed does not lock any period.
+
+### 7.1 Registers of shareholders and beneficial owners
+
+Owners and admins keep the register of partners or shareholders under **Compliance → Registers**
+(Cabinet Decision No. 109 of 2023). Enter each holder with their percentage; for a company that holds
+shares, add the people who own it. The app works out the **beneficial owners**: natural persons who hold
+25% or more through any chain, or who control the company by other means, or, when there is nobody, the
+senior manager. Each save is a change on a date: the earlier register stays as history, an export
+**as of** a date shows the register then (PDF or Excel, in English or Arabic), and a task reminds you to
+file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
+company wholly owned by government). Register rows cannot be deleted for five years.
 
 ---
 
@@ -1869,6 +1912,7 @@ period, and compare the figures with what was filed.
 | Real estate records required for VAT | 15 years after the end of the Tax Period they relate to | Cabinet Decision No. 52 of 2017, Article 71(2) (as amended by Cabinet Decision No. 100 of 2024) |
 | Capital asset records (VAT) | At least 10 years | Federal Decree-Law No. 8 of 2017, Article 60(2) |
 | Corporate Tax records | 7 years following the end of the Tax Period they relate to | Federal Decree-Law No. 47 of 2022, Article 56(1) |
+| Register of partners or shareholders and beneficial owners | Kept up to date while the company exists, and at least 5 years from its dissolution or liquidation (the app refuses to delete a register row within 1,825 days of entering it, or a longer period an admin sets) | Cabinet Decision No. 109 of 2023, Articles 11(8) and 15(1) |
 | Electronic invoices, electronic credit notes and associated data | The Tax Procedures Law period | Ministerial Decision No. 243 of 2025, Article 11 (as described in the MoF Electronic Invoicing Guidelines, section 5.4) |
 
 Longer periods apply in some cases (Cabinet Decision No. 74 of 2023, Article 3(2)):
@@ -1955,6 +1999,10 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
   not use it for real estate, personal status matters, cheques, or documents that need a notary or a
   government registration.
+- **Expiry date**: give a file an expiry date (an establishment card, a permit, a certificate). Owners and
+  admins are emailed 60, 30 and 7 days before (the email gives a count, never the file), the bell shows how
+  many expire within 60 days, **Files → Expiring** lists them, and automation rules can act on
+  "file expiring". Archiving or deleting the file stops the reminders.
 - **Request a document**: ask a member, a customer or supplier, or anyone with an email address, to upload a
   document by a deadline. They get an upload link and a reminder two days before; the files arrive in the
   folder you chose. Requests addressed to you appear in the notification bell.

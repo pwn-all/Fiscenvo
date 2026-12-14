@@ -1,10 +1,10 @@
 // Access per area (docs/SECURITY-MODEL.md "Access per area"; backend/src/access.rs). The server enforces it;
 // the app uses the same areas to hide what a member cannot reach and the edit actions of view-only areas.
-export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'files' | 'bank' | 'accounting' | 'tax' | 'people' | 'payroll' | 'attendance' | 'reports' | 'settings' | 'team';
+export type Area = 'sales' | 'purchases' | 'inventory' | 'pos' | 'crm' | 'projects' | 'files' | 'bank' | 'accounting' | 'tax' | 'aml' | 'people' | 'payroll' | 'attendance' | 'reports' | 'settings' | 'team';
 // `totals` exists for payroll only: an accountant's or a viewer's grant of payroll totals in their books.
 export type Level = 'none' | 'totals' | 'view' | 'full';
 
-export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'files', 'bank', 'accounting', 'tax', 'people', 'payroll', 'attendance', 'reports', 'settings', 'team'];
+export const AREAS: Area[] = ['sales', 'purchases', 'inventory', 'pos', 'crm', 'projects', 'files', 'bank', 'accounting', 'tax', 'aml', 'people', 'payroll', 'attendance', 'reports', 'settings', 'team'];
 export const LEVELS: Level[] = ['none', 'view', 'full'];
 
 // The first path segment after /c/{cid}/ → its area. Settings is not here: its page keeps a member's own
@@ -36,6 +36,7 @@ const PAGES: Record<string, Area> = {
 	bank: 'bank',
 	justify: 'bank',
 	tax: 'tax',
+	aml: 'aml',
 	accounting: 'accounting',
 	people: 'people',
 	recruitment: 'people',

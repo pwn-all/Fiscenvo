@@ -442,7 +442,12 @@ pub async fn insert_project(st: &AppState, ctx: &CompanyCtx, mut data: ProjectDa
 
 /// What a request may log: own time for every member, anyone's time from Accountant up.
 fn check_owner(ctx: &CompanyCtx, user: Option<Uuid>) -> AppResult<()> {
-    if user == Some(ctx.auth.user_id) { Ok(()) } else { ctx.require(Role::Accountant) }
+    if user == Some(ctx.auth.user_id) {
+        Ok(())
+    } else {
+        ctx.require(Role::Accountant)?;
+        ctx.need(crate::access::Area::Projects, true)
+    }
 }
 
 /// SQL: entry `t` is on no live invoice (a trashed invoice releases it).

@@ -4,7 +4,7 @@ import { t, type Key } from './i18n/index.svelte.ts';
 import { seesAll } from './access.ts';
 import { isAdmin, isEmployee, level } from './state.svelte.ts';
 
-export type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'customize' | 'integrations' | 'services' | 'plugins' | 'data' | 'security' | 'preferences';
+export type Tab = 'company' | 'einvoicing' | 'email' | 'payments' | 'tax' | 'ai' | 'packs' | 'customize' | 'integrations' | 'services' | 'plugins' | 'compliance' | 'data' | 'security' | 'preferences';
 
 export function settingsTabs(): { id: Tab; label: string; en: string }[] {
 	// Company settings need the settings area (docs/SECURITY-MODEL.md "Access per area"); the tax tab, the tax area.
@@ -24,6 +24,7 @@ export function settingsTabs(): { id: Tab; label: string; en: string }[] {
 		['customize', 'cz.tab', manage],
 		['integrations', 'intg.tab', true],
 		['services', 'svc.tab', manage],
+		['compliance', 'set.tab_compliance', manage],
 		['plugins', 'plg.tab', manage],
 		['data', 'set.tab_data', true],
 		['security', 'set.tab_security', true],

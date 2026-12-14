@@ -44,6 +44,7 @@ export type FileItem = {
 	versions: number;
 	version_id: string;
 	keep_until: string | null;
+	expires_on: string | null;
 	can_write: boolean;
 	created_at: string;
 	updated_at: string;

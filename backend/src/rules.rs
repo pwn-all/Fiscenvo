@@ -54,11 +54,11 @@ pub const EVENTS: &[(&str, &[&str])] = &[
     ("leave", &["requested", "approved"]),
     ("timesheet", &["approved"]),
     ("applicant", &["stage_changed"]),
-    ("file", &["created", "updated", "field_changed", "request_fulfilled", "daily", "weekly"]),
+    ("file", &["created", "updated", "field_changed", "request_fulfilled", "expiring", "daily", "weekly"]),
 ];
 /// Events found by date in `automate` rather than queued by a change.
 const SCHEDULED: &[&str] =
-    &["daily", "weekly", "overdue", "below_reorder", "invoice_due", "batch_expiring", "document_expiring"];
+    &["daily", "weekly", "overdue", "below_reorder", "invoice_due", "batch_expiring", "document_expiring", "expiring"];
 /// Scheduled events that run once per record (within the 90 days the run log is kept); the other conditions
 /// (below reorder, a batch or an employee document expiring) at most weekly per record.
 const ONCE: &[&str] = &["overdue", "invoice_due"];
@@ -760,6 +760,7 @@ async fn due_now(st: &AppState, ctx: &CompanyCtx, event: &str) -> AppResult<BTre
         "below_reorder" => crate::inventory::reorder_list(st, ctx).await?.iter().map(|s| s.item_id).collect(),
         "batch_expiring" => crate::lots::expiring_items(st, ctx).await?.into_iter().collect(),
         "document_expiring" => crate::people::expiring_employees(st, ctx).await?,
+        "expiring" => crate::files::expiring_files(st, ctx).await?,
         _ => BTreeSet::new(),
     })
 }

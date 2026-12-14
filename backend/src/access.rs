@@ -41,6 +41,8 @@ pub enum Area {
     Bank,
     Accounting,
     Tax,
+    /// AML cases for a DPMS or a real-estate broker (docs/COMPLIANCE.md "AML"). Off until the company opts in.
+    Aml,
     /// HR: employee profiles, documents, recruitment (docs/PEOPLE.md); the pay is `Payroll`.
     People,
     Payroll,
@@ -53,7 +55,7 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Area; 16] = [
+    pub const ALL: [Area; 17] = [
         Area::Sales,
         Area::Purchases,
         Area::Inventory,
@@ -64,6 +66,7 @@ impl Area {
         Area::Bank,
         Area::Accounting,
         Area::Tax,
+        Area::Aml,
         Area::People,
         Area::Payroll,
         Area::Attendance,
@@ -141,12 +144,15 @@ pub fn restricted() -> AppError {
 pub enum Scope {
     Shell,
     In(Area, &'static [Area]),
+    /// A member's own records of this area: a view is enough to write them (their own time).
+    Own(Area),
 }
 
 impl Scope {
     pub fn allows(self, limits: &Limits, write: bool) -> bool {
         match self {
             Scope::Shell => true,
+            Scope::Own(area) => level(limits, area) >= Level::View,
             Scope::In(area, also) => {
                 level(limits, area) >= if write { Level::Full } else { Level::View }
                     && also.iter().all(|a| level(limits, *a) >= Level::View)
@@ -160,6 +166,7 @@ impl Scope {
     pub fn allows_member(self, role: Role, limits: &Limits, write: bool) -> bool {
         let reached = match self {
             Scope::Shell => true,
+            Scope::Own(area) => role_level(role, area) >= Level::View,
             Scope::In(area, also) => std::iter::once(&area).chain(also).all(|a| role_level(role, *a) >= Level::View),
         };
         reached && self.allows(limits, write)
@@ -170,13 +177,17 @@ impl Scope {
 /// refused to a restricted member (a test checks that every company route in the source is listed).
 pub fn route_allowed(limits: &Limits, method: &Method, path: &str) -> bool {
     let tail = path.strip_prefix("/api/companies/").and_then(|r| r.split_once('/')).map_or("", |(_, t)| t);
-    let write = !matches!(*method, Method::GET | Method::HEAD);
+    let write = !matches!(*method, Method::GET | Method::HEAD) && !read_post(tail);
     limits.is_empty() || route_scope(write, tail).is_some_and(|s| s.allows(limits, write))
 }
 
+/// POSTs that only read: a view of the route's areas is enough. The prefix `custom-reports` is not one of
+/// them (saving a report is a write), nor the justification's AI draft (it calls the AI provider).
+fn read_post(tail: &str) -> bool {
+    matches!(tail, "custom-reports/preview" | "justification" | "justification/pdf" | "justification/zip")
+}
+
 /// The scope of a company route; `tail` is the path after `/api/companies/{cid}/`.
-// shortcut: reads that are POSTs (report previews, payment justification) need full like any write; list
-// them here if view-only members need them.
 pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
     use Area::*;
     let seg: Vec<&str> = tail.split('/').collect();
@@ -255,7 +266,9 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         ["stock", ..] => one(Inventory),
         ["pos", ..] => one(Pos),
         ["crm" | "contracts" | "outreach" | "calls" | "do-not-call", ..] => one(Crm),
-        ["time-entries" | "timer" | "timesheet", ..] => one(Projects),
+        // Own time: a view of projects is enough to write it. Another member's time still needs accountant
+        // (`projects::check_owner`). Creating a project stays a full write of projects.
+        ["time-entries" | "timer" | "timesheet", ..] => Some(Scope::Own(Projects)),
         ["bank" | "bank-feeds", ..] => one(Bank),
         ["justification", ..] => Some(Scope::In(Bank, &[Sales, Crm])),
         ["ledger" | "budgets", ..] => one(Accounting),
@@ -272,6 +285,13 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Certificates print the wage, Emiratisation counts nationals by theirs: payroll's, about people of People.
         ["people", _, "certificates", ..] | ["people", "emiratisation"] => Some(Scope::In(Payroll, &[People])),
         ["people" | "recruitment", ..] => one(People),
+        // Beneficial-owner and shareholder registers (Cabinet Decision 109/2023). The handler also requires admin.
+        ["registers", ..] => one(Settings),
+        // The queue lists every area the member reaches; one item needs that record's area.
+        ["review"] => Some(Scope::Shell),
+        ["review", kind, ..] => Some(kind_area(kind).map_or(Scope::In(Settings, &Area::ALL), |a| Scope::In(a, &[]))),
+        ["aml", ..] => one(Aml),
+        ["screening" | "uaepass", ..] => one(Settings),
         _ => None,
     }
 }
@@ -284,10 +304,11 @@ pub fn kind_area(kind: &str) -> Option<Area> {
         "purchasing_settings" | "payment_batch_settings" => Area::Purchases,
         "deal" | "note" | "task" | "contract" => Area::Crm,
         "file" | "folder" => Area::Files,
-        "bank_transactions" | "bank_rules" => Area::Bank,
+        "journal" | "journals" => Area::Accounting,
+        "bank_transactions" | "bank_transaction" | "bank_rules" => Area::Bank,
         "fixed_assets" | "ledger_settings" => Area::Accounting,
         "ct_profiles" | "tax_settings" | "supplier_check_settings" => Area::Tax,
-        "employees" => Area::Payroll,
+        "employees" | "payroll_run" => Area::Payroll,
         "companies" => Area::Settings,
         _ => return None,
     })
@@ -307,6 +328,8 @@ pub fn tool_scope(name: &str) -> Option<Scope> {
         "get_dashboard" => Some(Scope::In(Reports, &[Sales, Purchases])),
         "list_customer_timeline" => Some(Scope::In(Crm, &[Sales])),
         "prepare_payment_justification" => Some(Scope::In(Bank, &[Sales, Crm])),
+        // Own time, same as the routes: a view of projects is enough.
+        "log_time" | "start_timer" | "stop_timer" => Some(Scope::Own(Projects)),
         "invoice_project" => Some(Scope::In(Sales, &[Projects, Purchases])),
         "list_projects" | "get_project" | "create_project" => Some(Scope::In(Projects, &[Sales, Purchases])),
         "list_expenses" | "create_expense" | "update_expense" | "delete_expense" => one(Purchases),
@@ -356,6 +379,21 @@ pub fn tool_allowed(ctx: &CompanyCtx, tool: &Tool) -> bool {
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/companies/{cid}/members/{uid}/access", get(read).put(update))
+}
+
+/// A member's restrictions after a role change: those still below the new role stay (as `update` stores them), the
+/// payroll totals grant only below admin. An owner, a cashier or an employee keeps none.
+pub fn revalidate(role: Role, old: Limits) -> Limits {
+    if !(Role::Viewer..=Role::Admin).contains(&role) {
+        return Limits::new();
+    }
+    old.into_iter()
+        .filter(|(a, l)| match (a, l) {
+            (Area::Payroll, Level::Totals) => role < Role::Admin,
+            (_, Level::Totals) => false,
+            _ => *l < role_level(role, *a),
+        })
+        .collect()
 }
 
 /// Owners restrict admins and everyone below; admins restrict accountants and viewers. Nobody restricts an
@@ -461,6 +499,19 @@ mod tests {
     }
 
     #[test]
+    fn a_role_change_keeps_the_restrictions_that_still_lower_the_role() {
+        let old = limits_of(&[(Area::Payroll, Level::Totals), (Area::Bank, Level::View), (Area::Sales, Level::None)]);
+        // An accountant made admin: still no sales and only a view of the bank; admins see payroll anyway.
+        let admin = revalidate(Role::Admin, old.clone());
+        assert_eq!(admin, limits_of(&[(Area::Bank, Level::View), (Area::Sales, Level::None)]));
+        // Made a viewer: the bank view is the role's own level, so it is no longer a restriction.
+        let viewer = revalidate(Role::Viewer, old.clone());
+        assert_eq!(viewer, limits_of(&[(Area::Payroll, Level::Totals), (Area::Sales, Level::None)]));
+        assert!(revalidate(Role::Owner, old.clone()).is_empty(), "an owner has everything");
+        assert!(revalidate(Role::Cashier, old).is_empty());
+    }
+
+    #[test]
     fn reads_need_view_writes_need_full_and_shown_areas_a_view() {
         let l = limits_of(&[(Area::Bank, Level::View), (Area::Payroll, Level::None)]);
         let path = |t: &str| format!("/api/companies/0190a1b2-0000-7000-8000-000000000001/{t}");
@@ -472,7 +523,10 @@ mod tests {
         assert!(route_allowed(&l, &Method::GET, &path("")), "the app shell stays open");
         // A whole-company export shows payroll too; the justification shows the bank (view is enough there).
         assert!(!route_allowed(&l, &Method::POST, &path("export")));
-        assert!(!route_allowed(&l, &Method::POST, &path("justification")), "bank is view only");
+        assert!(route_allowed(&l, &Method::POST, &path("justification")), "a view of the bank is enough to read it");
+        let view_projects = limits_of(&[(Area::Projects, Level::View)]);
+        assert!(route_allowed(&view_projects, &Method::POST, &path("time-entries")), "own time needs a view");
+        assert!(!route_allowed(&view_projects, &Method::POST, &path("projects")), "creating a project is a write");
         assert!(route_allowed(&l, &Method::GET, &path("dashboard")));
         assert!(!route_allowed(&l, &Method::GET, &path("no-such-route")), "unknown routes are closed");
         assert!(route_allowed(&Limits::new(), &Method::GET, &path("no-such-route")), "…unless unrestricted");

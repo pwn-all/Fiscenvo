@@ -291,6 +291,11 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::rules::ROTATED,
     crate::einvoices::ROTATED,
     crate::mandate::ROTATED,
+    crate::registers::ROTATED,
+    crate::review::ROTATED,
+    crate::aml::ROTATED,
+    crate::sanctions::ROTATED,
+    crate::uaepass::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -420,6 +425,11 @@ pub fn private_routes() -> Router<AppState> {
         .merge(smtp::routes())
         .merge(crate::webhooks::routes())
         .merge(crate::practice::routes())
+        .merge(crate::registers::routes())
+        .merge(crate::review::routes())
+        .merge(crate::aml::routes())
+        .merge(crate::sanctions::routes())
+        .merge(crate::uaepass::routes())
         .merge(migrate::routes())
         .merge(crm::routes())
         .merge(crate::crm_import::routes())

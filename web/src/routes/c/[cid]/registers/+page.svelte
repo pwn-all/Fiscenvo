@@ -1,0 +1,225 @@
+<script lang="ts">
+	// Shareholders and beneficial owners (Cabinet Decision 109/2023). Owners and admins edit; the row is sealed.
+	import { page } from '$app/state';
+	import { get, put } from '#lib/api.ts';
+	import { downloadBlob, getBlob } from '#lib/api.ts';
+	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
+	import { date } from '#lib/format.ts';
+	import { errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import Field from '#lib/components/Field.svelte';
+
+	type Person = { name: string; kind: string; percent: string; control?: boolean; senior?: boolean; owners?: Person[] };
+	type Held = { id: string; effective_on: string; ended_on: string | null; person: Person };
+	type Owner = { name: string; percent: string; basis: string };
+	type Saved = { effective_on: string; due_on: string; beneficial: Owner[]; warn: boolean; filing: boolean };
+
+	const cid = $derived(page.params.cid!);
+	const base = $derived(`/api/companies/${cid}/registers`);
+	const blank = (): Person => ({ name: '', kind: 'natural', percent: '', control: false, senior: false, owners: [] });
+	let people = $state<Held[] | null>(null);
+	let owners = $state<Owner[] | null>(null);
+	let warn = $state(false);
+	let rows = $state<Person[]>([blank()]);
+	let effective = $state(new Date().toISOString().slice(0, 10));
+	let asOf = $state('');
+	let jurisdiction = $state('mainland');
+	let saved = $state<Saved | null>(null);
+	let error = $state('');
+	let busy = $state(false);
+
+	const kinds = ['mainland', 'difc', 'adgm', 'financial_free_zone', 'government'];
+
+	async function load() {
+		try {
+			const q = asOf ? `?as_of=${asOf}` : '';
+			const [list, cfg, bos] = await Promise.all([
+				get<{ people: Held[] }>(`${base}/shareholders${q}`),
+				get<{ jurisdiction: string }>(`${base}/settings`),
+				get<{ beneficial: Owner[]; warn: boolean }>(`${base}/beneficial${q}`)
+			]);
+			people = list.people;
+			owners = bos.beneficial;
+			warn = bos.warn;
+			jurisdiction = cfg.jurisdiction || 'mainland';
+			// A change starts from the register in force: edit what moved rather than typing everyone again.
+			if (!asOf && list.people.length) rows = list.people.map((p) => ({ ...blank(), ...p.person, percent: String(p.person.percent), owners: (p.person.owners ?? []).map((o) => ({ ...blank(), ...o, percent: String(o.percent) })) }));
+			error = '';
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+
+	$effect(() => {
+		cid;
+		load();
+	});
+
+	async function saveSettings() {
+		busy = true;
+		try {
+			await put(`${base}/settings`, { jurisdiction });
+			toast(t('reg.save_settings'));
+			await load();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	const clean = (p: Person): Person => ({
+		name: p.name.trim(),
+		kind: p.kind,
+		percent: p.percent,
+		control: !!p.control,
+		senior: !!p.senior,
+		owners: p.kind === 'legal' ? (p.owners ?? []).filter((o) => o.name.trim()).map(clean) : []
+	});
+
+	async function save(e: SubmitEvent) {
+		e.preventDefault();
+		busy = true;
+		try {
+			const next = await put<Saved>(`${base}/shareholders`, { effective_on: effective, people: rows.filter((r) => r.name.trim()).map(clean) });
+			saved = next;
+			owners = next.beneficial;
+			warn = next.warn;
+			toast(t('reg.save'));
+			await load();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function exp(format: 'pdf' | 'xlsx') {
+		const q = new URLSearchParams({ format, lang: i18n.locale === 'ar' ? 'ar' : 'en' });
+		if (asOf) q.set('as_of', asOf);
+		try {
+			downloadBlob(await getBlob(`${base}/export?${q}`), `register-${asOf || 'current'}.${format}`);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+</script>
+
+<svelte:head><title>{t('reg.title')} · {t('app.name')}</title></svelte:head>
+
+<div class="page">
+	<div class="page-head">
+		<div class="stack tight">
+			<h1>{t('reg.title')}</h1>
+			<p class="muted small">{t('reg.sub')}</p>
+		</div>
+		<div class="row wrap">
+			<button class="btn" type="button" onclick={() => exp('pdf')}>{t('reg.export')} PDF</button>
+			<button class="btn" type="button" onclick={() => exp('xlsx')}>{t('reg.export')} XLSX</button>
+		</div>
+	</div>
+
+	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+
+	<section class="card stack">
+		<div class="grid c2">
+			<Field id="reg-asof" label={t('reg.as_of')} type="date" bind:value={asOf} />
+			<Field id="reg-jur" label={t('reg.jurisdiction')} bind:value={jurisdiction} options={kinds.map((k) => ({ value: k, label: tc('reg.jurisdiction', k) }))} />
+		</div>
+		<div class="row end">
+			<button class="btn" type="button" onclick={load}>{t('reg.as_of')}</button>
+			<button class="btn" type="button" disabled={busy} onclick={saveSettings}>{t('reg.save_settings')}</button>
+		</div>
+	</section>
+
+	{#if saved}
+		<div class="alert {saved.filing ? 'warn' : 'ok'}" role="status">
+			{#if saved.filing}{t('reg.filing_due', { date: date(saved.due_on) })}{:else}{t('reg.exempt')}{/if}
+		</div>
+	{/if}
+	{#if warn}<div class="alert warn" role="status">{t('reg.warn')}</div>{/if}
+
+	<section class="card stack">
+		<h2>{t('reg.owners')}</h2>
+		{#if !owners}
+			<div class="skeleton" style="height: 48px"></div>
+		{:else if !owners.length}
+			<p class="muted">{t('reg.owners_empty')}</p>
+		{:else}
+			<ul class="list">
+				{#each owners as b (b.name + b.basis)}
+					<li class="row between wrap"><span>{b.name}</span><span><bdi dir="ltr">{b.percent}%</bdi> · {tc('reg.basis', b.basis)}</span></li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+
+	<section class="card stack">
+		<h2>{t('reg.title')}</h2>
+		{#if !people}
+			<div class="skeleton" style="height: 80px"></div>
+		{:else if !people.length}
+			<p class="muted">{t('reg.empty')}</p>
+		{:else}
+			<ul class="list">
+				{#each people as p (p.id)}
+					<li class="row between wrap">
+						<span>{p.person.name} <span class="badge">{tc('reg.kind', p.person.kind)}</span></span>
+						<span><bdi dir="ltr">{p.person.percent}%</bdi> · <bdi>{date(p.effective_on)}</bdi></span>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</section>
+
+	<form class="card stack" onsubmit={save}>
+		<Field id="reg-effective" label={t('reg.effective')} type="date" bind:value={effective} />
+		{#each rows as row, i (i)}
+			<fieldset class="stack tight person">
+				<div class="grid c3">
+					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} />
+					<Field id="reg-kind-{i}" label={t('reg.kind')} bind:value={row.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
+					<Field id="reg-pct-{i}" label={t('reg.percent')} bind:value={row.percent} dir="ltr" inputmode="decimal" />
+				</div>
+				{#if row.kind === 'natural'}
+					<div class="row wrap">
+						<label class="check"><input type="checkbox" bind:checked={row.control} />{t('reg.control')}</label>
+						<label class="check"><input type="checkbox" bind:checked={row.senior} />{t('reg.senior')}</label>
+					</div>
+				{:else}
+					<div class="stack tight owners">
+						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
+						{#each row.owners ?? [] as o, j (j)}
+							<div class="grid c3">
+								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} />
+								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
+								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
+							</div>
+						{/each}
+						<div><button class="btn sm" type="button" onclick={() => (row.owners = [...(row.owners ?? []), blank()])}>{t('reg.add_owner')}</button></div>
+					</div>
+				{/if}
+				{#if rows.length > 1}
+					<div class="row end"><button class="btn sm" type="button" onclick={() => (rows = rows.filter((_, k) => k !== i))}>{t('reg.remove')}</button></div>
+				{/if}
+			</fieldset>
+		{/each}
+		<div class="row between wrap">
+			<button class="btn" type="button" onclick={() => (rows = [...rows, blank()])}>{t('reg.add')}</button>
+			<button class="btn primary" type="submit" disabled={busy}>{t('reg.save')}</button>
+		</div>
+	</form>
+</div>
+
+<style>
+	.person {
+		border: 0;
+		padding: 0;
+		margin: 0;
+		padding-block-end: 12px;
+		border-block-end: 1px solid var(--border);
+	}
+	.owners {
+		padding-inline-start: 16px;
+		border-inline-start: 2px solid var(--border-strong);
+	}
+</style>

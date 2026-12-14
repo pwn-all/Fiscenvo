@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, get, post } from '#lib/api.ts';
+	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, isAdmin, isOwner, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -28,6 +28,9 @@
 	let linkOpen = $state(false);
 	let recoveryKey = $state<string | null>(null);
 	let kitOpen = $state(false);
+	let roleFor = $state<string | null>(null);
+	let roleNext = $state<Role>('accountant');
+	let rolePassword = $state('');
 
 	async function load() {
 		try {
@@ -147,6 +150,26 @@
 		}
 	}
 
+	async function changeRole(e: SubmitEvent, m: Member) {
+		e.preventDefault();
+		busy = true;
+		try {
+			await put(`/api/companies/${cid}/members/${m.user_id}/role`, { role: roleNext, password: rolePassword });
+			const promoted = roleNext === 'owner' && m.role !== 'owner';
+			rolePassword = '';
+			roleFor = null;
+			toast(t('cmp.role_save'));
+			await load();
+			await refreshCompany();
+			// The new owner makes the new recovery key, so the one who handed over never holds it.
+			if (promoted) toast(t('cmp.role_recovery'));
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function newRecoveryKey() {
 		const password = await ask({ title: t('team.recovery'), body: t('team.recovery_body'), confirm: t('common.continue'), password: true });
 		if (typeof password !== 'string') return;
@@ -206,7 +229,17 @@
 								{#if canRevoke(m)}
 									<button class="btn sm danger" onclick={() => revoke(m)} disabled={busy}>{t('team.revoke')}</button>
 								{/if}
+								{#if isOwner()}
+									<button class="btn sm" type="button" onclick={() => { roleFor = m.user_id; roleNext = m.role; }}>{t('cmp.role')}</button>
+								{/if}
 							</div>
+							{#if isOwner() && roleFor === m.user_id}
+								<form class="row wrap" style="flex: 1 1 100%" onsubmit={(e) => changeRole(e, m)}>
+									<Field id="role-{m.user_id}" label={t('cmp.role')} bind:value={roleNext} options={(['owner', 'admin', 'accountant', 'viewer', 'cashier', 'employee'] as Role[]).map((r) => ({ value: r, label: tc('role', r) }))} />
+									<Field id="role-pw-{m.user_id}" label={t('cmp.role_password')} type="password" bind:value={rolePassword} autocomplete="current-password" />
+									<button class="btn sm primary" type="submit" disabled={busy}>{t('cmp.role_save')}</button>
+								</form>
+							{/if}
 						</li>
 					{/each}
 				</ul>

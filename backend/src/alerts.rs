@@ -99,6 +99,7 @@ pub const ALERTS: &[Alert] = &[
         "A member's access was revoked and the company key rotated.",
         "تم إلغاء وصول عضو وتدوير مفتاح الشركة.",
     ),
+    alert("member.role_changed", To::Admins, "A member's role was changed.", "تم تغيير دور أحد الأعضاء."),
     alert("company.key_rotated", To::Admins, "The company encryption key was rotated.", "تم تدوير مفتاح تشفير الشركة."),
     alert("bankfeed.connected", To::Admins, "A bank feed was connected to the company.", "تم ربط حساب بنكي بالشركة."),
     alert("bankfeed.disconnected", To::Admins, "A bank feed was disconnected.", "تم فصل ربط الحساب البنكي."),

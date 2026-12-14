@@ -34,6 +34,7 @@
 	let logo = $state<string | null>(null);
 	// Expenses this member can approve, plus their own rejected ones (shown on the Approvals entry).
 	let approvalCount = $state(0);
+	let reviewCount = $state(0);
 	// Expense claims this member can decide, plus their own rejected ones.
 	let claimCount = $state(0);
 	let sheet: HTMLDialogElement;
@@ -94,6 +95,11 @@
 		if (app.company?.role !== 'cashier')
 			get<{ to_decide: number; rejected: number }>(`/api/companies/${id}/claims/count`).then(
 				(c) => void (id === cid && (claimCount = c.to_decide + c.rejected)),
+				() => {}
+			);
+		if (app.company && app.company.role !== 'cashier' && app.company.role !== 'employee')
+			get<unknown[]>(`/api/companies/${id}/review`).then(
+				(rows) => void (id === cid && (reviewCount = rows.length)),
 				() => {}
 			);
 		if (!app.company || readOnly(app.company.role)) return void (approvalCount = 0);
@@ -158,6 +164,14 @@
 		link('/bank', 'nav.bank', 'bank'),
 		link('/tax', 'nav.tax', 'chart'),
 		link('/accounting', 'nav.accounting', 'book'),
+		{
+			// One pill for the registers, the review queue and AML: most companies use one of them at most.
+			key: 'compliance',
+			label: t('set.tab_compliance'),
+			en: en['set.tab_compliance'],
+			icon: 'shield',
+			items: [...(isAdmin() ? [link('/registers', 'reg.nav', 'book')] : []), { ...link('/review', 'rev.nav', 'clipboard'), badge: reviewCount }, link('/aml', 'aml.nav', 'shield')]
+		},
 		{
 			key: 'people',
 			label: t('nav.people'),

@@ -18,8 +18,20 @@ use crate::error::AppResult;
 use crate::validate::{Errors, Input};
 
 /// In the order the wizard shows them; `web/src/lib/setup.ts` keeps the same list.
-pub const STEPS: &[&str] =
-    &["email", "einvoicing", "ai", "payments", "phone", "messengers", "bank", "fx", "migrate", "crm", "team"];
+pub const STEPS: &[&str] = &[
+    "email",
+    "einvoicing",
+    "ai",
+    "payments",
+    "phone",
+    "messengers",
+    "bank",
+    "fx",
+    "migrate",
+    "crm",
+    "uaepass",
+    "team",
+];
 const MARKS: &[&str] = &["done", "skipped"];
 
 /// `companies.setup`: what owners and admins marked, by step, and the dashboard reminder dismissed.
@@ -66,6 +78,7 @@ async fn configured(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<&'static s
         ("fx", r.get("fx")),
         ("migrate", r.get("migrate")),
         ("crm", r.get("crm")),
+        ("uaepass", crate::uaepass::configured(st, ctx.id).await?),
         ("team", r.get("team")),
     ];
     Ok(on.into_iter().filter(|(_, yes)| *yes).map(|(step, _)| step).collect())

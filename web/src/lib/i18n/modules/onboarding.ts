@@ -33,6 +33,8 @@ export const en = {
 	'onb.migrate.hint': 'Bring your books from Zoho Books, QuickBooks, Xero or Tally.',
 	'onb.crm.title': 'Import customers',
 	'onb.crm.hint': 'Bring your contacts and deals from a file or another CRM.',
+	'onb.uaepass.title': 'UAE PASS',
+	'onb.uaepass.hint': 'Your UAE PASS service-provider credentials, for advanced (SOP2) and qualified (SOP3) signatures. They come with a Service Provider Agreement with UAE PASS.',
 	'onb.team.title': 'Team',
 	'onb.team.hint': 'Invite your accountant and colleagues.',
 
@@ -84,6 +86,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'onb.migrate.hint': 'استورد دفاترك المحاسبية من Zoho Books أو QuickBooks أو Xero أو Tally.',
 	'onb.crm.title': 'استيراد العملاء',
 	'onb.crm.hint': 'انقل جهات الاتصال والصفقات الخاصة بك من ملف أو نظام CRM آخر.',
+	'onb.uaepass.title': 'UAE PASS',
+	'onb.uaepass.hint': 'بيانات اعتماد مزوّد الخدمة الخاصة بك في UAE PASS، للتوقيعات المتقدمة (SOP2) والمؤهلة (SOP3). تُمنح مع اتفاقية مزوّد الخدمة مع UAE PASS.',
 	'onb.team.title': 'الفريق',
 	'onb.team.hint': 'ادعُ محاسبك وزملاءك.',
 

@@ -47,6 +47,7 @@
 	let folderId = $state('');
 	let tags = $state('');
 	let docDate = $state('');
+	let expires = $state('');
 	let description = $state('');
 	let links = $state<RecordLink[]>([]);
 	let custom = $state<Values>({});
@@ -80,6 +81,7 @@
 		folderId = f.folder_id ?? '';
 		tags = f.tags.join(', ');
 		docDate = f.date ?? '';
+		expires = f.expires_on ?? '';
 		description = f.description ?? '';
 		links = f.links;
 		custom = { ...(f.custom_fields ?? {}) };
@@ -96,6 +98,8 @@
 			folder_id: folderId || null,
 			tags: parseTags(tags),
 			date: docDate || null,
+			// Empty clears the expiry; the server keeps it when the field is left out.
+			expires_on: expires,
 			description: description || null,
 			archived: patch.archived ?? file.archived,
 			links: (patch.links ?? links).map((l) => ({ kind: l.kind, id: l.id })),
@@ -326,6 +330,7 @@
 					<Field id="file-folder" label={t('fl.folder')} bind:value={folderId} options={places} disabled={!f.can_write} error={errors.folder_id} />
 					<Field id="file-date" label={t('fl.date')} type="date" bind:value={docDate} readonly={!f.can_write} hint={t('fl.date_hint')} error={errors.date} />
 				</div>
+				<Field id="file-expires" label={t('fl.expires_on')} type="date" bind:value={expires} readonly={!f.can_write} error={errors.expires_on} />
 				<Field id="file-tags" label={t('fl.tags')} bind:value={tags} readonly={!f.can_write} hint={t('fl.tags_hint')} error={errors.tags} />
 				<Field id="file-description" label={t('fl.description')} type="textarea" bind:value={description} readonly={!f.can_write} maxlength={2000} error={errors.description} />
 				{#if f.can_write}<CustomFields {cid} record="file" bind:values={custom} {errors} idp="file-cf" />{:else}<CustomValues {cid} object="file" id={f.id} values={f.custom_fields} />{/if}

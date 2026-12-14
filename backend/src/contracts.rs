@@ -592,7 +592,7 @@ fn money(amount: Decimal, currency: &str) -> String {
 }
 
 pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResult<Facts> {
-    ctx.require(Role::Accountant)?;
+    ctx.require(Role::Viewer)?;
     // The payment: a bank line, or an invoice payment.
     let (mut pay, links): (Value, Vec<(Uuid, Option<Uuid>)>) = match (req.bank_tx_id, req.invoice_id) {
         (Some(tx), _) => {
@@ -831,6 +831,7 @@ Write the same letter in English (letter_en) and in Modern Standard Arabic (lett
 
 /// An AI draft of the letter (when AI is on). It is returned for the user to edit; nothing is sent.
 async fn draft(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<JustifyIn>) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?; // reading the facts is a viewer's; an AI call spends the company's AI budget
     let f = facts(&st, &ctx, &req).await?;
     let settings = ai::load(&st, &ctx).await?;
     let mut given = f.json.clone();

@@ -1,0 +1,617 @@
+//! Opt-in AML thresholds for designated non-financial businesses (DPMS and real-estate brokers).
+//!
+//! A cash, cheque or (for an entity) wire movement of AED 55,000 or more, and linked movements from the
+//! same customer inside the window (30 days unless the company sets another), open one case. A card
+//! payment never does. Circular 08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3 and
+//! Decree-Law 10/2025. The profile is the gate, and only movements on or after `enabled_on` count, so
+//! history already in the books does not become a case. The server does not submit to goAML.
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::{Json, Router, routing::get};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use time::{Date, Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
+use crate::customers::{self, CustomerData};
+use crate::error::{AppError, AppResult};
+use crate::validate::{self as v, Errors, Input};
+use crate::{AppState, rfc3339};
+
+/// AED 55,000 exactly. 54,999 is under it.
+pub fn threshold() -> Decimal {
+    Decimal::from(55_000)
+}
+
+const RETENTION_DAYS: i64 = 1825;
+const DUE_DAYS: i64 = 14;
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub contact_id: Option<Uuid>,
+    pub amount: Decimal,
+    /// cash, cheque, wire, card, virtual_asset.
+    pub method: String,
+    pub source_kind: String,
+    pub source_id: Uuid,
+    pub on: Date,
+    /// business or government, as opposed to an individual.
+    pub entity: bool,
+    pub foreign: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct SettingsData {
+    mlro: Option<String>,
+}
+
+struct Settings {
+    profile: String,
+    window_days: i32,
+    enabled_on: Option<Date>,
+    data: SettingsData,
+}
+
+async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+    let row = sqlx::query("SELECT profile, window_days, enabled_on, data FROM aml_settings WHERE company_id = $1")
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(match row {
+        Some(r) => Settings {
+            profile: r.get("profile"),
+            window_days: r.get("window_days"),
+            enabled_on: r.get("enabled_on"),
+            data: open_doc(&ctx.dek, "aml_settings", ctx.id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        },
+        None => Settings { profile: "none".into(), window_days: 30, enabled_on: None, data: SettingsData::default() },
+    })
+}
+
+/// The method a payment form uses, as the detector names it. A cheque counts as cash later.
+pub fn money_method(m: &str) -> String {
+    match m {
+        "cash" => "cash",
+        "cheque" | "check" => "cheque",
+        "card" => "card",
+        "bank_transfer" | "transfer" | "wire" => "wire",
+        "virtual_asset" => "virtual_asset",
+        other => other,
+    }
+    .into()
+}
+
+/// Whether this movement counts for the profile. A card never does. A cheque counts as cash.
+pub fn counts(profile: &str, entity: bool, method: &str) -> bool {
+    let cash = matches!(method, "cash" | "cheque" | "check");
+    match profile {
+        "dpms" if entity => cash || method == "wire" || method == "transfer",
+        "dpms" => cash,
+        "broker" => cash || method == "virtual_asset",
+        _ => false,
+    }
+}
+
+fn has_cdd(c: &CustomerData) -> bool {
+    let Some(cdd) = &c.cdd else { return false };
+    if c.kind == "individual" {
+        cdd.id_number.as_deref().is_some_and(|s| !s.trim().is_empty())
+    } else {
+        cdd.trade_licence.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// A customer's (entity, has due diligence). `None` for no customer: a supplier profile (it keeps no due-diligence
+/// record here), or none named.
+async fn customer(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<(bool, bool)>> {
+    let Some(id) = id else { return Ok(None) };
+    match customers::load(&st.db, ctx, id).await {
+        Ok(c) => Ok(Some((c.data.kind != "individual", has_cdd(&c.data)))),
+        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A purchase (a bill or its payment): recorded and linked, never refused here, since the seller's identification
+/// is not kept in the app.
+fn purchase(ev: &Event) -> bool {
+    ev.source_kind.starts_with("expense")
+}
+
+/// Refuses a sale's single movement at the threshold when the customer has no due-diligence record, or when no
+/// customer is named (the walk-in customer). Under the threshold, a purchase, and anything the profile ignores,
+/// is saved. Linked amounts are not refused here: they open a case after the movement is stored.
+pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+    let s = settings(st, ctx).await?;
+    if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) || purchase(ev) {
+        return Ok(());
+    }
+    let found = customer(st, ctx, ev.contact_id).await?;
+    let entity = found.map_or(ev.entity, |(entity, _)| entity);
+    if !counts(&s.profile, entity, &ev.method) || ev.amount < threshold() {
+        return Ok(());
+    }
+    if !found.is_some_and(|(_, cdd)| cdd) {
+        return Err(AppError::conflict(
+            "cdd_required",
+            "AED 55,000 or more needs the customer's identification before it can be saved",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct Amount {
+    amount: Decimal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct CaseData {
+    evidence: Vec<String>,
+    sources: Vec<String>,
+}
+
+/// Stores the movement (its AED value) and opens or joins one case when the linked window reaches the threshold:
+/// the same contact's counted movements within `window_days`. A movement without a contact is never linked to
+/// another. The same source is stored once; saved again (a deal edited) while in no case, it takes the new amount.
+/// A card, or a profile that is off, stores nothing.
+pub async fn after_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+    let s = settings(st, ctx).await?;
+    if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) {
+        return Ok(());
+    }
+    let found = customer(st, ctx, ev.contact_id).await?;
+    let entity = found.map_or(ev.entity, |(entity, _)| entity);
+    if !counts(&s.profile, entity, &ev.method) {
+        return Ok(());
+    }
+    let id = Uuid::now_v7();
+    let inserted = sqlx::query(
+        "INSERT INTO aml_events (id, company_id, contact_id, occurred_on, method, source_kind, source_id, data) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (company_id, source_kind, source_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(ev.contact_id)
+    .bind(ev.on)
+    .bind(&ev.method)
+    .bind(&ev.source_kind)
+    .bind(ev.source_id)
+    .bind(seal_doc(&ctx.dek, "aml_events", id, &Amount { amount: ev.amount }))
+    .execute(&st.db)
+    .await?
+    .rows_affected();
+    let id = if inserted == 1 {
+        id
+    } else {
+        let Some(existing) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(&ev.source_kind)
+        .bind(ev.source_id)
+        .fetch_optional(&st.db)
+        .await?
+        else {
+            return Ok(()); // already in a case
+        };
+        sqlx::query("UPDATE aml_events SET contact_id = $2, method = $3, data = $4 WHERE id = $1")
+            .bind(existing)
+            .bind(ev.contact_id)
+            .bind(&ev.method)
+            .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
+            .execute(&st.db)
+            .await?;
+        existing
+    };
+    let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
+    let sum = match ev.contact_id {
+        None => ev.amount,
+        Some(contact) => {
+            let rows = sqlx::query(
+                "SELECT id, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
+                 AND occurred_on >= $3 AND occurred_on <= $4",
+            )
+            .bind(ctx.id)
+            .bind(contact)
+            .bind(ev.on - Duration::days(i64::from(s.window_days)))
+            .bind(ev.on)
+            .fetch_all(&st.db)
+            .await?;
+            let mut sum = Decimal::ZERO;
+            for r in &rows {
+                let eid: Uuid = r.get("id");
+                sum += open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
+            }
+            sum
+        }
+    };
+    if sum < threshold() {
+        return Ok(());
+    }
+    let open: Option<Uuid> = match ev.contact_id {
+        None => None,
+        Some(contact) => {
+            sqlx::query_scalar(
+                "SELECT id FROM aml_cases WHERE company_id = $1 AND contact_id = $2 AND report_kind = $3 \
+                 AND status = 'open' ORDER BY created_at LIMIT 1",
+            )
+            .bind(ctx.id)
+            .bind(contact)
+            .bind(report)
+            .fetch_optional(&st.db)
+            .await?
+        }
+    };
+    let case_id = match open {
+        Some(id) => id,
+        None => {
+            let cid = Uuid::now_v7();
+            let due = ev.on + Duration::days(DUE_DAYS);
+            sqlx::query(
+                "INSERT INTO aml_cases (id, company_id, contact_id, report_kind, due_on, data) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(cid)
+            .bind(ctx.id)
+            .bind(ev.contact_id)
+            .bind(report)
+            .bind(due)
+            .bind(seal_doc(&ctx.dek, "aml_cases", cid, &CaseData::default()))
+            .execute(&st.db)
+            .await?;
+            ctx.audit(&st.db, "aml.case_opened", json!({ "case_id": cid, "report": report })).await;
+            cid
+        }
+    };
+    // The linked movements of the window join the case with this one.
+    sqlx::query(
+        "UPDATE aml_events SET case_id = $2 WHERE company_id = $1 AND case_id IS NULL AND (id = $3 OR (contact_id = $4 \
+         AND occurred_on >= $5 AND occurred_on <= $6))",
+    )
+    .bind(ctx.id)
+    .bind(case_id)
+    .bind(id)
+    .bind(ev.contact_id)
+    .bind(ev.on - Duration::days(i64::from(s.window_days)))
+    .bind(ev.on)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
+/// A payment removed or replaced before it joined a case is no longer a movement.
+pub async fn forget(st: &AppState, ctx: &CompanyCtx, source_id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM aml_events WHERE company_id = $1 AND source_id = $2 AND case_id IS NULL")
+        .bind(ctx.id)
+        .bind(source_id)
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SettingsIn {
+    profile: String,
+    window_days: Option<i32>,
+    enabled_on: Option<String>,
+    mlro: Option<String>,
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<SettingsIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    ctx.need(crate::access::Area::Aml, true)?;
+    let profile = req.profile.trim().to_string();
+    let mut e = Errors::default();
+    if !matches!(profile.as_str(), "none" | "dpms" | "broker") {
+        e.add("profile", "invalid");
+    }
+    let window = req.window_days.unwrap_or(30);
+    if !(1..=365).contains(&window) {
+        e.add("window_days", "invalid");
+    }
+    // Unsaid, the day it was first turned on stays (or today).
+    let enabled = match req.enabled_on.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => v::parse_date(s).ok_or_else(|| AppError::field("enabled_on", "invalid_date"))?,
+        None => settings(&st, &ctx).await?.enabled_on.unwrap_or_else(crate::invoices::today),
+    };
+    let mlro = req.mlro.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    e.opt_text("mlro", &mlro, 200);
+    e.finish()?;
+    let data = SettingsData { mlro };
+    sqlx::query(
+        "INSERT INTO aml_settings (company_id, profile, window_days, enabled_on, data) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (company_id) DO UPDATE SET profile = EXCLUDED.profile, window_days = EXCLUDED.window_days, \
+         enabled_on = EXCLUDED.enabled_on, data = EXCLUDED.data",
+    )
+    .bind(ctx.id)
+    .bind(&profile)
+    .bind(window)
+    .bind(enabled)
+    .bind(seal_doc(&ctx.dek, "aml_settings", ctx.id, &data))
+    .execute(&st.db)
+    .await?;
+    ctx.audit(&st.db, "aml.settings", json!({ "profile": profile })).await;
+    Ok(Json(json!({ "profile": profile, "window_days": window, "enabled_on": enabled.to_string() })))
+}
+
+async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Viewer)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    let s = settings(&st, &ctx).await?;
+    Ok(Json(json!({
+        "profile": s.profile, "window_days": s.window_days,
+        "enabled_on": s.enabled_on.map(|d| d.to_string()), "mlro": s.data.mlro,
+    })))
+}
+
+async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Viewer)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    let rows = sqlx::query(
+        "SELECT id, contact_id, report_kind, status, due_on, goaml_ref, created_at FROM aml_cases \
+         WHERE company_id = $1 ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut names: BTreeMap<Uuid, String> =
+        customers::load_all(&st.db, &ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
+    names.extend(crate::suppliers::load_all(&st, &ctx).await?.into_iter().map(|p| (p.id, p.data.name)));
+    Ok(Json(
+        rows.iter()
+            .map(|r| {
+                let contact = r.get::<Option<Uuid>, _>("contact_id");
+                json!({
+                    "id": r.get::<Uuid, _>("id"), "contact_id": contact, "name": contact.and_then(|c| names.get(&c)),
+                    "report_kind": r.get::<String, _>("report_kind"), "status": r.get::<String, _>("status"),
+                    "due_on": r.get::<Date, _>("due_on").to_string(), "goaml_ref": r.get::<Option<String>, _>("goaml_ref"),
+                    "created_at": rfc3339(r.get("created_at")),
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CaseIn {
+    status: Option<String>,
+    goaml_ref: Option<String>,
+    evidence: Option<String>,
+}
+
+async fn load_case(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(String, String, Date, CaseData)> {
+    let r = sqlx::query("SELECT report_kind, status, due_on, data FROM aml_cases WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let data: CaseData = open_doc(&ctx.dek, "aml_cases", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+    Ok((r.get("report_kind"), r.get("status"), r.get("due_on"), data))
+}
+
+async fn update_case(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<CaseIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    ctx.need(crate::access::Area::Aml, true)?;
+    let (report, mut status, due, mut data) = load_case(&st, &ctx, id).await?;
+    let goaml_ref = req.goaml_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut e = Errors::default();
+    e.opt_text("evidence", &req.evidence, 2000);
+    e.opt_text("goaml_ref", &goaml_ref, 100);
+    if data.evidence.len() >= 100 {
+        e.add("evidence", "too_many");
+    }
+    e.finish()?;
+    if let Some(ev) = req.evidence.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        data.evidence.push(ev.to_string());
+    }
+    if let Some(s) = req.status.as_deref() {
+        if !matches!(s, "open" | "filed" | "cannot_complete") {
+            return Err(AppError::field("status", "invalid"));
+        }
+        if s == "filed" && data.evidence.is_empty() {
+            return Err(AppError::conflict("evidence_required", "A filed report needs its evidence"));
+        }
+        status = s.to_string();
+    }
+    sqlx::query(
+        "UPDATE aml_cases SET status = $3, goaml_ref = COALESCE($4, goaml_ref), data = $5 WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&status)
+    .bind(&goaml_ref)
+    .bind(seal_doc(&ctx.dek, "aml_cases", id, &data))
+    .execute(&st.db)
+    .await?;
+    ctx.audit(&st.db, "aml.case_updated", json!({ "case_id": id, "status": status })).await;
+    Ok(Json(
+        json!({ "id": id, "status": status, "report_kind": report, "due_on": due.to_string(), "evidence": data.evidence.len() }),
+    ))
+}
+
+async fn remove_case(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    ctx.require(Role::Admin)?;
+    ctx.need(crate::access::Area::Aml, true)?;
+    let created: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT created_at FROM aml_cases WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    let created = created.ok_or_else(AppError::not_found)?;
+    if OffsetDateTime::now_utc() < created + Duration::days(RETENTION_DAYS) {
+        return Err(AppError::conflict("aml_retained", "A case is kept for five years"));
+    }
+    sqlx::query("DELETE FROM aml_cases WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .execute(&st.db)
+        .await?;
+    ctx.audit(&st.db, "aml.case_deleted", json!({ "case_id": id })).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn case_events(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<(String, String, Decimal, Date)>> {
+    let rows = sqlx::query(
+        "SELECT id, source_kind, source_id::text AS source_id, occurred_on, data FROM aml_events \
+         WHERE company_id = $1 AND case_id = $2 ORDER BY occurred_on, id",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::new();
+    let mut seen = BTreeMap::new();
+    for r in &rows {
+        let key = format!("{}:{}", r.get::<String, _>("source_kind"), r.get::<String, _>("source_id"));
+        if seen.insert(key.clone(), ()).is_some() {
+            continue;
+        }
+        let eid: Uuid = r.get("id");
+        let a: Amount = open_doc(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?;
+        out.push((r.get("source_kind"), r.get("source_id"), a.amount, r.get("occurred_on")));
+    }
+    Ok(out)
+}
+
+async fn goaml(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    let (report, _, _, _) = load_case(&st, &ctx, id).await?;
+    let events = case_events(&st, &ctx, id).await?;
+    let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<report type=\"{report}\"><case>{id}</case>");
+    for (kind, source, amount, day) in &events {
+        xml.push_str(&format!("<transaction source=\"{kind}\" id=\"{source}\" date=\"{day}\" amount=\"{amount}\"/>"));
+    }
+    xml.push_str("</report>");
+    ctx.audit(&st.db, "aml.goaml_exported", json!({ "case_id": id })).await;
+    Ok(crate::io::download("application/xml", format!("{report}-{id}.xml"), xml))
+}
+
+async fn pack(State(st): State<AppState>, ctx: CompanyCtx, Path((_, id)): Path<(Uuid, Uuid)>) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    let events = case_events(&st, &ctx, id).await?;
+    let mut csv = String::from("source_kind,source_id,date,amount\n");
+    for (kind, source, amount, day) in &events {
+        csv.push_str(&format!("{kind},{source},{day},{amount}\n"));
+    }
+    ctx.audit(&st.db, "aml.pack_exported", json!({ "case_id": id, "rows": events.len() })).await;
+    Ok(crate::io::download("text/csv", format!("aml-{id}.csv"), csv))
+}
+
+/// A count only: the hourly job holds no company key and names no case.
+pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    let today = crate::invoices::today();
+    let rows = sqlx::query(
+        "SELECT id, company_id FROM aml_cases WHERE status = 'open' AND due_on <= $1 + 7 AND reminded IS NULL",
+    )
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    let mut by: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for r in &rows {
+        by.entry(r.get("company_id")).or_default().push(r.get("id"));
+    }
+    let mut sent = 0;
+    for (company, ids) in by {
+        let to: Vec<String> = sqlx::query_scalar(
+            "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1 \
+             AND (m.role = 'owner' OR m.role = 'admin' AND m.access->>'aml' IS DISTINCT FROM 'none')",
+        )
+        .bind(company)
+        .fetch_all(&st.db)
+        .await?;
+        let n = ids.len();
+        let body = format!(
+            "{n} AML case(s) are due within a week. Open Fiscenvo to review them. This message does not describe a \
+             case.\n\nهناك {n} قضية (قضايا) تتعلق بمكافحة غسل الأموال (AML) يجب البت فيها في غضون أسبوع. افتح تطبيق Fiscenvo لمراجعتها. لا تتضمن هذه الرسالة وصفًا لأي قضية.{}",
+            crate::mail::FOOTER
+        );
+        let subject = "AML cases due / قضايا مكافحة غسل الأموال المستحقة".to_string();
+        if to.is_empty() || !crate::mail::send_later(st, to, subject, body) {
+            continue;
+        }
+        sent += 1;
+        sqlx::query("UPDATE aml_cases SET reminded = 1 WHERE id = ANY($1)").bind(&ids).execute(&st.db).await?;
+        crate::audit(&st.db, Some(company), None, "aml.reminder", json!({ "cases": n }), "").await;
+    }
+    Ok(sent)
+}
+
+pub const ROTATED: &[crate::registry::Rotated] = &[
+    crate::registry::Rotated {
+        column: "aml_settings.data",
+        aad: "aml_settings",
+        select: "SELECT company_id AS id, data FROM aml_settings WHERE company_id = $1",
+        update: "UPDATE aml_settings SET data = $2 WHERE company_id = $1",
+    },
+    crate::registry::Rotated {
+        column: "aml_events.data",
+        aad: "aml_events",
+        select: "SELECT id, data FROM aml_events WHERE company_id = $1",
+        update: "UPDATE aml_events SET data = $2 WHERE id = $1",
+    },
+    crate::registry::Rotated {
+        column: "aml_cases.data",
+        aad: "aml_cases",
+        select: "SELECT id, data FROM aml_cases WHERE company_id = $1",
+        update: "UPDATE aml_cases SET data = $2 WHERE id = $1",
+    },
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/companies/{cid}/aml/settings", get(get_settings).put(put_settings))
+        .route("/api/companies/{cid}/aml/cases", get(list_cases))
+        .route("/api/companies/{cid}/aml/cases/{id}", axum::routing::put(update_case).delete(remove_case))
+        .route("/api/companies/{cid}/aml/cases/{id}/goaml.xml", get(goaml))
+        .route("/api/companies/{cid}/aml/cases/{id}/pack", get(pack))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifty_five_thousand_is_the_line_and_a_card_never_counts() {
+        let t = threshold();
+        assert!(Decimal::from(54_999) < t);
+        assert!(Decimal::from(55_000) >= t);
+        assert!(!counts("dpms", false, "card"));
+        assert!(!counts("dpms", true, "card"));
+        assert!(counts("dpms", false, "cash") && counts("dpms", false, "cheque"));
+        assert!(!counts("dpms", false, "wire"));
+        assert!(counts("dpms", true, "wire"));
+        assert!(counts("broker", false, "cash") && counts("broker", true, "virtual_asset"));
+        assert!(!counts("broker", true, "wire"));
+        assert!(!counts("none", true, "cash"));
+    }
+}

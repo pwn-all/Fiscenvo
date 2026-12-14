@@ -1875,6 +1875,21 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             .ok_or_else(|| AppError::conflict("sale_conflict", "Send the sale again"))?;
         return Ok(Json(done).into_response());
     }
+    let cash: Decimal = tenders.iter().filter(|t| t.method == "cash").map(|t| t.amount).sum();
+    let cash_ev = crate::aml::Event {
+        // The walk-in customer is everyone without a name: identified by nobody, linked to nobody.
+        contact_id: Some(customer_id).filter(|c| Some(*c) != settings.walk_in_customer_id),
+        amount: crate::calc::round2(cash * rate.unwrap_or(Decimal::ONE)),
+        method: "cash".into(),
+        source_kind: "pos".into(),
+        source_id: id,
+        on: day,
+        entity: false,
+        foreign: false,
+    };
+    if cash > Decimal::ZERO {
+        crate::aml::before_save(&st, &ctx, &cash_ev).await?;
+    }
     let seq = next_number(&data, req.device.as_deref(), want)?;
     if data.series.is_empty() {
         data.series = format!("{}{}-", settings.prefix, session.number); // a session opened before registers had series
@@ -1905,6 +1920,9 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
     insert_pending(&mut tx, &ctx, id, &doc, session.id, None, &sale).await?;
     tx.commit().await?;
     issue(&st, &ctx, id, session.id, Some(&number)).await?;
+    if cash > Decimal::ZERO {
+        crate::aml::after_save(&st, &ctx, &cash_ev).await?;
+    }
     ctx.audit(&st.db, "pos.sale", json!({ "invoice_id": id, "session_id": session.id, "offline": sale.offline })).await;
     Ok((StatusCode::CREATED, Json(receipt(&st, &ctx, id).await?)).into_response())
 }

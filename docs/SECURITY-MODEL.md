@@ -82,12 +82,20 @@ flowchart TD
 
 | Role | Reaches |
 | ---- | ------- |
-| Owner | Everything, including admins, key rotation and the recovery key |
+| Owner | Everything, including admins, key rotation, the recovery key, and changing a member's role |
 | Admin | Everything but the above; payroll; HR records; everyone's time and attendance; deciding on expense and claim approvals |
 | Accountant | Reads everything except payroll, HR records and others' attendance, and writes the books (payroll totals only if granted, see below) |
 | Viewer | Reads everything except payroll, HR records and others' attendance (payroll totals only if granted, see below) |
 | Cashier | The point of sale only: its own register sessions and receipts ([POS.md](POS.md)); no books |
 | Employee | The company's name, their own expense claims ([EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md)), their own time and leave ([ATTENDANCE.md](ATTENDANCE.md)) and their own HR record once HR linked it ([PEOPLE.md](PEOPLE.md#self-service)); nothing else |
+
+An owner changes a member's role with `PUT /members/:uid/role` and their password. A member cannot
+promote themself. The last owner cannot step down (`409 last_owner`; two owners stepping down at once are
+counted one after the other). The member keeps the area restrictions that still lower the new role, so a
+role change never opens an area an owner or admin closed (an owner has none). The change does not rotate the
+company key (the member already holds it) and emails the owners and admins. Revoking a member still rotates
+the key. After a handover the new owner issues a new recovery key, so whoever handed the company over does
+not hold it.
 
 Any member linked to an employee record (any role) clocks in and out and sees only their own time: the
 `attendance/me` routes find the record from the member, never from the request (`employees.user_id`).
@@ -116,7 +124,7 @@ employee role, not viewer, when they only need to claim expenses.
 ### Access per area
 
 Within a role, an owner or admin can lower one member's access to each functional area (FTA checklist
-2.12): sales, purchases, inventory, point of sale, CRM, projects, files, bank, accounting, tax, people (HR), payroll,
+2.12): sales, purchases, inventory, point of sale, CRM, projects, files, bank, accounting, tax, AML, people (HR), payroll,
 time and attendance, reports, settings, team. Each area is **full** (the role's own access, the default), **view**
 or **none**, and
 payroll can also be **totals** (`memberships.access`, migration 0074; code in `backend/src/access.rs`).
@@ -148,7 +156,10 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   capped at accountant and never see payroll postings, whoever granted them.
 - **One central map, checked first.** `access::route_scope` maps every company route to its area and the
   other areas whose records it shows. The `CompanyCtx` extractor checks it before any handler runs: reads
-  (`GET`, `HEAD`) need view, every other method needs full, and the other areas need view. A route missing
+  (`GET`, `HEAD`) need view, every other method needs full, and the other areas need view. A few POSTs are
+  reads (a report preview, a payment justification) and need only view. Writing your own time
+  (`Scope::Own` on projects: time entries, the timer and the timesheet) needs view of projects, and
+  only for your own user. A route missing
   from the map is refused to a restricted member, and a unit test fails when a route in the source has no
   area. The role checks in the handlers still apply on top.
 - **Every way in.** API tokens and OAuth/MCP connections act as their member, so the same restrictions
@@ -171,8 +182,9 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   the dashboard needs
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
-  invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need only
-  projects (the app's projects page keeps them, without the project list, for such a member). Sales orders
+  invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need a
+  view of projects and must be the member's own (the app's projects page keeps them, without the project
+  list, for such a member). Sales orders
   are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as do
   the `deliver_sales_order` and `list_deliveries_to_invoice` tools, the bell's deliveries to invoice (never
   shown to a cashier or an employee), the values endpoint of a note's custom fields and automation notices

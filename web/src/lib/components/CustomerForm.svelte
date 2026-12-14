@@ -23,9 +23,9 @@
 	}: { cid: string; customer?: Customer | null; onsaved: (c: Customer) => void; oncancel?: () => void; ondelete?: () => void } = $props();
 
 	const initial = (): CustomerInput => {
-		if (!customer) return { kind: 'business', name: '', address: emptyAddress(), custom_fields: {} };
+		if (!customer) return { kind: 'business', name: '', address: emptyAddress(), custom_fields: {}, cdd: {} };
 		const { id: _id, created_at: _c, updated_at: _u, ...rest } = customer;
-		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address }, custom_fields: { ...rest.custom_fields } });
+		return $state.snapshot({ ...rest, address: { ...emptyAddress(), ...rest.address }, custom_fields: { ...rest.custom_fields }, cdd: { ...rest.cdd } });
 	};
 	let c = $state<CustomerInput>(initial());
 	let errors = $state<Record<string, string>>({});
@@ -90,6 +90,12 @@
 	// The server's rule (pint_ae::consumer): an individual without TRN, TIN, Peppol ID or tax number abroad is a consumer.
 	const consumer = $derived(c.kind === 'individual' && !opt(c.trn) && !opt(c.tin) && !opt(c.peppol_endpoint) && !opt(c.foreign_tax_id));
 
+	// Due diligence (AML): only the fields filled in; nothing at all when none is.
+	const cddBody = () => {
+		const out = Object.fromEntries(Object.entries(c.cdd ?? {}).map(([k, v]) => [k, opt(v)]).filter(([, v]) => v));
+		return Object.keys(out).length ? out : undefined;
+	};
+
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
 		errors = validate();
@@ -122,7 +128,8 @@
 			designated_zone: opt(c.designated_zone),
 			trn_verified_on: opt(c.trn_verified_on),
 			trn_verification_file_id: c.trn_verification_file_id,
-			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) }))
+			rc_declarations: (c.rc_declarations ?? []).map((d) => ({ ...d, valid_until: opt(d.valid_until) })),
+			cdd: cddBody()
 		};
 		busy = true;
 		error = '';
@@ -242,6 +249,25 @@
 			</div>
 		</details>
 	</fieldset>
+
+	<details open={!!c.cdd && Object.values(c.cdd).some(Boolean)}>
+		<summary class="strong small">{t('cdd.title')}</summary>
+		<div class="stack tight">
+			<p class="small muted">{t('cdd.hint')}</p>
+			<div class="grid c2">
+				{#if c.kind === 'individual'}
+					<Field id="cu-cdd-id" label={t('cdd.id_number')} bind:value={c.cdd!.id_number} optional maxlength={50} dir="ltr" error={errors['cdd.id_number']} />
+					<Field id="cu-cdd-dob" label={t('cdd.dob')} type="date" bind:value={c.cdd!.dob} optional error={errors['cdd.dob']} />
+					<Field id="cu-cdd-nat" label={t('cdd.nationality')} bind:value={c.cdd!.nationality} optional maxlength={100} error={errors['cdd.nationality']} />
+				{:else}
+					<Field id="cu-cdd-tl" label={t('cdd.trade_licence')} bind:value={c.cdd!.trade_licence} optional maxlength={100} dir="ltr" error={errors['cdd.trade_licence']} />
+					<Field id="cu-cdd-rep" label={t('cdd.representative')} bind:value={c.cdd!.representative} optional maxlength={200} error={errors['cdd.representative']} />
+				{/if}
+				<Field id="cu-cdd-exp" label={t('cdd.expiry')} type="date" bind:value={c.cdd!.expiry} optional error={errors['cdd.expiry']} />
+				<Field id="cu-cdd-purpose" label={t('cdd.purpose')} bind:value={c.cdd!.purpose} optional maxlength={1000} error={errors['cdd.purpose']} />
+			</div>
+		</div>
+	</details>
 
 	<fieldset class="stack tight">
 		<legend class="section-title">{t('cust.sb')}</legend>

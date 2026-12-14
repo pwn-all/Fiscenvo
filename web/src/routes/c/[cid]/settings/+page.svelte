@@ -48,6 +48,8 @@
 	import LocalAccess from '#lib/components/LocalAccess.svelte';
 	import CustomFieldsSettings from '#lib/components/CustomFieldsSettings.svelte';
 	import AutomationRules from '#lib/components/AutomationRules.svelte';
+	import ScreeningSettings from '#lib/components/ScreeningSettings.svelte';
+	import UaepassSettings from '#lib/components/UaepassSettings.svelte';
 
 	type Build = { version: string; commit: string; built: string; official: boolean; binary_sha256: string | null };
 	const cid = $derived(page.params.cid!);
@@ -430,6 +432,13 @@
 				<MigrationApps {cid} />
 				<BridgeSettings {cid} />
 				<FxSettings {cid} />
+				<UaepassSettings {cid} />
+			</div>
+		{:else}<div class="alert">{t('svc.admin_only')}</div>{/if}
+	{:else if tab === 'compliance'}
+		{#if manage}
+			<div class="stack loose">
+				<ScreeningSettings {cid} />
 			</div>
 		{:else}<div class="alert">{t('svc.admin_only')}</div>{/if}
 	{:else if tab === 'plugins'}

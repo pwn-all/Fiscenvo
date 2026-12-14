@@ -37,8 +37,8 @@
 	import RequestForm from '#lib/components/RequestForm.svelte';
 	import ShareForm from '#lib/components/ShareForm.svelte';
 
-	type Tab = 'files' | 'requests' | 'links';
-	const TABS: Tab[] = ['files', 'requests', 'links'];
+	type Tab = 'files' | 'requests' | 'links' | 'expiring';
+	const TABS: Tab[] = ['files', 'requests', 'links', 'expiring'];
 	const cid = $derived(page.params.cid!);
 	const api = $derived(`/api/companies/${cid}/files`);
 	let tab = $state<Tab>((page.url.searchParams.get('tab') as Tab) || 'files');
@@ -125,11 +125,22 @@
 	}
 	const reload = () => loadFiles(last);
 
+	async function loadExpiring() {
+		try {
+			expiring = await get<FileItem[]>(`${api}/expiring`);
+		} catch (e) {
+			error = errorText(e);
+		}
+	}
+	$effect(() => {
+		if (tab === 'expiring') untrack(loadExpiring);
+	});
 	function pickTab(next: Tab) {
 		tab = next;
 		const url = new URL(page.url.href);
 		url.searchParams.set('tab', next);
 		goto(url, { replaceState: true });
+		if (next === 'expiring') loadExpiring();
 	}
 	function open(folder: string) {
 		at = folder;
@@ -148,6 +159,8 @@
 	// The file custom fields new uploads get (a required one must be filled before uploading).
 	let uploadFields = $state<Values>({});
 	let uploadErrors = $state<Record<string, string>>({});
+	let expiresOn = $state('');
+	let expiring = $state<FileItem[] | null>(null);
 	// Files refused only for those fields wait here, so a drop is not lost: fill them in and send them again.
 	let held = $state<File[]>([]);
 	let dragging = $state(false);
@@ -165,7 +178,7 @@
 			}
 			try {
 				job.state = 'uploading';
-				const saved = await post<FileItem>(api, { folder_id: here?.id ?? null, filename: f.name, file: await readDataUrl(f), custom_fields: $state.snapshot(uploadFields) });
+				const saved = await post<FileItem>(api, { folder_id: here?.id ?? null, filename: f.name, file: await readDataUrl(f), custom_fields: $state.snapshot(uploadFields), expires_on: expiresOn || null });
 				uploadErrors = {};
 				everything = [saved, ...everything];
 				job.state = 'done';
@@ -307,7 +320,21 @@
 
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
-	{#if tab === 'files'}
+	{#if tab === 'expiring'}
+		<section class="card stack">
+			{#if !expiring}
+				<div class="skeleton" style="height: 80px"></div>
+			{:else if !expiring.length}
+				<p class="muted">{t('fl.expiring_empty')}</p>
+			{:else}
+				<ul class="list">
+					{#each expiring as f (f.id)}
+						<li class="row between wrap"><span class="ellipsis">{f.name}</span><span>{f.expires_on ? date(f.expires_on) : ''}</span></li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+	{:else if tab === 'files'}
 		<div class="layout">
 			<nav class="card flush folders" aria-label={t('fl.folders')}>
 				<button type="button" class="folder" aria-current={at === '' && !searching ? 'true' : undefined} onclick={() => open('')}><Icon name="home" size={18} /><span class="grow">{t('fl.all')}</span></button>
@@ -419,6 +446,10 @@
 							<p>{t('fl.drop')}</p>
 							<label class="btn primary sm"><Icon name="upload" size={16} />{t('fl.choose')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={pick} /></label>
 							<p class="small muted">{t('fl.drop_hint')}</p>
+							<label class="stack tight">
+								<span class="small">{t('fl.expires_on')}</span>
+								<input type="date" bind:value={expiresOn} />
+							</label>
 						</div>
 						<CustomFields {cid} record="file" bind:values={uploadFields} errors={uploadErrors} fresh idp="up-cf" />
 						{#if held.length}

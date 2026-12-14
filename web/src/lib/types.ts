@@ -222,6 +222,18 @@ export type Customer = {
 	trn_verification_file_id?: string;
 	/** The VAT designated zone it is established in, as the FTA's list names it. */
 	designated_zone?: string;
+	/** Customer due diligence for a dealer in precious metals and stones or a real-estate broker (docs/COMPLIANCE.md "AML"). */
+	cdd?: Cdd;
+};
+export type Cdd = {
+	id_number?: string;
+	expiry?: string;
+	nationality?: string;
+	dob?: string;
+	address?: string;
+	purpose?: string;
+	trade_licence?: string;
+	representative?: string;
 };
 /** A written declaration for the domestic reverse charge: the goods it covers, when received, until when. */
 export type RcDeclaration = { goods_types: string[]; received_on: string; valid_until?: string; file_id?: string };
@@ -955,6 +967,8 @@ export type CtFigures = {
 	payable: string;
 	warnings: string[];
 	inputs: CtInputs;
+	/** What Art. 39 continuity was taken as; `register`: the shareholder register said so (no answer stored). */
+	loss_continuity?: { holds: boolean; register: boolean };
 	transfer_pricing?: TpSchedule;
 	/** Present for a Qualifying Free Zone Person. */
 	qfzp?: QfzpResult | null;
