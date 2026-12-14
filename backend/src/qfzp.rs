@@ -9,8 +9,12 @@
 //!   Free Zone immovable property (as defined there), from a Domestic or Foreign Permanent
 //!   Establishment and from IP other than qualifying IP is left out of both sides ("excluded"); it
 //!   is still taxed at 9% (CD 100/2023 Arts. 5-7).
-//! - Failing it ends the status from the start of the Tax Period and for the next four (CT Law
-//!   Art. 18(2); MD 229/2025 Art. 5(2)): the period is then taxed like any other.
+//! - Met, the non-qualifying (and unclassified) revenue is Qualifying Income too ("any other income",
+//!   CD 100/2023 Art. 3(1)(d)): only the excluded revenue's share of taxable income is taxed at 9%.
+//! - Failing it, or another condition (adequate substance, audited financial statements, no election,
+//!   arm's length and transfer pricing: CT Law Art. 18(1); MD 229/2025 Art. 5(1)), ends the status from
+//!   the start of that Tax Period and for the next four (CT Law Art. 18(2); MD 229/2025 Art. 5(2)): those
+//!   periods are taxed like any other ([`lost`]).
 //!
 //! Nothing is assumed: revenue no rule or choice covers stays "unclassified", counts as
 //! non-qualifying and is reported until the user classifies it.
@@ -29,6 +33,9 @@ use crate::validate::Errors;
 pub const DE_MINIMIS_PERCENT: i64 = 5;
 pub const DE_MINIMIS_AMOUNT: i64 = 5_000_000;
 pub const CLASSES: [&str; 3] = ["qualifying", "non_qualifying", "excluded"];
+/// The conditions other than the de minimis a CT return answers for its Tax Period (CT Law Art. 18(1)(a), (c), (d);
+/// MD 229/2025 Art. 5(1)(b)); `false` is a failure.
+pub const CONDITIONS: [&str; 4] = ["substance", "audited_accounts", "no_election", "transfer_pricing"];
 /// What a rule matches, strongest first after a choice on the document itself.
 pub const RULE_KINDS: [&str; 4] = ["item", "customer", "item_type", "account"];
 
@@ -161,6 +168,7 @@ pub fn classify(
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct Result {
     pub qualifying: Decimal,
     pub non_qualifying: Decimal,
@@ -174,20 +182,37 @@ pub struct Result {
     pub de_minimis_met: bool,
     /// Taxable income of the period after losses, before the split.
     pub taxable_income: Decimal,
-    /// Part of the revenue taxed at 9% (non-qualifying, unclassified and excluded), in percent.
+    /// Part of the revenue taxed at 9% (the excluded revenue), in percent.
     pub non_qualifying_share: Decimal,
+    /// Taxable income taxed at 9%: the excluded revenue's share, or the adviser's own figure.
     pub taxable_non_qualifying: Decimal,
     /// "revenue_share" (default) or "manual" (the adviser's own allocation of costs).
     pub allocation: String,
     /// 9% of `taxable_non_qualifying`; `None` when the status is lost and the period is taxed in full.
     pub tax: Option<Decimal>,
-    /// Last day of the fourth Tax Period after this one, when the status is lost.
+    /// The status is lost ([`Result::lose`]): the first day of the Tax Period that failed (this one or an earlier
+    /// one), the condition it failed ("de_minimis" or one of [`CONDITIONS`]) and the last day of the fourth Tax
+    /// Period after it.
+    pub status_lost_from: Option<String>,
+    pub status_lost_reason: Option<String>,
     pub status_lost_until: Option<String>,
 }
 
-/// Splits the taxable income: the share of revenue taxed at 9% unless `manual` gives the adviser's
-/// own figure (costs are rarely spread evenly; CD 100/2023 leaves the method to the taxpayer).
-pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>, period_end: Date) -> Result {
+impl Result {
+    /// Taxed at the normal rates: the status was lost in the Tax Period starting `from` (CT Law Art. 18(2)).
+    pub fn lose(&mut self, from: Date, reason: &str, until: Date) {
+        self.tax = None;
+        self.status_lost_from = Some(from.to_string());
+        self.status_lost_reason = Some(reason.into());
+        self.status_lost_until = Some(until.to_string());
+    }
+}
+
+/// Splits the taxable income. With the de minimis met, non-qualifying and unclassified revenue are Qualifying
+/// Income as well (CD 100/2023 Art. 3(1)(d)): only the share of the excluded revenue is taxed at 9%, unless `manual`
+/// gives the adviser's own figure for it (costs are rarely spread evenly; CD 100/2023 leaves the method to the
+/// taxpayer). Not met, `tax` is `None`: the caller records the loss ([`Result::lose`]).
+pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>) -> Result {
     let sum = |class: Option<&str>| {
         round2(lines.iter().filter(|l| l.class.as_deref() == class).map(|l| l.amount).sum::<Decimal>())
     };
@@ -200,22 +225,20 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
         round2(five.round_dp_with_strategy(2, RoundingStrategy::ToZero)).min(round2(Decimal::from(DE_MINIMIS_AMOUNT)));
     let met = numerator <= limit;
     let all = total + ex;
-    let taxed = numerator + ex;
     // Credit notes can make a class or the total negative: the taxed share stays within 0-100% and never flips
     // sign (taxed revenue with a negative total is all of the income; a negative taxed part is none of it).
-    let share = if taxed <= Decimal::ZERO {
+    let share = if ex <= Decimal::ZERO {
         Decimal::ZERO
     } else if all <= Decimal::ZERO {
         Decimal::ONE
     } else {
-        (taxed / all).min(Decimal::ONE)
+        (ex / all).min(Decimal::ONE)
     };
     let ti = taxable_income.max(Decimal::ZERO);
     let taxable_nq = round2(match manual {
         Some(m) => m.max(Decimal::ZERO).min(ti),
         None => ti * share,
     });
-    let end_year = period_end.year() + 4;
     Result {
         qualifying: q,
         non_qualifying: nq,
@@ -230,8 +253,23 @@ pub fn compute(lines: &[Line], taxable_income: Decimal, manual: Option<Decimal>,
         taxable_non_qualifying: taxable_nq,
         allocation: if manual.is_some() { "manual" } else { "revenue_share" }.into(),
         tax: met.then(|| round2(taxable_nq * Decimal::new(9, 2))),
-        status_lost_until: (!met).then(|| period_end.replace_year(end_year).unwrap_or(period_end).to_string()),
+        ..Default::default()
     }
+}
+
+/// Whether the last of consecutive Tax Periods (oldest first) has lost the status, and to which failure:
+/// `(index of the failing period, why)`. A failure loses it from that period's start and for the next four, short
+/// periods counted as periods (CT Law Art. 18(2); MD 229/2025 Art. 5(2)); a failure inside that window is no new one
+/// (the person was not a Qualifying Free Zone Person then), and a later change of the profile cannot end it early.
+pub fn lost<'a>(failed: &[Option<&'a str>]) -> Option<(usize, &'a str)> {
+    let mut since: Option<(usize, &str)> = None;
+    for (i, f) in failed.iter().enumerate() {
+        if since.is_some_and(|(w, _)| i <= w + 4) {
+            continue;
+        }
+        since = f.map(|r| (i, r));
+    }
+    since.filter(|(w, _)| failed.len() <= w + 5)
 }
 
 #[cfg(test)]
@@ -260,85 +298,96 @@ mod tests {
     /// 5m of non-qualifying revenue passes, one fils more fails; excluded revenue does not count.
     #[test]
     fn de_minimis_at_the_edges() {
-        let end = date!(2026 - 12 - 31);
         let pass = [
             line(Some("qualifying"), "95000000"),
             line(Some("non_qualifying"), "5000000"),
             line(Some("excluded"), "7000000"),
         ];
-        let r = compute(&pass, d("10700000"), None, end);
+        let r = compute(&pass, d("10700000"), None);
         assert_eq!((r.total_revenue, r.de_minimis_limit, r.de_minimis_met), (d("100000000.00"), d("5000000.00"), true));
-        // 9% on the share of revenue that is not qualifying: (5m + 7m) / 107m of 10.7m = 1.2m.
+        // Within the de minimis the 5m is Qualifying Income too (CD 100/2023 Art. 3(1)(d)): 9% on the excluded
+        // revenue's share only, 7m / 107m of 10.7m = 700k.
         assert_eq!(
             (r.non_qualifying_share, r.taxable_non_qualifying, r.tax),
-            (d("11.21"), d("1200000.00"), Some(d("108000.00")))
+            (d("6.54"), d("700000.00"), Some(d("63000.00")))
         );
         assert_eq!(r.status_lost_until, None);
 
         let fail = [line(Some("qualifying"), "94999999.99"), line(Some("non_qualifying"), "5000000.01")];
-        let r = compute(&fail, d("1000000"), None, end);
-        assert!(!r.de_minimis_met && r.tax.is_none());
-        assert_eq!(r.status_lost_until, Some("2030-12-31".into()), "this period and the next four");
+        let r = compute(&fail, d("1000000"), None);
+        assert!(!r.de_minimis_met && r.tax.is_none(), "taxed at the normal rates");
 
         // AED 40m of revenue: 5% = 2m is the lower limit. Unclassified revenue counts as non-qualifying.
         let small =
             [line(Some("qualifying"), "38000000"), line(Some("non_qualifying"), "1500000"), line(None, "500000")];
-        let r = compute(&small, d("0"), None, end);
+        let r = compute(&small, d("0"), None);
         assert_eq!(
             (r.de_minimis_limit, r.de_minimis_revenue, r.de_minimis_met),
             (d("2000000.00"), d("2000000.00"), true)
         );
-        let r = compute(&[line(Some("qualifying"), "38000000"), line(None, "2000000.01")], d("0"), None, end);
+        let r = compute(&[line(Some("qualifying"), "38000000"), line(None, "2000000.01")], d("0"), None);
         assert!(!r.de_minimis_met);
     }
 
     #[test]
-    fn no_band_and_the_advisers_allocation_wins() {
+    fn de_minimis_revenue_is_qualifying_and_the_advisers_allocation_wins() {
         let lines = [line(Some("qualifying"), "980000"), line(Some("non_qualifying"), "20000")];
-        // 2% of 300k = 6k taxed at 9% from the first dirham: no AED 375,000 band for a QFZP.
-        let r = compute(&lines, d("300000"), None, date!(2026 - 12 - 31));
-        assert_eq!((r.taxable_non_qualifying, r.tax), (d("6000.00"), Some(d("540.00"))));
-        let r = compute(&lines, d("300000"), Some(d("50000")), date!(2026 - 12 - 31));
+        // 20k of other revenue within the de minimis is Qualifying Income: nothing is taxed.
+        let r = compute(&lines, d("300000"), None);
+        assert_eq!((r.non_qualifying_share, r.taxable_non_qualifying, r.tax), (d("0.00"), d("0.00"), Some(d("0.00"))));
+        // A permanent establishment's 7m (excluded) is taxed at 9% from the first dirham: no AED 375,000 band.
+        let pe = [lines[0].clone(), lines[1].clone(), line(Some("excluded"), "7000000")];
+        let r = compute(&pe, d("300000"), None);
+        assert!(r.de_minimis_met, "excluded revenue is outside the test");
+        assert_eq!(
+            (r.non_qualifying_share, r.taxable_non_qualifying, r.tax),
+            (d("87.50"), d("262500.00"), Some(d("23625.00")))
+        );
+        let r = compute(&pe, d("300000"), Some(d("50000")));
         assert_eq!((r.allocation.as_str(), r.tax), ("manual", Some(d("4500.00"))));
         // A loss leaves nothing to tax.
-        assert_eq!(compute(&lines, d("-5000"), None, date!(2026 - 12 - 31)).tax, Some(d("0.00")));
+        assert_eq!(compute(&pe, d("-5000"), None).tax, Some(d("0.00")));
     }
 
     #[test]
     fn negative_classes_and_the_limit_to_the_fils() {
-        let end = date!(2026 - 12 - 31);
         // Credit notes leave non-qualifying revenue negative: nothing is taxed, never a negative tax.
-        let r = compute(
-            &[line(Some("qualifying"), "1000000"), line(Some("non_qualifying"), "-50000")],
-            d("200000"),
-            None,
-            end,
-        );
+        let r =
+            compute(&[line(Some("qualifying"), "1000000"), line(Some("non_qualifying"), "-50000")], d("200000"), None);
         assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
         // Negative qualifying revenue cannot tax more than the whole taxable income.
-        let r =
-            compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None, end);
+        let r = compute(&[line(Some("qualifying"), "-100000"), line(Some("excluded"), "500000")], d("200000"), None);
         assert_eq!((r.taxable_non_qualifying, r.tax), (d("200000.00"), Some(d("18000.00"))));
         // A negative total must not flip the split: excluded income with qualifying credit notes is taxed...
-        let r =
-            compute(&[line(Some("qualifying"), "-200000"), line(Some("excluded"), "100000")], d("80000"), None, end);
+        let r = compute(&[line(Some("qualifying"), "-200000"), line(Some("excluded"), "100000")], d("80000"), None);
         assert_eq!((r.non_qualifying_share, r.tax), (d("100.00"), Some(d("7200.00"))));
         // ...and qualifying income is not taxed because non-qualifying credit notes exceed it.
-        let r = compute(
-            &[line(Some("qualifying"), "100000"), line(Some("non_qualifying"), "-200000")],
-            d("80000"),
-            None,
-            end,
-        );
+        let r =
+            compute(&[line(Some("qualifying"), "100000"), line(Some("non_qualifying"), "-200000")], d("80000"), None);
         assert_eq!((r.non_qualifying_share, r.tax), (d("0.00"), Some(d("0.00"))));
         // 5% of 1,000,000.11 is 50,000.0055: 50,000.01 exceeds it.
-        let r = compute(
-            &[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")],
-            d("0"),
-            None,
-            end,
-        );
+        let r =
+            compute(&[line(Some("qualifying"), "950000.10"), line(Some("non_qualifying"), "50000.01")], d("0"), None);
         assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("50000.00"), false));
+    }
+
+    /// FY2027 fails: FY2027 to FY2031 are taxed at the normal rates even if FY2028 meets the de minimis; FY2032 may
+    /// qualify again. A failure inside the window starts nothing new.
+    #[test]
+    fn status_lost_for_the_failing_period_and_the_next_four() {
+        let fails = |n: usize, at: &[(usize, &'static str)]| -> Vec<Option<&'static str>> {
+            (0..n).map(|i| at.iter().find(|x| x.0 == i).map(|x| x.1)).collect()
+        };
+        assert_eq!(lost(&fails(1, &[(0, "de_minimis")])), Some((0, "de_minimis")), "the failing period itself");
+        for n in 2..=5 {
+            assert_eq!(lost(&fails(n, &[(0, "de_minimis")])), Some((0, "de_minimis")), "period {n}");
+        }
+        assert_eq!(lost(&fails(6, &[(0, "de_minimis")])), None, "the fifth period after it qualifies again");
+        // Failing again inside the window (it was no QFZP then) does not extend it...
+        assert_eq!(lost(&fails(6, &[(0, "de_minimis"), (2, "substance")])), None);
+        // ...but failing once it is back starts a new one.
+        assert_eq!(lost(&fails(7, &[(0, "de_minimis"), (5, "audited_accounts")])), Some((5, "audited_accounts")));
+        assert_eq!(lost(&fails(4, &[])), None);
     }
 
     /// A margin-scheme sale is booked at its price less the VAT on its margins: each line weighs its own.

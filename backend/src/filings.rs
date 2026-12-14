@@ -699,7 +699,9 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     while earlier.len() < 8 {
         let Some(prev_day) = cursor.previous_day() else { break };
         let q = ct_period(&s, prev_day);
-        if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.end < first) {
+        // Nothing before the first Tax Period is one: the regular year holding the day before a short first period
+        // overlaps it.
+        if q.start < ct_start || s.ct_first.is_some_and(|(first, _)| q.start < first) {
             break;
         }
         cursor = q.start;
@@ -709,9 +711,22 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
 
     let mut losses = profile.opening_losses.clone();
     let mut prior = profile.history.clone();
-    for q in earlier {
+    // A Qualifying Free Zone Person's revenue is classified in every period replayed: postings derived once per basis.
+    let derived: [Vec<ledger::Posting>; 2] = if profile.qualifying_free_zone {
+        [books.postings(ledger::Basis::Accrual), books.postings(ledger::Basis::Cash)]
+    } else {
+        Default::default()
+    };
+    let postings = |b: corporate_tax::Basis| &derived[usize::from(b == corporate_tax::Basis::Cash)];
+    // A Qualifying Free Zone Person: why each Tax Period failed a condition, if it did, oldest first (`qfzp::lost`).
+    // shortcut: only the 8 periods replayed here are read; a chain of failures older than that is not seen (CT
+    // started in June 2023, so not before about 2035). Store the status per period when such histories appear.
+    let mut failed: Vec<Option<&'static str>> = Vec::new();
+    for q in &earlier {
+        let q = *q;
         let past = load(st, ctx, "ct", q).await?;
-        let snapshot = past.data.approved.as_ref().map(|a| &a.figures["ct_result"]).filter(|r| r.is_object());
+        let approved = past.data.approved.as_ref().map(|a| &a.figures);
+        let snapshot = approved.map(|a| &a["ct_result"]).filter(|r| r.is_object());
         let result: corporate_tax::Result = match snapshot.and_then(|r| serde_json::from_value(r.clone()).ok()) {
             Some(r) => r,
             None => {
@@ -731,6 +746,23 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
                 corporate_tax::compute(&input)
             }
         };
+        if profile.qualifying_free_zone {
+            // Filed periods keep what their approved figures say; the others are worked out again.
+            failed.push(match approved {
+                Some(a) if a["qfzp"].is_object() => {
+                    let conditions = serde_json::from_value(a["inputs"]["qfzp_conditions"].clone()).unwrap_or_default();
+                    qfzp_failure(a["qfzp"]["de_minimis_met"].as_bool().unwrap_or(true), &conditions)
+                }
+                None if result.taxable_person => {
+                    let lines = qfzp_lines(&books, postings(result.basis), &q, &profile, &past.data.qfzp_overrides);
+                    qfzp_failure(
+                        qfzp::compute(&lines, Decimal::ZERO, None).de_minimis_met,
+                        &past.data.ct.qfzp_conditions,
+                    )
+                }
+                _ => None,
+            });
+        }
         if result.taxable_person {
             losses = result.losses_after.clone();
             if !prior.iter().any(|p| p.start == q.start) {
@@ -761,11 +793,22 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let tp = transfer_pricing::schedule(parties, &txns);
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
 
-    // A Qualifying Free Zone Person: 0% on qualifying income, 9% on the rest, unless de minimis fails.
+    // A Qualifying Free Zone Person: 0% on Qualifying Income, 9% on the excluded revenue's share, unless this or
+    // one of the four Tax Periods before failed a condition (CT Law Art. 18(2); MD 229/2025 Art. 5(2)).
     let q = (profile.qualifying_free_zone && r.taxable_person).then(|| {
-        let lines = qfzp_lines(&books, r.basis, &f.period, &profile, &f.data.qfzp_overrides);
+        let lines = qfzp_lines(&books, postings(r.basis), &f.period, &profile, &f.data.qfzp_overrides);
         let manual = f.data.adjustments.get("qfzp_non_qualifying_income").copied();
-        (qfzp::compute(&lines, r.taxable_income, manual, f.period.end), lines)
+        let mut q = qfzp::compute(&lines, r.taxable_income, manual);
+        failed.push(qfzp_failure(q.de_minimis_met, &f.data.ct.qfzp_conditions));
+        if let Some((i, why)) = qfzp::lost(&failed) {
+            let from = earlier.get(i).map_or(f.period.start, |p| p.start);
+            let mut until = ct_period(&s, from);
+            for _ in 0..4 {
+                until = ct_period(&s, until.end.next_day().unwrap_or(until.end));
+            }
+            q.lose(from, why, until.end);
+        }
+        (q, lines)
     });
     if let Some(tax) = q.as_ref().and_then(|(q, _)| q.tax) {
         r.tax = tax;
@@ -793,7 +836,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "correction_needs_voluntary_disclosure", "warning", over);
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     for w in &r.warnings {
-        let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold"].contains(&w.as_str())
+        let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold", "exemption_pending"]
+            .contains(&w.as_str())
         {
             "info"
         } else {
@@ -824,6 +868,13 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         if !q.de_minimis_met {
             check(&mut checks, "ct_qfzp_de_minimis_breached", "error", vec![q.de_minimis_revenue.to_string()]);
         }
+        // Taxed at the normal rates: names the Tax Period that failed (this one or an earlier one).
+        check(&mut checks, "ct_qfzp_status_lost", "warning", q.status_lost_from.iter().cloned().collect());
+        // Asked only while the status holds: a period it is lost for is taxed at the normal rates whatever the answers.
+        let unanswered = qfzp::CONDITIONS
+            .iter()
+            .filter(|c| q.status_lost_from.is_none() && !f.data.ct.qfzp_conditions.contains_key(**c));
+        check(&mut checks, "ct_qfzp_conditions_unanswered", "warning", unanswered.map(|c| c.to_string()).collect());
     }
     if pl.tax.by_deductibility.get("pension").is_some_and(|v| *v > Decimal::ZERO) {
         check(&mut checks, "ct_pension_review", "info", vec!["pension".into()]);
@@ -853,7 +904,12 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             "corporate_tax": round2(ab.corporate_tax), "foreign_tax": round2(ab.foreign_tax),
             "owner_drawings": round2(ab.owner_drawings), "private_use": round2(ab.private_use),
             "connected_excess": round2(ab.connected_excess), "pension_excess": round2(ab.pension_excess),
-            "other": round2(ab.other), "total": r.add_backs,
+            "interest_specific": round2(ab.interest_specific), "other": round2(ab.other), "total": r.add_backs,
+        },
+        // Return section 9.2: interest expenditure and income (9.2.1), net of the Art. 31 add-back (Art. 30(5)).
+        "interest": {
+            "expense": round2(figures_on.interest_expense), "income": round2(figures_on.interest_income),
+            "net": round2(figures_on.net_interest), "excluded": input.interest_excluded,
         },
         "connected_persons_paid": round2(connected_paid),
         "transfer_pricing": tp,
@@ -1075,17 +1131,29 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
     Ok((fig, checks, inp))
 }
 
-/// The period's revenue, classified for a Qualifying Free Zone Person, on the basis the return uses.
+fn ledger_basis(b: corporate_tax::Basis) -> ledger::Basis {
+    if b == corporate_tax::Basis::Cash { ledger::Basis::Cash } else { ledger::Basis::Accrual }
+}
+
+/// The period's revenue, classified for a Qualifying Free Zone Person, from the postings of the basis the return uses.
 fn qfzp_lines(
     books: &ledger::Books,
-    basis: corporate_tax::Basis,
+    postings: &[ledger::Posting],
     p: &Period,
     profile: &corporate_tax::Profile,
     overrides: &BTreeMap<Uuid, String>,
 ) -> Vec<qfzp::Line> {
-    let basis = if basis == corporate_tax::Basis::Cash { ledger::Basis::Cash } else { ledger::Basis::Accrual };
     let income = |code: &str| books.account(code).kind == ledger::AccountType::Income;
-    qfzp::classify(&books.postings(basis), books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides)
+    qfzp::classify(postings, books.invoices(), income, p.start, p.end, &profile.qfzp_rules, overrides)
+}
+
+/// Why a Qualifying Free Zone Person's Tax Period failed (CT Law Art. 18(1); MD 229/2025 Art. 5(1)), if it did: the
+/// de minimis, or a condition its return answered "not met" (an unanswered one counts as met).
+fn qfzp_failure(de_minimis_met: bool, conditions: &BTreeMap<String, bool>) -> Option<&'static str> {
+    if !de_minimis_met {
+        return Some("de_minimis");
+    }
+    qfzp::CONDITIONS.into_iter().find(|c| conditions.get(*c) == Some(&false))
 }
 
 /// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
@@ -1610,6 +1678,9 @@ async fn update(
     if let Some(t) = req.ct.as_ref().and_then(|c| c.turnover) {
         e.decimal("ct.turnover", t, Decimal::ZERO, max, 2);
     }
+    if req.ct.as_ref().is_some_and(|c| c.qfzp_conditions.keys().any(|k| !qfzp::CONDITIONS.contains(&k.as_str()))) {
+        e.add("ct.qfzp_conditions", "invalid");
+    }
     e.finish()?;
     f.data.adjustments = req.adjustments.into_iter().map(|(k, v)| (k, round2(v))).collect();
     f.data.corrections = corrections;
@@ -1804,7 +1875,8 @@ async fn classification(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<V
             vec![],
             vec![],
         );
-        qfzp_lines(&books, corporate_tax::compute_basis(&input), &f.period, &profile, &f.data.qfzp_overrides)
+        let postings = books.postings(ledger_basis(corporate_tax::compute_basis(&input)));
+        qfzp_lines(&books, &postings, &f.period, &profile, &f.data.qfzp_overrides)
     } else {
         vec![]
     };

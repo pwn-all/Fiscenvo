@@ -137,7 +137,7 @@
 				? {
 						'excise.retail_price': !x.retail_price?.trim() ? 'required' : dec(x.retail_price),
 						'excise.standard_price': dec(x.standard_price),
-						'excise.content': dec(x.content),
+						'excise.content': CONTENT_CATEGORIES.includes(x.category) && !x.content?.trim() ? 'required' : dec(x.content),
 						'excise.volume_l': drink && !x.volume_l?.trim() ? 'required' : dec(x.volume_l),
 						'excise.sugar_g': dec(x.sugar_g)
 					}
@@ -309,7 +309,7 @@
 						<Field id="it-ex-drp" label={t('ex.retail_price')} bind:value={x.retail_price} inputmode="decimal" dir="ltr" hint={t('ex.retail_price_hint')} error={errors['excise.retail_price']} />
 						<Field id="it-ex-std" label={t('ex.standard_price')} bind:value={x.standard_price} optional inputmode="decimal" dir="ltr" hint={t('ex.standard_price_hint')} error={errors['excise.standard_price']} />
 						{#if CONTENT_CATEGORIES.includes(x.category)}
-							<Field id="it-ex-content" label={t('ex.content')} bind:value={x.content} optional inputmode="decimal" dir="ltr" hint={t('ex.content_hint')} error={errors['excise.content']} />
+							<Field id="it-ex-content" label={t('ex.content')} bind:value={x.content} inputmode="decimal" dir="ltr" hint={t('ex.content_hint')} error={errors['excise.content']} />
 						{/if}
 						{#if drink}
 							<Field id="it-ex-vol" label={t('ex.volume_l')} bind:value={x.volume_l} inputmode="decimal" dir="ltr" placeholder="0.33" hint={t('ex.volume_hint')} error={errors['excise.volume_l']} />

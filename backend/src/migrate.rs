@@ -1980,6 +1980,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         name: a.name.clone(),
         kind: a.kind,
         custom: true,
+        role: None,
     }));
 
     // Opening journal: the trial balance at the cut-over, by our accounts.
@@ -2023,6 +2024,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             name: clearing.name.clone(),
             kind: clearing.kind,
             custom: true,
+            role: None,
         });
         new_accounts.push(clearing);
     }

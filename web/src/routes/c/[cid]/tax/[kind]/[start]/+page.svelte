@@ -75,7 +75,8 @@
 				basis: next.ct.inputs.basis ?? next.ct.basis_requested,
 				cash_basis_approved: !!next.ct.inputs.cash_basis_approved,
 				loss_continuity: next.ct.inputs.loss_continuity ?? true,
-				turnover: next.ct.inputs.turnover ?? ''
+				turnover: next.ct.inputs.turnover ?? '',
+				qfzp_conditions: { ...(next.ct.inputs.qfzp_conditions ?? {}) }
 			};
 		refund = next.vat?.refund_requested ?? false;
 	}
@@ -213,7 +214,9 @@
 				? `/c/${cid}/bank`
 				: code === 'correction_needs_voluntary_disclosure'
 					? `/c/${cid}/tax/vat/${id}`
-					: `/c/${cid}/invoices/${id}`;
+					: code === 'excise_content_missing'
+						? `/c/${cid}/items?open=${id}`
+						: `/c/${cid}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -358,7 +361,7 @@
 			{#if f.ct}
 				<CtComputation {cid} ct={f.ct} {editable} bind:adj {adjErrors} bind:inputs={ctIn} bind:sbr onchange={save} />
 				{#if f.ct.qfzp}
-					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} />
+					<QfzpSection {cid} {start} q={f.ct.qfzp} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:conditions={ctIn.qfzp_conditions} onanswer={save} />
 				{/if}
 			{/if}
 

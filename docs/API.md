@@ -14,7 +14,7 @@ Each module documents its own endpoints and behaviour:
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |
-| Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover }`) |
+| Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions }` and the adjustment `interest_specific`, and show `ct.interest`) |
 | Tax Groups, transfer pricing disclosure, Qualifying Free Zone Persons | [CORPORATE-TAX.md](CORPORATE-TAX.md#api) (`PUT /ct-profile/related-parties`, `PUT /ct-profile/qfzp-rules`, `GET/PUT /filings/ct/:start/classification`, `GET /filings/ct/:start/transfer-pricing`, `PUT/DELETE /api/groups/:id/tax-group`, `GET /api/groups/:id/corporate-tax`) |
 | Items and inventory: locations and bins, transfers, stock counts, reorder points, stock valuation, batches and serials, expiry, kits and assembly, landed costs, per-location costing | [ITEMS.md](ITEMS.md) (`/items`, `/stock`, `/stock/locations`, `/stock/settings`, `/stock/options`, `/stock/transfers`, `/stock/counts`, `/stock/reorder`, `/stock/reorder/orders`, `/stock/valuation?date=&location=&format=csv\|xlsx\|pdf`, `/items/:id/movements?location=&format=`, `/stock/lots`, `/stock/lots/trace`, `/stock/fefo`, `/stock/lookup`, `/stock/expiry`, `/stock/assemblies`, `/stock/assemblies/:id/cancel`, `/stock/landed-costs`, `/stock/landed-costs/expenses`, `/stock/landed-costs/:id/cancel`, `/stock/receipts`) |
 | Point of sale: register sessions, sales (other currencies, offline sync), refunds, card terminals, X/Z reports | [POS.md](POS.md#api) (`/pos`, `/pos/settings`, `/pos/items`, `/pos/scan`, `/pos/customers`, `/pos/sessions`, `/pos/sessions/:id/{cash,close,void,report}`, `/pos/sales`, `/pos/sales/:id`, `/pos/sales/:id/refund`, `/pos/terminals`, `/pos/terminal/{sale,status,cancel,refund}`) |
@@ -496,8 +496,11 @@ type Line = {
                                    // the line that leaves nothing of it (a credit note's: of what its invoice deducted)
   asset_id?: string;               // sells this fixed asset (the register's id): S, Z or E, once per document, not with
                                    // item_id, deposits, agent or margin invoices; on issue the asset is disposed of at the
-                                   // tax date with the line's net as proceeds, a credit note of the whole sale takes it
-                                   // back (LEDGER.md "Selling a fixed asset"). 409 asset_disposed; 422 lines.N.asset_id
+                                   // tax date with the line's net as proceeds (other income on that date), a credit note
+                                   // of the whole sale takes it back (LEDGER.md "Selling a fixed asset"). Needs full
+                                   // accounting access to save, issue or draft a note of it (403 area_restricted).
+                                   // 409 asset_disposed, period_locked (a capital assets scheme entry in closed books);
+                                   // 422 lines.N.asset_id
 };
 
 type Payment = { id: string; date: string; amount: string; method: string; reference?: string;
@@ -1166,7 +1169,8 @@ type Filing = {
     // ({ year_start, year_end, basis, input_tax, supplies, percent, computed, recovered, recoverable, adjustment,
     // actual_use: { method, percent, recoverable, threshold, adjustment } | null }) | null, capital_assets: the capital
     // assets scheme years it reports ([{ asset_id, name, year, intervals, year_start, year_end, input_tax,
-    // initial_percent, percent, after_disposal, adjustment }]), and adjustment: all of them, box 9's computed adjustment.
+    // initial_percent, percent, after_disposal, reversal?, adjustment }]; `reversal`: a year a sale settled, taken back
+    // on the day a credit note returned the asset), and adjustment: all of them, box 9's computed adjustment.
     // Also present (without exempt supplies) when the period reports a capital assets scheme year.
     recovery?: object;
   };

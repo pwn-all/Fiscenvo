@@ -85,7 +85,13 @@ Cabinet Decision No. 197 of 2025, Art. 10, from 1 January 2026:
 - **Minimum excise price**: AED 0.4 per cigarette and AED 0.1 per gram of water-pipe and similar tobacco
   since 1 December 2019 (Cabinet Decision No. 55 of 2019, Art. 2); AED 1 per ml of e-liquid added from
   1 September 2026 by Cabinet Decision No. 137 of 2026 (Art. 2), which replaced it. The item's "content
-  per unit" holds the number of cigarettes, grams or ml.
+  per unit" holds the number of cigarettes, grams or ml, and is required for cigarettes, tobacco and e-liquids
+  (`422 excise.content`). Example (tested): 10 ml of e-liquid at a designated price of AED 6 is taxed on the AED 10
+  minimum from 1 September 2026 and on half of 6 the day before. Goods of these categories saved before the content
+  was required are listed by the return's `excise_content_missing` check, and a registered company's movements,
+  transfers, counts and invoices of them dated from the start of their minimum price are refused (`422
+  excise.content: required`) until the content is entered. Entering it is refused only when it would change the tax
+  of a filed return or closed books (`409 excise_filed`); devices and drinks have no minimum.
 - **Rounding** (Art. 10(4)): the tax of one unit is rounded to four decimals, then the total to the fils, both
   half away from zero, as VAT rounds ("simple arithmetic rules", RD Appendix 2): 0.355 l × AED 0.79 = 0.28045
   gives 0.2805. Until December 2026 the four decimals rounded a midpoint to even (0.2804): the movements of a
@@ -196,6 +202,14 @@ movements, transfers sent, received or cancelled, stock count approvals and invo
 `409 period_locked` when they touch excise goods. Documents without excise goods are not affected; they
 follow the VAT period lock.
 
+### Transfers and the FTA's reference
+
+A transfer in or out of a designated zone takes the FTA's reference for the movement (its declaration or licence
+reference, `fta_reference`, up to 50 characters): on the draft, or on the transfer once sent or received, when it
+is the only change (the rest of a sent transfer stays as it is, `409 status`). The Excise FAF writes it as
+TransferID and keeps our own number (`TR-…`) in MovementDetails; a zone transfer without one keeps our number and
+the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_reference`).
+
 ## Ledger
 
 | Event | Debit | Credit |
@@ -290,5 +304,6 @@ type ExciseItem = { category: 'cigarettes' | 'tobacco' | 'e_liquid' | 'e_device'
   stamps: boolean };           // needs digital tax stamps
 // ItemData.excise?: ExciseItem (track_stock required); Location.designated_zone?: string (≤ 20),
 // Location.zone_customs: boolean; MovementData.excise?: 'import' | 'production' (receipts) |
-// 'input' | 'consumed' | 'lost' | 'destroyed' (negative adjustments); MovementData.permit_no?: string (≤ 20)
+// 'input' | 'consumed' | 'lost' | 'destroyed' (negative adjustments); MovementData.permit_no?: string (≤ 20);
+// TransferInput.fta_reference?: string (≤ 50). `content` is required for cigarettes, tobacco and e_liquid.
 ```

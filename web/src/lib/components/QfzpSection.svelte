@@ -6,14 +6,36 @@
 	import { get, put } from '#lib/api.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { money } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
-	import { QFZP_CLASSES, QFZP_RULE_KINDS, type Classification, type QfzpClass, type QfzpResult, type QfzpRule } from '#lib/ct.ts';
+	import { QFZP_CLASSES, QFZP_CONDITIONS, QFZP_RULE_KINDS, type Classification, type QfzpClass, type QfzpResult, type QfzpRule } from '#lib/ct.ts';
 	import type { CtProfile, Customer } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
-	let { cid, start, q, editable, onchange }: { cid: string; start: string; q: QfzpResult; editable: boolean; onchange: () => void } = $props();
+	let {
+		cid,
+		start,
+		q,
+		editable,
+		onchange,
+		conditions = $bindable(),
+		onanswer
+	}: {
+		cid: string;
+		start: string;
+		q: QfzpResult;
+		editable: boolean;
+		onchange: () => void;
+		/** This return's answers to the other conditions (saved with the return through `onanswer`). */
+		conditions: Record<string, boolean> | undefined;
+		onanswer: () => void;
+	} = $props();
+
+	function answer(c: string, met: boolean) {
+		conditions = { ...(conditions ?? {}), [c]: met };
+		onanswer();
+	}
 
 	const LIMIT_ROWS = 200;
 	let rules = $state<QfzpRule[]>([]);
@@ -103,14 +125,32 @@
 
 <section class="card stack">
 	<div class="card-title"><h2>{t('qz.title')}</h2></div>
-	<p class="small muted">{t('qz.intro')}</p>
+	<p class="small muted">{t('qz.intro_excluded')}</p>
 
 	<div class="row between">
 		<span class="label">{t('qz.de_minimis')}</span>
 		<span class="badge {q.de_minimis_met ? 'ok' : 'danger'}">{q.de_minimis_met ? t('qz.met') : t('qz.breached')}</span>
 	</div>
 	<p class="small">{t('qz.de_minimis_line', { amount: money(q.de_minimis_revenue), limit: money(q.de_minimis_limit), total: money(q.total_revenue) })}</p>
-	{#if !q.de_minimis_met}<div class="alert danger" role="alert">{t('qz.lost', { date: q.status_lost_until ?? '' })}</div>{/if}
+	{#if q.status_lost_from}
+		<div class="alert danger" role="alert">{t('qz.status_lost', { from: date(q.status_lost_from), until: date(q.status_lost_until ?? ''), reason: tc('qz.reason', q.status_lost_reason ?? 'de_minimis') })}</div>
+	{:else if !q.de_minimis_met}
+		<div class="alert danger" role="alert">{t('qz.lost', { date: q.status_lost_until ?? '' })}</div>
+	{/if}
+
+	<h3>{t('qz.conditions')}</h3>
+	<p class="small muted">{t('qz.conditions_hint')}</p>
+	<ul class="list conds">
+		{#each QFZP_CONDITIONS as c (c)}
+			<li class="cond">
+				<span class="grow">{tc('qz.cond', c)}</span>
+				<span class="row yn" role="radiogroup" aria-label={tc('qz.cond', c)}>
+					<label class="check"><input type="radio" name="qz-{c}" checked={conditions?.[c] === true} disabled={!editable} onchange={() => answer(c, true)} /><span>{t('qz.cond_met')}</span></label>
+					<label class="check"><input type="radio" name="qz-{c}" checked={conditions?.[c] === false} disabled={!editable} onchange={() => answer(c, false)} /><span>{t('qz.cond_failed')}</span></label>
+				</span>
+			</li>
+		{/each}
+	</ul>
 
 	<dl class="qz">
 		<dt>{t('qz.qualifying')}</dt><dd class="num">{money(q.qualifying)}</dd>
@@ -121,7 +161,7 @@
 	{#if q.tax !== null}
 		<dl class="qz result">
 			<dt>{t('qz.share', { pct: q.non_qualifying_share })}</dt><dd></dd>
-			<dt>{t('qz.taxable_nq')}</dt><dd class="num">{money(q.taxable_non_qualifying)}</dd>
+			<dt>{t('qz.taxable_excluded')}</dt><dd class="num">{money(q.taxable_non_qualifying)}</dd>
 			<dt class="strong">{t('qz.tax')}</dt><dd class="num strong">{money(q.tax)}</dd>
 		</dl>
 		<p class="small muted">{tc('qz.allocation', q.allocation)}</p>
@@ -217,6 +257,23 @@
 	.rule {
 		gap: var(--s1);
 		padding-block: 8px;
+	}
+	.cond {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		align-items: center;
+		gap: var(--s2);
+		padding-block: 8px;
+	}
+	.yn {
+		gap: var(--s2);
+		flex-wrap: nowrap;
+	}
+	@media (max-width: 639px) {
+		.cond {
+			grid-template-columns: 1fr;
+			gap: 6px;
+		}
 	}
 	.add {
 		grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

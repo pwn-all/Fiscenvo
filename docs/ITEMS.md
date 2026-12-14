@@ -246,8 +246,8 @@ a closed period is refused (`409 period_locked`).
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
-| GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity, lots?, to_bin? }], notes? }` (1–200 lines, stock items, two different active locations) |
-| GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft |
+| GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity, lots?, to_bin? }], notes?, fta_reference? }` (1–200 lines, stock items, two different active locations; `fta_reference` ≤ 50: the FTA's reference of a movement in or out of a designated zone, [EXCISE.md](EXCISE.md#transfers-and-the-ftas-reference)) |
+| GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft; on a sent or received transfer only `fta_reference` can change (anything else: `409 status`) |
 | POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date? }` (default today); `409 status` when not possible |
 
 ## Stock counts

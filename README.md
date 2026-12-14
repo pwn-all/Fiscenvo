@@ -173,7 +173,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - **Transfer pricing disclosure**: tag related parties and connected persons, aggregate their
     transactions by type and see whether the AED 40M / 4M / 500K schedules are required; CSV, XLSX, PDF.
   - **Qualifying Free Zone Persons**: revenue classified by rule or per document, the de minimis test
-    (5% / AED 5M) and 0% / 9% on qualifying and other income.
+    (5% / AED 5M; within it only excluded revenue is taxed at 9%), the yearly conditions, and the loss of the
+    status for the failing period and the next four.
+  - **Exempt Persons**: the exemption's category, approval and date stop the computation and list what is still
+    due; **net interest** from the interest accounts with the AED 12M limitation warning and the related-party add-back.
 - **Email reminders** before VAT and CT deadlines, plus notices for e-invoicing and VAT-refund
   deadlines.
 - An **automatic EmaraTax submission bridge** for FTA-approved integrators. There is no public FTA API, so the
@@ -390,7 +393,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   goods with the 2026 rates (sugar bands for sweetened drinks, minimum prices for tobacco), duty-suspended
   designated zones, imports, production, releases and deductions read from stock, the monthly EX200 return
   with its EX201/EX202A/EX202B/EX203 lines, ledger postings, digital tax stamp records with a release rule,
-  and the Excise FAF ([details](docs/EXCISE.md)).
+  and the Excise FAF with the FTA's transfer references, the stock held at registration, foreign-currency
+  purchases and a read-back check ([details](docs/EXCISE.md)).
 
 **Payments**
 

@@ -307,6 +307,10 @@ pub struct InvoiceDoc {
     /// Its custom fields marked "print", frozen on issue like the buyer (docs/CUSTOMIZATION.md).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub printed: Vec<Attribute>,
+    /// Set on issue: its fixed-asset lines' income is booked on its date of supply, the day their disposal is
+    /// (`ledger::document_postings`). Documents issued before keep it on their issue date, so closed books never move.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asset_income_on_supply: bool,
 }
 
 /// Goods change hands: an invoice (not a debit note, which only raises the consideration) or a credit
@@ -458,6 +462,17 @@ pub async fn load_any(st: &AppState, ctx: &CompanyCtx, id: Uuid, write: bool) ->
 /// routes, it needs the purchases area too (`access.rs`).
 pub fn need_purchases(ctx: &CompanyCtx, kind: &str, write: bool) -> AppResult<()> {
     if kind == "self_billed" { ctx.need(crate::access::Area::Purchases, write) } else { Ok(()) }
+}
+
+/// A line selling or returning a fixed asset changes the register (`ledger::sell_assets`): beyond the sales area of the
+/// invoice routes it needs full Accounting access, as a value set on a record needs that record's area
+/// (docs/SECURITY-MODEL.md "Access per area").
+pub fn need_assets(ctx: &CompanyCtx, input: &InvoiceInput) -> AppResult<()> {
+    if input.lines.iter().any(|l| l.asset_id.is_some()) {
+        ctx.need(crate::access::Area::Accounting, true)
+    } else {
+        Ok(())
+    }
 }
 
 /// `need_purchases` for an invoice by id, trashed or not (trash restore, amendment history).
@@ -1013,6 +1028,7 @@ pub async fn insert_draft_in(
     normalize(&mut input);
     validate(&input)?;
     need_purchases(ctx, &input.kind, true)?;
+    need_assets(ctx, &input)?;
     // On the caller's connection: asking the pool for a second one while holding the run's row lock can
     // starve the pool when many companies automate at once.
     let exists: bool = sqlx::query_scalar(
@@ -1052,6 +1068,7 @@ pub async fn insert_draft(st: &AppState, ctx: &CompanyCtx, mut input: InvoiceInp
     ctx.require(Role::Accountant)?;
     normalize(&mut input);
     need_purchases(ctx, &input.kind, true)?;
+    need_assets(ctx, &input)?;
     let fx_source = vat_rate(st, ctx, &mut input).await?;
     validate(&input)?;
     let customer = customers::load(&st.db, ctx, input.customer_id.unwrap())
@@ -1111,6 +1128,7 @@ pub async fn update(
     if s.issued() {
         return Err(AppError::conflict("conflict", "Issued documents cannot be edited; issue a credit note instead"));
     }
+    need_assets(&ctx, &input)?;
     let changed = sales_fields(&st, &ctx, Some(id), &mut input).await?;
     // A self-billed invoice and a self-billed credit note share their kind: neither turns into the other.
     if input.kind != s.kind || input.credit() != s.doc.input.credit() {
@@ -1178,6 +1196,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
     }
+    need_assets(ctx, &s.doc.input)?;
     let seller = ctx.profile(&st.db).await?;
     let customer = customers::load(
         &st.db,
@@ -1246,6 +1265,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     if credit {
         s.doc.input.supply_date = None;
     }
+    s.doc.asset_income_on_supply = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
@@ -1492,6 +1512,7 @@ async fn note_draft(
     let kind = input.kind.clone();
     normalize(&mut input);
     validate(&input)?;
+    need_assets(ctx, &input)?;
     let new_id = Uuid::now_v7();
     let doc = InvoiceDoc {
         input,

@@ -3,22 +3,38 @@
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
-	import { t } from '#lib/i18n/index.svelte.ts';
-	import type { CtProfile } from '#lib/types.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { accountName, type Account } from '#lib/ledger.ts';
+	import { EXEMPTION_CATEGORIES, type CtProfile, type Exemption } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 
 	let { cid }: { cid: string } = $props();
 	let p = $state<CtProfile | null>(null);
 	let errs = $state<Record<string, string>>({});
+	// Kept while the box is unticked, so ticking it again brings the details back.
+	let ex = $state<Exemption>({ category: 'f', applied_on: '', approved_ref: '', effective_from: '' });
+	let accounts = $state<Account[]>([]);
+	let pick = $state('');
 
 	onMount(async () => {
 		try {
 			p = await get<CtProfile>(`/api/companies/${cid}/ct-profile`);
+			p.interest_accounts ??= [];
+			if (p.exemption) ex = { ...p.exemption };
 		} catch (e) {
 			toastError(e);
 		}
+		// Optional: members without the accounting area keep the profile without the account picker.
+		get<Account[]>(`/api/companies/${cid}/ledger/accounts`).then((a) => (accounts = a), () => {});
 	});
+
+	const roleAccounts = $derived(accounts.filter((a) => a.role?.startsWith('interest_')));
+	const taggable = $derived(accounts.filter((a) => (a.type === 'income' || a.type === 'expense') && !a.role && !p?.interest_accounts.includes(a.code)));
+	const label = (code: string) => {
+		const a = accounts.find((x) => x.code === code);
+		return a ? `${a.code} ${accountName(a)}` : code;
+	};
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -27,9 +43,11 @@
 		try {
 			p = await put<CtProfile>(`/api/companies/${cid}/ct-profile`, {
 				...p,
+				exemption: p.exempt ? ex : null,
 				opening_losses: p.opening_losses.filter((l) => l.origin_end && l.amount),
 				history: p.history.filter((h) => h.start && h.end && h.revenue)
 			});
+			p.interest_accounts ??= [];
 			toast(t('ctp.saved'));
 		} catch (err) {
 			errs = fieldErrors(err);
@@ -73,6 +91,40 @@
 					<label class="check"><input type="checkbox" bind:checked={p.mne_member} /><span>{t('ctp.mne')}</span></label>
 					<label class="check"><input type="checkbox" bind:checked={p.exempt} /><span>{t('ctp.exempt')}</span></label>
 				</div>
+				{#if p.exempt}
+					<div class="sub stack">
+						<div class="grid c2">
+							<Field id="ctp-ex-cat" label={t('ctp.ex_category')} bind:value={ex.category} options={EXEMPTION_CATEGORIES.map((c) => ({ value: c, label: tc('ctp.ex_cat', c) }))} error={errs['exemption.category']} />
+							<Field id="ctp-ex-ref" label={t('ctp.ex_ref')} bind:value={ex.approved_ref} optional maxlength={50} dir="ltr" error={errs['exemption.approved_ref']} />
+							<Field id="ctp-ex-applied" label={t('ctp.ex_applied')} type="date" bind:value={ex.applied_on} optional error={errs['exemption.applied_on']} />
+							<Field id="ctp-ex-from" label={t('ctp.ex_from')} type="date" bind:value={ex.effective_from} optional hint={t('ctp.ex_from_hint')} error={errs['exemption.effective_from']} />
+						</div>
+						<p class="small muted">{t('ctp.ex_duties')}</p>
+					</div>
+				{/if}
+
+				<span class="section-title">{t('ctp.interest')}</span>
+				<p class="small muted">
+					{t('ctp.interest_hint')}
+					{#if roleAccounts.length}{t('ctp.interest_roles', { accounts: roleAccounts.map((a) => label(a.code)).join(', ') })}{/if}
+				</p>
+				<label class="check"><input type="checkbox" bind:checked={p.bank_or_insurer} /><span>{t('ctp.bank_or_insurer')}</span></label>
+				{#if p.interest_accounts.length}
+					<ul class="tags row" aria-label={t('ctp.interest_accounts')}>
+						{#each p.interest_accounts as code (code)}
+							<li class="badge info">
+								<span dir="auto">{label(code)}</span>
+								{#if isAdmin()}<button type="button" class="btn ghost sm icon" aria-label={t('common.delete')} onclick={() => (p!.interest_accounts = p!.interest_accounts.filter((c) => c !== code))}><Icon name="x" size={14} /></button>{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				{#if taggable.length}
+					<div class="row line">
+						<Field id="ctp-int-acc" label={t('ctp.interest_account')} bind:value={pick} options={[{ value: '', label: '—' }, ...taggable.map((a) => ({ value: a.code, label: label(a.code) }))]} error={errs['interest_accounts']} />
+						<button type="button" class="btn sm" disabled={!pick} onclick={() => ((p!.interest_accounts = [...p!.interest_accounts, pick]), (pick = ''))}><Icon name="plus" size={16} />{t('ctp.add_interest_account')}</button>
+					</div>
+				{/if}
 
 				<span class="section-title">{t('ctp.opening_losses')}</span>
 				<p class="small muted">{t('ctp.opening_losses_hint')}</p>
@@ -103,6 +155,26 @@
 </section>
 
 <style>
+	.sub {
+		padding-inline-start: var(--s3);
+		border-inline-start: 2px solid var(--border);
+	}
+	.tags {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	.tags .badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.tags .btn {
+		min-height: 24px;
+		width: 24px;
+	}
 	.line {
 		align-items: flex-end;
 		flex-wrap: nowrap;

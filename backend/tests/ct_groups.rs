@@ -280,15 +280,12 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     ceo.ok("PUT", &format!("{fct}/classification"), Some(json!({ "qfzp": { local.clone(): "non_qualifying" } }))).await;
     let f = ceo.ok("GET", &fct, None).await;
     let q = &f["ct"]["qfzp"];
-    // 90,000 of 2,090,000 is below 5% (104,500): 0% on qualifying income, 9% on the non-qualifying
-    // share of the 1,090,000 taxable income, with no AED 375,000 band.
+    // 90,000 of 2,090,000 is below 5% (104,500): within the de minimis it is Qualifying Income too
+    // (CD 100/2023 Art. 3(1)(d)), so nothing is taxed.
     assert_eq!((q["de_minimis_limit"].as_str(), q["de_minimis_met"].as_bool()), (Some("104500.00"), Some(true)), "{q}");
-    assert_eq!(
-        (q["taxable_non_qualifying"].as_str(), f["ct"]["tax_due"].as_str()),
-        (Some("46937.80"), Some("4224.40"))
-    );
+    assert_eq!((q["taxable_non_qualifying"].as_str(), f["ct"]["tax_due"].as_str()), (Some("0.00"), Some("0.00")));
     assert!(!has_check(&f, "ct_qfzp_unclassified") && !has_check(&f, "ct_qfzp_de_minimis_breached"));
-    // The adviser's own allocation replaces the revenue share.
+    // The adviser's own figure for the income taxed at 9% replaces the revenue share.
     let f = ceo.ok("PUT", &fct, Some(json!({ "adjustments": { "qfzp_non_qualifying_income": "100000" } }))).await;
     assert_eq!(
         (f["ct"]["qfzp"]["allocation"].as_str(), f["ct"]["tax_due"].as_str()),

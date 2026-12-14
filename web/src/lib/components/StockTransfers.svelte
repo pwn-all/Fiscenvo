@@ -23,7 +23,8 @@
 	let open = $state(false);
 	let current = $state<Transfer | null>(null);
 	let editing = $state(false);
-	let f = $state({ from_location_id: '', to_location_id: '', lines: [] as TransferLine[], notes: '' });
+	let f = $state({ from_location_id: '', to_location_id: '', lines: [] as TransferLine[], notes: '', fta_reference: '' });
+	let ref = $state('');
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
 	let when = $state(today());
@@ -35,6 +36,10 @@
 	const binsOf = (id: string) => locations.find((l) => l.id === id)?.bins ?? [];
 	const fromBins = $derived(binsOf(f.from_location_id));
 	const toBins = $derived(binsOf(f.to_location_id));
+	// A movement in or out of a designated zone carries the FTA's reference (docs/EXCISE.md, docs/FAF.md).
+	const isZone = (id: string) => !!locations.find((l) => l.id === id)?.designated_zone;
+	const zoneMove = (from: string, to: string) => isZone(from) || isZone(to);
+	const refEditable = $derived(!!current && canWrite() && zoneMove(current.from_location_id, current.to_location_id) && (current.status === 'sent' || current.status === 'received'));
 	const lotText = (l: { lot?: string | null; bin?: string | null; quantity: string }) => [l.lot, l.bin].filter(Boolean).join(' · ') + (l.lot && Number(l.quantity) === 1 ? '' : ` × ${num(l.quantity)}`);
 
 	async function load() {
@@ -51,7 +56,7 @@
 
 	function start() {
 		current = null;
-		f = { from_location_id: active[0]?.id ?? '', to_location_id: active[1]?.id ?? '', lines: [{ item_id: '', quantity: '', lots: [] }], notes: '' };
+		f = { from_location_id: active[0]?.id ?? '', to_location_id: active[1]?.id ?? '', lines: [{ item_id: '', quantity: '', lots: [] }], notes: '', fta_reference: '' };
 		errs = {};
 		editing = true;
 		open = true;
@@ -61,12 +66,19 @@
 		current = x;
 		editing = false;
 		when = today();
+		ref = x.fta_reference ?? '';
 		open = true;
 	}
 
 	function edit() {
 		const x = current!;
-		f = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines.map((l) => ({ ...l, lots: (l.lots ?? []).map((y) => ({ ...y })) })), notes: x.notes ?? '' };
+		f = {
+			from_location_id: x.from_location_id,
+			to_location_id: x.to_location_id,
+			lines: x.lines.map((l) => ({ ...l, lots: (l.lots ?? []).map((y) => ({ ...y })) })),
+			notes: x.notes ?? '',
+			fta_reference: x.fta_reference ?? ''
+		};
 		errs = {};
 		editing = true;
 	}
@@ -96,7 +108,8 @@
 					lots: l.lots?.length && (trackingOf(l.item_id) !== 'none' || fromBins.length) ? l.lots : undefined,
 					to_bin: toBins.length ? l.to_bin || null : null
 				})),
-				notes: f.notes.trim() || undefined
+				notes: f.notes.trim() || undefined,
+				fta_reference: zoneMove(f.from_location_id, f.to_location_id) ? f.fta_reference.trim() || undefined : undefined
 			};
 			const x = current
 				? await put<Transfer>(`/api/companies/${cid}/stock/transfers/${current.id}`, body)
@@ -107,6 +120,23 @@
 		} catch (err) {
 			errs = fieldErrors(err);
 			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	// Sent or received, only the reference can still change: the rest goes back as it is.
+	async function saveRef() {
+		const x = current!;
+		busy = true;
+		errs = {};
+		try {
+			const body = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines, notes: x.notes ?? undefined, fta_reference: ref.trim() || undefined };
+			upsert(await put<Transfer>(`/api/companies/${cid}/stock/transfers/${x.id}`, body));
+			toast(t('stk.fta_reference_saved'));
+		} catch (e) {
+			errs = fieldErrors(e);
+			toastError(e);
 		} finally {
 			busy = false;
 		}
@@ -203,6 +233,9 @@
 				{/each}
 				<div><button type="button" class="btn sm" onclick={() => f.lines.push({ item_id: '', quantity: '', lots: [] })}><Icon name="plus" size={16} />{t('stk.add_line')}</button></div>
 			</fieldset>
+			{#if zoneMove(f.from_location_id, f.to_location_id)}
+				<Field id="tr-ref" label={t('stk.fta_reference')} hint={t('stk.fta_reference_hint')} bind:value={f.fta_reference} optional maxlength={50} dir="ltr" error={errs.fta_reference} />
+			{/if}
 			<Field id="tr-notes" label={t('stk.notes')} type="textarea" rows={2} bind:value={f.notes} optional maxlength={1000} error={errs.notes} />
 			<div class="row end">
 				<button type="button" class="btn" onclick={() => (current ? (editing = false) : (open = false))}>{t('common.cancel')}</button>
@@ -220,7 +253,17 @@
 				{#if current.received_date}<dt>{t('stk.received_on')}</dt><dd>{date(current.received_date)}</dd>{/if}
 				{#if current.created_by}<dt>{t('stk.created_by')}</dt><dd>{current.created_by}</dd>{/if}
 				{#if current.notes}<dt>{t('stk.notes')}</dt><dd>{current.notes}</dd>{/if}
+				{#if current.fta_reference && !refEditable}<dt>{t('stk.fta_reference')}</dt><dd dir="ltr">{current.fta_reference}</dd>{/if}
 			</dl>
+			{#if refEditable}
+				<div class="stack tight">
+					<div class="row ref">
+						<div class="grow"><Field id="tr-ref-late" label={t('stk.fta_reference')} bind:value={ref} optional maxlength={50} dir="ltr" error={errs.fta_reference} /></div>
+						<button type="button" class="btn" disabled={busy || ref.trim() === (current.fta_reference ?? '')} onclick={saveRef}>{t('common.save')}</button>
+					</div>
+					<p class="small muted">{t('stk.fta_reference_hint')}</p>
+				</div>
+			{/if}
 			<div class="table-wrap">
 				<table class="table">
 					<thead><tr><th>{t('stk.item')}</th><th class="num">{t('stk.quantity')}</th></tr></thead>
@@ -295,6 +338,11 @@
 	.actions {
 		align-items: flex-end;
 		flex-wrap: wrap;
+	}
+	.ref {
+		align-items: flex-end;
+		flex-wrap: nowrap;
+		gap: var(--s1);
 	}
 	.when {
 		width: 11rem;

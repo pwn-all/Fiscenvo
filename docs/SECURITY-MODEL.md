@@ -186,6 +186,10 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   returns pay, Payroll never the HR profile). An HR manager is an admin with payroll set to **none**.
   Self-service (`/people/me`) is outside every area: it returns only the employee record linked to the
   caller's login, and it is the one HR route the employee role reaches ([PEOPLE.md](PEOPLE.md#who-sees-what)).
+- **Fixed assets on invoices.** An invoice or credit note line that names a fixed asset (`asset_id`) sells it or
+  brings it back, changing the register: saving such a draft, issuing it and drafting a credit or debit note of an
+  invoice that has one need full accounting access too (`invoices::need_assets`, `403 area_restricted`). The invoice
+  editor says so on the line, and **Sell on an invoice** shows only with full accounting access.
 - **Links across areas.** A file linked to a record needs both areas: linking needs a view of the record's
   area (and of the areas it shows: a delivery note's inventory), a link to a record a member cannot see is
   left out of what they are shown (its label is that area's data) and kept when they save the file, and a

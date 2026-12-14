@@ -41,6 +41,8 @@ export type TpTxn = {
 export type TpManual = { party: string; type: TpType; income: boolean; amount: string; description: string };
 
 export const QFZP_CLASSES = ['qualifying', 'non_qualifying', 'excluded'] as const;
+/** Conditions besides the de minimis a return answers for its Tax Period (CT Law Art. 18(1); MD 229/2025 Art. 5(1)). */
+export const QFZP_CONDITIONS = ['substance', 'audited_accounts', 'no_election', 'transfer_pricing'] as const;
 export type QfzpClass = (typeof QFZP_CLASSES)[number];
 export const QFZP_RULE_KINDS = ['item', 'customer', 'item_type', 'account'] as const;
 export type QfzpRule = { by: (typeof QFZP_RULE_KINDS)[number]; key: string; class: QfzpClass };
@@ -59,6 +61,9 @@ export type QfzpResult = {
 	taxable_non_qualifying: string;
 	allocation: 'revenue_share' | 'manual';
 	tax: string | null;
+	/** The status is lost: the first day of the Tax Period that failed, why, and the end of the fourth period after it. */
+	status_lost_from?: string | null;
+	status_lost_reason?: string | null;
 	status_lost_until: string | null;
 };
 /** Documents behind the QFZP split and the transfer pricing schedule of one CT return. */

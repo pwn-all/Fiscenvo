@@ -127,6 +127,9 @@ pub async fn load_profile(st: &AppState, ctx: &CompanyCtx) -> AppResult<Profile>
 pub const CATEGORIES: [&str; 7] =
     ["cigarettes", "tobacco", "e_liquid", "e_device", "energy", "sweetened", "carbonated"];
 
+/// Categories with a minimum excise price per cigarette, gram or ml (`minimum_price`): their content is required.
+pub const CONTENT_CATEGORIES: [&str; 3] = ["cigarettes", "tobacco", "e_liquid"];
+
 /// What an item needs for its tax (encrypted with the item).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -176,6 +179,17 @@ impl ExciseItem {
         if matches!(self.category.as_str(), "sweetened" | "carbonated") && self.volume_l.is_none() {
             e.add("excise.volume_l", "required");
         }
+        // Without it the minimum excise price would be nil (CD 55/2019 and CD 137/2026, Art. 2).
+        if CONTENT_CATEGORIES.contains(&self.category.as_str()) && self.content.is_none() {
+            e.add("excise.content", "required");
+        }
+    }
+
+    /// Saved before the content was required: a taxable event on `date` would miss the minimum price.
+    pub fn content_missing(&self, date: Date) -> bool {
+        CONTENT_CATEGORIES.contains(&self.category.as_str())
+            && self.content.is_none()
+            && date >= minimum_price_from(&self.category)
     }
 }
 
@@ -631,18 +645,32 @@ pub async fn filed_periods(db: &sqlx::PgPool, company: Uuid) -> AppResult<Vec<(D
     Ok(out)
 }
 
-/// Refuses a change to excise goods dated in a filed excise period (`409 period_locked`).
+/// Refuses a change to excise goods dated in a filed excise period (`409 period_locked`), and, for a registered company,
+/// one dated from the start of their minimum price while their content is missing (`422 excise.content`: the tax would
+/// miss the minimum; such goods saved before it was required are listed by the `excise_content_missing` check).
 pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: &[Uuid]) -> AppResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
     let filed = filed_periods(&st.db, ctx.id).await?;
-    if !filed.iter().any(|(s, e)| *s <= date && date <= *e) {
-        return Ok(());
+    if filed.iter().any(|(s, e)| *s <= date && date <= *e) {
+        let excise =
+            items::load_items(st, ctx).await?.iter().any(|i| item_ids.contains(&i.id) && i.data.excise.is_some());
+        if excise {
+            return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
+        }
     }
-    let excise = items::load_items(st, ctx).await?.iter().any(|i| item_ids.contains(&i.id) && i.data.excise.is_some());
-    if excise {
-        return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
+    if load_profile(st, ctx).await?.active_on(date) {
+        for (k, id) in item_ids.iter().enumerate() {
+            if item_ids[..k].contains(id) {
+                continue;
+            }
+            // An unknown id is the caller's own field error.
+            let Ok(item) = items::load_item(st, ctx, *id).await else { continue };
+            if item.data.excise.as_ref().is_some_and(|x| x.content_missing(date)) {
+                return Err(AppError::field("excise.content", "required"));
+            }
+        }
     }
     Ok(())
 }
@@ -668,6 +696,31 @@ pub async fn ensure_item_unchanged(
     let now = taxed(&new.excise).filter(|_| new.track_stock);
     if old == now {
         return Ok(());
+    }
+    // Completing the content of goods saved before it was required (`content_missing`) is refused only when a filed
+    // event's tax would move (a price below the minimum it now applies).
+    let completing = old.as_ref().zip(now.as_ref()).is_some_and(|(o, n)| {
+        o.content.is_none() && n.content.is_some() && ExciseItem { content: None, ..n.clone() } == *o
+    });
+    if completing {
+        let filed_events = |b: &Books| -> Vec<(Date, &'static str, Decimal, Decimal, Decimal)> {
+            derive(b)
+                .into_iter()
+                .filter(|e| e.item_id == item_id && filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end))
+                .map(|e| (e.date, e.kind, e.quantity, e.value, e.tax))
+                .collect()
+        };
+        let before = filed_events(&b);
+        if let Some(i) = b.items.get_mut(&item_id) {
+            i.data = new.clone();
+        }
+        if filed_events(&b) == before {
+            return Ok(());
+        }
+        return Err(AppError::conflict(
+            "excise_filed",
+            "Its content changes the excise of a filed return or closed books: add a new item for the new excise data",
+        ));
     }
     let in_filed = |b: &Books| {
         derive(b).iter().any(|e| e.item_id == item_id && filed.iter().any(|(s, end)| *s <= e.date && e.date <= *end))
@@ -869,6 +922,20 @@ pub async fn figures(
         .map(|s| s.id.to_string())
         .collect();
     check("excise_drafts", "warning", drafts);
+    // Goods saved before their content was required: their tax lacks the minimum price (CD 137/2026 Art. 2).
+    let mut incomplete: Vec<String> = b
+        .items
+        .values()
+        .filter(|i| {
+            i.data
+                .excise
+                .as_ref()
+                .is_some_and(|x| CONTENT_CATEGORIES.contains(&x.category.as_str()) && x.content.is_none())
+        })
+        .map(|i| i.id.to_string())
+        .collect();
+    incomplete.sort();
+    check("excise_content_missing", "warning", incomplete);
     if !b.profile.export_evidence {
         let main = b.main();
         check(
@@ -1589,6 +1656,17 @@ mod tests {
         assert_eq!(unit_tax(&liquid, date!(2026 - 08 - 31), true), d("6"), "no minimum yet");
         assert_eq!(unit_tax(&liquid, date!(2026 - 09 - 01), true), d("10"), "10 ml × 1");
         assert_eq!(unit_tax(&good("e_device", "100"), date!(2026 - 09 - 01), true), d("50"), "no minimum for devices");
+        // 10 ml at a designated price of AED 6: the AED 10 minimum from 1 September 2026, half of 6 the day before.
+        let low = ExciseItem { content: Some(d("10")), ..good("e_liquid", "6") };
+        assert_eq!(
+            (unit_tax(&low, date!(2026 - 08 - 31), true), unit_tax(&low, date!(2026 - 09 - 01), true)),
+            (d("3"), d("10"))
+        );
+        // Saved without its content, an e-liquid misses that minimum from 1 September 2026; a device never has one.
+        let blank = good("e_liquid", "6");
+        assert!(!blank.content_missing(date!(2026 - 08 - 31)) && blank.content_missing(date!(2026 - 09 - 01)));
+        assert!(good("cigarettes", "10").content_missing(date!(2019 - 12 - 01)));
+        assert!(!good("e_device", "100").content_missing(date!(2026 - 09 - 01)));
     }
 
     #[test]
@@ -1598,6 +1676,12 @@ mod tests {
         good("carbonated", "3").check(&mut e);
         let fields: Vec<&str> = e.0.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(fields, ["excise.volume_l", "excise.volume_l"], "litres for both; sugar is optional");
+        // Cigarettes, tobacco and e-liquids need their content for the minimum price; devices do not.
+        let mut e = Errors::default();
+        for c in ["cigarettes", "tobacco", "e_liquid", "e_device"] {
+            good(c, "10").check(&mut e);
+        }
+        assert_eq!(e.0.iter().filter(|(f, _)| f == "excise.content").count(), 3, "{:?}", e.0);
         let mut e = Errors::default();
         good("wine", "0").check(&mut e);
         assert_eq!(e.0.len(), 2, "unknown category and no designated price: {:?}", e.0);

@@ -209,6 +209,8 @@ pub struct MemberIn {
     /// Pre-grouping losses still unused at the start of the period.
     pub pre_grouping: Decimal,
     pub mne_member: bool,
+    /// A Bank or Insurance Provider: its interest stays out of the group's net interest (MD 126/2023 Art. 12(5)).
+    pub interest_excluded: bool,
 }
 
 /// One member's line of the group computation.
@@ -276,7 +278,10 @@ pub fn compute(
         add_backs: AddBacks { other: sum(|l| l.add_backs), ..Default::default() },
         exempt_income: sum(|l| l.exempt_income),
         other_deductions: sum(|l| l.other_deductions),
-        net_interest: Decimal::ZERO,
+        // Interest between members nets out: one's expense is the other's income.
+        interest_expense: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_expense).sum(),
+        interest_income: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.interest_income).sum(),
+        net_interest: members.iter().filter(|m| !m.interest_excluded).map(|m| m.figures.net_interest).sum(),
     };
     // Each member's pre-grouping losses reach at most its own income (MD 301/2024 Art. 7(1)(a)).
     let usable: Vec<Decimal> =
@@ -299,7 +304,10 @@ pub fn compute(
         losses,
         loss_continuity,
         foreign_tax_credit: members.iter().map(|m| m.foreign_tax_credit).sum(),
+        interest_excluded: false,
         pre_grouping: usable.iter().sum(),
+        exempt_from: None,
+        exemption_pending: false,
     };
     let mut r = corporate_tax::compute(&input);
     if !loss_continuity {
@@ -472,6 +480,7 @@ async fn report(
                 foreign_tax_credit: input.foreign_tax_credit,
                 pre_grouping: balances[i],
                 mne_member: m.profile.mne_member,
+                interest_excluded: m.profile.bank_or_insurer,
             });
         }
         let first = s.ct_first.is_some_and(|(a, _)| a == p.start);
@@ -598,7 +607,29 @@ mod tests {
             foreign_tax_credit: Decimal::ZERO,
             pre_grouping: d(pre),
             mne_member: false,
+            interest_excluded: false,
         }
+    }
+
+    /// Interest between members nets out; a bank member's interest stays out (MD 126/2023 Art. 12(5)); above AED 12m
+    /// the warning fires.
+    #[test]
+    fn group_net_interest() {
+        let with = |expense: &str, income: &str, bank: bool| {
+            let mut m = member("1000000", "5000000", "0", "0", "0");
+            (m.figures.interest_expense, m.figures.interest_income) = (d(expense), d(income));
+            m.figures.net_interest = d(expense) - d(income);
+            m.interest_excluded = bank;
+            m
+        };
+        let (start, end) = (date!(2026 - 01 - 01), date!(2026 - 12 - 31));
+        let run = |ms: &[MemberIn]| compute(start, end, false, ms, vec![], vec![], true).0;
+        let r = run(&[with("12000000", "0", false), with("0", "0", false)]);
+        assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "exactly AED 12m");
+        let r = run(&[with("12000000.01", "0", false), with("500000", "500000", false)]);
+        assert!(r.warnings.contains(&"interest_limitation_applies".to_string()));
+        let r = run(&[with("12000000.01", "0", true), with("0", "0", false)]);
+        assert!(!r.warnings.contains(&"interest_limitation_applies".to_string()), "a bank's interest is left out");
     }
 
     fn facts() -> Facts {

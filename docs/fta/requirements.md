@@ -135,15 +135,15 @@ columns. Where an element is captured but has no FAF field, the answer is Partly
 | Company information (as Appendix 1) | Yes | Excise FAF company information, with the excise TRN |
 | Supplier file (name, GL/ID, location, offices, TIN/TRN, reverse charges) | Partly | As in Appendix 1; reverse charge does not apply to excise |
 | Customer file (name, GL/ID, location, TIN/TRN) | Partly | Name and TRN; `Country` on exports |
-| Purchases: invoice no., permit no., date, line, amounts, excise in actual currency and AED | Partly | Excise purchase listing; stock is valued in AED, so the FCY columns are `XXX`/`0.00` (FAF.md excise open point 2) |
-| Sales: invoice no., date, line, amounts, excise in actual currency and AED | Partly | Supply listing; `ExciseTaxFCY` is `0.00` |
+| Purchases: invoice no., permit no., date, line, amounts, excise in actual currency and AED | Yes | Excise purchase listing; a receipt linked to a foreign-currency purchase shows its currency, value and excise at the purchase's rate; others `XXX`/`0.00` (FAF.md excise open point 2) |
+| Sales: invoice no., date, line, amounts, excise in actual currency and AED | Yes | Supply listing; `SupplyFCY` and `ExciseTaxFCY` at the document's rate |
 | Payments, general ledger | Yes | As for VAT; excise postings have `SourceType` `Excise` |
 | Product file: reference, description, excise tax code | Yes | `ProductCode`, `ProductDescription`, `TaxCode` (`T`, `D`, `S`, `P`) |
 | Stock file: designated zone identifier | Yes | `WarehouseID` |
-| Stock file: opening stock "when Excise law implemented" | Partly | `Opening balance` at the start of the requested period (excise open point 3) |
+| Stock file: opening stock "when Excise law implemented" | Yes | `Opening stock at registration` on the excise registration date (and 1 January 2026 for drinks), besides each period's `Opening balance` (excise open point 3) |
 | Stock file: product code, excise rate applied | Yes | `ProductCode`, `ExciseRate` |
 | Stock movement: transaction type, details, date, tax payment date, duty status, adjustments, physical location | Yes | Stock file (FAF.md "Excise Tax FAF") |
-| Stock movement: transfer licence reference | Partly | `TransferID` is Fiscenvo's transfer number; no FTA licence reference is recorded |
+| Stock movement: transfer licence reference | Yes | `TransferID` is the FTA reference recorded on the transfer (`fta_reference`), our `TR-…` number when none (then the FAF check warns: `zone_transfer_reference_missing`) |
 | Excise rounding statement | Yes | Half away from zero, four decimals per unit, then to the fils ([EXCISE.md](../EXCISE.md) "Rates"); movements of excise returns approved before migration 0097 keep their earlier rounding |
 
 Tests: `backend/tests/excise.rs`, `backend/tests/faf.rs`.

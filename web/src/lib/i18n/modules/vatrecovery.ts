@@ -79,6 +79,7 @@ export const en = {
 	'vr.cas_adjustment': 'Adjustment',
 	'vr.cas_year': 'Year {year} of {n}: {from} – {to}',
 	'vr.cas_after_disposal': 'Year {year} of {n}, after the disposal',
+	'vr.cas_reversal': 'Year {year} of {n}: the sale’s adjustment reversed, the asset came back with a credit note',
 	'vr.cas_how': 'Each year after the first, a tenth (buildings) or a fifth (other assets) of the VAT on the asset is corrected by the change from the first year’s recovery percentage X to the year’s percentage Q; after a sale the remaining years count as the sale’s use. In box 9’s adjustment column (Executive Regulation Art. 58).',
 
 	// Settings: tax years and actual use
@@ -219,6 +220,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'vr.cas_adjustment': 'التعديل',
 	'vr.cas_year': 'السنة {year} من {n}: {from} – {to}',
 	'vr.cas_after_disposal': 'السنة {year} من {n}، بعد التخلص',
+	'vr.cas_reversal': 'السنة {year} من {n}: عُكس تعديل البيع، إذ أعاد إشعار دائن الأصل',
 	'vr.cas_how': 'في كل سنة بعد السنة الأولى، يتم تصحيح عُشر (المباني) أو خُمس (الأصول الأخرى) ضريبة القيمة المضافة على الأصل من خلال التغيير من نسبة الاسترداد X للسنة الأولى إلى النسبة Q للسنة الحالية؛ وبعد البيع، تُحتسب السنوات المتبقية على أنها استخدام للبيع. في عمود التعديل بالخانة 9 (المادة 58 من اللائحة التنفيذية).',
 
 	'vr.step_years': 'السنوات الضريبية',
