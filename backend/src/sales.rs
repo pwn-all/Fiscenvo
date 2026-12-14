@@ -1032,6 +1032,34 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
     })
 }
 
+/// A new link to a snapshot that is no sales document (a payslip, `kind`), with a key of its own: the link's URL.
+pub(crate) async fn new_share(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    doc_id: Uuid,
+    snapshot: &serde_json::Value,
+) -> AppResult<String> {
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(snapshot).expect("snapshot serialises"));
+    let (id, key, nonce) = (Uuid::new_v4(), crypto::random_key(), crypto::random_bytes::<12>());
+    let blob = seal_share(&key, &nonce, format!("share:{id}").as_bytes(), &plain);
+    sqlx::query(
+        "INSERT INTO shares (id, company_id, doc_kind, doc_id, nonce, blob, key_enc, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(doc_id)
+    .bind(nonce.as_slice())
+    .bind(blob)
+    .bind(crypto::encrypt(&ctx.dek, format!("shares-key:{id}").as_bytes(), key.as_ref()))
+    .bind(OffsetDateTime::now_utc() + Duration::days(SHARE_DAYS))
+    .execute(&st.db)
+    .await?;
+    Ok(share_url(st, id, &key))
+}
+
 async fn current_share(st: &AppState, ctx: &CompanyCtx, doc_id: Uuid) -> AppResult<Option<ShareOut>> {
     let Some(r) = sqlx::query(
         "SELECT id, key_enc, expires_at, views, last_viewed_at, created_at FROM shares WHERE company_id = $1 \

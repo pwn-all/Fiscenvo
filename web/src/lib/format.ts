@@ -27,6 +27,20 @@ export function date(value: string | null | undefined): string {
 	return new Intl.DateTimeFormat(intlLocale(), { dateStyle: 'medium', timeZone: 'UTC' }).format(d);
 }
 
+/** A date in the Umm al-Qura Hijri calendar ("Shawwal 1, 1449 AH"), shown beside the Gregorian one where Islamic
+ * dates matter (public holidays, documents). Empty when the browser has no such calendar. */
+export function hijri(value: string | null | undefined): string {
+	const d = value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(value + 'T12:00:00Z') : null;
+	if (!d || Number.isNaN(d.getTime())) return '';
+	const loc = intlLocale();
+	try {
+		const tag = `${loc}${loc.includes('-u-') ? '' : '-u'}-ca-islamic-umalqura`;
+		return new Intl.DateTimeFormat(tag, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(d);
+	} catch {
+		return '';
+	}
+}
+
 export function dateTime(value: string | null | undefined): string {
 	if (!value) return '';
 	const d = new Date(value);

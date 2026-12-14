@@ -744,7 +744,6 @@ impl InvoiceDoc {
         self.booked_aed().0 - assets
     }
 
-
     /// The write-offs and the payments that recover them, by date (a write-off before a payment of its day). A payment
     /// settles what is still open first; only the rest recovers what was written off. The VAT relieved is the
     /// document's VAT in proportion (Art. 64(3); VATP024: a 52.50 write-off of a 105.00 invoice relieves 2.50), rounded

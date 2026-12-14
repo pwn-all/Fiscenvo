@@ -137,6 +137,13 @@ async fn time_and_attendance_end_to_end() {
         names.contains(&"Eid Al Fitr") && names.contains(&"National Day") && names.contains(&"Ramadan"),
         "{names:?}"
     );
+    // Any later year from the Umm al-Qura calendar, each Islamic date to be confirmed after the moon sighting; asking
+    // saves nothing.
+    let later = ceo.ok("GET", &format!("{att}/holidays?year=2028"), None).await;
+    let moon = later["holidays"].as_array().unwrap().iter().filter(|h| h["moon"] == true).count();
+    assert_eq!(moon, 6, "{later}");
+    let unchanged = ceo.ok("GET", &format!("{att}/settings"), None).await;
+    assert_eq!((&unchanged["version"], &unchanged["exceptions"]), (&settings["version"], &settings["exceptions"]));
 
     // Link members to their records; Noor is still in probation in November.
     let link = |user: Value, extra: Value| {

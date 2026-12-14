@@ -18,9 +18,16 @@ export type EmployeeInput = {
 	notes?: string;
 	/** Pension insurance of a UAE or GCC national (docs/PAYROLL.md "Pensions"). */
 	pension?: Pension | null;
+	/** A part-time worker's contracted hours a week; none: full time. */
+	hours_per_week?: string | null;
+	/** A savings scheme that replaces gratuity from a date (DIFC DEWS, Cabinet Resolution 96/2023). */
+	eos?: Eos | null;
+	/** A contractual air ticket: amount every so many months. */
+	air_ticket?: { amount: string; every_months: number } | null;
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };
+export type Eos = { scheme: 'dews' | 'savings'; from: string; basic?: string | null };
 export type PensionScheme = 'gpssa' | 'adpf' | 'gcc';
 export type Pension = {
 	scheme: PensionScheme;
@@ -39,7 +46,14 @@ export type Pension = {
 export type Contribution = { scheme: string; salary: string; employee: string; employer: string; government: string; gratuity?: boolean };
 export type DeductionKind = 'loan' | 'advance' | 'absence' | 'penalty' | 'overpayment' | 'damage' | 'iloe_fine' | 'other';
 export type Deduction = { kind: DeductionKind; amount: string; loan_id?: string | null; note?: string | null };
-export type Employee = EmployeeInput & { id: string; fixed_monthly: string; /** False for someone People (HR) added whose pay and bank details are still missing. */ payroll_ready?: boolean };
+export type Employee = EmployeeInput & {
+	id: string;
+	fixed_monthly: string;
+	/** False for someone People (HR) added whose pay and bank details are still missing. */
+	payroll_ready?: boolean;
+	/** Unemployment insurance category by basic wage (A up to AED 16,000) and the employee's monthly premium. */
+	iloe?: { category: 'A' | 'B'; monthly_premium: string };
+};
 
 export type RunStatus = 'draft' | 'approved' | 'paid';
 export type RunLine = {
@@ -67,6 +81,15 @@ export type RunLine = {
 	/** Typed deductions; `deductions` is their total with the pension share and attendance's half-pay days. */
 	deduction_items?: Deduction[];
 	pension?: Contribution | null;
+	/** Unused leave paid in cash with the run, and a contractual air ticket. */
+	leave_encashment?: { days: string; amount: string } | null;
+	air_ticket?: string;
+	/** What approval measured: unused leave days and their provision, the month's ticket accrual. */
+	provision?: { leave_days?: string | null; leave?: string | null; ticket: string } | null;
+	/** The month's savings-scheme contribution, instead of gratuity. */
+	scheme?: { scheme: 'dews' | 'savings'; from: string; rate: string; salary: string; amount: string } | null;
+	hours_ratio?: string | null;
+	temporary?: boolean;
 };
 export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number };
 export type Settlement = {
@@ -116,7 +139,18 @@ export type Run = {
 export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source' | 'kind' | 'due_on' | 'late_days'> & { employees: number; gross: string; deductions: string; net: string; name?: string | null };
 
 export type ImportPreset = { name: string; columns: Record<string, string>; date_format: string };
-export type PayrollSettings = { employer_id: string; routing_code: string; reference?: string; payment_account?: string; import_presets?: ImportPreset[]; minimum_wage_basis?: 'basic' | 'gross' | null };
+export type PayrollSettings = {
+	employer_id: string;
+	routing_code: string;
+	reference?: string;
+	payment_account?: string;
+	import_presets?: ImportPreset[];
+	minimum_wage_basis?: 'basic' | 'gross' | null;
+	/** The full-time week part-time hours are a share of (default 48). */
+	full_time_hours?: string | null;
+	/** What a day of unused leave is worth in the leave-salary provision. */
+	leave_salary_basis?: 'basic' | 'gross' | null;
+};
 
 /** An employee loan or salary advance (docs/PAYROLL.md "Loans and advances"). */
 export type LoanInput = { employee_id?: string; kind: 'loan' | 'advance'; date: string; amount: string; paid_from?: string; instalment: string; start_month: string; consent_file?: string | null; note?: string };
@@ -159,5 +193,23 @@ export type GratuityRow = {
 	settlement_id?: string | null;
 	entitlement: string;
 	provision: string;
+	hours_ratio?: string | null;
+	temporary?: boolean;
+	/** A savings scheme replacing gratuity: the entitlement is frozen at its start; its contributions so far. */
+	scheme?: 'dews' | 'savings' | null;
+	scheme_contributions: string;
+	leave_days?: string | null;
+	leave_provision: string;
+	ticket_provision: string;
 };
-export type Gratuity = { as_of: string; employees: GratuityRow[]; total_entitlement: string; total_provision: string };
+export type Gratuity = {
+	as_of: string;
+	employees: GratuityRow[];
+	total_entitlement: string;
+	total_provision: string;
+	total_scheme_contributions: string;
+	total_leave_provision: string;
+	total_ticket_provision: string;
+};
+/** A payslip in self-service (`people/me`). */
+export type Payslip = { run_id: string; month: string; kind: 'regular' | 'settlement'; status: RunStatus; paid_on?: string | null; gross: string; deductions: string; net: string };

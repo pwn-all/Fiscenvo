@@ -379,7 +379,8 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
    - choose how annual leave days are counted (calendar or working days: the Labour Law does not say);
    - check the overtime rates (never below the law's);
    - add a work schedule;
-   - add the year's UAE public holidays (confirm the moon-sighting dates when they are announced);
+   - add the year's UAE public holidays: Islamic ones are suggested for any year with their expected Umm al-Qura
+     dates and the Hijri date beside them (confirm or change them when the moon sighting is announced);
    - under **People**, link each employee to the member who clocks in as them (the same link as
      self-service in **People**). Give staff who only clock in and claim expenses the **employee** role.
 3. Employees tap **Clock in**, **Start break**, **End break** and **Clock out**. They ask for corrections
@@ -410,6 +411,14 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    renewed documents, which you accept or refuse under **People → Documents**. They never see anyone else.
 4. When someone leaves, set their **Last working day** and use **Onboarding and assets → Offboarding**. The
    **Final settlement** step opens the employee's final settlement in Payroll for that day (see Payroll below).
+5. **Certificates** (on the employee, for those who also reach payroll): issue a salary certificate, addressed to a
+   bank or an embassy or "to whom it may concern", and answer the certificates employees ask for in **My profile**
+   (the employees list and the bell show the requests). Employees also download their salary slips there.
+6. **Unemployment insurance**: add each employee's ILOE policy as a document of that kind; **People → Documents**
+   lists who has none. Tick **Skilled job** on the profile where MoHRE classifies the job as skilled: the
+   **Emiratisation** card on **People → Employees** shows the target for the next deadline (30 June or 31 December),
+   the Emiratis who count (registered with the pension fund, paid at least AED 6,000) and the yearly contribution
+   for those missing. Set the company's size band, sector and the contribution under **People → Reminders**.
 
 ### Payroll
 
@@ -432,6 +441,17 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
    before payday.
+6. **Salary slips**: on an approved run, download each employee's bilingual salary slip, or **Email the salary
+   slips** (each employee gets an encrypted link to their own). Employees linked to their record find them in
+   **My profile**.
+7. **Leave salary and air tickets**: with leave kept in **Time**, each approved run measures the unused leave and
+   books the leave salary provision; a contractual air ticket (on the employee) accrues monthly. In a draft run,
+   open an employee's line to pay **Leave encashed (days)** or an **Air ticket paid** out of these provisions.
+   **Gratuity and provisions** shows them per employee.
+8. **Part-time and savings schemes**: on the employee, set the contracted hours a week of a part-time worker
+   (gratuity and leave follow their share of the full-time week, set in **WPS settings**) or the end-of-service
+   scheme (DIFC DEWS or the savings scheme) with its start: runs then book the monthly contribution instead of the
+   gratuity provision; download it per run as CSV.
 
 **Recruitment.** Add positions, then publish the **careers page** (**Recruitment → Careers page and
 privacy**) and share its link. Applications arrive encrypted for the company. Move applicants through the

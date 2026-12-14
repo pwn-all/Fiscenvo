@@ -193,7 +193,11 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     }
     khalid.post(&docs(&anil), json!({ "kind": "passport", "number": "M8812345", "expires_on": in_days(900) })).await;
     let bell = khalid.get(&p("notifications?notices=true")).await;
-    assert_eq!(bell["hr_documents"], json!({ "expiring": 2, "pending": 0 }), "the passport and the expired ID");
+    assert_eq!(
+        bell["hr_documents"],
+        json!({ "expiring": 2, "pending": 0, "certificates": 0, "emiratisation": 0 }),
+        "the passport and the expired ID"
+    );
     let me = raj.get(&p("people/me")).await;
     assert_eq!((me["name"].as_str(), me["manager_name"].as_str()), (Some("Rajesh Kumar"), Some("عائشة السويدي")));
     assert!(me.get("basic").is_none() && me["documents"].as_array().unwrap().len() == 5, "{me}");
@@ -213,7 +217,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     khalid.post(&p(&format!("people/documents/{}/approve", id(&renewed))), json!({})).await;
     assert_eq!(
         khalid.get(&p("notifications?notices=true")).await["hr_documents"],
-        json!({ "expiring": 1, "pending": 0 })
+        json!({ "expiring": 1, "pending": 0, "certificates": 0, "emiratisation": 0 })
     );
     // The technician reaches only his own record and time; the accountant no HR, attendance or pay.
     for path in ["employees", "people", "payroll/runs", "attendance/team", "customers", "ledger/accounts"] {

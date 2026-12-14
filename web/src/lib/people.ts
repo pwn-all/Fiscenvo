@@ -45,6 +45,8 @@ export type Person = {
 	contract_end?: string | null;
 	probation_end?: string | null;
 	notice_days?: number | string | null;
+	/** A skilled job (MoHRE's classification of the work permit), which the Emiratisation targets count. */
+	skilled?: boolean;
 	personal: Contact;
 	checklist: Task[];
 	assets: Asset[];
@@ -53,10 +55,50 @@ export type Person = {
 	manager_name?: string | null;
 	/** The employee's custom fields (the same as Payroll's). */
 	custom_fields?: Record<string, unknown>;
+	/** Certificates the employee asked for and HR has not answered (the people list). */
+	certificate_requests?: number;
+	/** Self-service only: their payslips and certificates. */
+	payslips?: import('./payroll.ts').Payslip[];
+	certificates?: Certificate[];
+};
+/** A certificate HR issued or an employee asked for (`experience` or `salary`). */
+export type Certificate = {
+	id: string;
+	kind: 'experience' | 'salary';
+	status: 'requested' | 'issued' | 'rejected';
+	number: number | null;
+	addressee?: string | null;
+	note?: string | null;
+	requested_at?: string | null;
+	issued_at?: string | null;
+	issued_by?: string | null;
+	downloadable: boolean;
+};
+/** GET /people/emiratisation (docs/PEOPLE.md "Emiratisation"). */
+export type Emiratisation = {
+	as_of: string;
+	employees: number;
+	skilled: number;
+	band: 'large' | 'small' | null;
+	applies: boolean;
+	deadline: string;
+	rate: string | null;
+	target: number;
+	emiratis: number;
+	counted: number;
+	not_counted: { employee_id: string; name: string; reason: 'no_pension' | 'below_minimum_wage' | 'not_skilled' }[];
+	shortfall: number;
+	fine_per_emirati: string;
+	fine: string;
 };
 export type OrgNode = { id: string; name: string; designation: string | null; department: string | null; reports: OrgNode[] };
 export type Stage = { id: string; name: string };
-export type PeopleSettings = { reminder_days: number[]; retention_days: number; stages: Stage[] };
+export type PeopleSettings = {
+	reminder_days: number[];
+	retention_days: number;
+	stages: Stage[];
+	emiratisation: { band: 'large' | 'small' | null; listed_sector: boolean; fine: string | null };
+};
 export type Job = { id?: string; title: string; department?: string | null; location?: string | null; contract_type?: string | null; description?: string | null; status: 'draft' | 'open' | 'closed' };
 export type Note = { at: string; by: string; text: string };
 export type Interview = { at: string; minutes: number; location: string | null; interviewers: string[]; by: string };
@@ -88,7 +130,7 @@ export type Careers = { enabled: boolean; active?: boolean; url?: string; refres
 /** What the public careers page shows (published by the company). */
 export type CareersPage = { company: string; brand_color: string | null; retention_days: number; jobs: (Job & { id: string })[] };
 
-export const KINDS = ['passport', 'residence_visa', 'emirates_id', 'work_permit', 'health_insurance', 'driving_licence', 'other'] as const;
+export const KINDS = ['passport', 'residence_visa', 'emirates_id', 'work_permit', 'health_insurance', 'iloe', 'driving_licence', 'other'] as const;
 export const CONTRACT_TYPES = ['full_time', 'part_time', 'temporary', 'flexible', 'remote', 'job_sharing'] as const;
 export const ASSET_KINDS = ['laptop', 'phone', 'car', 'sim', 'access_card', 'other'] as const;
 
@@ -127,4 +169,9 @@ export function byStage(applicants: Applicant[], stages: Stage[]): Map<string, A
 		(out.get(a.stage) ?? out.get(stages[0]?.id ?? ''))?.push(a);
 	}
 	return out;
+}
+
+/** Current employees with no current unemployment insurance (ILOE) policy among `docs` (current and pending documents). */
+export function withoutIloe<P extends { id?: string; end_date?: string | null }>(people: P[], docs: { employee_id: string; kind: string; status: string }[], today: string): P[] {
+	return people.filter((p) => !(p.end_date && p.end_date < today) && !docs.some((d) => d.employee_id === p.id && d.kind === 'iloe' && d.status === 'current'));
 }

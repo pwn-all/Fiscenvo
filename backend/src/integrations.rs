@@ -445,6 +445,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "recruitment/careers"
                 || first == "pos"
                 || tail == "marketplaces/import"
+                // Payslips go out to every employee by email.
+                || (first == "payroll" && last == "send")
                 // A public link to a company file, a signature or an upload request reaches people outside.
                 || (first == "files" && ["share", "signature", "requests"].contains(&last))))
         // `stock/options`: per-location costing changes every cost of sales from its date.
@@ -1384,7 +1386,13 @@ mod tests {
         assert!(!ok(Scope::Write, Method::PUT, &p("")));
         assert!(ok(Scope::Write, Method::PUT, &p("/customers/x")));
         assert!(ok(Scope::Full, Method::POST, &p("/invoices/x/issue")));
-        for tail in ["/invoices/x/email", "/quotes/x/email", "/purchase-orders/x/email", "/payroll/runs/x/paid"] {
+        for tail in [
+            "/invoices/x/email",
+            "/quotes/x/email",
+            "/purchase-orders/x/email",
+            "/payroll/runs/x/paid",
+            "/payroll/runs/x/payslips/send",
+        ] {
             assert!(!ok(Scope::Write, Method::POST, &p(tail)), "{tail}");
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");
         }

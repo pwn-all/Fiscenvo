@@ -29,14 +29,15 @@ A purchase (or each of its lines) can book its cost on a custom expense account 
 ### Accounts reserved for a role
 
 1170 Undeposited funds, 1310 Input VAT suspended, 1450 Advances to suppliers, 1460 Employee advances and loans, 2310
-Pension contributions payable, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6950 Bad
-debts, 7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are kept for a role:
-cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of bills unpaid six
-months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)), revaluation runs
-([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
-([PURCHASING.md](PURCHASING.md)), pensions and employee loans ([PAYROLL.md](PAYROLL.md)), receivables written off
-([Bad debts](#bad-debts); the code is computed when written off and kept on the write-off), and interest, where
-journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+Pension contributions payable, 2320 End-of-service scheme contributions payable, 2330 Leave salary provision, 2340 Air
+ticket provision, 4150 Interest income, 6305 Employer pension contributions, 6320 Staff benefits, 6330 Leave salary, 6340
+Air tickets, 6950 Bad debts, 7150 Interest expense and 7310 Unrealised exchange differences (`ledger::ROLE_ACCOUNTS`) are
+kept for a role: cheques and cash received and not yet deposited ([BANK.md](BANK.md#recorded-receipts)), input VAT of
+bills unpaid six months after their due date or written off by their supplier ([below](#input-vat-of-unpaid-bills)),
+revaluation runs ([Exchange differences](#exchange-differences)), supplier advances and the `employee_benefits` category
+([PURCHASING.md](PURCHASING.md)), pensions, savings schemes, leave salary, air tickets and employee loans
+([PAYROLL.md](PAYROLL.md)), receivables written off ([Bad debts](#bad-debts); the code is computed when written off and
+kept on the write-off), and interest, where journals and bank lines book it and Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
 already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
 as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
 that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
@@ -46,8 +47,8 @@ their codes under the same lock as `POST /ledger/accounts`, so a company's role 
 check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
 the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
 to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
-pensions or instalments, a staff-benefits line without an account of its own, a bill to pay later or a supplier's
-bad-debt notice).
+pensions, instalments, savings-scheme contributions, leave or ticket provisions, a staff-benefits line without an
+account of its own, a bill to pay later or a supplier's bad-debt notice).
 
 ### Input VAT of unpaid bills
 

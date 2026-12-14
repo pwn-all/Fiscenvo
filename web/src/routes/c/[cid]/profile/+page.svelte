@@ -3,13 +3,14 @@
 	// update their contacts and upload renewed documents, which HR approves; they never see anyone else.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { getBlob, get, post, put, ApiError } from '#lib/api.ts';
+	import { downloadBlob, getBlob, get, post, put, ApiError } from '#lib/api.ts';
 	import { errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, money, monthLabel } from '#lib/format.ts';
 	import { dataUrl } from '#lib/crm.ts';
 	import { expiryTone, KINDS, type Contact, type Doc, type Person } from '#lib/people.ts';
 	import Field from '#lib/components/Field.svelte';
+	import Picker from '#lib/components/Picker.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
 	const cid = $derived(page.params.cid!);
@@ -84,6 +85,34 @@
 		}
 	}
 	const shown = $derived((me?.documents ?? []).filter((d) => d.status !== 'replaced'));
+
+	// Payslips and certificates (docs/PEOPLE.md "Self-service"): their own only.
+	async function download(path: string, name: string) {
+		try {
+			downloadBlob(await getBlob(`${base}/${path}`), name);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	let ask = $state({ kind: 'salary', addressee: '' });
+	let askErrors = $state<Record<string, string>>({});
+	async function requestCertificate(e: SubmitEvent) {
+		e.preventDefault();
+		busy = 'cert';
+		askErrors = {};
+		try {
+			await post(`${base}/certificates`, { kind: ask.kind, addressee: ask.addressee.trim() || null });
+			ask = { kind: 'salary', addressee: '' };
+			toast(t('hx.requested'));
+			await load();
+		} catch (err) {
+			askErrors = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+	const certTone = { requested: 'info', issued: 'ok', rejected: 'danger' } as const;
 </script>
 
 <svelte:head><title>{t('hr.me_title')} · {t('app.name')}</title></svelte:head>
@@ -121,6 +150,50 @@
 					{#if me.work_email}<dt>{t('hr.f_work_email')}</dt><dd dir="ltr">{me.work_email}</dd>{/if}
 				</dl>
 				<p class="small muted">{t('hr.me_hr_fields')}</p>
+			</section>
+
+			<section class="card stack" aria-labelledby="me-slips">
+				<h2 id="me-slips" class="section-title">{t('hx.my_payslips')}</h2>
+				<ul class="list">
+					{#each me.payslips ?? [] as p (p.run_id)}
+						<li class="row doc">
+							<span class="grow stack tight">
+								<span class="strong">{p.kind === 'settlement' ? t('stl.title') : `${monthLabel(p.month)} ${p.month.slice(0, 4)}`}</span>
+								<span class="small muted">{t('prl.net')}: {money(p.net)}{#if p.paid_on}{' · '}{t('prl.paid_on', { date: date(p.paid_on) })}{/if}</span>
+							</span>
+							<button type="button" class="btn sm ghost" onclick={() => download(`payslips/${p.run_id}`, `payslip-${p.month}.pdf`)} aria-label="{t('hx.payslip')} · {p.month}"><Icon name="download" size={16} />{t('hx.payslip')}</button>
+						</li>
+					{:else}
+						<li class="small muted">{t('hx.no_payslips')}</li>
+					{/each}
+				</ul>
+			</section>
+
+			<section class="card stack" aria-labelledby="me-certs">
+				<h2 id="me-certs" class="section-title">{t('hx.my_certificates')}</h2>
+				{#if me.certificates?.length}
+					<ul class="list">
+						{#each me.certificates as c (c.id)}
+							<li class="row doc">
+								<span class="grow stack tight">
+									<span class="strong">{t(`hx.cert_${c.kind}`)}{#if c.number}{' · '}<span class="mono">{c.kind === 'salary' ? 'SAL' : 'EXP'}-{String(c.number).padStart(4, '0')}</span>{/if}</span>
+									<span class="small muted">{#if c.addressee}<bdi>{t('hx.to', { name: c.addressee })}</bdi>{' · '}{/if}<bdi>{date(c.issued_at ?? c.requested_at ?? '')}</bdi>{#if c.status === 'rejected' && c.note}{' · '}{c.note}{/if}</span>
+								</span>
+								<span class="badge {certTone[c.status]}">{t(`hx.cert_status_${c.status}`)}</span>
+								{#if c.status === 'issued' && c.downloadable}<button type="button" class="btn sm ghost" onclick={() => download(`certificates/${c.id}`, `${c.kind}-certificate.pdf`)} aria-label={t('hx.download_certificate')}><Icon name="download" size={16} /></button>{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				<form class="card inset stack" onsubmit={requestCertificate} novalidate>
+					<span class="section-title">{t('hx.request')}</span>
+					<div class="grid c2">
+						<Picker id="me-cert-kind" label={t('hx.cert_kind')} value={ask.kind} options={[{ value: 'salary', label: t('hx.cert_salary') }, { value: 'experience', label: t('hx.cert_experience') }]} onchange={(v) => (ask.kind = v)} />
+						<Field id="me-cert-to" label={t('hx.addressee')} bind:value={ask.addressee} optional hint={t('hx.addressee_hint')} error={askErrors.addressee} />
+					</div>
+					<p class="small muted">{t('hx.request_hint')}</p>
+					<div class="row end"><button class="btn" type="submit" disabled={!!busy}><Icon name="send" size={18} />{t('hx.request_send')}</button></div>
+				</form>
 			</section>
 
 			<form class="card stack" onsubmit={save} novalidate>

@@ -108,6 +108,9 @@ export type Snapshot = {
 	created_at: string;
 };
 
+/** A payslip sent as a share link (backend/src/payroll/payslip.rs): the statement's rows as printed. */
+export type PayslipSnapshot = { v: number; kind: 'payslip'; title: string; intro: string[]; rows: [string, string][]; created_at: string };
+
 export class ShareError extends Error {
 	constructor(public code: 'gone' | 'bad') {
 		super(code);

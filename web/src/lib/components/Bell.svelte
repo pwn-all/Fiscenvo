@@ -30,7 +30,7 @@
 		low_stock: number;
 		expiring: number;
 		to_invoice?: ToInvoice | null;
-		hr?: { expiring: number; pending: number } | null;
+		hr?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 		einvoices?: Einvoices | null;
 	}>({ notices: [], low_stock: 0, expiring: 0 });
 	const read = () => dismissedNotices(cid); // mounted once per company ({#key cid} in the layout)
@@ -49,7 +49,7 @@
 				low_stock?: number;
 				expiring?: number;
 				to_invoice?: ToInvoice | null;
-				hr_documents?: { expiring: number; pending: number } | null;
+				hr_documents?: { expiring: number; pending: number; certificates?: number; emiratisation?: number } | null;
 				einvoices?: Einvoices | null;
 				alerts?: RuleAlert[];
 			}>(
@@ -110,6 +110,10 @@
 			// Employee documents (People, docs/PEOPLE.md): expiring within the reminder window, and uploads to approve.
 			...(['expiring', 'pending'] as const).map((k): Notice | null =>
 				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k], href: `/c/${cid}/people?tab=documents`, cta: t('hr.view_documents'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'expiring' ? 'warn' : 'info' } : null
+			),
+			// Certificates employees asked for; in May and November the Emiratis short of MoHRE's target.
+			...(['certificates', 'emiratisation'] as const).map((k): Notice | null =>
+				server.hr?.[k] ? { code: `hr_${k}`, date: today(), n: server.hr[k]!, href: `/c/${cid}/people`, cta: t('hx.view_people'), key: `hr_${k}:${today()}:${server.hr[k]}`, tone: k === 'emiratisation' ? 'warn' : 'info' } : null
 			),
 			// E-invoices the provider refused, those queued while it does not answer, and those past their deadline
 			// unsent (docs/E-INVOICING.md).

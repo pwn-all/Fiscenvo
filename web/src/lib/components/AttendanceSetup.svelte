@@ -6,7 +6,7 @@
 	import { get, put } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date } from '#lib/format.ts';
+	import { date, hijri } from '#lib/format.ts';
 	import { hm, weekdays, type CalException, type Holiday, type Person, type Schedule, type Settings } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -314,6 +314,7 @@
 			{#each holidays as h, i (h.name + i)}
 				<div class="hol">
 					<label class="check"><input type="checkbox" bind:checked={h.pick} /><span class="strong">{h.name}</span>{#if h.moon}<span class="badge warn">{t('att.moon')}</span>{/if}</label>
+					{#if h.moon && hijri(h.from)}<span class="small muted">{hijri(h.from)}</span>{/if}
 					<div class="row">
 						<input type="date" aria-label="{h.name} · {t('att.from')}" bind:value={h.from} />
 						<input type="date" aria-label="{h.name} · {t('att.to')}" bind:value={h.to} />

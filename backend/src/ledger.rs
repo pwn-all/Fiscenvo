@@ -67,6 +67,11 @@ pub mod acct {
     pub const GRATUITY_PROVISION: &str = "2300";
     /// Pension contributions withheld and owed to the fund (docs/PAYROLL.md "Pensions").
     pub const PENSION_PAYABLE: &str = "2310";
+    /// Contributions owed to a savings scheme that replaces gratuity (DIFC DEWS, Cabinet Resolution 96/2023).
+    pub const SCHEME_PAYABLE: &str = "2320";
+    /// Unused annual leave and contractual air tickets owed to employees (docs/PAYROLL.md "Leave salary and air tickets").
+    pub const LEAVE_PROVISION: &str = "2330";
+    pub const TICKET_PROVISION: &str = "2340";
     pub const DEFERRED_REVENUE: &str = "2400";
     pub const ACCRUED_EXPENSES: &str = "2500";
     pub const CORPORATE_TAX_PAYABLE: &str = "2600";
@@ -91,6 +96,9 @@ pub mod acct {
     pub const GRATUITY: &str = "6310";
     /// Goods and services employees use for their own benefit (`expenses` category `employee_benefits`).
     pub const STAFF_BENEFITS: &str = "6320";
+    /// The cost of the leave-salary and air-ticket provisions, and of leave and tickets paid outside them.
+    pub const LEAVE_SALARY: &str = "6330";
+    pub const AIR_TICKETS: &str = "6340";
     pub const TRAVEL: &str = "6400";
     pub const ENTERTAINMENT: &str = "6500";
     pub const VEHICLES: &str = "6600";
@@ -192,9 +200,14 @@ pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
     (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
     (acct::PENSION_PAYABLE, "Pension contributions payable", AccountType::Liability),
+    (acct::SCHEME_PAYABLE, "End-of-service scheme contributions payable", AccountType::Liability),
+    (acct::LEAVE_PROVISION, "Leave salary provision", AccountType::Liability),
+    (acct::TICKET_PROVISION, "Air ticket provision", AccountType::Liability),
     (acct::INTEREST_INCOME, "Interest income", AccountType::Income),
     (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
     (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
+    (acct::LEAVE_SALARY, "Leave salary", AccountType::Expense),
+    (acct::AIR_TICKETS, "Air tickets", AccountType::Expense),
     (acct::BAD_DEBTS, "Bad debts", AccountType::Expense),
     (acct::INTEREST_EXPENSE, "Interest expense", AccountType::Expense),
     (acct::FX_UNREALISED, "Unrealised exchange differences", AccountType::Expense),
@@ -2024,6 +2037,8 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
         // Pension contributions (docs/PAYROLL.md "Pensions") likewise: a cost when paid to the fund out of 2310.
         let role = |c: &str| role_code(&src.custom, c).unwrap_or_else(|| c.into());
         cash_provision(&mut out, &role(acct::PENSION_PAYABLE), &role(acct::PENSION_EMPLOYER));
+        // Savings-scheme contributions too: a gratuity cost when paid to the scheme out of 2320.
+        cash_provision(&mut out, &role(acct::SCHEME_PAYABLE), acct::GRATUITY);
     }
     out
 }

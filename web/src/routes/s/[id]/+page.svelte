@@ -5,7 +5,7 @@
 	import { page } from '$app/state';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { safeUrl } from '#lib/validators.ts';
-	import { openShare, ShareError, type Snapshot } from '#lib/sales.ts';
+	import { openShare, ShareError, type PayslipSnapshot, type Snapshot } from '#lib/sales.ts';
 	import InvoiceDocument from '#lib/components/InvoiceDocument.svelte';
 	import DeliveryDocument from '#lib/components/DeliveryDocument.svelte';
 	import type { Delivery } from '#lib/orders.ts';
@@ -25,19 +25,21 @@
 		}
 	});
 
-	const company = $derived(snap ? snap.seller.trade_name || snap.seller.legal_name : '');
+	// A payslip link carries its rows as printed, not a sales document.
+	const slip = $derived((snap as unknown as PayslipSnapshot | null)?.kind === 'payslip' ? (snap as unknown as PayslipSnapshot) : null);
+	const company = $derived(snap && !slip ? snap.seller.trade_name || snap.seller.legal_name : '');
 	const payable = $derived(!!snap?.pay_url && snap.kind === 'invoice' && Number(snap.doc.totals.due) > 0);
 </script>
 
 <svelte:head>
-	<title>{snap ? `${snap.doc.number ?? ''} · ${company}` : t('app.name')}</title>
+	<title>{slip ? slip.title : snap ? `${snap.doc.number ?? ''} · ${company}` : t('app.name')}</title>
 	<meta name="robots" content="noindex, nofollow" />
 	<meta name="referrer" content="no-referrer" />
 </svelte:head>
 
 <div class="share">
 	<header class="bar no-print">
-		<span class="strong">{snap ? t('pub.from', { company }) : t('app.name')}</span>
+		<span class="strong">{slip ? (slip.rows[0]?.[1] ?? t('app.name')) : snap ? t('pub.from', { company }) : t('app.name')}</span>
 		<span class="row">
 			{#if snap}
 				{#if payable}<a class="btn primary" href={safeUrl(snap.pay_url)} rel="noopener noreferrer"><Icon name="send" size={18} />{t('pub.pay')}</a>{/if}
@@ -47,7 +49,20 @@
 		</span>
 	</header>
 
-	{#if snap}
+	{#if slip}
+		<main class="doc">
+			<article class="card stack slip">
+				<h1>{slip.title}</h1>
+				{#each slip.intro as line, i (i)}<p class="muted">{line}</p>{/each}
+				<dl class="rows">
+					{#each slip.rows as [label, value], i (i)}
+						{#if label || value}<dt>{label}</dt><dd class="num" dir="auto">{value}</dd>{:else}<div class="gap" aria-hidden="true"></div>{/if}
+					{/each}
+				</dl>
+			</article>
+			<p class="small muted no-print secure"><Icon name="lock" size={14} />{t('pub.secure')}</p>
+		</main>
+	{:else if snap}
 		<main class="doc">
 			{#if snap.kind === 'delivery_note'}
 				<DeliveryDocument note={snap.doc as unknown as Delivery} seller={snap.seller} logo={snap.logo} />
@@ -87,6 +102,41 @@
 		max-width: 920px;
 		margin: 0 auto;
 		padding: 0 var(--s2) var(--s4);
+	}
+	.slip h1 {
+		font-size: 1.25rem;
+		margin: 0;
+	}
+	.rows {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 6px var(--s2);
+		margin: 0;
+	}
+	.rows dt {
+		color: var(--muted);
+	}
+	.rows dd {
+		margin: 0;
+		font-weight: 600;
+		text-align: end;
+		overflow-wrap: anywhere;
+	}
+	/* A phone: each label above its value. */
+	@media (max-width: 560px) {
+		.rows {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 2px;
+		}
+		.rows dd {
+			text-align: start;
+			margin-block-end: var(--s1);
+		}
+	}
+	.rows .gap {
+		grid-column: 1 / -1;
+		height: var(--s1);
+		border-block-end: 1px solid var(--border);
 	}
 	.secure {
 		display: flex;

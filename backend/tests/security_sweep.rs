@@ -549,9 +549,13 @@ pub const KEYS: &[&str] = &[
     "payment-batches/",
     "payroll/loans/",
     "payroll/runs/",
+    "payroll/runs/{id}/payslips/",
     "people/",
     "people/documents/",
+    "people/me/certificates/",
     "people/me/documents/",
+    "people/me/payslips/",
+    "people/{id}/certificates/",
     "plugins/",
     "plugins/{id}/actions/",
     "pos/sales/",
@@ -871,6 +875,12 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     ids.insert("employees/".into(), emp.clone());
     ids.insert("attendance/people/".into(), emp.clone());
     ids.insert("payroll/runs/".into(), id_of(&post!("payroll/runs", json!({ "month": "2026-11" }))));
+    ids.insert("payroll/runs/{id}/payslips/".into(), emp.clone());
+    ids.insert("people/me/payslips/".into(), ids["payroll/runs/"].clone());
+    post!(format!("people/{emp}/certificates"), json!({ "kind": "salary", "addressee": format!("{m} bank") }));
+    let cert = first_id(&b.ok("GET", &url(&format!("people/{emp}/certificates")), None).await);
+    ids.insert("people/{id}/certificates/".into(), cert.clone());
+    ids.insert("people/me/certificates/".into(), cert);
     let loan = post!(
         "payroll/loans",
         json!({ "employee_id": emp, "kind": "advance", "date": "2026-11-20", "amount": "1500", "instalment": "500",

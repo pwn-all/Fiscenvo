@@ -10,11 +10,12 @@
 //! (a document's kind, status and expiry date), like contract reminders: the email holds a count only.
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -29,9 +30,18 @@ use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, crypto, rfc3339};
 
 /// Document kinds. Residence visa, Emirates ID and work permit are what the law requires of every foreign
-/// employee (docs/PEOPLE.md "Why these documents"); a newer document of a kind replaces the older, except `other`.
-pub const KINDS: &[&str] =
-    &["passport", "residence_visa", "emirates_id", "work_permit", "health_insurance", "driving_licence", "other"];
+/// employee (docs/PEOPLE.md "Why these documents"), `iloe` the unemployment insurance every employee must hold
+/// (Federal Decree-Law No. 13 of 2022); a newer document of a kind replaces the older, except `other`.
+pub const KINDS: &[&str] = &[
+    "passport",
+    "residence_visa",
+    "emirates_id",
+    "work_permit",
+    "health_insurance",
+    "iloe",
+    "driving_licence",
+    "other",
+];
 /// Work patterns: Federal Decree-Law No. 33 of 2021, Art. 7(1) (full-time, part-time, temporary, flexible) and
 /// those its Executive Regulation adds (Cabinet Resolution No. 1 of 2022, Art. 5: remote work, job sharing).
 pub const CONTRACT_TYPES: &[&str] = &["full_time", "part_time", "temporary", "flexible", "remote", "job_sharing"];
@@ -87,6 +97,9 @@ pub struct HrData {
     pub contract_end: Option<String>,
     pub probation_end: Option<String>,
     pub notice_days: Option<u16>,
+    /// A skilled job, as MoHRE classifies the work permit's occupation: the Emiratisation targets of companies of 50
+    /// or more count these (`emiratisation`).
+    pub skilled: bool,
     pub personal: Contact,
     pub checklist: Vec<Task>,
     pub assets: Vec<Asset>,
@@ -292,7 +305,7 @@ pub struct Stage {
 }
 
 /// People settings: reminder stages and applicant retention are plaintext columns (the key-less housekeeping
-/// reads them), the recruitment pipeline is sealed.
+/// reads them), the recruitment pipeline and the Emiratisation settings are sealed.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -301,6 +314,20 @@ pub struct Settings {
     /// Days after rejection at which an applicant is deleted (UAE PDPL Art. 5(7): kept no longer than needed).
     pub retention_days: i32,
     pub stages: Vec<Stage>,
+    pub emiratisation: Emiratisation,
+}
+
+/// What the Emiratisation targets need besides the employees (`emiratisation`): the size band when the employees here
+/// are not all the work permits MoHRE counts, whether a company of 20–49 is in one of the 14 sectors MoHRE named, and
+/// the yearly contribution per Emirati short of the target.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Emiratisation {
+    /// `large` (50 employees or more) or `small` (20–49); none: counted from the current employees.
+    pub band: Option<String>,
+    pub listed_sector: bool,
+    /// AED a year per Emirati missing; none: AED 120,000, what MoHRE announced for 2026.
+    pub fine: Option<Decimal>,
 }
 
 impl Default for Settings {
@@ -315,6 +342,7 @@ impl Default for Settings {
                 stage("interview", "Interview"),
                 stage("offer", "Offer"),
             ],
+            emiratisation: Emiratisation::default(),
         }
     }
 }
@@ -323,6 +351,7 @@ impl Default for Settings {
 #[serde(default)]
 struct Sealed {
     stages: Vec<Stage>,
+    emiratisation: Emiratisation,
 }
 
 // ---------------------------------------------------------------------------
@@ -436,11 +465,19 @@ pub async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Setting
         return Ok(Settings::default());
     };
     let sealed: Option<Vec<u8>> = r.get("data");
-    let stages = match sealed {
-        Some(s) => open_doc::<Sealed>(&ctx.dek, "people_settings", ctx.id, &s)?.stages,
-        None => Settings::default().stages,
+    let (stages, emiratisation) = match sealed {
+        Some(s) => {
+            let s = open_doc::<Sealed>(&ctx.dek, "people_settings", ctx.id, &s)?;
+            (s.stages, s.emiratisation)
+        }
+        None => (Settings::default().stages, Emiratisation::default()),
     };
-    Ok(Settings { reminder_days: r.get("reminder_days"), retention_days: r.get("retention_days"), stages })
+    Ok(Settings {
+        reminder_days: r.get("reminder_days"),
+        retention_days: r.get("retention_days"),
+        stages,
+        emiratisation,
+    })
 }
 
 /// Validates a profile for employee `id` (`None`: a new one) against everyone else: a manager that exists
@@ -562,6 +599,46 @@ pub(crate) async fn sync_leaver(conn: &mut sqlx::PgConnection, employee: Uuid, l
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Employees on a temporary contract of less than a year, who earn no end-of-service gratuity (Executive Regulation,
+/// Cabinet Resolution No. 1 of 2022, Art. 30(2)): payroll's provision stays 0 for them.
+pub(crate) async fn short_temporary(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashSet<Uuid>> {
+    let short = |p: &Person| {
+        let (Some(joining), Some(end)) =
+            (v::parse_date(&p.data.joining_date), p.hr.contract_end.as_deref().and_then(v::parse_date))
+        else {
+            return false;
+        };
+        p.hr.contract_type.as_deref() == Some("temporary") && under_a_year(joining, end)
+    };
+    Ok(load_all(st, ctx).await?.iter().filter(|p| short(p)).map(|p| p.id).collect())
+}
+
+/// Whether a contract from `joining` to its last day `end` is shorter than a year of service.
+fn under_a_year(joining: Date, end: Date) -> bool {
+    crate::sales::add_months(joining, 12).is_some_and(|y| end.next_day().is_some_and(|n| n < y))
+}
+
+/// Where an employee receives their own documents (payslips): their work email, else their personal one, else
+/// their login's.
+pub(crate) async fn emails(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
+    let logins: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT e.id, u.email FROM employees e JOIN users u ON u.id = e.user_id WHERE e.company_id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter_map(|p| {
+            let to = p.hr.work_email.or(p.hr.personal.email).or_else(|| logins.get(&p.id).cloned())?;
+            Some((p.id, to))
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -833,11 +910,14 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
     Ok(sent)
 }
 
-/// For the bell: documents within the largest reminder stage or expired, and uploads waiting for HR.
+/// For the bell: documents within the largest reminder stage or expired, uploads and certificate requests waiting
+/// for HR, and in May and November (before MoHRE's 30 June and 31 December deadlines) the Emiratis short of the
+/// target, for those who also reach payroll (the count follows wages).
 pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Admin || !ctx.reaches(crate::access::Area::People, false) {
         return Ok(Value::Null);
     }
+    let today = crate::invoices::today();
     let (expiring, pending): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE d.status = 'current' AND d.reminded IS DISTINCT FROM 0 AND d.expires_on <= $2 + m.days), \
                 count(*) FILTER (WHERE d.status = 'pending') \
@@ -846,11 +926,23 @@ pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
          WHERE d.company_id = $1",
     )
     .bind(ctx.id)
-    .bind(crate::invoices::today())
+    .bind(today)
     .bind(DEFAULT_REMINDERS.to_vec())
     .fetch_one(&st.db)
     .await?;
-    Ok(json!({ "expiring": expiring, "pending": pending }))
+    let certificates: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM employee_certificates WHERE company_id = $1 AND status = 'requested'")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    let season = [time::Month::May, time::Month::November].contains(&today.month());
+    let emiratisation = match season && ctx.reaches(crate::access::Area::Payroll, false) {
+        true => emiratisation_at(st, ctx, today).await?["shortfall"].as_u64().unwrap_or(0),
+        false => 0,
+    };
+    Ok(
+        json!({ "expiring": expiring, "pending": pending, "certificates": certificates, "emiratisation": emiratisation }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -871,17 +963,81 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{p}/me"), get(read_me).put(update_me))
         .route(&format!("{p}/me/documents"), post(upload_mine))
         .route(&format!("{p}/me/documents/{{doc}}/file"), get(my_doc_file))
+        .route(&format!("{p}/me/payslips/{{run}}"), get(my_payslip))
+        .route(&format!("{p}/me/certificates"), post(request_certificate))
+        .route(&format!("{p}/me/certificates/{{cert}}"), get(my_certificate))
+        .route(&format!("{p}/emiratisation"), get(get_emiratisation))
         .route(&format!("{p}/{{id}}"), get(read).put(update).delete(remove))
         .route(&format!("{p}/{{id}}/documents"), post(add_document))
         .route(&format!("{p}/{{id}}/certificates"), get(list_certificates).post(issue_certificate))
+        .route(&format!("{p}/{{id}}/certificates/{{cert}}/reject"), post(reject_certificate))
 }
+
+// --- Certificates -----------------------------------------------------------------------------------------
+
+/// Certificates HR issues: `experience` (Federal Decree-Law No. 33 of 2021, Art. 13(11)) and `salary` (for a bank, an
+/// embassy or a landlord). Employees ask for either in self-service; HR issues or refuses the request.
+pub const CERTIFICATES: &[&str] = &["experience", "salary"];
 
 #[derive(Deserialize)]
 struct CertificateIn {
     kind: String,
+    #[serde(default)]
+    addressee: Option<String>,
+    /// The employee's request this certificate answers.
+    #[serde(default)]
+    request_id: Option<Uuid>,
 }
 
-/// Certificates issued to an employee: kind, number, when and by whom.
+/// What a certificate keeps, sealed: the request, and once issued the letter as printed, which the employee downloads
+/// again (certificates issued before requests existed kept only their rows and issuer).
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Letter {
+    addressee: Option<String>,
+    requested_by: Option<String>,
+    /// HR's reason for refusing a request, which the employee sees.
+    note: Option<String>,
+    by: Option<String>,
+    issued_at: Option<String>,
+    title: Option<String>,
+    intro: Vec<String>,
+    rows: Vec<(String, String)>,
+    outro: Vec<String>,
+}
+
+impl Letter {
+    fn pdf(&self) -> AppResult<Vec<u8>> {
+        let title = self.title.as_deref().ok_or_else(AppError::not_found)?;
+        crate::pdf::letter(title, &self.intro, &self.rows, &self.outro).map_err(AppError::internal)
+    }
+}
+
+/// An employee's certificates and requests, newest first.
+async fn certificates(st: &AppState, ctx: &CompanyCtx, employee: Uuid) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query(
+        "SELECT id, kind, number, status, created_at, data FROM employee_certificates \
+         WHERE company_id = $1 AND employee_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(ctx.id)
+    .bind(employee)
+    .fetch_all(&st.db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let l: Letter = open_doc(&ctx.dek, "employee_certificates", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            let created = rfc3339(r.get("created_at"));
+            let status: String = r.get("status");
+            let issued_at = (status == "issued").then(|| l.issued_at.clone().unwrap_or_else(|| created.clone()));
+            Ok(json!({ "id": id, "kind": r.get::<String, _>("kind"), "number": r.get::<Option<i32>, _>("number"),
+                       "status": status, "addressee": l.addressee, "note": l.note, "requested_at": l.requested_by.as_ref().map(|_| &created),
+                       "issued_at": issued_at, "issued_by": l.by, "downloadable": l.title.is_some() }))
+        })
+        .collect()
+}
+
+/// Certificates issued to an employee and their requests: kind, number, status, when and by whom.
 async fn list_certificates(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -889,28 +1045,88 @@ async fn list_certificates(
 ) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Admin)?;
     load_one(&st, &ctx, id).await?;
-    let rows = sqlx::query(
-        "SELECT id, kind, number, created_at, data FROM employee_certificates WHERE company_id = $1 AND employee_id = $2 \
-         ORDER BY created_at DESC",
-    )
-    .bind(ctx.id)
-    .bind(id)
-    .fetch_all(&st.db)
-    .await?;
-    rows.iter()
-        .map(|r| {
-            let cid: Uuid = r.get("id");
-            let data: Value = open_doc(&ctx.dek, "employee_certificates", cid, r.get::<Vec<u8>, _>("data").as_slice())?;
-            Ok(json!({ "id": cid, "kind": r.get::<String, _>("kind"), "number": r.get::<i32, _>("number"),
-                       "issued_at": rfc3339(r.get("created_at")), "issued_by": data["by"] }))
-        })
-        .collect::<AppResult<Vec<_>>>()
-        .map(Json)
+    Ok(Json(certificates(&st, &ctx, id).await?))
 }
 
-/// The experience certificate of Federal Decree-Law No. 33 of 2021, Art. 13(11): free of charge, at the end of the
-/// contract, with the joining and end dates, the total service, the job, the last wage and how the contract ended,
-/// and nothing that could harm the worker. Numbered per company; it shows pay, so it needs payroll (`access.rs`).
+/// The letter of a certificate `number` of `kind`: the experience certificate of Art. 13(11) (free of charge, at the
+/// end of the contract, with the joining and end dates, the total service, the job, the last wage and how the contract
+/// ended, nothing that could harm the worker) or a salary certificate (the job and contractual monthly pay of a
+/// current employee). `rows` from payroll; `since` the joining date.
+fn letter(
+    kind: &str,
+    number: i32,
+    company: &crate::company::CompanyProfile,
+    (name, since): (&str, &str),
+    rows: Vec<(String, String)>,
+    addressee: Option<String>,
+    by: &str,
+) -> Letter {
+    use crate::pdf::bi;
+    let employer = company
+        .legal_name_ar
+        .as_deref()
+        .map_or(company.legal_name.clone(), |ar| format!("{} · {ar}", company.legal_name));
+    let (en, ar) = (&company.legal_name, company.legal_name_ar.as_deref().unwrap_or(&company.legal_name));
+    let today = crate::invoices::today();
+    let to = match &addressee {
+        Some(a) => bi(&format!("To: {a}"), &format!("إلى: {a}")),
+        None => bi("To whom it may concern", "إلى من يهمه الأمر"),
+    };
+    let sign = String::new();
+    let signatory = format!("{}: ____________________", bi("Authorised signatory", "المفوض بالتوقيع"));
+    let (title, prefix, sentence, outro) = match kind {
+        "experience" => (
+            bi("Experience certificate", "شهادة الخبرة"),
+            "EXP",
+            [
+                format!("This is to certify that {name} was employed by {en} as stated below."),
+                format!("نُشهد بموجب هذا أن {name} كان موظفًا لدى {ar} كما هو مذكور أدناه."),
+            ],
+            vec![
+                "Issued free of charge at the employee's request (Federal Decree-Law No. 33 of 2021, Art. 13(11)).".into(),
+                "يُصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".into(),
+                sign,
+                signatory,
+            ],
+        ),
+        _ => (
+            bi("Salary certificate", "شهادة الراتب"),
+            "SAL",
+            [
+                format!(
+                    "This is to certify that {name} has been employed by {en} since {since} and is currently working \
+                     with us, with the monthly salary below."
+                ),
+                format!(
+                    "نُشهد بموجب هذا أن {name} يعمل لدى {ar} منذ {since}، ولا يزال يعمل معنا حاليًا، ويحصل على الراتب الشهري \
+                     المذكور أدناه."
+                ),
+            ],
+            vec![
+                "This certificate is issued at the employee's request, without any liability on the part of the company."
+                    .into(),
+                "يتم إصدار هذه الشهادة بناءً على طلب الموظف، دون أي مسؤولية تقع على عاتق الشركة.".into(),
+                sign,
+                signatory,
+            ],
+        ),
+    };
+    let [en_line, ar_line] = sentence;
+    Letter {
+        addressee,
+        by: Some(by.to_string()),
+        issued_at: Some(rfc3339(OffsetDateTime::now_utc())),
+        intro: vec![format!("{employer} · No. {prefix}-{number:04} · {today}"), to, en_line, ar_line],
+        title: Some(title),
+        rows,
+        outro,
+        ..Default::default()
+    }
+}
+
+/// Issues a certificate (`kind` experience or salary, numbered per company and kind, audited as
+/// `people.certificate_issued`), answering the employee's request when `request_id` names one. It shows pay, so it
+/// needs payroll as well as People (`access.rs`).
 async fn issue_certificate(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -918,18 +1134,48 @@ async fn issue_certificate(
     Input(req): Input<CertificateIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
-    if req.kind != "experience" {
-        return Err(AppError::field("kind", "invalid"));
+    let mut e = Errors::default();
+    if !CERTIFICATES.contains(&req.kind.as_str()) {
+        e.add("kind", "invalid");
     }
-    let rows = crate::payroll::certificate_fields(&st, &ctx, id).await?;
+    e.opt_text("addressee", &req.addressee, 200);
+    e.finish()?;
+    let (rows, since) = match req.kind.as_str() {
+        "experience" => {
+            let rows = crate::payroll::certificate_fields(&st, &ctx, id).await?;
+            let since = rows.get(1).map(|r| r.1.clone()).unwrap_or_default();
+            (rows, since)
+        }
+        _ => {
+            let (rows, d) = crate::payroll::salary_fields(&st, &ctx, id).await?;
+            (rows, d.joining_date)
+        }
+    };
     let name = rows.first().map(|r| r.1.clone()).unwrap_or_default();
     let company = ctx.profile(&st.db).await?;
-    let cert = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("certificates:{}", ctx.id))
         .execute(&mut *tx)
         .await?;
+    // The request answered: still open, of this employee and kind; it keeps its addressee unless HR gives one.
+    let request = match req.request_id {
+        Some(r) => {
+            let enc: Vec<u8> = sqlx::query_scalar(
+                "SELECT data FROM employee_certificates WHERE id = $1 AND company_id = $2 AND employee_id = $3 \
+                 AND kind = $4 AND status = 'requested' FOR UPDATE",
+            )
+            .bind(r)
+            .bind(ctx.id)
+            .bind(id)
+            .bind(&req.kind)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::conflict("not_requested", "This request was already answered"))?;
+            Some((r, open_doc::<Letter>(&ctx.dek, "employee_certificates", r, &enc)?))
+        }
+        None => None,
+    };
     let number: i32 = sqlx::query_scalar(
         "SELECT COALESCE(max(number), 0) + 1 FROM employee_certificates WHERE company_id = $1 AND kind = $2",
     )
@@ -937,50 +1183,300 @@ async fn issue_certificate(
     .bind(&req.kind)
     .fetch_one(&mut *tx)
     .await?;
-    let stored = json!({ "rows": rows, "by": ctx.auth.name });
-    sqlx::query(
-        "INSERT INTO employee_certificates (id, company_id, employee_id, kind, number, data) VALUES ($1, $2, $3, $4, $5, $6)",
+    let addressee = req.addressee.or_else(|| request.as_ref().and_then(|(_, l)| l.addressee.clone()));
+    let mut stored = letter(&req.kind, number, &company, (&name, &since), rows, addressee, &ctx.auth.name);
+    let cert = match request {
+        Some((r, asked)) => {
+            stored.requested_by = asked.requested_by;
+            sqlx::query("UPDATE employee_certificates SET status = 'issued', number = $2, data = $3 WHERE id = $1")
+                .bind(r)
+                .bind(number)
+                .bind(seal_doc(&ctx.dek, "employee_certificates", r, &stored))
+                .execute(&mut *tx)
+                .await?;
+            r
+        }
+        None => {
+            let cert = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO employee_certificates (id, company_id, employee_id, kind, number, status, data) \
+                 VALUES ($1, $2, $3, $4, $5, 'issued', $6)",
+            )
+            .bind(cert)
+            .bind(ctx.id)
+            .bind(id)
+            .bind(&req.kind)
+            .bind(number)
+            .bind(seal_doc(&ctx.dek, "employee_certificates", cert, &stored))
+            .execute(&mut *tx)
+            .await?;
+            cert
+        }
+    };
+    tx.commit().await?;
+    ctx.audit(
+        &st.db,
+        "people.certificate_issued",
+        json!({ "employee_id": id, "certificate_id": cert, "kind": req.kind, "number": number }),
+    )
+    .await;
+    let prefix = if req.kind == "experience" { "experience" } else { "salary" };
+    Ok(crate::io::download("application/pdf", format!("{prefix}-certificate-{number:04}.pdf"), stored.pdf()?))
+}
+
+/// Refuses an employee's request for a certificate, with a reason they see.
+async fn reject_certificate(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, cert)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<DecisionIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut e = Errors::default();
+    e.opt_text("note", &req.note, 500);
+    e.finish()?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let enc: Vec<u8> = sqlx::query_scalar(
+        "SELECT data FROM employee_certificates WHERE id = $1 AND company_id = $2 AND employee_id = $3 \
+         AND status = 'requested' FOR UPDATE",
     )
     .bind(cert)
     .bind(ctx.id)
     .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::conflict("not_requested", "This request was already answered"))?;
+    let mut l: Letter = open_doc(&ctx.dek, "employee_certificates", cert, &enc)?;
+    (l.note, l.by) = (req.note, Some(ctx.auth.name.clone()));
+    sqlx::query("UPDATE employee_certificates SET status = 'rejected', data = $2 WHERE id = $1")
+        .bind(cert)
+        .bind(seal_doc(&ctx.dek, "employee_certificates", cert, &l))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ctx.audit(&st.db, "people.certificate_rejected", json!({ "employee_id": id, "certificate_id": cert })).await;
+    Ok(Json(json!({ "id": cert, "status": "rejected" })))
+}
+
+#[derive(Deserialize)]
+struct RequestIn {
+    kind: String,
+    #[serde(default)]
+    addressee: Option<String>,
+}
+
+/// Self-service: the employee asks HR for a certificate, one open request of a kind at a time.
+async fn request_certificate(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<RequestIn>,
+) -> AppResult<Response> {
+    let mut e = Errors::default();
+    if !CERTIFICATES.contains(&req.kind.as_str()) {
+        e.add("kind", "invalid");
+    }
+    e.opt_text("addressee", &req.addressee, 200);
+    e.finish()?;
+    st.guard.hit(&format!("people-certificate:{}", ctx.auth.user_id), 10, 3600).await?;
+    let me = load_mine(&st, &ctx).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    // Two requests at once: the second waits here, then sees the first.
+    sqlx::query("SELECT 1 FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+        .bind(me.id)
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM employee_certificates WHERE employee_id = $1 AND kind = $2 AND status = 'requested')",
+    )
+    .bind(me.id)
     .bind(&req.kind)
-    .bind(number)
-    .bind(seal_doc(&ctx.dek, "employee_certificates", cert, &stored))
+    .fetch_one(&mut *tx)
+    .await?;
+    if open {
+        return Err(AppError::conflict("already_requested", "You already asked for this certificate"));
+    }
+    let id = Uuid::now_v7();
+    let asked = Letter { addressee: req.addressee, requested_by: Some(ctx.auth.name.clone()), ..Default::default() };
+    sqlx::query(
+        "INSERT INTO employee_certificates (id, company_id, employee_id, kind, status, data) \
+         VALUES ($1, $2, $3, $4, 'requested', $5)",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(me.id)
+    .bind(&req.kind)
+    .bind(seal_doc(&ctx.dek, "employee_certificates", id, &asked))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "people.certificate_issued", json!({ "employee_id": id, "kind": req.kind, "number": number }))
-        .await;
-    let employer = company
-        .legal_name_ar
-        .as_deref()
-        .map_or(company.legal_name.clone(), |ar| format!("{} · {ar}", company.legal_name));
-    let intro = [
-        format!("{employer} · No. EXP-{number:04} · {}", crate::invoices::today()),
-        format!(
-            "To whom it may concern: this is to certify that {name} was employed by {} as stated below.",
-            company.legal_name
-        ),
-        format!(
-            "إلى من يهمه الأمر: نُشهد بموجب هذا أن {name} كان موظفًا لدى {} كما هو مذكور أدناه.",
-            company.legal_name_ar.as_deref().unwrap_or(&company.legal_name)
-        ),
-    ];
-    let outro = [
-        "Issued free of charge at the employee's request (Federal Decree-Law No. 33 of 2021, Art. 13(11)).".to_string(),
-        "يُصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".to_string(),
-        String::new(),
-        format!("{}: ____________________", crate::pdf::bi("Authorised signatory", "المفوض بالتوقيع")),
-    ];
-    let pdf = crate::pdf::letter(&crate::pdf::bi("Experience certificate", "شهادة الخبرة"), &intro, &rows, &outro)
-        .map_err(AppError::internal)?;
-    Ok(crate::io::download("application/pdf", format!("experience-certificate-{number:04}.pdf"), pdf))
+    ctx.audit(
+        &st.db,
+        "people.certificate_requested",
+        json!({ "employee_id": me.id, "certificate_id": id, "kind": req.kind }),
+    )
+    .await;
+    let out = json!({ "id": id, "kind": req.kind, "status": "requested", "addressee": asked.addressee });
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// Self-service: an issued certificate of the employee's own, as it was issued.
+async fn my_certificate(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, cert)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let me = load_mine(&st, &ctx).await?;
+    let (kind, enc): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT kind, data FROM employee_certificates WHERE id = $1 AND company_id = $2 AND employee_id = $3 \
+         AND status = 'issued'",
+    )
+    .bind(cert)
+    .bind(ctx.id)
+    .bind(me.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let pdf = open_doc::<Letter>(&ctx.dek, "employee_certificates", cert, &enc)?.pdf()?;
+    Ok(crate::io::download("application/pdf", format!("{kind}-certificate.pdf"), pdf))
+}
+
+/// Self-service: the employee's own payslip of an approved or paid run.
+async fn my_payslip(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, run)): Path<(Uuid, Uuid)>,
+) -> AppResult<Response> {
+    let me = load_mine(&st, &ctx).await?;
+    let (name, pdf) = crate::payroll::payslip::own(&st, &ctx, me.id, run).await?;
+    Ok(crate::io::download("application/pdf", name, pdf))
+}
+
+// --- Emiratisation --------------------------------------------------------------------------------------------
+
+/// A current employee as the Emiratisation targets see them: in a skilled job or not, and for a UAE national whether
+/// they are insured with the pension fund and paid the minimum wage for nationals (`payroll::emiratis`).
+pub struct Staff {
+    pub id: Uuid,
+    pub name: String,
+    pub skilled: bool,
+    pub emirati: Option<(bool, bool)>,
+}
+
+/// MoHRE's Emiratisation targets at `as_of` (docs/PEOPLE.md "Emiratisation"; not verified against the resolutions'
+/// text). Companies of 50 employees or more: Emiratis in 2% of their skilled jobs by 31 December 2022, one percentage
+/// point more each half-year after (30 June and 31 December), 10% by 31 December 2026, a fraction of a person counted
+/// as one. Companies of 20–49 in the listed sectors: one Emirati in 2024, two from 2025. An Emirati counts when insured
+/// with the pension fund and paid at least the minimum wage for nationals (in a skilled job, in the larger band). The
+/// shortfall costs the yearly contribution per Emirati missing.
+pub fn emiratisation(as_of: Date, staff: &[Staff], s: &Emiratisation) -> Value {
+    use time::Month;
+    let skilled = staff.iter().filter(|x| x.skilled).count();
+    let band = s.band.clone().or_else(|| {
+        match staff.len() {
+            50.. => Some("large"),
+            20..=49 => Some("small"),
+            _ => None,
+        }
+        .map(String::from)
+    });
+    let large = band.as_deref() == Some("large");
+    let applies = large || (band.as_deref() == Some("small") && s.listed_sector);
+    let year = as_of.year();
+    let day = |m: Month, d: u8| Date::from_calendar_date(year, m, d).expect("a date");
+    let deadline = if large && as_of <= day(Month::June, 30) { day(Month::June, 30) } else { day(Month::December, 31) };
+    let (rate, target) = match (applies, large) {
+        (false, _) => (None, 0),
+        (true, true) => {
+            let halves = (year - 2022) * 2 - i32::from(deadline.month() == Month::June);
+            let rate = if halves < 0 { 0 } else { (2 + halves).min(10) };
+            (Some(Decimal::from(rate)), (skilled * rate as usize).div_ceil(100))
+        }
+        (true, false) => (None, (year - 2023).clamp(0, 2) as usize),
+    };
+    let counts = |x: &Staff| x.emirati.is_some_and(|(insured, paid)| insured && paid) && (!large || x.skilled);
+    let counted = staff.iter().filter(|x| counts(x)).count();
+    let not_counted: Vec<Value> = staff
+        .iter()
+        .filter_map(|x| {
+            let (insured, paid) = x.emirati.filter(|_| !counts(x))?;
+            let reason = if !insured {
+                "no_pension"
+            } else if !paid {
+                "below_minimum_wage"
+            } else {
+                "not_skilled"
+            };
+            Some(json!({ "employee_id": x.id, "name": x.name, "reason": reason }))
+        })
+        .collect();
+    let shortfall = target.saturating_sub(counted);
+    let fine = s.fine.unwrap_or(Decimal::from(120_000));
+    json!({
+        "as_of": as_of.to_string(), "employees": staff.len(), "skilled": skilled, "band": band, "applies": applies,
+        "deadline": deadline.to_string(), "rate": rate, "target": target,
+        "emiratis": staff.iter().filter(|x| x.emirati.is_some()).count(), "counted": counted, "not_counted": not_counted,
+        "shortfall": shortfall, "fine_per_emirati": fine, "fine": crate::calc::round2(fine * Decimal::from(shortfall)),
+    })
+}
+
+async fn emiratisation_at(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppResult<Value> {
+    let emiratis = crate::payroll::emiratis(st, ctx, as_of).await?;
+    let employed = |p: &Person| {
+        v::parse_date(&p.data.joining_date).is_some_and(|j| j <= as_of)
+            && p.data.end_date.as_deref().and_then(v::parse_date).is_none_or(|end| end >= as_of)
+    };
+    let staff: Vec<Staff> = load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(employed)
+        .map(|p| Staff { id: p.id, skilled: p.hr.skilled, emirati: emiratis.get(&p.id).copied(), name: p.data.name })
+        .collect();
+    Ok(emiratisation(as_of, &staff, &load_settings(st, ctx).await?.emiratisation))
+}
+
+#[derive(Deserialize)]
+struct AsOfQuery {
+    as_of: Option<String>,
+}
+
+/// GET /people/emiratisation?as_of=: the targets, the Emiratis counted and the shortfall at that date.
+async fn get_emiratisation(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<AsOfQuery>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let as_of = match q.as_of.as_deref() {
+        Some(d) => v::parse_date(d).ok_or_else(|| AppError::field("as_of", "invalid_date"))?,
+        None => crate::invoices::today(),
+    };
+    Ok(Json(emiratisation_at(&st, &ctx, as_of).await?))
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Admin)?;
-    Ok(Json(load_all(&st, &ctx).await?.iter().map(Person::to_json).collect()))
+    // Certificates employees asked for, which HR answers on their profile.
+    let asked: HashMap<Uuid, i64> = sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT employee_id, count(*) FROM employee_certificates WHERE company_id = $1 AND status = 'requested' \
+         GROUP BY employee_id",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .collect();
+    let people = load_all(&st, &ctx).await?;
+    Ok(Json(
+        people
+            .iter()
+            .map(|p| {
+                let mut o = p.to_json();
+                o["certificate_requests"] = json!(asked.get(&p.id).copied().unwrap_or(0));
+                o
+            })
+            .collect(),
+    ))
 }
 
 async fn read(
@@ -1085,6 +1581,11 @@ async fn put_settings(
         }
         e.text(&format!("stages.{i}.name"), &x.name, 1, 60);
     }
+    let em = &s.emiratisation;
+    e.opt("emiratisation.band", &em.band, |b| ["large", "small"].contains(&b), "invalid");
+    if let Some(f) = em.fine {
+        e.decimal("emiratisation.fine", f, Decimal::ZERO, Decimal::from(10_000_000), 2);
+    }
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
     // Active applicants keep a stage that still exists.
@@ -1104,7 +1605,12 @@ async fn put_settings(
     .bind(ctx.id)
     .bind(&s.reminder_days)
     .bind(s.retention_days)
-    .bind(seal_doc(&ctx.dek, "people_settings", ctx.id, &Sealed { stages: s.stages.clone() }))
+    .bind(seal_doc(
+        &ctx.dek,
+        "people_settings",
+        ctx.id,
+        &Sealed { stages: s.stages.clone(), emiratisation: s.emiratisation.clone() },
+    ))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1304,6 +1810,9 @@ async fn read_me(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     let today = crate::invoices::today();
     out["documents"] =
         json!(load_docs(&st, &ctx, Some(me.id)).await?.iter().map(|d| d.to_json(today)).collect::<Vec<_>>());
+    // Their own payslips and certificates (B136): approved and paid runs only.
+    out["payslips"] = json!(crate::payroll::payslip::list(&st, &ctx, me.id).await?);
+    out["certificates"] = json!(certificates(&st, &ctx, me.id).await?);
     Ok(Json(out))
 }
 
@@ -1500,6 +2009,54 @@ mod tests {
         let looped = org_tree(&[(a, Some(b), card(a)), (b, Some(a), card(b))]);
         assert_eq!(looped.len(), 1, "a loop still shows everyone once");
         assert_eq!(looped[0]["reports"][0]["id"], json!(b));
+    }
+
+    /// B140: MoHRE's targets for companies of 50 or more and of 20–49 in the listed sectors.
+    #[test]
+    fn emiratisation_targets() {
+        let staff = |n: usize, skilled: usize, emiratis: &[(bool, bool)]| -> Vec<Staff> {
+            (0..n)
+                .map(|i| Staff {
+                    id: Uuid::from_u128(i as u128 + 1),
+                    name: format!("E{i}"),
+                    skilled: i < skilled,
+                    emirati: emiratis.get(i).copied(),
+                })
+                .collect()
+        };
+        // 60 employees, 40 skilled, 2 Emiratis, one paid AED 5,500: 1 counted, 4 due by 31 December 2026, 3 short.
+        let s = Emiratisation::default();
+        let r = emiratisation(time::macros::date!(2026 - 12 - 31), &staff(60, 40, &[(true, true), (true, false)]), &s);
+        assert_eq!(
+            (&r["band"], &r["target"], &r["counted"], &r["shortfall"], &r["fine"]),
+            (&json!("large"), &json!(4), &json!(1), &json!(3), &json!("360000.00"))
+        );
+        assert_eq!(r["not_counted"][0]["reason"], "below_minimum_wage");
+        // 9% by 30 June 2026; a fraction of a person counts as one (41 × 9% = 3.69: 4).
+        let r = emiratisation(time::macros::date!(2026 - 06 - 30), &staff(60, 41, &[]), &s);
+        assert_eq!((&r["rate"], &r["target"], &r["deadline"]), (&json!("9"), &json!(4), &json!("2026-06-30")));
+        // 20–49 employees in a listed sector: two Emiratis from 2025; one counted leaves one missing.
+        let small = Emiratisation { listed_sector: true, ..Default::default() };
+        let r = emiratisation(time::macros::date!(2026 - 03 - 01), &staff(25, 0, &[(true, true)]), &small);
+        assert_eq!((&r["band"], &r["target"], &r["shortfall"]), (&json!("small"), &json!(2), &json!(1)));
+        assert_eq!(emiratisation(time::macros::date!(2024 - 05 - 01), &staff(25, 0, &[]), &small)["target"], 1);
+        // Outside the sectors, or below 20 employees: no target.
+        assert_eq!(emiratisation(time::macros::date!(2026 - 03 - 01), &staff(25, 0, &[]), &s)["applies"], false);
+        assert_eq!(emiratisation(time::macros::date!(2026 - 03 - 01), &staff(12, 12, &[]), &s)["target"], 0);
+        // An uninsured Emirati in a skilled job does not count either.
+        let r = emiratisation(time::macros::date!(2026 - 12 - 31), &staff(50, 10, &[(false, true)]), &s);
+        assert_eq!((&r["counted"], &r["not_counted"][0]["reason"]), (&json!(0), &json!("no_pension")));
+    }
+
+    /// B138: a temporary contract earns no gratuity when shorter than a year (Executive Regulation Art. 30(2)).
+    #[test]
+    fn a_temporary_contract_under_a_year() {
+        use time::macros::date;
+        let joining = date!(2026 - 01 - 01);
+        assert!(under_a_year(joining, date!(2026 - 10 - 31)), "ten months");
+        assert!(under_a_year(joining, date!(2026 - 12 - 30)), "a day short of a year");
+        assert!(!under_a_year(joining, date!(2026 - 12 - 31)), "a full year");
+        assert!(!under_a_year(joining, date!(2027 - 06 - 30)));
     }
 
     #[test]
