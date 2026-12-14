@@ -4,6 +4,8 @@ import type { Supplier } from './purchasing.ts';
 import type { ExciseItem } from './excise.ts';
 
 export type ItemData = {
+	lead_time_days?: number;
+	safety_days?: number;
 	name: string;
 	description?: string;
 	sku?: string;
@@ -59,7 +61,7 @@ export type Stock = {
 	lots?: LotBalance[];
 };
 export type Item = ItemData & { id: string; created_at: string; updated_at: string; stock: Stock | null };
-export type MovementKind = 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery' | 'move' | 'assembly' | 'landed';
+export type MovementKind = 'value' | 'opening' | 'receipt' | 'transfer' | 'excise' | 'stamps' | 'adjustment' | 'return' | 'sale' | 'delivery' | 'move' | 'assembly' | 'landed';
 export type Movement = {
 	date: string;
 	kind: MovementKind;

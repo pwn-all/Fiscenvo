@@ -290,7 +290,10 @@ async fn roles_without_a_free_code_refuse_only_what_books_to_them() {
     let roles: Vec<&str> = chart.as_array().unwrap().iter().filter_map(|a| a["role"].as_str()).collect();
     assert_eq!(
         roles,
-        ["1170", "1310", "2320", "2330", "2340", "4150", "6305", "6320", "6330", "6340", "6950", "7150", "7310"],
+        [
+            "1170", "1310", "1520", "1592", "2320", "2330", "2340", "2630", "2640", "4150", "6305", "6320", "6330",
+            "6340", "6950", "7150", "7160", "7210", "7310"
+        ],
         "1450, 1460 and 2310 have no free code"
     );
 

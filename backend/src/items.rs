@@ -35,7 +35,7 @@ pub const UNIT_CODES: [&str; 30] = [
     "H87", "C62", "HUR", "DAY", "MON", "KGM", "MTR", "LTR", "E48", "MIN", "WEE", "ANN", "GRM", "TNE", "CMT", "MMT",
     "KMT", "MTK", "MTQ", "MLT", "KWH", "SET", "PR", "DZN", "XBX", "XCT", "XPK", "XBG", "XPX", "LS",
 ];
-pub const MOVEMENT_KINDS: [&str; 4] = ["opening", "receipt", "adjustment", "move"];
+pub const MOVEMENT_KINDS: [&str; 5] = ["opening", "receipt", "adjustment", "move", "value"];
 /// How a stock item's units are told apart: not at all, by batch (lot, with an expiry date) or by serial number.
 pub const TRACKING: [&str; 3] = ["none", "batch", "serial"];
 
@@ -66,6 +66,8 @@ pub struct ItemData {
     pub cost: Option<Decimal>,
     pub track_stock: bool,
     /// Overall reorder point on all stock; per-location points (`reorder`) replace it when set.
+    pub lead_time_days: Option<u16>,
+    pub safety_days: Option<u16>,
     pub reorder_level: Option<Decimal>,
     /// What to order at the overall reorder point (default: the reorder level itself).
     pub reorder_quantity: Option<Decimal>,
@@ -225,6 +227,8 @@ impl Default for ItemData {
             hs_code: None,
             cost: None,
             track_stock: false,
+            lead_time_days: None,
+            safety_days: None,
             reorder_level: None,
             reorder_quantity: None,
             reorder: Vec::new(),
@@ -486,7 +490,11 @@ async fn check_rule_locations(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct MovementData {
-    /// opening | receipt | adjustment
+    pub value: Option<Decimal>,
+    pub supplier_excise_declaration: Option<crate::excise::Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax_paid_per_unit: Option<Decimal>,
+    /// opening | receipt | adjustment | move | value
     pub kind: String,
     pub date: String,
     /// Positive for opening and receipts; signed for adjustments (negative = write-off).
@@ -526,7 +534,23 @@ impl MovementData {
         if self.kind != "move" {
             self.to_bin = None;
         }
-        if self.kind == "move" {
+        if self.kind != "value" {
+            self.value = None;
+        }
+        if self.kind == "value" {
+            self.unit_cost = None;
+            self.expense_id = None;
+            if !self.quantity.is_zero() {
+                e.add("quantity", "out_of_range");
+            }
+            let amount = self.value.unwrap_or_default();
+            if amount.is_zero() {
+                e.add("value", "required");
+            } else {
+                e.decimal("value", amount, -max, max, 2);
+            }
+            e.text("reason", self.reason.as_deref().unwrap_or(""), 1, 500);
+        } else if self.kind == "move" {
             // Between bins of one location: no value, no ledger, no excise event.
             self.unit_cost = None;
             self.expense_id = None;
@@ -604,6 +628,9 @@ pub enum EventKind {
     /// Goods handed over on a delivery note (docs/SALES-ORDERS.md): a sale's cost at the delivery date; the
     /// invoice that bills them later moves nothing.
     Delivery,
+    /// A write-down to net realisable value or its reversal (value only): last of its day, so it values the units
+    /// left at the end of the day (IAS 2.9), not those sold that day.
+    Value,
 }
 
 impl EventKind {
@@ -682,9 +709,19 @@ pub struct Pool {
     pub qty: Decimal,
     pub val: Decimal,
     pub avg: Decimal,
+    written_down: Decimal,
 }
 
 impl Pool {
+    fn take_loss(&mut self, units: Decimal) -> Decimal {
+        if self.qty <= Decimal::ZERO || units <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        let loss = round2(self.written_down * units.min(self.qty) / self.qty);
+        self.written_down -= loss;
+        loss
+    }
+
     /// Units coming in at `unit_cost` (value `change`). Units sold before they arrived were costed at the
     /// average of the day; this cost settles them and the difference corrects cost of sales (IAS 2.34), so
     /// the value stays quantity × average. Units still short keep the average they were sold at. Returns
@@ -822,17 +859,37 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
                 let source = pools.get(&from).copied().unwrap_or(Pool { avg, ..Default::default() });
                 let moved = -source.at_average(-q);
                 let p = pools.entry(from).or_insert(source);
+                let loss = p.take_loss(q);
                 p.qty -= q;
                 p.val -= moved;
                 let start = Pool { avg: source.avg, ..Default::default() };
                 let unit = if q.is_zero() { source.avg } else { moved / q };
-                variance = pools.entry(to).or_insert(start).inflow(q, unit, moved);
+                let dest = pools.entry(to).or_insert(start);
+                variance = dest.inflow(q, unit, moved);
+                if !loss.is_zero() {
+                    dest.written_down += round2(loss * dest.qty.clamp(Decimal::ZERO, q) / q);
+                }
                 (unit, Decimal::ZERO)
             }
             // Added to the value of the units on hand; with none on hand nothing is capitalised. A landed cost
             // is split once, on its date: the share of its receipt's units still held joins the stock where they
             // are and moves with the average from then on; the share of those gone is cost of sales (IAS 2.34,
             // `item_postings`).
+            EventKind::Value => {
+                let p = pools.get_mut(&key).expect("pool");
+                let amount = e.unit_cost.unwrap_or_default();
+                // IAS 2.33: only the loss on units still held is reversible.
+                let change = if p.qty > Decimal::ZERO {
+                    let change = amount.max(-p.val.max(Decimal::ZERO)).min(p.written_down);
+                    p.val += change;
+                    p.written_down -= change;
+                    p.avg = p.val / p.qty;
+                    change
+                } else {
+                    Decimal::ZERO
+                };
+                (amount, change)
+            }
             k if k.value_only() => {
                 let amount = e.unit_cost.unwrap_or_default();
                 let shares: Vec<(Uuid, Decimal)> = match e.receipt {
@@ -872,6 +929,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             _ => {
                 let p = pools.get_mut(&key).expect("pool");
                 let change = p.at_average(e.quantity);
+                p.take_loss(-e.quantity);
                 p.qty += e.quantity;
                 p.val += change;
                 (p.avg, change)
@@ -1105,8 +1163,12 @@ fn split_pool(c: Pool, locations: &BTreeMap<Uuid, Decimal>, transit: &BTreeMap<U
         .iter()
         .chain(transit.iter())
         .filter(|(_, q)| !q.is_zero())
-        .map(|(k, q)| (*k, Pool { qty: *q, val: round2(*q * c.avg), avg: c.avg }))
+        .map(|(k, q)| (*k, Pool { qty: *q, val: round2(*q * c.avg), avg: c.avg, written_down: Decimal::ZERO }))
         .collect();
+    let weights: Vec<_> = out.values().map(|p| p.qty.max(Decimal::ZERO)).collect();
+    for (p, loss) in out.values_mut().zip(crate::assembly::shares(c.written_down, &weights)) {
+        p.written_down = loss;
+    }
     let rest = c.val - out.values().map(|p| p.val).sum::<Decimal>();
     if !rest.is_zero() {
         match out.values_mut().max_by_key(|p| p.qty.abs()) {
@@ -1156,6 +1218,16 @@ pub async fn valuations_at(
     items: &[Item],
     until: Option<Date>,
 ) -> AppResult<HashMap<Uuid, Valuation>> {
+    valuations_with(st, ctx, items, until, None).await
+}
+
+async fn valuations_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    items: &[Item],
+    until: Option<Date>,
+    pending: Option<StoredMovement>,
+) -> AppResult<HashMap<Uuid, Valuation>> {
     let tracked: HashMap<Uuid, &Item> = items.iter().filter(|i| i.data.track_stock).map(|i| (i.id, i)).collect();
     let mut events: HashMap<Uuid, Vec<Event>> = tracked.keys().map(|id| (*id, Vec::new())).collect();
     if tracked.is_empty() {
@@ -1170,12 +1242,13 @@ pub async fn valuations_at(
             list.push(e);
         }
     };
-    for m in load_movements(st, ctx).await? {
+    for m in load_movements(st, ctx).await?.into_iter().chain(pending) {
         let Some(date) = v::parse_date(&m.data.date) else { continue };
         let kind = match m.data.kind.as_str() {
             "opening" => EventKind::Opening,
             "receipt" => EventKind::Receipt,
             "move" => EventKind::Move,
+            "value" => EventKind::Value,
             _ => EventKind::Adjustment,
         };
         let location = m.data.location_id.unwrap_or(main);
@@ -1183,7 +1256,7 @@ pub async fn valuations_at(
             date,
             kind,
             quantity,
-            unit_cost: m.data.unit_cost,
+            unit_cost: if kind == EventKind::Value { m.data.value } else { m.data.unit_cost },
             location,
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
@@ -1293,6 +1366,7 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             EventKind::Opening => (acct::RETAINED_EARNINGS, "stock", "Opening stock"),
             // Owed to the supplier until the purchase that bills it reaches the books (`billed_receipts`).
             EventKind::Receipt => (acct::PAYABLES, "stock", "Stock received"),
+            EventKind::Value => (acct::STOCK_ADJUSTMENTS, "stock", "Inventory write-down or reversal"),
             EventKind::Adjustment => (acct::STOCK_ADJUSTMENTS, "stock", "Stock adjustment"),
             EventKind::Sale => (acct::COST_OF_SALES, "invoice", "Cost of goods sold"),
             EventKind::Delivery => (acct::COST_OF_SALES, "delivery", "Cost of goods delivered"),
@@ -1457,7 +1531,25 @@ pub fn lot_balances(v: &Valuation) -> Vec<Value> {
 pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: MovementData) -> AppResult<Uuid> {
     let mut m = checked_movement(st, ctx, item, m).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
+    if m.kind == "value" {
+        sqlx::query("SELECT id FROM items WHERE company_id=$1 AND id=$2 FOR UPDATE")
+            .bind(ctx.id)
+            .bind(item.id)
+            .execute(&mut *tx)
+            .await?;
+        let pending = StoredMovement { id: Uuid::now_v7(), item_id: item.id, data: m.clone() };
+        let vals = valuations_with(st, ctx, std::slice::from_ref(item), None, Some(pending)).await?;
+        for a in &vals[&item.id].history {
+            if a.kind == EventKind::Value && a.unit_cost != a.value {
+                return Err(AppError::field(
+                    "value",
+                    if a.unit_cost > Decimal::ZERO { "exceeds_writedown" } else { "out_of_range" },
+                ));
+            }
+        }
+    } else {
+        resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
+    }
     let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
@@ -1489,6 +1581,13 @@ pub async fn checked_movement(
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
     m.validate()?;
+    m.tax_paid_per_unit = match (&item.data.excise, m.excise.as_deref(), v::parse_date(&m.date)) {
+        (Some(x), Some("import" | "production"), Some(day)) => Some(crate::excise::unit_tax(x, day, true)),
+        _ => None,
+    };
+    if let Some(d) = &m.supplier_excise_declaration {
+        d.validate(st, ctx, item, &m).await?;
+    }
     if m.excise.is_some() && item.data.excise.is_none() {
         return Err(AppError::field("excise", "invalid")); // excise events are for excise goods
     }
@@ -2385,6 +2484,46 @@ mod tests {
         let b = value(vec![second, first, sold], d("15"));
         assert_eq!((a.average, a.value), (b.average, b.value));
         assert_eq!((a.average, a.value), (d("20"), d("100.00")));
+    }
+
+    #[test]
+    fn value_movements_change_only_the_remaining_stock_cost() {
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: ItemData::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut events = vec![ev(1, EventKind::Receipt, "10", Some("50"))];
+        assert_eq!(value(events.clone(), d("0")).value, d("500"));
+        events.push(ev(2, EventKind::Value, "0", Some("-120")));
+        let written = value(events.clone(), d("0"));
+        assert_eq!((written.on_hand, written.average, written.value), (d("10"), d("38"), d("380")));
+        let p = item_postings(&item, &written);
+        assert!(p.iter().all(Posting::is_balanced));
+        assert_eq!(p[1].lines[0], PostLine::debit("5100", d("120")));
+        let mut moved = events.clone();
+        let send = ev(3, EventKind::Transfer, "-4", None);
+        let mut receive = ev(4, EventKind::Transfer, "4", None);
+        receive.source_id = send.source_id;
+        receive.location = Uuid::now_v7();
+        let mut restore = ev(5, EventKind::Value, "0", Some("48.01"));
+        restore.location = receive.location;
+        moved.extend([send, receive, restore]);
+        let at = value_with(moved, Decimal::ZERO, Some(events[0].date));
+        assert_eq!((at.history[4].value, at.value), (d("48"), d("428")));
+        events.push(ev(3, EventKind::Sale, "-1", None));
+        events.push(ev(4, EventKind::Value, "0", Some("120")));
+        let v = value(events, d("0"));
+        assert_eq!((v.history[2].value, v.history[3].value, v.value), (d("-38"), d("108"), d("450")));
+        // A write-down dated the day of a sale values the units left after it.
+        let same_day = vec![
+            ev(1, EventKind::Receipt, "10", Some("50")),
+            ev(2, EventKind::Value, "0", Some("-80")),
+            ev(2, EventKind::Sale, "-2", None),
+        ];
+        let v = value(same_day, d("0"));
+        assert_eq!((v.history[1].value, v.history[2].value, v.average), (d("-100"), d("-80"), d("40")));
     }
 
     #[test]

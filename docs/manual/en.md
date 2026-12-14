@@ -662,6 +662,19 @@ Details: [E-INVOICING.md](../E-INVOICING.md#transmission).
 
 Details: [E-INVOICING.md](../E-INVOICING.md#profit-margin-scheme).
 
+**Asset classes and reporting.** In **Accounting → Fixed assets**, create a class, select its accounts,
+life and depreciation method and choose it on a capital purchase or a new asset. Set the date available for
+use. Record monthly units at month end, impairment losses as positive amounts and reversals as negatives.
+For partial retirement enter original cost removed without proceeds. Run **Roll-forward** for the period
+and compare closing value with cost less accumulated charges. After a full credit you can write off the
+returned asset on a later date. A new capital purchase includes the unrecoverable share of residual VAT.
+
+**Leases.** If you report under full IFRS, select it in **Accounting → Settings**. Under **Leases** enter
+the term including expected renewals, payment excluding VAT, first payment incentive and annual discount
+rate. Check monthly balances and maturities. Select the lease on each rent purchase and check invoice VAT.
+Use **Remeasure** for revised terms starting at a later payment period. Keep expensing exempt leases.
+A lease entered by mistake can be deleted while no rent purchase is linked to it and its months are open.
+
 ### 4.4.1 Selling a fixed asset
 
 A sale of equipment, a vehicle or a building you used in the business is a supply with VAT, like any sale.
@@ -1092,6 +1105,12 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 
 ### 5.10 Stock: batches, serial numbers, bins, landed costs and assembly
 
+- **Stock value.** In the item's Stock tab choose **Stock write-down or reversal**. Enter a reason and
+  negative AED change for a loss. Reverse only the amount still carried on remaining units.
+- **Planning purchases.** Enter lead and safety days on the item. **Inventory → Reorder** uses 90 days
+  of demand and incoming orders to show when to order. Review quantities before creating draft orders.
+- **Duty-paid purchases.** Save the supplier declaration in Files. Select it on the receipt (or on opening stock)
+  and enter duty per unit. Keep invoice and batch proof. Check missing evidence warnings before claiming excise relief.
 - **Batches and serial numbers.** On a stock item choose **Tracking**: by batch (each batch with its expiry date)
   or by serial number. Receipts then name the batches or serials that arrive; sales, transfers and write-offs name
   those that leave. For batches Fiscenvo suggests **first expiry first out** and never an expired batch. A serial

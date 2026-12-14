@@ -1,5 +1,6 @@
 <script lang="ts">
 	// Stock of one item: figures, batches and bins, movement history, and forms to receive, adjust or put away stock.
+	import { decimalInput } from '#lib/calc.ts';
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -19,7 +20,10 @@
 
 	let { cid, item, onchange }: { cid: string; item: ItemDetail; onchange: (i: ItemDetail) => void } = $props();
 
-	type Mode = 'receipt' | 'adjustment' | 'opening' | 'move' | null;
+	type Mode = 'value' | 'receipt' | 'adjustment' | 'opening' | 'move' | null;
+	let duty = $state('');
+	let file = $state('');
+	let files = $state<{ id: string; name: string; }[]>([]);
 	let mode = $state<Mode>(null);
 	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '' });
 	let errors = $state<Record<string, string>>({});
@@ -48,7 +52,9 @@
 	const place = $derived(f.location_id || locs?.default_location_id || '');
 	const bins = $derived(locs?.locations.find((l) => l.id === place)?.bins ?? []);
 	const outbound = $derived(mode === 'move' || (mode === 'adjustment' && Number(f.quantity) < 0));
-	const showLots = $derived(!!mode && (tracked || bins.length > 0));
+	// Duty-paid stock: a purchase without an excise event, or opening stock, with the duty paid and its evidence.
+	const declared = $derived(!!item.excise && ((mode === 'receipt' && !f.excise) || mode === 'opening'));
+	const showLots = $derived(!!mode && mode !== 'value' && (tracked || bins.length > 0));
 	const binOpts = $derived(bins.map((b) => ({ value: b, label: b })));
 	const lotText = (l: LotLine) => [l.lot, l.bin].filter(Boolean).join(' · ') + (Number(l.quantity) !== 1 || !l.lot ? ` × ${num(l.quantity)}` : '');
 
@@ -64,6 +70,8 @@
 
 	async function open(m: Exclude<Mode, null>) {
 		mode = m;
+		duty = file = '';
+		if ((m === 'receipt' || m === 'opening') && item.excise) get<{ id: string; name: string; }[]>(`/api/companies/${cid}/files?all=true`).then((r) => files = r, () => { });
 		errors = {};
 		error = '';
 		f = {
@@ -91,9 +99,11 @@
 	}
 
 	function validate() {
-		const signed = mode === 'adjustment';
+		const signed = mode === 'adjustment' || mode === 'value';
 		const moving = mode === 'move';
 		return clean({
+			file: declared && duty && !file ? 'required' : null,
+			duty: declared && (duty || file) && !isDecimal(duty, 4) ? 'invalid_decimal' : null,
 			to_bin: moving && !f.to_bin ? 'required' : null,
 			date: isDate(f.date) ? null : 'invalid_date',
 			quantity: !f.quantity.trim() ? 'required' : isDecimal(f.quantity, 4, signed) && Number(f.quantity) !== 0 && (signed || Number(f.quantity) > 0) ? null : 'invalid_decimal',
@@ -113,8 +123,10 @@
 			const body = {
 				kind: mode,
 				date: f.date,
-				quantity: f.quantity.trim(),
-				unit_cost: mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
+				quantity: mode === 'value' ? '0' : f.quantity.trim(),
+				value: mode === 'value' ? decimalInput(f.quantity) : undefined,
+				supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file } : undefined,
+				unit_cost: mode === 'value' || mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
 				expense_id: mode === 'receipt' && f.expense_id ? f.expense_id : undefined,
 				reason: f.reason.trim() || undefined,
 				location_id: f.location_id || undefined,
@@ -181,6 +193,7 @@
 		<div class="row">
 			<button type="button" class="btn sm" class:primary={mode === 'receipt'} onclick={() => open('receipt')}><Icon name="plus" size={16} />{t('items.receive')}</button>
 			<button type="button" class="btn sm" class:primary={mode === 'adjustment'} onclick={() => open('adjustment')}>{t('items.adjust')}</button>
+			<button type="button" class="btn sm" class:primary={mode === 'value'} onclick={() => open('value')}>{t('items.mv.value')}</button>
 			{#if anyBins && Number(item.stock?.on_hand ?? 0) > 0}
 				<button type="button" class="btn sm" class:primary={mode === 'move'} onclick={() => open('move')}>{t('lot.move')}</button>
 			{/if}
@@ -197,14 +210,14 @@
 				<Field id="mv-date" label={t('items.date')} type="date" bind:value={f.date} error={errors.date} />
 				<Field
 					id="mv-qty"
-					label={t('items.quantity')}
+					label={mode === 'value' ? t('fa.value') : t('items.quantity')}
 					bind:value={f.quantity}
 					inputmode="decimal"
 					dir="ltr"
-					hint={mode === 'adjustment' ? t('items.quantity_signed_hint') : undefined}
-					error={errors.quantity}
+					hint={mode === 'value' ? t('fa.valueHint') : mode === 'adjustment' ? t('items.quantity_signed_hint') : undefined}
+					error={errors.quantity || errors.value}
 				/>
-				{#if mode !== 'adjustment' && mode !== 'move'}
+				{#if mode !== 'value' && mode !== 'adjustment' && mode !== 'move'}
 					<Field id="mv-cost" label={t('items.unit_cost')} bind:value={f.unit_cost} inputmode="decimal" dir="ltr" error={errors.unit_cost} />
 				{/if}
 				{#if many}
@@ -246,12 +259,18 @@
 					error={errors.expense_id}
 				/>
 			{/if}
-			{#if mode === 'adjustment'}
+			{#if mode === 'adjustment' || mode === 'value'}
 				<Field id="mv-reason" label={t('items.reason')} bind:value={f.reason} maxlength={500} error={errors.reason} />
 			{/if}
-			{#if item.excise && mode !== 'opening' && mode !== 'move'}
+			{#if item.excise && mode !== 'value' && mode !== 'move'}
 				<div class="grid c2">
+					{#if declared}
+					<Field id="mv-duty" label={t('fa.duty')} bind:value={duty} optional inputmode="decimal" dir="ltr" error={errors.duty || errors['supplier_excise_declaration.per_unit']} />
+					<Field id="mv-file" label={t('fa.file')} bind:value={file} optional options={[{value:'', label:t('common.none')}, ...files.map(x=>({value:x.id,label:x.name}))]} hint={t('fa.evidence')} error={errors.file || errors['supplier_excise_declaration.file']} />
+					{/if}
+					{#if mode !== 'opening'}
 					<Picker id="mv-excise" label={t('ex.event')} bind:value={f.excise} options={exciseOpts} error={errors.excise} />
+					{/if}
 					{#if f.excise === 'import'}
 						<Field id="mv-permit" label={t('ex.permit_no')} bind:value={f.permit_no} optional maxlength={20} dir="ltr" error={errors.permit_no} />
 					{/if}

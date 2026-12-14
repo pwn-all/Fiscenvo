@@ -557,6 +557,9 @@ pub struct InvoiceDoc {
     /// (`ledger::document_postings`). Documents issued before keep it on their issue date, so closed books never move.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asset_income_on_supply: bool,
+    /// New asset-only sales keep currency rounding with disposal income.
+    #[serde(default)]
+    pub asset_only_net: bool,
     /// Set on issue when e-invoicing applies to it: the last day to issue and transmit it (`mandate::deadline`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub einvoice_due: Option<String>,
@@ -735,7 +738,10 @@ impl InvoiceDoc {
     /// Our revenue in AED as the ledger books it in sales: `booked_aed`'s net without the lines selling a fixed asset,
     /// which other income takes and the disposal clears (`ledger::document_postings`).
     pub fn revenue_aed(&self) -> Decimal {
-        if self.input.agent() || self.deemed {
+        if self.input.agent()
+            || self.deemed
+            || (self.asset_only_net && self.input.lines.iter().all(|l| l.asset_id.is_some()))
+        {
             return round2(Decimal::ZERO);
         }
         let t = self.totals();
@@ -1915,6 +1921,7 @@ pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: 
     // invoice it corrects was booked: one issued before this rule keeps its sale and receivable, so does its note.
     s.doc.deemed = inherited_deemed.unwrap_or_else(|| s.doc.input.deemed());
     s.doc.booked_on_supply = true;
+    s.doc.asset_only_net = true;
     s.doc.export_evidence_required = true;
     // Documents cannot be issued into a VAT period that is already filed: neither their tax point nor any date
     // their revenue is recognised on (a service period reaching back into it).

@@ -300,3 +300,54 @@ async fn two_tills_sell_the_last_unit_and_one_sale_syncs_from_two_tabs() {
         check_books(&mut co.owner, &base, &now, &format!("offline sync, round {round}"), Expect::default()).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn invoice_sale_serializes_with_register_and_purchase_changes() {
+    let Some((mut co, mut acc)) = company().await else { return };
+    let cust = customer(&mut acc, &co).await;
+    let assets = co.p("ledger/fixed-assets");
+    let base = co.base.clone();
+    let now = today().to_string();
+    for round in 0..20 {
+        for action in ["rename", "reverse", "purchase_reverse", "uncapitalize", "delete"] {
+            let manual = matches!(action, "rename" | "reverse");
+            let mut body = if manual {
+                json!({"name":"Van","cost":"60000","acquired":"2026-01-01","useful_life_months":60})
+            } else {
+                json!({"date":"2026-01-01","supplier_name":"Emirates Cars","document_number":format!("{round}-{action}"),"description":"Van","category":"other","net_amount":"60000","vat_amount":"0","treatment":"out_of_scope","capitalize":true,"useful_life_months":60})
+            };
+            let path = if manual { assets.clone() } else { co.p("expenses") };
+            let aid = id(&acc.post(&path, body.clone()).await);
+            let mut doc = invoice(&cust, "2026-06-15", "50000");
+            doc["lines"][0]["asset_id"] = json!(aid);
+            let draft = id(&acc.post(&co.p("invoices"), doc).await);
+            let issue = co.p(&format!("invoices/{draft}/issue"));
+            let edit = format!("{path}/{aid}");
+            body["name"] = json!("Van 2");
+            body["capitalize"] = json!(false);
+            let (method, url, payload) = match action {
+                "rename" | "uncapitalize" => ("PUT", edit, Some(body)),
+                "delete" => ("DELETE", edit, None),
+                _ => ("POST", format!("{edit}/reverse"), Some(json!({}))),
+            };
+            let (x, y) = tokio::join!(co.owner.call("POST", &issue, None), acc.call(method, &url, payload));
+            let sold = x.0.is_success();
+            if action == "rename" {
+                assert!(sold && (y.0.is_success() || y.0 == StatusCode::CONFLICT), "{x:?} {y:?}");
+            } else {
+                let (_, lost) = one_wins(x, y, action);
+                assert!(lost.0.is_client_error(), "{lost:?}");
+            }
+            if sold {
+                let list = acc.get(&assets).await;
+                let asset = list.as_array().unwrap().iter().find(|a| a["id"] == aid).unwrap();
+                assert_eq!(asset["sale"]["invoice_id"], draft);
+                let note = acc.post(&co.p(&format!("invoices/{draft}/credit-note")), json!({})).await;
+                acc.post(&co.p(&format!("invoices/{}/issue", id(&note))), json!({})).await;
+                let list = acc.get(&assets).await;
+                assert!(list.as_array().unwrap().iter().any(|a| a["id"] == aid && a["sale"]["returned"].is_string()));
+            }
+        }
+        check_books(&mut co.owner, &base, &now, &format!("asset sales {round}"), Expect::default()).await;
+    }
+}

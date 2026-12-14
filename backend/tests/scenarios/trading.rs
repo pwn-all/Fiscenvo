@@ -588,4 +588,13 @@ async fn trading_company_month() {
     let (start, end) = (now.replace_day(1).unwrap(), now.replace_day(now.month().length(now.year())).unwrap());
     let f = check_vat(&mut omar, &base, &start.to_string(), &end.to_string(), "deemed supply").await;
     assert_eq!(vat_box(&f, "1b"), (dec("200"), dec("10"), Decimal::ZERO));
+
+    // --- Phase 12: the 28 chargers left written down to net realisable value, half of it reversed (IAS 2.33) ----
+    let moves = co.p(&format!("items/{charger}/movements"));
+    let nrv = |value: &str| json!({ "kind": "value", "date": today, "value": value, "reason": "NRV review" });
+    omar.post(&moves, nrv("-56")).await;
+    omar.post(&moves, nrv("28")).await;
+    let valued = check_books(&mut omar, &base, &today, "stock written down", Expect::default()).await;
+    let moved = |code: &str| valued.get(code) - given.get(code);
+    assert_eq!((moved("5100"), moved("1200")), (dec("28"), dec("-28")));
 }

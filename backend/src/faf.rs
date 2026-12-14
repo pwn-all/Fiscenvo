@@ -1087,7 +1087,7 @@ fn stock_type(kind: items::EventKind, tag: Option<&str>, qty: Decimal) -> &'stat
         (K::Move, _) => "Bin move",
         (K::Assembly, _) if qty < Decimal::ZERO => "Consumed in assembly",
         (K::Assembly, _) => "Assembly",
-        (K::Excise | K::Stamps | K::Landed, _) => "",
+        (K::Excise | K::Stamps | K::Value | K::Landed, _) => "",
     }
 }
 

@@ -10,7 +10,8 @@ Each module documents its own endpoints and behaviour:
 
 | Module | Document |
 | ------ | -------- |
-| Ledger, reports, fixed assets | [LEDGER.md](LEDGER.md) |
+| Ledger, reports, fixed assets and leases | [LEDGER.md](LEDGER.md) including `GET/POST /ledger/asset-classes`, `GET /ledger/fixed-assets/roll-forward`, `GET/POST /ledger/leases`, `POST /ledger/leases/:id/modify`, `DELETE /ledger/leases/:id` |
+| Stock valuation and replenishment | [ITEMS.md](ITEMS.md) covers `POST /items/:id/movements` (value, supplier declaration) and `GET /stock/reorder` (demand and dates) |
 | Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`) | [CONSOLIDATION.md](CONSOLIDATION.md) |

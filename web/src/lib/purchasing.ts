@@ -13,7 +13,7 @@ export const PO_TONE: Record<PoStatus, string> = {
 };
 export type PoLineCategory = 'S' | 'Z' | 'E' | 'O';
 
-export type Supplier = { name: string; trn?: string | null; email?: string | null; country: string; address?: string | null };
+export type Supplier = { lead_time_days?: number; safety_days?: number; name: string; trn?: string | null; email?: string | null; country: string; address?: string | null; };
 export type PoLine = {
 	item_id?: string | null;
 	description: string;

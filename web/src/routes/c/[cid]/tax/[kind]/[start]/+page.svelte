@@ -77,7 +77,7 @@
 		const unpaid = next.vat?.input_vat;
 		// Boxes 1a–1g: bad-debt relief is added by the server too (docs/TAX-FILING.md "Bad debt relief").
 		const relief = next.vat?.bad_debt_relief ?? {};
-		const auto = (box: string) =>
+		const auto = (box: VatBoxId) =>
 			(box === '9' && (Number(washUp) || Number(unpaid?.box9))) || (box === '10' && Number(unpaid?.box10)) || !!relief[box];
 		for (const b of next.vat?.boxes ?? []) {
 			if (b.box === '7') continue; // its own fields (box 7 below); a return stored before keeps adjustments['7']

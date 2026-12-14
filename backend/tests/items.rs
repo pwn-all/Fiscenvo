@@ -262,6 +262,27 @@ async fn catalogue_ai_and_inventory() {
         assert_eq!(viewer.call(method, &path, Some(body)).await.0, StatusCode::FORBIDDEN, "{method} {path}");
     }
 
+    let nrv = ceo
+        .ok(
+            "POST",
+            &items,
+            Some(json!({"name":"Samples","track_stock":true,"item_type":"G","unit_code":"H87","hs_code":"847130"})),
+        )
+        .await;
+    let moves = format!("{items}/{}/movements", nrv["id"].as_str().unwrap());
+    ceo.ok("POST", &moves, Some(json!({"kind":"opening","date":"2026-01-01","quantity":"10","unit_cost":"50"}))).await;
+    let adjust = |value: &str| json!({"kind":"value","date":"2026-01-02","value":value,"reason":"NRV"});
+    let after = ceo.ok("POST", &moves, Some(adjust("-120"))).await;
+    assert_eq!(after["stock"]["value"], "380.00");
+    // The valuation as at a day before the write-down keeps the cost.
+    let report = ceo.ok("GET", &format!("{base}/stock/valuation?date=2026-01-01"), None).await;
+    let row = report["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Samples").unwrap();
+    assert_eq!(row["value"].as_str().unwrap().parse::<f64>().unwrap(), 500.0);
+    assert_eq!(ceo.call("POST", &moves, Some(adjust("120.01"))).await.1["fields"]["value"], "exceeds_writedown");
+    ceo.ok("POST", &moves, Some(adjust("120"))).await;
+    ceo.ok("POST", &moves, Some(json!({"kind":"adjustment","quantity":"-10","date":"2026-01-03","reason":"Issue"})))
+        .await;
+
     // --- Key rotation keeps items and movements readable ---------------------------------------
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
     let item = ceo.ok("GET", &format!("{items}/{laptop_id}"), None).await;

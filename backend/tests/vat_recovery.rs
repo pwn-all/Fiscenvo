@@ -1020,6 +1020,66 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     ] {
         assert_eq!(balance(&mut b, &base, account, &back).await, dec(want), "{account} after the credit note");
     }
+    let path = format!("{assets}/{id}");
+    let again = b.ok("POST", &format!("{base}/invoices"), Some(sale(&id, "2026-12-29"))).await;
+    assert_eq!(
+        b.call("POST", &format!("{base}/invoices/{}/issue", again["id"].as_str().unwrap()), None).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut scrap = van;
+    scrap["disposed"] = json!("2026-06-30");
+    assert_eq!(refused(&mut b, "PUT", &path, scrap.clone()).await["disposed"], "out_of_range");
+    scrap["disposed"] = json!("2027-03-31");
+    scrap["proceeds"] = json!("0.01");
+    assert_eq!(refused(&mut b, "PUT", &path, scrap.clone()).await["proceeds"], "invoice_required");
+    scrap["proceeds"] = json!("0");
+    b.ok("PUT", &path, Some(scrap)).await;
+    for code in ["1500", "1590"] {
+        assert_eq!(balance(&mut b, &base, code, "2027-04-30").await, dec("0"));
+    }
+    let list = b.ok("GET", &assets, None).await;
+    assert_eq!(list[0]["schedule"].as_array().unwrap().last().unwrap()["date"], "2027-03-31");
+    let mut bill =
+        purchase("2026-07-01", "60000", "3000", "taxable", json!({"capitalize":true,"useful_life_months":60}));
+    let equipment = post(&mut b, &base, bill.clone()).await;
+    let purchase_path = format!("{base}/expenses/{equipment}");
+    let d = b.ok("POST", &format!("{base}/invoices"), Some(sale(&equipment, "2026-08-01"))).await;
+    let invoice = format!("{base}/invoices/{}", d["id"].as_str().unwrap());
+    b.ok("POST", &format!("{invoice}/issue"), None).await;
+    bill["capitalize"] = json!(false);
+    for (method, url, payload) in [
+        ("PUT", purchase_path.clone(), Some(bill)),
+        ("DELETE", purchase_path.clone(), None),
+        ("POST", format!("{purchase_path}/reverse"), Some(json!({}))),
+    ] {
+        let (status, err) = b.call(method, &url, payload).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("sold_on_invoice")));
+    }
+    let mut debit = b.ok("POST", &format!("{invoice}/debit-note"), None).await;
+    let dn = format!("{base}/invoices/{}", debit["id"].as_str().unwrap());
+    debit["issue_date"] = json!("2026-08-02");
+    debit["lines"][0]["unit_price"] = json!("5000");
+    debit["debit_note"]["reason_code"] = json!("DL8.61.1.C");
+    b.ok("PUT", &dn, Some(debit)).await;
+    b.ok("POST", &format!("{dn}/issue"), None).await;
+    assert_eq!(balance(&mut b, &base, "4100", "2026-08-02").await, dec("-5000"));
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&f, "1b").1, "2750");
+    for (date, price, returned) in [("2026-08-03", "20000", false), ("2026-08-04", "30000", true)] {
+        let (status, body) = credit(&mut b, &invoice, date, price).await;
+        assert!(status.is_success(), "{body}");
+        let list = b.ok("GET", &assets, None).await;
+        let a = list.as_array().unwrap().iter().find(|a| a["id"] == equipment).unwrap();
+        assert_eq!(n(&a["sale"]["proceeds"]), "50000");
+        assert_eq!(a["sale"]["returned"].as_str(), returned.then_some(date));
+        for (code, amount) in [
+            ("4000", "0"),
+            ("1500", if returned { "60000" } else { "0" }),
+            ("1590", if returned { "-1000" } else { "0" }),
+        ] {
+            assert_eq!(balance(&mut b, &base, code, date).await, dec(amount));
+        }
+    }
 }
 
 /// The FAF purchase rows of `[from, to]`: (InvoiceNo, LineNo, PurchaseValueAED, VATValueAED, TaxCode).
@@ -1660,4 +1720,163 @@ async fn supplies_made_abroad_that_would_be_taxable_here() {
     // A flag on any other line is dropped.
     let flagged = sell(&mut b, "2028-04-12", json!([line("Z", "10", true)])).await;
     assert!(flagged["lines"][0].get("would_be_taxable").is_none(), "{}", flagged["lines"][0]);
+}
+
+#[tokio::test]
+async fn asset_classes_roll_forward_and_partial_retirement() {
+    let Some((mut b, base)) = setup().await else { return };
+    let ledger = format!("{base}/ledger");
+    for (code, kind) in [("1601", "asset"), ("1602", "asset"), ("7401", "expense"), ("7402", "expense")] {
+        b.ok(
+            "POST",
+            &format!("{ledger}/accounts"),
+            Some(json!({"code":code,"name":format!("Equipment {code}"),"type":kind})),
+        )
+        .await;
+    }
+    let class=b.ok("POST",&format!("{ledger}/asset-classes"),Some(json!({"name":"Machines","cost_account":"1601","accumulated_account":"1602","expense_account":"7401","impairment_account":"7402","method":"declining_balance","rate":"20","useful_life_months":60}))).await;
+    let path = format!("{ledger}/fixed-assets");
+    let mut machine = json!({"name":"Press","class_id":class["id"],"cost":"100000","acquired":"2025-12-01","in_use_from":"2026-01-01","tag":"P1","location":"Dubai","custodian":"Sam"});
+    let asset = b.ok("POST", &path, Some(machine.clone())).await;
+    let url = format!("{path}/{}", asset["id"].as_str().unwrap());
+    for (day, value) in [("2025-12-31", "0"), ("2026-12-31", "20000"), ("2027-12-31", "36000")] {
+        assert_eq!(balance(&mut b, &base, "7401", day).await, dec(value));
+    }
+    machine["impairments"] = json!([{"date":"2027-12-31","amount":"5000"}]);
+    b.ok("PUT", &url, Some(machine.clone())).await;
+    assert_eq!(balance(&mut b, &base, "7402", "2027-12-31").await, dec("5000"));
+    machine["impairments"].as_array_mut().unwrap().push(json!({"date":"2028-01-01","amount":"-5000.01"}));
+    assert_eq!(refused(&mut b, "PUT", &url, machine.clone()).await["impairments"], "out_of_range");
+    machine["impairments"][1]["amount"] = json!("-5000");
+    machine["partial_disposals"] = json!([{"date":"2028-01-02","amount":"25000"}]);
+    b.ok("PUT", &url, Some(machine.clone())).await;
+    let report = format!("{path}/roll-forward?from=2028-01-01&to=2028-01-02");
+    let r = b.ok("GET", &report, None).await;
+    let row = &r["rows"][0];
+    assert_eq!(
+        (n(&row["opening"]), n(&row["disposals"]), n(&row["closing"])),
+        ("59000".into(), "16000".into(), "48000".into())
+    );
+    assert_eq!(
+        balance(&mut b, &base, "1601", "2028-01-02").await + balance(&mut b, &base, "1602", "2028-01-02").await,
+        dec("48000")
+    );
+    assert_eq!(b.call("GET", &format!("{report}&format=csv"), None).await.0, StatusCode::OK);
+    let purchase =
+        purchase("2026-01-02", "100000", "5000", "taxable", json!({"capitalize":true,"class_id":class["id"]}));
+    post(&mut b, &base, purchase).await;
+    assert_eq!(balance(&mut b, &base, "1601", "2026-01-31").await, dec("200000"));
+    assert_eq!(balance(&mut b, &base, "1500", "2026-01-31").await, Decimal::ZERO);
+    // Corrections by adjusting entries only: what is recorded stays, details and the next entries can be added.
+    b.ok("PUT", &format!("{ledger}/settings"), Some(json!({"adjusting_entries_only":true}))).await;
+    machine["tag"] = json!("P2");
+    machine["impairments"].as_array_mut().unwrap().push(json!({"date":"2028-03-31","amount":"1000.00"}));
+    b.ok("PUT", &url, Some(machine.clone())).await;
+    assert_eq!(balance(&mut b, &base, "7402", "2028-03-31").await, dec("1000"));
+    for (field, value) in [("impairments", json!([{"date":"2027-12-31","amount":"4000"}])), ("rate", json!("25"))] {
+        let mut changed = machine.clone();
+        changed[field] = value;
+        let (status, err) = b.call("PUT", &url, Some(changed)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("adjusting_entries_only")), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn residual_vat_depreciates_at_acquisition_percentage() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT",&format!("{base}/tax-settings/recovery"),Some(json!({"exempt_supplies":true,"special":{"kind":"specified","reference":"FTA/ITA/42","percent":"40","from":"2026-01-01"}}))).await;
+    post(
+        &mut b,
+        &base,
+        purchase("2026-01-01", "100000", "5000", "residual", json!({"capitalize":true,"useful_life_months":120})),
+    )
+    .await;
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&f, "9").1, "2000");
+    // The VAT in the asset's cost leaves 1300 inside the period: the return still reconciles with the books and FAF.
+    assert_eq!(f["vat_accounts"]["ok"], true, "{}", f["vat_accounts"]);
+    let faf = b.ok("GET", &format!("{base}/faf/check?from=2026-01-01&to=2026-03-31"), None).await;
+    assert_eq!(faf["ok"], true, "{faf}");
+    for (code, want) in [("1300", "2000"), ("7260", "0")] {
+        assert_eq!(balance(&mut b, &base, code, "2026-03-31").await, dec(want), "{code} before the annual wash-up");
+    }
+    for (code, want) in [("1500", "103000"), ("7200", "10300"), ("1590", "-10300")] {
+        assert_eq!(balance(&mut b, &base, code, "2026-12-31").await, dec(want), "{code}");
+    }
+    assert_eq!(n(&b.ok("GET", &format!("{base}/ledger/fixed-assets"), None).await[0]["cost"]), "103000");
+}
+
+#[tokio::test]
+async fn closing_mid_quarter_freezes_the_residual_share() {
+    let Some((mut b, base)) = setup().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({"exempt_supplies":true}))).await;
+    post(&mut b, &base, purchase("2026-01-03", "2000", "100", "exempt", json!({}))).await;
+    post(
+        &mut b,
+        &base,
+        purchase("2026-01-04", "100000", "5000", "residual", json!({"capitalize":true,"useful_life_months":120})),
+    )
+    .await;
+    let url = format!("{base}/ledger/settings");
+    b.ok("PUT", &url, Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    post(&mut b, &base, purchase("2026-02-02", "2000", "100", "taxable", json!({}))).await;
+    assert_eq!(balance(&mut b, &base, "1500", "2026-01-31").await, dec("105000"));
+    assert_eq!(balance(&mut b, &base, "1300", "2026-03-31").await, dec("2600"));
+    b.ok("PUT", &url, Some(json!({"books_closed_until":null,"reason":"Review acquisition percentage"}))).await;
+    assert_eq!(balance(&mut b, &base, "1500", "2026-01-31").await, dec("102500"));
+}
+
+#[tokio::test]
+async fn lease_in_arrears_keeps_invoice_vat_and_runs_off() {
+    let Some((mut b, base)) = setup().await else { return };
+    let url = format!("{base}/ledger/leases");
+    let terms = json!({"name":"Warehouse","start":"2026-01-01","term_months":60,"payment":"100000","annual_rate":"6"});
+    assert_eq!(b.call("POST", &url, Some(terms.clone())).await.0, StatusCode::CONFLICT);
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"framework":"ifrs"}))).await;
+    let lease = b.ok("POST", &url, Some(terms.clone())).await;
+    assert_eq!(n(&lease["plan"]["initial_liability"]), "421236.38");
+    for year in 2026..=2030 {
+        post(
+            &mut b,
+            &base,
+            purchase(
+                &format!("{year}-12-31"),
+                "100000",
+                "5000",
+                "taxable",
+                json!({"category":"rent","lease_id":lease["id"]}),
+            ),
+        )
+        .await;
+    }
+    for (code, want) in [("1520", "421236.38"), ("7210", "84247.28"), ("7160", "25274.18"), ("1592", "-84247.28")] {
+        assert_eq!(balance(&mut b, &base, code, "2026-12-31").await, dec(want), "{code}");
+    }
+    for code in ["2630", "2640"] {
+        assert_eq!(balance(&mut b, &base, code, "2030-12-31").await, Decimal::ZERO);
+    }
+    let f = b.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(vat_box(&f, "9").1, "5000");
+    assert_eq!(f["vat_accounts"]["ok"], true, "{}", f["vat_accounts"]);
+    let mut exempt = terms.clone();
+    exempt["exemption"] = json!("short_term");
+    assert_eq!(refused(&mut b, "POST", &url, exempt.clone()).await["exemption"], "invalid");
+    exempt["term_months"] = json!(12);
+    let short = b.ok("POST", &url, Some(exempt)).await;
+    assert_eq!(short["plan"]["schedule"], json!([]));
+    let second = b.ok("POST", &url, Some(terms)).await;
+    let change = format!("{url}/{}/modify", second["id"].as_str().unwrap());
+    let updated=b.ok("POST",&change,Some(json!({"start":"2027-01-01","term_months":48,"monthly":true,"payment":"9000","incentive":"500","annual_rate":"0"}))).await;
+    assert_eq!(updated["schedule"][11], second["plan"]["schedule"][11]);
+    assert_eq!(n(&updated["schedule"][12]["payment"]), "8500");
+    assert_eq!(n(&updated["schedule"][59]["liability"]), "0");
+    // A lease entered by mistake leaves while no purchase is linked to it and its entries are open.
+    let (status, err) = b.call("DELETE", &format!("{url}/{}", lease["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("lease_in_use")));
+    let gone = b.call("DELETE", &format!("{url}/{}", short["id"].as_str().unwrap()), None).await;
+    assert_eq!(gone.0, StatusCode::NO_CONTENT);
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({"books_closed_until":"2026-01-31"}))).await;
+    let (status, err) = b.call("DELETE", &change.replace("/modify", ""), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert_eq!(b.ok("GET", &url, None).await.as_array().unwrap().len(), 2);
 }

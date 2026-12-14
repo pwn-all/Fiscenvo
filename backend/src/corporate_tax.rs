@@ -723,7 +723,7 @@ pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) ->
     use ledger::acct::{INTEREST_EXPENSE, INTEREST_INCOME};
     pl.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(expense, income), l| {
         let a = books.account(&l.code);
-        if !(matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE)) || tagged.contains(&l.code)) {
+        if !(matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE | "7160")) || tagged.contains(&l.code)) {
             return (expense, income);
         }
         match a.kind {

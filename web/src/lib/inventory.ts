@@ -76,6 +76,9 @@ export type Suggestion = {
 	location_id: string | null;
 	on_hand: string;
 	on_order: string;
+	daily_demand?: string;
+	order_by?: string;
+	stock_out?: string;
 	level: string;
 	quantity: string;
 	unit_cost: string;

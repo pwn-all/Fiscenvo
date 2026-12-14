@@ -583,7 +583,12 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<In
         .into_iter()
         .filter(|s| s.issued() && s.imported.is_none() && in_period(s))
         .collect();
-    inp.live_from = einvoicing_golive(st, ctx).await?;
+    // MD 244/2025 Art. 5: before 2027 only voluntary adoption matters. Do not read unrelated years of books.
+    inp.live_from = if p.end.year() < 2027 {
+        crate::mandate::decide(&crate::mandate::load(st, ctx).await?, None).live_from.unwrap_or(Date::MAX)
+    } else {
+        einvoicing_golive(st, ctx).await?
+    };
     let income = crate::bank::income(st, ctx).await?;
     inp.income = income.iter().filter(|i| p.start <= i.date && i.date <= p.end).cloned().collect();
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;

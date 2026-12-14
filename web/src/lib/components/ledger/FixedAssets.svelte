@@ -2,12 +2,13 @@
 	// Fixed asset register: manual assets and capitalised expenses, depreciation schedule, disposal, and the VAT
 	// capital assets scheme (docs/TAX-FILING.md "Capital assets scheme").
 	import { untrack } from 'svelte';
-	import { get, post, put } from '#lib/api.ts';
-	import { canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
+	import { decimalInput } from '#lib/calc.ts';
+	import { downloadBlob, getBlob, get, post, put } from '#lib/api.ts';
+	import { isAdmin, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { accountName, type Account, type CapitalScheme, type FixedAsset } from '#lib/ledger.ts';
+	import { accountName, type Account, type CapitalScheme, type AssetChange, type AssetClass, type FixedAsset } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -19,11 +20,45 @@
 	let { cid, accounts, adjusting = false }: { cid: string; accounts: Account[]; adjusting?: boolean } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger/fixed-assets`);
 
+	let classes = $state<AssetClass[]>([]);
+	const classUrl = $derived(`/api/companies/${cid}/ledger/asset-classes`);
+	let classOpen = $state(false);
+	const methods = $derived(['straight_line', 'declining_balance', 'units_of_production'].map(value => ({ value, label: tc('fa', value) })));
+	const newClass = () => ({ name: '', cost_account: '1500', accumulated_account: '1590', expense_account: '7200', impairment_account: '7900', method: 'straight_line', rate: '', total_units: '', useful_life_months: '36', intangible: false });
+	let model = $state(newClass());
+	const accountFields = ['cost_account', 'accumulated_account', 'expense_account', 'impairment_account'] as const;
+	async function addClass(e: SubmitEvent) {
+		e.preventDefault(); busy = true;
+		try {
+			await post(classUrl, { ...model, rate: decimalInput(model.rate) || null, total_units: decimalInput(model.total_units) || null, useful_life_months: Number(model.useful_life_months) });
+			classes = await get<AssetClass[]>(classUrl); classOpen = false; model = newClass();
+		} catch (e) { errors = fieldErrors(e); toastError(e); } finally { busy = false; }
+	}
+	const columns = ['opening', 'additions', 'disposals', 'depreciation', 'impairment', 'closing'] as const;
+	let rows = $state<Record<string, string>[] | null>(null);
+	let from = $state(today().slice(0, 4) + '-01-01');
+	let to = $state(today());
+	async function report(format = 'json') {
+		const url = `${base}/roll-forward?from=${from}&to=${to}&format=${format}`;
+		try {
+			if (format === 'json') rows = (await get<{ rows: Record<string, string>[]; }>(url)).rows;
+			else downloadBlob(await getBlob(url), `fixed-assets-${to}.${format}`);
+		} catch (e) { toastError(e); }
+	}
+	const groups = ['production', 'impairments', 'partial_disposals'] as const;
+	const metadata = ['tag', 'location', 'custodian'] as const;
+	function terms(a: FixedAsset | null) {
+		return {			class_id: a?.class_id ?? '', method: a?.method ?? '', rate: a?.rate ?? '', total_units: a?.total_units ?? '', in_use_from: a?.in_use_from ?? '', tag: a?.tag ?? '', location: a?.location ?? '', custodian: a?.custodian ?? '',
+			production: $state.snapshot(a?.production ?? []), impairments: $state.snapshot(a?.impairments ?? []), partial_disposals: $state.snapshot(a?.partial_disposals ?? [])		};
+	}
+	let extra = $state(terms(null));
+	const selected = $derived(classes.find(c => c.id === extra.class_id));
 	let list = $state<FixedAsset[] | null>(null);
 	let error = $state('');
 	async function load() {
 		try {
-			list = await get<FixedAsset[]>(base);
+			[list, classes] = await Promise.all([get<FixedAsset[]>(base), get<AssetClass[]>(classUrl)]);
+			if (rows) await report();
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -52,8 +87,10 @@
 	}
 	let correcting = $state(false);
 	const frozen = $derived(adjusting && !!editing && !correcting);
+	// With adjusting entries only, the entries already recorded stay; the next ones can be added (docs/LEDGER.md).
+	const entered = (key: (typeof groups)[number]) => editing?.[key]?.length ?? 0;
 	function edit(a: FixedAsset | null) {
-		editing = a;
+		editing = a; extra = terms(a);
 		correcting = false;
 		f = a
 			? {
@@ -84,7 +121,11 @@
 		e.preventDefault();
 		busy = true;
 		errors = {};
+		const values = (changes: AssetChange[]) => changes.map(c => ({ ...c, amount: decimalInput(c.amount) }));
 		const body = {
+			...extra, class_id: extra.class_id || null, rate: decimalInput(extra.rate) || null, total_units: decimalInput(extra.total_units) || null, in_use_from: extra.in_use_from || null,
+			tag: extra.tag || null, location: extra.location || null, custodian: extra.custodian || null,
+			production: values(extra.production), impairments: values(extra.impairments), partial_disposals: values(extra.partial_disposals),
 			name: f.name,
 			acquired: f.acquired,
 			cost: f.cost,
@@ -137,9 +178,28 @@
 
 <div class="stack">
 	<div class="row between">
-		<p class="small muted grow">{t('lg.assets.hint')}</p>
+		<p class="small muted grow">{t('fa.hint')}</p>
+		{#if isAdmin()}<button class="btn" onclick={()=>{classOpen=true;errors={}}}>{t('fa.newClass')}</button>{/if}
+		<button class="btn" onclick={()=>rows?rows=null:report()}>{t('fa.roll')}</button>
 		{#if canWrite()}<button class="btn primary" onclick={() => edit(null)}><Icon name="plus" size={18} />{t('lg.assets.new')}</button>{/if}
 	</div>
+	{#if rows}
+	<section class="card stack">
+		<h2 class="h3">{t('fa.roll')}</h2>
+		<div class="row">
+			<Field id="roll-from" type="date" label={t('fa.from')} bind:value={from}/>
+			<Field id="roll-to" type="date" label={t('fa.to')} bind:value={to}/>
+			<button class="btn" onclick={()=>report()}>{t('fa.refresh')}</button>
+			{#each ['csv','xlsx','pdf'] as fmt}<button class="btn sm" onclick={()=>report(fmt)}>{fmt.toUpperCase()}</button>{/each}
+		</div>
+		{#if rows.length}
+		<div class="table-wrap"><table class="table">
+			<thead><tr><th>{t('fa.class')}</th>{#each columns as c}<th class="num">{t(`fa.${c}`)}</th>{/each}</tr></thead>
+			<tbody>{#each rows as row}<tr><td>{row.name}</td>{#each columns as c}<td class="num">{money(row[c])}</td>{/each}</tr>{/each}</tbody>
+		</table></div>
+		{:else}<p class="muted">{t('lg.assets.empty')}</p>{/if}
+	</section>
+	{/if}
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	{#if !list}
 		<div class="skeleton" style="height: 160px"></div>
@@ -160,7 +220,7 @@
 						{#each list as a (a.id)}
 							<tr class="link" onclick={() => edit(a)}>
 								<td>
-									<span class="strong">{a.name}</span>
+									<span class="strong">{a.name}</span>{#if a.class}<span class="badge">{a.class.name}</span>{/if}
 									{#if a.source === 'expense'}<span class="badge info">{t('lg.assets.from_expense')}</span>{/if}
 									{#if a.disposed}<span class="badge">{t('lg.assets.disposed_on', { date: date(a.disposed) })}</span>{/if}
 									{#if a.reversal}<span class="badge">{t('lg.reversed')}</span>{/if}
@@ -180,6 +240,23 @@
 	{/if}
 </div>
 
+<Modal bind:open={classOpen} title={t('fa.newClass')} wide>
+	<form class="stack" onsubmit={addClass}>
+		<div class="grid c2">
+			<Field id="class-name" label={t('fa.class')} bind:value={model.name} error={errors.name}/>
+			<Field id="class-life" label={t('lg.assets.life')} inputmode="numeric" bind:value={model.useful_life_months} error={errors.useful_life_months}/>
+			{#each accountFields as k,i}
+				<Field id={'class-'+k} label={tc('fa', k)} bind:value={model[k]} options={accounts.filter(a=>a.type===(i<2?'asset':'expense') && (a.custom || a.code===newClass()[k])).map(a=>({value:a.code,label:a.code+' · '+accountName(a)}))} error={errors[k]}/>
+			{/each}
+			<Field id="class-method" label={t('fa.method')} options={methods} bind:value={model.method}/>
+			{#if model.method==='declining_balance'}<Field id="class-rate" label={t('fa.rate')} inputmode="decimal" bind:value={model.rate} error={errors.rate}/>
+			{:else if model.method==='units_of_production'}<Field id="class-units" label={t('fa.units')} inputmode="decimal" bind:value={model.total_units} error={errors.total_units}/>{/if}
+		</div>
+		<label class="check"><input type="checkbox" bind:checked={model.intangible}/>{t('fa.intangible')}</label>
+		<div class="row end"><button class="btn primary" disabled={busy}>{t('common.save')}</button></div>
+	</form>
+</Modal>
+
 <Modal bind:open title={editing ? editing.name : t('lg.assets.new')} wide>
 	<form class="stack" onsubmit={save} novalidate>
 		{#if editing?.reversal}<div class="alert">{t('exp.reversed_on', { date: date(editing.reversal.at.slice(0, 10)) })}</div>
@@ -188,6 +265,8 @@
 		<fieldset class="stack" disabled={!canWrite() || !!editing?.reversal}>
 			{#if fromExpense}<div class="alert">{t('lg.assets.expense_note')}</div>{/if}
 			<div class="grid c2">
+				<Field id="fa-class" label={t('fa.class')} bind:value={extra.class_id} disabled={frozen||fromExpense} options={[{value:'',label:t('fa.default')},...classes.map(c=>({value:c.id,label:c.name}))]} oninput={()=>queueMicrotask(()=>{if(selected)f.useful_life_months=String(selected.useful_life_months);extra.method=''})} error={errors.class_id}/>
+				<Field id="fa-use" type="date" label={t('fa.use')} bind:value={extra.in_use_from} optional disabled={frozen} error={errors.in_use_from}/>
 				<Field id="fa-name" label={t('lg.assets.name')} bind:value={f.name} error={errors.name} optional={fromExpense} disabled={frozen} />
 				<Field id="fa-acquired" label={t('lg.assets.acquired')} type="date" bind:value={f.acquired} error={errors.acquired} readonly={fromExpense} disabled={frozen} />
 				<Field id="fa-cost" label={t('lg.assets.cost')} bind:value={f.cost} inputmode="decimal" dir="ltr" error={errors.cost} readonly={fromExpense} disabled={frozen} />
@@ -197,6 +276,29 @@
 					<Field id="fa-paid" label={t('lg.assets.paid_from')} bind:value={f.paid_from} options={accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))} error={errors.paid_from} disabled={frozen} />
 				{/if}
 			</div>
+			<div class="grid c2">
+				<Field id="fa-method" label={t('fa.method')} bind:value={extra.method} options={[{value:'',label:tc('fa', selected?.method||'straight_line')+' · '+t('fa.default')},...methods]} disabled={frozen} error={errors.method}/>
+				{#if extra.method==='declining_balance'}<Field id="fa-rate" label={t('fa.rate')} bind:value={extra.rate} inputmode="decimal" disabled={frozen} error={errors.rate}/>
+				{:else if extra.method==='units_of_production'}<Field id="fa-units" label={t('fa.units')} bind:value={extra.total_units} inputmode="decimal" disabled={frozen} error={errors.total_units}/>{/if}
+			</div>
+			<details><summary>{t('fa.details')}</summary>
+				<div class="grid c3">{#each metadata as key}<Field id={'fa-'+key} label={t(`fa.${key}`)} optional bind:value={extra[key]} error={errors[key]}/>{/each}</div>
+			</details>
+			{#each groups as key}
+				{#if key!=='production' || (extra.method||selected?.method)==='units_of_production' || extra.production.length}
+					<div class="stack tight">
+						<div class="row"><button class="btn sm" type="button" disabled={!!sold} onclick={()=>extra[key].push({date:today(),amount:''})}>+ {t(`fa.${key}`)}</button>
+						{#if extra[key].length}<span class="small muted">{t(`fa.${key}Hint`)}</span>{/if}</div>
+						{#each extra[key] as change,i}
+							<div class="row">
+								<Field id={key+i+'date'} type="date" label={t('items.date')} bind:value={change.date} disabled={frozen && i < entered(key)}/>
+								<Field id={key+i+'amount'} label={t(`fa.${key}`)} bind:value={change.amount} inputmode="decimal" dir="ltr" disabled={frozen && i < entered(key)} error={errors[key]}/>
+								<button class="btn sm" type="button" disabled={frozen && i < entered(key)} onclick={()=>extra[key].splice(i,1)}>{t('fa.remove')}</button>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			{/each}
 			{#if sold}
 				<!-- Sold on an invoice: the invoice holds the supply and its VAT, the register the disposal. -->
 				<div class="alert">{t('lg.assets.sold_on', { date: date(sold.date), amount: money(sold.proceeds) })} <a href="/c/{cid}/invoices/{sold.invoice_id}">{t('lg.assets.open_invoice')}</a></div>
@@ -208,7 +310,7 @@
 						<Field id="fa-proceeds" label={t('lg.assets.proceeds')} bind:value={f.proceeds} inputmode="decimal" dir="ltr" error={errors.proceeds} hint={t('lg.assets.proceeds_hint')} disabled={frozen && !!editing?.disposed} />
 					</div>
 				{/if}
-				{#if editing && !editing.disposed && level('accounting') === 'full'}<p class="small"><a href="/c/{cid}/invoices/new?asset={editing.id}">{t('lg.assets.sell')}</a></p>{/if}
+				{#if editing && !editing.sale && !editing.disposed && level('accounting') === 'full'}<p class="small"><a href="/c/{cid}/invoices/new?asset={editing.id}">{t('lg.assets.sell')}</a></p>{/if}
 			{/if}
 			<label class="check"><input type="checkbox" bind:checked={f.cas} /><span>{t('vr.cas.on')}</span></label>
 			{#if f.cas}

@@ -284,6 +284,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 
 **Accounting, bank and payroll**
 
+- [Fixed asset classes and IFRS 16 leases](docs/LEDGER.md), [stock write-downs and lead-time reorders](docs/ITEMS.md),
+  and [excise deductions traced to duty paid](docs/EXCISE.md).
 - A **double-entry ledger** derived from your documents ([details](docs/LEDGER.md)):
   - chart of accounts and journals;
   - prepaid expenses, accruals and deferred revenue by service period;

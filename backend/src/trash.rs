@@ -101,6 +101,9 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    if kind == "expense" {
+        crate::ledger::ensure_not_sold_id(&mut tx, ctx, id).await?;
+    }
     if kind == "file" || kind == "folder" {
         // Its public links stop with it (files.rs "Links"); restoring it does not bring them back.
         sqlx::query(

@@ -2,8 +2,9 @@
 	// Accounting: reports, journal, chart of accounts, fixed assets and the accounting basis.
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get } from '#lib/api.ts';
-	import { errorText } from '#lib/state.svelte.ts';
+	import Leases from '#lib/components/ledger/Leases.svelte';
+	import { get, put } from '#lib/api.ts';
+	import { errorText, isAdmin, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { Account, LedgerSettings } from '#lib/ledger.ts';
 	import Reports from '#lib/components/ledger/Reports.svelte';
@@ -17,8 +18,8 @@
 	import Budgets from '#lib/components/ledger/Budgets.svelte';
 	import CustomReports from '#lib/components/CustomReports.svelte';
 
-	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'settings';
-	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'settings'];
+	type Tab = 'reports' | 'custom' | 'budgets' | 'journal' | 'accounts' | 'assets' | 'leases' | 'settings';
+	const TABS: Tab[] = ['reports', 'custom', 'budgets', 'journal', 'accounts', 'assets', 'leases', 'settings'];
 	const cid = $derived(page.params.cid!);
 	let tab = $state<Tab>(TABS.includes(page.url.searchParams.get('tab') as Tab) ? (page.url.searchParams.get('tab') as Tab) : 'reports');
 	let settings = $state<LedgerSettings | null>(null);
@@ -36,6 +37,11 @@
 		const id = cid;
 		untrack(() => load(id));
 	});
+	async function framework(e: Event) {
+		const box = e.currentTarget as HTMLInputElement;
+		try { await put(`/api/companies/${cid}/ledger/settings`, { framework: box.checked ? 'ifrs' : 'sme' }); await load(cid); }
+		catch (e) { box.checked = !box.checked; toastError(e); }
+	}
 </script>
 
 <svelte:head><title>{t('lg.title')} · {t('app.name')}</title></svelte:head>
@@ -48,7 +54,7 @@
 		</div>
 	</div>
 	<div class="tabs" role="tablist">
-		{#each TABS as x (x)}
+		{#each TABS.filter(x=>x!=='leases'||settings?.framework==='ifrs') as x (x)}
 			<button role="tab" aria-selected={tab === x} onclick={() => (tab = x)}>{t(`lg.tab.${x}`)}</button>
 		{/each}
 	</div>
@@ -67,11 +73,17 @@
 	{:else if tab === 'accounts' || tab === 'settings'}
 		<Accounts {cid} {accounts} basis={settings.basis} limit={settings.cash_basis_limit} mode={tab === 'accounts' ? 'chart' : 'settings'} onchange={() => load(cid)} />
 		{#if tab === 'settings'}
+			<section class="card stack">
+				<label class="check"><input type="checkbox" checked={settings.framework==='ifrs'} disabled={!isAdmin()} onchange={framework}/><span>{t('fa.ifrs')}</span></label>
+				<p class="small muted">{t('fa.framework')}</p>
+			</section>
 			<CloseBooks {cid} closed={settings.books_closed_until} onchange={() => load(cid)} />
 			<FxRevaluation {cid} />
 			<AdjustingEntries {cid} on={settings.adjusting_entries_only} onchange={() => load(cid)} />
 		{/if}
 		{#key settings}<History {cid} kind="ledger_settings" id={cid} />{/key}
+	{:else if tab==='leases' && settings.framework==='ifrs'}
+		<Leases {cid}/>
 	{:else}
 		<FixedAssets {cid} {accounts} adjusting={settings.adjusting_entries_only} />
 	{/if}
