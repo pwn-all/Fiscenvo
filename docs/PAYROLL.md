@@ -354,6 +354,9 @@ These are the accrual-basis postings. On the cash basis a paid run books only 63
 against the payment account on the payment date; unpaid runs and the gratuity provision post nothing.
 Employer costs stay at the month end on both bases, as payroll does not record their payment. Pension
 contributions are a cost (6305) when a bank line pays 2310; a returned salary reduces 6300 until paid again.
+1460, 2310 and 6305 are [accounts reserved for a role](LEDGER.md#accounts-reserved-for-a-role): where the company's
+own account already held one of these codes, payroll books to the role account on the code the chart shows next to
+it (a run with pensions or instalments, or a loan, is refused with `409 no_free_code` when none of the ten is free).
 
 Deductions reduce the salary cost. Payroll postings are monthly totals, never per employee. They are in
 the books (ledger reports, statements, Corporate Tax, the FAF, management packs) of owners and admins

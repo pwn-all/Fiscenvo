@@ -779,10 +779,11 @@ async fn import(
     m.data.refresh_token = None;
     m.data.bundle = None;
     m.data.result = Some(counts.clone());
-    apply(&st, &ctx, &m, p).await?;
+    let applied = apply(&st, &ctx, &m, p).await;
     if let Some(l) = lease {
         l.release().await;
     }
+    applied?;
     ctx.audit(&st.db, "migration.completed", json!({ "source": m.source, "counts": counts })).await;
     Ok(Json(json!({ "dry_run": false, "result": counts })))
 }
@@ -2480,7 +2481,17 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, p.journals.iter().filter_map(|(_, j)| v::parse_date(&j.date)))
         .await?;
     if !p.new_accounts.is_empty() {
+        // Codes are handed out one at a time (`ledger::lock_chart`): an account or bank account added since the plan
+        // may hold one of the planned codes, and the settings read here keep every account added before.
+        ledger::lock_chart(&mut tx, ctx).await?;
         let mut s = ledger::settings(st, ctx).await?;
+        let chart = ledger::full_chart(st, ctx, &s).await?;
+        if p.new_accounts.iter().any(|a| chart.iter().any(|x| x.code == a.code)) {
+            return Err(AppError::conflict(
+                "chart_changed",
+                "An account took a code this import planned: run it again",
+            ));
+        }
         s.accounts.extend(p.new_accounts.iter().cloned());
         sqlx::query(
             "INSERT INTO ledger_settings (company_id, data) VALUES ($1, $2) \

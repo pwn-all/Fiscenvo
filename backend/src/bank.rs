@@ -588,11 +588,7 @@ async fn create_account(
         AccountData { kind: kind.into(), salt: crypto::hex(&crypto::random_bytes::<16>()), ..Default::default() };
     apply_account(&mut a, req)?;
     let mut tx = ctx.begin(&st.db).await?;
-    // One allocation at a time: the code sits in the sealed data, where no unique index can guard it.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("bank_accounts:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    ledger::lock_chart(&mut tx, &ctx).await?;
     let custom = ledger::settings(&st, &ctx).await?.accounts;
     a.ledger_code = next_code(a.card(), &load_accounts(&st, &ctx).await?, &custom)
         .ok_or_else(|| AppError::conflict("too_many_accounts", "At most 90 bank accounts and 30 credit cards"))?;

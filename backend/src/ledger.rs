@@ -11,7 +11,7 @@
 //!
 //! Contract for other modules: return balanced `Posting`s from `postings()` (see `registry`), using
 //! the account codes in `acct` (bank accounts may use their own codes from 1010 up).
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -69,6 +69,8 @@ pub mod acct {
     pub const OWNER_DRAWINGS: &str = "3200";
     pub const SALES: &str = "4000";
     pub const OTHER_INCOME: &str = "4100";
+    /// Interest earned; with 7150 what Corporate Tax reads net interest from (`corporate_tax::interest`).
+    pub const INTEREST_INCOME: &str = "4150";
     pub const COST_OF_SALES: &str = "5000";
     pub const STOCK_ADJUSTMENTS: &str = "5100";
     pub const EXCISE_TAX: &str = "5150";
@@ -91,6 +93,8 @@ pub mod acct {
     pub const MARKETING: &str = "6900";
     pub const OFFICE: &str = "7000";
     pub const BANK_CHARGES: &str = "7100";
+    /// Interest paid on loans and facilities.
+    pub const INTEREST_EXPENSE: &str = "7150";
     pub const DEPRECIATION: &str = "7200";
     pub const CAPITAL_PURCHASES: &str = "7250";
     /// Residual input VAT the partial exemption percentage does not recover (`recovery.rs`).
@@ -122,8 +126,6 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::INVENTORY, "Inventory", AccountType::Asset),
     (acct::VAT_INPUT, "VAT recoverable (input)", AccountType::Asset),
     (acct::PREPAID, "Prepaid expenses", AccountType::Asset),
-    (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
-    (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
     (acct::FIXED_ASSETS, "Property, plant and equipment", AccountType::Asset),
     (acct::ACCUMULATED_DEPRECIATION, "Accumulated depreciation", AccountType::Asset),
     (acct::PAYABLES, "Accounts payable", AccountType::Liability),
@@ -133,7 +135,6 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::SALARIES_PAYABLE, "Salaries payable", AccountType::Liability),
     (acct::EMPLOYEE_CLAIMS, "Employee reimbursements payable", AccountType::Liability),
     (acct::GRATUITY_PROVISION, "End-of-service gratuity provision", AccountType::Liability),
-    (acct::PENSION_PAYABLE, "Pension contributions payable", AccountType::Liability),
     (acct::DEFERRED_REVENUE, "Deferred revenue and customer advances", AccountType::Liability),
     (acct::ACCRUED_EXPENSES, "Accrued expenses", AccountType::Liability),
     (acct::CORPORATE_TAX_PAYABLE, "Corporate Tax payable", AccountType::Liability),
@@ -150,9 +151,7 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::RENT, "Rent", AccountType::Expense),
     (acct::UTILITIES, "Utilities", AccountType::Expense),
     (acct::SALARIES, "Salaries and wages", AccountType::Expense),
-    (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
     (acct::GRATUITY, "End-of-service gratuity", AccountType::Expense),
-    (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
     (acct::TRAVEL, "Travel", AccountType::Expense),
     (acct::ENTERTAINMENT, "Entertainment", AccountType::Expense),
     (acct::VEHICLES, "Vehicles", AccountType::Expense),
@@ -170,22 +169,48 @@ pub const DEFAULT_ACCOUNTS: &[(&str, &str, AccountType)] = &[
     (acct::CORPORATE_TAX, "Corporate Tax", AccountType::Expense),
 ];
 
-/// Accounts kept for a role at the code reserved for it: `(role, code, name, type)`. Loans and facilities post their
-/// interest here, and Corporate Tax reads net interest from them (CT Law Art. 30; `corporate_tax::interest`).
-pub const ROLE_ACCOUNTS: [(&str, &str, &str, AccountType); 2] = [
-    ("interest_income", "4150", "Interest income", AccountType::Income),
-    ("interest_expense", "7150", "Interest expense", AccountType::Expense),
+/// Accounts reserved for a role, `(reserved code, name, type)`: default accounts whose code an account of a company's
+/// own may hold already (made before the code was reserved). That account keeps its code and meaning; the role then
+/// sits at the next free code (`role_code`), so postings meant for it never land on the unrelated account. Postings
+/// and checks reach a role through `role_code`, never through the literal code. A new default account is one more row
+/// here (not in `DEFAULT_ACCOUNTS`), its code at least ten from every other row's (`role_codes_stay_apart`): the ten
+/// codes a role may take are its own, so adding a row never moves another role's account.
+pub const ROLE_ACCOUNTS: &[(&str, &str, AccountType)] = &[
+    (acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset),
+    (acct::EMPLOYEE_ADVANCES, "Employee advances and loans", AccountType::Asset),
+    (acct::PENSION_PAYABLE, "Pension contributions payable", AccountType::Liability),
+    (acct::INTEREST_INCOME, "Interest income", AccountType::Income),
+    (acct::PENSION_EMPLOYER, "Employer pension contributions", AccountType::Expense),
+    (acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense),
+    (acct::INTEREST_EXPENSE, "Interest expense", AccountType::Expense),
 ];
 
-/// The code of a role's account: its reserved code, else the next free one of the nine after it when a company's own
-/// account already holds that code (that account keeps its meaning, `chart`). Custom accounts are only ever added, and
-/// never on a code the chart shows, so the answer of a company never changes; `None` when all ten are taken.
-pub fn role_code(s: &LedgerSettings, role: &str) -> Option<String> {
-    let (_, code, _, _) = ROLE_ACCOUNTS.iter().find(|r| r.0 == role)?;
+/// The company's code of the role account reserved at `code` (`ROLE_ACCOUNTS`): `code` itself unless an account of
+/// its own (`custom`) holds it, else the first of the nine codes after it, of the same first digit (type), that is no
+/// default, role, bank-range (`bank::bank_code_ok`) or own account's code. Own accounts are only ever added, never on
+/// a code the chart shows, so a company's answer never changes. `None` when all ten are taken, or for a code that is no
+/// role's: every write that books to the role refuses then (`role_code_for`), so a posting builder falling back to
+/// `code` books nothing there.
+pub fn role_code(custom: &[CustomAccount], code: &str) -> Option<String> {
+    ROLE_ACCOUNTS.iter().find(|r| r.0 == code)?;
     let first: u32 = code.parse().ok()?;
-    (first..first + 10)
-        .map(|c| c.to_string())
-        .find(|c| !s.accounts.iter().any(|a| a.code == *c) && !DEFAULT_ACCOUNTS.iter().any(|d| d.0 == c))
+    let reserved = |c: &str| {
+        DEFAULT_ACCOUNTS.iter().any(|d| d.0 == c)
+            || ROLE_ACCOUNTS.iter().any(|r| r.0 == c)
+            || crate::bank::bank_code_ok(c)
+    };
+    std::iter::once(code.to_string())
+        .chain((first + 1..first + 10).map(|n| n.to_string()).filter(|c| c[..1] == code[..1] && !reserved(c)))
+        .find(|c| !custom.iter().any(|a| a.code == *c))
+}
+
+/// `role_code` for a write that books to the role: `409 no_free_code` when the company's own accounts hold all ten.
+pub(crate) fn role_code_for(custom: &[CustomAccount], code: &str) -> AppResult<String> {
+    role_code(custom, code).ok_or_else(|| {
+        let msg =
+            format!("Accounts of your own hold {code} and the nine codes after it: none is free for this account");
+        AppError::conflict("no_free_code", msg)
+    })
 }
 
 /// Ledger account for an expense category (`expenses::CATEGORIES`).
@@ -287,10 +312,6 @@ pub struct CustomAccount {
 pub struct LedgerSettings {
     pub basis: Basis,
     pub accounts: Vec<CustomAccount>,
-    /// Default accounts that live on another code because the company's own account held theirs when they came
-    /// (`claim_roles`): default code → code.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub roles: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -300,7 +321,8 @@ pub struct Account {
     #[serde(rename = "type")]
     pub kind: AccountType,
     pub custom: bool,
-    /// The `ROLE_ACCOUNTS` role it is kept for.
+    /// The role it is kept for: its reserved code in `ROLE_ACCOUNTS` (where it sits unless the company's own account
+    /// holds that code).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'static str>,
 }
@@ -327,16 +349,17 @@ async fn save_settings(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Ledger
 }
 
 pub fn chart(s: &LedgerSettings) -> Vec<Account> {
-    // A custom account keeps a code the default chart took later (2150, 5150, 5160 came with excise, 7350
-    // with the point of sale); defaults added since move to their own code (`claim_roles`).
+    // A custom account keeps a code the default chart took later (2150, 5150, 5160 came with excise, 7350 with the
+    // point of sale; moving them would move postings of closed periods); defaults added since are `ROLE_ACCOUNTS`.
     let mut all: Vec<Account> = DEFAULT_ACCOUNTS
         .iter()
-        .filter_map(|(code, name, kind)| {
-            let code = match s.accounts.iter().any(|a| a.code == *code) {
-                true => s.roles.get(*code)?.clone(),
-                false => code.to_string(),
-            };
-            Some(Account { code, name: name.to_string(), kind: *kind, custom: false, role: None })
+        .filter(|(code, _, _)| !s.accounts.iter().any(|a| a.code == *code))
+        .map(|(code, name, kind)| Account {
+            code: code.to_string(),
+            name: name.to_string(),
+            kind: *kind,
+            custom: false,
+            role: None,
         })
         .chain(s.accounts.iter().map(|a| Account {
             code: a.code.clone(),
@@ -345,13 +368,13 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
             custom: true,
             role: None,
         }))
-        .chain(ROLE_ACCOUNTS.iter().filter_map(|(role, _, name, kind)| {
+        .chain(ROLE_ACCOUNTS.iter().filter_map(|(code, name, kind)| {
             Some(Account {
-                code: role_code(s, role)?,
+                code: role_code(&s.accounts, code)?,
                 name: name.to_string(),
                 kind: *kind,
                 custom: false,
-                role: Some(role),
+                role: Some(code),
             })
         }))
         .collect();
@@ -364,46 +387,13 @@ pub fn chart_of(custom: &[CustomAccount]) -> Vec<Account> {
     chart(&LedgerSettings { accounts: custom.to_vec(), ..Default::default() })
 }
 
-/// The code a default account has in this company: its own, or the one `claim_roles` moved it to.
-pub fn role<'a>(s: &'a LedgerSettings, code: &'a str) -> &'a str {
-    s.roles.get(code).map_or(code, String::as_str)
-}
-
-/// Before the app first books to default accounts newer than the company (`codes`), moves each whose code the
-/// company's own account already holds to a free code of the same hundred, and records it: postings meant for the
-/// role never land on the unrelated account (a custom account keeps its code, `chart`).
-pub(crate) async fn claim_roles(st: &AppState, ctx: &CompanyCtx, codes: &[&str]) -> AppResult<()> {
-    let missing = |s: &LedgerSettings| -> Vec<String> {
-        let taken = |c: &str| !s.roles.contains_key(c) && s.accounts.iter().any(|a| a.code == c);
-        codes.iter().filter(|c| taken(c)).map(|c| c.to_string()).collect()
-    };
-    if missing(&settings(st, ctx).await?).is_empty() {
-        return Ok(());
-    }
-    let mut tx = ctx.begin(&st.db).await?;
-    // The lock `add_account` and `bank::create_account` allocate codes under.
+/// Holds the company's chart until the transaction ends: custom accounts and bank-module codes are allocated, and the
+/// ledger settings rewritten, one at a time (the codes sit in sealed data, where no unique index can guard them).
+pub(crate) async fn lock_chart(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("bank_accounts:{}", ctx.id))
-        .execute(&mut *tx)
+        .execute(tx)
         .await?;
-    let mut s = settings(st, ctx).await?;
-    let mut taken: HashSet<String> = full_chart(st, ctx, &s).await?.into_iter().map(|a| a.code).collect();
-    for code in missing(&s) {
-        let n: u32 = code.parse().map_err(|_| AppError::internal("account code"))?;
-        let hundred = n / 100 * 100;
-        let free = (n + 1..hundred + 100)
-            .chain(hundred..n)
-            .map(|c| c.to_string())
-            .find(|c| !taken.contains(c) && !crate::bank::bank_code_ok(c))
-            .ok_or_else(|| {
-                AppError::conflict("no_free_code", format!("No free account code near {code} for a new account"))
-            })?;
-        taken.insert(free.clone());
-        s.roles.insert(code, free);
-    }
-    save_settings(&mut tx, ctx, &s).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "ledger.accounts_moved", json!({ "roles": s.roles })).await;
     Ok(())
 }
 
@@ -420,17 +410,10 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
     Ok(all)
 }
 
-/// Checks the accounts a purchase names (each an expense account of the chart) and books the lines of a category
-/// whose standard code a custom account of the company already holds (the default chart took the code later) on the
-/// account of that role instead (`role_account`), never on the unrelated one.
+/// Checks the accounts a purchase names (each an expense account of the chart). A line of a role category without one
+/// books to the company's account of that role (`with_role_accounts`), which needs a code (`role_code_for`).
 pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
-    let role = |category: &str| match category {
-        "employee_benefits" => Some((acct::STAFF_BENEFITS, "Staff benefits", AccountType::Expense)),
-        "supplier_advance" => Some((acct::SUPPLIER_ADVANCES, "Advances to suppliers", AccountType::Asset)),
-        _ => None,
-    };
-    // An advance is held on the role's account only, chosen here every time (its stored code, an asset, would fail
-    // the expense check below on the next edit).
+    // An advance is held on the role's account only (a code stored with it, an asset, would fail the check below).
     if d.category == "supplier_advance" {
         d.account = None;
     }
@@ -439,58 +422,42 @@ pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::E
     if d.lines.is_empty() {
         wanted.push((None, d.account.clone(), d.category.as_str()));
     }
+    let role = |category: &str| Some(expense_account(category)).filter(|c| ROLE_ACCOUNTS.iter().any(|r| r.0 == *c));
     if wanted.iter().all(|(_, a, c)| a.is_none() && role(c).is_none()) {
         return Ok(());
     }
     let s = settings(st, ctx).await?;
     let chart = full_chart(st, ctx, &s).await?;
     let mut e = Errors::default();
-    let mut roles = Vec::new();
     for (i, account, category) in &wanted {
         let field = i.map_or_else(|| "account".to_string(), |i| format!("lines.{i}.account"));
         match (account, role(category)) {
             (Some(a), _) if !chart.iter().any(|x| x.code == *a && x.kind == AccountType::Expense) => {
                 e.add(field, "invalid")
             }
-            (None, Some(r)) if s.accounts.iter().any(|x| x.code == r.0) => roles.push((*i, r)),
+            (None, Some(code)) => {
+                role_code_for(&s.accounts, code)?;
+            }
             _ => {}
         }
     }
-    e.finish()?;
-    for (i, (code, name, kind)) in roles {
-        let code = role_account(st, ctx, code, name, kind).await?;
-        match i {
-            Some(i) => d.lines[i].account = Some(code),
-            None => d.account = Some(code),
-        }
-    }
-    Ok(())
+    e.finish()
 }
 
-/// The company's account for a standard role whose code (`code`) a custom account took first: its custom account of
-/// that name, else a new one at the next free code after `code` (recorded in the chart, so the role keeps it).
-async fn role_account(st: &AppState, ctx: &CompanyCtx, code: &str, name: &str, kind: AccountType) -> AppResult<String> {
-    let mut tx = ctx.begin(&st.db).await?;
-    // The lock `add_account` and `bank::create_account` allocate codes under.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("bank_accounts:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
-    let mut s = settings(st, ctx).await?;
-    if let Some(a) = s.accounts.iter().find(|a| a.name == name && a.kind == kind) {
-        return Ok(a.code.clone());
+/// A purchase as the books read it: each line of a role category (`expense_account` a `ROLE_ACCOUNTS` code) without an
+/// account of its own on the company's code of that role (`role_code`).
+pub(crate) fn with_role_accounts(mut e: StoredExpense, custom: &[CustomAccount]) -> StoredExpense {
+    let set = |category: &str, account: &mut Option<String>| {
+        let code = expense_account(category);
+        if account.is_none() && ROLE_ACCOUNTS.iter().any(|r| r.0 == code) {
+            *account = role_code(custom, code);
+        }
+    };
+    set(&e.data.category, &mut e.data.account);
+    for l in &mut e.data.lines {
+        set(&l.category, &mut l.account);
     }
-    let taken = full_chart(st, ctx, &s).await?;
-    let start: u32 = code.parse().unwrap_or(0);
-    let free = (start + 1..start + 100)
-        .map(|n| n.to_string())
-        .find(|c| kind_by_code(c) == kind && !taken.iter().any(|a| a.code == *c))
-        .ok_or_else(|| AppError::conflict("no_free_code", format!("No free account code near {code} for {name}")))?;
-    s.accounts.push(CustomAccount { code: free.clone(), name: name.into(), kind });
-    save_settings(&mut tx, ctx, &s).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "ledger.account_added", json!({ "code": free })).await;
-    Ok(free)
+    e
 }
 
 /// Account type for a code outside the chart (e.g. a bank module account), by its first digit.
@@ -1732,22 +1699,24 @@ pub struct Sources {
     journals: Vec<Journal>,
     /// Module postings with the only basis each belongs to (`None`: both).
     module: Vec<(Option<Basis>, Posting)>,
-    /// `LedgerSettings.roles`: where the pension accounts are, for the cash basis.
-    roles: BTreeMap<String, String>,
+    /// The company's own accounts: where its role accounts are (`role_code`).
+    custom: Vec<CustomAccount>,
     /// The VAT calendar and input tax apportionment settings, when the calendar is set, with the income booked from
     /// bank lines (`recovery::postings`).
     recovery: Option<Box<(crate::filings::Settings, crate::recovery::Settings, Vec<crate::bank::Income>)>>,
 }
 
 pub async fn sources(st: &AppState, ctx: &CompanyCtx) -> AppResult<Sources> {
+    let custom = settings(st, ctx).await?.accounts;
+    let booked = |list: Vec<StoredExpense>| list.into_iter().map(|e| with_role_accounts(e, &custom)).collect();
     Ok(Sources {
         invoices: invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect(),
-        expenses: expenses::load_range(st, ctx, None, None).await?,
-        reversed: expenses::load_reversed(st, ctx).await?,
+        expenses: booked(expenses::load_range(st, ctx, None, None).await?),
+        reversed: booked(expenses::load_reversed(st, ctx).await?),
         assets: load_assets(st, ctx).await?,
         journals: load_journals(st, ctx).await?,
         module: registry::module_postings(st, ctx).await?,
-        roles: settings(st, ctx).await?.roles,
+        custom,
         // Boxed: the books are loaded deep inside the assistant's and MCP's own futures.
         recovery: Box::pin(async {
             match crate::filings::settings(&st.db, ctx.id).await? {
@@ -1794,8 +1763,8 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
     if basis == Basis::Cash {
         cash_provision(&mut out, acct::GRATUITY_PROVISION, acct::GRATUITY);
         // Pension contributions (docs/PAYROLL.md "Pensions") likewise: a cost when paid to the fund out of 2310.
-        let role = |c: &'static str| src.roles.get(c).map_or(c, String::as_str);
-        cash_provision(&mut out, role(acct::PENSION_PAYABLE), role(acct::PENSION_EMPLOYER));
+        let role = |c: &str| role_code(&src.custom, c).unwrap_or_else(|| c.into());
+        cash_provision(&mut out, &role(acct::PENSION_PAYABLE), &role(acct::PENSION_EMPLOYER));
     }
     out
 }
@@ -2444,6 +2413,8 @@ async fn put_settings(
         None => None,
     };
     if let Some(basis) = body.basis {
+        // Not over an account `add_account` saves meanwhile: the settings hold both.
+        lock_chart(&mut tx, &ctx).await?;
         let mut s = settings(&st, &ctx).await?;
         s.basis = basis;
         save_settings(&mut tx, &ctx, &s).await?;
@@ -2472,11 +2443,8 @@ async fn add_account(
 ) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
-    // The lock `bank::create_account` allocates codes under: a new bank account cannot take this code meanwhile.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("bank_accounts:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    // A new bank account cannot take this code meanwhile.
+    lock_chart(&mut tx, &ctx).await?;
     let mut s = settings(&st, &ctx).await?;
     let mut e = Errors::default();
     if a.code.len() != 4 || !a.code.bytes().all(|b| b.is_ascii_digit()) || a.code.starts_with('0') {
@@ -4270,7 +4238,7 @@ mod tests {
             assets: vec![],
             journals: vec![],
             module: vec![],
-            roles: BTreeMap::new(),
+            custom: vec![],
             recovery: None,
         }
     }
@@ -4283,59 +4251,154 @@ mod tests {
     }
 
     #[test]
-    fn a_default_account_moves_off_a_code_the_company_holds() {
-        let own = CustomAccount { code: "2310".into(), name: "Retention held".into(), kind: AccountType::Liability };
-        let mut s = LedgerSettings { accounts: vec![own], ..Default::default() };
-        // Before the move the role has no account of its own; postings would land on "Retention held".
-        assert_eq!(chart(&s).iter().filter(|a| a.name == "Pension contributions payable").count(), 0);
-        s.roles.insert("2310".into(), "2311".into());
-        let c = chart(&s);
-        let at = |code: &str| c.iter().find(|a| a.code == code).map(|a| a.name.as_str());
-        assert_eq!((at("2310"), at("2311")), (Some("Retention held"), Some("Pension contributions payable")));
-        assert_eq!((role(&s, "2310"), role(&s, "6305")), ("2311", "6305"));
-    }
-
-    #[test]
     fn default_chart_has_unique_codes_and_maps_every_category() {
-        let mut codes: Vec<&str> = DEFAULT_ACCOUNTS.iter().map(|a| a.0).collect();
+        let mut codes: Vec<&str> = DEFAULT_ACCOUNTS.iter().chain(ROLE_ACCOUNTS).map(|a| a.0).collect();
         codes.sort();
         codes.dedup();
-        assert_eq!(codes.len(), DEFAULT_ACCOUNTS.len());
+        assert_eq!(codes.len(), DEFAULT_ACCOUNTS.len() + ROLE_ACCOUNTS.len(), "no role code is a default code");
         for c in crate::expenses::CATEGORIES {
             assert!(codes.contains(&expense_account(c)), "{c}");
         }
-        for (code, _, kind) in DEFAULT_ACCOUNTS {
+        for (code, _, kind) in DEFAULT_ACCOUNTS.iter().chain(ROLE_ACCOUNTS) {
             assert_eq!(kind_by_code(code), *kind, "{code}");
-        }
-        for (_, code, _, kind) in ROLE_ACCOUNTS {
-            assert_eq!(kind_by_code(code), kind, "{code}");
-            assert!(!codes.contains(&code), "{code} is kept for its role");
         }
     }
 
-    /// A company that already has its own 4150 (migrated "Consultancy income") keeps it as it is; interest income
-    /// moves to the next free code, never onto that account.
+    /// What lets a row be added to `ROLE_ACCOUNTS` without moving any company's role account: each role's ten codes
+    /// are its own (no other role's code among them) and outside the bank module's ranges.
     #[test]
-    fn role_accounts_never_take_a_company_account() {
-        let own =
-            |code: &str, name: &str| CustomAccount { code: code.into(), name: name.into(), kind: kind_by_code(code) };
-        let fresh = LedgerSettings::default();
-        assert_eq!(
-            (role_code(&fresh, "interest_income"), role_code(&fresh, "interest_expense")),
-            (Some("4150".into()), Some("7150".into()))
-        );
-        let mut s = LedgerSettings {
-            accounts: vec![own("4150", "Consultancy income"), own("4200", "Rent received")],
-            ..Default::default()
+    fn role_codes_stay_apart() {
+        for (code, ..) in ROLE_ACCOUNTS {
+            let n: u32 = code.parse().unwrap();
+            assert!(code.len() == 4 && !crate::bank::bank_code_ok(code), "{code}");
+            for (other, ..) in ROLE_ACCOUNTS.iter().filter(|r| r.0 != *code) {
+                assert!(n.abs_diff(other.parse().unwrap()) >= 10, "{code} and {other}");
+            }
+        }
+    }
+
+    fn own(code: &str) -> CustomAccount {
+        CustomAccount { code: code.into(), name: format!("Own {code}"), kind: kind_by_code(code) }
+    }
+
+    /// A company's own account on a reserved code keeps it; the role takes the next free code of its ten, never a
+    /// default, bank-range, other role's or own account's code.
+    #[test]
+    fn role_code_at_the_edges() {
+        for (code, ..) in ROLE_ACCOUNTS {
+            assert_eq!(role_code(&[], code).as_deref(), Some(*code), "free: the reserved code");
+        }
+        assert_eq!(role_code(&[own("4150")], "4150").as_deref(), Some("4151"));
+        assert_eq!(role_code(&[own("4150"), own("4151")], "4150").as_deref(), Some("4152"), "the next one held too");
+        assert_eq!(role_code(&[own("4151")], "4150").as_deref(), Some("4150"), "only the reserved code moves it");
+        // 6310 is the default gratuity account: skipped.
+        let held: Vec<CustomAccount> = (6305..6310).map(|n| own(&n.to_string())).collect();
+        assert_eq!(role_code(&held, "6305").as_deref(), Some("6311"));
+        // All ten held: none, and never 1460, the next role's code.
+        let held: Vec<CustomAccount> = (1450..1460).map(|n| own(&n.to_string())).collect();
+        assert_eq!(role_code(&held, "1450"), None);
+        assert_eq!(role_code(&held, "1460").as_deref(), Some("1460"));
+        assert!(matches!(role_code_for(&held, "1450"), Err(AppError::Api { code: "no_free_code", .. })));
+        assert_eq!(role_code_for(&held, "1460").ok().as_deref(), Some("1460"));
+        assert_eq!((role_code(&[], "6300"), role_code(&[], "9999")), (None, None), "no role's code");
+        // Whatever the company holds of a role's ten codes, the answer is free, of the role's type and no other's.
+        for (code, _, kind) in ROLE_ACCOUNTS {
+            let n: u32 = code.parse().unwrap();
+            for taken in 0..10 {
+                let held: Vec<CustomAccount> = (n..n + taken).map(|c| own(&c.to_string())).collect();
+                let Some(got) = role_code(&held, code) else { continue };
+                assert_eq!(kind_by_code(&got), *kind, "{code}: {got}");
+                assert!(!held.iter().any(|a| a.code == got), "{code}: {got} is the company's own");
+                assert!(!DEFAULT_ACCOUNTS.iter().any(|d| d.0 == got) && !crate::bank::bank_code_ok(&got), "{got}");
+                assert!(got == *code || !ROLE_ACCOUNTS.iter().any(|r| r.0 == got), "{code}: {got}");
+            }
+        }
+    }
+
+    /// The chart shows every role account at its code with its role; the company's own account keeps the reserved
+    /// code and its name, and an older default whose code the company holds stays out of the chart (2150).
+    #[test]
+    fn the_chart_shows_role_accounts_beside_the_companys_own() {
+        let s = LedgerSettings { accounts: vec![own("4150"), own("2150"), own("6320")], ..Default::default() };
+        let c = chart(&s);
+        let at = |code: &str| c.iter().find(|a| a.code == code).map(|a| (a.name.as_str(), a.custom, a.role));
+        assert_eq!(at("4150"), Some(("Own 4150", true, None)));
+        assert_eq!(at("4151"), Some(("Interest income", false, Some("4150"))));
+        assert_eq!(at("6321"), Some(("Staff benefits", false, Some("6320"))));
+        assert_eq!(at("7150"), Some(("Interest expense", false, Some("7150"))));
+        assert_eq!(at("2150"), Some(("Own 2150", true, None)));
+        assert_eq!(c.iter().filter(|a| a.name == "Excise tax payable").count(), 0);
+        let mut codes: Vec<&str> = c.iter().map(|a| a.code.as_str()).collect();
+        codes.dedup();
+        assert_eq!(codes.len(), c.len(), "one account per code");
+        // Settings an earlier build saved with its moves (`roles`) still read; the computed code is the same.
+        let old = json!({ "basis": "accrual", "accounts": [{ "code": "2310", "name": "Retention", "type": "liability" }],
+                          "roles": { "2310": "2311" } });
+        let old: LedgerSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(role_code(&old.accounts, "2310").as_deref(), Some("2311"));
+    }
+
+    /// A purchase of a role category books to the company's account of that role; a line with an account of its own
+    /// keeps it, even on a reserved code a company's account holds.
+    #[test]
+    fn role_categories_book_to_the_role_account() {
+        let custom = [own("6320"), own("1450")];
+        let mut e = expense("2026-03-10", "1000", "employee_benefits", |x| {
+            x.treatment = "out_of_scope".into();
+            x.vat_amount = Decimal::ZERO;
+            x.lines = vec![
+                crate::expenses::PurchaseLine {
+                    description: "Medical cover".into(),
+                    category: "employee_benefits".into(),
+                    net_amount: d("600"),
+                    treatment: "out_of_scope".into(),
+                    ..Default::default()
+                },
+                crate::expenses::PurchaseLine {
+                    description: "Bonus pool".into(),
+                    category: "employee_benefits".into(),
+                    account: Some("6320".into()),
+                    net_amount: d("400"),
+                    treatment: "out_of_scope".into(),
+                    ..Default::default()
+                },
+            ];
+        });
+        e = with_role_accounts(e, &custom);
+        let acc = by_account(&expense_postings(&e, Basis::Accrual), "2026-03-31");
+        assert_eq!((acc.get("6321").copied(), acc.get("6320").copied()), (Some(d("600")), Some(d("400"))));
+        let advance = with_role_accounts(expense("2026-03-10", "500", "supplier_advance", |_| {}), &custom);
+        assert_eq!(advance.data.cost_account(), "1451");
+        let fresh = with_role_accounts(expense("2026-03-10", "500", "supplier_advance", |_| {}), &[]);
+        assert_eq!((fresh.data.account.as_deref(), fresh.data.cost_account()), (Some("1450"), "1450".into()));
+        let rent = with_role_accounts(expense("2026-03-10", "500", "rent", |_| {}), &custom);
+        assert_eq!(rent.data.account, None, "other categories keep their account");
+    }
+
+    /// On the cash basis pension contributions cost when the fund is paid, on the role accounts wherever they are.
+    #[test]
+    fn cash_basis_pension_follows_the_role_accounts() {
+        let mut src = sources_of(vec![], vec![]);
+        src.custom = vec![own("2310"), own("6305")];
+        let line = |account: &str, debit: &str, credit: &str| JournalLine {
+            account: account.into(),
+            debit: d(debit),
+            credit: d(credit),
         };
-        assert_eq!(role_code(&s, "interest_income").as_deref(), Some("4151"));
-        let chart = chart(&s);
-        let at = |code: &str| chart.iter().find(|a| a.code == code).cloned().unwrap();
-        assert_eq!((at("4150").name.as_str(), at("4150").role), ("Consultancy income", None));
-        assert_eq!((at("4151").name.as_str(), at("4151").role), ("Interest income", Some("interest_income")));
-        assert_eq!(at("7150").role, Some("interest_expense"));
-        s.accounts.extend((1..10).map(|i| own(&format!("415{i}"), "Taken")));
-        assert_eq!(role_code(&s, "interest_income"), None, "all ten taken");
-        assert_eq!(role_code(&s, "unknown"), None);
+        src.journals.push(Journal {
+            id: Uuid::now_v7(),
+            data: JournalData {
+                date: "2026-12-10".into(),
+                memo: "Pension fund paid".into(),
+                lines: vec![line("2311", "2350", "0"), line(acct::BANK, "0", "2350")],
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+        });
+        let cash = derive(&src, Basis::Cash);
+        all_balanced(&cash);
+        let acc = by_account(&cash, "2026-12-31");
+        assert_eq!((acc.get("6306").copied(), acc.get("6305").copied()), (Some(d("2350")), None));
+        assert_eq!(acc.get("2311").copied(), Some(Decimal::ZERO), "nothing was owed on the cash basis");
     }
 }

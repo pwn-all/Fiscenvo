@@ -175,8 +175,9 @@ new-hire accommodation up to 30 days of its service period; phones and internet,
 `deemed_supply`. Without a valid exception the recoverable share is set to 0. The VAT return check
 `employee_benefit_input_claimed` lists purchases dated from 1 October 2026 that claim input tax although their
 exception holds only in part (a larger family, a new hire housed over 30 days). Expense-claim receipts carry the
-same record. A company with a custom account already at 6320 (or 1450) gets the role's own account at the next
-free code (`ledger::check_accounts`), never the unrelated one.
+same record. 6320 and 1450 are [accounts reserved for a role](LEDGER.md#accounts-reserved-for-a-role): a company
+whose own account already held the code books these purchases at the role account's code the chart shows, never on
+its unrelated account.
 
 ## Expense approvals
 

@@ -717,11 +717,13 @@ pub fn add_backs(tax: &ledger::TaxSummary, adj: &BTreeMap<String, Decimal>) -> A
 }
 
 /// Interest expenditure and income in the P&L, `(expense, income)` (return field 9.2.1; Art. 30(2)): on the accounts
-/// kept for the interest roles (`ledger::ROLE_ACCOUNTS`) and on the accounts the profile names as interest.
+/// kept for the interest roles (`ledger::ROLE_ACCOUNTS` 4150 and 7150, at the company's codes of them) and on the
+/// accounts the profile names as interest.
 pub fn interest(books: &ledger::Books, pl: &ProfitAndLoss, tagged: &[String]) -> (Decimal, Decimal) {
+    use ledger::acct::{INTEREST_EXPENSE, INTEREST_INCOME};
     pl.lines.iter().fold((Decimal::ZERO, Decimal::ZERO), |(expense, income), l| {
         let a = books.account(&l.code);
-        if !(a.role.is_some_and(|r| r.starts_with("interest_")) || tagged.contains(&l.code)) {
+        if !(matches!(a.role, Some(INTEREST_INCOME | INTEREST_EXPENSE)) || tagged.contains(&l.code)) {
             return (expense, income);
         }
         match a.kind {

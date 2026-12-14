@@ -274,7 +274,8 @@ async fn ledger_end_to_end() {
     assert_eq!(ceo.ok("GET", &format!("{l}/journals"), None).await.as_array().unwrap().len(), 5);
 }
 
-/// A custom account and a new bank account allocate their codes one at a time: never the same code twice.
+/// A custom account and a new bank account allocate their codes one at a time: never the same code twice; a change of
+/// basis meanwhile keeps the account (the ledger settings hold both).
 #[tokio::test]
 async fn account_codes_are_allocated_one_at_a_time() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -315,9 +316,12 @@ async fn account_codes_are_allocated_one_at_a_time() {
     let opened = tokio::spawn(async move {
         b.call("POST", &savings, Some(json!({ "name": "Savings", "opening_balance": "0" }))).await.0
     });
-    common::wait_blocked(&db, 2, "pg_advisory_xact_lock").await;
+    let (mut c, settings) = (ceo.clone(), format!("{base}/ledger/settings"));
+    let basis = tokio::spawn(async move { c.call("PUT", &settings, Some(json!({ "basis": "cash" }))).await.0 });
+    common::wait_blocked(&db, 3, "pg_advisory_xact_lock").await;
     hold.commit().await.unwrap();
-    assert_eq!(opened.await.unwrap(), StatusCode::CREATED);
+    assert_eq!((opened.await.unwrap(), basis.await.unwrap()), (StatusCode::CREATED, StatusCode::OK));
+    assert_eq!(ceo.ok("GET", &format!("{base}/ledger/settings"), None).await["basis"], "cash");
     let added = added.await.unwrap();
     assert!([StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY].contains(&added), "{added}");
     let banks = ceo.ok("GET", &bank, None).await;

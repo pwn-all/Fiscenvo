@@ -20,6 +20,8 @@ mod hr;
 mod payables;
 #[path = "scenarios/retail.rs"]
 mod retail;
+#[path = "scenarios/roles.rs"]
+mod roles;
 #[path = "scenarios/services.rs"]
 mod services;
 #[path = "scenarios/trading.rs"]

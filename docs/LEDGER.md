@@ -21,25 +21,34 @@ adds to the cost of the goods it makes, IAS 2.12, [ITEMS.md](ITEMS.md#kits-and-a
 costs (one per expense category, 6320 Staff benefits and 6305 Employer pension contributions among them, 7200 Depreciation, 7250 Capital purchases expensed on the cash
 basis, 7260 Input VAT not recovered (partial exemption, below), 7350 Cash over and short: the counted minus the expected cash when a [POS](POS.md) register
 session closes), 8000 Corporate Tax. Each bank account of the bank module has its own code (1010, 1011,
-…, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (not a
-code a bank account has); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
+…, [BANK.md](BANK.md#ledger)), part of the chart under its name. Admins add custom 4-digit accounts (on a
+code the chart does not show, a bank account's included); the first digit fixes the type (1 asset, 2 liability, 3 equity, 4 income, 5–9 cost).
 A purchase (or each of its lines) can book its cost on a custom expense account instead of its category's
-([PURCHASING.md](PURCHASING.md#lines)). A company whose custom account already holds a standard code added later
-(1450, 6320) keeps it; that role gets its own account at the next free code, named after the role, the first time
-a purchase needs it, so its postings never land on the unrelated account.
+([PURCHASING.md](PURCHASING.md#lines)).
 
-**Accounts kept for a role** (`ledger::ROLE_ACCOUNTS`): 4150 Interest income and 7150 Interest expense, where
-journals, bank lines and (later) loans post interest; Corporate Tax reads net interest from them
-([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account already holds one of these codes
-(added before the role existed) keeps that account as it is: the role takes the next free code of the nine after it
-(4151…, 7151…; `ledger::role_code`, shown with its `role` in `GET /ledger/accounts`). Custom accounts are only
-ever added, and never on a code the chart shows, so a company's role codes never change.
+### Accounts reserved for a role
 
-**Default accounts newer than a company's own.** A custom account keeps its code when a later version adds a
-default account there. For the accounts added since (1460, 2310, 6305), the first time the app is about to book
-to one whose code the company's own account holds, it moves the default account to the next free code of the
-same hundred (2310 → 2311) and records the move in the ledger settings (`roles`, kept in their history; audited
-as `ledger.accounts_moved`): the app's postings never land on the unrelated account, and the chart shows both.
+1450 Advances to suppliers, 1460 Employee advances and loans, 2310 Pension contributions payable, 4150 Interest
+income, 6305 Employer pension contributions, 6320 Staff benefits and 7150 Interest expense (`ledger::ROLE_ACCOUNTS`)
+are kept for a role: supplier advances and the `employee_benefits` category ([PURCHASING.md](PURCHASING.md)),
+pensions and employee loans ([PAYROLL.md](PAYROLL.md)), and interest, where journals and bank lines book it and
+Corporate Tax reads net interest from ([CORPORATE-TAX.md](CORPORATE-TAX.md#interest)). A company whose own account
+already held one of these codes (made before the code was reserved, or restored from such a backup) keeps that account
+as it is, with its balance: the role account then sits at the first of the nine codes after it, of the same type,
+that is no default, role, bank-range or own account's code (4150 → 4151; `ledger::role_code`). The code is computed
+from the company's own accounts, never stored. Own accounts are only ever added, never on a code the chart shows (the
+chart shows every role account; `GET /ledger/accounts` gives it with `role`, its reserved code), and imports take
+their codes under the same lock as `POST /ledger/accounts`, so a company's role codes never change. Every posting and
+check reaches a role through `role_code`, never through the literal code: what is meant for the role never lands on
+the unrelated account. When the company's own accounts hold all ten codes, the role has no account and what would book
+to it is refused with `409 no_free_code` (a supplier advance or its application to a bill, a loan, a payroll run with
+pensions or instalments, a staff-benefits line without an account of its own).
+
+**Adding a default account** is one row in `ROLE_ACCOUNTS` (reserved code, name, type) and nothing else: its code at
+least ten from every other row's (the unit test `role_codes_stay_apart` checks it), so its ten codes are its own and
+no company's role account moves. The defaults added before (2150 Excise tax payable, 5150 Excise tax, 5160 Digital
+tax stamps, 7350 Cash over and short) stay as they are: a company's own account on their code keeps it and the
+default account stays out of that company's chart. Moving them now would move postings of closed periods.
 
 ## Two bases
 
@@ -418,8 +427,8 @@ of the financial year of `to`/`as_of` (which default to today).
 |---|---|---|---|
 | GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until, adjusting_entries_only }` |
 | PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason?, adjusting_entries_only? }`; `adjusting_entries_only`: [corrections by adjusting entries only](#corrections-by-adjusting-entries), audited; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
-| GET | `/accounts?as_of` | viewer | `Account[]` with `balance` in the account's natural direction |
-| POST | `/accounts` | admin | `{ code, name, type }` → chart |
+| GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null) with `balance` in the account's natural direction |
+| POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`) |
 | POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit }] }` → `{ id }`; `422 lines.N.account: vat_account` on 1300 or 2100 ([Journals](#journals)) |
 | POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }`; `409 period_locked` for a date in a closed period (also on create) |

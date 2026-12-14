@@ -1247,7 +1247,8 @@ To prepare it:
    applied, the FTA's approval reference and the date it takes effect: from that date there is no tax to compute,
    and the return lists what you must still keep and file. Until the date is entered the tax is computed. Under
    **Interest**, tick **Bank or insurance provider** if that applies, and add any other account of yours that holds
-   interest (4150 Interest income and 7150 Interest expense always count).
+   interest (4150 Interest income and 7150 Interest expense always count; where an account of yours already had
+   one of these codes, the chart shows the interest account on the next free code, and only that one counts).
 2. Open **Tax**, then the year under **Corporate Tax**.
 3. Choose the accounting basis for the return: accrual, or cash when revenue on the cash basis is
    AED 3 million or less.
