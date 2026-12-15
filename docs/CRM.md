@@ -152,18 +152,19 @@ change only when a person saves them (`PUT`), which also clears the suggestion. 
 ## Bank payment justification
 
 `POST /justification` with `{bank_tx_id}` (a bank line) or `{invoice_id, payment_id?}` (an invoice and
-one of its payments; without `payment_id` the latest payment, or the open amount) returns the facts:
+one of its settlements, defaulting to the last entry or the open amount) returns the facts:
 
 ```ts
 type Facts = {
   payment: { date: string | null; amount: string; currency: string; reference: string | null;
-             payer: string | null; description: string | null; direction: "in" | "out";
+             payer: string | null; description: string | null;
+             direction: "in" | "out" | "credit" | "cheque" | "cheque_return" | "reversal";
              recorded: boolean };   // false: an invoice with no payment yet (the open amount)
   company: { legal_name: string | null; trn: string | null };
   customer: { id: string; name: string; legal_name: string | null; trn: string | null;
               licence: string | null; licence_authority: string | null; address: string } | null;
   invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string;
-              currency: string; status: string }[];
+              due: string; currency: string; status: string }[];
   contracts: { id: string; title: string; subject: string | null; start_date: string | null;
                end_date: string | null; filename: string }[];   // linked to those invoices, or in contract_ids
   candidates: { id: string; title: string; start_date: string | null; end_date: string | null }[];
@@ -179,7 +180,11 @@ linked. The template letters use only these facts; gaps stay visible as `[bracke
 the money's direction and the documents: money in is *received from* the customer, money out (a bank
 debit, or a credit note's refund) is *paid to* them, and a credit note is named as one. When no
 payment is recorded (`payment.recorded: false`, an open invoice), the letter says the amount is *due*
-and never that it was received.
+and never that it was received. `due` is the current balance, including any credit applied, returns,
+retention or write-offs. Credit applied to either document is a non-cash entry. Registered cheques
+show their entry date until cleared, then use the bank date. Returns and other reversals have a
+positive display amount and their own direction. These details come from the supporting records
+kept under Cabinet Decision 74/2023, Article 2.
 
 `POST /justification/draft` asks the AI provider for both letters from the same facts (the template
 and candidates are not sent) and returns `{letter_en, letter_ar}` for the user to edit; nothing is

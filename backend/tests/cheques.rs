@@ -147,7 +147,18 @@ async fn received_and_issued_pdcs_through_their_life() {
         (Some("bounced"), Some("Insufficient funds (code 01)"))
     );
     assert_eq!(due(u, &base, &invoice).await, "26250.00");
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice})).await;
+    let en = f["letter_en"].as_str().unwrap();
+    assert!(en.contains("cheque reversal") && !en.contains("received") && !en.contains("AED -"), "{en}");
+    assert_eq!(f["invoices"][0]["due"], "26250.00");
     let inv = u.get(&p(&format!("invoices/{invoice}"))).await;
+    let first = inv["payments"].as_array().unwrap().iter().find(|p| p["cheque"] == ids[0]).unwrap();
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice, "payment_id":first["id"]})).await;
+    assert_eq!(f["payment"]["date"], "2026-07-02");
+    assert_eq!(f["payment"]["direction"], "in");
+    let held = inv["payments"].as_array().unwrap().iter().find(|p| p["cheque"] == ids[3]).unwrap();
+    let f = u.post(&p("justification"), json!({"invoice_id":invoice, "payment_id":held["id"]})).await;
+    assert_eq!(f["payment"]["direction"], "cheque");
     let returned: Vec<&Value> =
         inv["payments"].as_array().unwrap().iter().filter(|p| p["amount"] == "-26250.00").collect();
     assert_eq!(returned.len(), 1, "the return is its own entry, the receipt stays: {inv}");

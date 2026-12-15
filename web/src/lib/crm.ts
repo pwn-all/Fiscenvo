@@ -106,7 +106,8 @@ export type Facts = {
 		reference: string | null;
 		payer: string | null;
 		description: string | null;
-		direction: 'in' | 'out';
+		direction: 'in' | 'out' | 'credit' | 'cheque' | 'cheque_return' | 'reversal';
+		recorded: boolean;
 	};
 	company: { legal_name: string | null; trn: string | null };
 	customer: {
@@ -118,7 +119,7 @@ export type Facts = {
 		licence_authority: string | null;
 		address: string;
 	} | null;
-	invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string; currency: string; status: string }[];
+	invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string; due: string; currency: string; status: string }[];
 	contracts: { id: string; title: string; subject: string | null; start_date: string | null; end_date: string | null; filename: string }[];
 	candidates: { id: string; title: string; start_date: string | null; end_date: string | null }[];
 	missing: ('invoice' | 'contract')[];

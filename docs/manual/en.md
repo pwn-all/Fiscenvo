@@ -888,6 +888,10 @@ Accountants, admins and owners can remove a recorded payment. The removal is rec
 `invoice.payment_removed`. Online card payments (Stripe or a payment plugin) are recorded
 automatically when the provider reports them paid.
 
+**Prepare bank response** uses the last settlement on the invoice. Choose a particular payment to
+explain that one instead. Check the balance and reference before sending the letter. It identifies
+credits, cheques awaiting clearance and reversals separately from cash receipts and refunds.
+
 **Card payments paid out later (Stripe, the till's card terminal).** An owner or admin adds a **Payment provider
 balance** account in **Bank → Add account**, chooses the provider, how its fees are taxed (reverse charge for Stripe,
 which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received

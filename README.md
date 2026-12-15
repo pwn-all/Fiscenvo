@@ -553,7 +553,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Contracts** on customers and suppliers, encrypted, with terms read by AI on request, linked to
   invoices and expenses, and expiry and notice reminders.
 - **"What was this payment for?"** in one click: a bank response pack with the invoice, the contract,
-  the customer's details and a cover letter in English and Arabic.
+  the customer's details and a cover letter in English and Arabic that distinguishes receipts,
+  applied credit and cheque returns.
 - **AI campaigns** with a goal (collect overdue payments, book meetings, renew contracts, qualify leads):
   the assistant writes from your books, reads the replies through your mailbox and understands paid,
   promised, meeting, not interested or opt-out, then moves the deal or sets a task. Every message waits
