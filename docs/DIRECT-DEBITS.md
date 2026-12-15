@@ -73,12 +73,14 @@ changed meanwhile (`409 bank_mode_changed`). Automation and the assistant never 
 automation only asks the bank for statuses. API tokens need the `full` scope for every direct-debit call that writes.
 
 **One debit per cycle.** A send collects one instalment: the earliest one due. The next becomes due only once a full
-cycle of the mandate's frequency has passed since the day the one before was sent (a month for a monthly mandate),
-because the payer's bank refuses a second debit within a cycle. This also holds when earlier sends were missed and
+cycle of the mandate's frequency has passed since the day the mandate's last debit was sent (a month for a monthly
+mandate), whichever invoice it collected: the frequency binds the payer's account, and their bank refuses a second
+debit within a cycle. This also holds when earlier sends were missed and
 several instalments are due at once: they go one cycle apart, later than their planned days. An instalment
 the bank never received (**Not received**) or that was cancelled does not count; one returned unpaid or refused
 does. The collection shows `due` only on the instalment a send takes now, and `can_send` only while there is one.
-The cycle counts the collection's own debits: collections of other invoices under the same mandate are not counted.
+One send per mandate runs at a time, also through another connection of the bank: it reads the mandate's debits and
+marks its instalment sent before the next may start (`409 sync_running` meanwhile).
 
 **Never twice.** Each instalment has its own random idempotency key, stored (sealed) before it is sent; the bridge
 derives the bank's reference from it, so a repeated request is refused by the bank as a duplicate and answered with

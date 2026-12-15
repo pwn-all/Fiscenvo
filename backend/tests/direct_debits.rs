@@ -234,6 +234,15 @@ fn mandate(customer: &str, iban: &str) -> Value {
                        "email": "ap@oasis.ae" } })
 }
 
+/// A new mandate of `customer`, active: a monthly mandate takes one debit a month, so each send scenario has its own.
+async fn active_mandate(adm: &mut Browser, fake: &Shared, mandates: &str, customer: &str) -> String {
+    let m = id(&adm.ok("POST", mandates, Some(mandate(customer, IBAN))).await);
+    let key = last(fake, "/v1/direct_debits/mandates")["idempotency_key"].as_str().unwrap().to_string();
+    fake.lock().unwrap().mandates.insert(key, "active");
+    assert_eq!(adm.ok("POST", &format!("{mandates}/{m}/status"), None).await["status"], "active");
+    m
+}
+
 /// Waits until a session waits on a lock in a statement containing one of `needles`.
 async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
     for _ in 0..500 {
@@ -483,14 +492,66 @@ async fn direct_debits_through_the_bank() {
     let doc = acc.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!(doc["payments"].as_array().unwrap().len(), 1, "recorded once");
 
+    // --- One debit a month under the mandate, whichever invoice it collects ------------------------------------------------
+    let dues =
+        |c: &Value| -> Vec<bool> { c["instalments"].as_array().unwrap().iter().map(|i| i["due"] == true).collect() };
+    let sent = || fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/direct_debits/collections").count();
+    let inv_m = invoice(&mut ceo, &base, &customer, "100").await;
+    let same = json!({ "invoice_id": inv_m, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c = ceo.ok("POST", &collections, Some(same)).await;
+    assert_eq!((dues(&c), &c["can_send"]), (vec![false], &json!(false)), "debited today already: {c}");
+    let (s, e) = ceo.call("POST", &format!("{collections}/{}/send", id(&c)), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "{e}");
+    acc.ok("POST", &format!("{collections}/{}/cancel", id(&c)), None).await;
+    // Two collections of one mandate sent at once through two connections of the bank: the first is held after it
+    // read the mandate's debits, before it reserved its own; the second is refused meanwhile, and exactly one goes.
+    let m2 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let connect = json!({ "provider": "ddbank", "credentials": { "client_id": "c2" } });
+    let feed2 = id(&ceo.ok("POST", &feeds, Some(connect)).await);
+    ceo.ok("POST", &format!("{feeds}/{feed2}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed2}/mapping"), Some(json!({ "mapping": { "ext-aed": other } }))).await;
+    let (inv_x, inv_y) =
+        (invoice(&mut ceo, &base, &customer, "100").await, invoice(&mut ceo, &base, &customer, "100").await);
+    let one = |inv: &str| json!({ "invoice_id": inv, "mandate_id": m2, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let x = id(&ceo.ok("POST", &collections, Some(one(&inv_x))).await);
+    adm.ok("PUT", &settings, Some(json!({ "enabled": true, "account_id": other }))).await;
+    let y = id(&ceo.ok("POST", &collections, Some(one(&inv_y))).await);
+    adm.ok("PUT", &settings, Some(json!({ "enabled": true, "account_id": main }))).await;
+    let before = sent();
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM dd_collections WHERE id = $1::uuid FOR UPDATE")
+        .bind(&x)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (mut a, path) = (adm.clone(), format!("{collections}/{x}/send"));
+    let sending = tokio::spawn(async move { a.call("POST", &path, Some(json!({ "live": false }))).await });
+    common::wait_blocked(&db, 1, "UPDATE dd_collections SET status").await;
+    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(json!({ "live": false }))).await;
+    held.commit().await.unwrap();
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("sync_running")), "{e}");
+    let (s, c) = sending.await.unwrap();
+    assert_eq!((s, c["instalments"][0]["status"].as_str()), (StatusCode::OK, Some("pending")), "{c}");
+    assert_eq!(sent() - before, 1, "exactly one");
+    let (s, e) = ceo.call("POST", &format!("{collections}/{y}/send"), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "{e}");
+    let c = acc.ok("GET", &format!("{collections}?invoice_id={inv_y}"), None).await[0].clone();
+    assert_eq!((dues(&c), &c["can_send"]), (vec![false], &json!(false)), "{c}");
+    let kx = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    fake.lock().unwrap().held.insert(kx, "paid");
+    assert_eq!(acc.ok("POST", &format!("{collections}/{x}/status"), None).await["status"], "done");
+    acc.ok("POST", &format!("{collections}/{y}/cancel"), None).await;
+    assert_eq!(ceo.call("DELETE", &format!("{feeds}/{feed2}"), None).await.0, StatusCode::NO_CONTENT);
+
     // --- A second invoice by the owner: no approval; returned unpaid, its reminders go on ---------------------------------
     let inv2 = invoice(&mut ceo, &base, &customer, "200").await;
+    let own2 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
     let c = ceo
         .ok(
             "POST",
             &collections,
             Some(
-                json!({ "invoice_id": inv2, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "210" }] }),
+                json!({ "invoice_id": inv2, "mandate_id": own2, "instalments": [{ "date": day(0), "amount": "210" }] }),
             ),
         )
         .await;
@@ -516,12 +577,13 @@ async fn direct_debits_through_the_bank() {
 
     // --- No answer: kept `unknown`, never due again until the bank has nothing under its key a while after --------------
     let inv3 = invoice(&mut ceo, &base, &customer, "100").await;
+    let own3 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
     let c3 = id(&ceo
         .ok(
             "POST",
             &collections,
             Some(
-                json!({ "invoice_id": inv3, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] }),
+                json!({ "invoice_id": inv3, "mandate_id": own3, "instalments": [{ "date": day(0), "amount": "105" }] }),
             ),
         )
         .await);
@@ -555,12 +617,13 @@ async fn direct_debits_through_the_bank() {
     assert_eq!(c["instalments"][0]["status"], "pending");
     // Refused before it reached the bank: undone, and sent later under the same key.
     let inv4 = invoice(&mut ceo, &base, &customer, "100").await;
+    let own4 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
     let c4 = id(&ceo
         .ok(
             "POST",
             &collections,
             Some(
-                json!({ "invoice_id": inv4, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] }),
+                json!({ "invoice_id": inv4, "mandate_id": own4, "instalments": [{ "date": day(0), "amount": "105" }] }),
             ),
         )
         .await);
@@ -646,8 +709,6 @@ async fn direct_debits_through_the_bank() {
     };
     assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
     assert_eq!(statuses(&c["instalments"]), ["pending", "scheduled"], "one debit now: {c}");
-    let dues =
-        |c: &Value| -> Vec<bool> { c["instalments"].as_array().unwrap().iter().map(|i| i["due"] == true).collect() };
     assert_eq!((dues(&c), &c["can_send"]), (vec![false, false], &json!(false)), "{c}");
     let (s, e) = later.call("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "not in the same month");
@@ -714,10 +775,10 @@ async fn direct_debits_through_the_bank() {
     // did not go stays due for the next send (a budget already spent: a send now takes one debit at most).
     let mut late = days_later(&ceo, 31, std::time::Duration::ZERO);
     let inv = invoice(&mut ceo, &base, &customer, "200").await;
-    let both = json!({ "invoice_id": inv, "mandate_id": mid,
+    let own = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let both = json!({ "invoice_id": inv, "mandate_id": own,
                        "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
     let c = id(&ceo.ok("POST", &collections, Some(both)).await);
-    let sent = || fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/direct_debits/collections").count();
     let before = sent();
     let c = late.ok("POST", &format!("{collections}/{c}/send"), Some(json!({ "live": false }))).await;
     assert_eq!(statuses(&c["instalments"]), ["scheduled", "scheduled"], "{c}");
@@ -725,7 +786,8 @@ async fn direct_debits_through_the_bank() {
 
     // --- Its bank line matched by hand while the bank's "paid" is being recorded: recorded once ---------------------------
     let inv8 = invoice(&mut ceo, &base, &customer, "1000").await;
-    let plan8 = json!({ "invoice_id": inv8, "mandate_id": mid,
+    let own8 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let plan8 = json!({ "invoice_id": inv8, "mandate_id": own8,
                         "instalments": [{ "date": day(0), "amount": "500" }, { "date": day(31), "amount": "550" }] });
     let c8 = id(&ceo.ok("POST", &collections, Some(plan8)).await);
     ceo.ok("POST", &format!("{collections}/{c8}/send"), Some(json!({ "live": false }))).await;
@@ -763,7 +825,8 @@ async fn direct_debits_through_the_bank() {
 
     // --- The payment recorded, the collection's own save lost: the bank's same "paid" again records nothing more -------
     let inv10 = invoice(&mut ceo, &base, &customer, "100").await;
-    let one = json!({ "invoice_id": inv10, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let own10 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let one = json!({ "invoice_id": inv10, "mandate_id": own10, "instalments": [{ "date": day(0), "amount": "105" }] });
     let c10 = id(&ceo.ok("POST", &collections, Some(one)).await);
     ceo.ok("POST", &format!("{collections}/{c10}/send"), Some(json!({ "live": false }))).await;
     let k10 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
@@ -821,7 +884,8 @@ async fn direct_debits_through_the_bank() {
 
     // --- The company key rotated while the bank answers: the answer is not sealed with the old key -------------------------
     let inv9 = invoice(&mut ceo, &base, &customer, "100").await;
-    let one = json!({ "invoice_id": inv9, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let own9 = active_mandate(&mut adm, &fake, &mandates, &customer).await;
+    let one = json!({ "invoice_id": inv9, "mandate_id": own9, "instalments": [{ "date": day(0), "amount": "105" }] });
     let c9 = id(&ceo.ok("POST", &collections, Some(one)).await);
     ceo.ok("POST", &format!("{collections}/{c9}/send"), Some(json!({ "live": false }))).await;
     let (mut owner, rotate) = (ceo.clone(), format!("{base}/rotate-key"));
@@ -966,5 +1030,5 @@ async fn direct_debits_through_the_bank() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(kept, 11, "the mandate and its collections outlive the purge");
+    assert_eq!(kept, 5, "the mandate and its collections outlive the purge");
 }
