@@ -14,6 +14,7 @@
 	import { readReceipt, ReceiptError } from '#lib/receipts/reader.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
 
@@ -59,6 +60,8 @@
 	let paidInCash = $state(receipt?.paid_in_cash ?? false);
 	// svelte-ignore state_referenced_locally
 	let benefit = $state<EmployeeBenefit>({ exception: 'none', ...(receipt?.employee_benefit ?? {}) });
+	// svelte-ignore state_referenced_locally
+	let dims = $state({ ...(receipt?.dims ?? {}) });
 	let filled = $state<string[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -166,6 +169,7 @@
 			notes: opt(x.notes),
 			employee_benefit: x.category === 'employee_benefits' ? benefit : null,
 			paid_in_cash: paidInCash,
+			dims,
 			...(pending ? { file: pending.dataUrl } : {})
 		};
 		busy = true;
@@ -233,6 +237,7 @@
 					options={[{ value: '', label: t('pj.none') }, ...projects.filter((p) => p.active || p.id === x.project_id).map((p) => ({ value: p.id, label: p.name }))]}
 				/>
 			{/if}
+			<DimsPicker {cid} id="rc-dims" bind:value={dims} disabled={readOnly} error={errors.dims} />
 			<div class="span2" class:ai={hl('notes')}><Field id="rc-notes" label={t('ecl.r.notes')} bind:value={x.notes} optional error={errors.notes} /></div>
 			<div class="span2 stack tight">
 				<label class="check"><input type="checkbox" bind:checked={paidInCash} disabled={readOnly} /><span>{t('cash.paid_in_cash')}</span></label>

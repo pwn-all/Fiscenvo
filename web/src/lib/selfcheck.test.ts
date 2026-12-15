@@ -1965,6 +1965,9 @@ test('R&D claim: a line per pre-approved project, blanks as 0, nothing when all 
 	assert.equal(rdBody({ staff: ' ', projects: [{ project_id: 'a', consumables: '' }] }, decimalInput), null);
 	c.projects[1].staff_costs = '1,000.50';
 	assert.deepEqual(rdBody(c, decimalInput)!.projects[1], { project_id: 'b', staff_costs: '1000.50', consumables: '0', subcontracting: '0', cost_contribution: '0' });
+	// The FTA's acceptance of a late claim (Cabinet Decision 215/2025 Art. 9(3)) is kept and sent.
+	assert.equal(rdBody({ ...c, accepted_late: true }, decimalInput)!.accepted_late, true);
+	assert.equal(rdInputs({ staff: '2', projects: [], accepted_late: true }, rd)!.accepted_late, true);
 	c.projects[0].subcontracting = '12.345';
 	assert.deepEqual(rdErrors(c, (v) => isDecimal(decimalInput(v), 2)), { 'ct.rd.projects.0.subcontracting': 'invalid_decimal' });
 });

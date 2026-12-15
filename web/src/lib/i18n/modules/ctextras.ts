@@ -255,6 +255,7 @@ export const en = {
 	'chk.ct_qfzp_ip_assets_missing': 'Revenue is classified as Qualifying IP income but no asset is entered: none of it is Qualifying Income',
 	'chk.ct_qfzp_ip_records': 'Keep the records Ministerial Decision 229/2025 Art. 4(4) asks for each Qualifying IP asset',
 	'chk.ct_qfzp_aup_due': 'A Designated Zone distributor files an agreed-upon procedures report 30 days after this return (FTA Decision 6/2026)',
+	'ctx.listed_continuity': 'Listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3); Ministerial Decision 24/2026 Art. 5(2)).',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -511,4 +512,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_qfzp_ip_assets_missing': 'يُصنف الإيرادات على أنه «دخل من حقوق الملكية الفكرية المؤهلة»، لكن لم يتم تسجيل أي أصل: ولا يُعتبر أي جزء منه «دخلاً مؤهلاً»',
 	'chk.ct_qfzp_ip_records': 'يجب الاحتفاظ بالسجلات؛ حيث ينص القرار الوزاري رقم 229/2025، المادة 4(4)، على ذلك بالنسبة لكل أصل من أصول الملكية الفكرية المؤهلة',
 	'chk.ct_qfzp_aup_due': 'يقوم موزع «المنطقة المحددة» بتقديم تقرير عن الإجراءات المتفق عليها بعد مرور 30 يومًا من تاريخ تقديم هذه الإقرار الضريبي (قرار هيئة الضرائب الاتحادية رقم 6/2026)',
+	'ctx.listed_continuity': 'Listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3); Ministerial Decision 24/2026 Art. 5(2)).',
 };

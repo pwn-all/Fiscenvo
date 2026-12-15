@@ -227,7 +227,7 @@
 		<div class="card-title">
 			<h2>{t('tp.title')}</h2>
 			{#if schedule}
-				<span class="row nowrap">
+				<span class="row">
 					{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
 						<button class="btn sm ghost" onclick={() => exportAs(f)}><Icon name="download" size={16} />{f.toUpperCase()}</button>
 					{/each}
@@ -474,6 +474,10 @@
 	}
 	.nowrap {
 		flex-wrap: nowrap;
+	}
+	/* The export buttons go under a long title on a phone. */
+	.card-title {
+		flex-wrap: wrap;
 	}
 	.period {
 		max-width: 320px;

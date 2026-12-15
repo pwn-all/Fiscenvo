@@ -1126,6 +1126,8 @@ export type Disclosure = {
 	penalty: { months: number; audit: boolean; amount: string };
 	outstanding: string | null;
 	paid: boolean;
+	/** Later filed Corporate Tax returns that used R&D credit this disclosure takes away (each needs a disclosure). */
+	rd_overused?: { period_start: string; amount: string }[];
 };
 
 /** The period-close checklist (B101). */
@@ -1313,7 +1315,7 @@ export type CtFigures = {
 	warnings: string[];
 	inputs: CtInputs;
 	/** What Art. 39 continuity was taken as; `register`: the shareholder register said so (no answer stored). */
-	loss_continuity?: { holds: boolean; register: boolean };
+	loss_continuity?: { holds: boolean; register: boolean; listed?: boolean };
 	transfer_pricing?: TpSchedule;
 	/** Present for a Qualifying Free Zone Person. */
 	qfzp?: QfzpResult | null;
@@ -1360,6 +1362,8 @@ export type CtProfile = {
 	exemption?: Exemption | null;
 	/** A bank or insurance provider: outside the interest limitation rule (Art. 30(6)). */
 	bank_or_insurer: boolean;
+	/** Shares listed on a Recognised Stock Exchange: no ownership continuity test (Art. 39(3)). */
+	listed?: boolean;
 	/** Own accounts holding interest, besides 4150 / 7150 (or the codes those roles moved to). */
 	interest_accounts: string[];
 	basis: CtBasis;

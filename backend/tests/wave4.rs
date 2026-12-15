@@ -316,7 +316,7 @@ async fn corporate_tax_losses_follow_the_shareholder_register() {
         (Some("100000.00"), Some("0.00")),
         "{c}"
     );
-    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": true }));
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": true, "listed": false }));
 
     // 60 points change hands in June 2025: forfeited in 2025, not in 2024.
     let base = setup(&mut owner, "Sold LLC").await;
@@ -327,7 +327,7 @@ async fn corporate_tax_losses_follow_the_shareholder_register() {
     let c = ct(&mut owner, &base, "2025").await;
     assert_eq!(c["losses"]["forfeited"], "100000.00", "{c}");
     assert!(c["warnings"].as_array().unwrap().contains(&json!("losses_forfeited_continuity")));
-    assert_eq!(c["loss_continuity"], json!({ "holds": false, "register": true }));
+    assert_eq!(c["loss_continuity"], json!({ "holds": false, "register": true, "listed": false }));
     // Exactly 50% kept by A: the losses continue (the same day's register replaces the first).
     save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "50"), person("D", "natural", "50")])).await;
     let c = ct(&mut owner, &base, "2025").await;
@@ -347,12 +347,24 @@ async fn corporate_tax_losses_follow_the_shareholder_register() {
     let filing = owner.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
     let c = &filing["ct"];
     assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
-    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false }));
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false, "listed": false }));
     let checks = filing["checks"].as_array().cloned().unwrap_or_default();
     assert!(
         checks.iter().any(|k| k["code"] == "ct_register_ownership_changed"),
         "the register's change is pointed out: {checks:?}"
     );
+    // Listed on a Recognised Stock Exchange (Art. 39(3)): not tested, whatever the register says, and not asked.
+    let profile = json!({ "resident": true, "listed": true,
+                          "opening_losses": [{ "origin_end": "2023-12-31", "amount": "100000" }] });
+    owner.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+    let reset = json!({ "ct": {}, "adjustments": {} });
+    owner.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(reset)).await;
+    let filing = owner.ok("GET", &format!("{base}/filings/ct/2025-01-01"), None).await;
+    let c = &filing["ct"];
+    assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false, "listed": true }));
+    let checks = filing["checks"].as_array().cloned().unwrap_or_default();
+    assert!(!checks.iter().any(|k| k["code"] == "ct_register_ownership_changed"), "{checks:?}");
 
     // Shares moved into the owner's own company: the same person behind them, the losses continue.
     let base = setup(&mut owner, "Restructured LLC").await;
@@ -382,7 +394,7 @@ async fn corporate_tax_losses_follow_the_shareholder_register() {
     save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "100")])).await;
     let c = ct(&mut owner, &base, "2025").await;
     assert_eq!(c["losses"]["forfeited"], "0.00", "{c}");
-    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false }));
+    assert_eq!(c["loss_continuity"], json!({ "holds": true, "register": false, "listed": false }));
 }
 
 #[tokio::test]

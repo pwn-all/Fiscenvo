@@ -52,6 +52,9 @@
 	{#if qfzp}
 		<label class="check"><input type="checkbox" bind:checked={claim.qfzp_taxed} disabled={!editable} /><span>{t('rd.qfzp_taxed')}</span></label>
 	{/if}
+	{#if rd.blockers.includes('claimed_after_due_date') || claim.accepted_late}
+		<label class="check"><input type="checkbox" bind:checked={claim.accepted_late} disabled={!editable} /><span>{t('rd.accepted_late')}</span></label>
+	{/if}
 
 	{#each claim.projects as p, i (p.project_id)}
 		{@const info = project(p.project_id)}

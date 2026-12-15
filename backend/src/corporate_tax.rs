@@ -344,6 +344,9 @@ pub struct RdClaim {
     /// A Qualifying Free Zone Person: its income from the R&D activities is taxed at 9%, or it is subject to Top-up Tax
     /// (CD Art. 3(2)).
     pub qfzp_taxed: bool,
+    /// The FTA accepted a claim made after the return's due date, in exceptional circumstances (CD Art. 9(3)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accepted_late: bool,
 }
 
 /// An unused R&D Tax Credit by the Tax Period it arose in.
@@ -490,6 +493,9 @@ pub struct Input {
     pub losses: Vec<LossBlock>,
     /// At least 50% of ownership unchanged, or the same or a similar business carried on (Art. 39).
     pub loss_continuity: bool,
+    /// Shares listed on a Recognised Stock Exchange: neither continuity is tested (Art. 39(3); MD 24/2026 Art. 5(2)).
+    #[serde(default)]
+    pub listed: bool,
     /// Foreign income and the foreign tax paid on it, per source (Art. 47).
     pub foreign_tax: Vec<ForeignSource>,
     /// Disallowed Net Interest Expenditure of earlier periods, oldest first (Art. 30(4)).
@@ -513,6 +519,9 @@ pub struct Input {
     /// MD 24/2026 Art. 5(1): the same persons held at least 50% since the oldest credit carried in arose, or the same or
     /// a similar business carried on.
     pub rd_continuity: bool,
+    /// The return holding the claim is submitted after its due date (CD 215/2025 Art. 9(3)).
+    #[serde(default)]
+    pub rd_late: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -733,7 +742,7 @@ pub fn compute(inp: &Input) -> Result {
     let tax_on = |ti: Decimal| round2((ti - band).max(Decimal::ZERO) * Decimal::new(9, 2));
 
     // 5. Losses and tax.
-    let continuity = inp.loss_continuity || inp.entity == Entity::NaturalPerson;
+    let continuity = inp.loss_continuity || inp.listed || inp.entity == Entity::NaturalPerson;
     let a = apply_losses(
         inp.losses.clone(),
         continuity,
@@ -747,7 +756,9 @@ pub fn compute(inp: &Input) -> Result {
         // Deemed nil taxable income; losses neither used nor created (MD 73/2023 Art. 4), deductions and loss relief
         // (interest limitation, transfers of losses) do not apply (Art. 21(2)).
         out.tax_without_sbr = Some(tax_on(a.taxable));
-        if before < Decimal::ZERO {
+        // No interest limitation either: return line 19 is lines 1-18, nothing carried in is deducted.
+        out.income_before_losses = before_interest;
+        if before_interest < Decimal::ZERO {
             w.push("sbr_forfeits_loss".into());
         }
         if !(inp.losses_received.is_zero() && inp.losses_transferred.is_zero()) {
@@ -831,8 +842,13 @@ fn rd_credit(inp: &Input, out: &mut Result) {
     if event && last_claim.as_ref().is_some_and(|c| inp.start <= rd_clawback_until(c.end)) {
         (s.clawback, s.forfeited) = (round2(used), total(&credits));
         (credits, used, last_claim) = (Vec::new(), Decimal::ZERO, None);
-        out.warnings.push("rd_clawback".into());
-    } else if !inp.rd_continuity && !credits.is_empty() {
+        // Repaying applies only to credit used; what was never used is only lost.
+        for (amount, code) in [(s.clawback, "rd_clawback"), (s.forfeited, "rd_forfeited_clawback")] {
+            if amount > Decimal::ZERO {
+                out.warnings.push(code.into());
+            }
+        }
+    } else if !inp.rd_continuity && !inp.listed && !credits.is_empty() {
         s.forfeited = total(&credits);
         credits.clear();
         out.warnings.push("rd_forfeited_continuity".into());
@@ -854,6 +870,7 @@ fn rd_credit(inp: &Input, out: &mut Result) {
             (inp.qualifying_free_zone && !c.qfzp_taxed, "qualifying_free_zone_person"),
             (c.staff < Decimal::from(RD_TIERS[0].1), "staff_below_minimum"),
             (s.expenditure.is_zero(), "no_project_at_minimum"),
+            (inp.rd_late && !c.accepted_late, "claimed_after_due_date"),
         ];
         s.blockers = blockers.iter().filter(|(on, _)| *on).map(|(_, code)| code.to_string()).collect();
         if s.blockers.is_empty() {
@@ -907,7 +924,7 @@ pub(crate) fn resettle(out: &mut Result, mut sources: Vec<ForeignSource>) {
 /// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
 /// was filed (a disclosure of an earlier period): it used what its return used, oldest first as `settle_available`
 /// takes them, and adds its own claim (CD 215/2025 Art. 6(1)-(3)); credit it lost (ownership, claw-back) stays lost.
-// shortcut: credit the filed return used that is no longer there is not flagged; that return needs its own disclosure.
+// Credit the filed return used that is no longer there is flagged on the disclosure (`rd_shortfall`).
 pub(crate) fn rd_through(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
     let Some(s) = &r.rd else { return carried.clone() };
     if !s.forfeited.is_zero() || !s.clawback.is_zero() {
@@ -925,6 +942,16 @@ pub(crate) fn rd_through(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
     }
     credits.retain(|b| b.amount > Decimal::ZERO);
     RdCarry { credits, used: carried.used + s.used, last_claim: r.rd_after.last_claim.clone() }
+}
+
+/// R&D credit a filed return used beyond what it now has (`carried`, as a disclosure of an earlier period left it, and
+/// its own claim): that return needs its own disclosure. Nil when it lost what it carried (ownership, claw-back).
+pub(crate) fn rd_shortfall(r: &Result, carried: &RdCarry) -> Decimal {
+    let Some(s) = r.rd.as_ref().filter(|s| s.forfeited.is_zero() && s.clawback.is_zero()) else {
+        return Decimal::ZERO;
+    };
+    let available: Decimal = carried.credits.iter().map(|b| b.amount).sum::<Decimal>() + s.credit;
+    round2((s.used - available).max(Decimal::ZERO))
 }
 
 /// A filed Tax Period's loss relief worked out again with its taxable income before losses changed by `change` (a
@@ -1216,6 +1243,10 @@ pub struct Profile {
     pub exemption: Option<Exemption>,
     /// A Bank or Insurance Provider: outside the interest limitation rule (Art. 30(6)(a), (b)).
     pub bank_or_insurer: bool,
+    /// Shares listed on a Recognised Stock Exchange: the ownership continuity tests for losses and R&D credits do not
+    /// apply (Art. 39(3); MD 24/2026 Art. 5(2)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub listed: bool,
     /// Codes of the company's own accounts that hold interest income or expense, besides the accounts kept for those
     /// roles (`ledger::ROLE_ACCOUNTS`), e.g. a "Loan interest" account brought over from another app.
     pub interest_accounts: Vec<String>,
@@ -1273,6 +1304,7 @@ impl Default for Profile {
             exempt: false,
             exemption: None,
             bank_or_insurer: false,
+            listed: false,
             interest_accounts: vec![],
             basis: Basis::Accrual,
             opening_losses: vec![],
@@ -1765,6 +1797,7 @@ pub fn period_input(
         prior_periods,
         losses,
         loss_continuity: period.loss_continuity.unwrap_or(true),
+        listed: profile.listed,
         foreign_tax,
         interest_carried,
         losses_received: transfers("in"),
@@ -1777,6 +1810,7 @@ pub fn period_input(
         rd: period.rd.clone(),
         rd_carried: RdCarry::default(),
         rd_continuity: period.loss_continuity.unwrap_or(true),
+        rd_late: false,
     };
     let shown = if compute_basis(&input) == Basis::Cash { cash } else { accrual };
     (input, shown)
@@ -1834,6 +1868,8 @@ mod tests {
             rd: None,
             rd_carried: RdCarry::default(),
             rd_continuity: true,
+            listed: false,
+            rd_late: false,
         }
     }
 
@@ -1978,6 +2014,26 @@ mod tests {
         assert_eq!((r.losses_used, r.losses_forfeited, r.taxable_income), (d("0.00"), d("900000.00"), d("1000000.00")));
     }
 
+    /// Shares listed on a Recognised Stock Exchange: the losses and R&D credits carried in survive any change of
+    /// ownership (Art. 39(3); MD 24/2026 Art. 5(2)); unlisted, both are lost.
+    #[test]
+    fn a_listed_company_keeps_its_losses_and_credits_whoever_owns_it() {
+        let (s, e) = year(2027);
+        let mut i = input(s, e, "1000000", "5000000");
+        i.losses = vec![LossBlock { origin_end: date(2025, Month::December, 31), amount: d("400000") }];
+        i.rd_carried.credits = vec![RdBlock { origin_end: date(2026, Month::December, 31), amount: d("10000") }];
+        (i.loss_continuity, i.rd_continuity) = (false, false);
+        let r = compute(&i);
+        assert_eq!((r.losses_forfeited, r.rd_tax_credit), (d("400000.00"), Decimal::ZERO));
+        assert!(r.warnings.contains(&"rd_forfeited_continuity".to_string()));
+        i.listed = true;
+        let r = compute(&i);
+        // 1,000,000 less the 400,000 loss (within 75%): 9% of 225,000 above the band is 20,250, 10,000 by the credit.
+        assert_eq!((r.losses_forfeited, r.losses_used, r.tax), (d("0.00"), d("400000.00"), d("20250.00")));
+        assert_eq!((r.rd_tax_credit, r.payable), (d("10000.00"), d("10250.00")));
+        assert!(!r.warnings.iter().any(|w| w.contains("continuity")), "{:?}", r.warnings);
+    }
+
     #[test]
     fn who_and_when_is_taxable() {
         let r = compute(&input(date(2023, Month::January, 1), date(2023, Month::December, 31), "900000", "1"));
@@ -2097,6 +2153,23 @@ mod tests {
 
     /// MD 126/2023 Art. 8(2): above AED 12m, net interest is deductible up to the higher of 12m and 30% of EBITDA.
     /// Net interest of 12,000,001 with EBITDA of 10,000,000: one dirham is disallowed and carried; 12,000,000: nothing.
+    /// Under Small Business Relief the interest limitation does not apply (Art. 21(2)): interest carried in is neither
+    /// deducted nor lost, and return lines 1-18 still add up to line 19.
+    #[test]
+    fn relief_year_leaves_interest_carried_out_of_line_19() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "90000", "2000000");
+        (i.sbr_elected, i.accrual.net_interest) = (true, d("1000"));
+        i.interest_carried =
+            vec![InterestBlock { origin_end: date(2025, Month::December, 31), amount: d("5000"), periods_left: 9 }];
+        let r = compute(&i);
+        assert!(r.sbr_applied);
+        assert_eq!((r.income_before_losses, r.taxable_income), (d("90000.00"), d("0.00")));
+        assert_eq!(r.interest_after[0].periods_left, 8);
+        let lines = crate::ct_schedule::summary(&r, &i.accrual.add_backs);
+        assert_eq!(lines[..18].iter().map(|l| l.amount).sum::<Decimal>(), lines[18].amount);
+    }
+
     #[test]
     fn interest_cap_at_the_de_minimis() {
         let (s, e) = year(2026);
@@ -2261,7 +2334,7 @@ mod tests {
     }
 
     fn rd_claim(staff: &str, projects: Vec<RdSpend>) -> Option<RdClaim> {
-        Some(RdClaim { staff: d(staff), projects, qfzp_taxed: false })
+        Some(RdClaim { staff: d(staff), projects, qfzp_taxed: false, ..Default::default() })
     }
 
     /// MD 24/2026 Art. 2(1), (7): 15% on the first AED 1m (2 R&D Staff), 35% on the next 1m (6), 50% up to 5m (14);
@@ -2571,5 +2644,27 @@ mod tests {
         assert_eq!((r.taxable_person, r.rd_after.is_empty()), (false, true));
         let rd = r.rd.unwrap();
         assert_eq!((rd.clawback, rd.credit, rd.blockers), (d("50000.00"), d("0.00"), vec!["not_taxable".to_string()]));
+        // Nothing used yet: there is nothing to repay, only the credit carried is lost.
+        let mut unused = with(2027, "600000", "2000000");
+        (unused.sbr_elected, unused.rd_carried.used) = (true, Decimal::ZERO);
+        let r = compute(&unused);
+        assert_eq!((r.rd.as_ref().unwrap().clawback, r.rd.as_ref().unwrap().forfeited), (d("0.00"), d("10000.00")));
+        assert!(r.warnings.contains(&"rd_forfeited_clawback".to_string()));
+        assert!(!r.warnings.contains(&"rd_clawback".to_string()), "{:?}", r.warnings);
+    }
+
+    /// CD 215/2025 Art. 9(3): a claim in a return submitted after its due date is not considered unless the FTA accepts
+    /// it in exceptional circumstances.
+    #[test]
+    fn rd_claim_after_the_due_date_needs_the_ftas_acceptance() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "900000", "2000000");
+        i.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        assert_eq!(compute(&i).rd_tax_credit, d("47250.00"));
+        i.rd_late = true;
+        let r = compute(&i);
+        assert_eq!((r.rd_tax_credit, r.rd.unwrap().blockers), (Decimal::ZERO, vec!["claimed_after_due_date".into()]));
+        i.rd.as_mut().unwrap().accepted_late = true;
+        assert_eq!(compute(&i).rd_tax_credit, d("47250.00"));
     }
 }

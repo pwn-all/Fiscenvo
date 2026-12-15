@@ -199,7 +199,9 @@
 				{/each}
 			</ul>
 		{/if}
-		{#if ct.entity !== 'natural_person'}
+		{#if ct.loss_continuity?.listed}
+			<p class="small muted">{t('ctx.listed_continuity')}</p>
+		{:else if ct.entity !== 'natural_person'}
 			<label class="check">
 				<input type="checkbox" checked={inputs.loss_continuity ?? ct.loss_continuity?.holds ?? true} disabled={!editable} onchange={(e) => ((inputs.loss_continuity = e.currentTarget.checked), onchange())} />
 				<span>{t('ct.continuity')}</span>

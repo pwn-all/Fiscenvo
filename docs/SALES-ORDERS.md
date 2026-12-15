@@ -68,7 +68,9 @@ delivered** resolves them like an invoice does on issue, under the company's lot
 the note's location (and bin) on its date (`422 lines.N.lots.M.lot: short | not_in_stock`, `….bin: invalid`),
 the rest of a batch line is taken **first expiry first out** (never an expired batch), a serial item names
 every unit (`422 lines.N.lots: required`), and the note freezes what left. A **kit** issues its components (as
-an invoice does), frozen on the note; a confirmed order of kits reserves their components. The invoice that
+an invoice does), frozen on the note, and so are the tracking dimensions of its cost of sales (the order line's,
+else the item's, the customer's and the location's: [DIMENSIONS.md](DIMENSIONS.md)); a confirmed order of kits reserves
+their components. The invoice that
 bills delivered goods names the batches, serials and kit components that left (the earliest deliveries first,
 after what earlier invoices billed) and takes the note's location when it has none; it moves nothing. Its
 credit note starts with those lines, so returned goods come back as the same batches and serials. The note's

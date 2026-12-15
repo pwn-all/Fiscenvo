@@ -5,7 +5,7 @@
 //! quarter or year, or beside earlier periods with the change, as JSON or a CSV, XLSX or PDF file. The account
 //! sub-types they read are kept per code in the ledger settings; the Corporate Tax return's schedule reads them too
 //! (`ct_schedule`).
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::budgets::add_months;
@@ -488,23 +488,42 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
     let interest_received =
         |a: &Account| ifrs18 && a.kind == AccountType::Income && ["interest", "dividends"].contains(&a.subtype);
     let accrued_interest = |a: &Account| ifrs18 && a.role == Some(acct::ACCRUED_INTEREST);
-    for p in postings.iter().filter(|p| p.date <= to) {
+    // Interest or dividends accrued and not yet received, by the current asset that holds them.
+    let mut accrued_on: HashMap<String, Decimal> = HashMap::new();
+    let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
+    ordered.sort_by_key(|p| p.date);
+    for p in ordered {
         let accounts: Vec<Account> = p.lines.iter().map(|l| chart.get(&l.account)).collect();
         let money: Decimal =
             p.lines.iter().zip(&accounts).filter(|(_, a)| cash(a)).map(|(l, _)| l.debit - l.credit).sum();
+        let has_cash = accounts.iter().any(cash);
+        // Interest or a dividend accrued (a receivable, shares): nothing received, a non-cash investing item (IAS 7.43).
+        let accrued = !has_cash && accounts.iter().any(interest_received);
+        // Cash that later clears such a receivable by journal or bank line is the interest received (investing), up to
+        // what was accrued on it; a customer's payment of a document is not.
+        let mut collected = vec![Decimal::ZERO; p.lines.len()];
+        for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
+            if cash(a) || pnl(a) || invested(a) || a.kind != AccountType::Asset {
+                continue;
+            }
+            if accrued {
+                *accrued_on.entry(a.code.clone()).or_default() += l.debit - l.credit;
+            } else if has_cash
+                && ["journal", "bank"].contains(&p.source)
+                && let Some(open) = accrued_on.get_mut(&a.code).filter(|o| **o > Decimal::ZERO)
+            {
+                collected[i] = (l.credit - l.debit).min(*open).max(Decimal::ZERO);
+                *open -= collected[i];
+            }
+        }
         if p.date < from {
             f.opening += money;
             continue;
         }
         f.closing += money;
-        let has_cash = accounts.iter().any(cash);
         if !has_cash && !accounts.iter().any(pnl) {
             continue;
         }
-        // Interest or a dividend accrued (a receivable, shares): nothing received, a non-cash investing item (IAS 7.43).
-        // shortcut: collecting such a receivable later stays operating; trace it when the chart gets an interest
-        // receivable account.
-        let accrued = !has_cash && accounts.iter().any(interest_received);
         // Unrealised differences on cash (IAS 7.28): out of operating, shown beside the sections.
         if p.source == "fx_revaluation" {
             (f.fx_effect, f.fx_on_cash) = (f.fx_effect + money, f.fx_on_cash - money);
@@ -512,10 +531,13 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &I
         let disposal = has_cash && p.source == "disposal";
         let paid_asset = has_cash && p.source_id.is_some_and(|id| docs.purchases.contains(&id));
         let sold_asset = has_cash && p.source_id.is_some_and(|id| docs.sales.contains(&id));
-        for (l, a) in p.lines.iter().zip(&accounts) {
+        for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
             let v = l.credit - l.debit;
             if cash(a) {
                 continue;
+            } else if !collected[i].is_zero() {
+                f.received += collected[i];
+                *f.working.entry(a.code.clone()).or_default() += v - collected[i];
             } else if tax(a) {
                 f.tax_paid += v;
             } else if pnl(a) {
@@ -1396,6 +1418,16 @@ mod tests {
         assert_eq!(amount(&full, "net_change", 0), d("30"));
         assert_eq!(full[1].key, "operating_profit", "interest is outside it: {full:?}");
         assert_eq!(full[1].amounts, [Some(Decimal::ZERO)]);
+        // Collected in the next quarter by a bank line: 100 of interest received (investing), of 120 credited only the
+        // accrued 100; a customer's payment of a document on the same account stays operating.
+        let mut later = postings.clone();
+        later.push(post("2027-04-10", "bank", &[("1010", "120"), ("1100", "-120")]));
+        later.push(post("2027-04-12", "payment", &[("1010", "50"), ("1100", "-50")]));
+        let q2 = [(day("2027-04-01"), day("2027-06-30"))];
+        let full = cash_flow(&c, &later, &q2, &Investing::default(), true);
+        let got = (amount(&full, "interest_received", 0), amount(&full, "operating_activities", 0));
+        assert_eq!(got, (d("100"), d("70")), "{full:?}");
+        assert_eq!(amount(&full, "net_change", 0), d("170"));
     }
 
     /// The Corporate Tax return's profit or loss reads each posting line once, so its lines add up to the statement's

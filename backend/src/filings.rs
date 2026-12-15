@@ -991,6 +991,29 @@ pub(crate) async fn corrections_of(
     Ok(stored.into_iter().flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).collect())
 }
 
+/// The returns of `kind` filed for periods starting after `after`, oldest first, with their approved figures.
+pub(crate) async fn filed_after(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    after: Date,
+) -> AppResult<Vec<(Value, Period)>> {
+    let starts: Vec<Date> = sqlx::query_scalar(
+        "SELECT period_start FROM filings WHERE company_id = $1 AND kind = $2 AND period_start > $3 AND status = 'filed' \
+         ORDER BY period_start",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(after)
+    .fetch_all(&st.db)
+    .await?;
+    let mut out = Vec::with_capacity(starts.len());
+    for start in starts {
+        out.push(filed_figures(st, ctx, kind, start).await?);
+    }
+    Ok(out)
+}
+
 /// A filed return's approved figures and its period (with the due date it was filed against): what a voluntary
 /// disclosure corrects. `409 not_filed` for a return not filed here. Read as filed, not through today's calendar: the
 /// books post disclosures from it, and a calendar changed or an excise registration ended later must not stop them.
@@ -1916,6 +1939,33 @@ fn oldest_credit(input: &corporate_tax::Input) -> Option<Date> {
     input.rd_carried.credits.iter().map(|b| b.origin_end).min()
 }
 
+/// The extra Payable Tax (Executive Regulation of the Tax Procedures Law, Art. 10(1)) of an error raising the Taxable
+/// Income of the filed Corporate Tax return starting `start` (its `figures`) by `increase`: its tax on the increase
+/// (losses carried forward are not applied again: the larger impact), less the credits it had left (foreign tax, R&D
+/// carried), plus the R&D credit later filed returns then used beyond what is left (their tax rises by as much).
+async fn ct_error_impact(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+    figures: &Value,
+    increase: Decimal,
+) -> AppResult<Decimal> {
+    let Ok(mut r) = corporate_tax::Result::deserialize(&figures["ct_result"]) else {
+        return Ok(round2(increase * corporate_tax::RATE));
+    };
+    let filed = r.payable;
+    r.tax = round2((r.tax + corporate_tax::tax_impact(&r, increase)).max(Decimal::ZERO));
+    r.taxable_income += increase;
+    corporate_tax::resettle(
+        &mut r,
+        serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default(),
+    );
+    let after = json!({ "ct_result": r });
+    let later: Decimal =
+        crate::disclosures::rd_overused(st, ctx, start, &after, None).await?.iter().map(|(_, a)| *a).sum();
+    Ok(round2(r.payable - filed + later))
+}
+
 /// A period's R&D Tax Credit input: the credits carried in and the claim on the company's pre-approved projects only;
 /// returns the others.
 fn rd_claim(input: &mut corporate_tax::Input, carried: &corporate_tax::RdCarry, approved: &[Uuid]) -> Vec<String> {
@@ -2069,17 +2119,18 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         *by_period.entry(&x.period).or_default() += x.increase;
     }
     for (period, increase) in &by_period {
-        let earlier = match v::parse_date(period) {
+        let start = v::parse_date(period);
+        let earlier = match start {
             Some(d) => match corrected.get(&d) {
                 Some(figures) => Some(figures.clone()),
                 None => load(st, ctx, "ct", ct_period(&s, d)).await?.data.approved.map(|a| a.figures),
             },
             None => None,
         };
-        let result = earlier.and_then(|a| corporate_tax::Result::deserialize(&a["ct_result"]).ok());
-        let impact = match &result {
-            Some(r) => corporate_tax::tax_impact(r, *increase),
-            None => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
+        let result = earlier.as_ref().and_then(|a| corporate_tax::Result::deserialize(&a["ct_result"]).ok());
+        let impact = match (start, &earlier, &result) {
+            (Some(d), Some(figures), Some(_)) => ct_error_impact(st, ctx, d, figures, *increase).await?,
+            _ => round2(*increase * corporate_tax::RATE), // not filed here: the full rate, the safe side
         };
         if impact > CORRECTION_LIMIT {
             over_limit.push(period.to_string());
@@ -2125,6 +2176,11 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let mut register_disagrees = false;
     let rd_dropped = rd_claim(&mut input, &rd, &rd_projects);
     if f.status != "filed" && f.status != "approved" {
+        // The claim goes with the return, submitted today at the earliest (CD 215/2025 Art. 9(3)).
+        input.rd_late = today() > f.period.due;
+    }
+    // A listed company's losses and credits are not tested (Art. 39(3)): the register is not read.
+    if f.status != "filed" && f.status != "approved" && !profile.listed {
         if let Some(keep) = register_continuity(st, ctx, &s, &f.data.ct, oldest_credit(&input), input.end).await? {
             input.rd_continuity = keep;
             from_register = true;
@@ -2133,9 +2189,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
             input.loss_continuity = keep;
             from_register = true;
         } else if f.data.ct.loss_continuity == Some(true) {
+            // The answer covers both tests: the register is read from the older of the oldest loss and credit.
             let unanswered = corporate_tax::PeriodInputs::default();
-            register_disagrees =
-                register_continuity(st, ctx, &s, &unanswered, oldest_loss(&input), input.end).await? == Some(false);
+            let oldest = oldest_loss(&input).into_iter().chain(oldest_credit(&input)).min();
+            register_disagrees = register_continuity(st, ctx, &s, &unanswered, oldest, input.end).await? == Some(false);
         }
     }
     let mut r = corporate_tax::compute(&input);
@@ -2356,7 +2413,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "inputs": f.data.ct,
         // What continuity was taken as (Art. 39; for R&D credits MD 24/2026 Art. 5, the same answer), and whether the
         // shareholder register said so (no answer stored).
-        "loss_continuity": { "holds": input.loss_continuity && input.rd_continuity, "register": from_register },
+        "loss_continuity": { "holds": input.listed || (input.loss_continuity && input.rd_continuity),
+                             "register": from_register, "listed": input.listed },
         // The full result, so later periods can carry losses forward from what was filed.
         "ct_result": r,
     });
@@ -3049,6 +3107,30 @@ fn qfzp_failure(de_minimis_met: bool, inputs: &corporate_tax::PeriodInputs) -> O
         return Some("de_minimis");
     }
     qfzp::CONDITIONS.into_iter().find(|c| qfzp::answer(&inputs.qfzp_conditions, inputs.audited, c) == Some(false))
+}
+
+/// A Tax Group member's transfer pricing adjustments for the Tax Period holding `day` (`tp_upward`, `tp_downward`), from
+/// the values recorded in its own return, without the documents the group removes (`removed`: those with another
+/// member, Art. 42(1)); manual lines stay. Nothing is read without recorded values.
+pub(crate) async fn group_tp(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    profile: &corporate_tax::Profile,
+    day: Date,
+    removed: impl Fn(Uuid) -> bool,
+) -> AppResult<(Decimal, Decimal)> {
+    let s = require_settings(st, ctx).await?;
+    let f = load(st, ctx, "ct", ct_period(&s, day)).await?;
+    if f.data.tp_values.is_empty() {
+        return Ok((Decimal::ZERO, Decimal::ZERO));
+    }
+    let inp = inputs(st, ctx, &f.period).await?;
+    let parties = &profile.related_parties;
+    let mut txns =
+        transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
+    txns.retain(|t| !t.id.is_some_and(&removed));
+    let tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    Ok((tp.upward, tp.downward))
 }
 
 /// A Corporate Tax return's own choices (manual adjustments and period inputs) for the period that
@@ -5002,6 +5084,19 @@ async fn mark_filed(
     }
     e.finish()?;
     let filed_on = v::parse_date(&req.filed_at).expect("validated");
+    // An R&D claim submitted after the due date is not considered unless the FTA accepted it (CD 215/2025 Art. 9(3)):
+    // the approved figures would carry a credit the FTA refused.
+    let approved_figures = f.data.approved.as_ref().map(|a| &a.figures);
+    let claimed = approved_figures.is_some_and(|a| {
+        <Decimal as Deserialize>::deserialize(&a["rd"]["credit"]).unwrap_or_default() > Decimal::ZERO
+            && a["inputs"]["rd"]["accepted_late"] != true
+    });
+    if kind == "ct" && filed_on > p.due && claimed {
+        return Err(AppError::conflict(
+            "rd_claim_late",
+            "The return claims an R&D tax credit but was filed after its due date: reopen it and remove the claim, or confirm that the FTA accepted the late claim",
+        ));
+    }
     let via = f.data.filing.as_ref().map(|r| r.via.clone()).unwrap_or_else(|| "manual".into());
     // Confirming what an integrator reported (B167): the approved figures must be those it was sent.
     let approved = f.data.approved.as_ref().map(|a| figures_hash(&a.figures));

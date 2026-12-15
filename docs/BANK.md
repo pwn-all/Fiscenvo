@@ -418,7 +418,8 @@ so it cannot run on its own):
 1. **Rules** (B079): a rule tests a line by its text ("contains X") and up to ten **conditions** on the text,
    description, reference, counterparty (contains, is, starts with, ends with) or the amount without its sign (is,
    between, bounds included), all of them or any (`any`), for the accounts it names (`account_ids`, none: every one)
-   and a direction. Then it posts the line to an account (with the VAT treatment of an income account), **splits** it
+   and a direction. Then it posts the line to an account (with the VAT treatment of an income account and the
+   tracking dimension values of its `dims`, [DIMENSIONS.md](DIMENSIONS.md); a split names its own), **splits** it
    (by percent, a fixed amount, and one split taking the rest; or percentages adding up to 100, the last taking the
    rounding: a 70/30 split of 100.01 is 70.01 and 30.00; fixed amounts that leave nothing skip the line), or (money out)
    makes a purchase with a supplier (its profile's TRN and country with `supplier_id`), category and VAT treatment.
@@ -525,7 +526,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
-| GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat? \| splits?: [{ account, percent? \| amount?, vat? }] \| supplier, supplier_id?, category, treatment, auto }` | rules (highest priority first) |
+| GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat?, dims? \| splits?: [{ account, percent? \| amount?, vat?, dims? }] \| supplier, supplier_id?, category, treatment, auto }` (`422 dims: invalid \| archived`, `splits.N.dims`) | rules (highest priority first) |
 | POST | `/rules/test` | a rule | `{ matched, lines }` of the last 90 days |
 | POST | `/rules/apply` | – | automation counts |
 

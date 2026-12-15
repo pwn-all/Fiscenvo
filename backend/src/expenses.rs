@@ -976,14 +976,13 @@ impl ExpenseData {
 
     /// The purchase as posted, which "corrections by adjusting entries only" keeps (docs/LEDGER.md "Corrections by
     /// adjusting entries"): everything but what never reaches the books or the VAT return (notes, project, custom
-    /// fields, the Corporate Tax tags), the payment (paid date, method and bank account: the settlement, which bank
-    /// matching and payment batches record as well, but whether the cash limit takes its input tax stays) and the link
-    /// to a supplier profile.
+    /// fields, the Corporate Tax tags; tracking dimensions post with its costs, so they stay), the payment (paid date,
+    /// method and bank account: the settlement, which bank matching and payment batches record as well, but whether the
+    /// cash limit takes its input tax stays) and the link to a supplier profile.
     pub fn posted(&self) -> Value {
         let mut d = ExpenseData { custom_fields: Default::default(), ..self.clone() };
         (d.notes, d.project_id, d.deductibility, d.private_percent, d.connected_person) =
             (None, None, None, Decimal::ZERO, false);
-        d.dims.clear(); // a tag, like the project (B115)
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
         (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
         // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
@@ -997,7 +996,6 @@ impl ExpenseData {
         }
         for l in &mut d.lines {
             (l.project_id, l.deductibility, l.employee_benefit) = (None, None, None);
-            l.dims.clear();
             for x in [&mut l.net_amount, &mut l.vat_amount, &mut l.recoverable_percent] {
                 *x = x.normalize();
             }
@@ -2028,7 +2026,14 @@ pub async fn update(
         data.paid_at = e.data.paid_at.clone();
     }
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
-    crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
+    // A posted purchase under "adjusting entries only" keeps its dimensions as posted (B115): not filled again from
+    // today's defaults, compared as sent below.
+    let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
+    let sent: Vec<crate::dimensions::Dims> =
+        std::iter::once(data.dims.clone()).chain(data.lines.iter().map(|l| l.dims.clone())).collect();
+    if !frozen {
+        crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
+    }
     let paid: Decimal = e.data.paid().iter().map(|p| p.amount).sum();
     // With payments or credit applied (an advance: what was applied of it) it keeps what they count on: a bill stays
     // a bill (they would vanish from the books), its currency (they are amounts in it) and its kind (the other
@@ -2084,9 +2089,14 @@ pub async fn update(
     }
     data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier && same_supply(&e.data, &data));
     // A posted purchase is then corrected by reversing it (FTA checklist 2.23); the rest of it stays editable.
-    let frozen = e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?;
-    if frozen && data.posted() != e.data.posted() {
-        return Err(filings::adjusting_entries_only("purchase"));
+    if frozen {
+        data.dims.clone_from(&sent[0]);
+        for (l, dims) in data.lines.iter_mut().zip(&sent[1..]) {
+            l.dims.clone_from(dims);
+        }
+        if data.posted() != e.data.posted() {
+            return Err(filings::adjusting_entries_only("purchase"));
+        }
     }
     // Neither the old nor the new version may post into a filed period.
     ensure_open(&st, &ctx, &e.data, e.imported).await?;
@@ -3888,6 +3898,7 @@ mod tests {
             ExpenseData { category: "rent".into(), ..base.clone() },
             ExpenseData { description: "Water".into(), ..base.clone() },
             ExpenseData { supplier_trn: Some("100111222333003".into()), ..base.clone() },
+            ExpenseData { dims: [(Uuid::now_v7(), d("100"))].into(), ..base.clone() },
         ] {
             assert_ne!(base.posted(), changed.posted());
         }

@@ -123,6 +123,14 @@ pub async fn check_default(st: &AppState, ctx: &CompanyCtx, dims: &Dims, field: 
 
 /// Fills each active dimension a line names no value of from the first of `defaults` that names one (an item's, then
 /// a customer's or supplier's, then a stock location's), unless a value it names there is archived.
+/// `dims` without each dimension that names a value archived since (a branch closed): a new document dated today takes
+/// that dimension's defaults (`fill`), the others stay.
+pub fn without_archived(all: &[Dimension], dims: &mut Dims) {
+    let stale: Vec<&Dimension> =
+        all.iter().filter(|d| d.archived || d.values.iter().any(|v| v.archived && dims.contains_key(&v.id))).collect();
+    dims.retain(|v, _| !stale.iter().any(|d| d.holds(v)));
+}
+
 pub fn fill(all: &[Dimension], dims: &mut Dims, defaults: &[&Dims]) {
     for d in all.iter().filter(|d| !d.archived) {
         if dims.keys().any(|v| d.holds(v)) {
@@ -430,6 +438,28 @@ mod tests {
         assert_eq!(split(d("10"), &Dims::new(), &of), vec![(None, d("10"))]);
         // A value of another dimension is no share of this one.
         assert_eq!(split(d("10"), &Dims::from([(Uuid::from_u128(99), d("100"))]), &of), vec![(None, d("10"))]);
+    }
+
+    /// A re-issued invoice in a branch closed since: the branch gives way (60/40 with the closed one goes whole), another
+    /// dimension stays.
+    #[test]
+    fn archived_values_give_way_on_a_new_document() {
+        let mut all = vec![
+            branch(),
+            Dimension {
+                id: Uuid::from_u128(2),
+                values: vec![DimValue { id: Uuid::from_u128(20), ..Default::default() }],
+                ..Default::default()
+            },
+        ];
+        all[0].values[2].archived = true;
+        let (a, old, centre) = (Uuid::from_u128(10), Uuid::from_u128(12), Uuid::from_u128(20));
+        let mut dims = Dims::from([(a, d("60")), (old, d("40")), (centre, d("100"))]);
+        without_archived(&all, &mut dims);
+        assert_eq!(dims, Dims::from([(centre, d("100"))]));
+        let mut kept = Dims::from([(a, d("100"))]);
+        without_archived(&all, &mut kept);
+        assert_eq!(kept, Dims::from([(a, d("100"))]));
     }
 
     #[test]

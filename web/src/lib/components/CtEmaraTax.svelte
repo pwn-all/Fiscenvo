@@ -104,6 +104,26 @@
 	.nowrap {
 		white-space: nowrap;
 	}
+	.card-title {
+		flex-wrap: wrap;
+	}
+	/* Both amount columns fit a phone's width: narrower cells, the item's label wraps. */
+	@media (max-width: 639px) {
+		.table {
+			font-size: 0.85rem;
+		}
+		.table th,
+		.table td {
+			padding-inline: 6px;
+		}
+		/* Amounts as narrow as they are (their headings wrap): the label takes the rest. */
+		.table .num {
+			width: 1%;
+		}
+		.table th.num {
+			white-space: normal;
+		}
+	}
 	.kv {
 		display: grid;
 		grid-template-columns: 1fr auto;

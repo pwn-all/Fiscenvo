@@ -557,8 +557,10 @@ While it is on:
 - **A posted purchase** (an expense, supplier credit note or debit note in the books: approved, or approvals
   off) keeps everything that reaches the books, the VAT return or the FAF: date, supplier (name, TRN,
   country), document number and the document it adjusts, description, category (its account), currency and
-  rate, amounts, VAT treatment, recoverable share, attribution, customs fields, service period and
-  capitalisation. An edit of any of these, and deleting it, answers `409 adjusting_entries_only`.
+  rate, amounts, VAT treatment, recoverable share, attribution, customs fields, service period,
+  capitalisation and its tracking dimensions (they post with its costs, [DIMENSIONS.md](DIMENSIONS.md); sent as
+  posted, they are not filled again from today's defaults). An edit of any of these, and deleting it, answers
+  `409 adjusting_entries_only`.
 - **Still editable** (they post nothing): notes, project, custom fields (none of them posts), the Corporate
   Tax tags (`deductibility`, `private_percent`, `connected_person`: see
   [below](#corporate-tax-tags-on-expenses)), the attached file (a new version only: the file it had is kept, and
@@ -571,7 +573,7 @@ While it is on:
   Invoice payments and applied credit are recorded and removed as before.
 - **Drafts** stay editable and deletable: purchases waiting for approval or rejected are not in the books.
 - **A fixed asset** keeps its acquisition (date, cost, account paid from) and depreciation (residual value,
-  useful life) and its name; a disposal is recorded once and then kept; notes stay editable. Under the VAT
+  useful life, tracking dimensions) and its name; a disposal is recorded once and then kept; notes stay editable. Under the VAT
   capital assets scheme its changes of use and the first disposal's treatment stay open too: they record what
   happens next, not a correction (the period locks still apply). A capitalised purchase's asset is corrected
   through the purchase.
@@ -733,8 +735,9 @@ change in cash to the fils (`ledger::statements::flows`):
   effect of exchange rates, IAS 7.28); the change of each working-capital account (current assets, liabilities but
   borrowings and lease liabilities; provisions included); income tax paid (Corporate Tax 8xxx and 2600 Corporate Tax
   payable). Interest paid and received stay in operating (IAS 7.33; IFRS for SMEs 7.14) but under full IFRS from 2027;
-- **investing**: money for non-current assets, the bill of a capitalised purchase paid, and the receipts of an invoice
-  selling only fixed assets;
+- **investing**: money for non-current assets, the bill of a capitalised purchase paid (however it is paid: a payment
+  recorded on it, a matched bank line or a payment batch all post its payment under the bill; test
+  `bank_payment_of_a_capitalised_bill_is_investing`), and the receipts of an invoice selling only fixed assets;
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease payments).
 - **full IFRS from 2027** (the profit and loss in IFRS 18; IAS 7.34A-34D as IFRS 18 amends them): interest and dividends
@@ -742,8 +745,9 @@ change in cash to the fils (`ledger::statements::flows`):
   operating activities start from **operating profit** (IAS 7.18(b) as IFRS 18 amends it), so interest and dividends
   are already outside them. They are received when an entry brings in money with them: accrued against a receivable,
   or a dividend taken in shares, nothing is received and the receivable or the shares are a non-cash investing item
-  (IAS 7.43); collecting such a receivable later stays in operating (there is no interest receivable account to trace
-  it).
+  (IAS 7.43); cash that later clears such a receivable (a current asset) by a journal or a bank line is the interest
+  received, up to what was accrued on it and not collected yet, in investing; a customer's payment of a document on
+  the same account stays operating (test `accrued_interest_is_not_received_cash`).
 
 The opening and closing cash are the trial balance's cash accounts at the day before the period and at its end; the
 business scenarios check both bases after every phase (`tests/scenarios/support.rs`, `check_statements`).

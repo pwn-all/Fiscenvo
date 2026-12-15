@@ -523,3 +523,97 @@ async fn required_values_bind_members_not_the_app() {
         .await;
     assert_eq!(r["transaction"]["status"], "matched", "{r}");
 }
+
+/// What B115 left unassigned: a delivery note's cost of sales takes the item's values, frozen as the goods leave; a bank
+/// rule and an expense claim's receipt name values (an unknown one is refused); an invoice re-issued after its branch
+/// closed takes the defaults instead of being refused.
+#[tokio::test]
+async fn deliveries_rules_claims_and_reissues_carry_dimensions() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("dimsb-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo).await;
+    let branch = json!({ "name": "Branch", "values": [{ "name": "Dubai" }, { "name": "Old shop" }] });
+    let branch = ceo.ok("POST", &format!("{base}/dimensions"), Some(branch)).await;
+    let value = |i: usize| branch["values"][i]["id"].as_str().unwrap().to_string();
+    let (dxb, old) = (value(0), value(1));
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let paper = ceo
+        .ok(
+            "POST",
+            &format!("{base}/items"),
+            Some(json!({ "name": "Paper A4", "sku": "PA4", "item_type": "G", "unit_code": "H87", "price": "25",
+                         "hs_code": "480256", "cost": "10", "track_stock": true, "tax_category": "S",
+                         "dims": { dxb.clone(): "100" } })),
+        )
+        .await;
+    let paper = paper["id"].as_str().unwrap().to_string();
+    let opening = json!({ "kind": "opening", "date": "2026-12-01", "quantity": "100", "unit_cost": "10" });
+    ceo.ok("POST", &format!("{base}/items/{paper}/movements"), Some(opening)).await;
+    let customer = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                         "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+                         "dims": { dxb.clone(): "100" } })),
+        )
+        .await;
+
+    // A delivery note's cost of sales (2 reams at 10) in the item's branch.
+    let note = json!({ "customer_id": customer["id"], "date": "2026-12-05", "lines": [{ "item_id": paper, "quantity": "2" }] });
+    let note = ceo.ok("POST", &format!("{base}/delivery-notes"), Some(note)).await;
+    let nid = note["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/delivery-notes/{nid}/deliver"), Some(json!({}))).await;
+    let postings = ceo.ok("GET", &format!("{base}/ledger/postings?from=2026-12-01&to=2026-12-31"), None).await;
+    let cogs: Vec<&Value> = postings
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["source_id"] == nid.as_str())
+        .flat_map(|p| p["lines"].as_array().unwrap())
+        .filter(|l| l["account"] == "5000")
+        .collect();
+    assert_eq!(cogs.len(), 1, "{postings}");
+    assert_eq!((dec(&cogs[0]["debit"]), &cogs[0]["dims"]), (Decimal::from(20), &json!({ dxb.clone(): "100" })));
+
+    // A bank rule names active values of the company's.
+    let rule = |dims: &str| json!({ "contains": "fee", "account": "7100", "dims": { dims: "100" } });
+    let (status, err) = ceo.call("POST", &format!("{base}/bank/rules"), Some(rule(&unknown))).await;
+    assert_eq!((status, err["fields"]["dims"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+    let saved = ceo.ok("POST", &format!("{base}/bank/rules"), Some(rule(&dxb))).await;
+    assert_eq!(saved["dims"], json!({ dxb.clone(): "100" }), "{saved}");
+
+    // So does a receipt of an expense claim.
+    let claim = ceo.ok("POST", &format!("{base}/claims"), Some(json!({ "title": "Taxi" }))).await;
+    let receipts = format!("{base}/claims/{}/receipts", claim["id"].as_str().unwrap());
+    let taxi = |dims: &str| {
+        json!({ "date": "2026-12-03", "supplier_name": "Taxi", "amount": "52.50", "vat_amount": "0", "vat_document": "none",
+                "category": "travel", "dims": { dims: "100" } })
+    };
+    let (status, err) = ceo.call("POST", &receipts, Some(taxi(&unknown))).await;
+    assert_eq!((status, err["fields"]["dims"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+    let claim = ceo.ok("POST", &receipts, Some(taxi(&dxb))).await;
+    assert_eq!(claim["receipts"][0]["dims"], json!({ dxb.clone(): "100" }), "{claim}");
+
+    // An invoice of the Old shop, closed since: credited and re-issued, the copy takes the customer's branch.
+    let service = line("Consulting", "1000", json!({ "dims": { old.clone(): "100" } }));
+    let inv = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-06", "currency": "AED",
+                      "payment_means": "30", "transaction_flags": "00000000", "lines": [service] });
+    let inv = ceo.ok("POST", &format!("{base}/invoices"), Some(inv)).await;
+    let iid = inv["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{iid}/issue"), None).await;
+    let mut values = branch["values"].clone();
+    values[1]["archived"] = json!(true);
+    let path = format!("{base}/dimensions/{}", branch["id"].as_str().unwrap());
+    ceo.ok("PUT", &path, Some(json!({ "name": "Branch", "values": values }))).await;
+    let out = ceo.ok("POST", &format!("{base}/invoices/{iid}/reissue"), Some(json!({}))).await;
+    assert_eq!(out["draft"]["lines"][0]["dims"], json!({ dxb.clone(): "100" }), "{out}");
+}

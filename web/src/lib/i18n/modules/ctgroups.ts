@@ -246,7 +246,8 @@ export const en = {
 	'chk.ct_qfzp_conditions_unanswered': 'Answer the Qualifying Free Zone Person conditions for this Tax Period',
 	'chk.ct_exempt_person': 'Exempt Person: no Corporate Tax for this Tax Period',
 	'chk.ct_exemption_pending': 'Exemption applied for: the tax is computed until the FTA’s approval date is entered in the Corporate Tax profile',
-	'chk.ct_exemption_mid_period': 'The exemption starts inside this Tax Period: split the period with your adviser'
+	'chk.ct_exemption_mid_period': 'The exemption starts inside this Tax Period: split the period with your adviser',
+	'ctp.listed': 'Shares listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3))',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -495,5 +496,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'chk.ct_qfzp_conditions_unanswered': 'أجب عن شروط الشخص المؤهل في المنطقة الحرة لهذه الفترة الضريبية',
 	'chk.ct_exempt_person': 'شخص معفى: لا ضريبة شركات عن هذه الفترة الضريبية',
 	'chk.ct_exemption_pending': 'طُلب الإعفاء: تُحتسب الضريبة إلى أن يُدخَل تاريخ موافقة الهيئة في ملف ضريبة الشركات',
-	'chk.ct_exemption_mid_period': 'يبدأ الإعفاء داخل هذه الفترة الضريبية: قسّم الفترة مع مستشارك'
+	'chk.ct_exemption_mid_period': 'يبدأ الإعفاء داخل هذه الفترة الضريبية: قسّم الفترة مع مستشارك',
+	'ctp.listed': 'Shares listed on a Recognised Stock Exchange: losses and R&D credits carry forward whatever the change of ownership (Art. 39(3))',
 };

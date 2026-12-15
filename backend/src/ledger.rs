@@ -2290,7 +2290,7 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
     let treated = recorded && before.capital_scheme.as_ref().is_some_and(|c| c.disposal.is_some());
     // So does a first transfer with a business (Art. 58(13)).
     let passed = before.capital_scheme.as_ref().is_some_and(|c| c.transferred.is_some());
-    // Tag, location and custodian post nothing; the next production month, impairment or partial retirement is a
+    // Tag, location and custodian post nothing (its dimensions do: they stay); the next production month, impairment or partial retirement is a
     // new entry, recorded like a first disposal, while those already there stay as they are.
     let entered = |list: &[assets::Change], n: usize| {
         list.iter().take(n).map(|c| assets::Change { date: c.date.clone(), amount: c.amount.normalize() }).collect()
@@ -2318,7 +2318,6 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
             transferred: c.transferred.filter(|_| passed),
             ..c
         }),
-        dims: Dims::new(), // a tag (B115)
         ..a.clone()
     };
     json!(keep(before)) != json!(keep(after))

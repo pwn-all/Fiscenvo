@@ -104,6 +104,9 @@
 						<div class="sub"><Field id="ctp-mne-rev" label={t('ctx.mne_revenue')} hint={t('ctx.mne_revenue_hint')} bind:value={p.mne_group_revenue as string} optional inputmode="decimal" dir="ltr" error={errs.mne_group_revenue} /></div>
 					{/if}
 					<label class="check"><input type="checkbox" bind:checked={p.exempt} /><span>{t('ctp.exempt')}</span></label>
+					{#if p.entity !== 'natural_person'}
+						<label class="check"><input type="checkbox" bind:checked={p.listed} /><span>{t('ctp.listed')}</span></label>
+					{/if}
 				</div>
 				{#if p.exempt}
 					<div class="sub stack">

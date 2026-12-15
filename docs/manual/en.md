@@ -1586,6 +1586,11 @@ lines). Values are never deleted: archive one you no longer use, and earlier rec
   to 100%). Lines you leave empty take the defaults of the item, then the customer or supplier, then the stock
   location (so the till's sales take their shop's branch). Employees, fixed assets and leases have defaults too: a pay
   run keeps each employee's values of the day it is made.
+- **Also carrying values.** A bank rule can name the values of the line it posts (each split its own); an expense
+  claim's receipt has its own values, which the purchase booked on approval keeps; goods leaving on a delivery note
+  post their cost of sales in the order line's values, else the item's, customer's and location's. An e-invoice
+  re-issued after its branch was archived takes the defaults instead. With **corrections by adjusting entries only**
+  on, a posted purchase's or fixed asset's values can no longer be changed: reverse and re-enter it.
 - **Reports.** In **Accounting → Reports** choose a **Dimension**, then a value, **Unassigned**, or **A column per
   value**: the profit and loss, trial balance or balance sheet with a column per value, the unassigned part and the
   total. The columns always add up to the whole company; balances and VAT are never changed by a dimension.
@@ -1980,7 +1985,10 @@ It also works out the tax losses again: a correction that turns income into a lo
 used, shows the corrected losses and carries them into the next open return, even when the tax does not change. If
 a later return was already filed with the old losses, the next open return names it in a warning: it may need its
 own disclosure.
-A second disclosure starts from the last submitted figures.
+A second disclosure starts from the last submitted figures. When the corrected tax uses more R&D credit than a later
+filed return left, the disclosure lists that return: it needs a disclosure of its own. The same credits count when an
+error of an earlier year is corrected in a later return: the tax difference is what the earlier year would really have
+paid, plus what later filed returns lose of the credit they used.
 
 Tax → **Disclosures** lists them all.
 
@@ -2061,7 +2069,10 @@ What the computation includes:
   ownership continuity test fails. When you keep the **Registers** (below), the return reads the test from
   them: the same persons, looked through any companies that hold shares, must have held at least 50% from
   the start of the year the oldest loss was made to the end of this year. If more than 50% changed hands but
-  the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins;
+  the same or a similar business carried on (Art. 39(1)(b)), tick the continuity box: your answer wins. A company
+  whose shares are listed on a recognised stock exchange ticks **Shares listed on a Recognised Stock Exchange** in the
+  Corporate Tax profile: its losses and R&D credits carry forward whoever owns it, and the question is not asked
+  (Art. 39(3));
 - 0% on the first AED 375,000 and 9% above;
 - for a Qualifying Free Zone Person: income classified as qualifying, non-qualifying, excluded or Qualifying IP
   income, the de minimis test (5% of revenue or AED 5 million, whichever is lower; within it all but the excluded
@@ -2095,7 +2106,10 @@ What the computation includes:
   35% of the next million (6 staff) and 50% up to AED 5 million (14 staff). It comes off the tax after the foreign tax
   credit; what is left is carried to later years and used first. There is none with Small Business Relief, and within
   five years of a claim, applying Small Business Relief, becoming a Qualifying Free Zone Person or stopping being
-  taxable means repaying the credits used: the return shows the amount;
+  taxable means repaying the credits used: the return shows the amount (credits not used yet are only lost). The claim
+  goes with the return: a return prepared after its due date earns no credit unless the FTA accepted the late claim
+  (tick **The FTA accepted this claim after the due date**), and such a return cannot be marked filed late with the
+  claim otherwise;
 - **participations** (**Settings → Tax & filing → Participations**): each holding with its share, date and the
   conditions of Art. 23; in the return, enter the dividends and gains from them: each line shows whether it is
   exempt or which condition failed. Enter what earning exempt income cost as **Costs of earning exempt income**;
@@ -2108,7 +2122,8 @@ What the computation includes:
   and the **local file** when the master and local files are required (revenue of AED 200 million, or a group of
   AED 3.15 billion); CSV, Excel or PDF;
 - **Tax → Tax group** (when you have several companies): a parent and its subsidiaries of 95% or more
-  computed as one return, with trade between members removed. Defining a group needs the owner role in
+  computed as one return, with trade between members removed and the transfer pricing values recorded in each
+  member's return on its dealings outside the group added. Defining a group needs the owner role in
   every member. **Mark as filed** keeps a filed group return as it was, and later years start from what it carried
   forward. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,

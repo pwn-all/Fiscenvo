@@ -127,7 +127,7 @@ export type ImportResult = {
 };
 export type BankImport = { id: string; account_id: string; filename?: string | null; format: string; lines: number; created_at: string; reconciled: number };
 export type RuleCondition = { field: 'text' | 'description' | 'reference' | 'counterparty' | 'amount'; op: string; value: string; to?: string | null };
-export type RuleSplit = { account: string; percent?: string | null; amount?: string | null; vat?: string | null };
+export type RuleSplit = { account: string; percent?: string | null; amount?: string | null; vat?: string | null; dims?: import('./dimensions.ts').Dims };
 export type BankRule = {
 	id: string;
 	contains: string;
@@ -138,6 +138,8 @@ export type BankRule = {
 	priority: number;
 	account?: string | null;
 	vat?: string | null;
+	/** Tracking dimensions of the line it posts (B115). */
+	dims?: import('./dimensions.ts').Dims;
 	splits?: RuleSplit[];
 	supplier?: string | null;
 	category?: string | null;

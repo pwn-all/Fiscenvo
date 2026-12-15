@@ -197,6 +197,9 @@ pub struct DeliveryLine {
     /// A kit's components per unit, frozen when the goods leave (they leave stock, not the kit).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<Component>,
+    /// Tracking dimensions of its cost of sales (B115), frozen when the goods leave (`deliver_in`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// Signed proof of delivery: who received the goods and when, with an optional photo or drawn signature
@@ -544,7 +547,7 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     let mut out = Vec::new();
     for n in load_notes(st, ctx).await?.into_iter().filter(|n| n.status == "delivered") {
         let (Some(date), Some(location)) = (n.date(), n.doc.location_id) else { continue };
-        let event = |quantity: Decimal, lots: Vec<LotLine>| Event {
+        let event = |quantity: Decimal, lots: Vec<LotLine>, dims: &crate::dimensions::Dims| Event {
             date,
             kind: EventKind::Delivery,
             quantity,
@@ -554,15 +557,15 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
             reference: n.number.clone(),
             expense_linked: false,
             receipt: None,
-            dims: Default::default(),
+            dims: dims.clone(),
             lots,
         };
         for l in &n.doc.lines {
             let Some(item) = l.item_id else { continue };
             for c in &l.components {
-                out.push((c.item_id, event(-l.quantity * c.quantity, Vec::new())));
+                out.push((c.item_id, event(-l.quantity * c.quantity, Vec::new(), &l.dims)));
             }
-            out.push((item, event(-l.quantity, l.lots.clone())));
+            out.push((item, event(-l.quantity, l.lots.clone(), &l.dims)));
         }
     }
     Ok(out)
@@ -1932,6 +1935,7 @@ async fn checked_note(
                     unit_code: ol.unit_code.clone(),
                     lots,
                     components: Vec::new(),
+                    dims: Default::default(),
                 });
             }
             None => {
@@ -1972,6 +1976,7 @@ async fn checked_note(
                     unit_code: unit,
                     lots,
                     components: Vec::new(),
+                    dims: Default::default(),
                 });
             }
         }
@@ -2163,9 +2168,11 @@ async fn deliver_in(
     n.doc.date = day.to_string();
     n.doc.location_id = Some(inventory::location_for(st, ctx, n.doc.location_id).await?);
     no_excise(st, ctx, n.doc.lines.iter().map(|l| l.item_id)).await?;
+    let mut order = Vec::new();
     if let Some(oid) = n.order_id {
         let b = Book::load(st, ctx).await?;
         let o = b.order(oid).ok_or_else(AppError::not_found)?;
+        order.clone_from(&o.doc.input.lines);
         if o.status != "confirmed" {
             return Err(AppError::conflict("status", "Only confirmed orders are delivered"));
         }
@@ -2205,6 +2212,21 @@ async fn deliver_in(
     crate::lots::resolve(st, ctx, tx, location, day, wants, false).await?;
     if n.doc.customer.is_none() {
         n.doc.customer = customers::load(&st.db, ctx, n.doc.customer_id.unwrap_or_default()).await.ok();
+    }
+    // Its cost of sales goes where the order line's revenue goes, else to the item's, the customer's and the
+    // location's dimensions, as an invoice line's would (`invoices::line_accounts`); frozen with the goods (B115).
+    let all = crate::dimensions::load(st, ctx).await?;
+    if !all.is_empty() {
+        let places = inventory::load_locations(st, ctx).await?;
+        let none = crate::dimensions::Dims::new();
+        let place = places.iter().find(|x| Some(x.id) == n.doc.location_id).map_or(&none, |x| &x.data.dims);
+        let customer = n.doc.customer.as_ref().map_or(&none, |c| &c.data.dims);
+        for l in &mut n.doc.lines {
+            let ordered = l.line.and_then(|k| order.get(k as usize)).map_or(&none, |x| &x.dims);
+            let item = l.item_id.and_then(|id| catalogue.iter().find(|x| x.id == id)).map_or(&none, |x| &x.data.dims);
+            l.dims.clear();
+            crate::dimensions::fill(&all, &mut l.dims, &[ordered, item, customer, place]);
+        }
     }
     n.doc.delivered_at = Some(now());
     n.doc.delivered_by = Some(ctx.auth.name.clone());

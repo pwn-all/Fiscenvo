@@ -1104,6 +1104,38 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
         "1050000.00"
     );
     assert_eq!(used(&ceo.ok("GET", &report, None).await), "1050000.00");
+
+    // Two requests marking the same return filed at once: one wins, the other is told; the group keeps one filing.
+    let mut tab = ceo.clone();
+    let body = json!({ "start": "2025-01-01", "filed_on": "2026-06-30" });
+    let (x, y) = tokio::join!(ceo.call("POST", &filed, Some(body.clone())), tab.call("POST", &filed, Some(body)));
+    let mut outcomes = [x.0.as_u16(), y.0.as_u16()];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 409], "{} / {}", x.1, y.1);
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let mine = groups.as_array().unwrap().iter().find(|x| x["id"] == g["id"]).unwrap().clone();
+    assert_eq!(mine["tax_group"]["filed"].as_array().unwrap().len(), 1, "{mine}");
+
+    // A member's transfer pricing values count on its dealings outside the group (Art. 34): Oasis's 2,000,000 worth
+    // 2,100,000 adds 100,000; a sale to L, removed with the group's eliminations (Art. 42(1)), adds nothing whatever
+    // its value.
+    let income = |r: &Value| r["result"]["income_before_losses"].as_str().unwrap().parse::<f64>().unwrap();
+    let lc = customer(&mut ceo, &pco, "Falcon Ventures LLC", "100234234200003").await;
+    sell(&mut ceo, &pco, &lc, "2026-07-01", &[("S", "100000")]).await;
+    let plain = income(&ceo.ok("GET", &report, None).await);
+    let parties = json!({ "parties": [
+        { "name": "Oasis LLC", "customer_id": pc, "country": "AE", "related_party": true, "basis": "control" },
+        { "name": "Falcon Ventures LLC", "customer_id": lc, "country": "AE", "related_party": true, "basis": "ownership" },
+    ]});
+    let p = ceo.ok("PUT", &format!("/api/companies/{pco}/ct-profile/related-parties"), Some(parties)).await;
+    let party = |i: usize| p["related_parties"][i]["id"].as_str().unwrap().to_string();
+    let values = json!({ "tp_values": {
+        format!("{}:services", party(0)): { "method": "cup", "market_income": "2100000" },
+        format!("{}:services", party(1)): { "method": "cup", "market_income": "500000" },
+    } });
+    ceo.ok("POST", &format!("{pct}/reopen"), None).await;
+    ceo.ok("PUT", &format!("{pct}/classification"), Some(values)).await;
+    assert_eq!(income(&ceo.ok("GET", &report, None).await) - plain, 100000.0);
 }
 
 /// Registers `a` (representative) and `c` as a VAT group from `joined`; returns the group's path.

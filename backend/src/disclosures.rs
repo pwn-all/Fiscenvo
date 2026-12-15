@@ -386,6 +386,12 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         _ => corrected(&d.kind, &before, &d.data.rows, end),
     };
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
+    let rd_overused = match d.kind.as_str() {
+        "ct" => rd_overused(st, ctx, d.period_start, &after, Some(d.id)).await?,
+        _ => Vec::new(),
+    };
+    let rd_overused: Vec<Value> =
+        rd_overused.iter().map(|(p, a)| json!({ "period_start": p.to_string(), "amount": a })).collect();
     let h = filings::holidays(&st.db, ctx.id).await?;
     let on = d.submitted_on.unwrap_or_else(filings::today);
     let (months, penalty) = penalty(difference, due, on, d.data.audit_notified);
@@ -405,7 +411,43 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
         "before": before, "after": after, "difference": difference, "route": route(&d.kind, difference, &d.data.rows),
         "penalty": { "months": months, "rate_months": "0.01", "audit": d.data.audit_notified, "amount": penalty },
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
+        "rd_overused": rd_overused,
     }))
+}
+
+/// Later filed Corporate Tax returns that used R&D credit that the return starting `start`, corrected to `after`, no
+/// longer leaves them (CD 215/2025 Art. 6): each period and the credit it used beyond what is left; each needs its own
+/// disclosure. Their figures are the latest submitted disclosure's (but `except`), else filed.
+pub(crate) async fn rd_overused(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+    after: &Value,
+    except: Option<Uuid>,
+) -> AppResult<Vec<(Date, Decimal)>> {
+    use crate::corporate_tax as ct;
+    let Ok(r) = ct::Result::deserialize(&after["ct_result"]) else { return Ok(Vec::new()) };
+    let later = filings::filed_after(st, ctx, "ct", start).await?;
+    if later.is_empty() {
+        return Ok(Vec::new());
+    }
+    // In submission order: the last one of a period wins.
+    let corrected: BTreeMap<Date, Value> = load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|x| x.kind == "ct" && x.status == "submitted" && Some(x.id) != except)
+        .filter_map(|x| Some((x.period_start, x.data.figures?)))
+        .collect();
+    let (mut carry, mut out) = (r.rd_after, Vec::new());
+    for (approved, p) in later {
+        let Ok(r) = ct::Result::deserialize(&corrected.get(&p.start).unwrap_or(&approved)["ct_result"]) else { break };
+        let short = ct::rd_shortfall(&r, &carry);
+        if short > Decimal::ZERO {
+            out.push((p.start, short));
+        }
+        carry = ct::rd_through(&r, &carry, p.end);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
