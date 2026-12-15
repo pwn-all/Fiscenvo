@@ -1117,6 +1117,8 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
 - **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,
   this period), submission stops with `409 already_corrected`. Remove the conflicting draft correction first.
+  Successive disclosures of one return are submitted in order: each starts from the one submitted before it, so none
+  may be dated before it (on the same day, the one recorded first goes first): `409 disclosure_order`.
 - **Afterwards.** A later return cannot correct the same box of the same period again, and the FTA Audit File lists a
   VAT disclosure's rows (`OA`, `IA`) on its submission day, the Excise FAF an excise one's (imports with the purchases,
   releases and deductions with the supplies, as corrections of earlier months).
@@ -1132,7 +1134,10 @@ The corrected tax limits the foreign tax credit per source, then the R&D credits
 carries forward and cannot be refunded (Ministerial Decision 24/2026 Art. 2(2)). If R&D credits covered all
 AED 11,250 of tax on AED 500,000 and the disclosure reduces income by AED 125,000, the payable stays at zero.
 You can submit this change and the next open period receives the restored AED 11,250. Approved and filed returns
-keep their original figures.
+keep their original figures: a later one filed in between keeps the credit it used, and the restored credit passes
+through it to the next open period (one it used that is no longer there is that return's own correction). The
+corrected figures carry no EmaraTax tax summary (lines 1-26): the disclosure changes Taxable Income as one figure, and
+the summary of the filed return is in *previously declared*.
 
 ## Registration thresholds
 
