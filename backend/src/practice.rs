@@ -289,13 +289,15 @@ async fn template_copy(State(st): State<AppState>, auth: Auth, Input(req): Input
 
 async fn copy_accounts(st: &AppState, from: &CompanyCtx, to: &CompanyCtx) -> AppResult<()> {
     let src = crate::ledger::settings(st, from).await?;
+    let mut tx = to.begin(&st.db).await?;
+    // Read and rewritten under the chart's lock: an account or dimension saved meanwhile is kept.
+    crate::ledger::lock_chart(&mut tx, to).await?;
     let mut dst = crate::ledger::settings(st, to).await?;
     for a in src.accounts {
         if !dst.accounts.iter().any(|b| b.code == a.code) {
             dst.accounts.push(a);
         }
     }
-    let mut tx = to.begin(&st.db).await?;
     crate::ledger::save_settings(&mut tx, to, &dst).await?;
     tx.commit().await?;
     Ok(())
