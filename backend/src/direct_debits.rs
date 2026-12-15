@@ -718,6 +718,8 @@ struct Instalment {
     reference: Option<String>,
     reason: Option<String>,
     sent_at: Option<String>,
+    /// The day it was sent (`due_day`): the mandate's next debit counts from it.
+    sent_on: Option<String>,
     processed_on: Option<String>,
     /// Its payment on the invoice, once paid.
     payment_id: Option<Uuid>,
@@ -740,6 +742,31 @@ impl Instalment {
         (self.status == "scheduled" && v::parse_date(&self.date).is_some_and(|d| d <= today))
             || self.status == "not_sent"
     }
+
+    /// The day it went to the bank, when the bank has or had it.
+    fn went_on(&self) -> Option<time::Date> {
+        if !matches!(self.status.as_str(), "unknown" | "pending" | "paid" | "bounced" | "rejected") {
+            return None;
+        }
+        // Sent before `sent_on` was kept: the Gulf day of its time.
+        self.sent_on.as_deref().and_then(v::parse_date).or_else(|| {
+            let at = OffsetDateTime::parse(self.sent_at.as_deref()?, &Rfc3339).ok()?;
+            Some(at.to_offset(time::macros::offset!(+4)).date())
+        })
+    }
+}
+
+/// The instalment a send collects now: the earliest due one, once a full cycle of the mandate's `frequency` has passed
+/// since the last one went to the bank. A payer's bank refuses a second debit within a cycle, also when earlier sends
+/// were missed and several are due at once.
+// shortcut: counts this collection's debits only, not other collections under the same mandate; upgrade when banks
+// refuse those too.
+fn next_due(list: &[Instalment], frequency: &str, today: time::Date) -> Option<usize> {
+    let last = list.iter().filter_map(Instalment::went_on).max();
+    if last.is_some_and(|l| today < next_debit(l, frequency)) {
+        return None;
+    }
+    list.iter().position(|i| i.due(today))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -827,18 +854,24 @@ fn due_day(st: &AppState) -> time::Date {
 
 async fn collection_json(st: &AppState, ctx: &CompanyCtx, c: &Collection) -> AppResult<Value> {
     let today = due_day(st);
+    let next = if c.data.instalments.iter().any(|i| i.due(today)) {
+        next_due(&c.data.instalments, &load_mandate(st, ctx, c.mandate_id).await?.data.frequency, today)
+    } else {
+        None
+    };
     let list: Vec<Value> = c
         .data
         .instalments
         .iter()
-        .map(|i| {
+        .enumerate()
+        .map(|(n, i)| {
             json!({ "date": i.date, "amount": i.amount, "status": i.status, "reference": i.reference, "reason": i.reason,
                     "sent_at": i.sent_at, "processed_on": i.processed_on, "payment_id": i.payment_id,
-                    "not_recorded": i.not_recorded, "due": i.due(today) })
+                    "not_recorded": i.not_recorded, "due": next == Some(n) })
         })
         .collect();
     let total: Decimal = c.data.instalments.iter().map(|i| i.amount).sum();
-    let sendable = c.status == "approved" && c.data.instalments.iter().any(|i| i.due(today));
+    let sendable = c.status == "approved" && next.is_some();
     Ok(json!({
         "id": c.id, "invoice_id": c.invoice_id, "mandate_id": c.mandate_id, "status": c.status, "label": c.data.label,
         "currency": c.data.currency, "account_id": c.data.account_id, "total": total, "sandbox": c.data.sandbox,
@@ -1255,8 +1288,9 @@ struct SendIn {
     live: Option<bool>,
 }
 
-/// Sends what is due of an approved collection: instalments scheduled for today or earlier, and those the bank did
-/// not receive. Owners and admins only, after the confirmation of sandbox or live.
+/// Sends what is due of an approved collection: the earliest instalment scheduled for today or earlier, or one the bank
+/// did not receive, one per cycle of the mandate (`next_due`). Owners and admins only, after the confirmation of sandbox
+/// or live.
 async fn send(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1312,7 +1346,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
     let Some(mandate) = usable(&m, route, today) else {
         return Err(AppError::conflict("mandate_not_active", "The customer's mandate is not active at this bank"));
     };
-    let due: Vec<usize> = (0..c.data.instalments.len()).filter(|n| c.data.instalments[*n].due(today)).collect();
+    let due: Vec<usize> = next_due(&c.data.instalments, &m.data.frequency, today).into_iter().collect();
     if due.is_empty() {
         return Err(AppError::conflict("no_instalment_due", "No instalment of this collection is due"));
     }
@@ -1344,7 +1378,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         // `unknown`, never `scheduled`, and one not sent yet is never taken for one the bank did not receive.
         let was = c.data.instalments[n].clone();
         let i = &mut c.data.instalments[n];
-        (i.status, i.sent_at) = ("unknown".into(), Some(now()));
+        (i.status, i.sent_at, i.sent_on) = ("unknown".into(), Some(now()), Some(today.to_string()));
         if let Err(e) = save_collection(st, ctx, &mut c).await {
             if went == 0 {
                 return Err(e);
@@ -1850,6 +1884,30 @@ mod tests {
         for s in ["unknown", "pending", "paid", "bounced", "rejected", "cancelled"] {
             assert!(!instalment(s).due(today), "{s}");
         }
+    }
+
+    #[test]
+    fn one_debit_per_cycle_of_the_mandate() {
+        let today = date!(2026 - 12 - 15);
+        let sent = |status: &str, on: &str| Instalment { sent_on: Some(on.into()), ..instalment(status) };
+        let due = instalment("scheduled");
+        assert_eq!(next_due(&[due.clone(), due.clone()], "monthly", today), Some(0), "the earliest, alone");
+        assert_eq!(next_due(&[sent("pending", "2026-12-15"), due.clone()], "daily", today), None, "same day");
+        for (status, on, frequency, next) in [
+            ("pending", "2026-11-16", "monthly", None),
+            ("paid", "2026-11-15", "monthly", Some(1)),
+            ("bounced", "2026-12-08", "weekly", Some(1)),
+            ("rejected", "2026-12-09", "weekly", None),
+            ("not_sent", "2026-12-15", "monthly", Some(0)), // the bank never had it
+            ("cancelled", "2026-12-15", "monthly", Some(1)),
+        ] {
+            assert_eq!(next_due(&[sent(status, on), due.clone()], frequency, today), next, "{status} {on} {frequency}");
+        }
+        // Sent before the day was kept: its time, on the Gulf's clock (2026-11-15 in Dubai).
+        let old = Instalment { sent_at: Some("2026-11-14T21:00:00Z".into()), ..instalment("paid") };
+        assert_eq!(next_due(&[old.clone(), due.clone()], "monthly", today), Some(1));
+        let old = Instalment { sent_at: Some("2026-11-15T21:00:00Z".into()), ..old };
+        assert_eq!(next_due(&[old, due], "monthly", today), None);
     }
 
     #[test]

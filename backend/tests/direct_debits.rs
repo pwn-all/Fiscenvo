@@ -606,17 +606,18 @@ async fn direct_debits_through_the_bank() {
     let queue = adm.ok("GET", &format!("{base}/approvals"), None).await;
     assert!(!queue["requests"].as_array().unwrap().iter().any(|r| r["record_id"] == c5.as_str()), "out of the queue");
 
-    // --- Two instalments due at once (the first not sent on its day): each is marked sent only as it leaves ------------
+    // --- Two instalments due at once (the first not sent on its day): one debit per cycle of the monthly mandate, the
+    // first marked sent just before it leaves; the second waits a month after it, as the payer's bank requires ---------
     // A month apart, as the monthly mandate allows; sent a month later (a server whose instalments fall due then).
-    let month_later = |from: &Browser, budget: std::time::Duration| {
+    let days_later = |from: &Browser, days: i64, budget: std::time::Duration| {
         let mut cfg = test_config(url.clone());
         cfg.bank_bridge = Some(Bridge { url: bridge_url.clone(), token: TOKEN.into() });
-        (cfg.dd_days_ahead, cfg.bank_budget) = (31, budget);
+        (cfg.dd_days_ahead, cfg.bank_budget) = (days, budget);
         let mut b = from.clone();
         b.app = fiscenvo::app(AppState::new(db.clone(), cfg));
         b
     };
-    let mut later = month_later(&ceo, fiscenvo::bankfeeds::SYNC_BUDGET);
+    let mut later = days_later(&ceo, 31, fiscenvo::bankfeeds::SYNC_BUDGET);
     let inv7 = invoice(&mut ceo, &base, &customer, "200").await;
     let both = json!({ "invoice_id": inv7, "mandate_id": mid,
                        "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
@@ -644,6 +645,17 @@ async fn direct_debits_through_the_bank() {
         l.as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
+    assert_eq!(statuses(&c["instalments"]), ["pending", "scheduled"], "one debit now: {c}");
+    let dues =
+        |c: &Value| -> Vec<bool> { c["instalments"].as_array().unwrap().iter().map(|i| i["due"] == true).collect() };
+    assert_eq!((dues(&c), &c["can_send"]), (vec![false, false], &json!(false)), "{c}");
+    let (s, e) = later.call("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("no_instalment_due")), "not in the same month");
+    // A month after the first went (a server two months on): the second goes, alone.
+    let mut next_month = days_later(&ceo, 62, fiscenvo::bankfeeds::SYNC_BUDGET);
+    let c = next_month.ok("GET", &format!("{collections}?invoice_id={inv7}"), None).await[0].clone();
+    assert_eq!((dues(&c), &c["can_send"]), (vec![false, true], &json!(true)), "{c}");
+    let c = next_month.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
     assert_eq!(statuses(&c["instalments"]), ["pending", "pending"]);
 
     // --- Restored from a backup into another company, the bank connected again: the instalments are asked about under
@@ -699,18 +711,17 @@ async fn direct_debits_through_the_bank() {
     assert_eq!(doc["payments"].as_array().unwrap().len(), 2, "once");
 
     // Out of time (the connection's lease would end before an answer): no call starts after the run's budget, and what
-    // did not go stays due for the next send.
-    let mut late = month_later(&ceo, std::time::Duration::from_secs(2));
+    // did not go stays due for the next send (a budget already spent: a send now takes one debit at most).
+    let mut late = days_later(&ceo, 31, std::time::Duration::ZERO);
     let inv = invoice(&mut ceo, &base, &customer, "200").await;
     let both = json!({ "invoice_id": inv, "mandate_id": mid,
                        "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(31), "amount": "110" }] });
     let c = id(&ceo.ok("POST", &collections, Some(both)).await);
     let sent = || fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/direct_debits/collections").count();
     let before = sent();
-    meanwhile(&fake, "/v1/direct_debits/collections", tokio::time::sleep(std::time::Duration::from_secs(3)));
     let c = late.ok("POST", &format!("{collections}/{c}/send"), Some(json!({ "live": false }))).await;
-    assert_eq!(statuses(&c["instalments"]), ["pending", "scheduled"], "{c}");
-    assert_eq!((sent() - before, &c["instalments"][1]["due"], &c["can_send"]), (1, &json!(true), &json!(true)), "{c}");
+    assert_eq!(statuses(&c["instalments"]), ["scheduled", "scheduled"], "{c}");
+    assert_eq!((sent() - before, dues(&c), &c["can_send"]), (0, vec![true, false], &json!(true)), "{c}");
 
     // --- Its bank line matched by hand while the bank's "paid" is being recorded: recorded once ---------------------------
     let inv8 = invoice(&mut ceo, &base, &customer, "1000").await;
