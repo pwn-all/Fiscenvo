@@ -700,17 +700,19 @@ async fn overlapping_statements_keep_both_references() {
         .execute(&mut *tx)
         .await
         .unwrap();
+    // Waits count sessions behind this one only: other tests touch virtual accounts at the same time.
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await.unwrap();
     let (statement, day) = (format!("{va}/statement"), json!({ "from": "2026-12-01", "to": "2026-12-01" }));
     let mut other = ceo.clone();
     // One after the other at the bank (each holds the connection's lease for its call), then both wait to write.
     let (one, two, ()) = tokio::join!(
         ceo.call("POST", &statement, Some(day.clone())),
         async {
-            common::wait_blocked(&db, 1, "virtual_accounts").await;
+            common::wait_behind(&db, holder, 1).await;
             other.call("POST", &statement, Some(day)).await
         },
         async {
-            common::wait_blocked(&db, 2, "virtual_accounts").await;
+            common::wait_behind(&db, holder, 2).await;
             tx.commit().await.unwrap();
         }
     );
