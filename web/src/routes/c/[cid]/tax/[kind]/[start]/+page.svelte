@@ -10,7 +10,7 @@
 	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import { rdBody, rdErrors, rdInputs } from '#lib/ct.ts';
+	import { rdBody, rdErrors, rdInputs, type ForeignSource, type IpAsset, type ParticipationIncome } from '#lib/ct.ts';
 	import CtComputation from '#lib/components/CtComputation.svelte';
 	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
 	import QfzpSection from '#lib/components/QfzpSection.svelte';
@@ -203,6 +203,17 @@
 		return errs;
 	}
 
+	// CT rows: one left as it was added (nothing typed) is no input and is dropped; one partly filled in is an edit, sent
+	// and checked (its missing name, date or amount refused, not lost).
+	const typed = {
+		foreign: (x: ForeignSource) => !!(x.country || x.income?.trim() || x.tax_paid?.trim() || x.evidence?.trim()),
+		income: (x: ParticipationIncome) => !!(x.date || x.amount?.trim()),
+		ip: (x: IpAsset) => !!(x.name.trim() || x.overall_income?.trim() || x.qualifying_expenditure?.trim() || x.overall_expenditure?.trim() || x.records_kept)
+	};
+	/** Rows of `list` typed in but missing what every such row needs: `{ "ct.<name>.<i>.<field>": "required" }`. */
+	const missing = <T,>(name: string, list: T[] | undefined, need: (x: T) => string[]) =>
+		Object.fromEntries((list ?? []).flatMap((x, i) => need(x).map((field) => [`ct.${name}.${i}.${field}`, 'required'])));
+
 	/** The form as `PUT` takes it. */
 	function body() {
 		const sent = Object.entries(adj).filter(([k]) =>
@@ -219,11 +230,11 @@
 				...ctIn,
 				turnover: amount(ctIn.turnover),
 				foreign_tax: (ctIn.foreign_tax ?? [])
-					.filter((x) => x.country || x.tax_paid?.trim())
+					.filter(typed.foreign)
 					.map((x) => ({ ...x, income: amount(x.income), tax_paid: amount(x.tax_paid) ?? '0', evidence: x.evidence?.trim() || null })),
-				participation_income: (ctIn.participation_income ?? []).filter((x) => x.participation && x.amount?.trim()).map((x) => ({ ...x, amount: amount(x.amount) })),
+				participation_income: (ctIn.participation_income ?? []).filter(typed.income).map((x) => ({ ...x, amount: amount(x.amount) ?? '0' })),
 				ip_assets: (ctIn.ip_assets ?? [])
-					.filter((x) => x.name.trim())
+					.filter(typed.ip)
 					.map((x) => ({ ...x, overall_income: amount(x.overall_income) ?? '0', qualifying_expenditure: amount(x.qualifying_expenditure) ?? '0', overall_expenditure: amount(x.overall_expenditure) ?? '0' })),
 				qfzp_opex: amount(ctIn.qfzp_opex),
 				qfzp_capex: amount(ctIn.qfzp_capex),
@@ -252,7 +263,22 @@
 
 	/** Saves the form: `true` when saved. */
 	async function save() {
-		adjErrors = { ...validateAdj(), ...(kind === 'ct' ? rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)) : {}) };
+		if (kind === 'ct') {
+			// Untyped rows go now, so the rows shown are those sent and the server's errors land on them.
+			ctIn.foreign_tax = ctIn.foreign_tax?.filter(typed.foreign);
+			ctIn.participation_income = ctIn.participation_income?.filter(typed.income);
+			ctIn.ip_assets = ctIn.ip_assets?.filter(typed.ip);
+		}
+		adjErrors = {
+			...validateAdj(),
+			...(kind === 'ct'
+				? {
+						...rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)),
+						...missing('participation_income', ctIn.participation_income, (x) => [...(x.participation ? [] : ['participation']), ...(x.date ? [] : ['date']), ...(x.amount?.trim() ? [] : ['amount'])]),
+						...missing('ip_assets', ctIn.ip_assets, (x) => (x.name.trim() ? [] : ['name']))
+					}
+				: {})
+		};
 		if (Object.keys(adjErrors).length) {
 			toast(t('common.fix_errors'), 'err');
 			return false;
@@ -260,7 +286,8 @@
 		busy = 'save';
 		corrErrors = {};
 		try {
-			apply(await put<Filing>(base, body()));
+			// With the version shown: a return another member saved since is not overwritten (`409 filing_changed`).
+			apply(await put<Filing>(base, { ...body(), updated_at: f?.updated_at }));
 			toast(t('common.saved'));
 			return true;
 		} catch (e) {
@@ -297,7 +324,8 @@
 
 	async function approve() {
 		if (!(await ask({ title: t('fw.approve_title'), body: t('fw.approve_body'), confirm: t('fw.approve') }))) return;
-		await act('approve', () => post<Filing>(`${base}/approve`), t('fw.approved_toast'));
+		// The version reviewed (saved just before when edited): one changed since by another member is not approved.
+		await act('approve', () => post<Filing>(`${base}/approve`, { updated_at: f?.updated_at }), t('fw.approved_toast'));
 	}
 
 	// Sent to an integrator, a return may still be filed by it (docs/TAX-FILING.md "Reopening"): both asked first.
@@ -601,7 +629,18 @@
 					/>
 				{/if}
 				{#if f.ct.qfzp}
-					<QfzpSection {cid} {start} q={f.ct.qfzp} schedule={f.ct.qfzp_schedule} {editable} onchange={() => get<Filing>(base).then(apply, toastError)} bind:inputs={ctIn} onanswer={save} />
+					<QfzpSection
+						{cid}
+						{start}
+						q={f.ct.qfzp}
+						schedule={f.ct.qfzp_schedule}
+						{editable}
+						errors={adjErrors}
+						ready={() => (unsaved ? save() : Promise.resolve(true))}
+						onchange={() => get<Filing>(base).then(apply, toastError)}
+						bind:inputs={ctIn}
+						onanswer={save}
+					/>
 				{/if}
 				{#if editable || ctErrors.length}
 					<CtErrors bind:rows={ctErrors} errors={corrErrors} {editable} impacts={(f.ct as { prior_period_errors?: { periods: { period: string; tax_impact: string }[] } }).prior_period_errors?.periods ?? []} />

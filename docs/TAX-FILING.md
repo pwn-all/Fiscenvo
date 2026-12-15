@@ -1088,7 +1088,12 @@ stateDiagram-v2
 - **Checklist.** Any accountant, admin or owner can confirm each item (with a note).
 - **Unsaved edits.** On the return's screen, an edit not saved yet (an adjustment, box 2, 6 or 7, a correction, the
   notes) is saved before *Request review*, a checklist item, *Mark handled*, the AI review or *Approve* runs, so an
-  approval covers what the screen shows and no edit is lost; a save the server refuses stops the action.
+  approval covers what the screen shows and no edit is lost; a save the server refuses stops the action. A save and
+  an approval name the version the screen shows: once another member saved the return meanwhile they are refused
+  (`409 filing_changed`), so a screen opened earlier never undoes that member's inputs nor approves figures nobody
+  reviewed; reload the return. A Corporate Tax row partly filled in (an IP asset without its name, a participation's
+  income without its date or amount) is an edit, checked before the action, not dropped; only a row left as it was
+  added is. A Free Zone classification or rule saves the pending edits first.
   - VAT items: sales complete, purchases complete, imports and reverse charge recorded, adjustments
     reviewed, figures reconciled.
   - CT items: revenue complete, expenses complete, adjustments reviewed, Small Business Relief decision,
@@ -1231,7 +1236,10 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   first, second, third or fourth year after the due date or later (on the anniversary still the year ending then);
   after an audit notice 50% and 4% for each month or part from the due date to the receipt of the tax assessment
   (item 12(2)(a); `assessment_on`, an estimate to the disclosure's day, `provisional`, until it is entered: 10,000 due
-  28 January 2025, disclosed 10 February, assessed 10 April: 6,200). 10,000 on a return due 28 April 2024:
+  28 January 2025, disclosed 10 February, assessed 10 April: 6,200). The form asks for that day after an audit notice
+  and shows an estimate as such; an assessment received after the submission is recorded on the submitted
+  disclosure (owners and admins): the estimate stays booked on the submission day, the rest of the penalty is booked
+  the day it is recorded, as a change of estimate. 10,000 on a return due 28 April 2024:
   1,000 disclosed on 13 April 2026, 2,400 on 14 April. Disclosed on or before the return's due date, it corrects the
   return before it is due (item 10(3) of 2021, 10(1) of 2026), before the years counted from the due date begin:
   nothing under either rule without an audit notice. The fixed penalty for an incorrect return (item 10) is not
@@ -1240,8 +1248,10 @@ are *previously declared*; the rows say what each box changes by; the corrected 
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
   reference and date): it is final from then on. *Approve* asks first and saves the form as shown, so what is approved
   is what was on screen; an approved disclosure changed on screen is saved first (back to draft) and approved again
-  before its submission is recorded. Its tax is due 20 Business Days after the submission and goes into
-  the [FTA account](#fta-account), where late payment then runs.
+  before its submission is recorded. The submission names the approval the screen showed: one changed and approved
+  again by another member meanwhile is not recorded in its place (`409 disclosure_changed`; reviewed first). Its tax is
+  due 20 Business Days after the submission and goes into the [FTA account](#fta-account), where late payment then
+  runs; a payment there is told apart from another disclosure of the period by its EmaraTax reference.
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
   account, or an asset account other than cash and bank, such as 1310 Input VAT suspended when it recovers deferred
   input tax; none when the books already hold the right figures, as after filing approved figures that differed from

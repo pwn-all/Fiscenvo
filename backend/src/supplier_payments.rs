@@ -1167,6 +1167,9 @@ pub struct CreateIn {
     /// bill paid through the bank connection: `biller` says who).
     pub method: Option<String>,
     pub biller: Option<BillerIn>,
+    /// Worked out and checked, nothing saved (`?preview=true`): what the review step shows.
+    #[serde(skip)]
+    pub preview: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1394,6 +1397,21 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     };
     let aed = data.total_aed().max(booked_aed);
     let status = if threshold.is_some_and(|t| aed > t) { "pending" } else { "approved" };
+    if req.preview {
+        let now = OffsetDateTime::now_utc();
+        let (id, number, created_by, approved_by) = (Uuid::nil(), String::new(), None, None);
+        return Ok(Batch {
+            id,
+            number,
+            status: status.into(),
+            account_id,
+            created_by,
+            approved_by,
+            data,
+            created_at: now,
+            updated_at: now,
+        });
+    }
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let ids: Vec<_> = data.items.iter().map(|i| i.expense_id).collect();
@@ -1477,8 +1495,27 @@ pub async fn create_batch(st: &AppState, ctx: &CompanyCtx, req: CreateIn) -> App
     })
 }
 
-async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<CreateIn>) -> AppResult<Response> {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PreviewQuery {
+    preview: bool,
+}
+
+async fn create(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Query(q): Query<PreviewQuery>,
+    Input(mut req): Input<CreateIn>,
+) -> AppResult<Response> {
+    req.preview = q.preview;
     let b = create_batch(&st, &ctx, req).await?;
+    if q.preview {
+        // The credit notes set off and whether another member approves it, as the batch would be made now.
+        let credits: Decimal = b.data.items.iter().filter(|i| i.amount < Decimal::ZERO).map(|i| -i.amount).sum();
+        return Ok(Json(json!({ "status": b.status, "currency": b.data.currency, "total": b.data.total(),
+                               "credits": credits, "bills": b.data.bills() }))
+        .into_response());
+    }
     let names = account_names(&st, &ctx).await?;
     Ok((StatusCode::CREATED, Json(detail(&ctx, &b, &names))).into_response())
 }
@@ -2506,6 +2543,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     note: s("note"),
                     method: s("method"),
                     biller: None,
+                    preview: false,
                 };
                 let b = create_batch(st, ctx, req).await?;
                 let summary_text = format!(

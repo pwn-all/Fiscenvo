@@ -1044,6 +1044,8 @@ export type Obligation = {
 	period_start: string | null;
 	period_end: string;
 	disclosure_id: string | null;
+	/** The FTA's reference of the return or disclosure, as recorded. */
+	reference?: string | null;
 	due: string;
 	assessed: string;
 	penalties: string;
@@ -1125,11 +1127,16 @@ export type Disclosure = {
 	after: Record<string, unknown>;
 	difference: string;
 	route: 'required' | 'optional' | 'next_return';
-	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string };
+	/** `provisional`: the 2021 rule after an audit notice, estimated to the submission until the assessment day is known. */
+	penalty: { months: number; rate: string; rule: '2026' | '2021'; audit: boolean; amount: string; provisional: boolean };
+	/** The day the FTA's tax assessment was received after the audit notice (the 2021 rule's months run to it). */
+	assessment_on: string | null;
 	outstanding: string | null;
 	paid: boolean;
 	/** Later filed Corporate Tax returns that used R&D credit this disclosure takes away (each needs a disclosure). */
 	rd_overused?: { period_start: string; amount: string }[];
+	/** Tax Losses this company transferred to another one that the corrected return no longer leaves (each recipient needs its own disclosure). */
+	transfers_reduced?: { company: string; name: string | null; trn: string | null; filed: string; corrected: string }[];
 };
 
 /** The period-close checklist (B101). */
@@ -1201,6 +1208,8 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
+	/** The version shown: sent back with a save or an approval, which the server refuses once the return changed. */
+	updated_at?: string | null;
 	ref_companies?: Record<string, string>;
 	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;

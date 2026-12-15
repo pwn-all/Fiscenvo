@@ -37,15 +37,18 @@
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const period = (start: string | null, end: string) => (start ? t('tx.period', { from: date(start), to: date(end) }) : t('fa.origin') + ' ' + date(end));
 	// What a payment or a penalty can be for: the returns and disclosures of the tax chosen. Disclosures of one period
-	// are told apart by when their tax is due and what is left of it, else by their identifier.
+	// are told apart by their FTA reference, when their tax is due and what is left of it, else by the random end of
+	// their identifier (its start is a timestamp disclosures made within a minute share).
 	const targets = $derived.by(() => {
 		const list = (acc?.obligations ?? [])
 			.filter((o) => o.kind === form.kind)
 			.map((o) => ({
 				value: o.disclosure_id ? `d:${o.disclosure_id}` : `p:${o.period_start}`,
-				label: o.disclosure_id ? `${t('fa.disclosure')} · ${period(o.period_start, o.period_end)} · ${t('fa.due')} ${date(o.due)} · ${money(o.outstanding)}` : period(o.period_start, o.period_end)
+				label: o.disclosure_id
+					? `${t('fa.disclosure')}${o.reference ? ` ${o.reference}` : ''} · ${period(o.period_start, o.period_end)} · ${t('fa.due')} ${date(o.due)} · ${money(o.outstanding)}`
+					: period(o.period_start, o.period_end)
 			}));
-		return list.map((x) => (list.some((y) => y !== x && y.label === x.label) ? { ...x, label: `${x.label} · ${x.value.slice(2, 10)}` } : x));
+		return list.map((x) => (list.some((y) => y !== x && y.label === x.label) ? { ...x, label: `${x.label} · ${x.value.slice(-8)}` } : x));
 	});
 	const refunds = $derived((acc?.refunds ?? []).filter((r) => r.kind === form.kind).map((r) => ({ value: r.id, label: `${date(r.submitted_on)} · ${money(r.amount)}${r.reference ? ' · ' + r.reference : ''}` })));
 

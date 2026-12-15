@@ -4,7 +4,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -28,7 +28,7 @@
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
 	let accounts = $state<Account[]>([]);
-	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: uaeToday(), audit_notified: false, notes: '', book_to: '7900' });
+	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: uaeToday(), audit_notified: false, assessment_on: '', notes: '', book_to: '7900' });
 	let submitOpen = $state(false);
 	let sub = $state({ reference: '', submitted_on: uaeToday() });
 
@@ -51,7 +51,10 @@
 		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
 	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
 	/** The form as a disclosure holds it. */
-	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, notes: x.notes ?? '', book_to: x.book_to ?? '' });
+	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
+	// The day the FTA's assessment was received after an audit notice: the 2021 rule's monthly penalty runs to it
+	// (disclosures.rs `penalty`), so VAT and Excise only.
+	const assessable = $derived(form.audit_notified && kind !== 'ct');
 	// What is submitted is what was approved: a changed form is saved (back to draft) and approved again first.
 	const unsaved = $derived(!!d && JSON.stringify(form) !== JSON.stringify(formOf(d)));
 
@@ -92,6 +95,7 @@
 		reason: form.reason,
 		aware_on: form.aware_on,
 		audit_notified: form.audit_notified,
+		assessment_on: assessable ? form.assessment_on || undefined : undefined,
 		notes: form.notes.trim() || undefined,
 		book_to: form.book_to || undefined
 	});
@@ -129,15 +133,41 @@
 		busy = what;
 		errors = {};
 		try {
-			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, what === 'submit' ? sub : undefined);
+			// What is submitted is the version this screen shows as approved (`409 disclosure_changed` otherwise).
+			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, what === 'submit' ? { ...sub, approved_at: d?.approved?.at } : undefined);
 			form = formOf(d);
 			submitOpen = false;
 		} catch (e) {
+			if (e instanceof ApiError && e.error === 'disclosure_changed') {
+				// Changed and approved again by someone else: shown as it is now, to be reviewed first.
+				submitOpen = false;
+				toastError(e);
+				get<Disclosure>(`/api/companies/${cid}/disclosures/${id}`).then((x) => ((d = x), (form = formOf(x))), () => {});
+				return;
+			}
 			errors = fieldErrors(e);
 			if (!Object.keys(errors).length) {
 				if (what === 'submit') errors.submit = errorText(e);
 				else toastError(e);
 			}
+		} finally {
+			busy = '';
+		}
+	}
+
+	// After a submission whose penalty was estimated (the 2021 rule after an audit notice): the assessment's day.
+	let assessedOn = $state('');
+	async function recordAssessment(e: SubmitEvent) {
+		e.preventDefault();
+		busy = 'assess';
+		errors = {};
+		try {
+			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/assessment`, { assessment_on: assessedOn });
+			form = formOf(d);
+			toast(t('vd.saved'));
+		} catch (err) {
+			errors = fieldErrors(err);
+			if (!Object.keys(errors).length) toastError(err);
 		} finally {
 			busy = '';
 		}
@@ -192,6 +222,16 @@
 					{#if d.rd_overused?.length}
 						<div class="alert warn" role="status">{t('vd.rd_overused', { periods: d.rd_overused.map((x) => `${date(x.period_start)} (${money(x.amount)})`).join(', ') })}</div>
 					{/if}
+					{#if d.transfers_reduced?.length}
+						<div class="alert warn stack tight" role="status">
+							<span>{t('vd.transfers_reduced')}</span>
+							<ul class="small">
+								{#each d.transfers_reduced as x (x.company)}
+									<li><bdi>{x.name ?? x.trn ?? x.company}</bdi>: <span class="num">{money(x.filed)}</span> → <span class="num">{money(x.corrected)}</span></li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
 					<dl class="facts">
 						<dt>{t('vd.difference')}</dt>
 						<dd class="num">{money(d.difference)}</dd>
@@ -206,11 +246,24 @@
 						{/if}
 						<dt>{t('vd.penalty')}</dt>
 						{#if d.penalty.rule === '2021'}
-							<dd>{d.penalty.audit ? t('vd.penalty_2021_audit', { months: d.penalty.months, amount: money(d.penalty.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(d.penalty.rate) * 100), amount: money(d.penalty.amount) })}</dd>
+							<dd>
+								{d.penalty.audit ? t('vd.penalty_2021_audit', { months: d.penalty.months, amount: money(d.penalty.amount) }) : t('vd.penalty_2021', { rate: Math.round(Number(d.penalty.rate) * 100), amount: money(d.penalty.amount) })}
+								{#if d.penalty.provisional}<span class="badge warn">{t('vd.provisional')}</span>{/if}
+							</dd>
+							{#if d.penalty.provisional && !(d.status === 'submitted' && isAdmin())}<dd class="full small muted">{t('vd.provisional_hint')}</dd>{/if}
 						{:else}
 							<dd>{t('vd.penalty_line', { months: d.penalty.months, audit: d.penalty.audit ? t('vd.penalty_audit') : '', amount: money(d.penalty.amount) })}</dd>
 						{/if}
 					</dl>
+					{#if d.status === 'submitted' && d.penalty.provisional && isAdmin()}
+						<form class="stack tight" onsubmit={recordAssessment} novalidate>
+							<p class="small muted">{t('vd.assessment_record_hint')}</p>
+							<div class="row wrap assess">
+								<Field id="vd-assessed-late" label={t('vd.assessment_on')} type="date" bind:value={assessedOn} min={d.submitted_on ?? undefined} max={uaeToday()} error={errors.assessment_on} />
+								<button class="btn" type="submit" disabled={!!busy || !assessedOn}>{busy === 'assess' ? t('common.loading') : t('vd.assessment_record')}</button>
+							</div>
+						</form>
+					{/if}
 				</section>
 
 				<section class="card flush">
@@ -276,6 +329,11 @@
 				</div>
 				<label class="check"><input type="checkbox" bind:checked={form.audit_notified} disabled={!editable} /><span>{t('vd.audit')}</span></label>
 				<p class="small muted">{t('vd.audit_hint')}</p>
+				{#if assessable}
+					<div class="grid c2">
+						<Field id="vd-assessed" label={t('vd.assessment_on')} type="date" bind:value={form.assessment_on} optional max={uaeToday()} readonly={!editable} hint={t('vd.assessment_hint')} error={errors.assessment_on} />
+					</div>
+				{/if}
 				<Field id="vd-notes" label={t('vd.notes')} type="textarea" rows={2} bind:value={form.notes} optional maxlength={4000} readonly={!editable} error={errors.notes} />
 			</section>
 
@@ -319,13 +377,20 @@
 	}
 	.facts {
 		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
+		/* The labels keep their width; a long value (the penalty's rule) wraps beside them. */
+		grid-template-columns: auto minmax(0, 1fr);
 		gap: 6px var(--s2);
 		margin: 0;
 	}
 	.facts dd {
 		margin: 0;
 		text-align: end;
+	}
+	.assess {
+		align-items: flex-end;
+	}
+	.facts dd.full {
+		grid-column: 1 / -1;
 	}
 	.row-item {
 		padding-block-end: var(--s2);

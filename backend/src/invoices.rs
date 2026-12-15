@@ -4174,6 +4174,10 @@ async fn vat_report(State(st): State<AppState>, ctx: CompanyCtx, Query(p): Query
         Some(s) => v::parse_date(s).ok_or_else(|| AppError::field("to", "invalid_date"))?,
         None => today,
     };
+    // An end before the start would read as a period with nothing in it.
+    if to < from {
+        return Err(AppError::field("to", "out_of_range"));
+    }
     let profile = ctx.profile(&st.db).await?;
     let zero = round2(Decimal::ZERO);
     let categories = calc::CATEGORIES.into_iter().chain([calc::MARGIN]);

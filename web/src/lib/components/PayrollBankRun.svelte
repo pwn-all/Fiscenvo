@@ -13,7 +13,20 @@
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
 
-	let { cid, run, bank, onchange }: { cid: string; run: Run; bank: PayrollBank; onchange: (f: BankFile) => void } = $props();
+	let {
+		cid,
+		run,
+		bank,
+		onchange,
+		onrefresh
+	}: {
+		cid: string;
+		run: Run;
+		bank: PayrollBank;
+		onchange: (f: BankFile) => void;
+		/** Reads the payroll bank settings and the run again (a confirmation refused because either changed). */
+		onrefresh: () => void;
+	} = $props();
 
 	const url = $derived(`/api/companies/${cid}/payroll/runs/${run.id}/bank`);
 	const offered = $derived(bank.features.includes('payroll_files'));
@@ -29,9 +42,9 @@
 	);
 	const tone = { unknown: 'warn', processing: 'info', completed: 'ok', partial: 'warn', rejected: 'danger' } as const;
 
-	// What the confirmation named: the file sent again, or the account of a new one (the server refuses either once
-	// changed, so a stale dialog never sends something else).
-	let confirmed = $state<{ file_id: string | null; account: string | null }>({ file_id: null, account: null });
+	// What the confirmation named: the file sent again, or the connection and account of a new one (the server refuses
+	// either once changed, so a stale dialog never sends something else).
+	let confirmed = $state<{ file_id: string | null; connection: string | null; account: string | null }>({ file_id: null, connection: null, account: null });
 	let confirming = $state(false);
 	let checked = $state(false);
 	let valueDate = $state(uaeToday());
@@ -39,7 +52,7 @@
 	let busy = $state('');
 
 	function ask() {
-		confirmed = resend && file ? { file_id: file.id, account: null } : { file_id: null, account: bank.settings.account ?? null };
+		confirmed = resend && file ? { file_id: file.id, connection: null, account: null } : { file_id: null, connection: bank.settings.connection ?? null, account: bank.settings.account ?? null };
 		checked = false;
 		valueDate = uaeToday();
 		errs = {};
@@ -58,9 +71,10 @@
 		} catch (e) {
 			errs = fieldErrors(e);
 			toastError(e);
-			if (e instanceof ApiError && e.error === 'bank_file_changed') {
+			if (e instanceof ApiError && (e.error === 'bank_file_changed' || e.error === 'bank_mode_changed')) {
+				// The account, the kind of bank or the run's file changed: shown as they are now, to be confirmed anew.
 				confirming = false;
-				post<BankFile>(`${url}/status`, {}).then(onchange, () => {}); // the run's file as it is now
+				onrefresh();
 			}
 		} finally {
 			busy = '';

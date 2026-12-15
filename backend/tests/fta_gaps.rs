@@ -2345,6 +2345,7 @@ async fn voluntary_disclosures_from_the_filed_return() {
             Some(json!({ "reference": "x", "submitted_on": "2026-08-20" })),
         ),
         ("GET", format!("{theirs}/disclosures/{vid}/export?format=csv"), None),
+        ("POST", format!("{theirs}/disclosures/{vid}/assessment"), Some(json!({ "assessment_on": "2026-08-25" }))),
         ("DELETE", format!("{theirs}/tax-account/entries/{entry}"), None),
     ] {
         assert_eq!(b.call(method, &path, body).await.0, StatusCode::NOT_FOUND, "{method} {path}");
@@ -3490,4 +3491,112 @@ async fn the_emaratax_template_is_filled_from_the_approved_return() {
     assert_eq!(field(fill(&b, &path, &vec![b'x'; 2 * 1024 * 1024 + 1]).await), large);
     let (status, err) = accountant.call("POST", &path, Some(json!({ "file": "VAT 201" }))).await;
     assert_eq!((status, err["fields"]["file"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+}
+
+/// A screen showing an older version never replaces a newer one: a return's form saved or approved from it, or a
+/// disclosure submitted from it after another member changed and approved it again, is refused (`409`); the FTA
+/// account tells two disclosures of one period apart by their references; a VAT report ending before it starts is
+/// refused, not shown empty.
+#[tokio::test]
+async fn stale_screens_are_refused() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000000").await;
+    let path = format!("{base}/filings/vat/2026-01-01");
+    // A and B open the saved return; B saves a reduction, A's form from before is refused and B's stays.
+    let opened = b.ok("PUT", &path, Some(json!({ "notes": "Prepared" }))).await["updated_at"].clone();
+    assert!(opened.is_string(), "{opened}");
+    let saved = b.ok("PUT", &path, Some(json!({ "adjustments": { "1b": "-100" }, "updated_at": opened }))).await;
+    assert_ne!(saved["updated_at"], opened);
+    let stale = b.call("PUT", &path, Some(json!({ "adjustments": {}, "notes": "A", "updated_at": opened }))).await;
+    assert_eq!(code(stale), (StatusCode::CONFLICT, Some("filing_changed".into())));
+    assert_eq!(b.ok("GET", &path, None).await["adjustments"]["1b"], "-100.00");
+    // An approval names the version reviewed: each confirmation is a new one.
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let old = json!({ "updated_at": saved["updated_at"] });
+    assert_eq!(code(b.call("POST", &format!("{path}/approve"), Some(old)).await).1.as_deref(), Some("filing_changed"));
+    let now = json!({ "updated_at": b.ok("GET", &path, None).await["updated_at"] });
+    assert_eq!(b.ok("POST", &format!("{path}/approve"), Some(now)).await["status"], "approved");
+    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2026-04-20" }))).await;
+
+    // A approves AED 5,000; B changes it to 10,000 and approves it again; A's submission names what A saw.
+    let list = format!("{base}/filings/vat/2026-01-01/disclosures");
+    let body = |vat: &str| {
+        json!({ "rows": [{ "box": "1b", "amount": "100000", "vat": vat }], "reason": "Invoices left out",
+                "aware_on": "2026-08-03", "book_to": "7900" })
+    };
+    let vid = id(&b.ok("POST", &list, Some(body("5000"))).await);
+    // Another draft found the same day: one deadline notice for both (two would be one bell item twice).
+    let other = id(&b.ok("POST", &list, Some(body("1"))).await);
+    let notices = b.ok("GET", &format!("{base}/filings"), None).await["notices"].clone();
+    let due = notices.as_array().unwrap().iter().filter(|n| n["code"] == "disclosure_due").count();
+    assert_eq!(due, 1, "{notices}");
+    b.ok("DELETE", &format!("{base}/disclosures/{other}"), None).await;
+    let seen = b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await["approved"]["at"].clone();
+    b.ok("PUT", &format!("{base}/disclosures/{vid}"), Some(body("10000"))).await;
+    let again = b.ok("POST", &format!("{base}/disclosures/{vid}/approve"), None).await["approved"]["at"].clone();
+    let submit = |at: &Value, reference: &str| json!({ "reference": reference, "submitted_on": "2026-08-20", "approved_at": at });
+    let stale = b.call("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit(&seen, "VD-1"))).await;
+    assert_eq!(code(stale), (StatusCode::CONFLICT, Some("disclosure_changed".into())));
+    let vd = b.ok("POST", &format!("{base}/disclosures/{vid}/submit"), Some(submit(&again, "VD-1"))).await;
+    assert_eq!((vd["status"].as_str(), vd["difference"].as_str()), (Some("submitted"), Some("10000.00")));
+    // A second disclosure of the period, as much and due the same day: told apart by its reference.
+    let second = id(&b.ok("POST", &list, Some(body("10000"))).await);
+    let at = b.ok("POST", &format!("{base}/disclosures/{second}/approve"), None).await["approved"]["at"].clone();
+    b.ok("POST", &format!("{base}/disclosures/{second}/submit"), Some(submit(&at, "VD-2"))).await;
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    let reference = |d: &str| {
+        let o = account["obligations"].as_array().unwrap().iter().find(|o| o["disclosure_id"] == d).unwrap();
+        o["reference"].as_str().map(str::to_string)
+    };
+    assert_eq!((reference(&vid), reference(&second)), (Some("VD-1".into()), Some("VD-2".into())));
+
+    // A VAT report whose end comes before its start (a browser ahead of the UAE at a quarter's turn) is refused.
+    let inverted = b.call("GET", &format!("{base}/reports/vat?from=2027-01-01&to=2026-12-31"), None).await;
+    assert_eq!(refused(inverted, "to"), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range".into())));
+}
+
+/// CD 49/2021 Table 1 item 12(2)(a): a disclosure submitted before 14 April 2026 after an audit notice has its 4% a
+/// month estimated to the submission until the tax assessment's day is known; recorded later, the penalty runs to it,
+/// the estimate stays booked on the submission day and the rest is booked the day it is recorded.
+#[tokio::test]
+async fn an_assessment_received_after_the_submission() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000000").await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-05").await;
+    let body = json!({ "rows": [{ "box": "1b", "amount": "200000", "vat": "10000" }], "reason": "Left out",
+                       "aware_on": "2026-04-06", "audit_notified": true, "book_to": "7900" });
+    let vid = id(&b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await);
+    let vd = format!("{base}/disclosures/{vid}");
+    // Not before the submission: a draft takes the day itself.
+    let early = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-10" }))).await;
+    assert_eq!(code(early).0, StatusCode::CONFLICT);
+    b.ok("POST", &format!("{vd}/approve"), None).await;
+    let sent =
+        b.ok("POST", &format!("{vd}/submit"), Some(json!({ "reference": "VD-9", "submitted_on": "2026-04-10" }))).await;
+    // Due 28 April: submitted before it, the estimate is the 50% alone.
+    let p = &sent["penalty"];
+    assert_eq!(
+        (p["rule"].as_str(), p["amount"].as_str(), p["provisional"].as_bool()),
+        (Some("2021"), Some("5000.00"), Some(true))
+    );
+    for (day, field) in [("2026-04-09", "out_of_range"), ("2099-01-01", "out_of_range"), ("x", "invalid_date")] {
+        let bad = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": day }))).await;
+        assert_eq!(refused(bad, "assessment_on").1.as_deref(), Some(field), "{day}");
+    }
+    // Received 10 June: two months or part from 29 April at 4% more, 800, booked today.
+    let done = b.ok("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-10" }))).await;
+    let p = &done["penalty"];
+    assert_eq!(
+        (p["months"].as_u64(), p["amount"].as_str(), p["provisional"].as_bool()),
+        (Some(2), Some("5800.00"), Some(false))
+    );
+    assert_eq!(done["assessment_on"], "2026-06-10");
+    assert_eq!(balance(&mut b, &base, "2026-04-30", "7370").await, "5000.00", "the estimate on its day");
+    let now = fiscenvo::filings::today().to_string();
+    assert_eq!(balance(&mut b, &base, &now, "7370").await, "5800.00", "the rest when known");
+    // Once known it stays.
+    let again = b.call("POST", &format!("{vd}/assessment"), Some(json!({ "assessment_on": "2026-06-11" }))).await;
+    assert_eq!(code(again).0, StatusCode::CONFLICT);
 }

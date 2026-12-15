@@ -25,6 +25,8 @@
 	let error = $state('');
 	let loading = $state(false);
 	const group = $derived(groups?.find((g) => g.id === selected) ?? null);
+	// Returns marked filed: the group's dates keep covering them, and it is not removed while there are any.
+	const filed = $derived(group?.tax_group?.filed ?? []);
 	const companyName = (id: string) => app.me?.companies.find((c) => c.id === id)?.name ?? id;
 
 	async function loadGroups() {
@@ -159,8 +161,10 @@
 	let vd = $state<{ rows: VdRow[]; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
 	let vdErrs = $state<Record<string, string>>({});
 	let vdBusy = $state(false);
-	// The submission day the shown penalty was worked out for: another is checked again before it is recorded.
-	let vdCheckedOn = $state('');
+	// The request the shown figures were worked out for (all but the reference): only that one is recorded, any other is
+	// worked out again first.
+	let vdChecked = $state('');
+	const vdKey = $derived(vd ? JSON.stringify({ ...vd, view: undefined, reference: undefined }) : '');
 	function openDisclosure() {
 		vd = { rows: [{ company: group?.tax_group?.parent ?? '', amount: '', note: '' }], reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
 		vdErrs = {};
@@ -170,12 +174,17 @@
 		if (!vd) return;
 		vdErrs = {};
 		vdBusy = true;
+		const key = vdKey;
 		const body = { ...vd, start, view: undefined, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
 		try {
 			const view = await post<GroupDisclosureView>(`/api/groups/${selected}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
 			if (!record) {
+				if (!vd || vdKey !== key) return; // the form changed while this was worked out: not its figures
 				vd.view = view;
-				vdCheckedOn = body.submitted_on;
+				// A submission day the server could not take (before the awareness day, ahead of today) is worked out as
+				// today: shown as such, and not recordable until a valid day is worked out.
+				vdChecked = view.submitted_on === body.submitted_on ? key : '';
+				if (body.submitted_on && !view.submitted_on) vdErrs.submitted_on = 'out_of_range';
 			} else {
 				vd = null;
 				toast(t('tg.vd_recorded'));
@@ -314,9 +323,10 @@
 							</div>
 						{:else}
 							<div class="grid c2">
-								<Field id="tg-from" label={t('tg.effective_from')} type="date" bind:value={draft.effective_from} error={errs['tax_group.effective_from']} />
-								<Field id="tg-to" label={t('tg.effective_to')} type="date" bind:value={draft.effective_to} optional error={errs['tax_group.effective_to']} />
+								<Field id="tg-from" label={t('tg.effective_from')} type="date" bind:value={draft.effective_from} max={filed[0]?.start} error={errs['tax_group.effective_from']} />
+								<Field id="tg-to" label={t('tg.effective_to')} type="date" bind:value={draft.effective_to} optional min={filed.at(-1)?.end} error={errs['tax_group.effective_to']} />
 							</div>
+							{#if filed.length}<p class="small muted">{t('tg.filed_cover', { periods: filed.map((p) => `${date(p.start)} – ${date(p.end)}`).join(', ') })}</p>{/if}
 						{/if}
 						<div class="row between">
 							<button class="btn ghost" onclick={() => (step === 0 ? (setup = false) : step--)}>{step === 0 ? t('common.cancel') : t('tg.back')}</button>
@@ -434,6 +444,9 @@
 										<span class="row between wrap"><strong dir="ltr">{x.reference}</strong><span class="small muted">{t('vd.submitted_on')}: {date(x.submitted_on ?? '')}</span></span>
 										<span class="small">{t('vd.difference')}: <span class="num">{money(x.difference)}</span> · {t('vd.penalty')}: <span class="num">{money(x.penalty.amount)}</span> · {t('ct.loss.carried_forward')}: <span class="num">{money(x.after.losses.carried_forward)}</span></span>
 										<span class="small muted">{x.reason}</span>
+										{#if x.rd_overused?.length}
+											<div class="alert warn small" role="status">{t('vd.rd_overused', { periods: x.rd_overused.map((o) => `${date(o.period_start)} (${money(o.amount)})`).join(', ') })}</div>
+										{/if}
 									</li>
 								{/each}
 							</ul>
@@ -446,10 +459,11 @@
 				{#if report?.schedule && report.tax_summary}
 					<CtEmaraTax schedule={report.schedule} summary={report.tax_summary} audit={{ required: !!report.audit?.required, reasons: report.audit?.required ? ['tax_group'] : [], audited: report.audit?.audited }} />
 				{/if}
-				<div class="row">
+				<div class="row wrap">
 					<button class="btn" onclick={openSetup}><Icon name="edit" size={18} />{t('tg.edit')}</button>
-					<button class="btn ghost" onclick={remove}><Icon name="trash" size={18} />{t('tg.remove')}</button>
+					<button class="btn ghost" onclick={remove} disabled={filed.length > 0} aria-describedby={filed.length ? 'tg-remove-filed' : undefined}><Icon name="trash" size={18} />{t('tg.remove')}</button>
 				</div>
+				{#if filed.length}<p id="tg-remove-filed" class="small muted">{t('tg.remove_filed')}</p>{/if}
 			{/if}
 			{#if group && !group.tax_group}
 				<section class="card stack">
@@ -526,7 +540,7 @@
 		</form>
 	{:else if vd?.view}
 		{@const x = vd.view}
-		<form class="stack" onsubmit={(e) => disclose(e, vd!.submitted_on === vdCheckedOn)} novalidate>
+		<form class="stack" onsubmit={(e) => disclose(e, vdKey === vdChecked)} novalidate>
 			<div class="vd-grid">
 				<span class="blank"></span><span class="small muted num">{t('vd.before')}</span><span class="small muted num">{t('vd.after')}</span>
 				{#each vdLines(x) as [key, before, after] (key)}
@@ -549,7 +563,7 @@
 			</div>
 			<div class="row between wrap">
 				<button type="button" class="btn ghost" onclick={() => (vd!.view = null)}>{t('tg.vd_edit')}</button>
-				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : vd.submitted_on === vdCheckedOn ? t('vd.submit') : t('tg.vd_check')}</button>
+				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : vdKey === vdChecked ? t('vd.submit') : t('tg.vd_check')}</button>
 			</div>
 		</form>
 	{/if}

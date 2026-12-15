@@ -21,7 +21,9 @@
 		editable,
 		onchange,
 		inputs = $bindable(),
-		onanswer
+		onanswer,
+		errors = {},
+		ready = async () => true
 	}: {
 		cid: string;
 		start: string;
@@ -33,6 +35,10 @@
 		/** This return's inputs: the answers to the other conditions, the IP assets, the costs (saved through `onanswer`). */
 		inputs: CtInputs;
 		onanswer: () => void;
+		/** The return's field errors (`ct.ip_assets.<i>.<field>`). */
+		errors?: Record<string, string>;
+		/** Saves the return's pending edits first (`false`: not saved): a classification reloads the return. */
+		ready?: () => Promise<boolean>;
 	} = $props();
 
 	function answer(c: string, met: boolean) {
@@ -110,6 +116,7 @@
 	}
 
 	async function saveRules(next: QfzpRule[]) {
+		if (!(await ready())) return;
 		busy = true;
 		errs = {};
 		try {
@@ -126,16 +133,21 @@
 		}
 	}
 
-	async function classify(id: string, value: string) {
-		busy = true;
-		try {
-			docs = await put<Classification>(`${base}/filings/ct/${start}/classification`, { qfzp: { [id]: value || null } });
-			onchange();
-		} catch (e) {
-			toastError(e);
-		} finally {
-			busy = false;
+	/** `select`'s choice for document `id`, else (the return's edits not saved, or refused) its choice back to `was`. */
+	async function classify(id: string, select: HTMLSelectElement, was: string) {
+		if (await ready()) {
+			busy = true;
+			try {
+				docs = await put<Classification>(`${base}/filings/ct/${start}/classification`, { qfzp: { [id]: select.value || null } });
+				onchange();
+				return;
+			} catch (e) {
+				toastError(e);
+			} finally {
+				busy = false;
+			}
 		}
+		select.value = was;
 	}
 
 	const shown = $derived((docs?.revenue ?? []).filter((l) => !onlyOpen || l.class === null));
@@ -184,10 +196,10 @@
 	<p class="small muted">{t('ctx.ip_hint')}</p>
 	{#each ips as a, i (i)}
 		<div class="iprow">
-			<Field id="ip-n-{i}" label={t('ctx.ip_name')} bind:value={a.name} maxlength={200} readonly={!editable} />
-			<Field id="ip-i-{i}" label={t('ctx.ip_income')} bind:value={a.overall_income} inputmode="decimal" dir="ltr" readonly={!editable} />
-			<Field id="ip-q-{i}" label={t('ctx.ip_qe')} bind:value={a.qualifying_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} />
-			<Field id="ip-o-{i}" label={t('ctx.ip_oe')} bind:value={a.overall_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} />
+			<Field id="ip-n-{i}" label={t('ctx.ip_name')} bind:value={a.name} maxlength={200} readonly={!editable} error={errors[`ct.ip_assets.${i}.name`]} />
+			<Field id="ip-i-{i}" label={t('ctx.ip_income')} bind:value={a.overall_income} inputmode="decimal" dir="ltr" readonly={!editable} error={errors[`ct.ip_assets.${i}.overall_income`]} />
+			<Field id="ip-q-{i}" label={t('ctx.ip_qe')} bind:value={a.qualifying_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} error={errors[`ct.ip_assets.${i}.qualifying_expenditure`]} />
+			<Field id="ip-o-{i}" label={t('ctx.ip_oe')} bind:value={a.overall_expenditure} inputmode="decimal" dir="ltr" readonly={!editable} error={errors[`ct.ip_assets.${i}.overall_expenditure`]} />
 		</div>
 		<div class="row between">
 			<label class="check"><input type="checkbox" bind:checked={a.records_kept} disabled={!editable} /><span>{t('ctx.ip_records')}</span></label>
@@ -334,7 +346,7 @@
 							<td><span class="badge {tone(l.class)}">{l.class ? tc('qz.class', l.class) : t('qz.class_none')}</span> <span class="small muted">{tc('qz.by', l.by)}</span></td>
 							<td>
 								{#if editable && canWrite() && l.id}
-									<select aria-label={t('qz.class_label')} value={l.by === 'document' ? (l.class ?? '') : ''} disabled={busy} onchange={(e) => classify(l.id!, e.currentTarget.value)}>
+									<select aria-label={t('qz.class_label')} value={l.by === 'document' ? (l.class ?? '') : ''} disabled={busy} onchange={(e) => classify(l.id!, e.currentTarget, l.by === 'document' ? (l.class ?? '') : '')}>
 										{#each classOptions as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
 									</select>
 								{/if}

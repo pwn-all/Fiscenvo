@@ -4,7 +4,6 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { today } from '#lib/format.ts';
 	import type { Deal, Member, Task } from '#lib/crm.ts';
 	import { dueFields, localParts, quickDue } from '#lib/notify.ts';
 	import Field from './Field.svelte';
@@ -72,7 +71,8 @@
 		const body = {
 			...rest,
 			notes: d.notes.trim() || null,
-			...dueFields(d.due_date, due_time, today()),
+			// A time typed alone is today in this browser's zone, as the time itself (not the UAE day of `today()`).
+			...dueFields(d.due_date, due_time, localParts(new Date()).date),
 			assignee_id: d.assignee_id || null,
 			customer_id: d.customer_id || null,
 			deal_id: d.deal_id || null

@@ -2001,7 +2001,8 @@ test('return checks open what they list: bank lines, earlier excise months, purc
 });
 
 import { debitCounts, dueTotal, plan, type DdCollection } from './directdebits.ts';
-import { uaeToday } from './dates.ts';
+import { quarterStart, uaeToday } from './dates.ts';
+import { localParts } from './notify.ts';
 
 test('UAE payment day changes at 20:00 UTC, including year end', () => {
 	assert.equal(uaeToday(new Date('2026-12-31T19:59:59Z')), '2026-12-31');
@@ -2020,6 +2021,24 @@ test('the day forms default to is the UAE day in a browser at UTC+14 or UTC-10',
 			// 01:00 in the UAE on 1 January: still 31 December in UTC and at UTC-10.
 			assert.equal(uaeToday(new Date('2026-12-31T21:00:00Z')), '2027-01-01', tz);
 		}
+	} finally {
+		if (zone === undefined) delete process.env.TZ;
+		else process.env.TZ = zone;
+	}
+});
+
+test('a report quarter and a time-only task in a browser ahead of the UAE', () => {
+	assert.deepEqual(['2026-01-01', '2026-03-31', '2026-04-01', '2026-12-31'].map(quarterStart), ['2026-01-01', '2026-01-01', '2026-04-01', '2026-10-01']);
+	const zone = process.env.TZ;
+	try {
+		process.env.TZ = 'Asia/Tokyo';
+		// 00:30 on 1 January 2027 in Tokyo, still 31 December in the UAE: the quarter and its end are the UAE's.
+		const day = uaeToday(new Date('2026-12-31T15:30:00Z'));
+		assert.deepEqual([quarterStart(day), day], ['2026-10-01', '2026-12-31']);
+		// 00:30 on 16 December in Tokyo, 09:00 typed alone: 09:00 that Tokyo morning, not the UAE's 15 December.
+		const now = new Date('2026-12-15T15:30:00Z');
+		assert.equal(dueFields('', '09:00', localParts(now).date).due_at, '2026-12-16T00:00:00.000Z');
+		assert.equal(dueFields('', '09:00', uaeToday(now)).due_at, '2026-12-15T00:00:00.000Z', 'the UAE day would be a day early');
 	} finally {
 		if (zone === undefined) delete process.env.TZ;
 		else process.env.TZ = zone;

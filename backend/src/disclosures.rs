@@ -74,6 +74,9 @@ pub struct Data {
     /// The day the FTA's tax assessment was received after that notice: the 2021 rule's monthly penalty runs to it
     /// (`penalty`).
     pub assessment_on: Option<String>,
+    /// The day `assessment_on` was recorded on a disclosure already submitted with an estimated penalty (`assess`): the
+    /// submission keeps the estimate it booked, the rest is booked that day, as a change of estimate.
+    pub assessed_later_on: Option<String>,
     pub notes: Option<String>,
     /// The account the tax difference is booked against on submission (an expense or asset of the chart); `None`: the
     /// books already hold it (a return filed with the approved figures although the books changed).
@@ -629,21 +632,25 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>
             }
         }
         let assessed = d.data.assessment_on.as_deref().and_then(v::parse_date);
-        let penalty = penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed).amount;
-        if penalty > Decimal::ZERO {
-            lines.extend([PostLine::debit(&penalties, penalty), PostLine::credit(payable, penalty)]);
+        let later = d.data.assessed_later_on.as_deref().and_then(v::parse_date);
+        let penalty = |assessed| penalty(&d.kind, difference, due, on, d.data.audit_notified, assessed).amount;
+        let booked = penalty(if later.is_some() { None } else { assessed });
+        if booked > Decimal::ZERO {
+            lines.extend([PostLine::debit(&penalties, booked), PostLine::credit(payable, booked)]);
         }
-        if lines.is_empty() {
-            continue;
+        let memo = format!("Voluntary disclosure of the {} return from {}", d.kind.to_uppercase(), d.period_start);
+        let reference = d.data.reference.clone().unwrap_or_default();
+        if !lines.is_empty() {
+            let (reference, memo) = (reference.clone(), memo.clone());
+            out.push(Posting { date: on, source: "disclosure", source_id: Some(d.id), reference, memo, lines });
         }
-        out.push(Posting {
-            date: on,
-            source: "disclosure",
-            source_id: Some(d.id),
-            reference: d.data.reference.clone().unwrap_or_default(),
-            memo: format!("Voluntary disclosure of the {} return from {}", d.kind.to_uppercase(), d.period_start),
-            lines,
-        });
+        // The months from the submission to the assessment, known later (`assess`; never fewer: it is not before it).
+        let rest = penalty(assessed) - booked;
+        if let Some(day) = later.filter(|_| rest > Decimal::ZERO) {
+            let lines = vec![PostLine::debit(&penalties, rest), PostLine::credit(payable, rest)];
+            let memo = format!("{memo}: penalty to the tax assessment");
+            out.push(Posting { date: day, source: "disclosure", source_id: Some(d.id), reference, memo, lines });
+        }
     }
     Ok(out)
 }
@@ -659,6 +666,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/disclosures/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/disclosures/{id}/approve", post(approve))
         .route("/api/companies/{cid}/disclosures/{id}/submit", post(submit))
+        .route("/api/companies/{cid}/disclosures/{id}/assessment", post(assess))
         .route("/api/companies/{cid}/disclosures/{id}/export", get(export))
 }
 
@@ -908,6 +916,8 @@ async fn approve(
 struct SubmitIn {
     reference: String,
     submitted_on: String,
+    /// When the version the member submitted was approved (`approved.at`); left out: whatever is approved now.
+    approved_at: Option<String>,
 }
 
 /// Records the submission on EmaraTax: final from now on, booked on its day, and in the FTA account.
@@ -939,6 +949,15 @@ async fn submit(
     filings::ensure_unlocked(&st.db, ctx.id, on).await?;
     // Serialize the read of the previous submission with the write of its successor.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
+    // The version approved now, read under the lock every change of it waits for (`update`, `approve`: `begin`): one
+    // edited and approved again since the member's screen showed it is not submitted in its place.
+    d = load_one(&st, &ctx, id).await?;
+    if d.status != "approved" || req.approved_at.is_some_and(|at| d.data.approved_at.as_ref() != Some(&at)) {
+        return Err(AppError::conflict(
+            "disclosure_changed",
+            "This disclosure was changed and approved again meanwhile: review it before recording the submission",
+        ));
+    }
     // Each disclosure starts from the one submitted before it (`base`, by date): dated earlier, it would come first.
     let last = load_all(&st, &ctx).await?.into_iter().rfind(|x| {
         (&x.kind, x.period_start, x.status.as_str()) == (&d.kind, d.period_start, "submitted")
@@ -984,6 +1003,49 @@ async fn submit(
         json!({ "disclosure_id": id, "kind": d.kind, "period_start": d.period_start.to_string() }),
     )
     .await?;
+    tx.commit().await?;
+    Ok(Json(to_json(&st, &ctx, &d).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AssessIn {
+    assessment_on: String,
+}
+
+/// The day the FTA's tax assessment was received, after a disclosure under the rule before 14 April 2026 was submitted
+/// on an audit notice with its penalty estimated to the submission (CD 49/2021 Table 1 item 12(2)(a)): the penalty runs
+/// to that day now. The estimate stays booked on the submission day; the rest is booked today (`postings`).
+async fn assess(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<AssessIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut d = load_one(&st, &ctx, id).await?;
+    let Some(on) =
+        d.submitted_on.filter(|on| d.status == "submitted" && d.kind != "ct" && *on < crate::tax_account::RULE_2026)
+    else {
+        return Err(AppError::conflict(
+            "conflict",
+            "Only a submitted VAT or Excise disclosure of before 14 April 2026 takes it",
+        ));
+    };
+    if !d.data.audit_notified || d.data.assessment_on.is_some() {
+        return Err(AppError::conflict("conflict", "Its penalty is not an estimate waiting for the assessment"));
+    }
+    let today = filings::today();
+    match v::parse_date(&req.assessment_on) {
+        None => return Err(AppError::field("assessment_on", "invalid_date")),
+        Some(x) if x < on || x > today => return Err(AppError::field("assessment_on", "out_of_range")),
+        Some(x) => d.data.assessment_on = Some(x.to_string()),
+    }
+    d.data.assessed_later_on = Some(today.to_string());
+    filings::ensure_unlocked(&st.db, ctx.id, today).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save(&mut tx, &ctx, &d, "submitted").await?;
+    ctx.audit_tx(&mut tx, "disclosure.assessed", json!({ "disclosure_id": id })).await?;
     tx.commit().await?;
     Ok(Json(to_json(&st, &ctx, &d).await?))
 }

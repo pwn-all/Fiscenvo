@@ -126,10 +126,10 @@
 			<p class="small muted">{t('ctx.part_income_hint')}</p>
 			{#each lines as l, i (i)}
 				<div class="row line">
-					<Field id="ctp-pi-p-{i}" label={t('ctx.part_name')} bind:value={l.participation} options={[{ value: '', label: '—' }, ...held.map((p) => ({ value: p.id ?? '', label: p.name }))]} disabled={!editable} />
+					<Field id="ctp-pi-p-{i}" label={t('ctx.part_name')} bind:value={l.participation} options={[{ value: '', label: '—' }, ...held.map((p) => ({ value: p.id ?? '', label: p.name }))]} disabled={!editable} error={adjErrors[`ct.participation_income.${i}.participation`]} />
 					<Field id="ctp-pi-k-{i}" label={t('ctx.part_kind')} bind:value={l.kind} options={PARTICIPATION_KINDS.map((k) => ({ value: k, label: tc('ctx.part_kind', k) }))} disabled={!editable} />
-					<Field id="ctp-pi-d-{i}" label={t('ctx.part_date')} type="date" bind:value={l.date} readonly={!editable} />
-					<Field id="ctp-pi-a-{i}" label={t('ctx.part_amount')} bind:value={l.amount} inputmode="decimal" dir="ltr" readonly={!editable} />
+					<Field id="ctp-pi-d-{i}" label={t('ctx.part_date')} type="date" bind:value={l.date} readonly={!editable} error={adjErrors[`ct.participation_income.${i}.date`]} />
+					<Field id="ctp-pi-a-{i}" label={t('ctx.part_amount')} bind:value={l.amount} inputmode="decimal" dir="ltr" readonly={!editable} error={adjErrors[`ct.participation_income.${i}.amount`]} />
 					{#if editable}<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (inputs.participation_income = lines.filter((_, j) => j !== i))}><Icon name="trash" size={18} /></button>{/if}
 				</div>
 				{#if result(i)}

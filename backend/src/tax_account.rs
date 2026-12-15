@@ -173,6 +173,8 @@ pub struct Obligation {
     #[serde(serialize_with = "ymd")]
     pub period_end: Date,
     pub disclosure_id: Option<Uuid>,
+    /// The FTA's reference of the return or disclosure, as recorded: what tells two disclosures of a period apart.
+    pub reference: Option<String>,
     #[serde(serialize_with = "ymd")]
     pub due: Date,
     pub assessed: Decimal,
@@ -348,6 +350,7 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                 period_start: e.period_start,
                 period_end: origin,
                 disclosure_id: e.disclosure_id,
+                reference: e.reference.clone(),
                 due: e.due_on.unwrap_or(e.on_date),
                 assessed: e.amount,
                 penalties: Decimal::ZERO,
@@ -368,6 +371,7 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                     period_start: e.period_start,
                     period_end: origin,
                     disclosure_id: e.disclosure_id,
+                    reference: e.reference.clone(),
                     due: e.due_on.unwrap_or(e.on_date),
                     assessed: e.amount,
                     penalties: Decimal::ZERO,

@@ -1444,7 +1444,8 @@ arrived. The VAT return lists suspended imports under its data checks as a remin
    credit notes cover every bill of the batch, its page offers no bank file and no sending through the bank: only
    **Mark sent**, which sets the credit off.
 4. If the owner set an amount under **Payment rules** and the batch is above it, another admin or the owner
-   approves it first.
+   approves it first. The review step works the batch out as it would be made: the credit notes set off, the total
+   left to pay, and whether that total needs the approval. Leave "bills due by" empty to see every bill.
 5. Download the **ISO 20022 pain.001** file or the **CSV** (columns as set in Payment rules; each download is kept as
    it left in **Files → Tax archive → Bank files**), upload it in your online banking and choose **Mark sent**. The bills show "payment in progress". **Email remittance advice**
    tells each supplier what you paid.
@@ -2013,12 +2014,19 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
    already notified a tax audit. A VAT or Excise disclosure submitted before 14 April 2026 shows the earlier rule:
-   5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice.
+   5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice. The 4% a month runs to
+   the day the FTA's tax assessment was received: enter it under **Tax assessment received on**; until then the
+   penalty is marked *Estimate*.
 4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
    EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
-   EmaraTax reference (a disclosure changed after approval is saved and approved again first). It is final from
-   then on: its tax is due 20 business days later and appears in the FTA account, the penalty is booked on 7370 Tax
-   penalties, and a later return cannot correct the same box again.
+   EmaraTax reference (a disclosure changed after approval is saved and approved again first; one another member
+   changed and approved again meanwhile is shown again to review instead). It is final from then on: its tax is due
+   20 business days later and appears in the FTA account under its reference, the penalty is booked on 7370 Tax
+   penalties, and a later return cannot correct the same box again. An estimated penalty can still take the
+   assessment's day once it arrives (**Record the assessment**): the rest of the penalty is booked that day.
+
+A Corporate Tax disclosure that leaves less of a Tax Loss transferred to another company of the group names that
+company with the amounts filed and corrected: its own return needs a disclosure too.
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
