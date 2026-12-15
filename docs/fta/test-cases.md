@@ -300,7 +300,7 @@ as a record of attempts. The evidence generator makes those attempts through the
 | `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice, a repeated purchase (same supplier and document number): refused. The repeated purchase is accepted only with an explicit confirmation |
 | `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal, issuing an invoice, adding a fixed asset and running payroll in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense and a journal refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
 | `amendments/expense-history.json`, `amendments/journals.json` | Data Security Controls | An expense amended by the admin (who, when, before, after); a journal on the wrong account, reversed and posted again |
-| `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 11 expenses, all present after the restore |
+| `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 12 expenses, all present after the restore |
 | `audit-log.json` | Audit trail | Every audit entry of all of the above, as the sealed export of Team → Audit trail writes it (Tax → Check a return file verifies it) |
 | `build.json` | Processing Logic | The build that produced the set |
 

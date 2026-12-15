@@ -7,7 +7,8 @@
 	import { errorText, fieldErrors, isAdmin, canWrite, toast, toastError } from '#lib/state.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import type { Disclosure, Filing, TaxAccount } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -15,7 +16,7 @@
 	let { cid, kind, start, f, onchange }: { cid: string; kind: string; start: string; f: Filing; onchange: () => void } = $props();
 	let acc = $state<TaxAccount | null>(null);
 	let vds = $state<Disclosure[]>([]);
-	let pay = $state({ amount: '', on_date: today(), reference: '' });
+	let pay = $state({ amount: '', on_date: uaeToday(), reference: '' });
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
 	let failed = $state('');
@@ -36,7 +37,7 @@
 			acc = await post<TaxAccount>(`/api/companies/${cid}/tax-account/entries`, {
 				entry: 'payment', kind, period_start: start, amount: decimalInput(pay.amount.trim() || '0').trim(), on_date: pay.on_date, reference: pay.reference.trim() || undefined
 			});
-			pay = { amount: '', on_date: today(), reference: '' };
+			pay = { amount: '', on_date: uaeToday(), reference: '' };
 			toast(t('fa.recorded'));
 		} catch (e) {
 			errors = fieldErrors(e);

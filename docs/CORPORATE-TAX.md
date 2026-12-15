@@ -592,8 +592,10 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    the members' pre-grouping balances after the period follow. The tax follows at 9% above the band, less the
    credits. `?preview=true` shows the figures before and after, the difference, the route, the deadline (20 Business
    Days from finding the error) and the penalty (1% a month or part from the day after the due date, 15% more after an
-   audit notice); without it, the disclosure is recorded as submitted on EmaraTax with its reference and date (owner of
-   every member), final, in order (`409 disclosure_order`), and refused when it changes nothing (`409 no_difference`).
+   audit notice) up to the submission day entered (today when none is entered, or one in the future or before the
+   error was found); the screen works it out again when that day changes before recording; without it, the disclosure
+   is recorded as submitted on EmaraTax with its reference and date (owner of every member), final, in order
+   (`409 disclosure_order`), and refused when it changes nothing (`409 no_difference`).
    The report of the filed period keeps showing the return as filed, with its disclosures. Later periods replay from
    the last disclosure, through the group returns filed after it, which keep what they used
    (`corporate_tax::losses_through`); one that used more losses or pre-grouping losses than now reach it, or less than
@@ -815,7 +817,7 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
 | GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future); DELETE `?start=` → 204 (409 `disclosed`) |
-| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[] }`; a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date |
+| POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[] }`; a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership }[] }`; PUT `{ from, to, period_start, amount, ownership, confirmed }` (amount 0 takes it back) → the same |
 
 ```ts
@@ -835,7 +837,8 @@ type Manual = { party: string; type: string; income: boolean; amount: string; de
 type Exemption = { category: 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i'; applied_on?: string;
                    approved_ref?: string /* ≤ 50 */; effective_from?: string };
 // Profile: exemption?: Exemption (counts only with exempt: true); bank_or_insurer: boolean; listed?: boolean
-// (shares on a Recognised Stock Exchange: no continuity test, Art. 39(3));
+// (shares on a Recognised Stock Exchange: no continuity test, Art. 39(3)); regulated?: boolean (under the regulatory
+// oversight of a competent authority in the State: no Market Value limit for Connected Persons, Art. 36(6)(b));
 // interest_accounts: string[] (≤ 50 income or cost codes)
 // PeriodInputs (PUT /filings/ct/:start `ct`): qfzp_conditions?: { adequate_assets?, adequate_employees?,
 // adequate_opex?, audited_accounts?, no_election?, transfer_pricing?, tp_documentation?, substance? (older): boolean };

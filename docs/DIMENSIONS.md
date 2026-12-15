@@ -98,6 +98,8 @@ returns a column per value (an archived one when it has postings), one for the u
 total: the columns add up to the total account by account, to the fils, on either basis. A filtered trial balance
 need not balance: balance-sheet lines are usually unassigned. Select an account amount to open its general ledger
 for that column, including the unassigned share. The account name and total open the whole company’s ledger.
+A balance sheet or trial balance is as of `to` (`from` is the profit and loss's only; the screen leaves it out). The
+columns have no PDF, XLSX or CSV download yet: those buttons are off while the columns show.
 
 - **Budgets** can be for one value (`value_id`): their actuals are that value's share ([BUDGETS.md](BUDGETS.md)).
 - **Custom reports**: the ledger postings source has a field per dimension (`dim.<id>`, by value name) to group or

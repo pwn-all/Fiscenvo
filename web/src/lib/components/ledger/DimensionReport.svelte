@@ -12,10 +12,13 @@
 
 	type Report = ProfitAndLoss | TrialBalance | BalanceSheet;
 	type Result = { dimension: { id: string; name: string }; report: string; columns: { value_id: string | null; name: string | null; archived: boolean; report: Report }[]; total: Report };
-	let data = $state<Result | null>(null);
+	// The answer and the report it is of: switching reports never renders one report's answer as another.
+	let result = $state<Result | null>(null);
+	const data = $derived(result?.report === report ? result : null);
 	let error = $state('');
 	let loading = $state(false);
-	const path = $derived(`/api/companies/${cid}/ledger/reports/by-dimension?dimension=${dimension}&report=${report}&from=${from}&to=${to}&as_of=${to}&basis=${basis}`);
+	// A balance sheet or trial balance is as of `to` (the server starts its year itself): the hidden `from` is not sent.
+	const path = $derived(`/api/companies/${cid}/ledger/reports/by-dimension?dimension=${dimension}&report=${report}${report === 'pl' ? `&from=${from}` : ''}&to=${to}&as_of=${to}&basis=${basis}`);
 	$effect(() => {
 		const p = path;
 		untrack(async () => {
@@ -24,8 +27,10 @@
 			error = '';
 			try {
 				const r = await get<Result>(p);
-				if (p === path) data = r;
+				if (p === path) result = r;
 			} catch (e) {
+				if (p !== path) return;
+				result = null; // not the figures of the dates now shown
 				error = errorText(e);
 			} finally {
 				loading = false;

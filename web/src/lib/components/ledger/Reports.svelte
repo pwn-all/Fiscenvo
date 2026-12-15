@@ -182,8 +182,9 @@
 		</div>
 		<div class="row">
 			{#if kind || view === 'gl' || aging}
-				<button class="btn" onclick={() => file('pdf')} disabled={!data}><Icon name="download" size={18} />PDF</button>
-				<button class="btn" onclick={() => file('xlsx')} disabled={!data}>XLSX</button>
+				<!-- A column per dimension value has no download: the statement files are of the whole company. -->
+				<button class="btn" onclick={() => file('pdf')} disabled={!data || columns}><Icon name="download" size={18} />PDF</button>
+				<button class="btn" onclick={() => file('xlsx')} disabled={!data || columns}>XLSX</button>
 			{/if}
 			<button class="btn" onclick={() => (kind || view === 'gl' ? file('csv') : exportCsv())} disabled={!data || columns}><Icon name="download" size={18} />CSV</button>
 		</div>
@@ -246,7 +247,7 @@
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 	{#if columns}
-		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={(code, value) => drill(code, { key: 'period', from, to }, value)} />
+		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={(code, value) => drill(code, { key: 'period', from: view === 'pl' ? from : null, to }, value)} />
 	{:else}
 	<section class="card flush" class:dim={loading} aria-busy={loading}>
 		{#if stmt}

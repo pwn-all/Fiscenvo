@@ -379,8 +379,8 @@ e-invoicing system.
   on or before the invoice (`customer.self_billing_agreed: required` / `out_of_range`), without the
   supplier's TRN, TIN and legal ID or our TRN, when no line is taxable (`lines: not_taxable`) or a taxed discount
   or charge sits on exempt and out-of-scope lines only (ibr-151-ae: `adjustments.N.tax_category: invalid`), for a
-  credit transfer (the payee's IBAN would be the supplier's, which the app does not keep:
-  `payment_means: requires_supplier_iban`), for reverse-charge lines and for flags other than summary
+  credit transfer to a supplier whose profile has no IBAN (`payment_means: no_supplier_iban`: the payee is the
+  supplier, see [payment means](#payment-means) above), for reverse-charge lines and for flags other than summary
   invoice and continuous supply.
 - **Numbering:** a series of its own, `SB-00001`, `SB-00002`, …
 - **XML:** PINT AE Self-Billing 1.0.5: `CustomizationID urn:peppol:pint:selfbilling-1@ae-1`, `ProfileID
@@ -1127,10 +1127,12 @@ then on it is an e-invoice like any other (Art. 4(3)).
 group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its own Corporate Tax TRN, not the
 group representative's (MoF Mandatory Fields v1.1 §2; Guidelines §13.2). The TIN then defaults from the
 Corporate Tax TRN, never from the VAT TRN, and saving the profile without either is refused (`422 tin:
-required`). The seller's tax registration identifier (IBT-032) is not written: PINT AE 1.0.4 does not allow
-it next to the group TRN (IBR-134-AE: the seller VAT identifier IBT-031 is required on a tax invoice; IBR-178-AE
-and IBR-133-AE: with IBT-032 present, no seller tax scheme may be `VAT`), so a member writes the group TRN as
-IBT-031 and its own TIN as its endpoint (IBT-034), which is what identifies it on Peppol
+required`). A member writes the group TRN as the seller VAT identifier (IBT-031, required on a tax invoice:
+IBR-134-AE; MoF Mandatory Fields, field 15) and its own TIN as its endpoint (IBT-034), which is what identifies it
+on Peppol. The seller's tax registration identifier (IBT-032) is not written: no mandatory field asks for it on a
+tax invoice. PINT AE 1.0.5 would accept it in a second seller tax scheme group whose scheme is not `VAT`
+(IBR-178-AE, IBR-133-AE; the 1.0.5 release notes reword IBR-178-AE, which read as if `VAT` were then not allowed,
+with the test unchanged)
 ([rules](https://docs.peppol.eu/poac/ae/pint-ae/trn-invoice/rule/PINT-jurisdiction-aligned-rules/), checked
 15 December 2026). Once the group is registered on **Consolidation** ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)),
 a member's documents carry the registration's group TRN from its first day in the group whatever TRN its profile

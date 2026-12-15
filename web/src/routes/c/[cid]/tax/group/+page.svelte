@@ -6,7 +6,8 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
@@ -158,8 +159,10 @@
 	let vd = $state<{ rows: VdRow[]; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
 	let vdErrs = $state<Record<string, string>>({});
 	let vdBusy = $state(false);
+	// The submission day the shown penalty was worked out for: another is checked again before it is recorded.
+	let vdCheckedOn = $state('');
 	function openDisclosure() {
-		vd = { rows: [{ company: group?.tax_group?.parent ?? '', amount: '', note: '' }], reason: '', aware_on: today(), audit_notified: false, submitted_on: today(), reference: '', view: null };
+		vd = { rows: [{ company: group?.tax_group?.parent ?? '', amount: '', note: '' }], reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
 		vdErrs = {};
 	}
 	async function disclose(e: SubmitEvent, record: boolean) {
@@ -170,8 +173,10 @@
 		const body = { ...vd, start, view: undefined, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
 		try {
 			const view = await post<GroupDisclosureView>(`/api/groups/${selected}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
-			if (!record) vd.view = view;
-			else {
+			if (!record) {
+				vd.view = view;
+				vdCheckedOn = body.submitted_on;
+			} else {
 				vd = null;
 				toast(t('tg.vd_recorded'));
 				await loadReport(selected, start);
@@ -348,9 +353,10 @@
 						<span class="row">
 							{#if report?.filed}
 								<span class="badge ok">{t('ctx.tg_filed_on', { date: date(report.filed.filed_on), ref: report.filed.reference ?? '—' })}</span>
-								<button class="btn sm ghost" onclick={unfile}>{t('ctx.tg_unfile')}</button>
-							{:else if report && report.period.end < today()}
-								<button class="btn sm" onclick={() => (filing = { filed_on: today(), reference: '' })}><Icon name="check" size={16} />{t('fw.mark_filed')}</button>
+								<!-- A return with a voluntary disclosure stays filed (`unfile_period`: 409 disclosed). -->
+								{#if !report.disclosures?.length}<button class="btn sm ghost" onclick={unfile}>{t('ctx.tg_unfile')}</button>{/if}
+							{:else if report && report.period.end < uaeToday()}
+								<button class="btn sm" onclick={() => (filing = { filed_on: uaeToday(), reference: '' })}><Icon name="check" size={16} />{t('fw.mark_filed')}</button>
 							{/if}
 							{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
 								<button class="btn sm ghost" onclick={() => exportAs(f)} disabled={!report}><Icon name="download" size={16} />{f.toUpperCase()}</button>
@@ -431,6 +437,7 @@
 									</li>
 								{/each}
 							</ul>
+							<p class="small muted">{t('err.disclosed')}</p>
 						{:else}
 							<p class="small muted">{t('vd.none')}</p>
 						{/if}
@@ -519,7 +526,7 @@
 		</form>
 	{:else if vd?.view}
 		{@const x = vd.view}
-		<form class="stack" onsubmit={(e) => disclose(e, true)} novalidate>
+		<form class="stack" onsubmit={(e) => disclose(e, vd!.submitted_on === vdCheckedOn)} novalidate>
 			<div class="vd-grid">
 				<span class="blank"></span><span class="small muted num">{t('vd.before')}</span><span class="small muted num">{t('vd.after')}</span>
 				{#each vdLines(x) as [key, before, after] (key)}
@@ -542,7 +549,7 @@
 			</div>
 			<div class="row between wrap">
 				<button type="button" class="btn ghost" onclick={() => (vd!.view = null)}>{t('tg.vd_edit')}</button>
-				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : t('vd.submit')}</button>
+				<button class="btn primary" type="submit" disabled={vdBusy}>{vdBusy ? t('common.loading') : vd.submitted_on === vdCheckedOn ? t('vd.submit') : t('tg.vd_check')}</button>
 			</div>
 		</form>
 	{/if}

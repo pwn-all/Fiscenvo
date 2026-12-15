@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -41,27 +42,31 @@
 		try {
 			const qs = new URLSearchParams(Object.entries({ from, to }).filter(([, v]) => v));
 			items = await get<Expense[]>(`/api/companies/${cid}/expenses${qs.size ? `?${qs}` : ''}`);
-			// Deep link from tax checks: /expenses?open=<id>
-			const want = page.url.searchParams.get('open');
-			const hit = want && items.find((e) => e.id === want);
-			if (hit) edit(hit);
-			else if (page.url.searchParams.has('new')) {
-				// Dashboard quick action; the received-invoice inbox also starts the supplier advance it needs.
-				const q = page.url.searchParams;
-				const keys = ['category', 'treatment', 'vat_amount', 'supplier_name', 'supplier_trn', 'currency', 'net_amount', 'description'] as const;
-				prefill = Object.fromEntries(keys.filter((k) => q.get(k)).map((k) => [k, q.get(k)!])) as Partial<ExpenseInput>;
-				edit(null);
-			}
 		} catch (e) {
 			error = errorText(e);
 		}
+	}
+
+	/** The page's deep link, once: a filter reloads the list only, and the link leaves the address (a reload of the page
+	 * does not start the same supplier advance again). */
+	function openLinked() {
+		const q = page.url.searchParams;
+		// From tax checks: /expenses?open=<id>
+		const hit = items?.find((e) => e.id === q.get('open'));
+		if (hit) edit(hit);
+		else if (q.has('new')) {
+			// Dashboard quick action; the received-invoice inbox also starts the supplier advance it needs.
+			const keys = ['category', 'treatment', 'vat_amount', 'supplier_name', 'supplier_trn', 'currency', 'net_amount', 'description'] as const;
+			edit(null, Object.fromEntries(keys.filter((k) => q.get(k)).map((k) => [k, q.get(k)!])) as Partial<ExpenseInput>);
+		}
+		if (hit || q.has('new')) goto(page.url.pathname, { replace: true, shallow: true });
 	}
 
 	$effect(() => {
 		cid;
 		untrack(() => {
 			items = null;
-			load();
+			load().then(openLinked);
 			get<AiSettings>(`/api/companies/${cid}/ai`).then((s) => (aiEnabled = s.ai_enabled && s.provider !== 'none'), () => {});
 		});
 	});
@@ -88,8 +93,10 @@
 		}
 	}
 
-	function edit(e: Expense | null) {
+	/** Opens an expense, or a new one (filled from `fill`, a deep link's fields). */
+	function edit(e: Expense | null, fill?: Partial<ExpenseInput>) {
 		editing = e;
+		prefill = fill;
 		correcting = false;
 		confirmForm = { number: '', date: e?.date ?? '', received_on: '' };
 		confirmErrs = {};

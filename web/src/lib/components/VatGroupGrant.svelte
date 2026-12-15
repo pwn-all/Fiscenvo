@@ -20,12 +20,15 @@
 		}
 	});
 
-	async function save(on: boolean) {
+	/** `box`: the switch, set back to what is saved when the change is refused. */
+	async function save(box: HTMLInputElement) {
+		const on = box.checked;
 		busy = true;
 		try {
 			grant = await put<Grant>(path, { on });
 			toast(t(on ? 'vg.grant_on' : 'vg.grant_off'));
 		} catch (e) {
+			if (grant) box.checked = grant.on;
 			toastError(e);
 		} finally {
 			busy = false;
@@ -43,7 +46,7 @@
 			<div class="alert warn" role="status">{t('vg.grant_unavailable')}</div>
 		{:else}
 			<label class="check top">
-				<input type="checkbox" checked={grant.on} disabled={!isOwner() || busy} onchange={(e) => save(e.currentTarget.checked)} aria-describedby="vg-grant-hint" />
+				<input type="checkbox" checked={grant.on} disabled={!isOwner() || busy} onchange={(e) => save(e.currentTarget)} aria-describedby="vg-grant-hint" />
 				<span class="stack tight">
 					<span>{t('vg.grant_switch')}</span>
 					<span id="vg-grant-hint" class="small muted">{t('vg.grant_hint')}</span>

@@ -2054,6 +2054,20 @@ async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
         (Some("36000.00"), Some("required"), Some("1080.00"))
     );
     assert_eq!(seen["lines"][1]["pre_grouping_used"], "50000.00");
+    // The preview dates the penalty on the submission day entered: 20 November is two months or part.
+    let earlier = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-11-20"))).await;
+    assert_eq!(
+        (
+            earlier["submitted_on"].as_str(),
+            earlier["penalty"]["months"].as_u64(),
+            earlier["penalty"]["amount"].as_str()
+        ),
+        (Some("2026-11-20"), Some(2), Some("720.00")),
+        "{earlier}"
+    );
+    // A day no submission may have (before the error was found) is left out, not refused: today's penalty is shown.
+    let early = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-11-19"))).await;
+    assert_eq!(early["submitted_on"], Value::Null);
     // A preview records nothing; the submission needs its reference.
     assert_eq!(ceo.ok("GET", &report, None).await["result"]["pre_grouping_used"], "300000.00");
     let mut missing = body(rows.clone(), "2026-12-01");
