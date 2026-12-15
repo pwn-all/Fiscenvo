@@ -269,11 +269,12 @@ the system. A date later than that silences a supplier the Minister excludes.
 
 ### A batch, step by step
 
-1. **Account**: the bank account to pay from (not a credit card; it needs its IBAN, and its BIC if the bank
-   wants one in the file), the payment date (today to one year ahead) and "bills due by".
-2. **Bills**: the owed bills in the account's currency due by that date. A bill can be picked when its
-   supplier's profile has an IBAN (otherwise "Add bank details" opens the supplier); bills already in a batch
-   show it and cannot be picked twice (one live batch per bill, enforced by the database).
+1. **Account**. Choose a bank account, payment method, payment date (today in the UAE to 365 days ahead)
+   and "bills due by". A transfer needs the account's IBAN and, if the bank requires it in the file, the BIC.
+2. **Bills**. Pick unpaid bills in the account's currency due by the chosen date. Transfers require a supplier
+   profile with an IBAN. Cheques need only the payee profile. A utility bill can be paid through the bank
+   connection without the supplier's IBAN. Reloading keeps each selection still eligible for that method.
+   Bills already in a batch show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
    against those bills at once, oldest first, up to what is left to pay: one supplier's transfer is never

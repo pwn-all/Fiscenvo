@@ -98,7 +98,8 @@
 	}
 
 	// An account's amount in a statement: its general ledger for that column's dates (a balance from the year's start).
-	function drill(code: string, c: StatementColumn) {
+	function drill(code: string, c: StatementColumn, value = dimValue) {
+		dimValue = value;
 		account = code;
 		glTo = c.to ?? to;
 		glFrom = c.from ?? `${glTo.slice(0, 4)}-01-01`;
@@ -226,7 +227,7 @@
 		/>
 		{/if}
 		{#if dims.length && (view === 'pl' || view === 'bs' || view === 'tb' || view === 'gl')}
-			<Field id="lg-dim" label={t('dim.filter')} bind:value={dimension} options={[{ value: '', label: t('dim.all') }, ...dims.map((d) => ({ value: d.id, label: d.name }))]} />
+			<Field id="lg-dim" label={t('dim.filter')} bind:value={dimension} oninput={() => (dimValue = 'columns')} options={[{ value: '', label: t('dim.all') }, ...dims.map((d) => ({ value: d.id, label: d.name }))]} />
 			{#if dimension}
 				<Field
 					id="lg-dim-value"
@@ -245,7 +246,7 @@
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
 	{#if columns}
-		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={(code) => drill(code, { key: 'period', from, to })} />
+		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={(code, value) => drill(code, { key: 'period', from, to }, value)} />
 	{:else}
 	<section class="card flush" class:dim={loading} aria-busy={loading}>
 		{#if stmt}

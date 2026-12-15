@@ -87,7 +87,8 @@ what no value of that dimension takes). Each line counts with its share of the v
 rounded, the last value of the line taking the rounding). `GET /ledger/reports/by-dimension?dimension=<id>&report=pl|tb|bs`
 returns a column per value (an archived one when it has postings), one for the unassigned part and the company's
 total: the columns add up to the total account by account, to the fils, on either basis. A filtered trial balance
-need not balance: balance-sheet lines are usually unassigned.
+need not balance: balance-sheet lines are usually unassigned. Select an account amount to open its general ledger
+for that column, including the unassigned share. The account name and total open the whole company’s ledger.
 
 - **Budgets** can be for one value (`value_id`): their actuals are that value's share ([BUDGETS.md](BUDGETS.md)).
 - **Custom reports**: the ledger postings source has a field per dimension (`dim.<id>`, by value name) to group or
@@ -97,7 +98,8 @@ need not balance: balance-sheet lines are usually unassigned.
 ## Income accounts per line
 
 - An invoice line's `account` is an income account of the chart (`422 lines.N.account: invalid` otherwise; the VAT
-  accounts are never income accounts). Left out, it is the item's `sales_account`, else 4000 Sales. Lines that book no
+  accounts are never income accounts). Left out, it is the item's `sales_account`, else 4000 Sales. Choose **No override**
+  for this default or select **4000** explicitly to override another sales account on the item. Lines that book no
   revenue (a deposit deducted, an asset sold, retention) carry none.
 - An item's `purchase_account` (an expense account) is the account of the lines of purchase-order bills for it when it
   is not stock-tracked; stock stays on cost of sales until its receipt moves it to inventory.

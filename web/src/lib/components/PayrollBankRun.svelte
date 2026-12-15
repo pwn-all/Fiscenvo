@@ -4,7 +4,8 @@
 	// then what the bank did with it. Hidden when the bank connection does not take salary files.
 	import { post } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import type { BankFile, PayrollBank, Run } from '#lib/payroll.ts';
 	import Field from './Field.svelte';
@@ -22,13 +23,13 @@
 
 	let confirming = $state(false);
 	let checked = $state(false);
-	let valueDate = $state(today());
+	let valueDate = $state(uaeToday());
 	let errs = $state<Record<string, string>>({});
 	let busy = $state('');
 
 	function ask() {
 		checked = false;
-		valueDate = today();
+		valueDate = uaeToday();
 		errs = {};
 		confirming = true;
 	}
@@ -122,7 +123,7 @@
 		<div class="alert {bank.sandbox ? 'info' : 'danger'} mode" role="alert"><Icon name={bank.sandbox ? 'shield' : 'wallet'} size={18} /><strong>{bank.sandbox ? t('pbk.confirm_sandbox') : t('pbk.confirm_live')}</strong></div>
 		<p>{t('pbk.confirm_summary', { n: run.totals.employees, amount: money(run.totals.net), account })}</p>
 		{#if file?.status !== 'unknown'}
-			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={today()} hint={t('pbk.value_date_hint')} error={errs.value_date} />
+			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={uaeToday()} hint={t('pbk.value_date_hint')} error={errs.value_date} />
 		{/if}
 		<label class="row tight check"><input type="checkbox" bind:checked />{t('pbk.confirm_check')}</label>
 		<div class="row end wrap">

@@ -8,7 +8,7 @@
 	import { date, money } from '#lib/format.ts';
 	import { accountName, type BalanceSheet, type Basis, type PlGroup, type ProfitAndLoss, type TrialBalance } from '#lib/ledger.ts';
 
-	let { cid, report, dimension, from, to, basis, ondrill }: { cid: string; report: 'pl' | 'tb' | 'bs'; dimension: string; from: string; to: string; basis: Basis; ondrill: (code: string) => void } = $props();
+	let { cid, report, dimension, from, to, basis, ondrill }: { cid: string; report: 'pl' | 'tb' | 'bs'; dimension: string; from: string; to: string; basis: Basis; ondrill: (code: string, value: string) => void } = $props();
 
 	type Report = ProfitAndLoss | TrialBalance | BalanceSheet;
 	type Result = { dimension: { id: string; name: string }; report: string; columns: { value_id: string | null; name: string | null; archived: boolean; report: Report }[]; total: Report };
@@ -33,7 +33,7 @@
 		});
 	});
 
-	const all = $derived(data ? [...data.columns.map((c) => ({ name: c.name ?? t('dim.unassigned'), archived: c.archived, report: c.report })), { name: t('lg.total'), archived: false, report: data.total }] : []);
+	const all = $derived(data ? [...data.columns.map((c) => ({ value: c.value_id ?? 'none', name: c.name ?? t('dim.unassigned'), archived: c.archived, report: c.report })), { value: 'columns', name: t('lg.total'), archived: false, report: data.total }] : []);
 	// Rows: every account any column has, in code order, with its amount in each column.
 	type Row = { code: string; name: string; group?: string; amounts: string[] };
 	const rows = $derived.by((): Row[] => {
@@ -69,6 +69,15 @@
 	const cell = (v: string | undefined) => (Number(v) ? money(v!) : '—');
 </script>
 
+{#snippet accountRow(r: Row)}
+	<tr>
+		<td><button type="button" title={t('st.open_ledger')} onclick={() => ondrill(r.code, 'columns')}><span class="code">{r.code}</span>{accountName(r)}</button></td>
+		{#each all as c, i (i)}
+			<td class="num"><button type="button" title={t('st.open_ledger')} onclick={() => ondrill(r.code, c.value)}>{cell(r.amounts[i])}</button></td>
+		{/each}
+	</tr>
+{/snippet}
+
 {#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 <section class="card flush" class:dim={loading} aria-busy={loading}>
 	{#if data}
@@ -94,7 +103,7 @@
 							{#if list.length}
 								<tr class="group"><th colspan={all.length + 1}>{t(`lg.pl.${g.group}`)}</th></tr>
 								{#each list as r (r.code)}
-									<tr class="link" onclick={() => ondrill(r.code)}><td><span class="code">{r.code}</span>{accountName(r)}</td>{#each r.amounts as a, i (i)}<td class="num">{cell(a)}</td>{/each}</tr>
+									{@render accountRow(r)}
 								{/each}
 								<tr class="sub"><td>{t('lg.total')} {t(`lg.pl.${g.group}`).toLowerCase()}</td>{#each all as c, i (i)}<td class="num">{money((c.report as ProfitAndLoss)[g.total] as string)}</td>{/each}</tr>
 							{/if}
@@ -105,14 +114,17 @@
 						{#each bsGroups as g (g.group)}
 							<tr class="group"><th colspan={all.length + 1}>{t(g.title)}</th></tr>
 							{#each rows.filter((r) => r.group === g.group) as r (r.code)}
-								<tr class="link" onclick={() => ondrill(r.code)}><td><span class="code">{r.code}</span>{accountName(r)}</td>{#each r.amounts as a, i (i)}<td class="num">{cell(a)}</td>{/each}</tr>
+								{@render accountRow(r)}
 							{/each}
-							{#if g.group === 'equity'}<tr><td>{t('lg.bs.current_year')}</td>{#each all as c, i (i)}<td class="num">{money((c.report as BalanceSheet).current_year_earnings)}</td>{/each}</tr>{/if}
+							{#if g.group === 'equity'}
+								<tr><td>{t('lg.bs.prior_years')}</td>{#each all as c, i (i)}<td class="num">{money((c.report as BalanceSheet).prior_years_earnings)}</td>{/each}</tr>
+								<tr><td>{t('lg.bs.current_year')}</td>{#each all as c, i (i)}<td class="num">{money((c.report as BalanceSheet).current_year_earnings)}</td>{/each}</tr>
+							{/if}
 							<tr class="sub"><td>{t('lg.total')}</td>{#each all as c, i (i)}<td class="num">{money((c.report as BalanceSheet)[g.total])}</td>{/each}</tr>
 						{/each}
 					{:else}
 						{#each rows as r (r.code)}
-							<tr class="link" onclick={() => ondrill(r.code)}><td><span class="code">{r.code}</span>{accountName(r)}</td>{#each r.amounts as a, i (i)}<td class="num">{cell(a)}</td>{/each}</tr>
+							{@render accountRow(r)}
 						{/each}
 					{/if}
 				</tbody>
@@ -137,6 +149,19 @@
 	th.total,
 	td.num:last-child {
 		font-weight: 600;
+	}
+	td button {
+		border: 0;
+		background: none;
+		padding: 0;
+		font: inherit;
+		color: inherit;
+		cursor: pointer;
+	}
+	td button:hover,
+	td button:focus-visible {
+		color: var(--accent);
+		text-decoration: underline;
 	}
 	.code {
 		display: inline-block;

@@ -352,7 +352,7 @@ ministry's answers. Saved with the payroll settings (sealed, rotated, backed up)
 
 **Sending a run.** An approved run that is not paid yet shows **Send to the bank**. The confirmation says in capitals
 whether the connection is the bank's **test environment** (no real money moves) or a **live** bank, shows the
-number of employees, the net total and the account, takes the payment date (today, or up to 30 days ahead) and
+number of employees, the net total and the account, takes the payment date (today in the UAE, or up to 30 days ahead) and
 needs a tick before it sends. The request repeats what was confirmed (`mode: "sandbox" | "live"`): if the bank
 connection changed meanwhile, nothing is sent (`409 bank_mode_changed`).
 
