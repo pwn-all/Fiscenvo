@@ -149,7 +149,7 @@ async fn payroll_wps_and_gratuity() {
         StatusCode::CONFLICT,
         "drafts have no SIF"
     );
-    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{rid}")).await;
     assert_eq!(
         ceo.call("GET", &format!("{base}/payroll/runs/{rid}/sif"), None).await.0,
         StatusCode::CONFLICT,
@@ -217,7 +217,7 @@ async fn payroll_wps_and_gratuity() {
     let dec = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
     let dec_id = dec["id"].as_str().unwrap();
     assert_eq!(dec["totals"]["net"], "20000.00", "8,500 + 11,500 for full months");
-    ceo.ok("POST", &format!("{base}/payroll/runs/{dec_id}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{dec_id}")).await;
     ceo.ok("POST", &format!("{base}/payroll/runs/{dec_id}/paid"), Some(json!({ "date": "2027-01-05" }))).await;
     let mut costs = async |from: &str, to: &str, basis: &str| {
         let q = format!("{base}/ledger/reports/profit-and-loss?from={from}&to={to}&basis={basis}");
@@ -328,7 +328,7 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
     // A payment keeps the account it was made from when the payroll account changes later.
     let oct = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-10" }))).await;
     let oct = oct["id"].as_str().unwrap();
-    ceo.ok("POST", &format!("{base}/payroll/runs/{oct}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{oct}")).await;
     ceo.ok("POST", &format!("{base}/payroll/runs/{oct}/paid"), Some(json!({ "date": "2026-10-28" }))).await;
     let wps = json!({ "employer_id": "330894", "routing_code": "203526101", "payment_account": "1000" });
     ceo.ok("PUT", &format!("{base}/payroll/settings"), Some(wps)).await;
@@ -361,6 +361,7 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
 
     // An approval that read the draft before another save landed would book the old figures: refused.
     let dec = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let reviewed = json!({ "updated_at": dec["updated_at"] });
     let dec = dec["id"].as_str().unwrap().to_string();
     let mut tx = db.begin().await.unwrap();
     sqlx::query("UPDATE payroll_runs SET updated_at = now() WHERE id = $1::uuid")
@@ -369,14 +370,14 @@ async fn payroll_runs_and_settings_survive_concurrent_changes() {
         .await
         .unwrap();
     let (mut tab, url) = (ceo.clone(), format!("{base}/payroll/runs/{dec}/approve"));
-    let (approved, _) = tokio::join!(tab.call("POST", &url, None), async move {
+    let (approved, _) = tokio::join!(tab.call("POST", &url, Some(reviewed)), async move {
         // Approval now locks this month's runs before checking salary coverage.
         common::wait_blocked(db, 1, "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
             .await;
         tx.commit().await.unwrap();
     });
     assert_eq!((approved.0, approved.1["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
-    assert_eq!(ceo.ok("POST", &format!("{base}/payroll/runs/{dec}/approve"), None).await["status"], "approved");
+    assert_eq!(ceo.approve_payroll(&format!("{base}/payroll/runs/{dec}")).await["status"], "approved");
 }
 
 /// An employee with this nationality, pay and (optionally) pension insurance.
@@ -491,18 +492,22 @@ async fn pensions_minimum_wage_and_the_wps_calendar() {
     let jul = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-07" }))).await;
     let jul_id = jul["id"].as_str().unwrap().to_string();
     let (i, _) = line_of(&jul, &hamad);
-    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{jul_id}/approve")), None).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{jul_id}"))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
     assert_eq!(err["fields"].as_object().unwrap().len(), 1, "only Hamad: {err}");
     assert_eq!(err["fields"][format!("lines.{i}")], "below_emirati_minimum_wage");
     let (status, err) = ceo
-        .call("POST", &p(&format!("payroll/runs/{jul_id}/approve")), Some(json!({ "minimum_wage_override": "x" })))
+        .call(
+            "POST",
+            &p(&format!("payroll/runs/{jul_id}/approve")),
+            Some(json!({ "updated_at": jul["updated_at"], "minimum_wage_override": "x" })),
+        )
         .await;
     assert_eq!(
         (status, err["fields"]["minimum_wage_override"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("too_short"))
     );
-    let why = json!({ "minimum_wage_override": "Raised to AED 6,000 from August, signed addendum on file" });
+    let why = json!({ "updated_at": jul["updated_at"], "minimum_wage_override": "Raised to AED 6,000 from August, signed addendum on file" });
     let approved = ceo.ok("POST", &p(&format!("payroll/runs/{jul_id}/approve")), Some(why)).await;
     assert_eq!(approved["minimum_wage_override"]["employees"], json!([hamad["id"]]));
     let audited: i64 = sqlx::query_scalar(
@@ -564,7 +569,7 @@ async fn pensions_minimum_wage_and_the_wps_calendar() {
         ),
         (Some("invalid"), Some("required"))
     );
-    let approved = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    let approved = ceo.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     assert_eq!(approved["warnings"], json!([{ "code": "under_85", "employee_id": ravi["id"] }]));
     assert_eq!(approved["due_on"], "2026-12-01", "wages are due on the 1st of the next month");
 
@@ -721,7 +726,7 @@ async fn loans_final_settlement_and_experience_certificate() {
         { "kind": "advance", "amount": "1000", "loan_id": loan_id }, { "kind": "other", "amount": "4001" }] }] })),
     )
     .await;
-    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{oct_id}/approve")), None).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     assert_eq!(
         (status, err["fields"][format!("lines.{i}.deductions")].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_legal_limit"))
@@ -733,7 +738,7 @@ async fn loans_final_settlement_and_experience_certificate() {
         { "kind": "advance", "amount": "1000", "loan_id": loan_id }, { "kind": "other", "amount": "4000" }] }] })),
     )
     .await;
-    ceo.ok("POST", &p(&format!("payroll/runs/{oct_id}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     // Its terms are fixed once an approved run recovered from it; the note is not.
     let mut changed = with_consent.clone();
     changed["instalment"] = json!("500");
@@ -757,7 +762,7 @@ async fn loans_final_settlement_and_experience_certificate() {
         Some(json!({ "lines": [{ "employee_id": lid, "deduction_items": [] }] })),
     )
     .await;
-    ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     // Omar's advance starts in January: nothing before.
     let mut omar_advance = advance.clone();
     for (k, v) in [
@@ -773,7 +778,7 @@ async fn loans_final_settlement_and_experience_certificate() {
     let dec_id = dec_run["id"].as_str().unwrap().to_string();
     assert_eq!(dec(&line_of(&dec_run, &lina).1["deduction_items"][0]["amount"]), Decimal::from(1000));
     assert!(line_of(&dec_run, &omar).1.get("deduction_items").is_none(), "{dec_run}");
-    ceo.ok("POST", &p(&format!("payroll/runs/{dec_id}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{dec_id}"))).await;
     let statement = ceo.ok("GET", &p(&format!("payroll/loans?employee_id={lid}")), None).await;
     assert_eq!(
         (dec(&statement[0]["balance"]), statement[0]["recoveries"].as_array().unwrap().len()),
@@ -832,7 +837,7 @@ async fn loans_final_settlement_and_experience_certificate() {
         StatusCode::CONFLICT,
         "one per employee"
     );
-    ceo.ok("POST", &p(&format!("payroll/runs/{sid}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{sid}"))).await;
     let omar_now = ceo.ok("GET", &p(&format!("employees/{oid}")), None).await;
     assert_eq!(omar_now["end_date"], "2026-12-31", "the settlement ends the employment");
     // 2300 holds only the others' accrual: his provision was used, the difference is in 6310.
@@ -862,7 +867,7 @@ async fn loans_final_settlement_and_experience_certificate() {
     let jan = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
     let jan_id = jan["id"].as_str().unwrap().to_string();
     assert_eq!(dec(&line_of(&jan, &lina).1["deduction_items"][0]["amount"]), Decimal::from(1000));
-    ceo.ok("POST", &p(&format!("payroll/runs/{jan_id}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{jan_id}"))).await;
     let t = tb_of(&mut ceo, &base, "2027-01-31", "accrual").await;
     assert_eq!(t.get("1460").copied().unwrap_or_default(), Decimal::ZERO);
     assert_eq!(
@@ -976,7 +981,7 @@ async fn payroll_due_reminders_name_no_one() {
         .await;
     let last = today - time::Duration::days(12);
     let r = ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": key(prev) }))).await;
-    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", r["id"].as_str().unwrap())), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{}", r["id"].as_str().unwrap()))).await;
     let settlement = ceo
         .ok("POST", &p("payroll/settlements"), Some(json!({ "employee_id": leaver["id"], "last_day": last.to_string(), "reason": "resignation", "leave_days": "3" })))
         .await;
@@ -1124,7 +1129,7 @@ async fn payslips_certificates_and_provisions() {
     // Leave booked since the edit (here an adjustment) leaves less than the encashment: approval refuses it too.
     let adjust = |days: &str| json!({ "user_id": me_id, "overtime_exempt": false, "annual_adjustment": days });
     ceo.ok("PUT", &p(&format!("attendance/people/{rid}")), Some(adjust("-365"))).await;
-    let (status, err) = ceo.call("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     assert_eq!(
         (status, err["fields"][format!("lines.{i}.leave_encashment_days")].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("exceeds_leave_balance")),
@@ -1136,8 +1141,8 @@ async fn payslips_certificates_and_provisions() {
     let leaving = ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
     let leaver = p(&format!("payroll/runs/{}", leaving["id"].as_str().unwrap()));
     assert_eq!(dec(&leaving["settlement"]["leave_days"]), d("90.08"));
-    let nov = ceo.ok("POST", &p(&format!("payroll/runs/{nov_id}/approve")), None).await;
-    let (status, err) = ceo.call("POST", &format!("{leaver}/approve"), None).await;
+    let nov = ceo.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
+    let (status, err) = ceo.try_approve_payroll(&leaver).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("leave_balance_changed")));
     assert!(ceo.call("DELETE", &leaver, None).await.0.is_success());
     let (_, l) = line_of(&nov, &ravi);
@@ -1211,7 +1216,7 @@ async fn payslips_certificates_and_provisions() {
     let settle = json!({ "employee_id": lid, "last_day": "2026-12-15", "reason": "resignation", "leave_days": "0" });
     let lina_run = ceo.ok("POST", &p("payroll/settlements"), Some(settle)).await;
     let lina_run = lina_run["id"].as_str().unwrap().to_string();
-    ceo.ok("POST", &p(&format!("payroll/runs/{lina_run}/approve")), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{lina_run}"))).await;
     assert_eq!(
         bytes_of(&me, &p(&format!("people/me/payslips/{lina_run}"))).await.0,
         StatusCode::NOT_FOUND,
@@ -1410,7 +1415,7 @@ fn sent(bank: &Bank) -> Vec<Value> {
 async fn approved_run(b: &mut Browser, base: &str, month: &str) -> String {
     let r = b.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": month }))).await;
     let id = r["id"].as_str().unwrap().to_string();
-    b.ok("POST", &format!("{base}/payroll/runs/{id}/approve"), None).await;
+    b.approve_payroll(&format!("{base}/payroll/runs/{id}")).await;
     id
 }
 
@@ -1723,17 +1728,15 @@ async fn a_leavers_last_month_is_paid_once() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     let partial = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&ali, 5))).await;
-    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", partial["id"].as_str().unwrap())), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{}", partial["id"].as_str().unwrap()))).await;
     // Rami's settlement pays his 15 days of April: 6,000 × 15 / 30.
     let rs = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&rami, 15))).await;
     assert_eq!(dec(&rs["settlement"]["salary"]), Decimal::from(3000));
-    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", rs["id"].as_str().unwrap())), None).await;
-    let (status, err) =
-        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{}", rs["id"].as_str().unwrap()))).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{}", april["id"].as_str().unwrap()))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")), "{err}");
     // A later month's draft is stale too, even though its salary dates never intersect April's.
-    let (status, err) =
-        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", may["id"].as_str().unwrap())), None).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{}", may["id"].as_str().unwrap()))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_settlement")));
     // Sara's draft settlement would pay her 15 days too; April's run, made again, leaves Rami out and pays her.
     let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 15))).await;
@@ -1745,9 +1748,8 @@ async fn a_leavers_last_month_is_paid_once() {
     assert!(lines.iter().all(|l| l["employee_id"] != rami["id"]), "{april}");
     assert_eq!(dec(&line_of(&april, &sara).1["fixed_paid"]), Decimal::from(6000));
     assert_eq!(dec(&line_of(&april, &ali).1["fixed_paid"]), Decimal::from(1000));
-    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", april["id"].as_str().unwrap())), None).await;
-    let (status, err) =
-        ceo.call("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{}", april["id"].as_str().unwrap()))).await;
+    let (status, err) = ceo.try_approve_payroll(&p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap()))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("salary_paid_by_run")), "{err}");
     assert!(ceo.call("DELETE", &p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap())), None).await.0.is_success());
     let (status, err) = ceo.call("POST", &p("payroll/settlements"), Some(settle(&sara, 1))).await;
@@ -1757,7 +1759,7 @@ async fn a_leavers_last_month_is_paid_once() {
         "April's run paid her whole month"
     );
     let ss = ceo.ok("POST", &p("payroll/settlements"), Some(settle(&sara, 0))).await;
-    ceo.ok("POST", &p(&format!("payroll/runs/{}/approve", ss["id"].as_str().unwrap())), None).await;
+    ceo.approve_payroll(&p(&format!("payroll/runs/{}", ss["id"].as_str().unwrap()))).await;
     // Rami's April salary was paid once: by his settlement.
     let runs = ceo.ok("GET", &p("payroll/runs"), None).await;
     assert_eq!(runs.as_array().unwrap().iter().filter(|r| r["status"] == "approved").count(), 4, "{runs}");
@@ -2056,11 +2058,19 @@ async fn a_settlement_and_the_months_run_approved_at_once() {
     let mut other = ceo.clone();
     let approve = |r: &Value| p(&format!("payroll/runs/{}/approve", r["id"].as_str().unwrap()));
     let (one, two) = (approve(&april), approve(&leaver));
-    let (regular, settled, ()) = tokio::join!(ceo.call("POST", &one, None), other.call("POST", &two, None), async {
-        common::wait_blocked(&db, 2, "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+    let (regular, settled, ()) = tokio::join!(
+        ceo.call("POST", &one, Some(json!({ "updated_at": april["updated_at"] }))),
+        other.call("POST", &two, Some(json!({ "updated_at": leaver["updated_at"] }))),
+        async {
+            common::wait_blocked(
+                &db,
+                2,
+                "FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE",
+            )
             .await;
-        tx.commit().await.unwrap();
-    });
+            tx.commit().await.unwrap();
+        }
+    );
     assert!(regular.0.is_success() != settled.0.is_success(), "{regular:?} {settled:?}");
     let refused = if regular.0.is_success() { &settled } else { &regular };
     let code = refused.1["error"].as_str();
@@ -2226,7 +2236,14 @@ async fn returned_salaries_and_the_payroll_tools() {
         "{summary}"
     );
     assert_eq!(tool("get_payroll_summary", json!({ "month": "2026-01" })).await["isError"], true, "no run that month");
-    assert_eq!(tool("approve_payroll_run", json!({ "month": "2026-10" })).await["isError"], false);
+    assert_eq!(
+        tool(
+            "approve_payroll_run",
+            json!({ "month": "2026-10", "updated_at": summary["structuredContent"]["updated_at"] })
+        )
+        .await["isError"],
+        false
+    );
     assert_eq!(w.ceo.ok("GET", &w.runs(&oct), None).await["status"], "approved");
     let both =
         tool("create_final_settlement", json!({ "employee": "a", "last_day": "2026-12-31", "reason": "resignation" }))
@@ -2369,4 +2386,24 @@ async fn the_cash_forecast_counts_payroll_and_late_payers() {
     let f = w.ceo.ok("GET", &url, None).await;
     let payable = f["flows"].as_array().unwrap().iter().find(|x| x["source"] == "payable").unwrap().clone();
     assert_eq!((payable["date"].as_str(), dec(&payable["amount"])), (Some(day(25).as_str()), Decimal::from(-1050)));
+}
+
+#[tokio::test]
+async fn payroll_approval_requires_the_saved_preview() {
+    let Some(mut w) = Wps::new().await else { return };
+    let draft = w.ceo.ok("POST", w.runs("").trim_end_matches('/'), Some(json!({ "month": "2026-04" }))).await;
+    let url = w.runs(draft["id"].as_str().unwrap());
+    let review = json!({ "updated_at": draft["updated_at"] });
+    let changes = json!({ "updated_at": draft["updated_at"], "lines": [
+        { "employee_id": draft["lines"][0]["employee_id"], "variable": "500" }
+    ] });
+    let changed = w.ceo.ok("PUT", &url, Some(changes.clone())).await;
+    let approve = format!("{url}/approve");
+    let (status, err) = w.ceo.call("POST", &approve, Some(review)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("run_changed")));
+    assert!(!w.ceo.call("POST", &approve, None).await.0.is_success());
+    assert_eq!(w.ceo.call("PUT", &url, Some(changes)).await.0, StatusCode::CONFLICT);
+    let ok = w.ceo.ok("POST", &approve, Some(json!({ "updated_at": changed["updated_at"] }))).await;
+    assert_eq!(ok["totals"]["net"], changed["totals"]["net"]);
+    assert_eq!(dec(&ok["totals"]["net"]) - dec(&draft["totals"]["net"]), Decimal::from(500));
 }

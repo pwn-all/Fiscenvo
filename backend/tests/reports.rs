@@ -498,7 +498,7 @@ async fn management_packs_follow_each_recipients_role() {
     ceo.ok("POST", &format!("{base}/employees"), Some(employee)).await;
     let month = format!("{:04}-{:02}", m.year(), u8::from(m.month()));
     let pay = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": month }))).await;
-    ceo.ok("POST", &format!("{base}/payroll/runs/{}/approve", pay["id"].as_str().unwrap()), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{}", pay["id"].as_str().unwrap())).await;
     let wages = ceo
         .ok(
             "POST",

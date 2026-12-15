@@ -77,6 +77,8 @@
 	let approvalError = $state('');
 	let busy = $state('');
 	let edits = $state<Record<string, { variable: string; leave_days: number; items: Deduction[]; encash: string; ticket: string }>>({});
+	let savedEdits = $state('');
+	const dirty = $derived(run?.status === 'draft' && JSON.stringify(edits) !== savedEdits);
 	let openItems = $state<string | null>(null);
 	let loanLabels = $state<Record<string, string>>({});
 	// Approval refused for UAE nationals below the minimum wage: who, and the approver's reason to go ahead.
@@ -115,6 +117,7 @@
 			return rest > 0.004 ? [...typed, { kind: 'other' as const, amount: rest.toFixed(2), note: '' }] : typed.map((d) => ({ ...d }));
 		};
 		edits = Object.fromEntries(r.lines.map((l) => [l.employee_id, { variable: l.variable, leave_days: l.leave_days, items: items(l), encash: l.leave_encashment?.days ?? '', ticket: Number(l.air_ticket ?? 0) ? l.air_ticket! : '' }]));
+		savedEdits = JSON.stringify(edits);
 		skipped = [];
 		lineErrors = {};
 		belowMinimum = [];
@@ -149,6 +152,7 @@
 		return ed.items.reduce((s, d) => s + Number(d.amount || 0), 0) + Number(l.pension?.employee ?? 0) + Number(l.attendance?.deductions ?? 0);
 	}
 	function preview(l: Run['lines'][number]) {
+		if (!dirty) return Number(l.net);
 		const ed = edits[l.employee_id] ?? { variable: '0', leave_days: 0, items: [], encash: '', ticket: '' };
 		const [y, m] = l.start.split('-').map(Number);
 		const monthDays = new Date(Date.UTC(y!, m!, 0)).getUTCDate();
@@ -175,7 +179,7 @@
 				const ed = edits[l.employee_id]!;
 				return { employee_id: l.employee_id, variable: ed.variable, leave_days: Number(ed.leave_days || 0), deduction_items: ed.items.filter((d) => d.amount), leave_encashment_days: ed.encash || '0', air_ticket: ed.ticket || '0' };
 			});
-			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, { lines }));
+			showRun(await put<Run>(`${base}/payroll/runs/${run.id}`, { updated_at: run.updated_at, lines }));
 			toast(t('prl.saved'));
 			runs = null;
 			load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
@@ -189,8 +193,11 @@
 
 	async function act(kind: 'approve' | 'paid' | 'delete', override = false) {
 		if (!run) return;
-		if (kind === 'approve' && !override && !(await ask({ title: t('prl.approve_title'), body: t('prl.approve_body'), confirm: t('prl.approve') }))) return;
+		const reviewed = run;
+		if (kind === 'approve' && dirty) return;
+		if (kind === 'approve' && !override && !(await ask({ title: t('prl.approve_title'), body: `${t('prl.net')} ${money(reviewed.totals.net)}. ${t('prl.approve_body')}`, confirm: t('prl.approve') }))) return;
 		if (kind === 'delete' && !(await ask({ title: t('prl.delete_run_title'), confirm: t('prl.delete_run'), danger: true }))) return;
+		if (run !== reviewed || (kind === 'approve' && dirty)) return;
 		approvalError = '';
 		busy = kind;
 		try {
@@ -199,7 +206,7 @@
 				runOpen = false;
 				toast(t('prl.run_deleted'));
 			} else {
-				const body = kind === 'paid' ? { date: paidOn } : override ? { minimum_wage_override: overrideReason } : {};
+				const body = kind === 'paid' ? { date: paidOn } : { updated_at: reviewed.updated_at, minimum_wage_override: override ? overrideReason : undefined };
 				const r = await post<Run>(`${base}/payroll/runs/${run.id}/${kind}`, body);
 				showRun(r);
 				toast(kind === 'approve' ? t('prl.approved') : t('prl.marked_paid'));
@@ -257,10 +264,10 @@
 
 	// Approved attendance timesheets: added to a line (or taken back out) on the admin's click, never silently.
 	async function applyAttendance(ids: string[], remove = false) {
-		if (!run) return;
+		if (!run || dirty) return;
 		busy = 'attendance';
 		try {
-			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/attendance`, { employee_ids: ids, remove }));
+			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/attendance`, { updated_at: run.updated_at, employee_ids: ids, remove }));
 			toast(remove ? t('att.prl.removed') : t('att.prl.applied'));
 		} catch (e) {
 			lineErrors = fieldErrors(e);
@@ -692,7 +699,7 @@
 	}}
 />
 
-<Modal bind:open={runOpen} title={run ? (run.kind === 'settlement' ? `${t('stl.title')} · ${run.lines[0]?.name ?? ''}` : `${t('prl.title')} · ${monthLabel(run.month)} ${run.month.slice(0, 4)}`) : ''} wide>
+<Modal bind:open={runOpen} dirty={run?.status === 'draft' ? dirty || !!overrideReason : undefined} title={run ? (run.kind === 'settlement' ? `${t('stl.title')} · ${run.lines[0]?.name ?? ''}` : `${t('prl.title')} · ${monthLabel(run.month)} ${run.month.slice(0, 4)}`) : ''} wide>
 	{#if run}
 		<div class="stack">
 			<div class="row between wrap">
@@ -724,7 +731,7 @@
 					</div>
 				</section>
 			{/if}
-			<div class="table-wrap">
+			<div class="table-wrap" inert={!!busy}>
 				<table class="table run">
 					<thead>
 						<tr>
@@ -787,16 +794,19 @@
 						<tr>
 							<th colspan="6">{t('prl.total')}</th>
 							{#if hasPension}<th class="num">{amt(run.totals.pension_employee ?? '0')}</th>{/if}
-							<th class="num">{amt(run.status === 'draft' ? previewTotal : run.totals.net)}</th>
+							<th class="num">{amt(dirty ? previewTotal : run.totals.net)}</th>
 						</tr>
 					</tfoot>
 				</table>
 			</div>
+			{#if run.kind === 'regular'}
+				<div class="row between wrap mobile-net"><span>{t('prl.net')}</span><strong class="num">{money(dirty ? String(previewTotal) : run.totals.net)}</strong></div>
+			{/if}
 			{#if run.status === 'draft' && (run.attendance?.length || run.lines.some((l) => l.attendance))}
 				<section class="stack tight" aria-labelledby="prl-att">
 					<div class="row between">
 						<span id="prl-att" class="section-title">{t('att.prl.title')}</span>
-						{#if pending.length > 1}<button class="btn sm" disabled={!!busy} onclick={() => applyAttendance(pending.map((a) => a.employee_id))}>{t('att.prl.apply_all')}</button>{/if}
+						{#if pending.length > 1}<button class="btn sm" disabled={!!busy || dirty} onclick={() => applyAttendance(pending.map((a) => a.employee_id))}>{t('att.prl.apply_all')}</button>{/if}
 					</div>
 					<ul class="list">
 						{#each run.lines.filter((l) => l.attendance || run?.attendance?.some((a) => a.employee_id === l.employee_id)) as l (l.employee_id)}
@@ -808,8 +818,8 @@
 								</span>
 								<span class="row">
 									{#if l.attendance}<span class="badge ok">{t('att.prl.in_run')}</span>{/if}
-									{#if pending.some((a) => a.employee_id === l.employee_id)}<button class="btn sm primary" disabled={!!busy} onclick={() => applyAttendance([l.employee_id])}>{l.attendance ? t('att.prl.update') : t('att.prl.apply')}</button>{/if}
-									{#if l.attendance}<button class="btn sm ghost" disabled={!!busy} onclick={() => applyAttendance([l.employee_id], true)}>{t('att.prl.remove')}</button>{/if}
+									{#if pending.some((a) => a.employee_id === l.employee_id)}<button class="btn sm primary" disabled={!!busy || dirty} onclick={() => applyAttendance([l.employee_id])}>{l.attendance ? t('att.prl.update') : t('att.prl.apply')}</button>{/if}
+									{#if l.attendance}<button class="btn sm ghost" disabled={!!busy || dirty} onclick={() => applyAttendance([l.employee_id], true)}>{t('att.prl.remove')}</button>{/if}
 								</span>
 							</li>
 						{/each}
@@ -838,12 +848,13 @@
 					{#if run.under_85_lawful.length}<p class="small">{t('wps.below_85_lawful', { names: run.under_85_lawful.map(nameOf).join(', ') })}</p>{/if}
 				</div>
 			{/if}
+			{#if dirty}<p class="alert warn small" role="status">{t('prl.unsaved')}</p>{/if}
 			{#if approvalError}<div class="alert danger" role="alert">{approvalError}</div>{/if}
 			{#if belowMinimum.length}
 				<div class="alert danger stack tight" role="alert">
 					<p>{t('prl.below_minimum', { names: belowMinimum.join(', ') })}</p>
 					<Field id="prl-override" label={t('prl.override_reason')} bind:value={overrideReason} hint={t('prl.override_hint')} />
-					<div class="row end"><button class="btn danger" onclick={() => act('approve', true)} disabled={!!busy || overrideReason.trim().length < 3}>{t('prl.approve_anyway')}</button></div>
+					<div class="row end"><button class="btn danger" onclick={() => act('approve', true)} disabled={!!busy || dirty || overrideReason.trim().length < 3}>{t('prl.approve_anyway')}</button></div>
 				</div>
 			{/if}
 			{#if run.minimum_wage_override}
@@ -855,7 +866,7 @@
 					<button class="btn ghost danger" onclick={() => act('delete')} disabled={!!busy}><Icon name="trash" size={18} />{t('prl.delete_run')}</button>
 					<span class="row">
 						{#if run.kind === 'regular'}<button class="btn" onclick={saveRun} disabled={!!busy}>{t('prl.save')}</button>{/if}
-						<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}><Icon name="check" size={18} />{t('prl.approve')}</button>
+						<button class="btn primary" onclick={() => act('approve')} disabled={!!busy || dirty}><Icon name="check" size={18} />{t('prl.approve')}</button>
 					</span>
 				</div>
 			{:else}
@@ -1017,6 +1028,11 @@
 		min-height: 38px;
 		padding: 6px 10px;
 		text-align: end;
+	}
+	@media (min-width: 800px) {
+		.mobile-net {
+			display: none;
+		}
 	}
 	.run td {
 		white-space: nowrap;

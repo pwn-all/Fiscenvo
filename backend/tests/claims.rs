@@ -342,7 +342,7 @@ async fn expense_claims_end_to_end() {
     // A claim in a run is not for the bank any more.
     let s = ceo.ok("GET", &format!("{bank}/transactions/{}/suggestions", line("T2")), None).await;
     assert!(!s.as_array().unwrap().iter().any(|c| c["id"] == c2_id.as_str()));
-    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{rid}")).await;
     let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{rid}/sif"), None).await;
     let sif = sif["content"].as_str().unwrap();
     assert!(sif.contains(",6000.00,0.00,") && sif.contains(",1,6000.00,AED,"), "WPS pays salaries only: {sif}");

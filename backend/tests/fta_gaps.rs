@@ -173,7 +173,7 @@ async fn closing_the_books_locks_every_module() {
     // Payroll: a run for the closed month, and a payment dated in it.
     refused(&mut owner, "POST", format!("{base}/payroll/runs"), Some(json!({ "month": "2026-02" }))).await;
     let pay_run = id(&owner.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2026-03" }))).await);
-    owner.ok("POST", &format!("{base}/payroll/runs/{pay_run}/approve"), None).await;
+    owner.approve_payroll(&format!("{base}/payroll/runs/{pay_run}")).await;
     let paid = format!("{base}/payroll/runs/{pay_run}/paid");
     refused(&mut owner, "POST", paid.clone(), Some(json!({ "date": "2026-02-27" }))).await;
 

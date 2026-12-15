@@ -112,6 +112,7 @@ export type Settlement = {
 export type SettlementReason = 'resignation' | 'termination' | 'contract_expiry' | 'dismissal' | 'death';
 export type Run = {
 	id: string;
+	updated_at: string;
 	month: string;
 	status: RunStatus;
 	kind: 'regular' | 'settlement';

@@ -467,7 +467,7 @@ async fn time_and_attendance_end_to_end() {
     let (status, err) =
         ceo.call("POST", &format!("{att}/timesheets/{e_karim}/reopen"), Some(json!({ "month": "2026-11" }))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("in_payroll")));
-    ceo.ok("POST", &format!("{runp}/approve"), Some(json!({}))).await;
+    ceo.approve_payroll(&runp).await;
     let sif = ceo.ok("GET", &format!("{runp}/sif"), None).await["content"].as_str().unwrap().to_string();
     assert!(
         sif.contains(

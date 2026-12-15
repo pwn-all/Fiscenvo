@@ -227,7 +227,7 @@ async fn dimensions_and_income_accounts_end_to_end() {
     ceo.ok("POST", &format!("{base}/employees"), Some(employee)).await;
     let payroll = ceo.ok("POST", &format!("{base}/payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
     let rid = id(&payroll);
-    ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{rid}")).await;
     ceo.ok("POST", &format!("{base}/payroll/runs/{rid}/paid"), Some(json!({ "date": "2027-01-28" }))).await;
     // One entry for the run as before: a salary line per branch, one line owed to the employees.
     let postings = ceo.ok("GET", &format!("{base}/ledger/postings?from=2027-01-01&to=2027-01-31"), None).await;

@@ -552,6 +552,13 @@ struct Run {
 const RUN_COLUMNS: &str = "id, month, status, kind, data, updated_at";
 
 impl Run {
+    fn check_revision(&self, revision: &str) -> AppResult<()> {
+        if revision != rfc3339(self.updated_at) {
+            return Err(AppError::conflict("run_changed", "Reload and review the changed payroll run"));
+        }
+        Ok(())
+    }
+
     fn to_json(&self) -> Value {
         let (gross, deductions, net) = totals(&self.data.lines);
         let sum = |f: fn(&pension::Contribution) -> Decimal| {
@@ -560,6 +567,7 @@ impl Run {
         let (under, lawful) = self.under_85();
         json!({
             "id": self.id, "month": month_key(self.month), "status": self.status, "kind": self.kind,
+            "updated_at": rfc3339(self.updated_at),
             "lines": self.data.lines.iter().map(|l| {
                 let mut o = serde_json::to_value(l).expect("serialises");
                 o["days"] = json!(l.days());
@@ -841,10 +849,15 @@ async fn save_run(st: &AppState, ctx: &CompanyCtx, run: &Run, from: &str) -> App
     Ok(())
 }
 
-async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run, from: &str) -> AppResult<()> {
-    let done = sqlx::query(
+async fn save_run_in(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    run: &Run,
+    from: &str,
+) -> AppResult<OffsetDateTime> {
+    sqlx::query_scalar(
         "UPDATE payroll_runs SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6",
+         WHERE id = $1 AND company_id = $2 AND status = $5 AND updated_at = $6 RETURNING updated_at",
     )
     .bind(run.id)
     .bind(ctx.id)
@@ -852,12 +865,9 @@ async fn save_run_in(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run,
     .bind(seal_doc(&ctx.dek, "payroll_runs", run.id, &run.data))
     .bind(from)
     .bind(run.updated_at)
-    .execute(conn)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
-    }
-    Ok(())
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| AppError::conflict("run_changed", "Reload and review the changed payroll run"))
 }
 
 /// A draft run an expense claim can be paid with, and (when given) an employee on it. The run stays locked
@@ -1170,13 +1180,20 @@ fn set_pension(l: &mut RunLine, e: &Employee) {
 /// Approves a draft: the deductions within the Labour Law's limits, loan instalments consented and within the loan,
 /// UAE nationals paid the minimum wage unless the approver overrides it with a reason (audited). A final
 /// settlement ends the employment on its last day.
-async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: Option<String>) -> AppResult<Run> {
+async fn approve_run(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    revision: Option<&str>,
+    wage_override: Option<String>,
+) -> AppResult<Run> {
     ctx.require(Role::Admin)?;
     let mut run = load_run(st, ctx, id).await?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be approved"));
     }
-    crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?; // salaries post at the month end
+    run.check_revision(revision.ok_or_else(|| AppError::field("updated_at", "required"))?)?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // Use attendance's run lock order, then serialize across months with the same employee locks
     // as leave changes. Read service dates and approved runs only once those approvals have committed.
@@ -1304,7 +1321,7 @@ async fn approve_run(st: &AppState, ctx: &CompanyCtx, id: Uuid, wage_override: O
         loans::check(&loans::load(st, ctx, None).await?, &load_runs(st, ctx).await?, &run, &mut e);
         e.finish()?;
     }
-    save_run_in(&mut tx, ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, ctx, &run, "draft").await?;
     if let Some(s) = &run.data.settlement {
         settlement::end_employment(&mut tx, ctx, s).await?;
     }
@@ -2180,6 +2197,7 @@ struct LineIn {
 
 #[derive(Deserialize)]
 struct RunIn {
+    updated_at: Option<String>,
     lines: Vec<LineIn>,
 }
 
@@ -2193,6 +2211,9 @@ async fn update_run(
     let mut run = load_run(&st, &ctx, id).await?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
+    }
+    if let Some(revision) = &req.updated_at {
+        run.check_revision(revision)?;
     }
     if run.kind != "regular" {
         return Err(AppError::conflict(
@@ -2273,7 +2294,7 @@ async fn update_run(
     e.finish()?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
-    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_updated", json!({ "run_id": id })).await;
     Ok(Json(run_json(&st, &ctx, &run).await?))
@@ -2304,11 +2325,12 @@ async fn delete_run(
 
 #[derive(Deserialize, Default)]
 struct ApproveIn {
+    updated_at: Option<String>,
     /// Approve UAE nationals paid below the minimum wage anyway, for this reason (audited).
     minimum_wage_override: Option<String>,
 }
 
-/// Approves a draft run (the body is optional). The answer's `warnings` lists workers the WPS 85% rule may count
+/// Approves the reviewed revision of a draft run. The answer's `warnings` lists workers the WPS 85% rule may count
 /// as unpaid: `under_85` even leaving lawful deductions out, `under_85_lawful` only when they count.
 async fn post_approve(
     State(st): State<AppState>,
@@ -2321,7 +2343,7 @@ async fn post_approve(
         false => serde_json::from_slice(&body).map_err(|_| AppError::bad_request("Invalid JSON"))?,
     };
     let reason = req.minimum_wage_override.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
-    let run = approve_run(&st, &ctx, id, reason).await?;
+    let run = approve_run(&st, &ctx, id, req.updated_at.as_deref(), reason).await?;
     let mut out = run_json(&st, &ctx, &run).await?;
     let (under, lawful) = run.under_85();
     let warn =
@@ -2332,6 +2354,7 @@ async fn post_approve(
 
 #[derive(Deserialize)]
 struct ApplyIn {
+    updated_at: Option<String>,
     employee_ids: Vec<Uuid>,
     #[serde(default)]
     remove: bool,
@@ -2362,6 +2385,9 @@ async fn post_attendance(
     let mut run = runs.swap_remove(at);
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
+    }
+    if let Some(revision) = &req.updated_at {
+        run.check_revision(revision)?;
     }
     if run.kind != "regular" {
         return Err(AppError::conflict("settlement_run", "A final settlement takes no attendance"));
@@ -2398,7 +2424,7 @@ async fn post_attendance(
         changed += 1;
     }
     e.finish()?;
-    save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,
@@ -2442,7 +2468,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
     run.data.paid_from = Some(account.clone());
     // The expense claims paid with the run are reimbursed in the same transaction.
     let mut tx = ctx.begin(&st.db).await?;
-    save_run_in(&mut tx, ctx, &run, "approved").await?;
+    run.updated_at = save_run_in(&mut tx, ctx, &run, "approved").await?;
     let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await;
@@ -2872,7 +2898,15 @@ pub const TOOLS: &[Tool] = &[
         description: "Approve the draft payroll run of a month, which books salaries and allows the WPS salary file.",
         access: Access::Critical,
         min_role: Role::Admin,
-        schema: || obj(json!({ "month": { "type": "string", "description": MONTH } }), &["month"]),
+        schema: || {
+            obj(
+                json!({
+                    "month": { "type": "string", "description": MONTH },
+                    "updated_at": { "type": "string", "description": "Revision from the reviewed draft in get_payroll_summary or create_payroll_run" }
+                }),
+                &["month", "updated_at"],
+            )
+        },
     },
     Tool {
         name: "get_final_settlement",
@@ -2981,7 +3015,7 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         }
         "approve_payroll_run" => {
             let run = find_run_by_month(st, ctx, &s("month").unwrap_or_default()).await?;
-            let run = approve_run(st, ctx, run.id, None).await?;
+            let run = approve_run(st, ctx, run.id, s("updated_at").as_deref(), None).await?;
             Ok((run.to_json(), card(format!("Payroll {} approved", month_key(run.month)))))
         }
         "get_final_settlement" | "create_final_settlement" => {

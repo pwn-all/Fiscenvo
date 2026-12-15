@@ -234,7 +234,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     let oct_id = id(&oct);
     assert_eq!(oct["lines"].as_array().unwrap().len(), 3);
     assert_eq!(d(&oct["totals"]["net"]), dec("36000"), "20,000 + 9,000 + 7,000 fixed pay");
-    fatima.post(&p(&format!("payroll/runs/{oct_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     let sif = fatima.get(&p(&format!("payroll/runs/{oct_id}/sif"))).await;
     let content = sif["content"].as_str().unwrap();
     assert_eq!(content.lines().filter(|l| l.starts_with("EDR,")).count(), 3, "{content}");
@@ -469,7 +469,7 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     assert_eq!(d(&line(&nov, &rajesh)["variable"]), dec("156.25"), "the attendance overtime stays");
     let nov_net = d(&nov["totals"]["net"]);
     assert_eq!(nov_net, dec("9156.25") + dec("3953.33") + dec("20000") + dec("4433.33"));
-    fatima.post(&p(&format!("payroll/runs/{nov_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     let sif = fatima.get(&p(&format!("payroll/runs/{nov_id}/sif"))).await;
     let content = sif["content"].as_str().unwrap().to_string();
     let edr: Vec<Vec<&str>> =
@@ -701,7 +701,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     raj.post(&p(&format!("claims/{claim}/submit")), json!({})).await;
     fatima.post(&p(&format!("claims/{claim}/approve")), json!({})).await;
     fatima.put(&p(&format!("claims/{claim}/payroll")), json!({ "run_id": oct_id, "employee_id": rajesh })).await;
-    fatima.post(&p(&format!("payroll/runs/{oct_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{oct_id}"))).await;
     let claim_status =
         |c: Value| (c["status"].as_str().map(str::to_string), c["reimbursement"]["date"].as_str().map(str::to_string));
     let oct_lines = [
@@ -775,7 +775,7 @@ async fn hr_wps_lines_pay_the_runs_and_returned_salaries() {
     // --- November: marked paid on 30/11 from the current account; the transfer left the payroll account on 01/12 ---
     let nov = fatima.post(&p("payroll/runs"), json!({ "month": "2026-11" })).await;
     let nov_id = id(&nov);
-    fatima.post(&p(&format!("payroll/runs/{nov_id}/approve")), json!({})).await;
+    fatima.b.approve_payroll(&p(&format!("payroll/runs/{nov_id}"))).await;
     fatima.post(&p(&format!("payroll/runs/{nov_id}/paid")), json!({ "date": "2026-11-30" })).await;
     let mut all = oct_lines.to_vec();
     all.push(("01/12/2026", "WPS SALARY TRANSFER NOV-2026 ALNOOR", "WPS1201", -net));
@@ -896,13 +896,13 @@ async fn final_salary_carries_its_share_of_the_months_pension() {
             assert_eq!((d(&t["pension_employee"]), d(&t["pension_employer"])), (dec("1100"), dec("1250")));
         }
         let run = p(&format!("payroll/runs/{}", id(&s)));
-        u.post(&format!("{run}/approve"), json!({})).await;
+        u.b.approve_payroll(&run).await;
         u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
     }
     let april = u.post(&p("payroll/runs"), json!({ "month": "2026-04" })).await;
     assert_eq!(april["lines"].as_array().unwrap().len(), 1);
     let run = p(&format!("payroll/runs/{}", id(&april)));
-    u.post(&format!("{run}/approve"), json!({})).await;
+    u.b.approve_payroll(&run).await;
     u.post(&format!("{run}/paid"), json!({ "date": "2026-04-30" })).await;
     let t =
         check_books(&mut u, &base, "2026-04-30", "April", Expect { payroll_clear: true, ..Default::default() }).await;

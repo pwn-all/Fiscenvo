@@ -149,7 +149,7 @@ async fn payroll_register_import() {
     assert_eq!(ceo.ok("GET", &format!("{base}/payroll/runs"), None).await.as_array().unwrap().len(), 1);
 
     // --- Approved: the usual WPS file and ledger postings; a further import is refused ---------------
-    ceo.ok("POST", &format!("{base}/payroll/runs/{run_id}/approve"), None).await;
+    ceo.approve_payroll(&format!("{base}/payroll/runs/{run_id}")).await;
     let sif = ceo.ok("GET", &format!("{base}/payroll/runs/{run_id}/sif"), None).await;
     let content = sif["content"].as_str().unwrap();
     assert!(

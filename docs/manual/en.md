@@ -456,8 +456,9 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the employee's share is deducted, the employer's booked, the government's shown.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
    the instalments; remove one from a run to skip a month.
-3. **Pay runs**: create the month's run, adjust variable pay, unpaid leave and typed deductions, then
-   **Approve**. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
+3. In **Pay runs**, create the month's run and adjust variable pay, unpaid leave and typed deductions.
+   Choose **Save changes**, review the saved totals and then **Approve**. If someone else changed the draft,
+   reopen it and review the new figures. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
    Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
    asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first) and the **Pension contributions**
@@ -469,7 +470,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    notice pay, the ticket home and outstanding loans are worked out; approve and pay it within 14 days. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once. If you approve the settlement first, recreate any overlapping draft pay run. It will cover only
-   the days left after the settlement.
+   the days left after the settlement. If unused leave changed since you drafted the settlement, recreate it.
+   Salary in the settlement carries its share of pension contributions.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; the bell and an email remind you
    before payday.
