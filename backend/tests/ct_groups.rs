@@ -2094,3 +2094,226 @@ async fn listed_or_regulated_companies_pay_connected_persons_without_the_market_
     let f = ceo.ok("GET", &ct, None).await;
     assert_eq!(f["ct"]["add_backs"]["connected_excess"], "10000.00", "unlisted and unregulated: the add-back counts");
 }
+
+/// A Tax Group of Falcon Holding (Parent) and Falcon Services, from 2024, the Subsidiary with 300,000 of pre-grouping
+/// losses: 2024 (100,000 and 200,000 of income) and 2025 (500,000 and 300,000) marked filed, the Subsidiary using
+/// 200,000 and then its last 100,000. Returns the companies, the group and its report's path.
+async fn filed_group(ceo: &mut Browser) -> (String, String, String, String) {
+    let p = company(ceo, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(ceo, "Falcon Services LLC", "100345345300003").await;
+    for (date, amount, cid) in [
+        ("2024-03-31", "100000", &p),
+        ("2024-03-31", "200000", &s),
+        ("2025-03-31", "500000", &p),
+        ("2025-03-31", "300000", &s),
+    ] {
+        ceo.ok("POST", &format!("/api/companies/{cid}/ledger/journals"), Some(journal(date, "1010", "4000", amount)))
+            .await;
+    }
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let tg = json!({ "parent": p, "effective_from": "2024-01-01", "ownership": { s.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "300000" } });
+    ceo.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    for (start, filed_on, used) in
+        [("2024-01-01", "2025-06-30", "200000.00"), ("2025-01-01", "2026-06-30", "100000.00")]
+    {
+        let r = ceo.ok("GET", &format!("{report}?start={start}"), None).await;
+        assert_eq!(line(&r, &s, "pre_grouping_used").as_deref(), Some(used), "{start}: {}", r["members"]);
+        ceo.ok("POST", &format!("{report}/filed"), Some(json!({ "start": start, "filed_on": filed_on }))).await;
+    }
+    (p, s, gid, report)
+}
+
+/// A member's line of a group report.
+fn line(r: &Value, company: &str, key: &str) -> Option<String> {
+    let members = r["members"].as_array().unwrap();
+    members.iter().find(|m| m["company"] == company).map(|m| m[key].as_str().unwrap_or("-").to_string())
+}
+
+/// A disclosure of 2024 giving the Subsidiary back the 200,000 of pre-grouping losses it used leaves it the 300,000 in
+/// 2025, whose filed return used only 100,000 of them though the Subsidiary's 300,000 of income had room for all:
+/// pre-grouping losses go first within the 75% and must be used (CT Law Art. 37(2), (4), 42(5); MD 301/2024 Art. 7), so
+/// the report says 2025 needs its own disclosure, and 2026 starts from the 200,000 left as filed.
+#[tokio::test]
+async fn a_filed_group_return_must_use_pre_grouping_losses_restored_since() {
+    let Some((mut ceo, _)) = owner("ctg-pre").await else { return };
+    let (_, s, _, report) = filed_group(&mut ceo).await;
+    assert_eq!(ceo.ok("GET", &report, None).await["losses_changed"], json!([]));
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+                     "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let r26 = ceo.ok("GET", &report, None).await;
+    assert_eq!(r26["losses_changed"], json!(["2025-01-01"]), "{}", r26["result"]);
+    assert_eq!(line(&r26, &s, "pre_grouping_available").as_deref(), Some("200000.00"), "{}", r26["members"]);
+}
+
+/// The group's companies listed the other way round after its returns were filed: each filed line stays its member's
+/// (the report, and what a disclosure of 2024 passes through 2025 to 2026).
+#[tokio::test]
+async fn filed_group_returns_keep_their_members_lines_in_another_order() {
+    let Some((mut ceo, _)) = owner("ctg-order").await else { return };
+    let (p, s, gid, report) = filed_group(&mut ceo).await;
+    ceo.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [s, p] }))).await;
+    let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (line(&r25, &s, "pre_grouping_used"), line(&r25, &p, "pre_grouping_used")),
+        (Some("100000.00".into()), Some("0.00".into())),
+        "{}",
+        r25["members"]
+    );
+    assert_eq!(line(&r25, &p, "name").as_deref(), Some("Falcon Holding LLC"));
+    let vd = json!({ "start": "2024-01-01", "rows": [{ "company": s, "amount": "-200000" }], "reason": "Duplicate sale",
+                     "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-24" });
+    ceo.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    let r26 = ceo.ok("GET", &report, None).await;
+    assert_eq!(line(&r26, &s, "pre_grouping_available").as_deref(), Some("200000.00"), "{}", r26["members"]);
+}
+
+/// The returns marked filed are kept: neither the Tax Group nor its consolidation group is removed with them; taken back,
+/// the Tax Group goes.
+#[tokio::test]
+async fn a_tax_group_with_filed_returns_is_not_removed() {
+    let Some((mut ceo, _)) = owner("ctg-keep").await else { return };
+    let (_, _, gid, report) = filed_group(&mut ceo).await;
+    for path in [format!("/api/groups/{gid}/tax-group"), format!("/api/groups/{gid}")] {
+        let (status, err) = ceo.call("DELETE", &path, None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_filed")), "{path}");
+    }
+    let groups = ceo.ok("GET", "/api/groups", None).await;
+    let kept = groups.as_array().unwrap().iter().find(|x| x["id"] == gid.as_str()).unwrap();
+    assert_eq!(kept["tax_group"]["filed"].as_array().map(Vec::len), Some(2));
+    for start in ["2024-01-01", "2025-01-01"] {
+        ceo.ok("DELETE", &format!("{report}/filed?start={start}"), None).await;
+    }
+    let (status, _) = ceo.call("DELETE", &format!("/api/groups/{gid}/tax-group"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// A Corporate Tax return approved with an R&D claim before its due date and sent to the integrator after it is refused
+/// before the integrator has it, as marking it filed is (Cabinet Decision 215/2025 Art. 9(3)). The short first Tax
+/// Period is set in the database (the API keeps a first period to 6-18 months): January to June 2026, due 31 March 2027,
+/// when it is approved; January alone, due 2 November 2026, when it is sent.
+#[tokio::test]
+async fn an_integrator_is_not_sent_a_late_rd_claim() {
+    let Some((mut ceo, db)) = owner("ctg-rd-send").await else { return };
+    let p = company(&mut ceo, "Falcon Labs LLC", "100123456700003").await;
+    let first = |end: &'static str| {
+        sqlx::query(
+            "UPDATE companies SET ct_first_period_start = '2026-01-01', ct_first_period_end = $2::date WHERE id = $1::uuid",
+        )
+        .bind(p.clone())
+        .bind(end)
+    };
+    first("2026-06-30").execute(&db).await.unwrap();
+    let base = format!("/api/companies/{p}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-01-01" } });
+    let pid = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-03-31", "1010", "4000", "2000000"))).await;
+    let ct = format!("{base}/filings/ct/2026-01-01");
+    let claim = json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "projects": [{ "project_id": pid, "consumables": "600000" }] } } });
+    let f = ceo.ok("PUT", &ct, Some(claim)).await;
+    assert_eq!(
+        (f["due_date"].as_str(), f["ct"]["rd"]["credit"].as_str()),
+        (Some("2027-03-31"), Some("90000.00")),
+        "{}",
+        f["ct"]["rd"]
+    );
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{ct}/approve"), None).await;
+    ceo.ok(
+        "PUT",
+        &format!("{base}/filing-provider"),
+        Some(json!({ "provider": "http", "endpoint_url": "https://bridge.example.com" })),
+    )
+    .await;
+    first("2026-01-31").execute(&db).await.unwrap();
+    let (status, err) = ceo.call("POST", &format!("{ct}/submit"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("rd_claim_late")), "{err}");
+    assert_eq!(ceo.ok("GET", &ct, None).await["status"], "approved");
+}
+
+/// A claim in an earlier return still open after its due date is late, as that return shows it (Cabinet Decision
+/// 215/2025 Art. 9(3)): the next return gets none of its credit unless the FTA accepted it. January 2026 is a short
+/// first Tax Period set in the database, due 2 November 2026.
+#[tokio::test]
+async fn a_late_claim_in_an_earlier_open_return_carries_nothing() {
+    let Some((mut ceo, db)) = owner("ctg-rd-open").await else { return };
+    let p = company(&mut ceo, "Falcon Labs LLC", "100123456700003").await;
+    sqlx::query(
+        "UPDATE companies SET ct_first_period_start = '2026-01-01', ct_first_period_end = '2026-01-31' WHERE id = $1::uuid",
+    )
+    .bind(&p)
+    .execute(&db)
+    .await
+    .unwrap();
+    let base = format!("/api/companies/{p}");
+    let me = ceo.ok("GET", &format!("{base}/projects"), None).await["members"][0]["id"].clone();
+    let project = json!({ "name": "Solid-state cells", "billing": "non_billable", "members": [{ "user_id": me, "cost_rate": "500" }],
+                          "rd": { "council_ref": "ERDC-2026-0042", "approved_on": "2026-01-01" } });
+    let pid = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].as_str().unwrap().to_string();
+    let claim = |late: bool| {
+        json!({ "adjustments": {}, "ct": { "rd": { "staff": "2", "accepted_late": late,
+        "projects": [{ "project_id": pid, "consumables": "600000" }] } } })
+    };
+    let jan = format!("{base}/filings/ct/2026-01-01");
+    let f = ceo.ok("PUT", &jan, Some(claim(false))).await;
+    assert_eq!(f["ct"]["rd"]["blockers"], json!(["claimed_after_due_date"]), "{}", f["ct"]["rd"]);
+    let rest = format!("{base}/filings/ct/2026-02-01");
+    let brought = |f: &Value| f["ct"]["rd"]["brought_forward"].as_str().map(String::from);
+    assert_eq!(brought(&ceo.ok("GET", &rest, None).await).as_deref(), Some("0"));
+    ceo.ok("PUT", &jan, Some(claim(true))).await;
+    assert_eq!(brought(&ceo.ok("GET", &rest, None).await).as_deref(), Some("90000.00"));
+}
+
+/// Art. 36(6) reaches a listed company's earlier return not approved yet, worked out again for the next one: its loss
+/// of 50,000 is carried whole, not less the add-back entered in it.
+#[tokio::test]
+async fn an_earlier_open_return_of_a_listed_company_adds_no_connected_excess_back() {
+    let Some((mut ceo, _)) = owner("ctg-36-open").await else { return };
+    let a = company(&mut ceo, "Falcon Trading PJSC", "100123456700003").await;
+    let base = format!("/api/companies/{a}");
+    let mut profile = ceo.ok("GET", &format!("{base}/ct-profile"), None).await;
+    profile["listed"] = json!(true);
+    ceo.ok("PUT", &format!("{base}/ct-profile"), Some(profile)).await;
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-06-30", "6300", "1010", "50000"))).await;
+    let add_back = json!({ "adjustments": { "connected_excess": "10000" }, "ct": {} });
+    ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(add_back)).await;
+    let f = ceo.ok("GET", &format!("{base}/filings/ct/2026-01-01"), None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "50000.00", "{}", f["ct"]["losses"]);
+}
+
+/// An error of a filed return whose foreign tax credit was entered as one amount (before sources), capped by its tax:
+/// the 50,000 paid still covers the 9,000 more tax of 100,000 more income, so correcting it costs nothing (Executive
+/// Regulation of the Tax Procedures Law, Art. 10(1)), not 9,000.
+#[tokio::test]
+async fn an_error_of_a_return_with_one_foreign_tax_amount_keeps_the_tax_paid() {
+    let Some((mut ceo, _)) = owner("ctg-ftc").await else { return };
+    let a = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let base = format!("/api/companies/{a}");
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2025-06-30", "1010", "4000", "475000"))).await;
+    let ct25 = format!("{base}/filings/ct/2025-01-01");
+    let f = ceo.ok("PUT", &ct25, Some(json!({ "adjustments": { "foreign_tax_credit": "50000" }, "ct": {} }))).await;
+    assert_eq!(
+        (f["ct"]["tax_due"].as_str(), f["ct"]["foreign_tax_credit"].as_str()),
+        (Some("9000.00"), Some("9000.00")),
+        "{}",
+        f["ct"]
+    );
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        ceo.ok("POST", &format!("{ct25}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{ct25}/approve"), None).await;
+    ceo.ok("POST", &format!("{ct25}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-06-30" })))
+        .await;
+    let errors = json!({ "adjustments": {}, "ct": {}, "ct_errors": [{ "period": "2025-01-01", "increase": "100000",
+                                                                      "description": "Sales left out" }] });
+    let f = ceo.ok("PUT", &format!("{base}/filings/ct/2026-01-01"), Some(errors)).await;
+    let periods = &f["ct"]["prior_period_errors"]["periods"];
+    assert_eq!(periods[0]["tax_impact"], "0.00", "{periods}");
+}

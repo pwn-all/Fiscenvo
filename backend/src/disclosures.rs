@@ -200,9 +200,9 @@ fn num(v: &Value) -> Decimal {
 }
 
 /// `figures` (a return's approved figures, or a disclosure's) with `rows` added: the boxes, the totals and the payable;
-/// for Corporate Tax the losses too, of the period ending `end`, from the losses it brought in (`carried`: what a
-/// disclosure of an earlier period left it, `filings::ct_carried_in`; `None`: its own).
-pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: Option<Vec<LossBlock>>) -> Value {
+/// for Corporate Tax the losses and R&D credits too, of the period ending `end`, from those it brought in (`carried`:
+/// what a disclosure of an earlier period left it, `filings::ct_carried_in`; `None`: its own).
+pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: Option<Carried>) -> Value {
     let mut out = figures.clone();
     match kind {
         "vat" => {
@@ -288,15 +288,19 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: 
     out
 }
 
+/// The losses and R&D credits a disclosure of an earlier period left a Corporate Tax return.
+pub(crate) type Carried = (Vec<LossBlock>, crate::corporate_tax::RdCarry);
+
 /// A Corporate Tax return's `figures` with taxable income before losses changed by `delta` and the loss relief worked
 /// out again (`corporate_tax::relieve_again`) from the losses it brought in (`carried`: what a disclosure of an earlier
 /// period left it; `None`: its own) and, for a Tax Group, its members' pre-grouping losses usable (`None`: as filed); the
-/// tax by `corporate_tax::tax_impact` from the filed result.
+/// tax by `corporate_tax::tax_impact` from the filed result, less the credits, the R&D credits used again from what
+/// reaches it (`corporate_tax::rd_rebase`).
 pub(crate) fn ct_corrected(
     figures: &Value,
     delta: Decimal,
     end: Date,
-    carried: Option<Vec<LossBlock>>,
+    carried: Option<Carried>,
     pre_grouping: Option<Decimal>,
 ) -> Value {
     use crate::corporate_tax as ct;
@@ -317,14 +321,35 @@ pub(crate) fn ct_corrected(
     };
     // Older disclosures updated only the outer figures. Apply the full change since the embedded result, then carry
     // this corrected result into the next disclosure.
-    let pool = carried.unwrap_or_else(|| ct::brought_in(&filed, end));
+    let (pool, rd) = carried.unzip();
+    let pool = pool.unwrap_or_else(|| ct::brought_in(&filed, end));
     let pre = pre_grouping.unwrap_or(filed.pre_grouping_used);
     let mut r = ct::relieve_again(&filed, income - filed.taxable_income, end, pool, pre);
     let impact = ct::tax_impact(&filed, r.taxable_income - filed.taxable_income);
     r.tax = round2((r.tax + impact).max(Decimal::ZERO));
+    if let Some(rd) = &rd {
+        ct::rd_rebase(&mut r, rd, end);
+    }
     let sources = serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
     ct::resettle(&mut r, sources);
     shown(&mut out, &r);
+    // Return schedule 17.3 as corrected: the transfers made, in order, up to what the period has to give now (Art.
+    // 38(2)(c)); a receiver whose transfer shrinks needs its own disclosure (`transfers_reduced`).
+    // shortcut: the receiver's returns are another company's (its own key): named, not changed; change them too if
+    // transfers get a correction flow of their own.
+    if let Some(t) = out.get_mut("loss_transfers").and_then(Value::as_object_mut) {
+        let mut left = r.losses_transferred;
+        for l in t.get_mut("lines").and_then(Value::as_array_mut).into_iter().flatten() {
+            if l["direction"] == "out" {
+                let amount = num(&l["amount"]).min(left);
+                left -= amount;
+                l["amount"] = json!(amount);
+            }
+        }
+        t.insert("transferred".into(), json!(r.losses_transferred));
+        t.insert("received_used".into(), json!(r.losses_received));
+        t.insert("received_unused".into(), json!(r.losses_received_unused));
+    }
     if let Some(rd) = &r.rd {
         let projects = out["rd"]["projects"].clone();
         out["rd"] = json!(rd);
@@ -334,6 +359,21 @@ pub(crate) fn ct_corrected(
     }
     out["ct_result"] = json!(r);
     out
+}
+
+/// The Tax Losses transferred (return schedule 17.3) that a Corporate Tax disclosure (`after`) reduced from `before`:
+/// each receiver used more than it was given and needs its own disclosure (Art. 38).
+pub(crate) fn transfers_reduced(before: &Value, after: &Value) -> Vec<Value> {
+    let lines = |f: &Value| f["loss_transfers"]["lines"].as_array().cloned().unwrap_or_default();
+    lines(before)
+        .iter()
+        .zip(lines(after))
+        .filter(|(b, a)| b["direction"] == "out" && num(&a["amount"]) < num(&b["amount"]))
+        .map(|(b, a)| {
+            json!({ "company": b["company"], "name": b["name"], "trn": b["trn"], "filed": b["amount"],
+                    "corrected": a["amount"] })
+        })
+        .collect()
 }
 
 /// The figures a Corporate Tax disclosure shows of a result: taxable income before and after losses, the losses, the
@@ -426,9 +466,9 @@ async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, 
     Ok((figures, period.due, period.end))
 }
 
-/// The losses a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an earlier return
-/// changed them (`filings::ct_carried_in`).
-async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Option<Vec<LossBlock>>> {
+/// The losses and R&D credits a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an
+/// earlier return changed them (`filings::ct_carried_in`).
+async fn carried_in(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Option<Carried>> {
     if d.kind != "ct" {
         return Ok(None);
     }
@@ -471,6 +511,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
                      "amount": penalty.amount },
         "outstanding": paid.as_ref().map(|o| o.outstanding), "paid": paid.as_ref().is_some_and(|o| o.state == "paid"),
         "rd_overused": rd_overused,
+        "transfers_reduced": transfers_reduced(&before, &after),
     }))
 }
 
@@ -499,8 +540,8 @@ pub(crate) async fn rd_overused(
         .collect();
     let (mut carry, mut out) = (r.rd_after, Vec::new());
     for (approved, p) in later {
-        let Ok(r) = ct::Result::deserialize(&corrected.get(&p.start).unwrap_or(&approved)["ct_result"]) else { break };
-        let short = ct::rd_shortfall(&r, &carry);
+        let Some(r) = filings::ct_result(corrected.get(&p.start).unwrap_or(&approved)) else { break };
+        let short = ct::rd_shortfall(&r, &carry, p.end);
         if short > Decimal::ZERO {
             out.push((p.start, short));
         }
@@ -1169,6 +1210,37 @@ mod tests {
         });
         let down = corrected("ct", &sbr, &ct_rows("-400000"), YEAR, None);
         assert_eq!(shown(&down), ["-300000.00", "0.00", "0.00", "200000.00", "0.00", "0.00"]);
+    }
+
+    /// A transfer of a Tax Loss is at most what the corrected period has to give (Art. 38(2)(c)): a loss of 600,000, all
+    /// transferred, corrected by +400,000 leaves 200,000; the schedule says so and names the receiver, whose return
+    /// needs its own disclosure.
+    #[test]
+    fn a_disclosure_that_shrinks_a_transferred_loss_reduces_the_transfer() {
+        let r = crate::corporate_tax::Result {
+            taxable_person: true,
+            income_before_losses: d("-600000.00"),
+            loss_created: d("600000.00"),
+            losses_transferred: d("600000.00"),
+            zero_rate_band: d("375000.00"),
+            ..Default::default()
+        };
+        let mut filed = ct_filed(r);
+        let to = Uuid::now_v7();
+        let line = json!({ "direction": "out", "company": to, "name": "Falcon East LLC", "trn": null, "amount": "600000.00",
+                           "ownership": "100.00" });
+        filed["loss_transfers"] = json!({ "lines": [line], "received_used": "0", "received_unused": "0",
+                                          "transferred": "600000.00" });
+        let after = corrected("ct", &filed, &ct_rows("400000"), YEAR, None);
+        let t = &after["loss_transfers"];
+        assert_eq!(
+            (t["transferred"].as_str(), t["lines"][0]["amount"].as_str()),
+            (Some("200000.00"), Some("200000.00"))
+        );
+        let reduced = json!({ "company": to, "name": "Falcon East LLC", "trn": null, "filed": "600000.00",
+                              "corrected": "200000.00" });
+        assert_eq!(transfers_reduced(&filed, &after), [reduced]);
+        assert_eq!(transfers_reduced(&filed, &filed), Vec::<Value>::new());
     }
 
     /// R&D Tax Credits are never refunded (MD 24/2026 Art. 2(2)): 500,000 taxed 11,250, all of it paid by the credit,

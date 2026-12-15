@@ -426,6 +426,11 @@ pub struct RdSchedule {
     pub carried_forward: Decimal,
     /// Credits used in earlier periods, to repay (MD Art. 16(2)).
     pub clawback: Decimal,
+    /// Nothing carried in passes this period, not even a credit a disclosure of an earlier one restores since
+    /// (`rd_through`): `continuity` (ownership, MD Art. 5(1)) or `clawback` (MD Art. 16(2), which also starts the credit
+    /// used afresh). Left out when it passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_lost: Option<String>,
 }
 
 /// The last day of the claw-back window of a claim for the Tax Period ending `end` (MD Art. 16(2)); 29 February gives 28.
@@ -850,6 +855,7 @@ fn rd_credit(inp: &Input, out: &mut Result) {
         || out.sbr_applied
         || (inp.qualifying_free_zone && last_claim.as_ref().is_some_and(|c| !c.qfzp));
     if event && last_claim.as_ref().is_some_and(|c| inp.start <= rd_clawback_until(c.end)) {
+        s.carried_lost = Some("clawback".into());
         (s.clawback, s.forfeited) = (round2(used), total(&credits));
         (credits, used, last_claim) = (Vec::new(), Decimal::ZERO, None);
         // Repaying applies only to credit used; what was never used is only lost.
@@ -858,10 +864,14 @@ fn rd_credit(inp: &Input, out: &mut Result) {
                 out.warnings.push(code.into());
             }
         }
-    } else if !inp.rd_continuity && !inp.listed && !credits.is_empty() {
-        s.forfeited = total(&credits);
-        credits.clear();
-        out.warnings.push("rd_forfeited_continuity".into());
+    } else if !inp.rd_continuity && !inp.listed {
+        // Recorded with nothing carried in too: a credit restored since must not pass either.
+        s.carried_lost = Some("continuity".into());
+        if !credits.is_empty() {
+            s.forfeited = total(&credits);
+            credits.clear();
+            out.warnings.push("rd_forfeited_continuity".into());
+        }
     }
     if let Some(c) = &inp.rd {
         let minimum = Decimal::from(RD_PROJECT_MIN);
@@ -931,37 +941,68 @@ pub(crate) fn resettle(out: &mut Result, mut sources: Vec<ForeignSource>) {
     settle_available(out, &sources);
 }
 
+/// The R&D credits a filed Tax Period ending `end` had before using any, when what it carried in (`carried`) changed
+/// after it was filed (a disclosure of an earlier period): those carried in unless its return lost them, even with
+/// nothing carried in then (`RdSchedule::carried_lost`; a claw-back also starts the credit used afresh), and its own
+/// claim (CD 215/2025 Art. 6(1)-(3); MD 24/2026 Art. 5(1), 16(2)).
+pub(crate) fn rd_before_use(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
+    let mut c = carried.clone();
+    let Some(s) = &r.rd else {
+        // Nothing carried in nor claimed when filed: its loss continuity is the only answer it recorded.
+        if r.continuity_failed {
+            c.credits.clear();
+        }
+        return c;
+    };
+    match s.carried_lost.as_deref() {
+        Some("clawback") => c = RdCarry::default(),
+        Some(_) => c.credits.clear(),
+        None => {}
+    }
+    if s.credit > Decimal::ZERO {
+        c.credits.push(RdBlock { origin_end: end, amount: s.credit });
+    }
+    c.credits.sort_by_key(|b| b.origin_end);
+    c.last_claim = r.rd_after.last_claim.clone();
+    c
+}
+
 /// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
-/// was filed (a disclosure of an earlier period): it used what its return used, oldest first as `settle_available`
-/// takes them, and adds its own claim (CD 215/2025 Art. 6(1)-(3)); credit it lost (ownership, claw-back) stays lost.
+/// was filed: it used what its return used, oldest first as `settle_available` takes them (`rd_before_use`).
 // Credit the filed return used that is no longer there is flagged on the disclosure (`rd_shortfall`).
 pub(crate) fn rd_through(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
-    let Some(s) = &r.rd else { return carried.clone() };
-    if !s.forfeited.is_zero() || !s.clawback.is_zero() {
-        return r.rd_after.clone();
-    }
-    let mut credits = carried.credits.clone();
-    if s.credit > Decimal::ZERO {
-        credits.push(RdBlock { origin_end: end, amount: s.credit });
-    }
-    credits.sort_by_key(|b| b.origin_end);
-    let mut left = s.used;
-    for b in &mut credits {
+    let mut c = rd_before_use(r, carried, end);
+    let used = r.rd.as_ref().map_or(Decimal::ZERO, |s| s.used);
+    let mut left = used;
+    for b in &mut c.credits {
         let take = b.amount.min(left);
         (b.amount, left) = (b.amount - take, left - take);
     }
-    credits.retain(|b| b.amount > Decimal::ZERO);
-    RdCarry { credits, used: carried.used + s.used, last_claim: r.rd_after.last_claim.clone() }
+    c.credits.retain(|b| b.amount > Decimal::ZERO);
+    c.used += used;
+    c
 }
 
-/// R&D credit a filed return used beyond what it now has (`carried`, as a disclosure of an earlier period left it, and
-/// its own claim): that return needs its own disclosure. Nil when it lost what it carried (ownership, claw-back).
-pub(crate) fn rd_shortfall(r: &Result, carried: &RdCarry) -> Decimal {
-    let Some(s) = r.rd.as_ref().filter(|s| s.forfeited.is_zero() && s.clawback.is_zero()) else {
-        return Decimal::ZERO;
-    };
-    let available: Decimal = carried.credits.iter().map(|b| b.amount).sum::<Decimal>() + s.credit;
+/// R&D credit a filed return used beyond what it now has (`rd_before_use`): that return needs its own disclosure.
+pub(crate) fn rd_shortfall(r: &Result, carried: &RdCarry, end: Date) -> Decimal {
+    let Some(s) = &r.rd else { return Decimal::ZERO };
+    let available: Decimal = rd_before_use(r, carried, end).credits.iter().map(|b| b.amount).sum();
     round2((s.used - available).max(Decimal::ZERO))
+}
+
+/// A filed Tax Period's R&D Tax Credit set again on what now reaches it (`carried`, a disclosure of an earlier period
+/// changed it), for `resettle` to use it again.
+pub(crate) fn rd_rebase(r: &mut Result, carried: &RdCarry, end: Date) {
+    let before = rd_before_use(r, carried, end);
+    let Some(s) = &mut r.rd else { return };
+    s.brought_forward = round2(carried.credits.iter().map(|b| b.amount).sum());
+    match s.carried_lost.as_deref() {
+        Some("clawback") => (s.forfeited, s.clawback) = (s.brought_forward, round2(carried.used)),
+        Some(_) => s.forfeited = s.brought_forward,
+        None => {}
+    }
+    (s.used, s.used_from) = (Decimal::ZERO, Vec::new());
+    r.rd_after = before;
 }
 
 /// The pool a filed Tax Period ending `end` brought in, by the period each loss arose in: as recorded, or for a result
@@ -1014,6 +1055,8 @@ pub(crate) fn relieve_again(
     out.losses_available = round2(pool.iter().map(|b| b.amount).sum());
     out.losses_brought_in = pool;
     if r.sbr_applied {
+        // Deemed nil (MD 73/2023 Art. 4): an older disclosure's taxable income is in `before` now.
+        out.taxable_income = round2(Decimal::ZERO);
         out.tax_without_sbr = Some(round2((a.taxable - r.zero_rate_band).max(Decimal::ZERO) * RATE));
         if continuity {
             out.losses_after = out.losses_brought_in.clone();
@@ -2709,6 +2752,73 @@ mod tests {
         assert_eq!((r.rd.as_ref().unwrap().clawback, r.rd.as_ref().unwrap().forfeited), (d("0.00"), d("10000.00")));
         assert!(r.warnings.contains(&"rd_forfeited_clawback".to_string()));
         assert!(!r.warnings.contains(&"rd_clawback".to_string()), "{:?}", r.warnings);
+    }
+
+    /// A filed period that lost the credits carried in (ownership, MD 24/2026 Art. 5(1); a claw-back, Art. 16(2)) loses a
+    /// credit a disclosure of an earlier period restores since too, even when nothing was carried in when it was filed;
+    /// the credit used before it keeps counting for a later claw-back, and it is short of nothing it never had.
+    #[test]
+    fn rd_through_a_period_that_lost_what_it_carried() {
+        let (s26, e26) = year(2026);
+        let (s27, e27) = year(2027);
+        let block = |amount: &str| RdBlock { origin_end: e26, amount: d(amount) };
+        let last = Some(RdLastClaim { end: e26, qfzp: false });
+        // 2026 used all of its 90,000; in 2027 ownership changed and the business did not carry on, nothing carried in.
+        let mut a = input(s26, e26, "2000000", "5000000");
+        a.rd = rd_claim("2", vec![rd_project("0", "600000")]);
+        let r26 = compute(&a);
+        assert_eq!((r26.rd_after.credits.len(), r26.rd_after.used), (0, d("90000.00")));
+        let mut b = input(s27, e27, "2000000", "5000000");
+        (b.rd_carried, b.rd_continuity) = (r26.rd_after.clone(), false);
+        let r27 = compute(&b);
+        let rd = r27.rd.as_ref().unwrap();
+        assert_eq!((rd.forfeited, rd.carried_lost.as_deref()), (d("0.00"), Some("continuity")));
+        // A 2026 disclosure gives 52,750 back: it does not pass 2027, and 37,250 stays used.
+        let restored = RdCarry { credits: vec![block("52750")], used: d("37250"), last_claim: last.clone() };
+        let out = rd_through(&r27, &restored, e27);
+        assert_eq!((out.credits, out.used, out.last_claim), (vec![], d("37250"), last.clone()));
+        // 2026 carried 78,750 that 2027 lost; a disclosure raising 2026's use to 71,250 counts in what was used.
+        let mut c = input(s26, e26, "500000", "5000000");
+        c.rd = a.rd.clone();
+        let mut b = input(s27, e27, "2000000", "5000000");
+        (b.rd_carried, b.rd_continuity) = (compute(&c).rd_after, false);
+        let r27 = compute(&b);
+        assert_eq!((r27.rd.as_ref().unwrap().forfeited, r27.rd_after.used), (d("78750.00"), d("11250.00")));
+        let more = RdCarry { credits: vec![block("18750")], used: d("71250"), last_claim: last.clone() };
+        assert_eq!(
+            rd_through(&r27, &more, e27),
+            RdCarry { credits: vec![], used: d("71250"), last_claim: last.clone() }
+        );
+        assert_eq!(rd_shortfall(&r27, &more, e27), Decimal::ZERO);
+        // Continuity held: what is carried in passes, and the return is short of what it used beyond it.
+        b.rd_continuity = true;
+        let held = compute(&b);
+        assert_eq!(held.rd.as_ref().unwrap().carried_lost, None);
+        assert_eq!(rd_through(&held, &more, e27).used, d("150000.00"));
+        assert_eq!(rd_shortfall(&held, &more, e27), d("60000.00"));
+        // 2027 applies Small Business Relief with nothing used nor carried: the claw-back starts afresh, so neither the
+        // credit nor the use a disclosure restores since passes it.
+        let mut sbr = input(s27, e27, "600000", "2000000");
+        (sbr.sbr_elected, sbr.rd_carried) = (true, RdCarry { credits: vec![], used: Decimal::ZERO, last_claim: last });
+        let r = compute(&sbr);
+        let rd = r.rd.as_ref().unwrap();
+        assert_eq!((rd.clawback, rd.forfeited, rd.carried_lost.as_deref()), (d("0.00"), d("0.00"), Some("clawback")));
+        assert_eq!(rd_through(&r, &more, e27), RdCarry::default());
+    }
+
+    /// Small Business Relief deems taxable income nil (MD 73/2023 Art. 4): a disclosure kept before it was worked out in
+    /// income before losses holds its change in taxable income, which counts once.
+    #[test]
+    fn relieved_again_under_small_business_relief_counts_an_older_change_once() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "400000", "2000000");
+        i.sbr_elected = true;
+        let filed = compute(&i);
+        let older = Result { taxable_income: d("50000.00"), ..filed };
+        let once = relieve_again(&older, d("10000"), e, vec![], Decimal::ZERO);
+        assert_eq!((once.income_before_losses, once.taxable_income), (d("460000.00"), d("0.00")));
+        let twice = relieve_again(&once, d("10000"), e, vec![], Decimal::ZERO);
+        assert_eq!((twice.income_before_losses, twice.taxable_income), (d("470000.00"), d("0.00")));
     }
 
     /// CD 215/2025 Art. 9(3): a claim in a return submitted after its due date is not considered unless the FTA accepts
