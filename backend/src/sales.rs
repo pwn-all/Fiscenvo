@@ -1925,9 +1925,22 @@ pub(crate) struct RecurringRow {
     created_at: OffsetDateTime,
 }
 
-/// A recurring invoice schedule (`404` for another kind or company).
-pub(crate) async fn load_one_recurring(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<RecurringRow> {
-    load_recurring(st, ctx, Some(id), "invoice").await?.pop().ok_or_else(AppError::not_found)
+/// Serialize changes with run_once, including changes to just one field of the sealed template.
+pub(crate) async fn lock_recurring(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    kind: &str,
+) -> AppResult<RecurringData> {
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM recurring WHERE company_id=$1 AND id=$2 AND kind=$3 FOR UPDATE")
+            .bind(ctx.id)
+            .bind(id)
+            .bind(kind)
+            .fetch_optional(tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    open_doc(&ctx.dek, "recurring", id, &sealed)
 }
 
 /// An invoice schedule checked as `PUT /recurring/:id` checks it.
@@ -1947,28 +1960,33 @@ pub(crate) fn period_of(d: &RecurringData, date: Date) -> Option<(Date, Date)> {
     Some((run, period_end(d, run)?))
 }
 
-/// Saves a schedule's data as the app changed it (a subscription's change or cancellation), with its next run.
+/// Save the locked schedule, its revision and any proration draft in the same transaction.
 pub(crate) async fn save_recurring_data(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
+    kind: &str,
     data: &RecurringData,
 ) -> AppResult<()> {
-    let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
-        .bind(id)
-        .fetch_one(&st.db)
-        .await?;
-    let next = next_after(data, last, runs_done(st, id).await?);
-    let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, ctx, "recurring", id, data).await?;
+    let (last, count): (Option<Date>, i64) =
+        sqlx::query_as("SELECT max(run_date), count(*) FROM recurring_runs WHERE recurring_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let next = next_after(data, last, count as u32);
+    let history = match kind {
+        "bill" => "recurring_bills",
+        "journal" => "recurring_journals",
+        _ => "recurring",
+    };
+    crate::revisions::track(tx, ctx, history, id, data).await?;
     sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(next)
         .bind(seal_doc(&ctx.dek, "recurring", id, data))
-        .execute(&mut *tx)
+        .execute(tx)
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -2243,14 +2261,15 @@ async fn read_recurring(
 
 async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringData, kind: &str) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let before = load_recurring(st, ctx, Some(id), kind).await?.pop().ok_or_else(AppError::not_found)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let before = lock_recurring(&mut tx, ctx, id, kind).await?;
     let mut data = checked_recurring(st, ctx, data, kind).await?;
     // A subscription's log is the app's: kept, and a new price recorded from today (`/change` prorates).
     if let Some(sub) = data.subscription.as_mut() {
         let mrr =
             crate::subscriptions::monthly(crate::subscriptions::net(&data.template).1, &data.frequency, data.interval);
         let today = invoices::today();
-        match before.data.subscription {
+        match before.subscription {
             Some(old) => {
                 (sub.changes, sub.cancelled_on, sub.cancel_reason) = (old.changes, old.cancelled_on, old.cancel_reason)
             }
@@ -2261,25 +2280,7 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
             sub.record(from, mrr, None, None);
         }
     }
-    let last: Option<Date> = sqlx::query_scalar("SELECT max(run_date) FROM recurring_runs WHERE recurring_id = $1")
-        .bind(id)
-        .fetch_one(&st.db)
-        .await?;
-    let next = next_after(&data, last, runs_done(st, id).await?);
-    let mut tx = ctx.begin(&st.db).await?;
-    let history = match kind {
-        "bill" => "recurring_bills",
-        "journal" => "recurring_journals",
-        _ => "recurring",
-    };
-    crate::revisions::track(&mut tx, ctx, history, id, &data).await?;
-    sqlx::query("UPDATE recurring SET next_run = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(next)
-        .bind(seal_doc(&ctx.dek, "recurring", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    save_recurring_data(&mut tx, ctx, id, kind, &data).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "recurring.updated", json!({ "recurring_id": id })).await;
     recurring_detail(st, ctx, id, kind).await
@@ -2305,20 +2306,20 @@ pub async fn set_paused(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool)
 
 async fn pause_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool, kind: &str) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let mut r = load_recurring(st, ctx, Some(id), kind).await?.pop().ok_or_else(AppError::not_found)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut data = lock_recurring(&mut tx, ctx, id, kind).await?;
     if !paused {
         // Resuming a schedule that issues or sends on its own is as critical as switching that on.
-        if r.data.auto_issue || r.data.auto_send {
+        if data.auto_issue || data.auto_send {
             crate::integrations::require_full_scope(&ctx.auth)?;
         }
-        r.data.last_error = None;
+        data.last_error = None;
     }
-    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("UPDATE recurring SET paused = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(paused)
-        .bind(seal_doc(&ctx.dek, "recurring", id, &r.data))
+        .bind(seal_doc(&ctx.dek, "recurring", id, &data))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -2449,22 +2450,44 @@ enum RunOutcome {
     Failed,
 }
 
-async fn save_recurring_state(
+/// Issue and delivery finish after the run commits. Merge the error into the current plan.
+async fn recurring_error(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
-    next: Option<Date>,
-    paused: bool,
-    data: &RecurringData,
+    message: String,
+    pause: bool,
+    skip: Option<Date>,
 ) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE recurring SET next_run = $2, paused = $3, data = $4, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(next)
-        .bind(paused)
-        .bind(seal_doc(&ctx.dek, "recurring", id, data))
-        .execute(&mut *tx)
-        .await?;
+    let Some((sealed, mut next)) = sqlx::query_as::<_, (Vec<u8>, Option<Date>)>(
+        "SELECT data, next_run FROM recurring WHERE company_id=$1 AND id=$2 FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut current: RecurringData = open_doc(&ctx.dek, "recurring", id, &sealed)?;
+    current.last_error = Some(message);
+    if skip.is_some() && next == skip {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM recurring_runs WHERE recurring_id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        next = next_after(&current, skip, count as u32);
+    }
+    sqlx::query(
+        "UPDATE recurring SET next_run = $2, paused = paused OR $3, data = $4, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(next)
+    .bind(pause)
+    .bind(seal_doc(&ctx.dek, "recurring", id, &current))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2487,7 +2510,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
     let Some(date) = next.filter(|d| *d <= today && !row.get::<bool, _>("paused")) else {
         return Ok(RunOutcome::Idle);
     };
-    let mut data: RecurringData = open_doc(&ctx.dek, "recurring", rid, &row.get::<Vec<u8>, _>("data"))?;
+    let data: RecurringData = open_doc(&ctx.dek, "recurring", rid, &row.get::<Vec<u8>, _>("data"))?;
     let claimed =
         sqlx::query("INSERT INTO recurring_runs (recurring_id, run_date) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(rid)
@@ -2553,12 +2576,8 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             let _ = tx.rollback().await; // releases the date and the row lock
             // Pause with the reason, so a fix + resume retries it. A date in a closed period (a filed return, closed
             // books) never opens for it: it is skipped, so resuming goes on with the next date.
-            data.last_error = Some(format!("{date}: {}", describe(&e)));
-            let next = match &e {
-                AppError::Api { code: "period_locked", .. } => next_after(&data, Some(date), (runs - 1).max(0) as u32),
-                _ => Some(date),
-            };
-            save_recurring_state(st, ctx, rid, next, true, &data).await?;
+            let skip = matches!(&e, AppError::Api { code: "period_locked", .. }).then_some(date);
+            recurring_error(st, ctx, rid, format!("{date}: {}", describe(&e)), true, skip).await?;
             ctx.audit(&st.db, "recurring.failed", json!({ "recurring_id": rid, "run_date": date.to_string() })).await;
             return Ok(RunOutcome::Failed);
         }
@@ -2625,12 +2644,7 @@ async fn run_once(st: &AppState, ctx: &CompanyCtx, rid: Uuid, today: Date, terms
             Ok(done) => issued = done,
             Err(e) => {
                 // The draft stays (linked to this run); pause so someone fixes and issues it.
-                let next: Option<Date> = sqlx::query_scalar("SELECT next_run FROM recurring WHERE id = $1")
-                    .bind(rid)
-                    .fetch_one(&st.db)
-                    .await?;
-                data.last_error = Some(format!("{date}: issuing failed: {}", describe(&e)));
-                save_recurring_state(st, ctx, rid, next, true, &data).await?;
+                recurring_error(st, ctx, rid, format!("{date}: issuing failed: {}", describe(&e)), true, None).await?;
                 if let AppError::Api { code: "credit_limit_exceeded" | "credit_hold", .. } = &e {
                     credit_blocked(st, ctx, &data.name, rid, date).await;
                 }
@@ -2768,10 +2782,15 @@ async fn run_recurring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                             Some(err) => {
                                 failed += 1;
                                 // Keep running; just tell the owner why this invoice was not emailed.
-                                if let Some(mut r) = load_recurring(st, ctx, Some(rid), "invoice").await?.pop() {
-                                    r.data.last_error = Some(format!("Invoice created but not emailed: {err}"));
-                                    save_recurring_state(st, ctx, rid, r.next_run, r.paused, &r.data).await?;
-                                }
+                                recurring_error(
+                                    st,
+                                    ctx,
+                                    rid,
+                                    format!("Invoice created but not emailed: {err}"),
+                                    false,
+                                    None,
+                                )
+                                .await?;
                             }
                         }
                     }

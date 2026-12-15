@@ -168,7 +168,8 @@ of a month): its start (new), each change of plan and its cancellation.
   falls in is drafted, by days: an upgrade as an invoice, a downgrade as a credit note of the period's invoice (the
   last one the schedule issued; `409 nothing_to_credit` without one), the change of consideration of Decree-Law
   Art. 61(1)(c). 1,000 a month upgraded to 1,500 on 16 January bills 16/31 of 500 = 258.06. Editing the schedule's
-  prices records the new MRR from today, without proration.
+  prices records the new MRR from today, without proration. The plan and any prorated draft are saved
+  together. A simultaneous repeat of the same price change sees the updated price and makes no second draft.
 - **Cancel** (`POST /recurring/:id/cancel { date, reason? }`): no run on or after `date` (the schedule ends the day
   before); the log records the churn.
 - **Report** (`GET /reports/mrr?from=YYYY-MM&to=YYYY-MM&format=`; *Recurring → Subscriptions*): MRR and ARR at each

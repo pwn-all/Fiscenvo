@@ -1348,7 +1348,7 @@ async fn receipt_and_payment_vouchers() {
 /// as churn in April. A plain schedule is no subscription.
 #[tokio::test]
 async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
-    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
+    let Some((_app, db, _inbox, mut ceo, base, _run)) = company("subs").await else { return };
     let cust = customer(&mut ceo, &base, "Oasis", Some("ap@oasis.ae"), "100765432100003").await;
     let line = |price: &str| {
         json!({ "description": "Analytics plan", "item_type": "S", "quantity": "1", "unit_code": "C62",
@@ -1385,14 +1385,24 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
         (Some("0"), 1),
         "the log is the app's: it starts with the schedule (no MRR before 1 January)"
     );
-    let up = ceo
-        .ok(
-            "POST",
-            &format!("{base}/recurring/{id}/change"),
-            Some(json!({ "lines": [line("1500")], "plan": "Analytics Pro",
-               "date": "2027-01-16", "prorate": true, "reason": "More dashboards" })),
-        )
-        .await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM recurring WHERE id=$1::uuid FOR UPDATE").bind(&id).execute(&mut *tx).await.unwrap();
+    let mut second = ceo.clone();
+    let path = format!("{base}/recurring/{id}/change");
+    let change = json!({ "lines": [line("1500")], "plan": "Analytics Pro",
+               "date": "2027-01-16", "prorate": true, "reason": "More dashboards" });
+    let (one, two, ()) =
+        tokio::join!(ceo.ok("POST", &path, Some(change.clone())), second.ok("POST", &path, Some(change)), async {
+            common::wait_blocked(&db, 2, "recurring").await;
+            tx.commit().await.unwrap();
+        });
+    let upgrades = [one, two];
+    let docs: Vec<_> = upgrades.iter().filter(|v| v["prorated_document_id"].is_string()).collect();
+    assert_eq!(docs.len(), 1);
+    let up = docs[0];
+    let saved = ceo.ok("GET", &format!("{base}/recurring/{id}"), None).await;
+    assert_eq!(saved["subscription"]["changes"][1]["document_id"], up["prorated_document_id"]);
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 1);
     let inv = up["prorated_document_id"].as_str().unwrap().to_string();
     let doc = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
     assert_eq!((doc["kind"].as_str(), doc["lines"][0]["unit_price"].as_str()), (Some("invoice"), Some("258.06")));

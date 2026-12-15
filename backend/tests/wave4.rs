@@ -774,11 +774,28 @@ async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
     }
     let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
     assert_eq!(item["flagged_by"], "token");
-    let marked = owner
-        .ok("PUT", &format!("{base}/review/expense/{id}"), Some(json!({ "reviewed": true, "note": "Checked" })))
-        .await;
-    assert!(marked["reviewed_by"].is_string() && marked["reviewed_at"].is_string());
-    assert_eq!(marked["notes"][0]["text"], "Checked");
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM review_items WHERE record_id=$1::uuid FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = owner.clone();
+    let path = format!("{base}/review/expense/{id}");
+    let (marked, note, ()) = tokio::join!(
+        owner.ok("PUT", &path, Some(json!({"reviewed":true,"note":"Checked"}))),
+        other.ok("PUT", &path, Some(json!({"note":"Receipt attached"}))),
+        async {
+            common::wait_blocked(&db, 2, "review_items").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    let last =
+        [&marked, &note].into_iter().find(|r| r["notes"].as_array().unwrap().len() == 2).expect("both notes saved");
+    for text in ["Checked", "Receipt attached"] {
+        assert!(last["notes"].as_array().unwrap().iter().any(|n| n["text"] == text));
+    }
+    assert!(last["reviewed_by"].is_string() && last["reviewed_at"].is_string());
     let open = owner.ok("GET", &format!("{base}/review?open=false"), None).await;
     assert!(open.as_array().unwrap().iter().any(|r| r["record_id"] == id && r["open"] == false));
     owner.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
@@ -1007,9 +1024,22 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     let id = linked["id"].as_str().unwrap();
     let (status, need) = owner.call("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed" }))).await;
     assert_eq!((status, err(&need)), (StatusCode::CONFLICT, Some("evidence_required")));
-    owner
-        .ok("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed", "evidence": "receipts" })))
-        .await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM aml_cases WHERE id=$1::uuid FOR UPDATE").bind(id).execute(&mut *tx).await.unwrap();
+    let mut other = owner.clone();
+    let path = format!("{base}/aml/cases/{id}");
+    let (filed, added, ()) = tokio::join!(
+        owner.ok("PUT", &path, Some(json!({"status":"filed","evidence":"receipts","goaml_ref":"R1"}))),
+        other.ok("PUT", &path, Some(json!({"evidence":"identification"}))),
+        async {
+            common::wait_blocked(&db, 2, "aml_cases").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!([filed, added].iter().any(|r| r["evidence"] == 2 && r["status"] == "filed"));
+    let saved = cases(&mut owner).await;
+    let case = saved.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!((&case["status"], &case["goaml_ref"]), (&json!("filed"), &json!("R1")));
     let (status, kept) = owner.call("DELETE", &format!("{base}/aml/cases/{id}"), None).await;
     assert_eq!((status, err(&kept)), (StatusCode::CONFLICT, Some("aml_retained")));
 
@@ -1287,4 +1317,52 @@ async fn uaepass_refuses_sop1_and_stores_a_verified_pdf() {
     .await
     .unwrap();
     assert!(!leaked, "the signer's identity is not in the plaintext audit log");
+}
+
+#[tokio::test]
+async fn simultaneous_payments_share_one_aml_case() {
+    let Some((db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("aml-pair-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Bullion LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today().to_string();
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({"profile":"dpms","enabled_on":today}))).await;
+    let buyer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({"kind":"individual","name":"Buyer",
+        "address":{"street":"1","city":"Dubai","country":"AE","emirate":"DXB"},"cdd":{"id_number":"784-2"}})),
+        )
+        .await;
+    let inv = json!({"kind":"invoice","customer_id":buyer["id"],"issue_date":today,"currency":"AED",
+        "payment_means":"10","transaction_flags":"00000000","lines":[{"description":"Gold","item_type":"G",
+        "quantity":"1","unit_code":"C62","unit_price":"55000","tax_category":"Z","hs_code":"710812"}]});
+    let path = |doc: Value| format!("{base}/invoices/{}/payments", doc["id"].as_str().unwrap());
+    let first = path(issue_invoice(&mut owner, &base, inv.clone()).await);
+    let second = path(issue_invoice(&mut owner, &base, inv.clone()).await);
+    let mut other = owner.clone();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE aml_cases IN SHARE MODE").execute(&mut *tx).await.unwrap();
+    let money = json!({"date":today,"amount":"55000","method":"cash"});
+    tokio::join!(owner.ok("POST", &first, Some(money.clone())), other.ok("POST", &second, Some(money)), async {
+        common::wait_blocked(&db, 2, "aml").await;
+        tx.commit().await.unwrap();
+    });
+    let cases = owner.ok("GET", &format!("{base}/aml/cases"), None).await;
+    assert_eq!(cases.as_array().unwrap().len(), 1);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM aml_events WHERE case_id=$1::uuid")
+        .bind(cases[0]["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    let path = format!("{base}/aml/cases/{}", cases[0]["id"].as_str().unwrap());
+    owner.ok("PUT", &path, Some(json!({"status":"filed","evidence":"receipts"}))).await;
+    let third =
+        format!("{base}/invoices/{}/payments", issue_invoice(&mut owner, &base, inv).await["id"].as_str().unwrap());
+    owner.ok("POST", &third, Some(json!({"date":today,"amount":"55000","method":"cash"}))).await;
+    let (status, err) = owner.call("PUT", &path, Some(json!({"status":"open"}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("case_open")));
 }

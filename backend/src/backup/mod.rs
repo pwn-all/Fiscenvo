@@ -392,16 +392,9 @@ async fn export(
     let entry_limit = (limit / 8).clamp(64 * 1024, CHUNK as u64) as usize;
     let cols = tables::columns(&st.db).await?;
     let profile = ctx.profile(&st.db).await?;
-    let mut tx = st.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+    let mut tx = ctx.snapshot(&st.db).await?;
     let schema: i64 =
         sqlx::query_scalar("SELECT COALESCE(max(version), 0) FROM _sqlx_migrations").fetch_one(&mut *tx).await?;
-    // The snapshot must be sealed with the key this member unwrapped.
-    let version: i32 =
-        sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&mut *tx).await?;
-    if version != ctx.key_version {
-        return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
-    }
     let all: Vec<&str> = std::iter::once("companies").chain(tables::EXPORTED.iter().map(|(t, _)| *t)).collect();
     let (mut counts, mut files, mut rows_done) = (BTreeMap::new(), 0u64, 0u64);
     let mut last_report = OffsetDateTime::now_utc();
@@ -838,6 +831,19 @@ fn remap(v: &mut Value, ids: &HashMap<Uuid, Uuid>) {
 /// Filed periods are not checked here: the backup brings its own returns, and its payments were checked
 /// against them when they were recorded.
 async fn check_documents(reader: &mut Option<PartsReader>, m: &Manifest) -> AppResult<()> {
+    let mut cheques = HashMap::new();
+    for name in data_entries(m, "cheques") {
+        let bytes = read(reader, &name).await?;
+        for row in lines(&bytes) {
+            let row = row?;
+            if row.get("direction").and_then(Value::as_str) == Some("in") {
+                let invalid = || Refusal { code: "invalid_record", detail: name.clone() };
+                let id = row.get("id").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
+                let data = row.get("data").and_then(|d| d.get("json")).ok_or_else(invalid)?;
+                cheques.insert(id, serde_json::from_value(data.clone()).map_err(|_| invalid())?);
+            }
+        }
+    }
     for name in data_entries(m, "invoices") {
         let bytes = read(reader, &name).await?;
         for row in lines(&bytes) {
@@ -848,7 +854,10 @@ async fn check_documents(reader: &mut Option<PartsReader>, m: &Manifest) -> AppR
                 doc.and_then(|d| serde_json::from_value::<crate::invoices::InvoiceDoc>(d).ok()).is_some_and(|doc| {
                     text("kind") == doc.input.kind
                         && ["draft", "issued"].contains(&text("status"))
-                        && crate::io::restored_payments(&doc, text("status") == "issued", &[]).is_ok()
+                        && text("id").parse().is_ok_and(|id| {
+                            crate::io::restored_payments(&doc, text("status") == "issued", &[], Some((id, &cheques)))
+                                .is_ok()
+                        })
                 });
             if !ok {
                 return Err(Refusal { code: "invalid_record", detail: name }.into());
@@ -1069,7 +1078,7 @@ async fn apply_rows(
                     row.insert(c.to_string(), json!(format!("\\x{}", crypto::hex(&cipher))));
                 }
                 if table == "companies" {
-                    restore_company(&mut tx, ctx, &row, &columns).await?;
+                    restore_company(&mut tx, ctx, row, &columns).await?;
                     continue;
                 }
                 if batch_cols.is_empty() {
@@ -1122,9 +1131,11 @@ async fn insert(tx: &mut sqlx::PgConnection, table: &str, cols: &[String], batch
 async fn restore_company(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
-    row: &Map<String, Value>,
+    mut row: Map<String, Value>,
     columns: &[String],
 ) -> AppResult<()> {
+    // Migration 0100 for older backups. An explicit null means this company already recorded payments.
+    row.entry("bills_open_from").or_insert_with(|| json!(crate::invoices::today().to_string()));
     let cols: Vec<&String> = columns
         .iter()
         .filter(|c| tables::COMPANY_COLUMNS.contains(&c.as_str()) && row.contains_key(c.as_str()))
@@ -1133,7 +1144,7 @@ async fn restore_company(
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE companies SET ({list}) = (SELECT {list} FROM jsonb_populate_record(NULL::companies, $1::text::jsonb)) WHERE id = $2"
     )))
-    .bind(Value::Object(row.clone()).to_string())
+    .bind(Value::Object(row).to_string())
     .bind(ctx.id)
     .execute(&mut *tx)
     .await?;

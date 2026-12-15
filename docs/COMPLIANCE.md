@@ -319,6 +319,7 @@ lines are not flagged on import (they post nothing until reconciled, and a provi
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
 mention gives that member a task. Marking an item reviewed records who and when. Purging the record removes the flag.
+Concurrent notes are appended in turn. Adding a note preserves a completed review.
 The audit stores the kind and the record id, never the note.
 
 ### Practice work
@@ -352,6 +353,10 @@ open a case, but is never refused: the seller's identification is kept outside t
 within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due in 14 days, and the
 linked movements join it. A movement without a contact is never linked to another. A payment removed or replaced
 before it joined a case leaves the window; a deal edited before it joined a case takes its new amount.
+
+Simultaneous receipts for the same contact and report type join one open case. Reopening an older case
+while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the
+latest status unless the reviewer explicitly changes it.
 
 Filing a case needs an evidence note (`409 evidence_required`); the goAML reference is kept. A case is kept for five
 years and is not part of the 30-day trash. The XML and the CSV are a data pack in the app's own layout, not a goAML
@@ -405,7 +410,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
 | GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at}]` |
-| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required`) |
+| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`) |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` within five years) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`, `409 version_exists`) |

@@ -1256,6 +1256,14 @@ async fn bills_by_email() {
     let saved = ceo.ok("PUT", &settings, Some(mailbox.clone())).await;
     assert_eq!((saved["has_password"].as_bool(), saved.get("password")), (Some(true), None));
     assert_eq!(ceo.ok("POST", &format!("{settings}/test"), None).await["ok"], true);
+    let key = format!("bills-mailbox:{}", base.rsplit('/').next().unwrap());
+    let lease = fiscenvo::try_lock(&db, &key).await.unwrap().unwrap();
+    let mut switched = mailbox.clone();
+    switched["folder"] = json!("Incoming");
+    let (save, _) = ceo.call("PUT", &settings, Some(switched)).await;
+    let (remove, _) = ceo.call("DELETE", &settings, None).await;
+    lease.release().await;
+    assert_eq!((save, remove), (StatusCode::CONFLICT, StatusCode::CONFLICT));
     let sealed: Vec<u8> = sqlx::query_scalar("SELECT bills_imap_enc FROM companies WHERE id = $1::uuid")
         .bind(base.rsplit('/').next().unwrap())
         .fetch_one(&db)

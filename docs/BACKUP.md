@@ -120,7 +120,7 @@ and refuses with a reason:
 | Every part `1..NN` is present | `missing_part` (with the part numbers) |
 | Every entry decrypts (AE-2 authentication code) and has the listed size and SHA-256 | `entry_altered` (with the entry name) |
 | The backup's schema is not newer than this server's | `newer_version` |
-| Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated, positive and in cents (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
+| Sales documents are what the app stores: each row's kind is its document's, only issued documents carry payments, payments are dated and in cents. A negative amount must reverse a previous receipt on the same invoice and match the cheque register and return date (a file re-signed by someone holding the password still passes the checks above) | `invalid_record` (with the entry name) |
 | While restoring: every row gets a new id, and a reference to another record (a foreign key, and the invoice or quote of a sent-email log, whose reminder stages are unique across companies) points to a record of this backup, never to one of another company | `invalid_record` (with the entry name) |
 
 Whoever picks a backup password can sign a file, so the restore trusts nothing in it beyond the checks: every
@@ -142,6 +142,12 @@ returns, refuses them).
    go back byte for byte, documents keep their numbers, snapshots and XML, the numbering sequences and the
    tax calendar continue where they were. The ledger and the VAT returns are computed from these records,
    so their figures are identical.
+
+For full backups made before bills had separate payments, the restore date in Dubai is the cutoff used by
+migration 0100. A planned transfer due after the purchase and still to come becomes the bill’s due date.
+A transfer due that day stays paid if an account recorded the payment. Earlier payments stay as booked.
+Newer backups keep their own cutoff. The original purchase and any filed return stay intact
+(Cabinet Decision 74 of 2023, Arts. 2 and 4, accounting records and supporting documents).
 
 **Only into an empty company.** A restore never merges into a company in use: the server refuses with
 `company_not_empty` when the company has any record. So nothing in it is a duplicate of something already
