@@ -2038,7 +2038,10 @@ and a year whose ownership changed by more than half passes none on.
 A second disclosure starts from the last submitted figures. When the corrected tax uses more R&D credit than a later
 filed return left, the disclosure lists that return: it needs a disclosure of its own. The same credits count when an
 error of an earlier year is corrected in a later return: the tax difference is what the earlier year would really have
-paid, plus what later filed returns lose of the credit they used.
+paid, plus what later filed returns lose of the credit they used, counting the credit the earlier year has now and what
+a year never approved in between uses. When a company that gave you a tax loss corrects its return and can give less,
+its disclosure names your company: in your own disclosure choose **Losses received from a group company** and enter
+the reduction as a negative amount.
 
 Tax → **Disclosures** lists them all.
 
@@ -2187,7 +2190,9 @@ What the computation includes:
   taxable means repaying the credits used: the return shows the amount (credits not used yet are only lost). The claim
   goes with the return: a return prepared after its due date earns no credit unless the FTA accepted the late claim
   (tick **The FTA accepted this claim after the due date**), and such a return cannot be marked filed late, nor sent
-  to your integrator after its due date, with the claim otherwise. A voluntary disclosure that leaves a later filed
+  to your integrator after its due date, with the claim otherwise. A return approved but neither sent nor marked filed
+  by its due date passes no credit to later years until then (or the FTA's acceptance); the same holds for a Tax
+  Group's year not marked filed by its due date. A voluntary disclosure that leaves a later filed
   return less credit than it used names that return: its own disclosure then uses the credit it has now and shows the
   tax to pay. Credits lost to a change of ownership or a repayment stay lost, even when a disclosure of an earlier
   year gives some back;
@@ -2212,8 +2217,11 @@ What the computation includes:
   the penalty. File it on EmaraTax, then **Record as submitted** with its reference: later years start from it. It
   books nothing, as the group return does not: book the tax and penalty in the parent's books. When a disclosure
   gives a member back pre-grouping losses that a later filed year had to use, the group page names that year for a
-  disclosure of its own. A Tax Group with years marked filed cannot be removed: take the filed marks back first (a
-  year with a disclosure stays filed). If a member's own
+  disclosure of its own; a member taken out of the group later keeps its pre-grouping losses in the years filed with
+  it. A Tax Group with years marked filed cannot be removed, nor its dates changed to leave such a year out: take the
+  filed marks back first (a year with a disclosure stays filed). Once the group has ended and its last year is filed,
+  any error is disclosed, whatever its amount. If the figures change between **Work it out** and **Record as
+  submitted**, work it out again. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
   pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,

@@ -947,24 +947,37 @@ pub(crate) fn resettle(out: &mut Result, mut sources: Vec<ForeignSource>) {
 /// claim (CD 215/2025 Art. 6(1)-(3); MD 24/2026 Art. 5(1), 16(2)).
 pub(crate) fn rd_before_use(r: &Result, carried: &RdCarry, end: Date) -> RdCarry {
     let mut c = carried.clone();
-    let Some(s) = &r.rd else {
-        // Nothing carried in nor claimed when filed: its loss continuity is the only answer it recorded.
-        if r.continuity_failed {
-            c.credits.clear();
-        }
-        return c;
-    };
-    match s.carried_lost.as_deref() {
+    match carried_lost(r, carried, end).as_deref() {
         Some("clawback") => c = RdCarry::default(),
         Some(_) => c.credits.clear(),
         None => {}
     }
-    if s.credit > Decimal::ZERO {
+    // Its own claim is the last one; without one, the last claim that reaches it now (one worked out since may be newer).
+    if let Some(s) = r.rd.as_ref().filter(|s| s.credit > Decimal::ZERO) {
         c.credits.push(RdBlock { origin_end: end, amount: s.credit });
+        c.last_claim = r.rd_after.last_claim.clone();
     }
     c.credits.sort_by_key(|b| b.origin_end);
-    c.last_claim = r.rd_after.last_claim.clone();
     c
+}
+
+/// What a filed Tax Period ending `end` lost of what it carried in (`RdSchedule::carried_lost`). One kept without an R&D
+/// schedule (nothing carried in nor claimed when filed) says it by its own facts against what reaches it now: Small
+/// Business Relief applied or no longer a Taxable Person within five years of the last claim (MD 24/2026 Art. 16(2)),
+/// else its ownership continuity failed (the only answer it recorded, Art. 5(1)).
+// shortcut: without a schedule the window is tested by the period's end (its start is not kept) and a Qualifying Free
+// Zone Person's own event is not known; keep the start and the status in `Result` if a changed financial year or a
+// free zone claim needs it.
+fn carried_lost(r: &Result, carried: &RdCarry, end: Date) -> Option<String> {
+    if let Some(s) = &r.rd {
+        return s.carried_lost.clone();
+    }
+    let window = carried.last_claim.as_ref().is_some_and(|c| end <= rd_clawback_until(c.end));
+    if (!r.taxable_person || r.sbr_applied) && window {
+        Some("clawback".into())
+    } else {
+        r.continuity_failed.then(|| "continuity".into())
+    }
 }
 
 /// The R&D credits a filed Tax Period ending `end` carries out when what it carried in (`carried`) changed after it
@@ -994,7 +1007,11 @@ pub(crate) fn rd_shortfall(r: &Result, carried: &RdCarry, end: Date) -> Decimal 
 /// changed it), for `resettle` to use it again.
 pub(crate) fn rd_rebase(r: &mut Result, carried: &RdCarry, end: Date) {
     let before = rd_before_use(r, carried, end);
-    let Some(s) = &mut r.rd else { return };
+    if r.rd.is_none() && carried.is_empty() {
+        return;
+    }
+    let lost = carried_lost(r, carried, end);
+    let s = r.rd.get_or_insert_with(|| RdSchedule { carried_lost: lost, ..Default::default() });
     s.brought_forward = round2(carried.credits.iter().map(|b| b.amount).sum());
     match s.carried_lost.as_deref() {
         Some("clawback") => (s.forfeited, s.clawback) = (s.brought_forward, round2(carried.used)),
@@ -2819,6 +2836,42 @@ mod tests {
         assert_eq!((once.income_before_losses, once.taxable_income), (d("460000.00"), d("0.00")));
         let twice = relieve_again(&once, d("10000"), e, vec![], Decimal::ZERO);
         assert_eq!((twice.income_before_losses, twice.taxable_income), (d("470000.00"), d("0.00")));
+    }
+
+    /// A filed period whose result has no R&D schedule (nothing carried in nor claimed when it was filed) meets a credit a
+    /// change before it brings since: its disclosure uses it (`rd_rebase`, CD 215/2025 Art. 6(2)); under Small Business
+    /// Relief within five years of that credit's claim nothing passes it (MD 24/2026 Art. 16(2)). A period without a claim
+    /// of its own hands on the last claim that reaches it now, not the one it was filed with.
+    #[test]
+    fn rd_reaching_a_period_filed_without_a_schedule() {
+        let (s27, e27) = year(2027);
+        let (s28, e28) = year(2028);
+        let e26 = year(2026).1;
+        let claim = |end: Date| Some(RdLastClaim { end, qfzp: false });
+        let carried = RdCarry {
+            credits: vec![RdBlock { origin_end: e26, amount: d("50000") }],
+            used: d("25000"),
+            last_claim: claim(e26),
+        };
+        let r27 = compute(&input(s27, e27, "1375000", "5000000"));
+        assert!(r27.rd.is_none());
+        let mut r = r27.clone();
+        rd_rebase(&mut r, &carried, e27);
+        resettle(&mut r, vec![]);
+        assert_eq!((r.rd_tax_credit, r.payable), (d("50000.00"), d("40000.00")));
+        assert_eq!((r.rd_after.credits.len(), r.rd_after.used), (0, d("75000.00")));
+        assert_eq!(r.rd.as_ref().map(|s| s.brought_forward), Some(d("50000.00")));
+        let mut sbr = input(s27, e27, "600000", "2000000");
+        sbr.sbr_elected = true;
+        let r = compute(&sbr);
+        assert!(r.rd.is_none() && r.sbr_applied);
+        assert_eq!(rd_through(&r, &carried, e27), RdCarry::default());
+        // 2028 was filed with 2026's credit carried in; a 2027 claim worked out since is the last one now.
+        let mut c = input(s28, e28, "400000", "5000000");
+        c.rd_carried = carried.clone();
+        let filed = compute(&c);
+        let now = RdCarry { last_claim: claim(e27), ..carried };
+        assert_eq!(rd_through(&filed, &now, e28).last_claim, claim(e27));
     }
 
     /// CD 215/2025 Art. 9(3): a claim in a return submitted after its due date is not considered unless the FTA accepts
