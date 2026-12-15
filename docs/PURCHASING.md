@@ -298,7 +298,9 @@ A contractor holds back a share of a subcontractor's bill until the work is acce
 payable into **2010 Retention payable** (Dr 2000 / Cr 2010): it is kept among the bill's settlements as a
 `retention` entry (no money moves), so the bill's open balance, payment batches, statements and ageing ask only for
 the rest. **Release** (`POST /expenses/:id/retention/release { amount?, date? }`, default all of it) makes it
-payable again (Dr 2010 / Cr 2000) to pay as usual; removing the entry undoes a hold made by mistake. On the cash
+payable again (Dr 2010 / Cr 2000) to pay as usual; removing the entry undoes a hold made by mistake, but not one a
+release draws on: on no day may the bill have released more than it held, checked under the bill's lock with every
+change of its payments, so two releases at once never release it twice (`409 retention_released`). On the cash
 basis nothing moves until the money does. The input tax of the bill is not taken back for the retention held (its
 agreed payment date is its release, Executive Regulation Art. 54(2)); released, the six months of the rule run from
 the release, so retention still unpaid six months after it is released has its input tax taken back the next day and

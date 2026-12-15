@@ -137,7 +137,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
     .await?;
     let deliveries = crate::orders::to_invoice(st, ctx).await?["count"].as_u64().unwrap_or(0) as usize;
     // Balances the books hold at the period's end on the accounts that should be clear.
-    let books = Box::pin(ledger::Books::load(st, ctx)).await?;
+    let books = Box::pin(ledger::Books::load_for_revaluation(st, ctx)).await?;
     let postings = books.postings(ledger::Basis::Accrual);
     let custom = ledger::settings(st, ctx).await?.accounts;
     let undeposited =

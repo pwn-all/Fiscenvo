@@ -982,9 +982,8 @@ fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, 
                 (json!(current), json!(outstanding - current), json!(accrued));
         }
         "line" => {
-            let used: Decimal =
-                all.iter().filter(|x| x.data.line_id == Some(f.id)).map(|x| utilised(x, moved, on)).sum();
-            (j["utilised"], j["available"]) = (json!(used), json!((d.amount - used).max(Decimal::ZERO)));
+            let (used, available) = line_use(f, all, moved, on);
+            (j["utilised"], j["available"]) = (json!(used), json!(available));
         }
         _ => {
             j["open_amount"] = json!(open_amount(f));
@@ -992,6 +991,12 @@ fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, 
         }
     }
     j
+}
+
+/// What the instruments of credit line `f` use of it and what it leaves, in AED: its limit at its rate.
+fn line_use(f: &Stored, all: &[Stored], moved: &HashMap<Uuid, Moved>, on: Date) -> (Decimal, Decimal) {
+    let used: Decimal = all.iter().filter(|x| x.data.line_id == Some(f.id)).map(|x| utilised(x, moved, on)).sum();
+    (used, (round2(f.data.amount * fx(&f.data)) - used).max(Decimal::ZERO))
 }
 
 /// What an instrument uses of its credit line, in AED: a loan's principal outstanding, a credit's or guarantee's
@@ -1453,14 +1458,14 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
         ]);
     }
     for f in all.iter().filter(|f| f.kind == "line") {
-        let used: Decimal = all.iter().filter(|x| x.data.line_id == Some(f.id)).map(|x| utilised(x, &moved, on)).sum();
+        let available = line_use(f, &all, &moved, on).1.to_string();
         rows.push(vec![
             "Credit line available".into(),
             f.data.name.clone(),
             f.data.bank.clone(),
             "AED".into(),
-            (f.data.amount - used).max(Decimal::ZERO).to_string(),
-            (f.data.amount - used).max(Decimal::ZERO).to_string(),
+            available.clone(),
+            available,
             expiry(&f.data).map(|x| x.to_string()).unwrap_or_default(),
         ]);
     }

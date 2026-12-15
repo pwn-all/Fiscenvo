@@ -217,18 +217,21 @@ applied credit books nothing. Payments recorded before rates were kept have none
 the document's rate as before.
 
 **Revaluation runs** (`POST /ledger/fx-revaluations`, Accounting → Settings → Exchange revaluation) restate, at the end
-of a day, what the books hold in other currencies (IAS 21.23 monetary items): open invoices and credit notes (1100) and
-open bills and supplier credit notes (2000) at their document's rate, and the balances of foreign-currency bank, card
-and clearing accounts at the account's rate (their opening balance and the lines matched or posted, not lines still to
-reconcile), all at the run's closing rate (typed, else the Central Bank of the UAE's
-for that day). The difference posts to **7310 Unrealised exchange differences** (source `fx_revaluation`, one entry per
-currency) and is **reversed the next day**, so the settlement later books the whole difference as realised. Example:
-an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to 7310 that day and takes it back on
-1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only (the cash basis books money only),
-one per day (`409 conflict`), and refused (and kept) when the day or the next is in a closed period
-(`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange differences) gives the
-realised and unrealised amounts per currency with what makes them up; the general ledger shows each receivable,
-payable and payment line's amount in the document's currency (`fcy`).
+of a day, what the books hold in other currencies (IAS 21.23 monetary items): what invoices and credit notes leave open
+in 1100 that day (less payments and refunds, and what is written off as a bad debt and not recovered) with the
+retention they withhold upfront still held in 1105, and open bills and supplier credit notes (2000), at their
+document's rate; and the balances of foreign-currency bank, card and clearing accounts (their opening balance and the
+lines matched or posted, not lines still to reconcile) at the rates they were posted at: a line categorised or matched
+before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
+rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
+currencies held only in bank accounts too. The difference posts to **7310 Unrealised exchange differences** (source
+`fx_revaluation`, one entry per currency) and is **reversed the next day**, so the settlement later books the whole
+difference as realised. Example: an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to
+7310 that day and takes it back on 1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only
+(the cash basis books money only), one per day (`409 conflict`), and refused (and kept) when the day or the next is in
+a closed period (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
+differences) gives the realised and unrealised amounts per currency with what makes them up; the general ledger shows
+each receivable, payable and payment line's amount in the document's currency (`fcy`).
 
 ## Fixed assets
 

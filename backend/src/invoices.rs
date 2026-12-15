@@ -1018,12 +1018,14 @@ impl InvoiceDoc {
     pub fn fx(&self) -> Decimal {
         if self.input.currency == "AED" { Decimal::ONE } else { self.input.exchange_rate.unwrap_or(Decimal::ONE) }
     }
-    /// Retention withheld upfront and neither released nor written off (B151), in its currency: not due yet.
-    pub fn retention_held(&self, t: &Totals) -> Decimal {
+    /// Retention withheld upfront and neither released nor written off by the end of `as_of` (B151), in its currency:
+    /// not due yet.
+    pub fn retention_held(&self, t: &Totals, as_of: Date) -> Decimal {
         if !self.input.retention.as_ref().is_some_and(|r| r.vat == "upfront") {
             return Decimal::ZERO;
         }
-        self.input.retention_withheld(t) - self.retention_events.iter().map(|e| e.amount).sum::<Decimal>()
+        let gone = self.retention_events.iter().filter(|e| v::parse_date(&e.date).is_some_and(|d| d <= as_of));
+        self.input.retention_withheld(t) - gone.map(|e| e.amount).sum::<Decimal>()
     }
 
     /// Retention withheld upfront that no release made due by the end of `as_of` (B151), in its currency: never asked
@@ -1043,7 +1045,7 @@ impl InvoiceDoc {
         let unreleased = self.retention_unreleased(&t, Date::MAX);
         if !unreleased.is_zero() {
             t.due = (t.due - unreleased).max(round2(Decimal::ZERO));
-            t.retention_held = self.retention_held(&t);
+            t.retention_held = self.retention_held(&t, Date::MAX);
         }
         // Nobody pays for a deemed supply: no reminder, statement balance or payment link asks for it.
         if self.deemed {
@@ -1076,7 +1078,8 @@ impl InvoiceDoc {
     }
 
     /// The write-offs and the payments that recover them, by date (a write-off before a payment of its day). A payment
-    /// settles what is still open first; only the rest recovers what was written off. The VAT relieved is the
+    /// settles what is still open first; only the rest recovers what was written off. Retention withheld upfront is
+    /// open only from its release (B151), so what is paid while it is held recovers. The VAT relieved is the
     /// document's VAT in proportion (Art. 64(3); VATP024: a 52.50 write-off of a 105.00 invoice relieves 2.50), rounded
     /// on the running total so the parts add up to the whole.
     pub fn bad_debts(&self) -> BadDebts {
@@ -1090,15 +1093,22 @@ impl InvoiceDoc {
         let gross = t.tax_inclusive_aed;
         let share = |aed: Decimal| if gross.is_zero() { Decimal::ZERO } else { round2(aed * vat / gross) };
         let day = |d: &str| v::parse_date(d).unwrap_or(Date::MIN);
-        let mut moves: Vec<(Date, u8, usize)> =
-            self.write_offs.iter().enumerate().map(|(i, w)| (day(&w.date), 0, i)).collect();
-        moves.extend(self.payments.iter().enumerate().map(|(i, p)| (day(&p.date), 1, i)));
+        // A release first on its day, then a write-off, then a payment.
+        let releases = self.retention_events.iter().enumerate().filter(|(_, e)| e.kind == "release");
+        let mut moves: Vec<(Date, u8, usize)> = releases.map(|(i, e)| (day(&e.date), 0, i)).collect();
+        moves.extend(self.write_offs.iter().enumerate().map(|(i, w)| (day(&w.date), 1, i)));
+        moves.extend(self.payments.iter().enumerate().map(|(i, p)| (day(&p.date), 2, i)));
         moves.sort();
-        let (mut open, mut relieved, mut relieved_aed) = (t.tax_inclusive, Decimal::ZERO, Decimal::ZERO);
+        let withheld = self.retention_unreleased(&t, Date::MIN); // upfront, before any release
+        let (mut open, mut relieved, mut relieved_aed) = (t.tax_inclusive - withheld, Decimal::ZERO, Decimal::ZERO);
         let mut account = String::new();
         for (date, kind, i) in moves {
             let before = share(relieved_aed);
             if kind == 0 {
+                open += self.retention_events[i].amount;
+                continue;
+            }
+            if kind == 1 {
                 let w = &self.write_offs[i];
                 out.consistent &= w.amount <= open;
                 (open, relieved, account) = (open - w.amount, relieved + w.amount, w.account.clone());
@@ -1257,7 +1267,7 @@ impl Stored {
         if !withheld.is_zero() {
             obj.insert(
                 "retention_totals".into(),
-                json!({ "withheld": withheld, "held": self.doc.retention_held(&totals) }),
+                json!({ "withheld": withheld, "held": self.doc.retention_held(&totals, Date::MAX) }),
             );
         }
         obj.insert("created_at".into(), json!(rfc3339(self.created_at)));

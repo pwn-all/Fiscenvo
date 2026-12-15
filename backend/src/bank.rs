@@ -77,6 +77,10 @@ struct AccountData {
     opening_date: Option<String>,
     /// AED per unit of the account currency (postings are in AED).
     exchange_rate: Option<Decimal>,
+    /// The rate its opening balance is carried at once `exchange_rate` changed: the one it had (the opening journal
+    /// keeps it; a revaluation restates from it, B063).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening_rate: Option<Decimal>,
     /// Secret salt of the duplicate-detection hashes (kept inside the encrypted record).
     salt: String,
     /// Column mapping of the last CSV import, reused next time.
@@ -730,26 +734,35 @@ pub(crate) async fn deposit_codes(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 pub(crate) struct FxAccount {
     pub code: String,
     pub currency: String,
-    /// AED per unit the account is carried at (`AccountData::exchange_rate`).
-    pub rate: Decimal,
-    /// Its balance in its currency at the end of a day: the opening balance from the opening date plus its lines since.
+    /// Its balance at the end of a day: the opening balance from the opening date plus its lines since, each in its
+    /// currency and in AED as posted (the opening balance at `AccountData::opening_rate`, a line at `Tx::rate`).
     since: Option<Date>,
-    opening: Decimal,
-    lines: Vec<(Date, Decimal)>,
+    opening: (Decimal, Decimal),
+    lines: Vec<(Date, Decimal, Decimal)>,
 }
 
 impl FxAccount {
     #[cfg(test)]
-    pub fn of(code: &str, currency: &str, rate: Decimal, lines: Vec<(Date, Decimal)>) -> Self {
-        Self { code: code.into(), currency: currency.into(), rate, since: None, opening: Decimal::ZERO, lines }
+    pub fn of(code: &str, currency: &str, opening: (Decimal, Decimal), lines: Vec<(Date, Decimal, Decimal)>) -> Self {
+        Self { code: code.into(), currency: currency.into(), since: None, opening, lines }
     }
 
-    pub fn balance(&self, day: Date) -> Decimal {
+    fn at(&self, day: Date) -> (Decimal, Decimal) {
         if self.since.is_some_and(|s| s > day) {
-            return Decimal::ZERO;
+            return (Decimal::ZERO, Decimal::ZERO);
         }
-        let moved = self.lines.iter().filter(|(d, _)| *d <= day && self.since.is_none_or(|s| *d >= s)).map(|x| x.1);
-        self.opening + moved.sum::<Decimal>()
+        let moved = self.lines.iter().filter(|(d, ..)| *d <= day && self.since.is_none_or(|s| *d >= s));
+        moved.fold(self.opening, |(fcy, aed), (_, x, y)| (fcy + x, aed + y))
+    }
+
+    /// In its currency.
+    pub fn balance(&self, day: Date) -> Decimal {
+        self.at(day).0
+    }
+
+    /// The AED it is carried at: what its opening balance and lines were posted at, whatever the account's rate now.
+    pub fn carried(&self, day: Date) -> Decimal {
+        self.at(day).1
     }
 }
 
@@ -762,12 +775,12 @@ pub(crate) async fn fx_accounts(st: &AppState, ctx: &CompanyCtx) -> AppResult<Ve
             .await?
             .into_iter()
             .filter(|t| matches!(t.data.status(), "matched" | "categorised"))
-            .map(|t| (t.date, t.data.amount))
+            .map(|t| (t.date, t.data.amount, round2(t.data.amount * t.rate(&a))))
             .collect();
+        let opening = (a.opening_balance, round2(a.opening_balance * a.opening_rate.unwrap_or_else(|| a.rate())));
         out.push(FxAccount {
-            rate: a.rate(),
             since: a.opening_date.as_deref().and_then(v::parse_date),
-            opening: a.opening_balance,
+            opening,
             lines,
             code: a.ledger_code,
             currency: a.currency,
@@ -1272,11 +1285,15 @@ async fn update_account(
 
     let mut tx = ctx.begin(&st.db).await?;
     if a.rate() != rate {
-        // A new rate is for lines categorised from now on: the posted ones keep theirs (those categorised
-        // before lines kept it get the rate they were posted at until now).
-        for t in lines.iter_mut().filter(|t| t.data.status() == "categorised" && t.data.rate.is_none()) {
+        // A new rate is for lines categorised from now on: the posted ones keep theirs (those categorised before
+        // lines kept it get the rate they were posted at until now), and a revaluation carries the lines matched
+        // and the opening balance at the rate they were posted at too (B063).
+        a.opening_rate = if a.currency == currency { a.opening_rate.or(Some(rate)) } else { None };
+        let posted = |t: &&mut Tx| matches!(t.data.status(), "categorised" | "matched") && t.data.rate.is_none();
+        for t in lines.iter_mut().filter(posted) {
+            let from = t.data.status();
             t.data.rate = Some(rate);
-            save_line(&mut tx, &ctx, t, "categorised").await?;
+            save_line(&mut tx, &ctx, t, from).await?;
         }
     }
     sqlx::query("UPDATE bank_accounts SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")

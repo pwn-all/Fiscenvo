@@ -224,6 +224,26 @@ async fn letters_of_credit_and_trust_receipts() {
     );
     let l = ceo.ok("GET", &format!("{facilities}/{}", line["id"].as_str().unwrap()), None).await;
     assert_eq!((l["utilised"].as_str(), l["available"].as_str()), (Some("367250.00"), Some("632750.00")));
+    // A credit line in dollars: its limit counts in AED at its rate, as what draws on it does (USD 100,000 at 3.67
+    // less an AED 36,700 credit leaves AED 330,300), on the facility and in the report.
+    let usd = json!({ "kind": "line", "name": "Dollar line", "bank": "Emirates NBD", "currency": "USD", "rate": "3.67",
+                      "amount": "100000", "start": "2026-01-01" });
+    let dollars = ceo.ok("POST", &facilities, Some(usd)).await;
+    ceo.ok(
+        "POST",
+        &facilities,
+        Some(json!({ "kind": "lc", "name": "LC 3301", "bank": "Emirates NBD", "line_id": dollars["id"], "amount": "36700",
+                     "start": "2026-12-01", "expiry": "2027-03-31" })),
+    )
+    .await;
+    let l = ceo.ok("GET", &format!("{facilities}/{}", dollars["id"].as_str().unwrap()), None).await;
+    assert_eq!((l["utilised"].as_str(), l["available"].as_str()), (Some("36700.00"), Some("330300.00")), "{l}");
+    let r = ceo.ok("GET", &format!("{facilities}/report?date=2026-12-14"), None).await;
+    let row = r["rows"].as_array().unwrap().iter().find(|x| x[1] == "Dollar line").cloned().unwrap_or_default();
+    assert_eq!(
+        (row[3].as_str(), row[4].as_str(), row[5].as_str()),
+        (Some("AED"), Some("330300.00"), Some("330300.00"))
+    );
 
     // The supplier's documents: its bill, drawn on the credit, then settled into a trust receipt.
     let bill = ceo
@@ -279,7 +299,7 @@ async fn letters_of_credit_and_trust_receipts() {
         assert_eq!(balance(&mut ceo, &base, "2026-11-30", code).await, dec(want), "{code}");
     }
     let l = ceo.ok("GET", &format!("{facilities}/{}", line["id"].as_str().unwrap()), None).await;
-    assert_eq!(l["available"], "1000000");
+    assert_eq!(l["available"], "1000000.00");
     // Taking back the trust receipt would change the closed August: refused.
     ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
     let (status, _) = ceo.call("DELETE", &format!("{events}/last"), None).await;

@@ -560,8 +560,12 @@ VAT twice.
 part goes back to the receivable and from bad debts, and its VAT is due again in the period of the payment, in the
 **VAT column** of the same emirate box (the adjustment column takes no positive amount; the law has no clause for it,
 but the relief only covers consideration not paid), listed in the FTA Audit File as a standard-rated row of VAT only.
-A payment dated before a write-off it would have to recover is refused (`date: before_write_off`). A write-off entered
-by mistake is taken back (`DELETE /invoices/:id/write-offs/:wid`) while its period and the later payments' are open.
+A payment dated before a write-off it would have to recover is refused (`date: before_write_off`). Retention withheld
+upfront ([SALES-ORDERS.md](SALES-ORDERS.md#retention)) is not owed until released: of an invoice of 1,050 holding
+100 back, 950 can be written off (VAT 45.24), and 100 paid while the retention is still held recovers 100 of it (VAT
+4.76 due again); a release makes the retention owed from its date, and what is paid after it settles the retention
+first. A write-off entered by mistake is taken back (`DELETE /invoices/:id/write-offs/:wid`) while its period and
+the later payments' are open.
 
 The recipient's side (reducing its input tax on the notice, Art. 64(2)) is the purchases' ([PURCHASING.md](PURCHASING.md)).
 
@@ -1050,8 +1054,10 @@ them without the company key; they carry identifiers and FTA references only.
   something outside the app is recorded as *credit used elsewhere*.
 - **Refunds.** A refund application (VAT311) takes the amount from the oldest credits on the day it is made, so it no
   longer lapses; the FTA's decision gives back what it refused, on its credit's own clock; the refund received closes
-  it (with its bank line, categorised to 2100). *Largest input tax* exports the period's purchases with the most input
-  tax for the application (sealed CSV, XLSX, PDF).
+  it (with its bank line, categorised to 2100); one paid in parts, once its last part is in. Money received before
+  the decision is recorded caps it: a decision for less than was already paid out is refused (`422 amount:
+  below_paid`), as it would give back as credit money already refunded. *Largest input tax* exports the period's
+  purchases with the most input tax for the application (sealed CSV, XLSX, PDF).
 - **Payments** are recorded on a return or a disclosure, or by categorising the bank line to 2100 (VAT), 2150 (Excise)
   or 2600 (Corporate Tax) with the return it pays (`tax_period`): resetting that line removes its payment. Payments above
   what is owed become a credit. A payment dated before the return was marked filed here counts from that filing (its

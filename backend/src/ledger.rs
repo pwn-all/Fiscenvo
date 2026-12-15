@@ -2578,9 +2578,11 @@ struct Open {
     carried: Decimal,
 }
 
-/// What a revaluation run on `day` restates (B063): open invoices and credit notes (1100) and open bills and supplier
-/// credit notes (2000) at their document's rate, and the balances of foreign-currency bank, card and clearing accounts
-/// at the account's rate. Credit applied and payments up to the day count; deemed supplies hold no receivable.
+/// What a revaluation run on `day` restates (B063), at their document's rate: what invoices and credit notes leave open
+/// in 1100 that day (`statements::invoice_open`: credit applied, payments, refunds and bad debts counted) and the
+/// retention they withhold upfront still held in 1105 (B151), and open bills and supplier credit notes (2000); and the
+/// balances of foreign-currency bank, card and clearing accounts at the rates they were posted at
+/// (`bank::FxAccount::carried`). Deemed supplies hold no receivable.
 fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
     let paid_by = |ps: &mut dyn Iterator<Item = (&String, Decimal)>| {
         ps.filter(|(d, _)| v::parse_date(d).is_some_and(|d| d <= day)).map(|x| x.1).sum::<Decimal>()
@@ -2590,11 +2592,12 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         if !["invoice", "credit_note"].contains(&s.kind.as_str()) || booked_on(s).is_none_or(|d| d > day) {
             continue;
         }
-        let paid = paid_by(&mut s.doc.payments.iter().map(|p| (&p.date, p.amount)));
-        let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
-        let open = sign * (s.doc.totals().tax_inclusive - paid);
-        let (currency, carried) = (s.doc.input.currency.clone(), round2(open * s.doc.fx()));
-        out.push(Open { account: acct::RECEIVABLES.into(), currency, fcy: open, carried });
+        let held = s.doc.retention_held(&s.doc.totals(), day); // credit notes withhold none
+        let retention = s.doc.retention_account.as_deref().unwrap_or(acct::RETENTION_RECEIVABLE);
+        for (account, fcy) in [(acct::RECEIVABLES, crate::statements::invoice_open(s, day)), (retention, held)] {
+            let carried = round2(fcy * s.doc.fx());
+            out.push(Open { account: account.into(), currency: s.doc.input.currency.clone(), fcy, carried });
+        }
     }
     for e in src.expenses.iter().filter(|e| e.is_bill() && e.booked() && e.data.currency != "AED") {
         if e.data.tax_point().is_none_or(|d| d > day) {
@@ -2607,10 +2610,7 @@ fn open_foreign(src: &Sources, day: Date) -> Vec<Open> {
         out.push(Open { account: acct::PAYABLES.into(), currency, fcy: open, carried });
     }
     for a in &src.fx_accounts {
-        let fcy = a.balance(day);
-        // shortcut: carried at the account's rate of today, not at what each line posted (lines categorised before a
-        // rate change, receipts matched before payments had rates); sum the code's postings if that ever matters.
-        let carried = round2(fcy * a.rate);
+        let (fcy, carried) = (a.balance(day), a.carried(day));
         out.push(Open { account: a.code.clone(), currency: a.currency.clone(), fcy, carried });
     }
     out.retain(|o| !o.fcy.is_zero());
@@ -2937,6 +2937,15 @@ impl Books {
     }
     pub fn invoices(&self) -> &[Stored] {
         &self.src.invoices
+    }
+    /// The books with the foreign-currency bank accounts a revaluation restates (B063), which `sources` loads only once
+    /// there are runs: for the first run, and for the period-end checklist asking for one.
+    pub async fn load_for_revaluation(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
+        let mut books = Self::load(st, ctx).await?;
+        if books.src.runs.is_empty() {
+            books.src.fx_accounts = crate::bank::fx_accounts(st, ctx).await?;
+        }
+        Ok(books)
     }
     /// The currencies of the balances a revaluation run on `day` restates (B063).
     pub fn foreign_currencies(&self, day: Date) -> Vec<String> {
@@ -5591,8 +5600,12 @@ mod tests {
         let mut inv = usd(invoice("invoice", "2026-12-01", "952.38", None, &[("2027-01-10", "1000")]), "3.6725");
         inv.doc.payments[0].rate = Some(d("3.69"));
         let mut src = sources_of(vec![inv], vec![]);
-        src.fx_accounts =
-            vec![crate::bank::FxAccount::of("1011", "USD", d("3.6725"), vec![(day("2026-12-02"), d("500"))])];
+        src.fx_accounts = vec![crate::bank::FxAccount::of(
+            "1011",
+            "USD",
+            Default::default(),
+            vec![(day("2026-12-02"), d("500"), d("1836.25"))],
+        )];
         src.runs = vec![crate::fx::Run {
             id: Uuid::nil(),
             date: day("2026-12-31"),
@@ -5614,6 +5627,61 @@ mod tests {
         let report = books.fx_report(day("2026-12-01"), day("2027-01-31"));
         assert_eq!(report["currencies"][0]["realised"], json!(d("17.50")), "{report}");
         assert_eq!(report["currencies"][0]["unrealised"], json!(Decimal::ZERO), "run and reversal: {report}");
+    }
+
+    fn run_at(date: &str, rate: &str) -> crate::fx::Run {
+        let rates = [("USD".to_string(), d(rate))].into();
+        crate::fx::Run { id: Uuid::nil(), date: day(date), data: crate::fx::RunData { rates, ..Default::default() } }
+    }
+
+    /// The net of `account` in the revaluation entries of `ps` (not their reversals).
+    fn revalued(ps: &[Posting], account: &str) -> Decimal {
+        let p = ps.iter().filter(|p| p.source == "fx_revaluation" && !p.memo.starts_with("Reversal"));
+        p.flat_map(|p| &p.lines).filter(|l| l.account == account).map(|l| l.debit - l.credit).sum()
+    }
+
+    /// B063 with bad debts (Art. 64) and retention (B151): a USD 1,050 invoice at 3.60 written off in full leaves nothing
+    /// in 1100 to restate at 3.70. One withholding 100 upfront has 950 in 1100 and the 100 still held in 1105: each is
+    /// restated where it is (95.00 and 10.00).
+    #[test]
+    fn a_revaluation_restates_what_is_open_where_it_is() {
+        let mut off = usd(invoice("invoice", "2026-01-10", "1000", None, &[]), "3.60");
+        off.doc.write_offs = vec![crate::invoices::WriteOff {
+            date: "2026-08-01".into(),
+            amount: d("1050"),
+            account: "6950".into(),
+            ..Default::default()
+        }];
+        let mut src = sources_of(vec![off], vec![]);
+        src.runs = vec![run_at("2026-12-31", "3.70")];
+        let ps = derive(&src, Basis::Accrual);
+        assert!(ps.iter().all(|p| p.source != "fx_revaluation"), "nothing open: {ps:?}");
+        let mut held = usd(invoice("invoice", "2026-12-01", "1000", None, &[]), "3.60");
+        held.doc.input.retention =
+            Some(crate::invoices::Retention { percent: d("10"), vat: "upfront".into(), ..Default::default() });
+        let mut src = sources_of(vec![held], vec![]);
+        src.runs = vec![run_at("2026-12-31", "3.70")];
+        let ps = derive(&src, Basis::Accrual);
+        all_balanced(&ps);
+        let got = (revalued(&ps, acct::RECEIVABLES), revalued(&ps, acct::RETENTION_RECEIVABLE));
+        assert_eq!(got, (d("95.00"), d("10.00")));
+    }
+
+    /// B063: a USD 1,000 deposit posted at 3.60 (`Tx::rate`) and an opening balance of 500 carried at 3.60
+    /// (`AccountData::opening_rate`) are restated from what they were posted at, whatever the account's rate is now:
+    /// at 3.70 they gain 100.00 and 50.00.
+    #[test]
+    fn a_bank_balance_is_carried_at_the_rates_it_was_posted_at() {
+        let mut src = sources_of(vec![], vec![]);
+        src.fx_accounts = vec![crate::bank::FxAccount::of(
+            "1011",
+            "USD",
+            (d("500"), d("1800")),
+            vec![(day("2026-12-02"), d("1000"), d("3600"))],
+        )];
+        src.runs = vec![run_at("2026-12-31", "3.70")];
+        let ps = derive(&src, Basis::Accrual);
+        assert_eq!((revalued(&ps, "1011"), revalued(&ps, acct::FX_UNREALISED)), (d("150.00"), d("-150.00")));
     }
 
     #[test]

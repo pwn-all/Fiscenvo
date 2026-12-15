@@ -2333,6 +2333,13 @@ pub(crate) async fn change_settlement(
     if after.open_balance() < Decimal::ZERO {
         return Err(AppError::field("amount", "amount_exceeds_due"));
     }
+    // Under the row lock: two releases at once, or a hold removed under its release, never leave 2010 in debit.
+    if retention_low(&after) < retention_low(&before).min(Decimal::ZERO) {
+        return Err(AppError::conflict(
+            "retention_released",
+            "This bill would release more retention than it holds on that day: remove the release first",
+        ));
+    }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
     crate::revisions::track(&mut *tx, ctx, "expenses", id, &after.data).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "expenses", id, &after.data).await?;
@@ -2495,6 +2502,20 @@ struct RetentionIn {
 /// Retention held on a subcontractor's bill (B151): what its `retention` entries hold back now, in its currency.
 pub fn retention_held(e: &StoredExpense) -> Decimal {
     e.data.paid().iter().filter(|p| p.method == "retention").map(|p| p.amount).sum()
+}
+
+/// The least retention a bill holds at the end of any day (B151), holds before releases of their day: below zero, a
+/// release took more than was held.
+fn retention_low(e: &StoredExpense) -> Decimal {
+    let mut moves: Vec<(&str, Decimal)> =
+        e.data.paid().iter().filter(|p| p.method == "retention").map(|p| (p.date.as_str(), p.amount)).collect();
+    moves.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    let (mut held, mut low) = (Decimal::ZERO, Decimal::ZERO);
+    for (_, amount) in moves {
+        held += amount;
+        low = low.min(held);
+    }
+    low
 }
 
 /// Holds back retention on a subcontractor's bill (B151, docs/PURCHASING.md "Retention"): a share of its net, or an
@@ -4124,6 +4145,19 @@ mod tests {
             changes(&late),
             [("2028-09-11".into(), "unpaid", d("-5.00")), ("2028-12-01".into(), "paid", d("5.00"))]
         );
+    }
+
+    /// B151: on no day may a bill release more retention than it holds (`change_settlement`): a hold counts before a
+    /// release of its day; a release before its hold, or the same retention released twice, goes below nothing.
+    #[test]
+    fn retention_released_never_exceeds_what_is_held() {
+        let low = |entries: &[(&str, &str, &str)]| retention_low(&unpaid_bill("1000", "2027-01-31", entries));
+        let (hold, release) = (("2027-01-01", "100", "retention"), ("2027-02-01", "-100", "retention"));
+        assert_eq!(low(&[release, ("2027-02-01", "100", "retention")]), Decimal::ZERO, "held first on its day");
+        assert_eq!(low(&[hold, release]), Decimal::ZERO);
+        assert_eq!(low(&[("2027-02-02", "100", "retention"), release]), d("-100"), "released before it was held");
+        assert_eq!(low(&[hold, release, release]), d("-100"), "released twice");
+        assert_eq!(low(&[("2027-01-20", "945", "bank_transfer")]), Decimal::ZERO, "a payment holds nothing");
     }
 
     /// B041 (Executive Regulation Art. 54(3); MD 256/2026 Art. 3-5): the VAT-exclusive value of a supply dated from 1
