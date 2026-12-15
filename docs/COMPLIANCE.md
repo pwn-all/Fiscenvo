@@ -397,14 +397,14 @@ sent anywhere, and the server never downloads a list itself.
 
 ### UAE PASS
 
-Built (`backend/src/uaepass.rs`, `files/links.rs`): a company stores its own UAE PASS client (staging or production;
-the secret is write-only and is not in backups), and a PDF sent for signature with `method: "uaepass"` is signed in
-UAE PASS following its signature integration guide: the signer process created with the document, the signer sent
-to UAE PASS from the link's page and back with UAE PASS's status, the signed PDF fetched at a member's next visit and
-kept only when it is the document sent with a signature added; a qualified signature (Decree-Law 46/2021, Article
-18(3)). Steps, checks and what is not done (UAE PASS's LTV call, whose published examples contradict each other, and
-hash signing) in [FILES.md](FILES.md). A UAE PASS Service Provider Agreement is organisational and is not obtained by
-the app.
+Built (`backend/src/uaepass.rs`, `files/links.rs`): a company stores its own UAE PASS client in **Settings →
+Services** (staging or production; the secret is write-only and is not in backups), and a PDF sent for signature with
+`method: "uaepass"` is signed in UAE PASS following its signature integration guide: the signer process created with
+the document, the signer sent to UAE PASS from the link's page and back with UAE PASS's status, the signed PDF fetched
+at a member's next visit and kept only when it is the document sent with a signature added; a qualified signature
+(Decree-Law 46/2021, Article 18(3)). Steps, checks and what is not done (UAE PASS's LTV call, whose published examples
+contradict each other, and hash signing) in [FILES.md](FILES.md). A UAE PASS Service Provider Agreement is
+organisational and is not obtained by the app.
 
 ### API
 
