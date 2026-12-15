@@ -774,11 +774,28 @@ async fn a_token_purchase_is_reviewed_and_a_purge_drops_the_flag() {
     }
     let item = queue.as_array().unwrap().iter().find(|r| r["record_id"] == id).unwrap();
     assert_eq!(item["flagged_by"], "token");
-    let marked = owner
-        .ok("PUT", &format!("{base}/review/expense/{id}"), Some(json!({ "reviewed": true, "note": "Checked" })))
-        .await;
-    assert!(marked["reviewed_by"].is_string() && marked["reviewed_at"].is_string());
-    assert_eq!(marked["notes"][0]["text"], "Checked");
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM review_items WHERE record_id=$1::uuid FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = owner.clone();
+    let path = format!("{base}/review/expense/{id}");
+    let (marked, note, ()) = tokio::join!(
+        owner.ok("PUT", &path, Some(json!({"reviewed":true,"note":"Checked"}))),
+        other.ok("PUT", &path, Some(json!({"note":"Receipt attached"}))),
+        async {
+            common::wait_blocked(&db, 2, "review_items").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    let last =
+        [&marked, &note].into_iter().find(|r| r["notes"].as_array().unwrap().len() == 2).expect("both notes saved");
+    for text in ["Checked", "Receipt attached"] {
+        assert!(last["notes"].as_array().unwrap().iter().any(|n| n["text"] == text));
+    }
+    assert!(last["reviewed_by"].is_string() && last["reviewed_at"].is_string());
     let open = owner.ok("GET", &format!("{base}/review?open=false"), None).await;
     assert!(open.as_array().unwrap().iter().any(|r| r["record_id"] == id && r["open"] == false));
     owner.ok("DELETE", &format!("{base}/expenses/{id}"), None).await;
@@ -1007,9 +1024,22 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     let id = linked["id"].as_str().unwrap();
     let (status, need) = owner.call("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed" }))).await;
     assert_eq!((status, err(&need)), (StatusCode::CONFLICT, Some("evidence_required")));
-    owner
-        .ok("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed", "evidence": "receipts" })))
-        .await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM aml_cases WHERE id=$1::uuid FOR UPDATE").bind(id).execute(&mut *tx).await.unwrap();
+    let mut other = owner.clone();
+    let path = format!("{base}/aml/cases/{id}");
+    let (filed, added, ()) = tokio::join!(
+        owner.ok("PUT", &path, Some(json!({"status":"filed","evidence":"receipts","goaml_ref":"R1"}))),
+        other.ok("PUT", &path, Some(json!({"evidence":"identification"}))),
+        async {
+            common::wait_blocked(&db, 2, "aml_cases").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!([filed, added].iter().any(|r| r["evidence"] == 2 && r["status"] == "filed"));
+    let saved = cases(&mut owner).await;
+    let case = saved.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!((&case["status"], &case["goaml_ref"]), (&json!("filed"), &json!("R1")));
     let (status, kept) = owner.call("DELETE", &format!("{base}/aml/cases/{id}"), None).await;
     assert_eq!((status, err(&kept)), (StatusCode::CONFLICT, Some("aml_retained")));
 
@@ -1066,6 +1096,45 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     owner.ok("PUT", &format!("{base}/members/{acct_id}/access"), Some(json!({ "access": { "aml": "none" } }))).await;
     let (status, denied) = acct.call("GET", &format!("{base}/aml/cases"), None).await;
     assert_eq!((status, err(&denied)), (StatusCode::FORBIDDEN, Some("area_restricted")));
+}
+
+/// Two cash receipts of one customer ten days apart, the later-dated one recorded first: together exactly AED 55,000,
+/// they open one case holding both.
+#[tokio::test]
+async fn aml_receipts_recorded_out_of_date_order_are_linked() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("aml2-{run}@books.test")).await;
+    let cid = company(&mut owner, "Gold Two LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let day = fiscenvo::invoices::today();
+    let since = (day - Duration::days(60)).to_string();
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": since }))).await;
+    let buyer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "individual", "name": "Gold Buyer", "cdd": { "id_number": "784-9" },
+                         "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })),
+        )
+        .await;
+    let sale = issue_invoice(
+        &mut owner,
+        &base,
+        json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": day.to_string(), "currency": "AED",
+                "payment_means": "10", "transaction_flags": "00000000",
+                "lines": [{ "description": "Gold bar", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100000", "tax_category": "Z", "hs_code": "710812" }] }),
+    )
+    .await;
+    let pay = format!("{base}/invoices/{}/payments", sale["id"].as_str().unwrap());
+    for (date, amount) in [(day, "30000"), (day - Duration::days(10), "25000")] {
+        owner.ok("POST", &pay, Some(json!({ "date": date.to_string(), "amount": amount, "method": "cash" }))).await;
+    }
+    let cases = owner.ok("GET", &format!("{base}/aml/cases"), None).await;
+    assert_eq!(cases.as_array().unwrap().len(), 1, "{cases}");
+    let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", cases[0]["id"].as_str().unwrap())).await;
+    let pack = String::from_utf8(pack).unwrap();
+    assert!(pack.contains(",30000") && pack.contains(",25000"), "both receipts are in the case: {pack}");
 }
 
 #[tokio::test]
@@ -1205,6 +1274,87 @@ async fn sanctions_hold_until_a_false_positive_and_a_confirmed_supplier() {
     assert!(status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED, "{status}");
 }
 
+/// A false positive covers the customer as it was cleared: a new date of birth or another listed name opens it again.
+/// A hold goes when an admin clears it or its listed person leaves the list, never because the customer was edited.
+#[tokio::test]
+async fn sanctions_decisions_follow_the_contact_and_the_list() {
+    let Some((_db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr2-{run}@books.test")).await;
+    let cid = company(&mut owner, "Screen Two LLC").await;
+    let base = format!("/api/companies/{cid}");
+    const AL_X: &str = "<FIRST_NAME>Muhammad</FIRST_NAME><SECOND_NAME>Al-X</SECOND_NAME><INDIVIDUAL_DATE_OF_BIRTH><DATE>1980-01-15</DATE></INDIVIDUAL_DATE_OF_BIRTH>";
+    const PETROV: &str = "<FIRST_NAME>Ivan</FIRST_NAME><SECOND_NAME>Petrov</SECOND_NAME>";
+    let list = |version: &str, people: &[&str]| {
+        let xml: String = people.iter().map(|p| format!("<INDIVIDUAL>{p}</INDIVIDUAL>")).collect();
+        let file = data_url("application/xml", format!("<CONSOLIDATED_LIST>{xml}</CONSOLIDATED_LIST>").as_bytes());
+        json!({ "version": format!("{version}-{run}"), "filename": "un.xml", "file": file })
+    };
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list("v1", &[AL_X, PETROV]))).await;
+    let customer = async |b: &mut Browser, name: &str| {
+        let body = json!({ "kind": "individual", "name": name,
+                           "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+        b.ok("POST", &format!("{base}/customers"), Some(body)).await
+    };
+    let hit = async |b: &mut Browser, c: &Value| {
+        let hits = b.ok("GET", &format!("{base}/screening/hits"), None).await;
+        hits.as_array().unwrap().iter().find(|h| h["contact_id"] == c["id"]).cloned().unwrap_or(Value::Null)
+    };
+    let decide = async |b: &mut Browser, h: &Value, decision: &str| {
+        let body = json!({ "decision": decision, "reason": "Checked the documents" });
+        b.ok("PUT", &format!("{base}/screening/hits/{}", h["id"].as_str().unwrap()), Some(body)).await;
+    };
+    let edit = async |b: &mut Browser, c: &Value, patch: Value| {
+        let path = format!("{base}/customers/{}", c["id"].as_str().unwrap());
+        let mut body = b.ok("GET", &path, None).await;
+        for (k, v) in patch.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        b.ok("PUT", &path, Some(body)).await;
+    };
+    let issue = async |b: &mut Browser, c: &Value| {
+        let today = fiscenvo::invoices::today().to_string();
+        let draft = json!({ "kind": "invoice", "customer_id": c["id"], "issue_date": today, "currency": "AED",
+                            "payment_means": "30", "transaction_flags": "00000000",
+                            "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] });
+        let d = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+        b.call("POST", &format!("{base}/invoices/{}/issue", d["id"].as_str().unwrap()), None).await
+    };
+
+    // Cleared with no date of birth on file: another field edited keeps the decision, the listed person's date of birth
+    // opens it again.
+    let a = customer(&mut owner, "Mohamed Al X").await;
+    let h = hit(&mut owner, &a).await;
+    decide(&mut owner, &h, "false_positive").await;
+    edit(&mut owner, &a, json!({ "notes": "Walk-in" })).await;
+    assert_eq!(hit(&mut owner, &a).await["status"], "false_positive");
+    edit(&mut owner, &a, json!({ "cdd": { "dob": "1980-01-15" } })).await;
+    assert_eq!(hit(&mut owner, &a).await["status"], "potential", "the date of birth was not what was cleared");
+    // Cleared again, then renamed to another listed person on the same list: open again, and its invoice is held.
+    let h = hit(&mut owner, &a).await;
+    decide(&mut owner, &h, "false_positive").await;
+    edit(&mut owner, &a, json!({ "name": "Ivan Petrov" })).await;
+    let h = hit(&mut owner, &a).await;
+    assert_eq!((h["status"].as_str(), h["listed_name"].as_str()), (Some("potential"), Some("Ivan Petrov")));
+    let (status, held) = issue(&mut owner, &a).await;
+    assert_eq!((status, err(&held)), (StatusCode::CONFLICT, Some("sanctions_hold")));
+    // Renaming never lifts a hold: a confirmed one, or a potential one an admin has not decided.
+    decide(&mut owner, &h, "confirmed").await;
+    edit(&mut owner, &a, json!({ "name": "Nobody Listed" })).await;
+    assert_eq!(hit(&mut owner, &a).await["status"], "confirmed");
+    let c = customer(&mut owner, "Ivan Petrov").await;
+    edit(&mut owner, &c, json!({ "name": "Somebody Else" })).await;
+    assert_eq!(hit(&mut owner, &c).await["status"], "potential");
+    // A new list without Ivan Petrov: both holds on him go; a confirmed hit whose person is still listed stays.
+    let b = customer(&mut owner, "Muhammad Al-X").await;
+    let h = hit(&mut owner, &b).await;
+    decide(&mut owner, &h, "confirmed").await;
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list("v2", &[AL_X]))).await;
+    assert!(hit(&mut owner, &a).await.is_null() && hit(&mut owner, &c).await.is_null(), "delisted");
+    assert_eq!(hit(&mut owner, &b).await["status"], "confirmed");
+    assert!(issue(&mut owner, &a).await.0.is_success());
+}
+
 #[tokio::test]
 async fn uaepass_refuses_sop1_and_stores_a_verified_pdf() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1287,4 +1437,52 @@ async fn uaepass_refuses_sop1_and_stores_a_verified_pdf() {
     .await
     .unwrap();
     assert!(!leaked, "the signer's identity is not in the plaintext audit log");
+}
+
+#[tokio::test]
+async fn simultaneous_payments_share_one_aml_case() {
+    let Some((db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("aml-pair-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Bullion LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today().to_string();
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({"profile":"dpms","enabled_on":today}))).await;
+    let buyer = owner
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({"kind":"individual","name":"Buyer",
+        "address":{"street":"1","city":"Dubai","country":"AE","emirate":"DXB"},"cdd":{"id_number":"784-2"}})),
+        )
+        .await;
+    let inv = json!({"kind":"invoice","customer_id":buyer["id"],"issue_date":today,"currency":"AED",
+        "payment_means":"10","transaction_flags":"00000000","lines":[{"description":"Gold","item_type":"G",
+        "quantity":"1","unit_code":"C62","unit_price":"55000","tax_category":"Z","hs_code":"710812"}]});
+    let path = |doc: Value| format!("{base}/invoices/{}/payments", doc["id"].as_str().unwrap());
+    let first = path(issue_invoice(&mut owner, &base, inv.clone()).await);
+    let second = path(issue_invoice(&mut owner, &base, inv.clone()).await);
+    let mut other = owner.clone();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE aml_cases IN SHARE MODE").execute(&mut *tx).await.unwrap();
+    let money = json!({"date":today,"amount":"55000","method":"cash"});
+    tokio::join!(owner.ok("POST", &first, Some(money.clone())), other.ok("POST", &second, Some(money)), async {
+        common::wait_blocked(&db, 2, "aml").await;
+        tx.commit().await.unwrap();
+    });
+    let cases = owner.ok("GET", &format!("{base}/aml/cases"), None).await;
+    assert_eq!(cases.as_array().unwrap().len(), 1);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM aml_events WHERE case_id=$1::uuid")
+        .bind(cases[0]["id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+
+    let path = format!("{base}/aml/cases/{}", cases[0]["id"].as_str().unwrap());
+    owner.ok("PUT", &path, Some(json!({"status":"filed","evidence":"receipts"}))).await;
+    let third =
+        format!("{base}/invoices/{}/payments", issue_invoice(&mut owner, &base, inv).await["id"].as_str().unwrap());
+    owner.ok("POST", &third, Some(json!({"date":today,"amount":"55000","method":"cash"}))).await;
+    let (status, err) = owner.call("PUT", &path, Some(json!({"status":"open"}))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("case_open")));
 }

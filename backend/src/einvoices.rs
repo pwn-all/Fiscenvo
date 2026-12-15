@@ -3,7 +3,8 @@
 //! finished; the archive of what was handed over; correcting a refused document and re-issuing an accepted one.
 //!
 //! The server holds no company key, so retries and checks run in `automation/run` (`automate`), which finds the
-//! documents due through the plaintext `invoices.einvoice_status` and `einvoice_next_at` (`EInvoiceState::next_at`).
+//! documents due through the plaintext `invoices.einvoice_status` and `einvoice_next_at` (`EInvoiceState::next_at`);
+//! with the owner's grant, a provider's status webhook has the document it names checked at once (`receive`).
 
 use axum::extract::{Path, State};
 use axum::{Json, Router, routing::get, routing::post};
@@ -17,8 +18,8 @@ use crate::company::{AspSettings, CompanyCtx, Role, load_asp, open_doc, seal_doc
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, Attempt, EInvoiceState, Line, Stored, Track};
 use crate::registry::Rotated;
-use crate::validate::{Errors, Input};
-use crate::{AppState, asp, pint_ae, rfc3339};
+use crate::validate::{Errors, Input, Patch};
+use crate::{AppState, asp, crypto, pint_ae, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[Rotated {
     column: "einvoice_archive.data",
@@ -33,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/{id}/einvoice", get(record_list))
         .route("/api/companies/{cid}/invoices/{id}/einvoice/correct", post(correct))
         .route("/api/companies/{cid}/invoices/{id}/reissue", post(reissue))
+        .route("/api/companies/{cid}/einvoicing/webhook", get(get_hook).put(put_hook))
 }
 
 /// Attempts kept on a document (the oldest go first).
@@ -80,14 +82,18 @@ impl Entry {
 
 async fn archive(st: &AppState, ctx: &CompanyCtx, invoice: Uuid, kind: &str, entry: &Entry) -> AppResult<()> {
     let id = Uuid::now_v7();
+    // Under the company key's lock (`CompanyCtx::begin`): a key rotated while the provider was asked refuses the row,
+    // which sealed with the retired key nothing could open again (nor rotate the key once more).
+    let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO einvoice_archive (id, company_id, invoice_id, kind, data) VALUES ($1, $2, $3, $4, $5)")
         .bind(id)
         .bind(ctx.id)
         .bind(invoice)
         .bind(kind)
         .bind(seal_doc(&ctx.dek, "einvoice_archive", id, entry))
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -338,12 +344,19 @@ async fn record(
             return Err(AppError::conflict("invoice_changed", "The e-invoice status changed meanwhile; reload it"));
         }
         let next = EInvoiceState { updated_at: state.updated_at.clone(), ..before }.next_at();
-        sqlx::query("UPDATE invoices SET einvoice_next_at = $3 WHERE id = $1 AND company_id = $2")
-            .bind(s.id)
-            .bind(ctx.id)
-            .bind(next)
-            .execute(&st.db)
-            .await?;
+        // Only on the version read: a write since (an answer recorded, a correction) set its own next step.
+        // The webhook's lookup too: documents handed over before it existed get it at their next check.
+        sqlx::query(
+            "UPDATE invoices SET einvoice_next_at = $3, einvoice_ref_hash = $5 \
+             WHERE id = $1 AND company_id = $2 AND updated_at = $4",
+        )
+        .bind(s.id)
+        .bind(ctx.id)
+        .bind(next)
+        .bind(current.updated_at)
+        .bind(current.doc.einvoice.ref_hash().map(|h| h.to_vec()))
+        .execute(&st.db)
+        .await?;
         *s = current;
         return Ok(());
     }
@@ -395,6 +408,13 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     if e.handed_over() && e.env() == "live" {
         return Err(AppError::conflict("conflict", "Already submitted"));
     }
+    // A live refusal goes again only once nobody has the document and the provider is done with it (`correctable`).
+    if e.env() == "live" && ["rejected", "failed"].contains(&e.status.as_str()) && !correctable(e) {
+        return Err(AppError::conflict(
+            "conflict",
+            "The buyer or the FTA has this document, or the provider is still working on it: it is not sent again",
+        ));
+    }
     if e.handed_over() && e.env() == asp::environment(settings) {
         return Err(AppError::conflict(
             "conflict",
@@ -406,6 +426,18 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     let xml = xml(st, ctx, &s).await?;
     match asp::submit(st, settings, &xml, s.doc.uuid.unwrap_or_default(), retry).await {
         Ok(answer) => {
+            let answer = match earlier_version(st, ctx, &s, &answer).await? {
+                // Not filed: recorded as refused, and its XML not kept as sent.
+                Some(r) => EInvoiceState {
+                    status: "rejected".into(),
+                    message: Some(format!(
+                        "The provider still holds this number with the version sent before (reference {r}) and did \
+                         not take the corrected one: credit and re-issue the invoice"
+                    )),
+                    ..Default::default()
+                },
+                None => answer,
+            };
             record(st, ctx, &mut s, answer, settings, Some(&xml), None).await?;
             ctx.audit(&st.db, "einvoice.submitted", json!({ "invoice_id": id, "status": s.doc.einvoice.status })).await;
             Ok(s)
@@ -420,8 +452,35 @@ async fn send_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSett
     }
 }
 
-/// Asks the provider about a document it took (Refresh, and the automation run).
+/// The provider's reference when it answered a hand-over with a document it took under an earlier UUID of this one
+/// (a version since corrected): it still holds the number and filed nothing new. Flick answers a number it holds
+/// with that document (`no_error`), and A-Cube's retry finds a document by its number.
+async fn earlier_version(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &Stored,
+    answer: &EInvoiceState,
+) -> AppResult<Option<String>> {
+    let Some(r) = answer.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()) else { return Ok(None) };
+    let earlier = entries(st, ctx, s.id, Some("status")).await?.into_iter().any(|(.., e)| {
+        e.uuid != s.doc.uuid && e.state.as_ref().and_then(|x| x.asp_ref.as_deref()).map(str::trim) == Some(r)
+    });
+    Ok(earlier.then(|| r.to_string()))
+}
+
+/// Asks the provider about a document it took (Refresh, and the automation run), under the document's lease as
+/// `send`: a check never lands between a hand-over or a correction and what they record.
 pub async fn refresh(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
+    let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
+        return Err(AppError::conflict("einvoice_busy", "This document is being sent or checked right now"));
+    };
+    let out = refresh_held(st, ctx, id, settings).await;
+    lease.release().await;
+    out
+}
+
+/// [`refresh`] under its lease.
+async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspSettings) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     let e = &s.doc.einvoice;
@@ -606,13 +665,16 @@ async fn submit_many(State(st): State<AppState>, ctx: CompanyCtx, Input(req): In
 // Corrections
 // ---------------------------------------------------------------------------
 
-/// A refused document that neither the buyer nor the FTA has: the provider rejected it, or its transmission failed
-/// before the buyer's side accepted it or the FTA took its tax data. It may be corrected under its number; anything
-/// the buyer or the FTA has is corrected by a credit note.
+/// A refused document that neither the buyer nor the FTA has and the provider is done with: the provider rejected
+/// it, or its transmission failed before the buyer's side accepted it or the FTA took its tax data and neither track
+/// is still under way (Flick keeps a document, and its number, until both have ended). It may be corrected under its
+/// number, or sent again as it is; anything the buyer or the FTA has is corrected by a credit note.
 fn correctable(e: &EInvoiceState) -> bool {
     let has = |t: &Option<Track>, states: &[&str]| t.as_ref().is_some_and(|t| states.contains(&t.status.as_str()));
     let refused = e.status == "rejected" || e.status == "failed";
+    let running = e.status == "failed" && (has(&e.exchange, &["pending"]) || has(&e.reporting, &["pending"]));
     refused
+        && !running
         && e.accepted_at.is_none()
         && !has(&e.exchange, &["delivered", "accepted"])
         && !has(&e.reporting, &["reported"])
@@ -648,24 +710,31 @@ async fn correct(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<CorrectIn>,
+    Patch(req, cleared): Patch<CorrectIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let Some(lease) = crate::try_lock(&st.db, &format!("einvoice:{id}")).await? else {
         return Err(AppError::conflict("einvoice_busy", "This document is being sent right now"));
     };
-    let out = correct_held(&st, &ctx, id, req).await;
+    let out = correct_held(&st, &ctx, id, req, &cleared).await;
     lease.release().await;
     Ok(Json(out?.to_json(None)))
 }
 
-async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn) -> AppResult<Stored> {
+async fn correct_held(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: CorrectIn,
+    cleared: &[String],
+) -> AppResult<Stored> {
     let mut s = invoices::load_any(st, ctx, id, true).await?;
     sendable(&s)?;
     if !correctable(&s.doc.einvoice) {
         return Err(AppError::conflict(
             "not_correctable",
-            "Only an e-invoice the provider refused before the buyer had it is corrected; otherwise issue a credit note",
+            "Only an e-invoice the provider refused before the buyer had it, and is done with, is corrected; otherwise \
+             wait for the provider, or issue a credit note",
         ));
     }
     let before = s.doc.totals();
@@ -684,23 +753,24 @@ async fn correct_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: CorrectIn)
             issued.gtin = given.gtin;
         }
     }
-    for (field, value) in
-        [(&mut input.purchase_order, req.purchase_order), (&mut input.buyer_reference, req.buyer_reference)]
-    {
-        if value.is_some() {
-            *field = value;
-        }
+    if req.purchase_order.is_some() || cleared.iter().any(|k| k == "purchase_order") {
+        input.purchase_order = req.purchase_order;
+    }
+    if req.buyer_reference.is_some() || cleared.iter().any(|k| k == "buyer_reference") {
+        input.buyer_reference = req.buyer_reference;
     }
     if let Some(means) = req.payment_means {
         input.payment_means = means;
     }
+    invoices::payment_fields(input); // as on issue: a deemed supply is paid by no means, and the UAE list's codes
     invoices::validate(input)?;
     let customer = crate::customers::load(&st.db, ctx, input.customer_id.unwrap_or_default())
         .await
         .map_err(|_| AppError::field("customer_id", "invalid"))?;
     s.doc.principal = invoices::load_principal(st, ctx, s.doc.input.principal_id).await?;
-    s.doc.seller = Some(Box::new(ctx.profile(&st.db).await?));
+    s.doc.seller = Some(Box::new(invoices::seller(st, ctx, &s).await?));
     s.doc.customer = Some(customer);
+    s.doc.supplier_bank = invoices::supplier_bank(st, ctx, &s).await?;
     pint_ae::check(&s.doc)?;
     if json!(s.doc.totals()) != json!(before) {
         return Err(AppError::internal(format!("correcting {id} changed its totals")));
@@ -765,13 +835,18 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
             "Credit notes need approval: create the credit note and issue it for approval, or ask an admin",
         ));
     }
-    // The copy first: were it refused after the credit note, a retry would credit the invoice a second time.
+    // The copy first, and the invoice marked as re-issued with it, before the credit note: were either refused after
+    // the credit note, a retry would credit the invoice a second time.
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
-    let (mut copy, customer) = invoices::insert_draft(st, ctx, input).await?;
+    let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false).await?;
     copy.doc.replaces = Some(id);
     invoices::save(st, ctx, &mut copy).await?;
+    if let Err(e) = reissued_as(st, ctx, id, Some(copy.id)).await {
+        let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+        return Err(e);
+    }
     let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());
     let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason).await {
         Ok((draft, _)) => {
@@ -786,23 +861,14 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let credit_note = match issued {
         Ok(c) => c,
         Err(e) => {
-            // Nothing is half done: the drafts go to the trash, and the reason the credit note was not issued back.
-            let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+            // Nothing is half done: the mark goes, the drafts go to the trash, and the reason the credit note was not
+            // issued back. (A mark that cannot go keeps its copy: the credit note is then made by hand.)
+            if reissued_as(st, ctx, id, None).await.is_ok() {
+                let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
+            }
             return Err(e);
         }
     };
-    // The invoice was written meanwhile (the credit note settled it): each try reloads it.
-    for _ in 0..3 {
-        let mut o = invoices::load(st, ctx, id).await?;
-        o.doc.reissued_as = Some(copy.id);
-        match invoices::save(st, ctx, &mut o).await {
-            Err(AppError::Api { code: "invoice_changed", .. }) => continue,
-            done => {
-                done?;
-                break;
-            }
-        }
-    }
     ctx.audit(
         &st.db,
         "invoice.reissued",
@@ -810,6 +876,303 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     )
     .await;
     Ok(json!({ "credit_note": credit_note.to_json(None), "draft": copy.to_json(Some(&customer)) }))
+}
+
+/// Records (or clears) the invoice's replacement. The invoice may be written meanwhile (a payment, a status check):
+/// each try reloads it, and the last one's refusal is the error.
+async fn reissued_as(st: &AppState, ctx: &CompanyCtx, id: Uuid, copy: Option<Uuid>) -> AppResult<()> {
+    let mut tries = 1;
+    loop {
+        let mut o = invoices::load(st, ctx, id).await?;
+        o.doc.reissued_as = copy;
+        match invoices::save(st, ctx, &mut o).await {
+            Err(AppError::Api { code: "invoice_changed", .. }) if tries < 3 => tries += 1,
+            done => return done,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Providers' status webhooks: which document to check now, with the owner's grant
+// ---------------------------------------------------------------------------
+
+/// Providers whose status webhooks are taken in.
+const HOOK_PROVIDERS: [&str; 2] = ["flick", "acube"];
+
+/// What a provider's webhook is used for: the event's id, the same on every retry, and the provider's reference of
+/// the document. Nothing else in the body is believed: the status is asked from the provider.
+#[derive(Debug, PartialEq)]
+pub struct HookEvent {
+    pub id: String,
+    pub document: String,
+}
+
+/// Reads a webhook body of `provider`. Flick (`UAEWebhookPayload` of its UAE API reference): `id`,
+/// `data.document_id`; a received document (`data.direction: incoming`) is left to the inbound feed. A-Cube (UAE
+/// "Webhook Event Types"): `eventId`, `invoiceUuid` or `creditNoteUuid` (`documentId` in webhooks made before 20
+/// November 2026); `*.inbound`, `document.received` and `legal_entity.*` events are not about a document sent.
+pub fn hook_event(provider: &str, body: &[u8]) -> Option<HookEvent> {
+    fn short(x: &Value) -> Option<&str> {
+        x.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 100)
+    }
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let (id, document) = match provider {
+        "flick" if v["data"]["direction"] != "incoming" => (short(&v["id"])?, short(&v["data"]["document_id"])?),
+        "acube" => {
+            let kind = v["eventType"].as_str().unwrap_or_default();
+            if kind.ends_with(".inbound") || kind == "document.received" || kind.starts_with("legal_entity") {
+                return None;
+            }
+            let document = short(&v["invoiceUuid"]).or(short(&v["creditNoteUuid"])).or(short(&v["documentId"]))?;
+            (short(&v["eventId"])?, document)
+        }
+        _ => return None,
+    };
+    Some(HookEvent { id: id.into(), document: document.into() })
+}
+
+/// `invoices.einvoice_ref_hash` of a provider's reference (`EInvoiceState::ref_hash`), as a webhook names it.
+pub fn hook_ref(reference: &str) -> [u8; 32] {
+    crypto::sha256(reference.trim().to_ascii_lowercase().as_bytes())
+}
+
+/// Whether `header` (`sha256=<hex>`) is the HMAC-SHA256 of the raw `body` under Flick's signing secret, compared in
+/// constant time. Flick's reference does not say whether the key is the secret as shown (`whsec_…`) or the 256 bits it
+/// encodes: either is taken.
+pub fn flick_signed(secret: &str, body: &[u8], header: Option<&str>) -> bool {
+    use hmac::{Hmac, KeyInit, Mac};
+    let sig = header.and_then(|h| h.trim().strip_prefix("sha256="));
+    let Some(sig) = sig.and_then(|h| data_encoding::HEXLOWER_PERMISSIVE.decode(h.as_bytes()).ok()) else {
+        return false;
+    };
+    let decoded = secret.strip_prefix("whsec_").and_then(|s| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok());
+    [Some(secret.as_bytes().to_vec()), decoded].into_iter().flatten().any(|key| {
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key).expect("any key length");
+        mac.update(body);
+        mac.verify_slice(&sig).is_ok()
+    })
+}
+
+/// The header A-Cube's event destinations are told to carry the token in (`authType: header`, `authKey`).
+pub const ACUBE_TOKEN_HEADER: &str = "x-auth-token";
+
+/// Whether the request is the provider's: Flick's signature of the body, or A-Cube's shared token (it signs nothing
+/// for its UAE service), compared in constant time.
+fn hook_authentic(provider: &str, secret: &str, headers: &axum::http::HeaderMap, body: &[u8]) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    match provider {
+        "flick" => flick_signed(secret, body, header("x-flick-signature")),
+        _ => header(ACUBE_TOKEN_HEADER)
+            .is_some_and(|t| crypto::ct_eq(&crypto::sha256(t.trim().as_bytes()), &crypto::sha256(secret.as_bytes()))),
+    }
+}
+
+/// The provider's webhook secret is kept under PLUGIN_KEY (as plugins' webhook secrets): it is checked before the
+/// company is opened.
+fn secret_key(key: &crypto::Secret32, company: Uuid) -> crypto::Secret32 {
+    crypto::hkdf32(key.as_slice(), company.as_bytes(), b"fiscenvo e-invoice webhook secret")
+}
+fn secret_aad(company: Uuid) -> Vec<u8> {
+    format!("einvoice-hook:{company}").into_bytes()
+}
+/// The secret segment of the provider's webhook address, from PLUGIN_KEY and the grant: a new grant has a new one.
+fn hook_path(key: &crypto::Secret32, provider: &str, token: Uuid) -> String {
+    crate::plugins::jobs::hook_secret(key, format!("einvoice:{provider}:{token}").as_bytes())
+}
+
+pub fn public_routes() -> Router<AppState> {
+    use axum::{body::Bytes, http::HeaderMap};
+    let limit = || axum::extract::DefaultBodyLimit::max(64 * 1024);
+    Router::new()
+        .route(
+            "/api/einvoice-hooks/flick/{id}/{secret}",
+            post(|st: State<AppState>, Path(p): Path<(Uuid, String)>, h: HeaderMap, b: Bytes| {
+                receive(st, "flick", p, h, b)
+            })
+            .layer(limit()),
+        )
+        .route(
+            "/api/einvoice-hooks/acube/{id}/{secret}",
+            post(|st: State<AppState>, Path(p): Path<(Uuid, String)>, h: HeaderMap, b: Bytes| {
+                receive(st, "acube", p, h, b)
+            })
+            .layer(limit()),
+        )
+}
+
+/// `POST /api/einvoice-hooks/{provider}/{company}/{secret}`: the provider's webhook. The address (a secret derived from
+/// PLUGIN_KEY and the grant), then the signature or token are checked before the body is read; unknown or revoked
+/// addresses get 404, a bad signature or token 401. An event seen before is answered and dropped. The document it
+/// names (by the provider's reference, in this company only) is marked for the next automation run and checked at
+/// once with the grant; the answer does not wait for it.
+async fn receive(
+    State(st): State<AppState>,
+    provider: &'static str,
+    (company, secret): (Uuid, String),
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> AppResult<axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let key = st.cfg.plugins.key.clone().ok_or_else(AppError::not_found)?;
+    st.guard.hit(&format!("einvoice-hook:{company}"), 120, 60).await?;
+    let (token, sealed): (Uuid, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT token_id, webhook_secret FROM einvoice_grants WHERE company_id = $1")
+            .bind(company)
+            .fetch_optional(&st.db)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    if !crypto::ct_eq(secret.as_bytes(), hook_path(&key, provider, token).as_bytes()) {
+        return Err(AppError::not_found());
+    }
+    let stored = sealed.and_then(|s| crypto::decrypt(&secret_key(&key, company), &secret_aad(company), &s).ok());
+    if !stored.is_some_and(|s| hook_authentic(provider, &String::from_utf8_lossy(&s), &headers, &body)) {
+        tracing::warn!(target: "security", "{provider} webhook for company {company}: bad or missing signature");
+        return Err(AppError::unauthorized("invalid_signature"));
+    }
+    let Some(ev) = hook_event(provider, &body) else {
+        tracing::info!("{provider} webhook for company {company}: no document sent named");
+        return Ok(StatusCode::ACCEPTED);
+    };
+    // The event is taken and its document marked together: a retry is dropped only once the mark is made.
+    let mut tx = st.db.begin().await?;
+    let fresh = sqlx::query(
+        "INSERT INTO einvoice_webhook_events (company_id, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(company)
+    .bind(&ev.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !fresh {
+        return Ok(StatusCode::OK);
+    }
+    // The mark is what lasts: if the check below cannot run (another writer holds the document, the provider is down,
+    // the granting owner left), the next automation run asks.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE invoices SET einvoice_next_at = now() WHERE company_id = $1 AND einvoice_ref_hash = $2 \
+         AND status = 'issued' AND deleted_at IS NULL RETURNING id",
+    )
+    .bind(company)
+    .bind(hook_ref(&ev.document).as_slice())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if ids.is_empty() {
+        tracing::info!("{provider} webhook for company {company}: no document of this company");
+    }
+    for id in ids {
+        tokio::spawn(apply_hook(st.clone(), provider, company, id, ev.document.clone()));
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Checks the document a webhook named with the owner's grant, through [`refresh`] (under its lease; a busy one is
+/// waited for a little), and only while the company still uses that provider and the document is the one the
+/// provider holds under that reference.
+async fn apply_hook(st: AppState, provider: &str, company: Uuid, id: Uuid, document: String) {
+    let done = async {
+        let ctx = crate::plugins::jobs::company_ctx(&st, crate::plugins::jobs::Grant::Einvoice, company).await?;
+        let settings = load_asp(&st, &ctx).await?;
+        let s = invoices::load_any(&st, &ctx, id, false).await?;
+        if settings.provider != provider || s.doc.einvoice.ref_hash() != Some(hook_ref(&document)) {
+            return Err(AppError::conflict("not_this_document", "Another document of the provider"));
+        }
+        for _ in 0..3 {
+            match refresh(&st, &ctx, id, &settings).await {
+                Err(AppError::Api { code: "einvoice_busy", .. }) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await
+                }
+                other => return other.map(|_| ()),
+            }
+        }
+        Err(AppError::conflict("einvoice_busy", "busy"))
+    }
+    .await;
+    if let Err(e) = done {
+        let code = if let AppError::Api { code, .. } = e { code } else { "error" };
+        tracing::info!("{provider} webhook for invoice {id}: not applied at once ({code})");
+    }
+}
+
+/// Settings → E-invoicing, "Apply provider status at once": whether the grant exists, the provider's secret is set,
+/// and (to owners and admins) the address to give the provider.
+async fn hook_out(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let row: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT token_id, webhook_secret IS NOT NULL FROM einvoice_grants WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    let provider = load_asp(st, ctx).await?.provider;
+    let url = match (&row, &st.cfg.plugins.key) {
+        (Some((token, _)), Some(key)) if ctx.role >= Role::Admin && HOOK_PROVIDERS.contains(&provider.as_str()) => {
+            Some(format!(
+                "{}/api/einvoice-hooks/{provider}/{}/{}",
+                st.cfg.public_url,
+                ctx.id,
+                hook_path(key, &provider, *token)
+            ))
+        }
+        _ => None,
+    };
+    Ok(json!({ "available": st.cfg.plugins.key.is_some(), "on": row.is_some(),
+               "has_secret": row.is_some_and(|r| r.1), "url": url, "token_header": ACUBE_TOKEN_HEADER }))
+}
+
+async fn get_hook(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(hook_out(&st, &ctx).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HookIn {
+    on: bool,
+    /// Flick's signing secret or A-Cube's token (write-only), kept while `on`.
+    secret: Option<String>,
+}
+
+/// Grants (or revokes) the server the company key for applying the provider's status webhooks at once. The owner's own
+/// decision in a session of their own: never an admin, never an API token.
+async fn put_hook(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<HookIn>) -> AppResult<Json<Value>> {
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    ctx.require(Role::Owner)?;
+    let secret = req.secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if secret.is_some_and(|s| !(16..=256).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(AppError::field("secret", "invalid"));
+    }
+    if req.on && !HOOK_PROVIDERS.contains(&load_asp(&st, &ctx).await?.provider.as_str()) {
+        return Err(AppError::conflict(
+            "webhooks_unsupported",
+            "Only Flick's and A-Cube's status webhooks are taken in",
+        ));
+    }
+    let had: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM einvoice_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let rotated =
+        crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::Einvoice, req.on)
+            .await?;
+    if let (true, Some(secret)) = (req.on, secret) {
+        let key = crate::plugins::jobs::plugin_key(&st)?;
+        sqlx::query("UPDATE einvoice_grants SET webhook_secret = $2 WHERE company_id = $1")
+            .bind(ctx.id)
+            .bind(crypto::encrypt(&secret_key(key, ctx.id), &secret_aad(ctx.id), secret.as_bytes()))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
+    match (had, req.on) {
+        (false, true) => ctx.audit(&st.db, "einvoice.webhook_granted", json!({ "secret": secret.is_some() })).await,
+        (true, false) => ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "owner" })).await,
+        (true, true) if secret.is_some() => ctx.audit(&st.db, "einvoice.webhook_secret_updated", json!({})).await,
+        _ => {}
+    }
+    Ok(Json(hook_out(&st, &ctx).await?))
 }
 
 #[cfg(test)]
@@ -957,5 +1320,90 @@ mod tests {
         let reported = Some(Track { status: "reported".into(), ..Default::default() });
         assert!(!correctable(&EInvoiceState { reporting: reported, ..rejected.clone() }), "the FTA has it");
         assert!(!correctable(&EInvoiceState::default()), "not sent: nothing was refused");
+        // Flick: the FTA refused the tax data while the delivery still runs: the provider keeps the document (and its
+        // number), and the buyer may yet have it. Once both tracks have ended without success it is done with.
+        let track = |status: &str| Some(Track { status: status.into(), ..Default::default() });
+        let failed = EInvoiceState { status: "failed".into(), reporting: track("failed"), ..Default::default() };
+        assert!(!correctable(&EInvoiceState { exchange: track("pending"), ..failed.clone() }));
+        assert!(!correctable(&EInvoiceState {
+            exchange: track("rejected"),
+            reporting: track("pending"),
+            ..failed.clone()
+        }));
+        assert!(correctable(&EInvoiceState { exchange: track("rejected"), ..failed.clone() }));
+        assert!(correctable(&EInvoiceState { exchange: track("not_required"), ..failed.clone() }));
+        assert!(!correctable(&EInvoiceState { exchange: track("accepted"), ..failed }), "the buyer has it");
+        // A rejection is final whatever a track said before it.
+        assert!(correctable(&EInvoiceState { reporting: track("pending"), ..rejected }));
+    }
+
+    #[test]
+    fn webhooks_name_a_document_and_nothing_else() {
+        // Flick's documented payload: the event id and Flick's document id; the status in it is not used.
+        let flick = br#"{"id":"evt_019534a1b7be72128c77685aafd41e2b","event":"document.completed","attempt":2,
+            "data":{"document_id":"01A02885-b49b-7e49-a972-f76ed024bf03","document_identifier":"INV-1","direction":"outgoing","status":"completed"}}"#;
+        let ev = hook_event("flick", flick).unwrap();
+        assert_eq!(
+            (ev.id.as_str(), ev.document.as_str()),
+            ("evt_019534a1b7be72128c77685aafd41e2b", "01A02885-b49b-7e49-a972-f76ed024bf03")
+        );
+        // Matched however the provider writes it.
+        assert_eq!(hook_ref(&ev.document), hook_ref(" 01a02885-B49B-7e49-a972-f76ed024bf03 "));
+        let state =
+            EInvoiceState { asp_ref: Some("01a02885-b49b-7e49-a972-f76ed024bf03".into()), ..Default::default() };
+        assert_eq!(state.ref_hash(), Some(hook_ref(&ev.document)));
+        assert_eq!(EInvoiceState { asp_ref: Some(" ".into()), ..Default::default() }.ref_hash(), None);
+        let incoming = br#"{"id":"evt_1","data":{"document_id":"d","direction":"incoming"}}"#;
+        assert_eq!(hook_event("flick", incoming), None, "received documents come through the inbound feed");
+        // A-Cube: the current events, a credit note's, and the deprecated one; received documents and onboarding are not.
+        let acube = |b: &str| hook_event("acube", b.as_bytes()).map(|e| (e.id, e.document));
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(
+            acube(r#"{"eventId":"e1","eventType":"invoice.outbound","status":"accepted","invoiceUuid":"u1"}"#),
+            pair("e1", "u1")
+        );
+        assert_eq!(
+            acube(r#"{"eventId":"e2","eventType":"credit_note.outbound","status":"rejected","creditNoteUuid":"c1"}"#),
+            pair("e2", "c1")
+        );
+        assert_eq!(
+            acube(r#"{"eventId":"e3","eventType":"document.delivered","documentId":"d1","documentNumber":"INV-1"}"#),
+            pair("e3", "d1")
+        );
+        for skipped in [
+            r#"{"eventId":"e4","eventType":"invoice.inbound","status":"received","invoiceUuid":"u2"}"#,
+            r#"{"eventId":"e5","eventType":"document.received","documentId":"d2"}"#,
+            r#"{"eventId":"e6","eventType":"legal_entity.synchronized","legalEntityUuid":"l1"}"#,
+            r#"{"eventType":"invoice.outbound","invoiceUuid":"u3"}"#,
+            r#"{"eventId":"e7","eventType":"invoice.outbound"}"#,
+            "not json",
+        ] {
+            assert_eq!(acube(skipped), None, "{skipped}");
+        }
+        assert_eq!(hook_event("http", flick), None, "the bridge sends no webhooks");
+        let long = format!(r#"{{"id":"{}","data":{{"document_id":"d"}}}}"#, "x".repeat(101));
+        assert_eq!(hook_event("flick", long.as_bytes()), None);
+    }
+
+    #[test]
+    fn flick_signatures_cover_the_raw_body() {
+        use hmac::{Hmac, KeyInit, Mac};
+        let sign = |key: &[u8], body: &[u8]| {
+            let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).unwrap();
+            mac.update(body);
+            format!("sha256={}", crypto::hex(&mac.finalize().into_bytes()))
+        };
+        let secret = "whsec_3pQ7rTfWm2XkL9vNc5BdYh8JgZaE4sUw6yKnQxRtM1o";
+        let body = br#"{"id":"evt_1","data":{"document_id":"d"}}"#;
+        let as_shown = sign(secret.as_bytes(), body);
+        assert!(flick_signed(secret, body, Some(&as_shown)));
+        assert!(flick_signed(secret, body, Some(&as_shown.to_uppercase().replace("SHA256=", "sha256="))));
+        let decoded = data_encoding::BASE64URL_NOPAD.decode(&secret.as_bytes()[6..]).unwrap();
+        assert!(flick_signed(secret, body, Some(&sign(&decoded, body))), "the secret's 256 bits");
+        assert!(!flick_signed(secret, br#"{"id":"evt_1","data":{"document_id":"e"}}"#, Some(&as_shown)), "tampered");
+        assert!(!flick_signed("whsec_other", body, Some(&as_shown)), "another secret");
+        assert!(!flick_signed(secret, body, None));
+        assert!(!flick_signed(secret, body, Some(as_shown.trim_start_matches("sha256="))), "no scheme");
+        assert!(!flick_signed(secret, body, Some("sha256=zz")));
     }
 }

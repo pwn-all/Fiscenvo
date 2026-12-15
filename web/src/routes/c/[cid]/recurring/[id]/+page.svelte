@@ -63,9 +63,11 @@
 	let changeOpen = $state(false);
 	let ch = $state({ plan: '', prices: [] as string[], date: today(), prorate: true, reason: '' });
 	let chErrors = $state<Record<string, string>>({});
+	let changeError = $state('');
 	function openChange() {
 		if (!r) return;
 		ch = { plan: r.subscription?.plan ?? '', prices: r.template.lines.map((l) => l.unit_price), date: today(), prorate: true, reason: '' };
+		changeError = '';
 		chErrors = {};
 		changeOpen = true;
 	}
@@ -75,7 +77,7 @@
 		busy = 'change';
 		try {
 			const lines = r.template.lines.map((l, i) => ({ ...l, unit_price: decimalInput(ch.prices[i] ?? l.unit_price).trim() }));
-			const out = await post<Recurring & { prorated_document_id?: string | null }>(`${base}/change`, {
+			const out = await post<Recurring & { prorated_document_id?: string | null; prorated_credit_id?: string | null }>(`${base}/change`, {
 				lines,
 				plan: ch.plan.trim() || undefined,
 				date: ch.date,
@@ -83,6 +85,11 @@
 				reason: ch.reason.trim() || undefined
 			});
 			changeOpen = false;
+			if (out.prorated_credit_id) {
+				r = out;
+				toast(t('sub.two_drafts'));
+				return;
+			}
 			if (out.prorated_document_id) {
 				toast(t('sub.prorated_toast'));
 				await goto(`/c/${cid}/invoices/${out.prorated_document_id}`);
@@ -92,7 +99,7 @@
 			toast(t('sub.changed_toast'));
 		} catch (err) {
 			chErrors = fieldErrors(err);
-			if (!Object.keys(chErrors).length) toastError(err);
+			changeError = Object.keys(chErrors).length ? '' : errorText(err);
 		} finally {
 			busy = null;
 		}
@@ -173,9 +180,10 @@
 					{#each r.subscription.changes ?? [] as c, i (i)}
 						<li class="row between wrap">
 							<span class="small">{[date(c.date), c.reason].filter(Boolean).join(' · ')}</span>
-							<span class="row tight">
+							<span class="row tight wrap">
 								<span class="num small">{money(c.mrr)}</span>
-								{#if c.document_id}<a class="small" href="/c/{cid}/invoices/{c.document_id}">{t('sub.prorated')}</a>{/if}
+								{#if c.document_id}<a class="small" href="/c/{cid}/invoices/{c.document_id}">{c.credit_id ? t('cr.invoice') : t('sub.prorated')}</a>{/if}
+								{#if c.credit_id}<a class="small" href="/c/{cid}/invoices/{c.credit_id}">{t('p.credit_note')}</a>{/if}
 							</span>
 						</li>
 					{/each}
@@ -239,6 +247,7 @@
 				{/each}
 				<Field id="sub-date" label={t('sub.from')} type="date" bind:value={ch.date} error={chErrors.date} />
 				<label class="check"><input type="checkbox" bind:checked={ch.prorate} /><span class="stack tight"><span>{t('sub.prorate')}</span><span class="small muted">{t('sub.prorate_hint')}</span></span></label>
+				{#if changeError}<div class="alert danger" role="alert">{changeError}</div>{/if}
 				<Field id="sub-reason" label={t('sub.reason')} bind:value={ch.reason} optional maxlength={500} />
 				<div class="row end">
 					<button type="button" class="btn ghost" onclick={() => (changeOpen = false)}>{t('common.cancel')}</button>

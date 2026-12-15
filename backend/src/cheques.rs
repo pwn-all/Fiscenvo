@@ -52,7 +52,7 @@ pub const ROTATED: &[Rotated] = &[
 /// Cheques of one schedule at most (five years of monthly rent).
 const MAX_SCHEDULE: u32 = 60;
 /// Documents one cheque settles at most.
-const MAX_LINKS: usize = 50;
+pub(crate) const MAX_LINKS: usize = 50;
 /// Days before its date a cheque is reminded of (to deposit it, or to fund the account it is drawn on).
 pub const REMIND_DAYS: i64 = 7;
 /// Months after its date a cheque is presented within (Decree-Law 50/2022 Art. 649): later it is stale.
@@ -383,9 +383,6 @@ async fn on_document(
     if link.kind != "expense" {
         return Err(invalid("invalid"));
     }
-    if matches!(op, Op::Pay { amount, .. } if *amount > Decimal::ZERO) && c.data.batch.is_none() {
-        expenses::ensure_not_batched(st, ctx, &[link.id]).await?;
-    }
     let currency = c.data.currency.clone();
     let id = c.id;
     expenses::change_payments(st, tx, ctx, link.id, false, |b, list| {
@@ -471,6 +468,10 @@ async fn pay_all(
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // its payments post on that day
     let code = held_code(st, ctx, c.incoming()).await?;
     let returned = amounts.is_none();
+    if !c.incoming() && !returned && c.data.batch.is_none() {
+        let bills: Vec<_> = c.data.links.iter().map(|l| l.id).collect();
+        expenses::lock_unbatched(tx, ctx, &bills).await?;
+    }
     let reference = format!("Cheque {}{}", c.data.number, if returned { " returned" } else { "" });
     for (i, l) in c.data.links.iter().enumerate() {
         let amount = amounts.map_or(Decimal::NEGATIVE_ONE, |a| a.get(i).copied().unwrap_or_default());
@@ -955,6 +956,9 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
         }
         "clear" => {
             let a = req.account_id.or(c.data.account_id).ok_or_else(|| AppError::field("account_id", "required"))?;
+            if !c.incoming() && c.data.account_id != Some(a) {
+                return Err(AppError::field("account_id", "wrong_account"));
+            }
             let p = crate::bank::payer(st, ctx, a).await?;
             if p.currency != c.data.currency {
                 return Err(AppError::field("account_id", "invalid"));
@@ -1038,6 +1042,12 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
     tx.commit().await?;
     touched.finish(st, ctx).await;
     ctx.audit(&st.db, &format!("cheque.{action}"), json!({ "cheque_id": c.id })).await;
+    if !c.incoming()
+        && matches!(action, "bounce" | "cancel" | "return" | "partial")
+        && let Some(supplier) = c.data.contact_id
+    {
+        crate::supplier_portal::touch(st, ctx, supplier).await;
+    }
     if action == "bounce" {
         let data = json!({ "id": c.id, "direction": c.direction, "status": c.status });
         crate::webhooks::emit(st, ctx.id, "cheque.bounced", data).await;
@@ -1245,6 +1255,9 @@ pub(crate) async fn clear_by_line(
     let by_hand = c.status == "cleared" && c.data.cleared.as_ref().is_some_and(|x| x.line.is_none());
     if !(by_hand || allowed_from("clear", c.incoming()).contains(&c.status.as_str())) || c.data.links.is_empty() {
         return Err(AppError::conflict("already_reconciled", "This cheque is not waiting for the bank"));
+    }
+    if !c.incoming() && c.data.account_id != Some(account_id) {
+        return Err(invalid("wrong_account"));
     }
     if c.data.currency != currency || (amount > Decimal::ZERO) != c.incoming() {
         return Err(invalid("payment_not_matchable"));

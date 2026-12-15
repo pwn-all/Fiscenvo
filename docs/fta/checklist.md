@@ -281,8 +281,8 @@ simultaneous data editing)?"**
   audit entry of the download records `ok: false`. The FAF summary also reconciles the reverse charge listed
   with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
   box 7 figure has no row in the file. The VAT return refuses approval while corrections of an earlier return
-  need a voluntary disclosure (more than AED 10,000 of payable tax, or no tax difference under FTA Decision
-  8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
+  need a voluntary disclosure (more than AED 10,000 of payable tax either way, or no tax difference under FTA
+  Decision 8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
   from the filed return, with its deadline, penalty and sealed exports, and its rows reach the FAF on the day it was
   submitted ([TAX-FILING.md → Voluntary disclosures](../TAX-FILING.md#voluntary-disclosures)).
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);

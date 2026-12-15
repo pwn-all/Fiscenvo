@@ -426,7 +426,6 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                 let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
                 let refused = (acc.refunds[r].amount - e.amount).max(Decimal::ZERO);
                 (acc.refunds[r].decided_on, acc.refunds[r].approved) = (Some(e.on_date), Some(e.amount));
-                acc.refunds[r].status = "decided";
                 // What the FTA refused stays a credit on its own clock, from the last credit taken back.
                 let mut back = refused;
                 for (i, x) in acc.refunds[r].taken.clone().iter().rev() {
@@ -440,7 +439,6 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
                 let Some(r) = e.refund_id.and_then(|id| index.get(&id)).copied() else { continue };
                 acc.refunds[r].paid += e.amount;
                 acc.refunds[r].paid_on = Some(e.on_date);
-                acc.refunds[r].status = "paid";
             }
             _ => {}
         }
@@ -463,6 +461,16 @@ pub fn compute(entries: &[Entry], today: Date) -> Account {
             "overdue"
         } else {
             "unpaid"
+        };
+    }
+    // Paid once all of what was approved (undecided: asked for) is in, whichever came first.
+    for r in &mut acc.refunds {
+        r.status = if r.paid > Decimal::ZERO && r.paid >= r.approved.unwrap_or(r.amount) {
+            "paid"
+        } else if r.decided_on.is_some() {
+            "decided"
+        } else {
+            "submitted"
         };
     }
     for l in &mut acc.lots {
@@ -822,6 +830,10 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
                 }
                 if req.amount > r.amount {
                     return Err(AppError::field("amount", "above_requested"));
+                }
+                // Recorded after the money came: what it refuses goes back to credit, so never what was paid out.
+                if req.amount < r.paid {
+                    return Err(AppError::field("amount", "below_paid"));
                 }
             } else if r.paid + req.amount > r.approved.unwrap_or(r.amount) {
                 return Err(AppError::field("amount", "above_approved"));
@@ -1244,6 +1256,42 @@ mod tests {
             (acc.lots[0].remaining, acc.lots[0].refunded, acc.refunds[0].approved),
             (d("1500"), d("3500"), Some(d("3500")))
         );
+    }
+
+    /// A refund of 5,000 approved at 4,000 and paid in two parts: decided until the last part is in, then paid. The
+    /// 1,000 refused is credit again on the clock of its quarter (usable to 31 March 2031, lapsed the next day); paid
+    /// before the decision is recorded, it is paid once the decision is in.
+    #[test]
+    fn a_refund_paid_in_parts_is_paid_with_its_last_part() {
+        let q = assessed(
+            date!(2026 - 01 - 01),
+            date!(2026 - 03 - 31),
+            date!(2026 - 04 - 28),
+            "-5000",
+            date!(2026 - 04 - 20),
+        );
+        let request = entry("refund_requested", "vat", None, "5000", date!(2026 - 05 - 01));
+        let id = request.id;
+        let answer =
+            |e: &str, amount: &str, on: Date| Entry { refund_id: Some(id), ..entry(e, "vat", None, amount, on) };
+        let decided = answer("refund_decided", "4000", date!(2026 - 06 - 01));
+        let first = answer("refund_paid", "1500", date!(2026 - 06 - 10));
+        let mut all = vec![q, request.clone(), decided.clone(), first];
+        let r = |acc: &Account| (acc.refunds[0].status, acc.refunds[0].paid, acc.refunds[0].paid_on);
+        let acc = compute(&all, date!(2026 - 07 - 01));
+        assert_eq!(r(&acc), ("decided", d("1500"), Some(date!(2026 - 06 - 10))));
+        all.push(answer("refund_paid", "2500", date!(2026 - 07 - 10)));
+        let acc = compute(&all, date!(2031 - 03 - 31));
+        assert_eq!(r(&acc), ("paid", d("4000"), Some(date!(2026 - 07 - 10))));
+        assert_eq!(acc.available("vat", date!(2031 - 03 - 31)), d("1000"));
+        let acc = compute(&all, date!(2031 - 04 - 01));
+        assert_eq!((acc.lots[0].state, acc.lots[0].lapsed), ("lapsed", d("1000")));
+        // The money came before the decision was recorded: submitted while not all of the request is paid.
+        let early = vec![all[0].clone(), request, answer("refund_paid", "4000", date!(2026 - 05 - 20))];
+        assert_eq!(compute(&early, date!(2026 - 05 - 25)).refunds[0].status, "submitted");
+        let mut decided_late = early.clone();
+        decided_late.push(Entry { on_date: date!(2026 - 06 - 15), ..decided });
+        assert_eq!(compute(&decided_late, date!(2026 - 06 - 15)).refunds[0].status, "paid");
     }
 
     #[test]

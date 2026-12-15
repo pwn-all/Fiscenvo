@@ -92,23 +92,31 @@ async fn fake_imap(user: &'static str, pass: &'static str) -> (u16, Mails, Arc<A
 
 type Seen = Arc<Mutex<Vec<Value>>>;
 
+/// `days` after today (UAE time). The customers reply with dates ahead of the rounds that read them (`at(2, 11)`,
+/// `at(5, 11)`): a promise already past would be followed up in the same round.
+fn ahead(days: i64) -> String {
+    (fiscenvo::invoices::today() + Duration::days(days)).to_string()
+}
+
 /// A fake model: drafts a short email from the facts; reads replies by their words.
 async fn fake_ai() -> (String, Seen) {
     let seen: Seen = Arc::default();
     let s = seen.clone();
+    let (promise, meeting) = (ahead(9), ahead(11));
     let router = Router::new().route(
         "/v1/messages",
         post(move |Json(body): Json<Value>| {
             s.lock().unwrap().push(body.clone());
+            let (promise, meeting) = (promise.clone(), meeting.clone());
             async move {
                 let all = body.to_string();
                 let user = body["messages"].to_string();
                 let reply = if all.contains("You write one business email") {
                     json!({ "subject": "Your open invoices with Falcon Trading", "body": "Dear customer,\n\nA friendly reminder about your open invoices.\n\nRegards,\nFalcon Trading" })
-                } else if user.contains("pay by 2026-12-20") {
-                    json!({ "outcome": "promised", "date": "2026-12-20", "amount": null, "summary": "Promises to pay by 20 December." })
-                } else if user.contains("meet on 2026-12-22") {
-                    json!({ "outcome": "meeting", "date": "2026-12-22", "amount": null, "summary": "Agrees to meet on 22 December." })
+                } else if user.contains(&format!("pay by {promise}")) {
+                    json!({ "outcome": "promised", "date": promise, "amount": null, "summary": "Promises to pay by then." })
+                } else if user.contains(&format!("meet on {meeting}")) {
+                    json!({ "outcome": "meeting", "date": meeting, "amount": null, "summary": "Agrees to meet then." })
                 } else if user.contains("paid") {
                     json!({ "outcome": "paid", "date": null, "amount": "2100.00", "summary": "Says both invoices were paid." })
                 } else if user.contains("lawyer") {
@@ -405,22 +413,29 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
         Some(oasis_id),
         oasis_id,
         "",
-        &plain("We will pay by 2026-12-20, sorry for the delay.\n\nOn Mon, Falcon Trading wrote:\n> Dear customer"),
+        &plain(&format!(
+            "We will pay by {}, sorry for the delay.\n\nOn Mon, Falcon Trading wrote:\n> Dear customer",
+            ahead(9)
+        )),
     ));
     let round = outreach::run_company(&state, &ctx, at(2, 11), true).await.unwrap();
     assert_eq!(round["replies"], 1);
     let a = ceo.ok("GET", &format!("{out}/campaigns/{a_id}"), None).await;
     let oasis = target(&a, "Oasis Retail");
     assert_eq!((oasis["state"].as_str(), oasis["outcome"].as_str()), (Some("outcome"), Some("promised")));
-    assert_eq!(oasis["promised_date"], "2026-12-20");
-    assert_eq!(parse(&oasis["next_at"]), OffsetDateTime::parse("2026-12-21T05:00:00Z", &Rfc3339).unwrap());
+    assert_eq!(oasis["promised_date"], ahead(9));
+    assert_eq!(parse(&oasis["next_at"]), at(10, 9), "the day after the promise, 09:00 UAE time");
     let convo = ceo.ok("GET", &format!("{out}/targets/{}", oasis["id"].as_str().unwrap()), None).await;
     let incoming = convo["messages"].as_array().unwrap().iter().find(|m| m["direction"] == "in").unwrap().clone();
-    assert_eq!(incoming["body"], "We will pay by 2026-12-20, sorry for the delay.", "quoted thread stripped");
+    assert_eq!(
+        incoming["body"],
+        format!("We will pay by {}, sorry for the delay.", ahead(9)),
+        "quoted thread stripped"
+    );
     let tasks = ceo.ok("GET", &format!("{base}/crm/tasks?scope=all"), None).await;
     let task =
         tasks.as_array().unwrap().iter().find(|t| t["title"] == "Check Oasis Retail's promised payment").unwrap();
-    assert_eq!(task["due_date"], "2026-12-21");
+    assert_eq!(task["due_date"], ahead(10));
     let timeline = ceo.ok("GET", &format!("{base}/customers/{}/timeline", cust("oasis")), None).await;
     let notes: Vec<&str> = timeline.as_array().unwrap().iter().filter_map(|e| e["text"].as_str()).collect();
     assert!(
@@ -473,7 +488,7 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
         Some(&dune_mail.0),
         &dune_mail.0,
         "",
-        &plain("Happy to meet on 2026-12-22 at 11."),
+        &plain(&format!("Happy to meet on {} at 11.", ahead(11))),
     ));
     outreach::run_company(&state, &ctx, at(5, 11), true).await.unwrap();
     let b = ceo.ok("GET", &format!("{out}/campaigns/{b_id}"), None).await;
@@ -489,7 +504,7 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["title"] == "Meeting with Dune Trading" && t["due_date"] == "2026-12-22")
+            .any(|t| t["title"] == "Meeting with Dune Trading" && t["due_date"] == ahead(11))
     );
 
     // --- Opt-out, bounce, auto-reply, escalation, threading and paid -------------------------------------
@@ -619,9 +634,9 @@ async fn campaigns_email_read_replies_and_respect_the_rules() {
     // --- Encryption at rest -------------------------------------------------------------------------------
     for (sql, needle) in [
         ("SELECT data FROM outreach_campaigns WHERE company_id = $1", "Overdue December"),
-        ("SELECT data FROM outreach_messages WHERE company_id = $1", "pay by 2026-12-20"),
+        ("SELECT data FROM outreach_messages WHERE company_id = $1", format!("pay by {}", ahead(9)).as_str()),
         ("SELECT data FROM outreach_messages WHERE company_id = $1", "Invoice reminder from Falcon"),
-        ("SELECT data FROM outreach_targets WHERE company_id = $1", "2026-12-20"),
+        ("SELECT data FROM outreach_targets WHERE company_id = $1", ahead(9).as_str()),
     ] {
         assert!(!raw_contains(&db, sql, company, needle).await, "{sql} holds {needle} in clear");
     }

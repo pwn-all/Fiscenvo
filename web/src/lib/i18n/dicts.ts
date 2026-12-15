@@ -26,6 +26,9 @@ import * as mfa from './modules/mfa.ts';
 import * as aiscope from './modules/aiscope.ts';
 import * as messengers from './modules/messengers.ts';
 import * as bankfeeds from './modules/bankfeeds.ts';
+import * as bankpay from './modules/bankpay.ts';
+import * as paybank from './modules/paybank.ts';
+import * as bankevents from './modules/bankevents.ts';
 import * as webhooks from './modules/webhooks.ts';
 import * as practice from './modules/practice.ts';
 import * as payrollimport from './modules/payrollimport.ts';
@@ -84,11 +87,16 @@ import * as forecast from './modules/forecast.ts';
 import * as dirham from './modules/dirham.ts';
 import * as subscriptions from './modules/subscriptions.ts';
 import * as loyalty from './modules/loyalty.ts';
+import * as directdebit from './modules/directdebit.ts';
 import * as compliance from './modules/compliance.ts';
 import * as vatgroup from './modules/vatgroup.ts';
 import * as ctextras from './modules/ctextras.ts';
 import * as integrity from './modules/integrity.ts';
 import * as rd from './modules/rd.ts';
+import * as statements from './modules/statements.ts';
+import * as dimensions from './modules/dimensions.ts';
+import * as ibancheck from './modules/ibancheck.ts';
+import * as va from './modules/va.ts';
 
 export const en = {
 	...coreEn,
@@ -110,6 +118,9 @@ export const en = {
 	...residency.en,
 	...smtp.en,
 	...bankfeeds.en,
+	...bankpay.en,
+	...paybank.en,
+	...bankevents.en,
 	...migrate.en,
 	...security.en,
 	...mfa.en,
@@ -173,11 +184,16 @@ export const en = {
 	...dirham.en,
 	...subscriptions.en,
 	...loyalty.en,
+	...directdebit.en,
 	...compliance.en,
 	...vatgroup.en,
 	...ctextras.en,
 	...integrity.en,
 	...rd.en,
+	...statements.en,
+	...dimensions.en,
+	...ibancheck.en,
+	...va.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -204,6 +220,9 @@ export const ar: Record<Key, string> = {
 	...residency.ar,
 	...smtp.ar,
 	...bankfeeds.ar,
+	...bankpay.ar,
+	...paybank.ar,
+	...bankevents.ar,
 	...migrate.ar,
 	...security.ar,
 	...mfa.ar,
@@ -267,9 +286,14 @@ export const ar: Record<Key, string> = {
 	...dirham.ar,
 	...subscriptions.ar,
 	...loyalty.ar,
+	...directdebit.ar,
 	...compliance.ar,
 	...vatgroup.ar,
 	...ctextras.ar,
 	...integrity.ar,
 	...rd.ar,
+	...statements.ar,
+	...dimensions.ar,
+	...ibancheck.ar,
+	...va.ar,
 };

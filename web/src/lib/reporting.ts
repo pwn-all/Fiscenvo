@@ -3,6 +3,8 @@ import type { Basis, PlGroup } from '#lib/ledger.ts';
 import type { TaxGroupDef } from '#lib/ct.ts';
 
 export type Budget = {
+	/** A budget of one tracking dimension value (B115). */
+	value_id?: string | null;
 	id: string;
 	name: string;
 	/** First day of the financial year. */

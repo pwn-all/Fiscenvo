@@ -12,6 +12,7 @@
 	import CountrySelect from './CountrySelect.svelte';
 	import Icon from './Icon.svelte';
 	import CustomFields from './CustomFields.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import PaymentTermsField from './PaymentTermsField.svelte';
 	import RcDeclarations from './RcDeclarations.svelte';
 	import { decimalInput } from '#lib/calc.ts';
@@ -157,7 +158,8 @@
 			cdd: cddBody(),
 			free_zone_person: !!c.free_zone_person,
 			beneficial_recipient: !!c.free_zone_person && !!c.beneficial_recipient,
-			reseller_evidence: opt(c.reseller_evidence)
+			reseller_evidence: opt(c.reseller_evidence),
+			dims: c.dims
 		};
 		busy = true;
 		error = '';
@@ -376,6 +378,8 @@
 		{/if}
 	</fieldset>
 
+	<div class="grid c2 dims"><DimsPicker {cid} id="cu-dims" bind:value={c.dims} error={errors.dims} /></div>
+
 	<CustomFields {cid} record="customer" bind:values={c.custom_fields} {errors} fresh={!customer} idp="cu-cf" />
 
 	<div class="row between">
@@ -388,6 +392,9 @@
 </form>
 
 <style>
+	.dims:empty {
+		display: none;
+	}
 	fieldset {
 		border: 0;
 		padding: 0;

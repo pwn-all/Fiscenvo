@@ -47,6 +47,7 @@
 	import FxSettings from '#lib/components/FxSettings.svelte';
 	import EinvoicingSetup from '#lib/components/EinvoicingSetup.svelte';
 	import PaymentsSetup from '#lib/components/PaymentsSetup.svelte';
+	import DirectDebitSettings from '#lib/components/DirectDebitSettings.svelte';
 	import LocalAccess from '#lib/components/LocalAccess.svelte';
 	import CustomFieldsSettings from '#lib/components/CustomFieldsSettings.svelte';
 	import AutomationRules from '#lib/components/AutomationRules.svelte';
@@ -328,6 +329,7 @@
 		<div class="stack loose">
 			<PaymentsSetup {cid} />
 			{#if level('sales') !== 'none'}<ReceivablesSettings {cid} />{/if}
+			{#if level('sales') !== 'none' && level('bank') !== 'none'}<DirectDebitSettings {cid} />{/if}
 		</div>
 	{:else if tab === 'tax'}
 		{#if taxFailed}

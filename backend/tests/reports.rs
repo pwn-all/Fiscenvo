@@ -374,6 +374,16 @@ async fn management_packs_schedule_and_send() {
     {
         assert!(body.contains(title), "{title} listed in {body}");
     }
+    // The pack's statements are the app's (B113, B114): its cash flow sheet is the report beside the month before.
+    let end = add_months(m, 1) - Duration::days(1);
+    let q = format!("kind=cash_flow&from={m}&to={end}&compare=previous_period&format=xlsx");
+    let (_, book) = ceo.call("GET", &format!("{base}/ledger/reports/statement?{q}"), None).await;
+    let rows = |xml: &str| -> String {
+        let at = xml.find("<t>Cash flow statement</t>").expect("the cash flow sheet");
+        let sheet = &xml[at..at + xml[at..].find("</sheetData>").unwrap()];
+        sheet.split_once("<row r=\"4\">").unwrap().1.to_string() // from the header: the title and note differ
+    };
+    assert_eq!(rows(&workbook(raw)), rows(book.as_str().unwrap()));
 
     // Due: automation, run by an accountant's visit, sends it once and schedules the next one.
     sqlx::query("UPDATE report_packs SET next_run = $2 WHERE id = $1::uuid")

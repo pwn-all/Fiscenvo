@@ -104,6 +104,11 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     if kind == "expense" {
         crate::ledger::ensure_not_sold_id(&mut tx, ctx, id).await?;
     }
+    // After its row is locked by the update: a virtual account being opened for it either committed first and is
+    // seen here, or waits and finds it deleted.
+    if kind == "customer" {
+        crate::virtual_accounts::ensure_none_live(&mut tx, ctx, id).await?;
+    }
     if kind == "file" || kind == "folder" {
         // Its public links stop with it (files.rs "Links"); restoring it does not bring them back.
         sqlx::query(
@@ -257,19 +262,12 @@ pub async fn restore(
     if kind == "file" || kind == "folder" {
         crate::files::check_restore(&st, &ctx, &kind, id).await?;
     }
-    if kind == "expense" {
-        // An expense comes back only where it could be deleted: its date, payment and spread all open.
-        let row = sqlx::query("SELECT data, imported_cutover FROM expenses WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&st.db)
-            .await?;
-        if let Some(r) = row {
-            let data: ExpenseData = open_doc(&ctx.dek, "expenses", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            crate::expenses::ensure_open(&st, &ctx, &data, r.get("imported_cutover")).await?;
-        }
-    }
     let mut tx = ctx.begin(&st.db).await?;
+    if kind == "expense" {
+        let e = crate::expenses::load_locked(&mut tx, &ctx, id, true).await?;
+        crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
+        crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
+    }
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
@@ -283,7 +281,11 @@ pub async fn restore(
 pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
-        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // One with direct-debit mandates or virtual accounts (closed ones too) stays in the trash: they are what banks
+        // were told, and its invoices printed the virtual IBAN; one still open would have nothing left to close it.
+        "DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
+         AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) \
+         AND NOT EXISTS (SELECT 1 FROM virtual_accounts v WHERE v.customer_id = c.id) RETURNING id",
         // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
         // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
         "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \

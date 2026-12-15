@@ -16,6 +16,7 @@
 		country?: string;
 		auth: 'credentials' | 'redirect';
 		fields: { name: string; label: string; secret: boolean; required: boolean }[];
+		features?: string[];
 	};
 	type Balance = { bank: string; book: string; currency: string; difference: string | null } | null;
 	type Connection = {
@@ -26,6 +27,8 @@
 		last_error: string | null;
 		accounts: { id: string; name: string; iban?: string | null; currency: string; mapped_to: string | null }[];
 		last: { accounts: { account: string; imported: number; duplicates: number; balance: Balance }[] } | null;
+		/** The bank's notifications: lines ahead of its statement. */
+		events: { enabled: boolean; refused: boolean; last_at: string | null };
 	};
 	type Feeds = { configured: boolean; connections: Connection[]; bank_accounts: { id: string; name: string; currency: string }[] };
 
@@ -41,6 +44,7 @@
 	let mapping = $state<Record<string, Record<string, string>>>({});
 
 	const chosen = $derived(providers.find((p) => p.id === provider));
+	const notifies = (c: Connection) => !!providers.find((p) => p.id === c.provider)?.features?.includes('events');
 	const names = $derived(new Map(providers.map((p) => [p.id, p.name])));
 	const tone: Record<Connection['status'], string> = { connected: 'ok', pending: 'info', needs_reconnect: 'warn', error: 'warn' };
 
@@ -128,6 +132,19 @@
 		}
 	}
 
+	async function setEvents(c: Connection, enabled: boolean) {
+		busy = `ev:${c.id}`;
+		try {
+			await put(`${url}/${c.id}/events`, { enabled });
+			toast(t(enabled ? 'bn.on' : 'bn.off'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+			await load();
+		}
+	}
+
 	async function disconnect(c: Connection) {
 		if (!(await ask({ title: t('bf.disconnect_title'), body: t('bf.disconnect_body'), confirm: t('bf.disconnect'), danger: true }))) return;
 		busy = `del:${c.id}`;
@@ -196,6 +213,7 @@
 							{c.last_sync_at ? t('bf.last_sync', { date: dateTime(c.last_sync_at) }) : t('bf.never')}
 							{#if c.last_error}· {tc('bf.error', c.last_error)}{/if}
 						</span>
+						{#if c.events.last_at}<span class="small muted">{t('bn.last', { date: dateTime(c.events.last_at) })}</span>{/if}
 					</div>
 					<span class="badge {tone[c.status]}">{tc('bf.status', c.status)}</span>
 				</div>
@@ -224,6 +242,29 @@
 						{/each}
 					</ul>
 					{#if isAdmin() && !feeds.bank_accounts.length}<p class="small muted">{t('bf.no_bank_accounts')}</p>{/if}
+				{/if}
+
+				{#if c.events.refused}
+					<p class="small muted">{t('bn.refused')}</p>
+				{:else if isAdmin() && notifies(c) && c.status !== 'pending'}
+					<div class="row between notify">
+						<span class="stack tiny grow">
+							<span id="bn-{c.id}">{t('bn.toggle')}</span>
+							<span id="bn-hint-{c.id}" class="small muted">{t('bn.toggle_hint')}</span>
+						</span>
+						<button
+							type="button"
+							role="switch"
+							class="switch"
+							aria-checked={c.events.enabled}
+							aria-labelledby="bn-{c.id}"
+							aria-describedby="bn-hint-{c.id}"
+							disabled={busy === `ev:${c.id}`}
+							onclick={() => setEvents(c, !c.events.enabled)}
+						>
+							<span class="knob"></span>
+						</button>
+					</div>
 				{/if}
 
 				<div class="row end wrap">
@@ -261,5 +302,9 @@
 	}
 	.warn-text {
 		color: var(--warn, #e0a030);
+	}
+	.notify {
+		flex-wrap: nowrap;
+		gap: 16px;
 	}
 </style>

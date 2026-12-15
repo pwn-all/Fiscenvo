@@ -368,6 +368,8 @@ async fn excluded_transactions_are_not_sent_unless_chosen() {
     // was, even after the exclusion's window (it counts from the invoice: no 422 for the credit note).
     let vcn = credit(&mut ceo, &a, &ex, "2026-12-10").await;
     assert_eq!((&vcn["einvoice_excluded"], &vcn["einvoice"]["status"]), (&Value::Null, &json!("accepted")), "{vcn}");
+    // Sent voluntarily as its invoice was, so it risks no penalty either (MD 243/2025 Art. 4(3)).
+    assert_eq!(vcn["einvoice_voluntary"], true, "{vcn}");
     let last = issue(&mut ceo, &a, draft(&group, "2028-12-31", None, service("1000"))).await;
     assert_eq!(last["einvoice_excluded"], "tax_group");
     let cn = credit(&mut ceo, &a, &last, "2029-01-15").await;

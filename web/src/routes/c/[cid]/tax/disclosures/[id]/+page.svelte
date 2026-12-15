@@ -36,6 +36,18 @@
 		excise: ['1', '2', '3', '4', '5', '7'],
 		ct: ['taxable_income']
 	};
+	// A Corporate Tax disclosure works the loss relief out again: the losses show next to the taxable income.
+	const CT_ROWS = [
+		['income_before_losses', 'ct.income_before_losses'],
+		['losses.used', 'ct.loss.used'],
+		['losses.created', 'ct.loss.created'],
+		['losses.carried_forward', 'ct.loss.carried_forward'],
+		['taxable_income', 'ct.taxable_income'],
+		['tax_due', 'ct.tax_due'],
+		['payable', 'ct.payable']
+	] as const;
+	const ctValue = (f: Record<string, unknown>, path: string) =>
+		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
 	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
 
 	$effect(() => {
@@ -195,11 +207,11 @@
 							</thead>
 							<tbody>
 								{#if kind === 'ct'}
-									{#each ['taxable_income', 'tax_due', 'payable'] as k (k)}
-										<tr class:hl={k !== 'tax_due'}>
-											<td>{k === 'taxable_income' ? t('ct.taxable_income') : k === 'tax_due' ? t('ct.tax_due') : t('ct.payable')}</td>
-											<td class="num nowrap">{money(String(d.before[k] ?? '0'))}</td>
-											<td class="num nowrap">{money(String(d.after[k] ?? '0'))}</td>
+									{#each CT_ROWS as [k, label] (k)}
+										<tr class:hl={k === 'taxable_income' || k === 'payable'}>
+											<td>{t(label)}</td>
+											<td class="num nowrap">{money(ctValue(d.before, k))}</td>
+											<td class="num nowrap">{money(ctValue(d.after, k))}</td>
 										</tr>
 									{/each}
 								{:else}
@@ -224,8 +236,8 @@
 					<p class="small muted">{t('vd.rows_hint')}</p>
 				</div>
 				{#each form.rows as r, i (i)}
-					<div class="grid c3 row-item">
-						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: b === 'taxable_income' ? t('ct.taxable_income') : b }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
+					<div class="grid {kind === 'ct' ? 'c2' : 'c3'} row-item">
+						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: b === 'taxable_income' ? t('ct.income_before_losses') : b }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
 						<div class="span3"><Field id="vd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} readonly={!editable} error={errors[`rows.${i}.note`]} /></div>

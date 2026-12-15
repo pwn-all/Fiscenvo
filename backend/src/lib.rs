@@ -31,9 +31,12 @@ pub mod corporate_tax;
 pub mod crm;
 pub mod crm_import;
 pub mod crypto;
+pub mod ct_schedule;
 pub mod custom_fields;
 pub mod customers;
 pub mod dbsc;
+pub mod dimensions;
+pub mod direct_debits;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;
@@ -112,6 +115,7 @@ mod vat_group;
 pub mod vat_records;
 pub mod verification;
 pub mod version;
+pub mod virtual_accounts;
 pub mod voice;
 pub mod vouchers;
 pub mod web;
@@ -308,11 +312,20 @@ pub async fn try_lock(db: &PgPool, key: &str) -> Result<Option<Lease>, AppError>
 
 /// `work` holding the lease on `key`, released once it ends whatever it returns: `None` when another holds the lease.
 /// A lease only dropped is released in the background, so a request right after could still find it held.
-pub async fn with_lease<T>(db: &PgPool, key: &str, work: impl std::future::Future<Output = T>) -> AppResult<Option<T>> {
-    let Some(lease) = try_lock(db, key).await? else { return Ok(None) };
-    let out = work.await;
-    lease.release().await;
-    Ok(Some(out))
+/// `work` waits on the heap: an async fn keeps its argument and a moved copy while awaiting it, so taken inline every
+/// wrapped future doubled (nested leases four times), and with it each unoptimised caller's stack frame.
+pub fn with_lease<T>(
+    db: &PgPool,
+    key: &str,
+    work: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = AppResult<Option<T>>> {
+    let work = Box::pin(work);
+    async move {
+        let Some(lease) = try_lock(db, key).await? else { return Ok(None) };
+        let out = work.await;
+        lease.release().await;
+        Ok(Some(out))
+    }
 }
 
 pub struct Lease {
@@ -457,6 +470,10 @@ async fn housekeeping_round(st: &AppState) {
     .await;
     let _ =
         sqlx::query("DELETE FROM messenger_updates WHERE seen_at < now() - interval '2 days'").execute(&st.db).await;
+    // Flick's event ids taken (it retries an event three times, then stops).
+    let _ = sqlx::query("DELETE FROM einvoice_webhook_events WHERE received_at < now() - interval '30 days'")
+        .execute(&st.db)
+        .await;
     // Call tokens of calls whose stream never arrived (the call ends without them otherwise).
     let _ = sqlx::query("DELETE FROM api_tokens WHERE kind = 'call' AND expires_at < now()").execute(&st.db).await;
     if let Err(e) = calls::expire_stale(st).await {

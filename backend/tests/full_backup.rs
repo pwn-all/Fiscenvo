@@ -531,7 +531,13 @@ async fn full_backup_round_trip() {
     ceo.ok("POST", &format!("{bank}/cheque-books"), Some(book)).await;
     let pdc = json!({ "direction": "in", "number": "004001", "bank": "FAB", "party": "Gone Trading LLC", "amount": "1050",
                       "date": "2026-12-06", "cheque_date": "2027-01-15", "links": [{ "id": g }] });
-    ceo.ok("POST", &put("cheques"), Some(pdc)).await;
+    let received = ceo.ok("POST", &put("cheques"), Some(pdc)).await;
+    ceo.ok(
+        "POST",
+        &put(&format!("cheques/{}/bounce", received["id"].as_str().unwrap())),
+        Some(json!({"date":"2027-01-16", "reason":"Insufficient funds"})),
+    )
+    .await;
 
     let ravi = ceo
         .ok(
@@ -967,7 +973,9 @@ async fn full_backup_round_trip() {
     let linked = pdc["links"][0]["id"].as_str().unwrap().to_string();
     assert_ne!(linked, g, "the cheque names the restored invoice");
     let restored = ceo.ok("GET", &format!("{target}/invoices/{linked}"), None).await;
-    assert!(restored["payments"].as_array().unwrap().iter().any(|p| p["cheque"] == pdc["id"]), "{restored}");
+    let payments = restored["payments"].as_array().unwrap();
+    assert_eq!(payments.iter().filter(|p| p["cheque"] == pdc["id"]).count(), 2);
+    assert_eq!(restored["totals"]["due"], "1050.00");
     assert_eq!(ceo.ok("GET", &format!("{target}/bank/cheque-books"), None).await["items"][0]["next"], "000300");
     // Numbering continues after the restored documents.
     let next = ceo.ok("POST", &format!("{target}/invoices"), Some(invoice_for(&ceo, &target).await)).await;
@@ -1159,4 +1167,47 @@ async fn legacy_json_backup_rules() {
         (Some("Gone Trading"), None),
         "{restored}"
     );
+}
+
+#[tokio::test]
+async fn backup_before_recorded_bill_payments() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let mut b = Browser::new(&app(AppState::new(db, test_config(url))));
+    b.register("Aisha", &format!("old-bills-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let company = async |b: &mut Browser, name: &str| {
+        let c = b.ok("POST", "/api/companies", Some(json!({"profile":profile(name)}))).await;
+        format!("/api/companies/{}", c["company"]["id"].as_str().unwrap())
+    };
+    let base = company(&mut b, "Falcon Trading LLC").await;
+    b.ok(
+        "POST",
+        &format!("{base}/expenses"),
+        Some(json!({"date":"2025-01-01","supplier_name":"DEWA",
+        "description":"Electricity","category":"utilities","currency":"AED","net_amount":"100",
+        "vat_amount":"5","treatment":"standard","payment_method":"bank_transfer"})),
+    )
+    .await;
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let parts = resign(&parts, &entry(&parts, "data/companies/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row.as_object_mut().unwrap().remove("bills_open_from"), Some(Value::Null));
+        serde_json::to_vec(&row).unwrap()
+    });
+    let due = (fiscenvo::invoices::today() + time::Duration::days(1)).to_string();
+    let parts = resign(&parts, &entry(&parts, "data/expenses/"), |bytes| {
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        let data = &mut row["data"]["json"];
+        data.as_object_mut().unwrap().remove("payments");
+        data["paid_at"] = json!(due);
+        serde_json::to_vec(&row).unwrap()
+    });
+    let target = company(&mut b, "Restored Bills LLC").await;
+    let result = restore(&mut b, &target, &parts, ZIP_PW, true).await;
+    assert_eq!(result["status"], "restored");
+    let list = b.ok("GET", &format!("{target}/expenses"), None).await;
+    assert_eq!(list[0]["due_date"], due);
+    assert_eq!(list[0]["open_balance"], "105.00");
+    assert!(list[0]["paid_at"].is_null());
 }

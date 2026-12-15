@@ -383,6 +383,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "correct",
     "reissue",
     "peppol-check",
+    // An IBAN check asks the company's bank (`verify_iban`), which counts every call.
+    "iban-check",
     "fetch",
     // A write-off claims VAT back in the return; its notice is emailed to the customer.
     "write-offs",
@@ -391,6 +393,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "close",
     // A cheque printed on its leaf is a payment instrument.
     "print",
+    // A payment batch sent through the company's bank connection moves money (docs/BANK-PAYMENTS.md).
+    "bank-send",
 ];
 
 fn insufficient(scope: Scope) -> AppError {
@@ -451,6 +455,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "marketplaces/import"
                 // Payslips go out to every employee by email.
                 || (first == "payroll" && last == "send")
+                // Payroll through the bank calls the bank: a file pays salaries.
+                || (first == "payroll" && tail.split('/').any(|s| s == "bank"))
                 // A public link to a company file, a signature or an upload request reaches people outside.
                 || (first == "files" && ["share", "signature", "requests"].contains(&last))))
         // `stock/options`: per-location costing changes every cost of sales from its date.
@@ -461,11 +467,19 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         || (*method == Method::PUT && tail.starts_with("attendance/people/"))
         // Folders carry access rules and retention.
         || (*method == Method::PUT && tail.starts_with("files/folders/"))
-        // Custom field definitions are a setting; automation rules email customers and call webhooks.
+        // Custom field definitions and tracking dimensions are settings; automation rules email customers and call
+        // webhooks.
         || (*method == Method::PUT && tail == "custom-fields")
+        // An account's sub-type is a ledger setting: it moves the statements and what Corporate Tax reads as interest.
+        || (*method == Method::PUT && tail.starts_with("ledger/accounts/"))
+        || (first == "dimensions" && !read)
         || (first == "automation-rules" && !read)
+        // A customer's virtual account is opened and closed at the company's bank.
+        || (first == "customers" && tail.contains("/virtual-account") && !read)
         // Sanctions lists, UAE PASS, the ownership register and AML cases: a read token must not change them.
-        || ((first == "screening" || first == "uaepass" || first == "registers" || first == "aml") && !read);
+        || ((first == "screening" || first == "uaepass" || first == "registers" || first == "aml") && !read)
+        // Direct debits register mandates with banks and collect money from customers.
+        || (first == "direct-debits" && !read);
     match t.scope {
         Scope::Read if !read => Err(insufficient(t.scope)),
         Scope::Write if critical => Err(insufficient(t.scope)),
@@ -1408,6 +1422,9 @@ mod tests {
         let alert = p("/ledger/forecast-settings");
         assert!(!ok(Scope::Write, Method::PUT, &alert) && ok(Scope::Full, Method::PUT, &alert), "a policy setting");
         assert!(ok(Scope::Write, Method::POST, &p("/ledger/forecast-items")), "a what-if item is record data");
+        let subtype = p("/ledger/accounts/4150");
+        assert!(!ok(Scope::Write, Method::PUT, &subtype) && ok(Scope::Full, Method::PUT, &subtype), "a ledger setting");
+        assert!(ok(Scope::Write, Method::POST, &p("/ledger/accounts")), "a new account as before");
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),

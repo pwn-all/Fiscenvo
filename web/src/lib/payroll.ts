@@ -1,6 +1,8 @@
 // Payroll API types (backend/src/payroll.rs).
 export type EmployeeInput = {
 	name: string;
+	/** Tracking dimension values of their pay (B115): a run keeps the ones of the day it was made. */
+	dims?: Record<string, string>;
 	emirates_id?: string;
 	person_id: string;
 	nationality: string;
@@ -135,6 +137,49 @@ export type Run = {
 	employer_costs?: string;
 	/** Draft runs: what approved attendance timesheets suggest per employee; nothing is added until applied. */
 	attendance?: { employee_id: string; suggested: AttendanceApplied }[];
+	/** Lines whose IBAN the bank did not confirm as the employee's (latest check): a warning before the WPS file. */
+	iban_warnings?: { employee_id: string; result: string; valid: boolean }[];
+	/** The latest salary file sent to the bank for this run (docs/PAYROLL.md "Through the bank"). */
+	bank_file?: BankFile | null;
+	/** When its WPS file was first downloaded: it is then never sent through the bank as well. */
+	sif_at?: string | null;
+};
+
+/** unknown: sent, no answer yet (sending again asks the bank first; the same instruction goes only when it has none). */
+export type BankFileStatus = 'unknown' | 'processing' | 'completed' | 'partial' | 'rejected';
+export type BankFile = {
+	id: string;
+	status: BankFileStatus;
+	reference?: string | null;
+	code?: string | null;
+	sandbox: boolean;
+	provider: string;
+	account: string;
+	value_date: string;
+	by: string;
+	sent_at: string;
+	checked_at?: string | null;
+	records: { row: number; status: 'completed' | 'rejected' | 'processing'; code?: string | null; employee_id?: string | null; name?: string | null }[];
+	/** A status check the bank did not answer (`bank_*`). */
+	error?: string;
+};
+export type BankCapability = 'payroll_files' | 'wps_status' | 'wage_verification';
+export type PayrollBankSettings = { connection?: string | null; account?: string | null; registration_number?: string | null; emirates_id?: string | null };
+export type WageCheckItem =
+	| { kind: 'missing'; emirates_id?: string | null; unified_number?: string | null; employee_id?: string | null; name?: string | null; end_date?: string | null }
+	| { kind: 'extra'; employee_id: string; name: string; reason: 'no_emirates_id' | 'inactive' | 'not_listed' }
+	| { kind: 'wage'; employee_id: string; name: string; ministry: string; app: string };
+/** GET /payroll/bank */
+export type PayrollBank = {
+	settings: PayrollBankSettings;
+	connections: { id: string; provider: string; name: string; sandbox: boolean; features: BankCapability[]; accounts: { id: string; name: string; currency: string }[] }[];
+	/** The bridge did not answer (`bank_unavailable`…): the stored answers still show. */
+	error?: string | null;
+	/** What the chosen connection offers; anything else stays hidden. */
+	features: BankCapability[];
+	sandbox?: boolean | null;
+	wps_status?: { checked_at: string; months: { month: string; status: string; date?: string | null }[] } | null;
+	wage_check?: { checked_at: string; items: WageCheckItem[] } | null;
 };
 export type RunSummary = Pick<Run, 'id' | 'month' | 'status' | 'paid_on' | 'source' | 'kind' | 'due_on' | 'late_days'> & { employees: number; gross: string; deductions: string; net: string; name?: string | null };
 
@@ -150,6 +195,8 @@ export type PayrollSettings = {
 	full_time_hours?: string | null;
 	/** What a day of unused leave is worth in the leave-salary provision. */
 	leave_salary_basis?: 'basic' | 'gross' | null;
+	/** Saved on its own route (PUT /payroll/bank/settings). */
+	bank?: PayrollBankSettings | null;
 };
 
 /** An employee loan or salary advance (docs/PAYROLL.md "Loans and advances"). */
@@ -164,8 +211,21 @@ export type Loan = LoanInput & {
 };
 
 /** GET /payroll/wps-compliance?year= */
-export type WpsMonth = { month: string; due_on: string; employees: number; run_id?: string | null; status?: RunStatus | null; paid_on?: string | null; late_days?: number | null; overdue_days: number; under_85: string[]; under_85_lawful: string[] };
-export type WpsCompliance = { year: number; months: WpsMonth[]; settlements: { run_id: string; employee_id: string; name?: string; last_day: string; due_on: string; status: RunStatus; paid_on?: string | null; late_days: number }[] };
+export type WpsMonth = {
+	month: string;
+	due_on: string;
+	employees: number;
+	run_id?: string | null;
+	status?: RunStatus | null;
+	paid_on?: string | null;
+	late_days?: number | null;
+	overdue_days: number;
+	under_85: string[];
+	under_85_lawful: string[];
+	/** The ministry's own reading of the month, when the bank was asked. */
+	ministry?: { status: string; date?: string | null } | null;
+};
+export type WpsCompliance = { year: number; months: WpsMonth[]; ministry_checked_at?: string | null; settlements: { run_id: string; employee_id: string; name?: string; last_day: string; due_on: string; status: RunStatus; paid_on?: string | null; late_days: number }[] };
 
 // POST /payroll/import report (backend/src/payroll/import.rs).
 export type PayrollImportReport = {

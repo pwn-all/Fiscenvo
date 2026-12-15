@@ -36,6 +36,7 @@
 	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
+	import InvoiceDirectDebit from '#lib/components/InvoiceDirectDebit.svelte';
 	import type { Provider } from '#lib/plugins.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -70,6 +71,15 @@
 			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
 		});
 	});
+
+	/** The invoice again, after a direct debit moved its payments or reminders. */
+	async function reloadInvoice() {
+		try {
+			inv = await get<Invoice>(base);
+		} catch (e) {
+			toastError(e);
+		}
+	}
 
 	/** Run an action that returns the updated invoice; `label` drives the busy state. */
 	async function act(label: string, fn: () => Promise<Invoice | void>, okText?: string) {
@@ -430,12 +440,14 @@
 			(inv.einvoice.status === 'submitted' || inv.einvoice.exchange?.status === 'pending' || inv.einvoice.reporting?.status === 'pending')
 	);
 	const has = (tr: EinvoiceTrack | undefined, states: string[]) => !!tr && states.includes(tr.status);
-	/** Refused before the buyer or the FTA had it: corrected under its number (the server checks the same). */
+	/** Refused before the buyer or the FTA had it, and the provider done with it (a failed transmission whose other
+	 * track is still pending is not): corrected under its number, or sent again (the server checks the same). */
 	const correctable = $derived(
 		!!inv &&
 			!inv.b2c &&
 			!inv.imported_cutover &&
 			['rejected', 'failed'].includes(inv.einvoice.status) &&
+			!(inv.einvoice.status === 'failed' && (has(inv.einvoice.exchange, ['pending']) || has(inv.einvoice.reporting, ['pending']))) &&
 			!inv.einvoice.accepted_at &&
 			!has(inv.einvoice.exchange, ['delivered', 'accepted']) &&
 			!has(inv.einvoice.reporting, ['reported'])
@@ -500,7 +512,7 @@
 			// As the editor sends them: an emptied field is absent, and a service has no HS code.
 			const opt = (v?: string | null) => v?.trim() || undefined;
 			const lines = fix.lines.map((l) => ({ ...l, name: opt(l.name), gtin: opt(l.gtin), hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code) }));
-			const body = { lines, purchase_order: opt(fix.purchase_order), buyer_reference: opt(fix.buyer_reference) };
+			const body = { lines, purchase_order: fix.purchase_order.trim(), buyer_reference: fix.buyer_reference.trim() };
 			inv = await post<Invoice>(`${base}/einvoice/correct`, body);
 			correctOpen = false;
 			loadRecord();
@@ -532,7 +544,8 @@
 		tc('fld', path) !== path ? tc('fld', path) : path.replace(/^lines\.(\d+)\./, (_, n) => `${t('ed.line_n', { n: Number(n) + 1 })} · `);
 	const einvClass: Record<string, string> = { not_sent: '', queued: 'warn', submitted: 'info', accepted: 'ok', rejected: 'danger', failed: 'danger' };
 	// A "submitted" without a provider reference never reached the provider (older versions): send it again. A
-	// sandbox or test transmission is none: it goes again once a live provider is set up.
+	// sandbox or test transmission is none: it goes again once a live provider is set up. A refused one goes again
+	// only as it could be corrected (`correctable`).
 	// An excluded transaction (MD 243/2025 Art. 4) is sent only when chosen (`sendVoluntarily`).
 	const excluded = $derived(!!inv?.einvoice_excluded && !inv.einvoice_voluntary);
 	const canSubmit = $derived(
@@ -542,7 +555,8 @@
 			!inv.b2c &&
 			!inv.raised_by_buyer && // our customer raised it and transmits it
 			!excluded &&
-			(['not_sent', 'queued', 'failed', 'rejected'].includes(inv.einvoice.status) ||
+			(['not_sent', 'queued'].includes(inv.einvoice.status) ||
+				correctable ||
 				(inv.einvoice.status === 'submitted' && !inv.einvoice.asp_ref?.trim()) ||
 				(inv.einvoice.env ?? 'live') !== 'live')
 	);
@@ -839,6 +853,9 @@
 								{/if}
 							</section>
 						{/if}
+					{/if}
+					{#if inv.kind === 'invoice' && level('bank') !== 'none'}
+						<InvoiceDirectDebit {cid} invoice={inv} onchange={reloadInvoice} />
 					{/if}
 						{#if !selfBilled}
 						<section class="card stack tight">

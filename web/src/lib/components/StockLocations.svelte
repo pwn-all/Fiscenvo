@@ -11,6 +11,7 @@
 	import Modal from './Modal.svelte';
 	import Picker from './Picker.svelte';
 	import Icon from './Icon.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 
 	let { cid, locs = $bindable() }: { cid: string; locs: Locations } = $props();
 
@@ -18,7 +19,7 @@
 	let members = $state<Member[]>([]);
 	let open = $state(false);
 	let editing = $state<Location | null>(null);
-	let f = $state({ name: '', code: '', address: '', emirate: '', archived: false, zone: false, designated_zone: '', zone_customs: false, bins: [] as string[] });
+	let f = $state({ name: '', code: '', address: '', emirate: '', archived: false, zone: false, designated_zone: '', zone_customs: false, bins: [] as string[], dims: {} as Record<string, string> });
 	let bin = $state('');
 	let options = $state<StockOptions | null>(null);
 	let opt = $state({ from: '', days: '30' });
@@ -49,7 +50,8 @@
 			zone: !!l?.designated_zone,
 			designated_zone: l?.designated_zone ?? '',
 			zone_customs: !!l?.zone_customs,
-			bins: [...(l?.bins ?? [])]
+			bins: [...(l?.bins ?? [])],
+			dims: { ...(l?.dims ?? {}) }
 		};
 		bin = '';
 		errs = {};
@@ -73,7 +75,8 @@
 				archived: f.archived,
 				designated_zone: zone || undefined,
 				zone_customs: !!zone && f.zone_customs,
-				bins: f.bins
+				bins: f.bins,
+				dims: f.dims
 			};
 			const l = editing
 				? await put<Location>(`/api/companies/${cid}/stock/locations/${editing.id}`, body)
@@ -198,6 +201,7 @@
 		<Field id="loc-name" label={t('stk.location_name')} bind:value={f.name} maxlength={100} optional={editing?.main} placeholder={editing?.main ? t('stk.main') : t('stk.location_name_hint')} error={errs.name} />
 		<Field id="loc-code" label={t('stk.location_code')} bind:value={f.code} optional maxlength={20} dir="ltr" error={errs.code} />
 		<Field id="loc-address" label={t('stk.location_address')} type="textarea" rows={2} bind:value={f.address} optional maxlength={500} error={errs.address} />
+		<DimsPicker {cid} id="loc-dims" bind:value={f.dims} error={errs.dims} />
 		<!-- Executive Regulation Art. 72(2): its sales go in its emirate's VAT 201 box (1a–1g). -->
 		<Field
 			id="loc-emirate"

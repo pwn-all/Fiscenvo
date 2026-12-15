@@ -11,6 +11,10 @@ use super::archive::Excluded;
 use crate::error::AppResult;
 use crate::registry;
 
+/// Tables whose row id is the idempotency key the bank knows an instruction by: a restore gives the row a new id and
+/// keeps the old one as the key (`data.key`), so the bank is asked about, and sent, the same instruction.
+pub const KEYED: &[&str] = &["virtual_accounts", "payroll_bank_files"];
+
 /// Company tables in the backup and the module their rows are counted under. The import order follows the
 /// foreign keys (`import_order`), not this list.
 pub const EXPORTED: &[(&str, &str)] = &[
@@ -27,6 +31,9 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("price_lists", "sales"),
     ("forecast_items", "ledger"),
     ("forecast_settings", "ledger"),
+    ("dd_settings", "sales"),
+    ("dd_mandates", "sales"),
+    ("dd_collections", "sales"),
     ("expenses", "purchases"),
     ("expense_files", "purchases"),
     ("purchase_orders", "purchases"),
@@ -67,6 +74,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("bank_facilities", "bank"),
     ("cheque_books", "bank"),
     ("cheques", "bank"),
+    ("iban_checks", "bank"),
+    ("virtual_accounts", "bank"),
     ("items", "items"),
     ("stock_locations", "items"),
     ("stock_movements", "items"),
@@ -77,6 +86,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("inventory_settings", "items"),
     ("employees", "payroll"),
     ("payroll_runs", "payroll"),
+    // A restored run keeps the files already with its bank, so it is never sent to the bank a second time.
+    ("payroll_bank_files", "payroll"),
     ("employee_loans", "payroll"),
     ("employee_certificates", "people"),
     ("attendance_settings", "attendance"),
@@ -136,6 +147,7 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("agent_grants", "secrets", "Access granted to AI agents"),
     ("stripe_grants", "secrets", "Payment provider access for payment notifications"),
     ("plugin_grants", "secrets", "Plugins' access for background work: grant it again"),
+    ("einvoice_grants", "secrets", "Access for applying the e-invoicing provider's status webhooks: grant it again"),
     ("messenger_bots", "secrets", "Messenger bot tokens"),
     ("messenger_links", "secrets", "Members' messenger links"),
     ("webhook_endpoints", "secrets", "Webhook endpoints and their signing secrets"),
@@ -174,6 +186,7 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("webhook_events", "transient", "Webhook events waiting for delivery"),
     ("payroll_reminders", "transient", "Payroll due reminders already emailed: the current ones are sent again"),
     ("plugin_jobs", "transient", "Plugins' queued work"),
+    ("einvoice_webhook_events", "transient", "Status webhooks of the e-invoicing provider already taken"),
     ("data_migrations", "transient", "Moves from other apps in progress, with their sign-in tokens"),
     ("crm_imports", "transient", "CRM imports in progress, with their sign-in tokens"),
     ("outreach_mailbox_state", "transient", "The read position in the company mailbox"),

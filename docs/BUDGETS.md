@@ -21,6 +21,9 @@ Code: `backend/src/budgets.rs`, migration `0017_reporting.sql`, UI `Accounting â
   *adverse* (worse than plan) when income or profit is below budget, or a cost is above it.
 - **Views.** A month, its quarter, the year to date up to that month, or the full year. Group
   subtotals and gross profit, profit before tax and net profit follow the P&L layout.
+- **Budget of one dimension value.** A budget can be for one value of a tracking dimension (`value_id`: a branch, a
+  cost centre, [DIMENSIONS.md](DIMENSIONS.md)): its actual figures, and its draft from last year, are that value's
+  share of the books. `422 value_id: invalid` for a value the company does not have.
 
 ## Data and encryption
 

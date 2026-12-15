@@ -848,6 +848,7 @@ mod tests {
             reference: String::new(),
             expense_linked: false,
             receipt: None,
+            dims: Default::default(),
             lots,
         }
     }

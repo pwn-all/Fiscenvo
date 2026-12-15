@@ -117,7 +117,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - A pre-issue compliance check that points at the exact field to fix.
 - An ASP connector: a built-in sandbox, native adapters for A-Cube and Flick Network (accredited ASPs with
   public APIs), plus a [vendor-neutral HTTP bridge](docs/E-INVOICING.md#bridge-protocol-http-provider)
-  with idempotent retries.
+  with idempotent retries. Optionally (owner's choice) Flick's signed and A-Cube's status webhooks are applied
+  at once: the server only learns which document changed and asks the provider itself.
 - **Transmission on record**: e-invoices are sent as they are issued, queued and sent again while the provider
   does not answer, and checked until they are delivered to the buyer and reported to the FTA (two separate
   tracks); refused ones are corrected under their number, accepted ones are cancelled by a credit note and
@@ -164,10 +165,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bills stay open until paid**: due dates from each supplier's payment terms, overdue bills, part payments by
   hand, by bank lines or in payment batches, supplier credit notes and advances applied to a bill, and the cash
   basis recognising each payment line by line ([details](docs/PURCHASING.md#bills-and-payments)).
-- **Input VAT that follows the payments**: a bill unpaid six months after its due date gives its input VAT back in the
-  right return and recovers it when it is paid, and so does a supplier's bad-debt notice; from 1 January 2027 a supply
-  of more than AED 100,000 paid in cash recovers none, the AED 1,000,000 limit of 12 months is watched, and a cash
-  payments report shows the FTA how each purchase was paid. The VAT return also flags input VAT without its tax
+- **Input VAT that follows the payments**: six months after the due date or on a supplier's bad-debt notice, a bill
+  gives back the VAT recovered on its unpaid share, including apportioned VAT. Payment restores that credit.
+  From 1 January 2027 a supply of more than AED 100,000 paid in cash recovers none. The app tracks the
+  AED 1,000,000 limit over 12 months and reports how each purchase was paid. The VAT return also flags input VAT without its tax
   invoice on file, typed in instead of the supplier's e-invoice, or without the documents of a reverse charge or an
   import ([details](docs/TAX-FILING.md#unpaid-bills-and-cash-payments)).
 - **Imported goods by customs treatment**: VAT declared in the return (reverse charge), paid at customs, or
@@ -197,7 +198,13 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Supplier checks before input tax (FTA Decision 13/2026)**: each supplier's address with its emirate, the offices you deal with (purchases keep the address they were dealt with), its licence and representative; which purchases need checks (AED 10,000, 100,000 and 375,000), a step-by-step supplier check valid for 12 months with its evidence files, the supply checks on each purchase, the documented policy, a sealed register for an audit, and a VAT return warning with the input tax at risk. Owners and admins are reminded 30 days before a supplier check expires ([details](docs/SUPPLIERS.md#verification-before-input-tax-is-deducted)).
 - **Paying suppliers**: due bills in a payment batch, exported as an ISO 20022 **pain.001** file or a CSV in
   your bank's layout, a second approval above an amount the owner sets, remittance advice by email, and the
-  bills paid when the bank line is reconciled ([details](docs/SUPPLIERS.md#paying-suppliers)).
+  bills paid when the bank line is reconciled. Unused supplier credit carries forward. Cheque batches support
+  up to 50 bills per supplier ([details](docs/SUPPLIERS.md#paying-suppliers)).
+- **Paying through your bank**: where the bank connection makes payments and the owner allows it, an approved
+  batch is sent to the bank from the app (sandbox or live shown before confirming; one instruction per transfer,
+  never paid twice), the bank's statuses come back on the batch and its bills, and a rejected payment reopens its
+  bills; utility bills (the amount due checked with the biller) are paid the same way after approval
+  ([details](docs/BANK-PAYMENTS.md)).
 - **Approvals** (optional): expenses, sales invoices, credit notes, purchase orders and manual journals wait for an
   admin or the owner other than the maker (accountants always, admins above an amount set per kind). An invoice
   gets its number when approved, a journal posts when approved, and until approved an expense stays out of the VAT
@@ -276,11 +283,15 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     tax credit; unused credit is carried forward and the oldest is used first, also in Tax Groups. It is not available
     with Small Business Relief, and the credits used must be repaid if, within five years of a claim, the company
     applies Small Business Relief, becomes a Qualifying Free Zone Person or stops being taxable.
+  - **The return as EmaraTax shows it**: the accounting schedule (profit or loss, other comprehensive income,
+    financial position, average employees, EBITDA, audit) and the tax summary lines 1–26 in whole dirhams, also for a
+    Tax Group's aggregated statements; Excel and PDF, sealed; a warning when audited statements are required (MD
+    84/2025).
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
-  applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the
-  penalty and sealed exports; corrections of earlier Corporate Tax and Excise returns up to AED 10,000; each filed
-  period's audit file and return files kept in a retained **tax archive**
+  applications. **Voluntary disclosures** start from the last declared figures and include recalculated Corporate Tax
+  credits, the 20-business-day deadline, the penalty and sealed exports. Earlier Corporate Tax and Excise returns
+  can be corrected up to AED 10,000. The **tax archive** keeps each filed period's audit file and return files
   ([details](docs/TAX-FILING.md#fta-account)).
 - **Compliance monitors**: the VAT registration and deregistration thresholds over 12 months, the Exempt Person's
   application date, and an optional hold on input VAT until the supplier and the supply are verified (FTA Decision
@@ -363,6 +374,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   WhatsApp, and scheduled reminders and statements as approved templates from the company's own WhatsApp Business
   number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
   ([details](docs/STATEMENTS.md)).
+- **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
+  invoices collected in one payment or in monthly instalments after the approval rule, sent by an owner or admin
+  after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
+  returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).
@@ -375,9 +390,17 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - chart of accounts and journals;
   - prepaid expenses, accruals and deferred revenue by service period;
   - fixed assets with depreciation;
-  - profit and loss, balance sheet, trial balance and general ledger, on the accrual or cash basis.
+  - profit and loss, a classified balance sheet, cash flows (indirect method) and changes in equity under IFRS for
+    SMEs or IFRS 18, the trial balance and the general ledger, on the accrual or cash basis: by month, quarter or year
+    or beside earlier periods with the change, every amount opening its ledger, as PDF, Excel or CSV.
 - **Budgets** by account and month, drafted from last year's figures, with budget against actual
   by month, quarter or year to date ([details](docs/BUDGETS.md)).
+- **Tracking dimensions**: up to four of your own (branch, cost centre, department) on invoice, purchase, journal,
+  bank and payroll lines, with defaults from items, customers, suppliers, employees and shops, lines shared by
+  percent (rent 60/40 between two branches), required where you choose; the P&L, trial balance and balance sheet
+  for one value or with a column per value that adds up to the company, budgets per value and custom reports by
+  dimension. Each invoice line can post to an income account of its own, from the item's sales account
+  ([details](docs/DIMENSIONS.md)).
 - **Custom reports**: your own tables and charts from invoices, expenses, payments, customers, ledger
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
@@ -400,6 +423,16 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bank** ([details](docs/BANK.md)):
   - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
     deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - **Verify with your bank**: a supplier's or an employee's UAE IBAN checked through the bank connection (whether it
+    has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
+    purchases and before the WPS file, and never blocks anything
+    ([details](docs/BANK-CONNECTORS.md#iban-verification-verify_iban));
+  - **virtual accounts**: a customer's own IBAN at your bank, opened on request through the bank bridge, printed on
+    its invoices (e-invoices included) and statements; its payments are matched to its invoices by themselves, and the
+    bank's statement of it is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
+  - **bank notifications**: when the bank announces a credit or a debit, a new bank line appears before the next
+    statement sync; it stays marked until the statement's own line is paired with it by the bank's reference and the
+    amount, so nothing is counted twice ([details](docs/BANK-CONNECTORS.md#bank-notifications));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for
@@ -441,6 +474,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     settlement statement for the employee's signature, and the experience certificate;
   - a WPS payday calendar with the 85% rule and reminders, and WPS transfers and returned salaries matched on the
     bank statement;
+  - with the bank connected through the bank bridge: the WPS file of an approved monthly payroll goes to the bank
+    once, after a confirmation that says whether it is the bank's test environment or a live bank, and its processing
+    is followed; the WPS calendar shows the employer's WPS status at MOHRE; the workers the ministry lists are
+    compared with the employees;
   - bilingual salary slips (downloaded, emailed as encrypted links, in employee self-service) and salary
     certificates that employees ask for;
   - provisions for leave salary and air tickets, and unused leave paid in cash during the service;
@@ -869,6 +906,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/people.rs, recruit.rs           HR profiles, documents, self-service; recruitment, careers page
   src/projects.rs                     projects, time tracking, timesheets
   src/budgets.rs, consolidation.rs    budgets, group consolidation
+  src/dimensions.rs                   tracking dimensions (branch, cost centre) and reports by them
   src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders
   src/corporate_tax.rs                Corporate Tax computation
   src/tax_group.rs, transfer_pricing.rs, qfzp.rs   Tax Groups, TP disclosure, Free Zone Persons

@@ -43,7 +43,7 @@ export type PoReceipt = { date: string; lines: { line: number; quantity: string 
 /** A difference between a bill and its order (docs/PURCHASING.md "Several bills and matching"). */
 export type Variance = { line: number | null; kind: 'quantity' | 'price' | 'unordered'; expected: string; actual: string };
 /** An approval request (invoices, credit notes, orders, journals, bills held by matching). */
-export type ApprovalKind = 'invoice' | 'credit_note' | 'purchase_order' | 'journal' | 'bill';
+export type ApprovalKind = 'invoice' | 'credit_note' | 'purchase_order' | 'journal' | 'bill' | 'dd_collection';
 export type ApprovalRequest = {
 	id: string;
 	kind: ApprovalKind;
@@ -115,6 +115,7 @@ export type ApprovalSettings = Rule & {
 	credit_notes?: Rule;
 	purchase_orders?: Rule;
 	journals?: Rule;
+	direct_debits?: Rule;
 	matching?: Matching;
 };
 export type RequestQueue = { settings: ApprovalSettings; requests: ApprovalRequest[] };
@@ -124,6 +125,7 @@ export function decideUrl(cid: string, r: ApprovalRequest, verb: 'approve' | 're
 	if (r.kind === 'invoice' || r.kind === 'credit_note') return `${b}/invoices/${r.record_id}/${verb}`;
 	if (r.kind === 'purchase_order') return `${b}/purchase-orders/${r.record_id}/${verb}`;
 	if (r.kind === 'journal') return `${b}/ledger/journals/${r.record_id}/${verb}`;
+	if (r.kind === 'dd_collection') return `${b}/direct-debits/collections/${r.record_id}/${verb}`;
 	return `${b}/purchase-orders/${r.parent_id}/bills/${r.record_id}/${verb}`;
 }
 /** The page of a request's record. */
@@ -131,6 +133,8 @@ export function recordHref(cid: string, r: ApprovalRequest): string {
 	if (r.kind === 'invoice' || r.kind === 'credit_note') return `/c/${cid}/invoices/${r.record_id}`;
 	if (r.kind === 'purchase_order') return `/c/${cid}/purchase-orders/${r.record_id}`;
 	if (r.kind === 'journal') return `/c/${cid}/accounting?tab=journal`;
+	// A direct-debit collection is on its invoice's page.
+	if (r.kind === 'dd_collection') return `/c/${cid}/invoices/${r.parent_id}`;
 	return `/c/${cid}/purchase-orders/${r.parent_id}`;
 }
 export type QueuedExpense = Expense & { submitted_by_name?: string | null; can_decide: boolean };

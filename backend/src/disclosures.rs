@@ -198,8 +198,9 @@ fn num(v: &Value) -> Decimal {
     }
 }
 
-/// `figures` (a return's approved figures, or a disclosure's) with `rows` added: the boxes, the totals and the payable.
-pub fn corrected(kind: &str, figures: &Value, rows: &[Row]) -> Value {
+/// `figures` (a return's approved figures, or a disclosure's) with `rows` added: the boxes, the totals and the payable;
+/// for Corporate Tax the losses too, of the period ending `end`.
+pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date) -> Value {
     let mut out = figures.clone();
     match kind {
         "vat" => {
@@ -278,17 +279,52 @@ pub fn corrected(kind: &str, figures: &Value, rows: &[Row]) -> Value {
             out["payable"] = json!(round2(payable));
         }
         _ => {
-            // Corporate Tax: taxable income corrected, the tax by `corporate_tax::tax_impact` from the filed result.
+            // Corporate Tax: taxable income before losses corrected and the loss relief worked out again
+            // (`corporate_tax::relieve_again`), the tax by `corporate_tax::tax_impact` from the filed result.
             let delta: Decimal = rows.iter().filter(|r| r.box_id == "taxable_income").map(|r| r.amount).sum();
-            let result: Option<crate::corporate_tax::Result> =
-                serde_json::from_value(figures["ct_result"].clone()).ok();
-            let impact = match &result {
-                Some(r) => crate::corporate_tax::tax_impact(r, delta),
-                None => round2(delta * crate::corporate_tax::RATE),
-            };
-            out["taxable_income"] = json!(round2(num(&figures["taxable_income"]) + delta));
-            out["tax_due"] = json!(round2(num(&figures["tax_due"]) + impact));
-            out["payable"] = json!(round2(num(&figures["payable"]) + impact));
+            use crate::corporate_tax as ct;
+            // The filed return's lines 1-26 are not the corrected one's: the disclosure changes Taxable Income as one
+            // figure, not the lines that make it up.
+            if let Some(o) = out.as_object_mut() {
+                o.remove("tax_summary");
+            }
+            let income = round2(num(&figures["taxable_income"]) + delta);
+            out["taxable_income"] = json!(income);
+            if let Ok(filed) = ct::Result::deserialize(&figures["ct_result"]) {
+                // Older disclosures updated only the outer figures. Apply the full change since the
+                // embedded result, then carry this corrected result into the next disclosure.
+                let mut r = ct::relieve_again(&filed, income - filed.taxable_income, end);
+                let impact = ct::tax_impact(&filed, r.taxable_income - filed.taxable_income);
+                r.tax = round2((r.tax + impact).max(Decimal::ZERO));
+                out["taxable_income"] = json!(r.taxable_income);
+                out["income_before_losses"] = json!(r.income_before_losses);
+                out["losses"] = json!({
+                    "available": r.losses_available, "used": r.losses_used, "created": r.loss_created,
+                    "forfeited": r.losses_forfeited,
+                    "carried_forward": round2(r.losses_after.iter().map(|l| l.amount).sum()),
+                });
+                let sources = serde_json::from_value(figures["inputs"]["foreign_tax"].clone()).unwrap_or_default();
+                ct::resettle(&mut r, sources);
+                out["tax_due"] = json!(r.tax);
+                out["payable"] = json!(r.payable);
+                out["foreign_tax_credit"] = json!(r.foreign_tax_credit);
+                if !r.foreign_credits.is_empty() {
+                    out["foreign_credits"] = json!(r.foreign_credits);
+                }
+                if let Some(rd) = &r.rd {
+                    let projects = out["rd"]["projects"].clone();
+                    out["rd"] = json!(rd);
+                    if !projects.is_null() {
+                        out["rd"]["projects"] = projects;
+                    }
+                }
+                out["ct_result"] = json!(r);
+            } else {
+                let tax = num(&figures["tax_due"]);
+                let corrected = round2((tax + delta * ct::RATE).max(Decimal::ZERO));
+                out["tax_due"] = json!(corrected);
+                out["payable"] = json!(round2((num(&figures["payable"]) + corrected - tax).max(Decimal::ZERO)));
+            }
         }
     }
     out
@@ -347,7 +383,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<Value
     let (before, due, end) = base(st, ctx, d).await?;
     let after = match (&d.data.figures, d.status.as_str()) {
         (Some(f), "submitted") => f.clone(),
-        _ => corrected(&d.kind, &before, &d.data.rows),
+        _ => corrected(&d.kind, &before, &d.data.rows, end),
     };
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
     let h = filings::holidays(&st.db, ctx.id).await?;
@@ -697,17 +733,35 @@ async fn submit(
     let on = on.expect("validated");
     // Its entries post on the submission day, which must be open.
     filings::ensure_unlocked(&st.db, ctx.id, on).await?;
+    // Serialize the read of the previous submission with the write of its successor.
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    // Each disclosure starts from the one submitted before it (`base`, by date): dated earlier, it would come first.
+    let last = load_all(&st, &ctx).await?.into_iter().rfind(|x| {
+        (&x.kind, x.period_start, x.status.as_str()) == (&d.kind, d.period_start, "submitted")
+            && (x.submitted_on, x.created_at) > (Some(on), d.created_at)
+    });
+    if let Some(x) = last {
+        let day = x.submitted_on.map(|x| x.to_string()).unwrap_or_default();
+        return Err(AppError::conflict(
+            "disclosure_order",
+            format!("A disclosure of this return was submitted on {day}: date this one on or after it"),
+        ));
+    }
     let (before, _, end) = base(&st, &ctx, &d).await?;
-    let after = corrected(&d.kind, &before, &d.data.rows);
+    let after = corrected(&d.kind, &before, &d.data.rows, end);
     let difference = round2(num(&after["payable"]) - num(&before["payable"]));
-    if difference.is_zero() && route(&d.kind, difference, &d.data.rows) != "required" {
+    // Corporate Tax: a tax paid by credits, or losses carried into later periods, change without a difference.
+    let ct_change = d.kind == "ct"
+        && ["/tax_due", "/losses/created", "/losses/carried_forward"]
+            .iter()
+            .any(|p| num(after.pointer(p).unwrap_or(&Value::Null)) != num(before.pointer(p).unwrap_or(&Value::Null)));
+    if difference.is_zero() && !ct_change && route(&d.kind, difference, &d.data.rows) != "required" {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }
     (d.data.figures, d.data.reference, d.data.submitted_by) =
         (Some(after), Some(req.reference.trim().to_string()), Some(ctx.auth.name.clone()));
     (d.status, d.submitted_on) = ("submitted".into(), Some(on));
     let h = filings::holidays(&st.db, ctx.id).await?;
-    let mut tx = ctx.begin_exclusive(&st.db).await?;
     filings::ensure_uncorrected(&mut tx, &ctx, &d).await?;
     save(&mut tx, &ctx, &d, "approved").await?;
     let mut entry = crate::tax_account::NewEntry::payment(&d.kind, Some(d.period_start), Some(d.id), difference, on);
@@ -774,9 +828,23 @@ async fn export(
         rows.push(vec![k.into(), b0, b1, a0, a1]);
     }
     if d.kind == "ct" {
-        for k in ["taxable_income", "tax_due", "payable"] {
-            let cell = |f: &Value| f[k].as_str().unwrap_or_default().to_string();
-            rows.push(vec![k.into(), cell(&doc["before"]), String::new(), cell(&doc["after"]), String::new()]);
+        for k in [
+            "income_before_losses",
+            "losses/used",
+            "losses/created",
+            "losses/carried_forward",
+            "taxable_income",
+            "tax_due",
+            "payable",
+        ] {
+            let cell = |f: &Value| f.pointer(&format!("/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
+            rows.push(vec![
+                k.replace('/', "_"),
+                cell(&doc["before"]),
+                String::new(),
+                cell(&doc["after"]),
+                String::new(),
+            ]);
         }
     }
     let header = ["Box", "Previously declared", "Tax previously declared", "Corrected", "Tax corrected"]
@@ -845,7 +913,7 @@ mod tests {
             { "box": "14", "amount": null, "vat": "2500.00", "adjustment": null },
         ]});
         let rows = [Row { box_id: "1b".into(), amount: d("240000"), vat: d("12000"), ..Default::default() }];
-        let after = corrected("vat", &filed, &rows);
+        let after = corrected("vat", &filed, &rows, date!(2026 - 03 - 31));
         assert_eq!(after["payable"], "14500.00");
         let b = |x: &str| after["boxes"].as_array().unwrap().iter().find(|r| r["box"] == x).unwrap().clone();
         assert_eq!(
@@ -861,7 +929,147 @@ mod tests {
             "excise",
             &ex,
             &[Row { box_id: "1".into(), amount: d("4000"), vat: d("2000"), ..Default::default() }],
+            date!(2026 - 01 - 31),
         );
         assert_eq!(after["payable"], "2500.00");
+    }
+
+    const YEAR: Date = date!(2026 - 12 - 31);
+
+    fn ct_filed(r: crate::corporate_tax::Result) -> Value {
+        json!({ "taxable_income": r.taxable_income, "tax_due": r.tax, "payable": r.payable, "ct_result": r })
+    }
+
+    fn ct_rows(amount: &str) -> [Row; 1] {
+        [Row { box_id: "taxable_income".into(), amount: d(amount), ..Default::default() }]
+    }
+
+    /// A second disclosure starts from the first one's corrected result: 400,000 filed (2,250 of tax), less 20,000
+    /// twice, is taxed 450 and then nothing, never less.
+    #[test]
+    fn successive_corporate_tax_disclosures_start_from_the_corrected_income() {
+        let filed = ct_filed(crate::corporate_tax::Result {
+            taxable_person: true,
+            taxable_income: d("400000"),
+            zero_rate_band: d("375000.00"),
+            tax: d("2250.00"),
+            payable: d("2250.00"),
+            ..Default::default()
+        });
+        let mut filed = filed;
+        filed["tax_summary"] = json!([{ "line": 23, "key": "taxable_income", "amount": "400000.00", "aed": "400000" }]);
+        let first = corrected("ct", &filed, &ct_rows("-20000"), YEAR);
+        assert_eq!((first["tax_due"].as_str(), first["payable"].as_str()), (Some("450.00"), Some("450.00")));
+        assert!(first["tax_summary"].is_null(), "the filed lines 1-26 are not the corrected return's: {first}");
+        let second = corrected("ct", &first, &ct_rows("-20000"), YEAR);
+        assert_eq!(
+            (second["taxable_income"].as_str(), second["tax_due"].as_str(), second["payable"].as_str()),
+            (Some("360000.00"), Some("0.00"), Some("0.00"))
+        );
+    }
+
+    /// The loss relief is worked out again (CT Law Art. 37-39): 500,000 filed (11,250 of tax) less 1,300,000 is a loss of
+    /// 800,000 carried forward and no tax, 300,000 back leaves 500,000; a period that used 750,000 of the 800,000 it
+    /// brought in, 400,000 up, uses all of it. Under Small Business Relief nothing is used or created (Art. 21(2)(d)).
+    #[test]
+    fn a_corporate_tax_disclosure_works_the_losses_out_again() {
+        use crate::corporate_tax::{LossBlock, Result};
+        let shown = |f: &Value| {
+            [
+                "/income_before_losses",
+                "/losses/used",
+                "/losses/created",
+                "/losses/carried_forward",
+                "/taxable_income",
+                "/tax_due",
+            ]
+            .map(|p| f.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string())
+        };
+        let band = d("375000.00");
+        let filed = ct_filed(Result {
+            taxable_person: true,
+            income_before_losses: d("500000"),
+            taxable_income: d("500000"),
+            zero_rate_band: band,
+            tax: d("11250.00"),
+            payable: d("11250.00"),
+            ..Default::default()
+        });
+        let loss = corrected("ct", &filed, &ct_rows("-1300000"), YEAR);
+        assert_eq!(shown(&loss), ["-800000.00", "0.00", "800000.00", "800000.00", "0.00", "0.00"]);
+        let r: Result = serde_json::from_value(loss["ct_result"].clone()).unwrap();
+        assert_eq!(r.losses_after, [LossBlock { origin_end: YEAR, amount: d("800000.00") }]);
+        let less = corrected("ct", &loss, &ct_rows("300000"), YEAR);
+        assert_eq!(shown(&less), ["-500000.00", "0.00", "500000.00", "500000.00", "0.00", "0.00"]);
+
+        let e25 = date!(2025 - 12 - 31);
+        let used = ct_filed(Result {
+            taxable_person: true,
+            income_before_losses: d("1000000"),
+            losses_available: d("800000"),
+            losses_used: d("750000"),
+            losses_after: vec![LossBlock { origin_end: e25, amount: d("50000") }],
+            taxable_income: d("250000"),
+            zero_rate_band: band,
+            ..Default::default()
+        });
+        let up = corrected("ct", &used, &ct_rows("400000"), YEAR);
+        assert_eq!(shown(&up), ["1400000.00", "800000.00", "0.00", "0.00", "600000.00", "20250.00"]);
+
+        let sbr = ct_filed(Result {
+            taxable_person: true,
+            sbr_eligible: true,
+            sbr_applied: true,
+            income_before_losses: d("100000"),
+            taxable_income: d("0.00"),
+            losses_used: d("0.00"),
+            loss_created: d("0.00"),
+            losses_available: d("200000"),
+            losses_after: vec![LossBlock { origin_end: e25, amount: d("200000") }],
+            zero_rate_band: band,
+            tax_without_sbr: Some(d("0.00")),
+            ..Default::default()
+        });
+        let down = corrected("ct", &sbr, &ct_rows("-400000"), YEAR);
+        assert_eq!(shown(&down), ["-300000.00", "0.00", "0.00", "200000.00", "0.00", "0.00"]);
+    }
+
+    /// R&D Tax Credits are never refunded (MD 24/2026 Art. 2(2)): 500,000 taxed 11,250, all of it paid by the credit,
+    /// corrected down by 125,000 owes nothing and carries the 11,250 forward again; corrected up, the credit pays more.
+    #[test]
+    fn a_corporate_tax_disclosure_never_refunds_a_credit() {
+        use crate::corporate_tax::{RdBlock, RdCarry, RdLastClaim, RdSchedule, Result};
+        let end = date!(2026 - 12 - 31);
+        let filed = ct_filed(Result {
+            taxable_person: true,
+            taxable_income: d("500000"),
+            zero_rate_band: d("375000.00"),
+            tax: d("11250.00"),
+            rd_tax_credit: d("11250.00"),
+            payable: d("0.00"),
+            rd: Some(RdSchedule {
+                credit: d("108000.00"),
+                used: d("11250.00"),
+                carried_forward: d("96750.00"),
+                ..Default::default()
+            }),
+            rd_after: RdCarry {
+                credits: vec![RdBlock { origin_end: end, amount: d("96750.00") }],
+                used: d("11250.00"),
+                last_claim: Some(RdLastClaim { end, qfzp: false }),
+            },
+            ..Default::default()
+        });
+        let down = corrected("ct", &filed, &ct_rows("-125000"), YEAR);
+        assert_eq!((down["tax_due"].as_str(), down["payable"].as_str()), (Some("0.00"), Some("0.00")));
+        let r: Result = serde_json::from_value(down["ct_result"].clone()).unwrap();
+        assert_eq!((r.rd_tax_credit, r.rd_after.used), (d("0.00"), d("0.00")));
+        assert_eq!(r.rd_after.credits, [RdBlock { origin_end: end, amount: d("108000.00") }]);
+        let up = corrected("ct", &down, &ct_rows("1250000"), YEAR);
+        assert_eq!(
+            (up["tax_due"].as_str(), up["payable"].as_str()),
+            (Some("112500.00"), Some("4500.00")),
+            "1,625,000 taxed 112,500, 108,000 of it paid by the credit"
+        );
     }
 }

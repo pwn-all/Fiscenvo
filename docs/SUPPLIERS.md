@@ -139,12 +139,23 @@ shows; a newer check replaces an older one) is in its last 30 days, through its 
 automation run in that window emails them once per check (English and Arabic) when the instance sends email; a
 corrected check is reminded of again. The notice opens the supplier. Deleted suppliers are left out.
 
+**Verify with your bank.** When the company's bank connection offers IBAN verification
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md#iban-verification-verify_iban)), the Supplier checks card shows **Verify with
+your bank** for a supplier's UAE IBAN (accountants and above): the bank says whether the IBAN has an account and
+whether its account title (often partly masked) fits the supplier's name. The answer is kept sealed as evidence with
+the bank's reference and appears in the register; step 4 of a check shows it next to the bank confirmation. Art.
+3(4)(a) asks for a written confirmation from a UAE bank obtained from the supplier: the app does not tick it for you,
+the check supports it. Another holder or no such account warns on the supplier and on its purchases' **Checks before
+input tax**, and never blocks a purchase or a payment. The same question within 24 hours gets the stored answer; a
+test bank's answers are labelled test data.
+
 **The supply checks** (Art. 4) are on the purchase (the purchase → **Checks before input tax**; accountants and
 above; never posted, so a purchase of a filed period takes them too, kept in its history): the commercial reasons,
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
 them, payments through a third party or to an account outside the supplier's country and payments in cash (each with
 its explanation; the app knows a cash payment and a profile IBAN of another country and asks for it), and an
-intermediary's role.
+intermediary's role. Changing supplier or materially changing the purchase (including price, goods or payment
+method) requires fresh supply checks under Art. 5(2). The previous answers stay in history.
 
 **The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
 implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with
@@ -224,7 +235,9 @@ wait for an update.
 
 A batch can also pay **by cheque** (`method: "cheque"`, [BANK.md](BANK.md#printing-cheques)): no IBANs, one cheque per
 supplier profile for its bills, issued when the batch is marked sent (the batch is then paid; the cheques clear by
-their own bank lines) and printed from Bank → Cheques.
+their own bank lines) and printed from Bank → Cheques. Each supplier can have up to 50 bills on one cheque.
+Split larger groups across batches. If a cheque bounces or is cancelled, the outstanding amount is available
+for a replacement batch. The original issue and its approved allocations stay in the batch history.
 
 Purchases → **Supplier payments**. A **bill** is an approved purchase to pay later that is still owed
 ([PURCHASING.md](PURCHASING.md#bills-and-payments)): entered with a due date (or *pay later*, due on the supplier's
@@ -257,11 +270,12 @@ the system. A date later than that silences a supplier the Minister excludes.
 
 ### A batch, step by step
 
-1. **Account**: the bank account to pay from (not a credit card; it needs its IBAN, and its BIC if the bank
-   wants one in the file), the payment date (today to one year ahead) and "bills due by".
-2. **Bills**: the owed bills in the account's currency due by that date. A bill can be picked when its
-   supplier's profile has an IBAN (otherwise "Add bank details" opens the supplier); bills already in a batch
-   show it and cannot be picked twice (one live batch per bill, enforced by the database).
+1. **Account**. Choose a bank account, payment method, payment date (today in the UAE to 365 days ahead)
+   and "bills due by". A transfer needs the account's IBAN and, if the bank requires it in the file, the BIC.
+2. **Bills**. Pick unpaid bills in the account's currency due by the chosen date. Transfers require a supplier
+   profile with an IBAN. Cheques need only the payee profile. A utility bill can be paid through the bank
+   connection without the supplier's IBAN. Reloading keeps each selection still eligible for that method.
+   Bills already in a batch show it and cannot be picked twice (one live batch per bill, enforced by the database).
 3. **Review** and **Create batch**: the batch gets a number (`PAY-00001`). The open credit notes of the
    suppliers whose bills it pays (in its currency, linked to the same profile, not in another batch) are set
    against those bills at once, oldest first, up to what is left to pay: one supplier's transfer is never
@@ -305,10 +319,24 @@ and make a new one). Each transfer pays a supplier's bills less its credit notes
   number, supplier email, or a **fixed text** (for a purpose or product code the bank requires on every row).
   Cells are quoted and spreadsheet formulas neutralised.
 
+**Through your bank.** Where the owner allows it and the paying account is mapped to a bank connection whose bridge
+makes payments, an owner or admin sends the approved batch from the app instead (**Send through your bank**, a
+confirmation that says sandbox or live): one instruction per transfer with its idempotency key, the bank's statuses
+back on the batch and its bills, a rejected payment's bills open again, no file and no "mark sent" while the bank
+has it. Utility bills are paid the same way from a batch of method *utility bill*. See
+[BANK-PAYMENTS.md](BANK-PAYMENTS.md).
+
 **Sent.** Upload the file in your online banking, then **Mark sent**: the bills show *payment in progress*
 (also on the supplier's portal) until the bank line is reconciled. **Email remittance advice** sends each
 supplier with an email on its profile what the batch pays it, bill by bill, each credit note set against them
 marked as such (bilingual by default; needs SMTP); its portal lists them with a minus.
+A manual payment and a new batch both check the outstanding amount and reservation while holding the bill
+lock. If another payment got there first, refresh the list before trying again. Any credit left after a set-off
+can go towards another batch or be matched to a refund.
+
+Only payments linked to this batch count towards settlement or prevent cancellation. A partial payment before
+the batch was created reduces the bill's balance and stays separate.
+
 A batch the bank has not paid can be **cancelled**; its bills can be batched again. A cancel while a bank line
 is being matched to its bills gets `409 already_reconciled` (and a match of a batch cancelled meanwhile `422
 links: batch_not_payable`), so a batch the bank paid is never cancelled.
@@ -327,12 +355,12 @@ in_payment_batch`), nor from another account (`wrong_account`), nor for another 
 or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
 
 **Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
-`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`. Automation rules hear
+`.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`, `.bank_sent`, `.bank_status`. Automation rules hear
 `payment_batch.approved` (by the second member, or when made below the owner's amount) and `.sent`, for
 members who see purchases and the bank.
 
 **Assistant and MCP.** `list_bills_to_pay` and `list_payment_batches` (read), `create_payment_batch` (write:
-it pays nothing; approving, the file and sending stay with people in the app).
+it pays nothing; approving, the file and sending, also through the bank, stay with people in the app).
 
 ### Judgement calls
 
@@ -340,8 +368,8 @@ it pays nothing; approving, the file and sending stay with people in the app).
   corporate file uploads, and the CSV layout covers the rest. Banks may also require Latin characters only and
   purpose-of-payment codes for UAEFTS transfers: keep supplier names in English on their profiles and add the
   code as a fixed CSV column; the pain.001 file carries no purpose code.
-- Payment batches are records, not payments: the app never moves money and the books change only when the bank
-  line is matched.
+- Payment batches are records, not payments: the app moves money only through a bank connection the owner allowed
+  ([BANK-PAYMENTS.md](BANK-PAYMENTS.md)), and the books change only when the bank line is matched.
 
 ## Credit cards
 
@@ -375,12 +403,16 @@ Checks before input tax (FTA Decision 13/2026; viewer reads; accountant records)
 | POST | `/api/companies/:cid/suppliers/:id/checks` | `{ performed_on, person: "legal" \| "natural", incorporation, identity_document, met, premises?: "electronic" \| "visit", premises_fit, risk_address, risk_staff, risk_volume, risk_explanation?, bank_confirmation, public_review, notes? }` | `201 Check`; `409 supplier_address_missing`, `422 performed_on: out_of_range` (in the future) |
 | PUT | `/api/companies/:cid/suppliers/:id/checks/:check` | as POST | `Check` (the earlier answers in `history/supplier_checks/:check`) |
 | GET | `/api/companies/:cid/suppliers/checks/export?format=pdf\|csv\|xlsx` | – | the register, sealed |
+| GET | `/api/companies/:cid/suppliers/:id/iban-check` | – | `{ iban, available, sandbox, provider, last: IbanCheck \| null }`: the supplier's UAE IBAN (else `null`), whether the bank connection verifies IBANs, and the latest check of that IBAN |
+| POST | `/api/companies/:cid/suppliers/:id/iban-check` | – | `IbanCheck` (with `cached: true` when the same IBAN and name were checked within 24 hours); accountant; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported \| sync_running`, `bank_*` errors |
 | GET / PUT | `/api/companies/:cid/expenses/:id/verification` | PUT: `{ commercial_reason?, unusual_payment, payment_explanation?, cash, cash_reason?, market_price, licensed_activity, goods_origin?: bool \| null, intermediary, intermediary_explanation?, notes? }` | `{ need: "none" \| "standard" \| "enhanced", reason, net, previous, next, expected, supplier, supplier_ok, supply_ok, facts: { cash, foreign_account }, vat, at_risk, supply_check }` |
 | GET / PUT | `/api/companies/:cid/tax-settings/verification` | `{ implementer?, reviewer?, supervisor?, responsibilities?, adopted_on? }` | owners and admins change it (tokens need `full`); `{ …, names, complete }`, `422 implementer: invalid` (not a member) |
 
 `Check`: the body's answers with `id`, `supplier_id`, `supplier_name`, `supplier_trn`, `by_name`, `level: "none" |
 "standard" | "enhanced"`, `valid_until`, `created_at`, `updated_at`. A purchase's `supply_check` adds `by`, `by_name`
-and `at`.
+and `at`; its `supplier` adds `iban_check` (the latest check of the supplier's IBAN). `IbanCheck`: `{ id, iban, name,
+valid, result: "matched" | "not_matched" | "unknown", account_title, bank_name, bic, reference, checked_at, provider,
+sandbox, by_name, created_at, warn }` (`warn`: no such account or another holder).
 
 Supplier portal (owner, admin, accountant; tokens need `full` to email or revoke):
 
@@ -414,7 +446,7 @@ the rules):
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/payment-batches` | – | `{ batches: Batch[], settings }` |
 | GET | `/api/companies/:cid/payment-batches/bills?account_id=&due_by=` | – | `{ account: { id, currency, iban, ready }, bills }` (with `supplier_id` the bill is linked to, its `iban`, `ready`) |
-| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
+| POST | `/api/companies/:cid/payment-batches` | `{ account_id, execution_date?, expense_ids, note?, method?: "transfer" \| "cheque" }` (bills; the suppliers' open credit notes are added to a transfer batch) | `201 Batch` with `items`, `method`, `cheques`; `422 expense_ids: too_many` for over 50 bills on one cheque, `422 expense_ids.N: no_iban \| no_supplier \| in_batch \| currency \| not_payable`, `account_id: invalid \| no_iban` |
 | GET | `/api/companies/:cid/payment-batches/:id` | – | `Batch` with `items` |
 | POST | `/api/companies/:cid/payment-batches/:id/approve` | – | `Batch`; `409 own_batch \| batch_status` |
 | GET | `/api/companies/:cid/payment-batches/:id/file?format=pain001\|csv` | – | the file; `409 batch_status \| batch_changed \| no_iban \| nothing_to_pay` |

@@ -88,10 +88,13 @@ async fn consumer_sales_are_vat_documents_but_not_einvoices() {
     }
     let (status, _) = ceo.call("GET", &format!("{base}/invoices/{id}/pdf"), None).await;
     assert_eq!(status, StatusCode::OK);
-    // Its credit note (dated today, in an earlier return) is a consumer document too.
-    let cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
+    // Its credit note (dated in an earlier return) is a consumer document too. A draft is dated today: from 2027 that
+    // would be the return below.
+    let mut cn = ceo.ok("POST", &format!("{base}/invoices/{id}/credit-note"), None).await;
     assert_eq!(cn["b2c"], true);
     let cn_id = cn["id"].as_str().unwrap().to_string();
+    cn["issue_date"] = json!("2026-12-31");
+    ceo.ok("PUT", &format!("{base}/invoices/{cn_id}"), Some(cn)).await;
     let cn = ceo.ok("POST", &format!("{base}/invoices/{cn_id}/issue"), None).await;
     assert_eq!((cn["b2c"].as_bool(), cn["type_code"].as_str()), (Some(true), Some("381")));
     let (status, _) = ceo.call("POST", &format!("{base}/invoices/{cn_id}/submit"), None).await;

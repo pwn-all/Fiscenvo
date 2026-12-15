@@ -186,6 +186,8 @@ export type Company = {
 };
 
 export type Customer = {
+	/** Tracking dimension values its invoice lines take by default (B115). */
+	dims?: Record<string, string>;
 	whatsapp_consent?: { phone: string; date: string; language: 'en' | 'ar' };
 	/** On GET: invoices paid beyond their total and not refunded (a credit on the customer). */
 	overpaid?: { invoice_id: string; number: string | null; currency: string; amount: string }[];
@@ -329,6 +331,10 @@ export type Line = {
 	retention?: boolean;
 	/** Bills the retention released of this earlier invoice (no revenue again). */
 	retention_of?: string | null;
+	/** The income account its revenue is booked to (B116); none: sales 4000, or its item's sales account. */
+	account?: string | null;
+	/** Tracking dimension values (B115): value id → percent. */
+	dims?: Record<string, string>;
 };
 
 /** Retention a customer holds back (docs/SALES-ORDERS.md "Retention"): upfront (VAT now, released without VAT) or
@@ -783,6 +789,8 @@ export type PurchaseLine = {
 	project_id?: string | null;
 	deductibility?: string | null;
 	employee_benefit?: EmployeeBenefit | null;
+	/** Tracking dimension values of its cost (B115); none: the document's. */
+	dims?: Record<string, string>;
 };
 /** A payment of a bill, or credit applied to it (docs/PURCHASING.md "Bills and payments"). */
 export type BillPayment = {
@@ -849,6 +857,8 @@ export type ExpenseInput = {
 	account?: string | null;
 	/** The document's lines when it has more than one (each with its own VAT treatment and account). */
 	lines?: PurchaseLine[];
+	/** Tracking dimension values of its cost (B115). */
+	dims?: Record<string, string>;
 	employee_benefit?: EmployeeBenefit | null;
 	/** The day the tax invoice was received, when later than its date: input tax is recovered from then. */
 	received_on?: string | null;
@@ -870,7 +880,7 @@ export type ExpenseInput = {
 };
 /** A change of a bill's input VAT after its tax point, in box 9 or 10's adjustment column of the return of `date`
  * (docs/TAX-FILING.md "Unpaid bills and cash payments"). */
-export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash'; box9: string; box10: string };
+export type InputVatChange = { date: string; reason: 'unpaid' | 'bad_debt' | 'paid' | 'cash' | 'deferred' | 'released'; box9: string; box10: string };
 export type Expense = ExpenseInput & {
 	/** The cash limit took its input VAT at its tax point (Executive Regulation Art. 54(3)). */
 	cash_blocked?: boolean;
@@ -1144,26 +1154,26 @@ export const NON_POSITIVE_ADJUSTMENT_BOXES: VatBoxId[] = ['1a', '1b', '1c', '1d'
 /** Boxes that take an adjustment (the server's list); 8 and 11 only show the computed totals. Box 10 has none: EmaraTax's
  * VAT 201 has one input tax adjustment column, box 9's. */
 export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXES, '7', '9'];
-/** Where a return check's references open: purchases, bank lines, earlier VAT or excise periods, journals, items, else
- * sales. Up to 10, each once: a bank line split across income accounts, or a document with several lines, is listed
- * once per part. */
-export function checkLinks(cid: string, code: string, refs: string[]): string[] {
+/** Where a return check's references open: purchases, bank lines, earlier VAT, excise or CT periods, journals, items, else
+ * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
+ * across income accounts, or a document with several lines, is listed once per part. */
+export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed'];
-	const to = (id: string) =>
+	const to = (id: string, c = company(id)) =>
 		code.startsWith('expense_') || code.startsWith('input_tax_') || code.startsWith('cash_') || purchase.includes(code)
-			? `/c/${cid}/expenses?open=${id}`
+			? `/c/${c}/expenses${id === '6' ? '' : `?open=${id}`}` // box 6 itself: customs reported imports no purchase has
 			: code.startsWith('bank_income')
-				? `/c/${cid}/bank?line=${id}`
-				: code.startsWith('correction_')
-					? `/c/${cid}/tax/vat/${id}`
+				? `/c/${c}/bank?line=${id}`
+				: code.startsWith('correction_') || code === 'ct_filed_return_losses_changed'
+					? `/c/${c}/tax/${code.startsWith('ct_') ? 'ct' : 'vat'}/${id}`
 					: code === 'excise_correction_needs_voluntary_disclosure'
-						? `/c/${cid}/tax/excise/${id}`
+						? `/c/${c}/tax/excise/${id}`
 						: code === 'income_outside_documents'
-							? `/c/${cid}/accounting?tab=journal`
+							? `/c/${c}/accounting?tab=journal`
 							: code === 'excise_content_missing'
-								? `/c/${cid}/items?open=${id}`
-								: `/c/${cid}/invoices/${id}`;
-	return [...new Set(refs.map(to))].slice(0, 10);
+								? `/c/${c}/items?open=${id}`
+								: `/c/${c}/invoices/${id}`;
+	return [...new Set(refs.map((id) => to(id)))].slice(0, 10);
 }
 export type VatBox = { box: VatBoxId; amount: string | null; vat: string | null; adjustment: string | null };
 export const CT_ADJUSTMENTS = [
@@ -1187,6 +1197,7 @@ export type ImportAdjustment = BoxFigure & { reference?: string | null; note: st
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
 
 export type Filing = {
+	ref_companies?: Record<string, string>;
 	stockpile?: import('./excise.ts').Stockpile[];
 	kind: FilingKind;
 	period_start: string;
@@ -1338,6 +1349,25 @@ export type CtFigures = {
 	tp_documentation?: 'revenue' | 'mne_group';
 	/** The R&D Tax Credit, when the company has pre-approved projects or credits were carried in. */
 	rd?: RdFigures;
+	/** The return as EmaraTax shows it (docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): a taxable person's. */
+	accounting_schedule?: CtSchedule;
+	tax_summary?: CtSummaryLine[];
+};
+/** A line of the EmaraTax return: its amount and the whole dirhams EmaraTax shows (null: the salaries line of an
+ * approved return, a payroll total, for a member without payroll totals). */
+export type CtLine = { key: string; amount: string | null; aed: string | null };
+export type CtSummaryLine = CtLine & { line: number };
+/** The accounting schedule; on the cash basis without other comprehensive income and financial position. `audit`:
+ * why audited statements are required (none: not required), and the return's answers. */
+export type CtSchedule = {
+	basis: CtBasis;
+	profit_or_loss: CtLine[];
+	comprehensive_income: CtLine[] | null;
+	financial_position: CtLine[] | null;
+	employees: string;
+	ebitda: CtLine;
+	intercompany_difference?: string;
+	audit?: { required: string[]; audited?: boolean | null; opinion?: string | null; auditor?: string | null };
 };
 /** CT Law Art. 4(1): the paragraph an Exempt Person falls under; (f) to (i) apply to the FTA. */
 export const EXEMPTION_CATEGORIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const;

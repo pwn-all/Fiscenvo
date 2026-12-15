@@ -305,18 +305,29 @@ async fn web_shop_paid_through_stripe() {
         balance.lock().unwrap().push(fee);
         assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["fees"], 1, "Stripe's own fee {n}");
     }
+    let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let fee = lines["items"].as_array().unwrap().iter().find(|l| l["description"] == "Stripe fee stripe_fee").unwrap();
+    let reset = format!("{bank}/transactions/{}/reset", id(fee));
+    assert_eq!(kamal.post(&reset, json!({})).await["status"], "unmatched");
+    assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["fees"], 0);
+    let synced = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
+    let rematched = synced["items"].as_array().unwrap().iter().find(|l| l["id"] == fee["id"]).unwrap();
+    assert_eq!(rematched["links"][0]["id"], fee["links"][0]["id"]);
     let after = check_books(&mut kamal, &base, &today, "Stripe fees with VAT", Expect::default()).await;
     assert_eq!(after.get("1300") - t.get("1300"), dec("1.65"), "5% of 33.00, with the tax invoice only");
     assert_eq!(after.get("7100") - t.get("7100"), dec("67.65"), "33.00, and 34.65 whose VAT is not recovered");
 
-    // A dispute changes neither the original invoice nor its VAT.
+    // A dispute changes neither the original invoice nor its VAT: money out to 7900, its reversal (money in) takes it
+    // back, whether Stripe reports it as an adjustment or as a dispute and its reversal.
     co.owner.put(&format!("{bank}/accounts/{stripe_id}"), settings(true)).await;
-    for (n, sign) in [(8, 1), (9, -1)] {
-        balance.lock().unwrap().push(json!({"id":format!("txn_{n}"),"type":"adjustment","source":{"id":"dp_1","object":"dispute"},"currency":"aed","created":now-50+n,"amount":-105001*sign,"fee":1050*sign}));
+    for (n, sign, kind) in
+        [(8, 1, "adjustment"), (9, -1, "adjustment"), (10, 1, "dispute"), (11, -1, "dispute_reversal")]
+    {
+        balance.lock().unwrap().push(json!({"id":format!("txn_{n}"),"type":kind,"source":{"id":format!("dp_{}", n / 10 + 1),"object":"dispute"},"currency":"aed","created":now-50+n,"amount":-105001*sign,"fee":1050*sign}));
         let sync = kamal.post(&co.p("payments/balance-sync"), json!({})).await;
-        assert_eq!((sync["disputes"].as_i64(), sync["fees"].as_i64()), (Some(1), Some(1)), "{sync}");
+        assert_eq!((sync["disputes"].as_i64(), sync["fees"].as_i64()), (Some(1), Some(1)), "{kind}: {sync}");
         let disputed = check_books(&mut kamal, &base, &today, "disputed charge", Expect::default()).await;
-        let multiplier = Decimal::from(if n == 8 { 1 } else { 0 });
+        let multiplier = Decimal::from(if sign == 1 { 1 } else { 0 });
         for (code, amount) in
             [("1011", "-1060.51"), ("7900", "1050.01"), ("7100", "10"), ("1300", "0.50"), ("2100", "0")]
         {
@@ -358,4 +369,29 @@ async fn pos_card_payout_clears_after_provider_fee() {
         (t.get("1011"), t.get("1010"), t.get("7100"), t.get("1300")),
         (dec("0"), dec("103.95"), dec("1"), dec("0.05"))
     );
+}
+
+#[tokio::test]
+async fn earlier_stripe_opening_backfills_once() {
+    let balance = Arc::new(Mutex::new(vec![
+        json!({"id":"txn_prior","type":"stripe_fee","amount":-3300,"fee":0,"currency":"aed","created":at("2026-11-05")}),
+    ]));
+    let stripe = fake_stripe(Arc::new(Mutex::new(Vec::new())), balance).await;
+    let Some(mut co) = Co::start_with(
+        "Layla",
+        profile("Souk Online LLC", "سوق أونلاين ذ.م.م", "100123456700003"),
+        |cfg| cfg.stripe_api_url = stripe,
+    )
+    .await
+    else {
+        return;
+    };
+    co.owner.put(&co.p("payment-settings"), json!({ "provider": "stripe", "secret_key": "rk_test_123" })).await;
+    let account = |date: &str| json!({"name":"Stripe","kind":"clearing","provider":"stripe","opening_date":date});
+    let id = id(&co.owner.post(&co.p("bank/accounts"), account("2026-11-10")).await);
+    let sync = co.p("payments/balance-sync");
+    assert_eq!(co.owner.post(&sync, json!({})).await["imported"], 0);
+    co.owner.put(&co.p(&format!("bank/accounts/{id}")), account("2026-11-05")).await;
+    assert_eq!(co.owner.post(&sync, json!({})).await["imported"], 1);
+    assert_eq!(co.owner.post(&sync, json!({})).await["imported"], 0);
 }
