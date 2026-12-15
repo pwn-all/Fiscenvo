@@ -1911,3 +1911,23 @@ test('ageing buckets and open items from a spreadsheet', () => {
 	const row = mapOpening(['INV-7', '31/12/2026', '30/01/2027', 'Oasis', 'aed', '1,050.00', '(500.00)', 'Credit Note'], m, 'DMY');
 	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', open: '500.00', credit: true });
 });
+
+import { dueTotal, plan, type DdCollection } from './directdebits.ts';
+
+test('direct debits: monthly instalments in equal parts, the cents left over on the last, end of month kept', () => {
+	assert.deepEqual(plan('1050', 3, '2027-01-31'), [
+		{ date: '2027-01-31', amount: '350.00' },
+		{ date: '2027-02-28', amount: '350.00' },
+		{ date: '2027-03-31', amount: '350.00' }
+	]);
+	assert.deepEqual(
+		plan('100.01', 3, '2026-12-15').map((x) => x.amount),
+		['33.33', '33.33', '33.35']
+	);
+	assert.deepEqual(plan('1,000.5', 1, '2026-12-15'), [{ date: '2026-12-15', amount: '1000.50' }]);
+	for (const [total, n] of [['0', 1], ['-5', 2], ['1.234', 2], ['abc', 2], ['100', 0], ['100', 25], ['100', 1.5]] as const) {
+		assert.deepEqual(plan(total, n, '2026-12-15'), [], `${total} × ${n}`);
+	}
+	const c = { instalments: [{ amount: '350', due: true }, { amount: '350.5', due: true }, { amount: '1', due: false }] } as unknown as DdCollection;
+	assert.equal(dueTotal(c), '700.50');
+});

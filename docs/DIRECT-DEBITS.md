@@ -1,0 +1,106 @@
+# Direct debits
+
+Collect issued invoices from your customers' bank accounts under the direct-debit mandates they sign (in the UAE,
+the Central Bank's direct debit system). Fiscenvo registers a customer's mandate with their bank and sends the
+collections through the company's **bank connection** ([BANK-CONNECTORS.md](BANK-CONNECTORS.md), capability
+`direct_debits`). A connection whose bank does not offer direct debits, or has them off for the company, hides the
+feature.
+
+## Setup
+
+1. Connect the bank in **Bank → Bank feeds** and map its account to a bank account in the app.
+2. An owner or admin opens **Settings → Payments → Direct debits**, ticks **Collect invoices by direct debit** and
+   chooses the account collections go into: only accounts whose connection offers direct debits are listed, with
+   **Sandbox** (the bank's test environment: no real money moves) or **Live**. That connection also registers the
+   mandates. Some banks need extra codes of the company's for direct debits: the connect form lists them as optional
+   fields.
+3. Optional: **Approvals → Documents → Direct debit collections** sets who needs a second person's approval before a
+   collection can be sent (accountants always, admins above an amount, the owner never), as for invoices.
+
+The settings are sealed with the company key (`dd_settings`); changes are audited as
+`direct_debit.settings_saved` (the switch and the account id only).
+
+## Mandates
+
+A customer's page, **Statement of account** tab, lists its mandates. With the customer's signed mandate an owner or
+admin presses **Register a mandate** and goes through three steps:
+
+1. **Payer**: the account holder, the IBAN, company or individual, the identification (Emirates ID, passport, trade
+   licence or other) and its number, the customer number the bank shows with each debit, mobile and email.
+2. **Amounts and dates**: up to a limit (with an optional least amount) or the same amount every time; how often;
+   from (today or later) and until; what it pays for; and the signed form (a PDF, JPEG or PNG of at most 1 MB, saved
+   in Files with the customer) where the bank asks for a scan.
+3. **Review and send**, with the connection's sandbox or live mode.
+
+The bank answers **Waiting for the customer's bank** (pending) or **Refused** with its code. The customer's bank
+approves it later: **Check status** (accountants up) and automation (every 15 minutes while pending) ask the bank,
+and an approved mandate becomes **Active** with the scheme's mandate reference. An answer that never came leaves it
+**Not confirmed**: **Send again** repeats the registration under the same reference, or **Cancel mandate** gives it up.
+**Cancel mandate** (owners and admins) stops collections under it; tell the bank too when the customer did not cancel
+it there. A mandate registered through a sandbox connection never collects live, nor the other way round.
+
+A mandate's IBAN is shown masked; everything the payer gave is sealed with the company key (`dd_mandates`).
+
+## Collecting an invoice
+
+On an issued invoice with something due, whose customer has an active mandate in the invoice's currency, the
+**Direct debits** card offers **Collect by direct debit** (accountants up):
+
+- **In one payment**: what is due, on a day (today or later).
+- **In instalments**: 2 to 24 monthly debits from a first day, in equal parts with the cents left over on the last.
+
+Each debit must stay within the mandate: its dates and limits (a fixed mandate takes its amount only), and together
+they never exceed what the invoice owes (`422 instalments: above_due`). One collection per invoice is in progress at a
+time (`409 collection_open`).
+
+**Approval.** The request is a `dd_collection` in **Approvals → Documents** when the company's rule asks for one; an
+admin or the owner other than the requester approves or rejects it there (`POST …/approve` / `…/reject`). The owner's
+requests, and all requests while the rule is off, are approved at once.
+
+**Sending.** An owner or admin presses **Send to the bank** when an instalment is due (its day has come): the
+confirmation names the amount, the bank, the payer and the mandate, and whether the connection is a **sandbox (no
+real money)** or **live**; the request carries what was confirmed (`live`) and is refused if the connection's mode
+changed meanwhile (`409 bank_mode_changed`). Automation and the assistant never send: there is no tool for it, and
+automation only asks the bank for statuses. API tokens need the `full` scope for every direct-debit call that writes.
+
+**Never twice.** Each instalment has its own random idempotency key, stored (sealed) before it is sent; the bridge
+derives the bank's reference from it, so a repeated request is refused by the bank as a duplicate and answered with
+the first one's status. An instalment whose answer never came stays **Not confirmed** and is never due again by
+itself: once the bank has had nothing under its key for 15 minutes it becomes **Not received** and may be sent again,
+under the same key. Before anything is sent, the invoice must still owe what goes now plus what the bank may still
+collect (`409 invoice_owes_less`).
+
+**The bank's answers** come with **Check status** (accountants up) and automation (every 15 minutes while the bank has
+an instalment):
+
+| Status | Meaning | What Fiscenvo does |
+| --- | --- | --- |
+| At the bank | Taken by the bank, waiting for the payer's bank | Payment reminders of the invoice are paused ("Direct debit in progress") |
+| Paid | The payer's bank paid it | A payment is recorded on the invoice: payment means 49 (direct debit), into the collection account, on the day the bank paid it (the first open day after a filed VAT period), reference `DD <bank's reference>`. The bank line then matches it like any recorded receipt ([BANK.md](BANK.md)) |
+| Returned unpaid | The payer's bank returned it (insufficient funds, closed account…), with the bank's code | The invoice stays open and its payment reminders go on at once |
+| Refused by the bank | The bank refused the instruction; nothing was debited | As returned unpaid |
+
+A paid instalment whose payment cannot be recorded (a closed period, or the invoice paid another way meanwhile) shows
+the reason; record it by hand. When a payment of the same amount was recorded on the invoice after the instalment was
+sent (most likely its bank line, matched by hand before the bank answered), it is not recorded a second time and the
+card asks to check it. When every instalment is final the collection is **Finished** and a new one may start.
+**Cancel collection** (accountants up) cancels what is not sent yet; never while the bank has (or may have) an
+instalment (`409 collection_at_bank`).
+
+## Security
+
+- Owners and admins register mandates and send collections; accountants request collections and check statuses;
+  every member of the sales area sees them. The routes are in the sales area and also need the bank area
+  (`access.rs`).
+- Collections, mandates and settings are sealed with the company key and re-sealed by key rotation; backups carry them
+  (a restored company knows what the bank already has, and the idempotency keys stay the same). A deleted customer
+  with mandates stays in the trash rather than being purged after 30 days, so what banks were told is never lost.
+- The audit trail holds ids and counts only: `direct_debit.mandate_sent`, `direct_debit.mandate_status`,
+  `direct_debit.mandate_cancelled`, `direct_debit.requested`, `direct_debit.sent`, `direct_debit.paid`,
+  `direct_debit.unpaid`, `direct_debit.cancelled`, `direct_debit.settings_saved`, and the approvals' own rows.
+- The bridge's answers are read as statuses, references (letters, digits, dashes) and codes (capitals, digits,
+  underscores) only; free text from a bank is never kept.
+
+## API
+
+See [API.md](API.md#direct-debits).

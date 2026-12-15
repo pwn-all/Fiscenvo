@@ -483,6 +483,9 @@ pub const UNSEEDED: &[&str] = &[
     "stock/landed-costs/",
     // A voluntary disclosure needs a filed return (tests/fta_gaps.rs checks its cross-company access).
     "disclosures/",
+    // Direct debits need a bank bridge (tests/direct_debits.rs checks another company's ids).
+    "direct-debits/collections/",
+    "direct-debits/mandates/",
 ];
 
 /// Every key the routes need (`route_inventory` checks this list against the source).
@@ -525,6 +528,8 @@ pub const KEYS: &[&str] = &[
     "custom-reports/",
     "customers/",
     "delivery-notes/",
+    "direct-debits/collections/",
+    "direct-debits/mandates/",
     "disclosures/",
     "do-not-call/",
     "documents/",
@@ -1685,6 +1690,8 @@ async fn api_token_scopes() {
                     || t == "pos"
                     || t == "inbox"
                     || t == "hooks"))
+            // Direct debits register mandates with banks and collect money (docs/DIRECT-DEBITS.md).
+            || (t.starts_with("direct-debits") && r.method != "GET")
             || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"));
         let path = seeded.ids.fill(&r.path, &cid).unwrap();
         if n % 300 == 0 {

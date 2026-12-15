@@ -1749,6 +1749,11 @@ pub(crate) async fn payer(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResul
     })
 }
 
+/// An account's ledger code: where money paid into it is recorded.
+pub(crate) async fn ledger_code(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<String> {
+    Ok(load_account(st, ctx, id).await?.ledger_code)
+}
+
 /// The company's bank accounts (id, name, currency), for mapping feed accounts (a cash float has no bank).
 pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
     Ok(load_accounts(st, ctx)

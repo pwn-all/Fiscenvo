@@ -32,6 +32,7 @@ pub mod crm_import;
 pub mod crypto;
 pub mod custom_fields;
 pub mod customers;
+pub mod direct_debits;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;

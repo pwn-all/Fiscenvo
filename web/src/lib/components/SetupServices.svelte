@@ -151,6 +151,7 @@
 									<p class="small grow">{t('onb.bank.note')}</p>
 									<a class="btn" href="/c/{cid}/bank"><Icon name="bank" size={18} />{t('onb.bank.open')}</a>
 								</div>
+								<p class="small muted">{t('ddb.onboarding')}</p>
 								<BridgeSettings {cid} ondone={refresh} />
 							{:else if id === 'fx'}
 								<FxSettings {cid} ondone={refresh} />

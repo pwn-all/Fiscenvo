@@ -35,6 +35,7 @@
 	import Picker from '#lib/components/Picker.svelte';
 	import FxRate from '#lib/components/FxRate.svelte';
 	import PluginActions from '#lib/components/PluginActions.svelte';
+	import InvoiceDirectDebit from '#lib/components/InvoiceDirectDebit.svelte';
 	import type { Provider } from '#lib/plugins.ts';
 
 	const cid = $derived(page.params.cid!);
@@ -69,6 +70,15 @@
 			if (app.me?.companies.find((c) => c.id === company)?.has_logo) logo = await logoUrl(company);
 		});
 	});
+
+	/** The invoice again, after a direct debit moved its payments or reminders. */
+	async function reloadInvoice() {
+		try {
+			inv = await get<Invoice>(base);
+		} catch (e) {
+			toastError(e);
+		}
+	}
 
 	/** Run an action that returns the updated invoice; `label` drives the busy state. */
 	async function act(label: string, fn: () => Promise<Invoice | void>, okText?: string) {
@@ -828,6 +838,9 @@
 								{/if}
 							</section>
 						{/if}
+					{/if}
+					{#if inv.kind === 'invoice' && level('bank') !== 'none'}
+						<InvoiceDirectDebit {cid} invoice={inv} onchange={reloadInvoice} />
 					{/if}
 						{#if !selfBilled}
 						<section class="card stack tight">

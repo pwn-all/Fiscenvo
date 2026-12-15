@@ -78,6 +78,7 @@ import * as treasury from './modules/treasury.ts';
 import * as receivables from './modules/receivables.ts';
 import * as cheques from './modules/cheques.ts';
 import * as workflows from './modules/workflows.ts';
+import * as directdebit from './modules/directdebit.ts';
 import * as compliance from './modules/compliance.ts';
 
 export const en = {
@@ -157,6 +158,7 @@ export const en = {
 	...receivables.en,
 	...cheques.en,
 	...workflows.en,
+	...directdebit.en,
 	...compliance.en,
 };
 
@@ -241,5 +243,6 @@ export const ar: Record<Key, string> = {
 	...receivables.ar,
 	...cheques.ar,
 	...workflows.ar,
+	...directdebit.ar,
 	...compliance.ar,
 };

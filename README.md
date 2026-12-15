@@ -321,6 +321,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   WhatsApp, and scheduled reminders and statements as approved templates from the company's own WhatsApp Business
   number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
   ([details](docs/STATEMENTS.md)).
+- **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
+  invoices collected in one payment or in monthly instalments after the approval rule, sent by an owner or admin
+  after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
+  returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running
   on the server, a weekly timesheet, expenses tagged to projects, one-click invoicing of unbilled work
   and project profitability with budget burn ([details](docs/PROJECTS.md)).

@@ -269,6 +269,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
         // Recurring bills (B090); recurring journals are `ledger/recurring-journals`.
         ["recurring-bills", ..] => one(Purchases),
         ["payment-batches", ..] => Some(Scope::In(Purchases, &[Bank])),
+        // Direct debits collect invoices through a bank connection (docs/DIRECT-DEBITS.md).
+        ["direct-debits", ..] => Some(Scope::In(Sales, &[Bank])),
         // Landed costs list purchases and move their cost into stock (docs/ITEMS.md "Landed costs").
         ["stock", "landed-costs", ..] => Some(Scope::In(Inventory, &[Purchases])),
         ["stock", ..] => one(Inventory),

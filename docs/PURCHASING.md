@@ -119,6 +119,10 @@ refused (`409 changed`) until it is submitted again. Rejecting needs a reason.
   posts it (refused when its date is in a closed period, `409 period_locked`); a rejected one never posts and cannot be
   reversed (`409 not_posted`).
 - **Bills held by matching:** see [Several bills and matching](#several-bills-and-matching).
+- **Direct-debit collections** (rule `direct_debits`, kind `dd_collection`): a collection an accountant (or an admin
+  above the amount) asks for waits before an owner or admin can send it to the bank; it is decided on
+  `POST /direct-debits/collections/:id/{approve,reject}` and its queue entry links its invoice
+  ([DIRECT-DEBITS.md](DIRECT-DEBITS.md)).
 
 Approvers get an email when something is submitted, the maker when it is decided. Automation rules hear `submitted`
 (invoices, orders) and `approved` (orders) ([CUSTOMIZATION.md](CUSTOMIZATION.md)). The requests are rows of

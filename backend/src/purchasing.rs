@@ -1497,6 +1497,8 @@ pub struct ApprovalSettings {
     pub credit_notes: Rule,
     pub purchase_orders: Rule,
     pub journals: Rule,
+    /// Direct-debit collections, before they can be sent to the bank (`direct_debits.rs`).
+    pub direct_debits: Rule,
     pub matching: Matching,
 }
 
@@ -1508,6 +1510,7 @@ impl ApprovalSettings {
             "credit_note" => &self.credit_notes,
             "purchase_order" => &self.purchase_orders,
             "journal" => &self.journals,
+            "dd_collection" => &self.direct_debits,
             _ => return None,
         })
     }
@@ -1803,6 +1806,7 @@ pub async fn save_settings(st: &AppState, ctx: &CompanyCtx, s: ApprovalSettings)
         ("credit_notes.", &s.credit_notes),
         ("purchase_orders.", &s.purchase_orders),
         ("journals.", &s.journals),
+        ("direct_debits.", &s.direct_debits),
     ] {
         if let Some(t) = r.threshold_aed {
             e.decimal(&format!("{k}threshold_aed"), t, Decimal::ZERO, Decimal::from(MAX), 2);
