@@ -67,7 +67,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
-	'bpay.title': 'بنكك',
+	'bpay.title': 'مصرفك',
 	'bpay.send': 'إرسال عبر البنك الذي تتعامل معه',
 	'bpay.send_again': 'إعادة الإرسال',
 	'bpay.check': 'التحقق من الحالة',
@@ -75,7 +75,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bpay.intro_biller': 'يتم دفع هذه الفاتورة إلى الجهة المُصدرة من هنا عبر اتصالك المصرفي بـ {bank}؛ وترد إجابة البنك على الدفعة والفاتورة.',
 	'bpay.off_hint': 'يمكن للمالك السماح بالدفع من خلال الربط المصرفي في «قواعد الدفع».',
 	'bpay.sandbox': 'بيئة الاختبار',
-	'bpay.live': 'حقيقي',
+	'bpay.live': 'مباشر',
 	'bpay.sandbox_note': 'بيئة الاختبار الخاصة بالبنك: لا تتم أي تحويلات مالية حقيقية.',
 	'bpay.live_note': 'يتم سحب الأموال الحقيقية من {account} عند التأكيد.',
 	'bpay.bank': 'البنك',
@@ -92,7 +92,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bpay.st.pending': 'في البنك',
 	'bpay.st.completed': 'مدفوعة من قبل البنك',
 	'bpay.st.rejected': 'مرفوض',
-	'bpay.st.not_sent': 'لم يتم الاستلام',
+	'bpay.st.not_sent': 'لم يتم استلامها',
 	'bpay.unknown_hint': 'لم يقم البنك بتأكيد جميع المدفوعات. تحقق من الحالة، أو أرسلها مرة أخرى: لا يقوم البنك أبدًا بدفع نفس المبلغ مرتين.',
 	'bpay.released': 'العودة إلى الفواتير المستحقة الدفع: {bills}',
 	'bpay.reason': 'رمز البنك {code}',
@@ -101,7 +101,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bpay.via_bank': 'البنك',
 	'bpay.method_biller': 'فواتير المرافق عبر البنك الذي تتعامل معه',
 	'bpay.method_biller_hint': 'الكهرباء والمياه والاتصالات ورسوم الطرق: يتم التحقق من المبلغ المستحق مع الجهة المُصدرة للفاتورة ودفعه من خلال ربطك المصرفي.',
-	'bpay.biller': 'جهات الفوترة',
+	'bpay.biller': 'جهات إصدار الفواتير',
 	'bpay.consumer': 'رقم الحساب لدى الجهة المُصدرة للفاتورة',
 	'bpay.bill_type': 'نوع الفاتورة',
 	'bpay.auth_code': 'رقم التعريف الشخصي (PIN)',
