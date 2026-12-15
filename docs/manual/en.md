@@ -1134,8 +1134,9 @@ checks** downloads every check with its evidence and the policy, sealed, for an 
 
 #### Supplier checks and advance bills
 
-Owners and admins can open the supplier from the bell during the last 30 days of a check. Automation also
-emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
+Owners and admins can open the supplier from the bell during the last 30 days of the check its purchases need
+(above AED 375,000 the one with the bank's confirmation, even when a newer standard check runs longer). Automation
+also emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
 open the billed purchase order and select **Receive** as each delivery arrives.
 
 When reviewing sales, filter invoice reports by **Written off**. Approving an invoice whose customer is past its
@@ -1300,12 +1301,12 @@ Supplier e-invoices in UBL or PINT AE format arrive in **Purchases → Incoming 
 provider (4.4; **Check the provider** fetches now), uploaded, or delivered to your inbox address. Fiscenvo
 checks the arithmetic, that you are the buyer, and looks for duplicates. You review each one and convert it to
 an expense: each line becomes a purchase line with its own VAT treatment (standard, zero-rated, exempt, out of
-scope or reverse charge), so a mixed invoice reports each part in its own VAT box; on a reverse-charge line the
-app adds the VAT you account for. The expense keeps the supplier's date and the day you received it, which
-decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
-**Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
-purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
-Fiscenvo offers to book it in its place.
+scope, reverse charge, or goods for the margin scheme when the supplier sold under it), so a mixed invoice reports
+each part in its own VAT box; on a reverse-charge line the app adds the VAT you account for. The expense keeps the
+supplier's date and the day you received it, which decides the VAT period. An e-invoice whose totals do not add up,
+or that names another buyer, is marked **Needs review**: convert it only with a reason, which is kept with the
+expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. When it is the
+expected bill of a recurring bill, Fiscenvo offers to book it in its place.
 
 ### 5.7 Imported goods and customs
 

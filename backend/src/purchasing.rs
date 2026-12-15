@@ -1436,8 +1436,7 @@ pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Dec
         match found {
             Some(n) => {
                 taken.insert(n);
-                let unit_price =
-                    price.unwrap_or_else(|| if quantity.is_zero() { *net } else { (*net / *quantity).round_dp(4) });
+                let unit_price = price.unwrap_or_else(|| net.checked_div(*quantity).map_or(*net, |p| p.round_dp(4)));
                 billed.push(BilledLine { line: n, quantity: *quantity, unit_price, net: *net });
             }
             None => unordered.push(*net),
@@ -2219,6 +2218,9 @@ mod tests {
         // Same number of lines, other names: by position.
         let (billed, rest) = map_lines(&po.doc, &[l(None, "Paper", "10", "50"), l(None, "Ink", "2", "200")]);
         assert_eq!((billed.len(), billed[1].line, rest.len()), (2, 1, 0));
+        // A received line whose quantity is so small its price overflows: its amount is the price, never a panic.
+        let tiny = l(Some("1"), "A4 paper", "0.0000000000000000000000000001", "10000000000000");
+        assert_eq!(map_lines(&po.doc, &[tiny]).0[0].unit_price, d("10000000000000"));
     }
 
     #[test]

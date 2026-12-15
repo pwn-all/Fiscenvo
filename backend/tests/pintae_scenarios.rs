@@ -1325,7 +1325,8 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     let Some((_app, mut ceo, falcon)) = company("sbsales").await else { return };
     let profile = json!({ "legal_name": "Copper Recyclers LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "CN-1",
         "legal_id_authority": "DED", "vat_registered": true, "trn": "100765432100003", "tin": "1007654321",
-        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" },
+        "bank": { "iban": "AE950210000000693123456" } });
     let cid = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
         .as_str()
         .unwrap()
@@ -1461,11 +1462,29 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     // (It looks like the copy uploaded above: booked all the same.)
     let body = json!({ "confirm": "Agreed with the buyer by email", "allow_duplicate": true });
     let done = ceo.ok("POST", &convert, Some(body)).await;
+    assert_eq!(done["inbound"]["confirmed"], "Agreed with the buyer by email", "the person's reason is kept");
     let credit = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
     assert_eq!(
         (credit["credit_note"]["original_invoice_id"].as_str(), credit["credit_note"]["original_issue_date"].as_str()),
         (Some(sale.as_str()), Some("2027-01-15"))
     );
+    // One in another currency stating no rate (no calculation rate, no VAT in AED) is booked at the rate given.
+    let usd = xml
+        .replace("SB-00001", "SB-00002")
+        .replace("currencyID=\"AED\"", "currencyID=\"USD\"")
+        .replace(">AED</cbc:DocumentCurrencyCode>", ">USD</cbc:DocumentCurrencyCode>");
+    let got = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({ "xml": usd }))).await;
+    assert!(got["checks"].as_array().unwrap().contains(&json!("exchange_rate_missing")), "{got}");
+    let convert = format!("{copper}/inbound/{}/convert", got["id"].as_str().unwrap());
+    let (status, err) = ceo.call("POST", &convert, Some(json!({ "allow_duplicate": true }))).await;
+    assert_eq!(
+        (status, err["fields"]["exchange_rate"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+        "{err}"
+    );
+    let done = ceo.ok("POST", &convert, Some(json!({ "allow_duplicate": true, "exchange_rate": "3.6725" }))).await;
+    let s = ceo.ok("GET", &format!("{copper}/invoices/{}", done["invoice"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(s["exchange_rate"], "3.6725", "{s}");
 }
 
 /// Continuous supplies and summary invoices (B106): a summary invoice covers one calendar month (Executive Regulation

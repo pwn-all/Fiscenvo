@@ -37,9 +37,12 @@ Transmission](E-INVOICING.md#transmission)).
 
 - **Fields read:**
   - invoice number, issue date, due date, type code and currency;
-  - supplier and buyer: name, TRN (the `VAT` `PartyTaxScheme`), country and endpoint;
+  - supplier and buyer: name, TRN (the `VAT` `PartyTaxScheme`), TIN, country and endpoint; an identifier under the
+    `TIN` scheme (IBT-032 of a party not registered for VAT) is its TIN, never a TRN;
   - lines: name, quantity, unit, price, net amount, VAT category and rate;
   - the VAT breakdown and the monetary totals.
+- **Unreadable figures.** An amount beyond 10^13, a VAT rate outside 0–100% and an exchange rate outside
+  0.000001–100,000 (zero or negative too) count as not given: no document can overflow the arithmetic.
 - **Foreign-currency invoices** also carry VAT in AED, as PINT AE requires. The exchange rate comes
   from `TaxExchangeRate`, or else from the AED VAT divided by the document-currency VAT.
 - **Checks** (a difference of more than 0.01 fails):
@@ -52,7 +55,8 @@ Transmission](E-INVOICING.md#transmission)).
   - the supplier TRN is a valid UAE TRN, and is present when VAT is charged;
   - foreign currency has an AED exchange rate;
   - the buyer is this company (`buyer_not_us`): its TRN and TIN (IBT-046, else its `0235` electronic address
-    but a predefined one) are compared with the company's, each only when both sides have one;
+    but a predefined one) are compared with the company's, each only when both sides have one; a member of a VAT
+    group is addressed by the group's TRN too, on documents dated while it is a member (Decree-Law Art. 14);
   - a PINT AE document (CustomizationID `…@ae-1`) has a UAE type code: 380, 389 or 480 for an invoice, 381,
     261 or 81 for a credit note (`type_unknown`); any other UBL is read for review (`not_pint_ae`);
   - a tax invoice (389) or credit note (261) naming the company as its **seller** is one a customer raised for
@@ -63,7 +67,8 @@ Transmission](E-INVOICING.md#transmission)).
   stop the conversion: it needs a
   person's reason (`confirm`), kept in the expense's notes, and the audit entry names the checks overridden
   (`409 blocking_checks` without one). The supplier TRN, exchange rate and `not_pint_ae` checks are for review
-  only. A reverse-charge (`AE`) subtotal states the recipient's rate with no supplier VAT, so it is not a rate
+  only. A reverse-charge (`AE`) subtotal states the recipient's rate with no supplier VAT, and a profit margin scheme
+  (`N`) one the rate on the supplier's margin with no VAT shown (Executive Regulation Art. 29(7)): neither is a rate
   mismatch.
 - **Envelopes.** A Peppol delivery in its Standard Business Document (as Flick serves received documents) is
   opened to the invoice or credit note inside.
@@ -74,9 +79,11 @@ Transmission](E-INVOICING.md#transmission)).
 
 - **Line by line.** Each line of the document, and each document-level allowance (a negative line) or charge,
   becomes a purchase line ([PURCHASING.md](PURCHASING.md)) in the treatment of its VAT category: `S` standard,
-  `Z` zero, `E` exempt, `O` out of scope, `AE` reverse charge; so a document mixing them reports each part in its
-  own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and rate
-  (its `TaxSubtotal`) is shared out over that category's lines by net, the last line taking the rounding. A
+  `Z` zero, `E` exempt, `O` out of scope, `AE` reverse charge, `N` goods bought for the profit margin scheme
+  (`margin_goods`: no input tax, Executive Regulation Art. 29(1)(a)(2)); so a document mixing them reports each part
+  in its own box of the VAT return and its own row of the FTA Audit File. The supplier's VAT of each category and
+  rate (its `TaxSubtotal`) is shared out over that category's lines by net, rounded on the running total: the shares
+  add up to it and none has the opposite sign of its line (a purchase refuses that). A
   document of one line is stored as before, as a one-line purchase. Past 200 lines, lines of the same category
   and rate are summed (the purchase limit). The detail shows the lines the conversion makes (`preview`).
 - **Reverse charge.** On an `AE` line the supplier shows no VAT: the line carries the VAT the company accounts
@@ -98,7 +105,9 @@ Transmission](E-INVOICING.md#transmission)).
 - **Duplicates.**
   - A document is a duplicate when an expense, or an earlier non-dismissed incoming document, has
     the same invoice number from the same supplier. The supplier is matched by TRN when both have
-    one, otherwise by name.
+    one, otherwise by name. A sale a customer raised for the company is numbered in that customer's series: it is
+    compared with that customer's documents (its buyer), never with purchases. Of copies stored by one fetch (the
+    same time), the first stored is the original.
   - Converting a duplicate needs `allow_duplicate: true`.
 - **Credit notes.** A supplier credit note converts into an expense marked `credit_note`: the
   amounts stay as printed and every total counts negative, so costs, input VAT and Corporate Tax
@@ -115,7 +124,11 @@ A document raised for the company by its customer (`raised_by_buyer`, above) is 
 a purchase: *Book as a sale* (the same `convert` call) makes an issued invoice or credit note of that customer with
 the buyer's lines, discounts and charges, dates, rate and number (with the customer's TRN), checked to the cent
 against the buyer's totals, and marks the received document converted (`invoice_id`) in one commit. Details,
-refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). The assistant's
+refusals and what it books: [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers). A document in another
+currency that states no rate (no `TaxExchangeRate` and no VAT in AED to derive it from) takes the `exchange_rate`
+given (*Book as a sale* then asks for it); the
+reason given for a blocking check is kept on the received document (`confirmed` in its summary), not in the sale's
+notes, which are printed. The assistant's
 `import_inbound_invoice` tool refuses such a document (`409 self_billed_by_buyer`): it is booked from Incoming
 e-invoices.
 

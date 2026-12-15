@@ -132,10 +132,12 @@ after a purchase, before its input tax is deducted, covers it too ("before deduc
 shows *Checked* (amber in its last 30 days), *Bank confirmation needed* (a standard check of a supplier above AED
 375,000), *Check expired* or *Check needed* (when its supplies call for checks of every purchase). Attach the evidence to the check (its card, Files; link kind `supplier_check`). A correction keeps
 the earlier answers in the check's history; checks are never deleted and outlive a deleted profile (with the name and
-TRN as checked).
+TRN as checked), still covering the purchases linked to it.
 
-Owners and admins with Purchases access see a bell notice when a supplier's last complete check (the one its page
-shows; a newer check replaces an older one) is in its last 30 days, through its last valid day (Art. 5(1)). The first
+Owners and admins with Purchases access see a bell notice when the check a supplier's cover ends with (the one its
+page shows: of the checks giving what its purchases need, the last to end; a newer check replaces an older one, but a
+newer standard check does not hide the end of the enhanced one a supplier above AED 375,000 needs) is in its last 30
+days, through its last valid day (Art. 5(1)). The first
 automation run in that window emails them once per check (English and Arabic) when the instance sends email; a
 corrected check is reminded of again. The notice opens the supplier. Deleted suppliers are left out.
 
@@ -143,12 +145,14 @@ corrected check is reminded of again. The notice opens the supplier. Deleted sup
 above; never posted, so a purchase of a filed period takes them too, kept in its history): the commercial reasons,
 the price against the market, the supplier's licensed activity, the goods' origin and the supplier's right to sell
 them, payments through a third party or to an account outside the supplier's country and payments in cash (each with
-its explanation; the app knows a cash payment and a profile IBAN of another country and asks for it), and an
-intermediary's role.
+its explanation; the app knows a profile IBAN of another country, and a payment in cash as the cash limit reads it:
+paid in cash, by an employee in cash, out of the cash account, or a bill to be paid in cash; and asks for it), and an
+intermediary's role. Saved again while it stays complete (a note added, an answer reworded), a supply check keeps when
+and by whom it was completed: the day the deferral of its input tax reads.
 
 **The policy** (Art. 5(4)): Settings → Tax → **Supplier verification policy** (owners and admins): the members who
 implement, review and supervise the checks, their powers and responsibilities, and the day it was adopted. Kept with
-its history.
+its history; complete only while each person named is still a member of the company.
 
 **The register** (Purchases → Suppliers → **Register of checks**): every check with its answers and evidence files,
 the policy printed first, as a sealed PDF, CSV or XLSX for an FTA audit (Tax → Check a return file tells whether a

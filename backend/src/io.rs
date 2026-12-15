@@ -682,14 +682,15 @@ fn expense_row(row: Value, filed: &[(Date, Date)]) -> AppResult<(ExpenseData, Da
             ..p.clone()
         })
         .collect();
-    if kept.iter().map(|p| p.amount).sum::<rust_decimal::Decimal>() > d.gross() {
-        return Err(AppError::field("payments", "invalid"));
-    }
     // A supplier's bad-debt notice is recorded on the bill afterwards (`POST …/bad-debt-notice` checks it), never read.
     (d.payments, d.bad_debt_notice) = (Some(kept), None);
     d.plan_as_bill(crate::invoices::today());
     d.normalize();
     let date = d.validate()?;
+    let paid_total = d.paid().iter().try_fold(rust_decimal::Decimal::ZERO, |a, p| a.checked_add(p.amount));
+    if paid_total.is_none_or(|sum| sum > d.gross()) {
+        return Err(AppError::field("payments", "invalid"));
+    }
     if expenses::posting_dates(&d, None).iter().any(|date| filed.iter().any(|(s, e)| s <= date && date <= e)) {
         return Err(AppError::field("date", "period_locked"));
     }
@@ -1332,15 +1333,17 @@ pub(crate) fn table_csv(header: &[String], rows: &[Vec<String>]) -> String {
     csv(header, rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()))
 }
 
-/// The worksheet of a table: a column is numeric when every filled cell is a decimal.
+/// The worksheet of a table: a column is numeric when every filled cell is a decimal, except identifiers a spreadsheet
+/// would mangle (whole numbers of more than 11 digits such as TRNs, or multi-digit codes with a leading zero).
 pub(crate) fn table_sheet(title: &str, notes: Vec<String>, header: Vec<String>, rows: Vec<Vec<String>>) -> Sheet {
+    let is_num = |v: &str| {
+        if v.bytes().all(|b| b.is_ascii_digit()) && (v.len() > 11 || (v.len() > 1 && v.starts_with('0'))) {
+            return false;
+        }
+        v.parse::<rust_decimal::Decimal>().is_ok()
+    };
     let numeric = (0..header.len())
-        .map(|c| {
-            rows.iter()
-                .filter_map(|r| r.get(c))
-                .filter(|v| !v.is_empty())
-                .all(|v| v.parse::<rust_decimal::Decimal>().is_ok())
-        })
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).filter(|v| !v.is_empty()).all(|v| is_num(v)))
         .collect();
     Sheet { title: title.into(), note: notes.join(" · "), header, numeric, rows, strong: vec![] }
 }
@@ -1490,5 +1493,17 @@ mod tests {
         let out = csv(&["a"], vec![vec![json!("x,\"y\"")]].into_iter());
         assert!(out.starts_with('\u{feff}'));
         assert!(out.contains("\"x,\"\"y\"\"\""));
+    }
+
+    /// A column of identifiers stays text in a workbook: a TRN as a number shows as 1.00123E+14, a code loses its
+    /// leading zero. Amounts and counts stay numbers.
+    #[test]
+    fn identifiers_stay_text_in_a_workbook() {
+        let header = ["TRN", "Amount", "Code", "Line"].map(String::from).to_vec();
+        let rows = vec![
+            vec!["100123456700003".into(), "1000.00".into(), "0501".into(), "12".into()],
+            vec!["".into(), "-0.50".into(), "".into(), "0".into()],
+        ];
+        assert_eq!(table_sheet("Checks", vec![], header, rows).numeric, [false, true, false, true]);
     }
 }

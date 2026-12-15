@@ -111,7 +111,9 @@ requires_group`, `aggregates.N: invalid`, `sort.field: invalid`, `chart: require
 
 Exports reuse the app's CSV writer (UTF-8 with BOM, every cell quoted, formulas neutralised), an XLSX
 writer whose text cells are inline strings (never formulas) and the server PDF renderer (IBM Plex Sans
-Arabic, A4, header row repeated on every page). Column titles in files are English.
+Arabic, A4, header row repeated on every page). Column titles in files are English. In a table's XLSX a column is
+numeric when every value is a number, except identifiers a spreadsheet would show otherwise: whole numbers of more
+than 11 digits (a TRN would read 1.00123E+14) and digits with a leading zero stay text.
 
 ## Management packs
 
