@@ -263,6 +263,8 @@ export const en = {
 	'err.tax_group_filed': 'The Tax Group has returns marked filed: take the marks back first (a return with a voluntary disclosure stays filed).',
 	'ctp.regulated': 'Under the regulatory oversight of a competent authority in the UAE (e.g. licensed by the Central Bank or the SCA): payments to connected persons are not limited to market value (Art. 36(6))',
 	'chk.ct_connected_excess_exempt': 'The add-back for payments to connected persons above market value is not applied: Art. 36(1) does not apply to a listed or regulated company (Art. 36(6))',
+	'tg.remove_filed': 'A Tax Group with returns marked filed is kept: take the marks back first (a return with a voluntary disclosure stays filed).',
+	'tg.filed_cover': 'Returns marked filed: {periods}. The group\'s dates keep covering them.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -528,4 +530,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.tax_group_filed': 'تحتفظ «مجموعة الضرائب» بالإقرارات التي تم وضع علامة «مقدمة» عليها: قم بإزالة العلامات أولاً (يظل الإقرار الذي يتضمن إفصاحًا طوعيًا في حالة «مقدم»).',
 	'ctp.regulated': 'تحت الإشراف التنظيمي لسلطة مختصة في الإمارات العربية المتحدة (مثل ترخيص من البنك المركزي أو هيئة الرقابة المالية): لا تقتصر المدفوعات إلى الأشخاص المرتبطين على القيمة السوقية (المادة 36(6))',
 	'chk.ct_connected_excess_exempt': 'لا يُطبق إعادة إضافة المدفوعات إلى الأشخاص المرتبطين التي تتجاوز قيمتها السوقية: لا تنطبق المادة 36(1) على الشركات المدرجة في البورصة أو الخاضعة للرقابة (المادة 36(6))',
+	'tg.remove_filed': 'A Tax Group with returns marked filed is kept: take the marks back first (a return with a voluntary disclosure stays filed).',
+	'tg.filed_cover': 'Returns marked filed: {periods}. The group\'s dates keep covering them.',
 };

@@ -22,7 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData};
 use crate::invoices::{self, InvoiceInput, PaymentIn};
 use crate::registry::{self, Access, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Input};
+use crate::validate::{self as v, Input, InputOr};
 use crate::{AppState, filings, payments, rfc3339};
 
 pub const RETENTION_DAYS: i64 = 90;
@@ -1034,7 +1034,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let (kind, start) = (s(&input, "kind").unwrap_or_default(), s(&input, "period_start").unwrap_or_default());
                 let path = Path((ctx.id, kind.clone(), start.clone()));
                 let v = if name == "approve_tax_return" {
-                    Box::pin(filings::approve(State(st.clone()), ctx.clone(), path)).await?.0
+                    Box::pin(filings::approve(State(st.clone()), ctx.clone(), path, InputOr(Default::default()))).await?.0
                 } else {
                     Box::pin(filings::request_review(State(st.clone()), ctx.clone(), path)).await?.0
                 };

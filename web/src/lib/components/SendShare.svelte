@@ -7,7 +7,7 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime } from '#lib/format.ts';
-	import { splitEmails, type SalesCard } from '#lib/sales.ts';
+	import { splitEmails, type SalesCard, type Share } from '#lib/sales.ts';
 	import { blankTab, openWhatsapp, whatsappText, type DunningPause } from '#lib/receivables.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -76,8 +76,10 @@
 	async function copyProforma() {
 		busy = 'proforma';
 		try {
-			const s = await post<{ url: string }>(`${base}/share?proforma=1`);
-			await load(); // the link shows (to select, open or revoke) even when the browser refuses the copy
+			const s = await post<Share>(`${base}/share?proforma=1`);
+			// The new link shows (to select, open or revoke) even when the browser refuses the copy and the refresh fails.
+			if (card) card.proforma_share = s;
+			await load();
 			await navigator.clipboard.writeText(s.url).then(
 				() => toast(t('share.copied')),
 				() => toast(t('pf.copy_manual'), 'err')

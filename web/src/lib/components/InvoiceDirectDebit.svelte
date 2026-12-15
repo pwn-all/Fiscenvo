@@ -43,8 +43,10 @@
 	});
 
 	const ready = $derived(!!o?.settings.enabled && !!o.route);
+	// The collection account collects in its own currency only (`409 other_currency`).
+	const sameCurrency = $derived(o?.route?.currency === invoice.currency);
 	// Only those the collection account's bank can collect under now (its provider and sandbox or live).
-	const active = $derived(mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency && m.collectable));
+	const active = $derived(sameCurrency ? mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency && m.collectable) : []);
 	const open = $derived(list.some((c) => c.status === 'pending_approval' || c.status === 'approved'));
 	const owed = $derived(Number(invoice.totals.due) > 0);
 
@@ -170,6 +172,7 @@
 				</ul>
 				{#if c.instalments.some((i) => i.status === 'unknown' || i.status === 'not_sent')}<p class="alert warn small">{t('ddb.unknown_hint')}</p>{/if}
 				{#if c.instalments.some((i) => i.status === 'bounced' || i.status === 'rejected')}<p class="small muted">{t('ddb.bounced_hint')}</p>{/if}
+				{#if c.can_send && !o.settings.enabled}<p class="small muted">{t('ddb.off_send')}</p>{/if}
 				{#if atBank(c)}<p class="small muted">{t('ddb.paused_note')}</p>{/if}
 				{#if c.sent_by_name || c.checked_at}
 					<p class="small muted">
@@ -177,7 +180,7 @@
 					</p>
 				{/if}
 				<div class="row wrap">
-					{#if c.can_send && routeOf(c)}
+					{#if c.can_send && routeOf(c) && o.settings.enabled}
 						<button class="btn sm primary" onclick={() => ((confirming = c), (confirmOpen = true))} disabled={!!busy}>{t('ddb.send_bank')}</button>
 					{/if}
 					{#if canWrite() && atBank(c)}<button class="btn sm" onclick={() => act(c, 'status')} disabled={!!busy}>{t('ddb.check')}</button>{/if}
@@ -186,7 +189,9 @@
 			</div>
 		{/each}
 		{#if ready && owed && !open && canWrite()}
-			{#if active.length}
+			{#if !sameCurrency}
+				<p class="small muted">{t('ddb.account_currency', { account: o.route?.name ?? '', currency: o.route?.currency ?? '' })}</p>
+			{:else if active.length}
 				<p class="small muted">{t('ddb.collect_intro', { customer: invoice.customer?.name ?? active[0].payer.name })}</p>
 				<div class="row"><button class="btn" onclick={startAsk}>{t('ddb.collect')}</button></div>
 			{:else if mandates.some((m) => m.status === 'active' && m.currency === invoice.currency)}

@@ -237,6 +237,13 @@ export const en = {
 	'vd.rd_overused': 'Later returns used R&D tax credit that this disclosure takes away: {periods}. Each of them needs its own voluntary disclosure (Cabinet Decision 215/2025 Art. 6).',
 	'vd.approve_q': 'Approve this disclosure?',
 	'vd.approve_body': 'The figures and the reason as shown are saved and approved. Then submit the disclosure on EmaraTax and record the submission here.',
+	'vd.transfers_reduced': 'The corrected return no longer leaves the Tax Losses this company transferred to these companies (filed → corrected). Each of them needs its own voluntary disclosure (Corporate Tax Law Art. 38).',
+	'vd.provisional': 'Estimate',
+	'vd.provisional_hint': 'The 4% a month runs to the day the FTA’s tax assessment is received: until that day is recorded, it is counted to the submission.',
+	'vd.assessment_on': 'Tax assessment received on',
+	'vd.assessment_hint': 'For a disclosure made before 14 April 2026 after an audit notice: the monthly penalty runs to this day.',
+	'vd.assessment_record': 'Record the assessment',
+	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -474,4 +481,11 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.rd_overused': 'استخدمت الإقرارات اللاحقة الائتمان الضريبي للبحث والتطوير الذي يلغيه هذا الإفصاح: {periods}. ويحتاج كل منها إلى إفصاح طوعي خاص به (قرار مجلس الوزراء رقم 215/2025، المادة 6).',
 	'vd.approve_q': 'هل توافق على هذا الإفصاح؟',
 	'vd.approve_body': 'يتم حفظ الأرقام والأسباب كما هي موضحة والموافقة عليها. ثم قم بإرسال الإقرار على EmaraTax وتسجيل الإرسال هنا.',
+	'vd.transfers_reduced': 'The corrected return no longer leaves the Tax Losses this company transferred to these companies (filed → corrected). Each of them needs its own voluntary disclosure (Corporate Tax Law Art. 38).',
+	'vd.provisional': 'Estimate',
+	'vd.provisional_hint': 'The 4% a month runs to the day the FTA’s tax assessment is received: until that day is recorded, it is counted to the submission.',
+	'vd.assessment_on': 'Tax assessment received on',
+	'vd.assessment_hint': 'For a disclosure made before 14 April 2026 after an audit notice: the monthly penalty runs to this day.',
+	'vd.assessment_record': 'Record the assessment',
+	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
 };

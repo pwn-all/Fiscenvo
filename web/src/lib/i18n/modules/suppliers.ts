@@ -246,7 +246,9 @@ export const en = {
 	'sup.expected_hint': 'Above AED 100,000 every purchase needs checks before its input tax is deducted; above AED 375,000 the supplier check also needs a bank confirmation.',
 	'sup.office_dealt': 'Supplier’s office',
 	'sup.office_registered': 'Registered address',
-	'sup.office_dealt_hint': 'The address this purchase was dealt with; the purchase keeps a copy.'
+	'sup.office_dealt_hint': 'The address this purchase was dealt with; the purchase keeps a copy.',
+	'spay.bills_total': 'Bills',
+	'spay.credits_off': 'Credit notes set off',
 } as const;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -494,5 +496,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'sup.expected_hint': 'عند تجاوز مبلغ 100,000 درهم إماراتي، يجب التحقق من كل عملية شراء قبل خصم ضريبة المدخلات الخاصة بها؛ وعند تجاوز مبلغ 375,000 درهم إماراتي، يتعين أيضًا الحصول على تأكيد مصرفي للتحقق من المورد.',
 	'sup.office_dealt': 'مكتب المورد',
 	'sup.office_registered': 'العنوان المسجل',
-	'sup.office_dealt_hint': 'العنوان الذي تمت معالجة عملية الشراء من خلاله؛ ويحتفظ الشراء بنسخة منه.'
+	'sup.office_dealt_hint': 'العنوان الذي تمت معالجة عملية الشراء من خلاله؛ ويحتفظ الشراء بنسخة منه.',
+	'spay.bills_total': 'Bills',
+	'spay.credits_off': 'Credit notes set off',
 };

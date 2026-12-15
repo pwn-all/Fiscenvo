@@ -8,6 +8,7 @@
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
+	import { quarterStart } from '#lib/dates.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 
@@ -35,9 +36,10 @@
 	};
 
 	const cid = $derived(page.params.cid!);
-	const now = new Date();
-	let from = $state(new Date(Date.UTC(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1)).toISOString().slice(0, 10));
-	let to = $state(today());
+	// The current quarter, both ends from the UAE day.
+	const day = today();
+	let from = $state(quarterStart(day));
+	let to = $state(day);
 	let onlyCash = $state(true);
 	let report = $state<Report | null>(null);
 	let error = $state('');

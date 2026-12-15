@@ -24,7 +24,7 @@ use crate::company::{CompanyCtx, CompanyProfile, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Errors, Input, InputOr};
 use crate::{AppState, asp, corporate_tax, excise, ledger, mail, qfzp, recovery, rfc3339, transfer_pricing};
 
 // ---------------------------------------------------------------------------
@@ -3153,7 +3153,7 @@ fn fold_box10(adjustments: &mut BTreeMap<String, Decimal>) {
 
 /// Writes `f` only over the version `load` read: a request that raced another change (marking the
 /// return filed during a reopen or an AI review) gets `409 filing_changed` instead of undoing it.
-async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
+async fn save(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx) -> AppResult<()> {
     let mut tx = begin_for(st, ctx, f).await?;
     save_in(&mut tx, ctx, f).await?;
     tx.commit().await?;
@@ -3161,7 +3161,7 @@ async fn save(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
 }
 
 /// `save` with its audit entry in the same transaction (approving, submitting, filing: `crate::audit_tx`).
-async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &Ctx, action: &str, details: Value) -> AppResult<()> {
+async fn save_audited(st: &AppState, ctx: &CompanyCtx, f: &mut Ctx, action: &str, details: Value) -> AppResult<()> {
     let mut tx = begin_for(st, ctx, f).await?;
     save_in(&mut tx, ctx, f).await?;
     // An integrator answering that the FTA has the return files it as `mark_filed` does: in the FTA account, and its
@@ -3254,7 +3254,8 @@ async fn begin_for(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<sqlx::
     Ok(tx)
 }
 
-async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx) -> AppResult<()> {
+/// Writes `f` only over the version it was read at, and takes the new version as `f`'s (`render`'s `updated_at`).
+async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &mut Ctx) -> AppResult<()> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.data).expect("filing serialises"));
     let enc = crate::crypto::encrypt(&ctx.dek, filing_aad(ctx.id, &f.kind, f.period.start).as_bytes(), &json);
     if f.status == "filed" {
@@ -3264,12 +3265,12 @@ async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx) -> AppR
     }
     let sql = if f.read_at.is_some() {
         "UPDATE filings SET period_end = $4, due_date = $5, status = $6, data = $7, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
-         WHERE company_id = $1 AND kind = $2 AND period_start = $3 AND updated_at = $8"
+         WHERE company_id = $1 AND kind = $2 AND period_start = $3 AND updated_at = $8 RETURNING updated_at"
     } else {
         "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (company_id, kind, period_start) DO NOTHING"
+         ON CONFLICT (company_id, kind, period_start) DO NOTHING RETURNING updated_at"
     };
-    let mut q = sqlx::query(sql)
+    let mut q = sqlx::query_scalar(sql)
         .bind(ctx.id)
         .bind(&f.kind)
         .bind(f.period.start)
@@ -3280,9 +3281,10 @@ async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx) -> AppR
     if let Some(read_at) = f.read_at {
         q = q.bind(read_at);
     }
-    if q.execute(tx).await?.rows_affected() == 0 {
+    let Some(at) = q.fetch_optional(tx).await? else {
         return Err(AppError::conflict("filing_changed", "This return was changed meanwhile; reload it"));
-    }
+    };
+    f.read_at = Some(at);
     Ok(())
 }
 
@@ -3758,6 +3760,8 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
     let mut out = json!({
         "kind": f.kind, "period_start": f.period.start.to_string(), "period_end": f.period.end.to_string(),
         "due_date": f.period.due.to_string(), "status": f.status,
+        // The version shown: a save or an approval sending it back is refused once the return changed (`unchanged`).
+        "updated_at": f.read_at.map(rfc3339),
         "offer_close_books": open_books.then(|| f.period.end.to_string()),
         "checklist": checklist, "checks": checks, "ref_companies":ref_companies,
         "stockpile": f.data.stockpile, "adjustments": f.data.adjustments, "corrections": f.data.corrections, "ct_errors": f.data.ct_errors,
@@ -4640,9 +4644,10 @@ pub async fn overview_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     let calendar = settings(&st.db, ctx.id).await?;
     let (registration, more) = registration_data(st, ctx, today, calendar.as_ref()).await?;
     notices.extend(more);
-    // Voluntary disclosures not submitted yet: their 20 Business Days from the day the error was found.
+    // Voluntary disclosures not submitted yet: their 20 Business Days from the day the error was found, one notice per
+    // day and kind (its key: two of them would be one item twice in the bell).
     let open: Vec<(String, Date)> = sqlx::query_as(
-        "SELECT kind, aware_on FROM disclosures WHERE company_id = $1 AND status <> 'submitted' ORDER BY aware_on",
+        "SELECT DISTINCT kind, aware_on FROM disclosures WHERE company_id = $1 AND status <> 'submitted' ORDER BY aware_on, kind",
     )
     .bind(ctx.id)
     .fetch_all(&st.db)
@@ -4852,6 +4857,26 @@ struct UpdateIn {
     ct: Option<corporate_tax::PeriodInputs>,
     /// CT: the errors of earlier Tax Periods corrected here, all of them (left out: unchanged).
     ct_errors: Option<Vec<CtError>>,
+    /// The version the form was read at (`render`); left out: whatever is stored now.
+    updated_at: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct VersionIn {
+    /// The version the approver reviewed (`render`); left out: whatever is stored now.
+    pub updated_at: Option<String>,
+}
+
+/// `409 filing_changed` when the return changed since the member read it at `seen`: a form sent from a stale screen
+/// would undo another member's saved inputs, an approval would cover figures nobody reviewed.
+fn unchanged(f: &Ctx, seen: Option<&str>) -> AppResult<()> {
+    match seen {
+        Some(seen) if f.read_at.map(rfc3339).as_deref() != Some(seen) => {
+            Err(AppError::conflict("filing_changed", "This return was changed meanwhile; reload it"))
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn update(
@@ -4864,6 +4889,7 @@ async fn update(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
+    unchanged(&f, req.updated_at.as_deref())?;
     let mut e = Errors::default();
     let max = Decimal::from(1_000_000_000_000i64);
     for (k, val) in &req.adjustments {
@@ -5097,7 +5123,7 @@ async fn update(
         }
         errors.finish()?;
     }
-    save_in(&mut tx, &ctx, &f).await?;
+    save_in(&mut tx, &ctx, &mut f).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "filing.updated", json!({ "kind": kind, "period_start": start })).await;
     Ok(Json(render(&st, &ctx, &f).await?))
@@ -5123,7 +5149,7 @@ pub async fn request_review(
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
     f.status = "in_review".into();
-    save(&st, &ctx, &f).await?;
+    save(&st, &ctx, &mut f).await?;
     let link = format!("{}/c/{}/tax/{kind}/{start}", st.cfg.public_url, ctx.id);
     let (subject, body) = mail::review_request(&kind, &p.start.to_string(), &p.end.to_string(), &ctx.auth.name, &link);
     let mailer = crate::smtp::mailer(&st, &ctx).await?;
@@ -5171,7 +5197,7 @@ async fn confirm(
             note: req.note,
         });
     }
-    save(&st, &ctx, &f).await?;
+    save(&st, &ctx, &mut f).await?;
     ctx.audit(
         &st.db,
         "filing.checklist",
@@ -5185,11 +5211,13 @@ pub async fn approve(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, kind, start)): Path<(Uuid, String, String)>,
+    InputOr(req): InputOr<VersionIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     editable(&f)?;
+    unchanged(&f, req.updated_at.as_deref())?;
     let missing: Vec<&&str> =
         checklist_items(&kind).iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == **i)).collect();
     if !missing.is_empty() {
@@ -5254,12 +5282,12 @@ pub async fn approve(
         Some(members) => {
             let others: Vec<Uuid> = members.iter().map(|c| c.id).filter(|id| *id != ctx.id).collect();
             let mut tx = ctx.begin_exclusive_with(&st.db, &others).await?;
-            save_in(&mut tx, &ctx, &f).await?;
+            save_in(&mut tx, &ctx, &mut f).await?;
             crate::vat_group::keep_shares(&mut tx, &members, &p, &shares).await?;
             ctx.audit_tx(&mut tx, "filing.approved", audit).await?;
             tx.commit().await?;
         }
-        None => save_audited(&st, &ctx, &f, "filing.approved", audit).await?,
+        None => save_audited(&st, &ctx, &mut f, "filing.approved", audit).await?,
     }
     let data = json!({ "object": "filing", "kind": kind, "period_start": start, "status": "approved" });
     crate::webhooks::emit(&st, ctx.id, "filing.approved", data).await;
@@ -5285,7 +5313,7 @@ async fn reopen(
     let submitted = f.data.filing.take().filter(|_| f.status == "submitted");
     f.status = "open".into();
     f.data.approved = None;
-    save(&st, &ctx, &f).await?;
+    save(&st, &ctx, &mut f).await?;
     let submission = submitted.map(|r| json!({ "via": r.via, "reference": r.reference }));
     ctx.audit(&st.db, "filing.reopened", json!({ "kind": kind, "period_start": start, "submission": submission }))
         .await;
@@ -5428,7 +5456,7 @@ async fn put_classification(
             })
             .collect();
     }
-    save(&st, &ctx, &f).await?;
+    save(&st, &ctx, &mut f).await?;
     ctx.audit(&st.db, "filing.classified", json!({ "kind": "ct", "period_start": start })).await;
     Ok(Json(classification(&st, &ctx, &f).await?))
 }
@@ -5640,8 +5668,8 @@ pub(crate) async fn set_loss_transfer(
     if version != to.key_version {
         return Err(AppError::conflict("key_rotated", "The company key was rotated, please retry"));
     }
-    save_in(&mut tx, from, &a).await?;
-    save_in(&mut tx, to, &b).await?;
+    save_in(&mut tx, from, &mut a).await?;
+    save_in(&mut tx, to, &mut b).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -5722,7 +5750,7 @@ async fn mark_filed(
             ));
         }
     }
-    save_in(&mut tx, &ctx, &f).await?;
+    save_in(&mut tx, &ctx, &mut f).await?;
     assess_filed(&mut tx, &ctx, &f, filed_on).await?;
     let accepted = req.accept_changes.then_some(true);
     let details = json!({ "kind": kind, "period_start": start, "accepted_changes": accepted });
@@ -6048,7 +6076,7 @@ async fn submit(
         }
         f.data.filing = Some(filing.clone());
         let details = json!({ "kind": kind, "period_start": start, "outcome": outcome, "reported": reported });
-        match save_audited(&st, &ctx, &f, "filing.submitted", details).await {
+        match save_audited(&st, &ctx, &mut f, "filing.submitted", details).await {
             Err(AppError::Api { code: "filing_changed", .. }) if attempt < 3 => {
                 f = load(&st, &ctx, &kind, p).await?;
                 // Someone moved the return on meanwhile (marked it filed, reopened and approved it again):
@@ -6236,7 +6264,7 @@ async fn ai_review(
         "provider": settings.provider, "model": settings.model.clone().unwrap_or_else(|| ai::default_model(&settings.provider).into()),
         "at": ai::now(), "findings": findings, "coverage": coverage,
     }));
-    save(&st, &ctx, &f).await?;
+    save(&st, &ctx, &mut f).await?;
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 

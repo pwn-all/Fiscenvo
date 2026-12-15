@@ -5,15 +5,15 @@
 	import { errorText } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
+	import { quarterStart } from '#lib/dates.ts';
 	import type { VatReport } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	const cid = $derived(page.params.cid!);
-	// Default to the current calendar quarter (the usual UAE VAT period).
-	const now = new Date();
-	const qStart = new Date(Date.UTC(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1)).toISOString().slice(0, 10);
-	let from = $state(qStart);
-	let to = $state(today());
+	// Default to the current calendar quarter (the usual UAE VAT period), both ends from the UAE day.
+	const day = today();
+	let from = $state(quarterStart(day));
+	let to = $state(day);
 	let report = $state<VatReport | null>(null);
 	let error = $state('');
 	let busy = $state(false);

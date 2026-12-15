@@ -1435,6 +1435,22 @@ async fn batches_net_supplier_credit_notes() {
     let before = tb(&mut ceo, day(0)).await;
     assert_eq!(before, (Decimal::new(43050, 2), Decimal::new(5250, 2)));
 
+    // The review step's preview works the batch out as it would be made, saving nothing: above an approval amount of
+    // AED 1,000 the bills' 2,100 would need another member, the 420 left after the credit notes does not.
+    let settings = format!("{batches}/settings");
+    ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": "1000" }))).await;
+    let asked = json!({ "account_id": main_id, "expense_ids": [b1, b2, sg] });
+    let preview = ceo.ok("POST", &format!("{batches}?preview=true"), Some(asked.clone())).await;
+    assert_eq!(
+        (preview["status"].as_str(), preview["total"].as_str(), preview["credits"].as_str(), preview["bills"].as_u64()),
+        (Some("approved"), Some("420.00"), Some("1680.00"), Some(3)),
+        "{preview}"
+    );
+    assert_eq!(ceo.ok("GET", &batches, None).await["batches"], json!([]), "a preview saves nothing");
+    ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": "400" }))).await;
+    assert_eq!(ceo.ok("POST", &format!("{batches}?preview=true"), Some(asked)).await["status"], "pending");
+    ceo.ok("PUT", &settings, Some(json!({ "approval_threshold_aed": null }))).await;
+
     // NU-C1 and NU-C2 whole, then 1,260 of NU-C3's 2,100: Nu Paper's transfer is covered. Sigma pays 525 less 105.
     let batch = ceo.ok("POST", &batches, Some(json!({ "account_id": main_id, "expense_ids": [b1, b2, sg] }))).await;
     let batch_id = id(&batch);

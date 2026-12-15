@@ -81,13 +81,18 @@
 		}
 	}
 
+	/** Shows the invoice an action answered with. Most answer with the invoice alone: what its retention may still release
+	 * comes with the detail, read again then (the retention card's actions depend on it). */
+	async function setInv(res: Invoice) {
+		inv = res.retention_totals && res.retention_totals.releasable === undefined ? await get<Invoice>(base).catch(() => res) : res;
+	}
+
 	/** Run an action that returns the updated invoice; `label` drives the busy state. */
 	async function act(label: string, fn: () => Promise<Invoice | void>, okText?: string) {
 		busy = label;
 		try {
 			const res = await fn();
-			// Most actions answer with the invoice alone: what its retention still holds comes with the detail.
-			if (res) inv = res.retention_totals && res.retention_totals.releasable === undefined ? await get<Invoice>(base).catch(() => res) : res;
+			if (res) await setInv(res);
 			if (okText) toast(okText);
 			return true;
 		} catch (e) {
@@ -108,10 +113,10 @@
 			const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('view.issue') };
 			const issued = await overCredit((reason) => post<Invoice>(`${base}/issue`, reason ? { credit_override_reason: reason } : undefined), isAdmin(), prompt);
 			if (!issued) return;
-			inv = issued;
+			await setInv(issued);
 			// Still a draft: the company's rules sent it for approval; its number comes when it is approved.
-			toast(inv.status === 'draft' ? t('wf.submitted_toast') : t('view.issued_toast', { number: inv.number ?? '' }));
-			if (inv.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
+			toast(issued.status === 'draft' ? t('wf.submitted_toast') : t('view.issued_toast', { number: issued.number ?? '' }));
+			if (issued.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
 			if (!problems.length) toastError(e);
@@ -140,7 +145,7 @@
 				};
 		busy = 'redate';
 		try {
-			inv = await put<Invoice>(base, body);
+			await setInv(await put<Invoice>(base, body));
 			problems = [];
 			keepOpen = false;
 		} catch (e) {
@@ -392,7 +397,7 @@
 		payLinkSetup = false;
 		busy = 'link';
 		try {
-			inv = await post<Invoice>(`${base}/payment-link`, provider ? { provider } : {});
+			await setInv(await post<Invoice>(`${base}/payment-link`, provider ? { provider } : {}));
 			toast(t('olp.created'));
 		} catch (e) {
 			if (e instanceof ApiError && e.error === 'payments_not_configured') payLinkSetup = true;
@@ -514,7 +519,7 @@
 			const opt = (v?: string | null) => v?.trim() || undefined;
 			const lines = fix.lines.map((l) => ({ ...l, name: opt(l.name), gtin: opt(l.gtin), hs_code: l.item_type === 'S' ? undefined : opt(l.hs_code) }));
 			const body = { lines, purchase_order: fix.purchase_order.trim(), buyer_reference: fix.buyer_reference.trim() };
-			inv = await post<Invoice>(`${base}/einvoice/correct`, body);
+			await setInv(await post<Invoice>(`${base}/einvoice/correct`, body));
 			correctOpen = false;
 			loadRecord();
 			toast(t('einv.corrected_toast'));
@@ -934,10 +939,10 @@
 						{/if}
 				{/if}
 				{#if inv.status === 'issued' && inv.kind === 'invoice' && !inv.deemed && !inv.deposit && !inv.principal_id && (Number(inv.totals.due) > 0 || inv.write_offs?.length)}
-					<BadDebtCard {cid} {inv} onchange={(x) => (inv = x)} />
+					<BadDebtCard {cid} {inv} onchange={setInv} />
 				{/if}
-				{#if inv.status === 'issued' && inv.kind === 'invoice' && inv.retention && inv.retention_totals}<RetentionCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
-				{#if inv.export_deadline !== undefined}<ExportEvidenceCard {cid} {inv} onchange={(x) => (inv = x)} />{/if}
+				{#if inv.status === 'issued' && inv.kind === 'invoice' && inv.retention && inv.retention_totals}<RetentionCard {cid} {inv} onchange={setInv} />{/if}
+				{#if inv.export_deadline !== undefined}<ExportEvidenceCard {cid} {inv} onchange={setInv} />{/if}
 				{#if inv.embedded?.length || inv.embed_pdf}
 					<!-- Supporting documents its e-invoice carries (IBG-24), as frozen on issue. -->
 					<section class="card stack tight">

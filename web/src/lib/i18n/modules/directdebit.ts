@@ -135,6 +135,8 @@ export const en = {
 	'err.invoice_owes_less': 'The invoice no longer owes this: cancel the collection.',
 	'v.above_due': 'This is more than the invoice still owes',
 	'v.too_frequent': 'Sooner than the mandate allows after the debit before',
+	'ddb.off_send': 'Direct debits are turned off in Settings: turn them on to send this collection to the bank.',
+	'ddb.account_currency': 'The collection account {account} collects in {currency} only: choose an account in the invoice\'s currency in Settings to collect it by direct debit.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -272,4 +274,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.invoice_owes_less': 'لم يعد هذا المبلغ مستحقًا على الفاتورة: قم بإلغاء التحصيل.',
 	'v.above_due': 'هذا المبلغ يزيد عن المبلغ المستحق في الفاتورة',
 	'v.too_frequent': 'في وقت أبكر مما يسمح به القانون بعد الخصم قبل',
+	'ddb.off_send': 'Direct debits are turned off in Settings: turn them on to send this collection to the bank.',
+	'ddb.account_currency': 'The collection account {account} collects in {currency} only: choose an account in the invoice\'s currency in Settings to collect it by direct debit.',
 };

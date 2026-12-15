@@ -3,3 +3,9 @@
 export function uaeToday(now = new Date()): string {
 	return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(now);
 }
+
+/** The first day of the calendar quarter `ymd` (YYYY-MM-DD) falls in: of `uaeToday()`, the UAE VAT quarter running now. */
+export function quarterStart(ymd: string): string {
+	const month = Math.floor((Number(ymd.slice(5, 7)) - 1) / 3) * 3 + 1;
+	return `${ymd.slice(0, 4)}-${String(month).padStart(2, '0')}-01`;
+}

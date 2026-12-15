@@ -187,6 +187,8 @@ export type TaxGroupDef = {
 	effective_to?: string | null;
 	ownership: Record<string, string>;
 	pre_grouping_losses: Record<string, string>;
+	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
+	filed?: { start: string; end: string }[];
 };
 export type TaxGroupMember = {
 	company: string;
@@ -273,6 +275,8 @@ export type GroupDisclosureView = {
 	reason: string;
 	aware_on: string;
 	submitted_on?: string | null;
+	/** A preview's: sent back when recording, refused (`409 changed`) once the disclosure works out otherwise. */
+	revision?: string;
 	reference?: string | null;
 	deadline: string;
 	payment_due?: string | null;

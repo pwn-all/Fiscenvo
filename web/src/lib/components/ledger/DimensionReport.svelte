@@ -12,28 +12,27 @@
 
 	type Report = ProfitAndLoss | TrialBalance | BalanceSheet;
 	type Result = { dimension: { id: string; name: string }; report: string; columns: { value_id: string | null; name: string | null; archived: boolean; report: Report }[]; total: Report };
-	// The answer and the report it is of: switching reports never renders one report's answer as another.
-	let result = $state<Result | null>(null);
-	const data = $derived(result?.report === report ? result : null);
-	let error = $state('');
-	let loading = $state(false);
 	// A balance sheet or trial balance is as of `to` (the server starts its year itself): the hidden `from` is not sent.
 	const path = $derived(`/api/companies/${cid}/ledger/reports/by-dimension?dimension=${dimension}&report=${report}${report === 'pl' ? `&from=${from}` : ''}&to=${to}&as_of=${to}&basis=${basis}`);
+	// The answer, its error and its loading are those of one request: shown only while it is the one the inputs ask now,
+	// so neither another report's nor another date's figures appear under the heading.
+	let result = $state<{ path: string; data: Result | null; error: string } | null>(null);
+	let pending = $state('');
+	const data = $derived(result?.path === path ? result.data : null);
+	const error = $derived(result?.path === path ? result.error : '');
+	const loading = $derived(pending === path);
 	$effect(() => {
 		const p = path;
 		untrack(async () => {
 			if (!/^\d{4}-\d{2}-\d{2}$/.test(to) || (report === 'pl' && !/^\d{4}-\d{2}-\d{2}$/.test(from))) return;
-			loading = true;
-			error = '';
+			pending = p;
 			try {
 				const r = await get<Result>(p);
-				if (p === path) result = r;
+				if (p === path) result = { path: p, data: r, error: '' };
 			} catch (e) {
-				if (p !== path) return;
-				result = null; // not the figures of the dates now shown
-				error = errorText(e);
+				if (p === path) result = { path: p, data: null, error: errorText(e) };
 			} finally {
-				loading = false;
+				if (pending === p) pending = '';
 			}
 		});
 	});
