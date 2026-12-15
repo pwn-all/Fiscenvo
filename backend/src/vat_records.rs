@@ -52,26 +52,6 @@ pub fn relief_from(s: &Stored) -> Option<Date> {
     crate::sales::add_months(crate::filings::tax_date(s)?, 6)
 }
 
-/// What the customer still owes of the consideration (Art. 64(3)): the balance due, less the credit of this invoice's
-/// own credit notes not applied to it. Their VAT already reduced the output tax (Art. 61), so writing that part off
-/// would relieve the same VAT twice.
-async fn open_consideration(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<Decimal> {
-    let fx = s.doc.fx();
-    let credited: Decimal = invoices::load_all(st, ctx)
-        .await?
-        .iter()
-        .filter(|c| c.issued() && c.kind == "credit_note")
-        .filter(|c| c.doc.input.credit_note.as_ref().and_then(|r| r.original_invoice_id) == Some(s.id))
-        .map(|c| {
-            let applied: Decimal =
-                c.doc.payments.iter().filter(|p| p.applied_with == Some(s.id)).map(|p| p.amount).sum();
-            // A note in another currency, at its own rate (one in the invoice's currency has the invoice's rate).
-            round2((c.doc.totals().tax_inclusive - applied) * c.doc.fx() / fx)
-        })
-        .sum();
-    Ok((s.doc.totals().due - credited).max(Decimal::ZERO))
-}
-
 /// The amount `asked` (default: all that is still owed, `open`): more than nothing and at most what is due
 /// (`out_of_range`), and not what the invoice's own credit notes hold (`credited`: apply them first).
 fn amount_check(e: &mut Errors, asked: Option<Decimal>, due: Decimal, open: Decimal) -> Decimal {
@@ -108,9 +88,13 @@ async fn write_off(
     Input(req): Input<WriteOffIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    let mut s = invoices::load(&st, &ctx, id).await?;
+    // A credit may be issued even when nothing is left to apply. Read the sale and the
+    // credits after taking the same row lock the issuer holds until commit.
+    let mut tx = ctx.begin(&st.db).await?;
+    let mut s = invoices::load_in(&mut tx, &ctx, id).await?;
     writable(&s)?;
-    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let c = invoices::credits::consideration(&mut *tx, &ctx, &s).await?;
+    let (due, open) = (s.doc.totals().due, c.open);
     let mut e = Errors::default();
     let amount = amount_check(&mut e, req.amount, due, open);
     let date = v::parse_date(&req.date);
@@ -157,6 +141,7 @@ async fn write_off(
         reason: req.reason,
         notified_on: req.notified_on,
         notice_file_id: req.notice_file_id,
+        after_credits: Some((c.gross, c.vat_aed)),
         account,
     });
     // More than was owed on its date (retention released only later, B151): not written off then.
@@ -164,7 +149,9 @@ async fn write_off(
         return Err(AppError::field("amount", "out_of_range"));
     }
     let stale = crate::payments::retire_stale_link(&mut s);
-    invoices::save(&st, &ctx, &mut s).await?;
+    invoices::save_in(&mut tx, &ctx, &mut [&mut s]).await?;
+    tx.commit().await?;
+    invoices::touch_portals(&st, &ctx, &[&mut s]).await;
     crate::payments::switch_off(&st, &ctx, stale).await;
     ctx.audit(&st.db, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await;
     Ok(Json(s.to_json(None)))
@@ -273,7 +260,8 @@ async fn notice(
     ctx.require(Role::Accountant)?;
     let s = invoices::load(&st, &ctx, id).await?;
     writable(&s)?;
-    let (due, open) = (s.doc.totals().due, open_consideration(&st, &ctx, &s).await?);
+    let open = invoices::credits::consideration(&st.db, &ctx, &s).await?.open;
+    let due = s.doc.totals().due;
     let mut e = Errors::default();
     let amount = amount_check(&mut e, req.amount, due, open);
     if req.to.len() > 10 {

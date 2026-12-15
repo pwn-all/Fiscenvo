@@ -1033,7 +1033,7 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
 }
 
 /// Locks invoices (deposits, and the invoice a credit note corrects) while what is left of them is checked.
-async fn lock_invoices(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
+pub(crate) async fn lock_invoices(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<()> {
     sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
         .bind(ctx.id)
         .bind(ids)

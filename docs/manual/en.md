@@ -789,6 +789,8 @@ A lease entered by mistake can be deleted while no rent purchase is linked to it
   this invoice's PDF too** if your buyer wants it. They travel inside the e-invoice as they were when you issued it.
 - **One credit note for several invoices.** In a credit note, **Also credits** lists the customer's other issued
   invoices: tick those the credit note corrects too. The credit settles the original invoice first, then the others.
+  Enter only the remaining amounts and quantities. A previous credit still counts if you undo its application.
+  Bad-debt relief uses the VAT left after these credits.
 - **The issue date.** Once e-invoicing is mandatory for you, an e-invoice is dated the day you issue it. If a draft
   carries another date, **Issue** offers **Date it today** (the old date becomes the date of supply, so the VAT
   period does not change) or, for an invoice you issued on paper while the system was down, keeping the date with

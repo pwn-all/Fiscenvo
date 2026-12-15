@@ -1,6 +1,8 @@
 //! Invoices and credit notes: drafts, issuing (numbering + immutable snapshot), payments,
 //! e-invoice submission, the dashboard and the VAT return helper.
 
+pub(crate) mod credits;
+
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
@@ -990,6 +992,10 @@ pub struct WriteOff {
     pub notified_on: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice_file_id: Option<Uuid>,
+    /// Remaining consideration (document currency) and VAT (AED) after credits when written off.
+    /// Older claims keep the VAT fraction of the original invoice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_credits: Option<(Decimal, Decimal)>,
     /// The company's bad-debts account (role 6950, `ledger::role_code`), computed when written off.
     pub account: String,
 }
@@ -1108,7 +1114,11 @@ impl InvoiceDoc {
             (self.fx(), calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx()));
         let vat = if self.input.agent() { Decimal::ZERO } else { t.tax_total_aed + t.margin_vat_aed };
         let gross = t.tax_inclusive_aed;
-        let share = |aed: Decimal| if gross.is_zero() { Decimal::ZERO } else { round2(aed * vat / gross) };
+        let share = |remaining: Option<(Decimal, Decimal)>, amount: Decimal, aed: Decimal| {
+            let (amount, gross, tax) = remaining.map_or((aed, gross, vat), |(g, v)| (amount.min(g), g, v));
+            if gross.is_zero() { Decimal::ZERO } else { round2(amount * tax / gross) }
+        };
+        let mut basis = None;
         let day = |d: &str| v::parse_date(d).unwrap_or(Date::MIN);
         // A release first on its day, then a write-off, then a payment.
         let releases = self.retention_events.iter().enumerate().filter(|(_, e)| e.kind == "release");
@@ -1120,17 +1130,20 @@ impl InvoiceDoc {
         let (mut open, mut relieved, mut relieved_aed) = (t.tax_inclusive - withheld, Decimal::ZERO, Decimal::ZERO);
         let mut account = String::new();
         for (date, kind, i) in moves {
-            let before = share(relieved_aed);
+            let before = share(basis, relieved, relieved_aed);
             if kind == 0 {
                 open += self.retention_events[i].amount;
                 continue;
             }
             if kind == 1 {
                 let w = &self.write_offs[i];
+                if relieved.is_zero() {
+                    basis = w.after_credits;
+                }
                 out.consistent &= w.amount <= open;
                 (open, relieved, account) = (open - w.amount, relieved + w.amount, w.account.clone());
                 relieved_aed += round2(w.amount * fx);
-                let vat = share(relieved_aed) - before;
+                let vat = share(basis, relieved, relieved_aed) - before;
                 out.events.push(BadDebt {
                     date,
                     written_off: true,
@@ -1153,7 +1166,7 @@ impl InvoiceDoc {
             // Recovered in full: what is left of the relief, so nothing stays behind in receivables or 2100.
             let aed = if relieved.is_zero() { relieved_aed } else { round2(back * fx) };
             relieved_aed -= aed;
-            let vat = before - share(relieved_aed);
+            let vat = before - share(basis, relieved, relieved_aed);
             out.events.push(BadDebt {
                 date,
                 written_off: false,
@@ -1405,12 +1418,12 @@ pub(crate) async fn load_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: U
 // add encrypted per-period aggregates when a tenant reaches hundreds of thousands of invoices.
 /// Every sales document (invoices and credit notes, not self-billed invoices: see [`load`]).
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    load_kinds(st, ctx, false).await
+    load_kinds(&st.db, ctx, false).await
 }
 
 /// The self-billed invoices and credit notes (purchases: callers check the purchases area).
 pub async fn load_self_billed(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    load_kinds(st, ctx, true).await
+    load_kinds(&st.db, ctx, true).await
 }
 
 /// The purchases issued self-billed invoices booked (`InvoiceDoc::expense_id`): their tax invoice is ours.
@@ -1419,14 +1432,14 @@ pub async fn self_billed_expenses(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 }
 
 /// Sales documents, or (`self_billed`) only the self-billed invoices.
-async fn load_kinds(st: &AppState, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
+async fn load_kinds(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, self_billed: bool) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(
         "SELECT id, kind, status, number, data, imported_cutover, created_at, updated_at FROM invoices WHERE company_id = $1 \
          AND deleted_at IS NULL AND (kind = 'self_billed') = $2 ORDER BY created_at DESC",
     )
     .bind(ctx.id)
     .bind(self_billed)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
@@ -2183,7 +2196,7 @@ struct ListQuery {
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
     let self_billed = q.kind.as_deref() == Some("self_billed");
     need_purchases(&ctx, q.kind.as_deref().unwrap_or_default(), false)?;
-    let all = load_kinds(&st, &ctx, self_billed).await?;
+    let all = load_kinds(&st.db, &ctx, self_billed).await?;
     let (customers, today) = (customer_map(&st, &ctx).await?, today());
     Ok(Json(
         all.iter()
@@ -2837,7 +2850,8 @@ pub(crate) async fn issue_loaded(
     // Ordered quantities and advances it bills: within what is delivered and not yet deducted (orders lock).
     crate::orders::check_invoice(st, ctx, &mut tx, &mut s).await?;
     // Retention it releases: within what is held (those invoices locked); where its retention waits (B151).
-    crate::retention::check_invoice(st, ctx, &mut tx, &mut s).await?;
+    let credit_docs = credits::check(&mut tx, ctx, &s).await?;
+    crate::retention::check_invoice(st, ctx, &mut tx, &mut s, &credit_docs).await?;
     // The tax invoices of the advances it deducts, which its e-invoice references (MoF guidelines App. 5 §17.1).
     s.doc.advances.clear();
     if s.kind == "invoice" {
@@ -3374,9 +3388,7 @@ pub async fn received_sale(
 
 /// Stores a sale from `received_sale` in the caller's transaction; its number refuses the same document twice.
 pub async fn insert_received(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
-    if let Some(id) = s.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) {
-        ensure_creditable(&load_in(tx, ctx, id).await?)?;
-    }
+    credits::check(tx, ctx, s).await?;
     let sealed = crate::chain::seal(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, number, data, einvoice_status) \

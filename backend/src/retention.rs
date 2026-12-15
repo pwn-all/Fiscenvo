@@ -132,6 +132,7 @@ pub async fn check_invoice(
     ctx: &CompanyCtx,
     tx: &mut sqlx::PgConnection,
     s: &mut Stored,
+    credit_docs: &[Stored],
 ) -> AppResult<()> {
     let t = s.doc.totals();
     let lines = &s.doc.input.lines;
@@ -141,7 +142,7 @@ pub async fn check_invoice(
             Some(crate::ledger::role_code_for(&custom, crate::ledger::acct::RETENTION_RECEIVABLE)?);
     }
     if s.kind == "credit_note" {
-        return check_credit(st, ctx, tx, s).await;
+        return check_credit(s, credit_docs);
     }
     let lines = &s.doc.input.lines;
     let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.retention_of).collect();
@@ -195,7 +196,7 @@ pub async fn check_invoice(
 /// - its retention lines give back retention its original invoice left off and still holds, at most that;
 /// - its release lines (`retention_of`) are those of the release invoice it credits, and put the retention back in
 ///   1105 at the rate it came in at.
-async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnection, s: &mut Stored) -> AppResult<()> {
+fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     let note = s.doc.input.credit_note.clone().unwrap_or_default();
     let mut credits: Vec<Uuid> =
         note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id)).collect();
@@ -215,13 +216,8 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
             (true, false) => Ok(()),
         };
     }
-    sqlx::query("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(ctx.id)
-        .bind(&credits)
-        .fetch_all(&mut *tx)
-        .await?;
     for id in &credits {
-        let held = invoices::load(st, ctx, *id).await.ok().filter(|o| o.kind == "invoice");
+        let held = docs.iter().find(|o| o.id == *id && o.kind == "invoice");
         if held.is_some_and(|o| !o.doc.retention_unreleased(&o.doc.totals(), Date::MAX).is_zero()) {
             return Err(AppError::conflict(
                 "retention_held",
@@ -233,11 +229,10 @@ async fn check_credit(st: &AppState, ctx: &CompanyCtx, tx: &mut sqlx::PgConnecti
     if back.is_zero() && !releases {
         return Ok(());
     }
-    let docs = invoices::load_all(st, ctx).await?;
     let original = note.original_invoice_id.and_then(|id| docs.iter().find(|o| o.id == id));
     let mut e = Errors::default();
     if !back.is_zero() {
-        match original.and_then(|o| state(o, &docs)).filter(|h| h.vat == "on_release") {
+        match original.and_then(|o| state(o, docs)).filter(|h| h.vat == "on_release") {
             None => e.add(back_field, "invalid"),
             Some(h) if back > h.held => e.add(back_field, "out_of_range"),
             Some(_) => {}

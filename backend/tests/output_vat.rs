@@ -762,3 +762,134 @@ async fn tax_free_tags_need_the_scheme_and_its_minimum() {
     let sale = owner.ok("POST", &format!("{pos}/sales"), Some(sell("2", "420.00"))).await;
     assert_eq!(sale["document"]["tax_free_tag"], "TFS-0002", "{sale}");
 }
+
+#[tokio::test]
+async fn a_sale_cannot_be_credited_twice() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    let path = format!("{base}/invoices/{}/credit-note", id(&sale));
+    let first = id(&b.ok("POST", &path, None).await);
+    let next = id(&b.ok("POST", &path, None).await);
+    b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    let (status, err) = b.call("POST", &format!("{base}/invoices/{next}/issue"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+}
+
+#[tokio::test]
+async fn cheap_return_cannot_put_more_units_back_than_were_sold() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Car", "G", "100", "S")]))).await;
+    for valid in [true, false] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(&sale)), None).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["lines"][0]["unit_price"] = json!("30");
+        b.ok("PUT", &path, Some(note)).await;
+        let (status, err) = b.call("POST", &format!("{path}/issue"), None).await;
+        if valid {
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_original")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn credit_waiting_for_a_write_off_rechecks_relief() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let sale = id(&issued(&mut b, &base, invoice(&buyer, "2026-01-10", json!([line("Work", "S", "1000", "S")]))).await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let note = id(&b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await);
+    // Queue the write-off first, then the credit, behind the same original row.
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let mut held = db.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM invoices WHERE id=$1::uuid FOR UPDATE")
+        .bind(&sale)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let queued = async |count: i64| {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar("WITH waiting AS (SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))) SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND (pid IN (SELECT pid FROM waiting) OR pg_blocking_pids(pid) && ARRAY(SELECT pid FROM waiting))")
+                    .bind(blocker).fetch_one(&db).await.unwrap();
+                if waiting >= count { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap()
+    };
+    let mut other = b.clone();
+    let write = async {
+        b.ok(
+            "POST",
+            &format!("{base}/invoices/{sale}/write-offs"),
+            Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})),
+        )
+        .await
+    };
+    let credit = async {
+        queued(1).await;
+        other.call("POST", &format!("{base}/invoices/{note}/issue"), None).await
+    };
+    let release = async {
+        queued(2).await;
+        held.commit().await.unwrap()
+    };
+    let (_, (status, err), _) = tokio::join!(write, credit, release);
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("written_off")));
+}
+
+#[tokio::test]
+async fn relief_uses_the_tax_left_after_a_mixed_sale_credit() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let standard = line("Work", "S", "1000", "S");
+    let sale = id(&issued(
+        &mut b,
+        &base,
+        invoice(&buyer, "2026-01-10", json!([standard, line("Transport", "S", "1000", "Z")])),
+    )
+    .await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-05-01");
+    note["lines"] = json!([standard]);
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let off = b
+        .ok(
+            "POST",
+            &format!("{base}/invoices/{sale}/write-offs"),
+            Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})),
+        )
+        .await;
+    assert_eq!(off["bad_debts"][0]["vat"], "0.00");
+}
+
+#[tokio::test]
+async fn unapplied_multi_invoice_credit_keeps_the_secondary_supply_credited() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    let a = id(&issued(&mut b, &base, body.clone()).await);
+    let second = id(&issued(&mut b, &base, body).await);
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{a}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["issue_date"] = json!("2026-05-01");
+    note["credit_note"]["references"] = json!([{"invoice_id":second}]);
+    note["lines"][0]["unit_price"] = json!("200");
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let sale = format!("{base}/invoices/{second}");
+    let payment = id(&b.ok("GET", &sale, None).await["payments"][0]);
+    b.ok("DELETE", &format!("{sale}/payments/{payment}"), None).await;
+    let off = b
+        .call("POST", &format!("{sale}/write-offs"), Some(json!({"date":"2026-07-11","notified_on":"2026-07-11"})))
+        .await;
+    assert_eq!(field(&off, "amount").as_deref(), Some("credited"));
+}

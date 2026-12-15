@@ -581,7 +581,12 @@ On an issued invoice (not an advance, a deemed supply or an invoice billed as a 
 In the editable e-commerce split, each row shows its automatic relief beside the manual adjustment.
 Enter only additional adjustments.
 
-Each write-off relieves the document's VAT in proportion (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
+Every credit note consumes the original invoice's remaining amount by tax category, VAT and returned
+quantities. For several references the original comes first, then the additional invoices in order.
+Unapplying a credit does not restore the VAT. Issuing a credit and writing off a debt lock the same
+invoice, so both operations check the outstanding consideration after all earlier credits.
+
+Each write-off relieves the **remaining** VAT in proportion to the consideration left after credits (VATP024: 52.50 of a 105.00 invoice relieves 2.50; the
 parts are rounded on the running total so they add up to the document's VAT), in the adjustment column of the
 emirate box of the invoice for the write-off's period (`figures.bad_debt_relief`). The ledger moves the amount out of
 1100 Receivables: its net share to 6950 Bad debts (an [account reserved for a role](LEDGER.md#accounts-reserved-for-a-role)),
