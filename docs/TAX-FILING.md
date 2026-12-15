@@ -44,7 +44,8 @@ The FTA's *Requirements Document for Tax Accounting Software* (October 2017, sec
 for a return file that the software produces and the user cannot edit, encrypted with an FTA scheme. The FTA
 has not published that scheme or the credentials it would use, so the files are not encrypted. Each one is
 **sealed** instead, and so is every file of the Excise return (EX200: JSON, CSV, XLSX, PDF) and of the Corporate
-Tax pack (JSON, CSV, and the transfer pricing schedule as CSV, XLSX or PDF):
+Tax pack (JSON, CSV, the return in EmaraTax's layout as XLSX or PDF, [CORPORATE-TAX.md](CORPORATE-TAX.md#the-return-as-emaratax-shows-it),
+and the transfer pricing schedule as CSV, XLSX or PDF):
 
 | File | The seal | What it covers |
 | ---- | -------- | -------------- |
@@ -1175,5 +1176,7 @@ estate keeps VAT records 15 years: lengthen the folder's retention.
 | Taxable income × rate | 0% up to AED 375,000, 9% above. |
 | Small Business Relief | Offered when revenue ≤ AED 3 M and the period ends by **31 Dec 2029** (Ministerial Decision 131/2026). Not for Qualifying Free Zone Persons or members of multinational groups. |
 
-Audited financial statements are needed when revenue exceeds AED 50 M, or for a Qualifying Free Zone
-Person. The pack is a starting point for your adviser, not a full CT return.
+Audited financial statements are needed when revenue exceeds AED 50 M, for a Qualifying Free Zone Person, and for
+every Tax Group from 2025 (MD 84/2025; the check `ct_audit_required`). The return also shows its figures as EmaraTax
+lays them out, the accounting schedule and the tax summary lines 1-26 in whole dirhams
+([CORPORATE-TAX.md](CORPORATE-TAX.md#the-return-as-emaratax-shows-it)); your adviser still reviews them.

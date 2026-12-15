@@ -120,9 +120,9 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 
 | Statement | Content (AED, from the ledger on the company's accounting basis) |
 | --- | --- |
-| `profit_and_loss` | accounts by P&L group with subtotals, gross profit, profit before tax, net profit |
-| `balance_sheet` | at the period end; earnings of the current and of earlier financial years shown apart |
-| `cash_flow` | a direct-method cash summary: opening cash and bank (accounts `10xx`), money in and out by activity (customers, refunds, suppliers and expenses including bills paid later and expense claims reimbursed, salaries, fixed assets, other bank lines, journals), closing balance; moves between cash accounts cancel out |
+| `profit_and_loss` | the profit and loss statement of **Accounting → Reports** (IFRS for SMEs, IAS 1 or IFRS 18 as the company's framework and the year say; [LEDGER.md](LEDGER.md#financial-statements)) |
+| `balance_sheet` | the classified balance sheet at the period end; earnings of the current and of earlier financial years shown apart |
+| `cash_flow` | the statement of cash flows by the indirect method (operating, investing and financing activities, the effect of exchange rates, cash at the start and at the end), the same as the report in the app ([LEDGER.md](LEDGER.md#cash-flows)) |
 | `cash_forecast` | the 13-week cash-flow forecast from the day the pack is made: each week's opening, in, out and closing balance ([below](#cash-flow-forecast)); expected, never booked |
 | `aged_receivables` | open invoice balances at the period end by customer and currency: not yet due, 1–30, 31–60, 61–90 and over 90 days past due, less credit notes not yet applied or refunded (as "not yet due") and what was written off as a bad debt, with the AED total, the receivables account 1100 and the difference; payments dated after the period end are ignored ([STATEMENTS.md](STATEMENTS.md#ageing-aged-receivables-and-payables)) |
 | `aged_payables` | the same for bills and supplier credit notes by supplier, reconciled with payables (2000) and what stock receipts and landed costs booked before their bill |
@@ -131,7 +131,9 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 **Period** of a pack sent on day *D*: `last_month` and `last_quarter` are the last full calendar month or
 quarter before *D*; `year_to_date` runs from the start of the financial year to the day before *D*;
 `last_year` is the last full financial year before the one *D* is in. Saved reports in a pack use this
-period instead of their own (except sources without dates).
+period instead of their own (except sources without dates). The three statements show the period **beside the one
+before** (IAS 1.38), with the change and its percentage: the month, quarter or year before, and for the year to date
+the same days a year earlier.
 
 **Schedule** (the FTA Requirements Document asks for reports configured "weekly, monthly, quarterly,
 annually", RD 3.2.4 item 12): weekly on a weekday (1 Monday … 7 Sunday), monthly on day 1–28, quarterly on

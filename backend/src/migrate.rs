@@ -1973,13 +1973,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         }));
         targets.insert(a.id.clone(), code);
     }
-    chart.extend(new_accounts.iter().map(|a| ledger::Account {
-        code: a.code.clone(),
-        name: a.name.clone(),
-        kind: a.kind,
-        custom: true,
-        role: None,
-    }));
+    chart.extend(new_accounts.iter().map(|a| ledger::Account::new(a.code.clone(), a.name.clone(), a.kind, true, None)));
 
     // Opening journal: the trial balance at the cut-over, by our accounts.
     let mut journals = Vec::new();
@@ -2017,13 +2011,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         used.insert(CLEARING.into());
         let clearing =
             CustomAccount { code: CLEARING.into(), name: "Opening balance clearing".into(), kind: AccountType::Equity };
-        chart.push(ledger::Account {
-            code: CLEARING.into(),
-            name: clearing.name.clone(),
-            kind: clearing.kind,
-            custom: true,
-            role: None,
-        });
+        chart.push(ledger::Account::new(CLEARING.into(), clearing.name.clone(), clearing.kind, true, None));
         new_accounts.push(clearing);
     }
     let open_documents = b.documents.iter().any(|d| open_at(d, cutover));

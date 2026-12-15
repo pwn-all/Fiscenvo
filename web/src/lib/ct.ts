@@ -233,6 +233,10 @@ export type TaxGroupReport = {
 	conditions: { company: string; code: string }[];
 	mismatches: { seller: number; buyer: number; difference: string }[];
 	no_trn: string[];
+	/** The aggregated accounting schedule and the tax summary as EmaraTax shows them (FTA Decision 7/2025). */
+	schedule?: import('./types.ts').CtSchedule;
+	tax_summary?: import('./types.ts').CtSummaryLine[];
+	audit?: { required: boolean; audited: boolean | null };
 };
 
 // R&D Tax Credit (Cabinet Decision 215/2025, Ministerial Decision 24/2026; backend corporate_tax.rs `rd_credit`).

@@ -1,10 +1,11 @@
 <script lang="ts">
-	// Chart of accounts with balances, custom accounts and the accounting basis (admins).
+	// Chart of accounts with balances, where the statements show each account (its sub-type), custom accounts and the
+	// accounting basis (admins).
 	import { post, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money } from '#lib/format.ts';
-	import { accountName, type Account, type AccountType, type Basis } from '#lib/ledger.ts';
+	import { SUBTYPES, accountName, type Account, type AccountType, type Basis } from '#lib/ledger.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	let {
@@ -28,6 +29,17 @@
 			await put(`${base}/settings`, { basis: selected });
 			toast(t('lg.settings_saved'));
 			chosen = null;
+			onchange();
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	// Where the statements show an account (B114): current or not, cash, finance costs, investing income…
+	async function classify(a: Account, subtype: string) {
+		try {
+			await put(`${base}/accounts/${a.code}`, { subtype });
+			toast(t('st.classified'));
 			onchange();
 		} catch (e) {
 			toastError(e);
@@ -67,15 +79,25 @@
 	{:else}
 
 	<section class="card flush">
+		<p class="small muted pad">{t('st.subtype_hint')}</p>
 		<div class="table-wrap">
 			<table class="table">
-				<thead><tr><th>{t('lg.code')}</th><th>{t('lg.account')}</th><th>{t('lg.type')}</th><th class="num">{t('lg.balance')}</th></tr></thead>
+				<thead><tr><th>{t('lg.code')}</th><th>{t('lg.account')}</th><th>{t('lg.type')}</th><th>{t('st.classification')}</th><th class="num">{t('lg.balance')}</th></tr></thead>
 				<tbody>
 					{#each accounts as a (a.code)}
 						<tr>
 							<td class="code">{a.code}</td>
 							<td>{accountName(a)} {#if a.custom}<span class="badge info">{t('lg.custom')}</span>{/if}</td>
 							<td class="muted">{t(`lg.type.${a.type}`)}</td>
+							<td>
+								{#if isAdmin()}
+									<select class="sub" aria-label="{t('st.classification')} {a.code}" value={a.subtype} onchange={(e) => classify(a, e.currentTarget.value)}>
+										{#each SUBTYPES[a.type] as x (x)}<option value={x}>{tc('st.subtype', x)}</option>{/each}
+									</select>
+								{:else}
+									<span class="muted">{tc('st.subtype', a.subtype)}</span>
+								{/if}
+							</td>
 							<td class="num">{Number(a.balance) ? money(a.balance) : ''}</td>
 						</tr>
 					{/each}
@@ -114,5 +136,13 @@
 	.code {
 		font-variant-numeric: tabular-nums;
 		color: var(--muted);
+	}
+	select.sub {
+		min-inline-size: 11rem;
+		padding-block: 4px;
+	}
+	.pad {
+		padding: var(--s3) var(--s3) var(--s2);
+		margin: 0;
 	}
 </style>

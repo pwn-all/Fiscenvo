@@ -36,7 +36,9 @@ use crate::{AppState, registry};
 
 mod assets;
 mod leases;
+pub mod statements;
 pub use assets::Class;
+pub use statements::{Statement, default_subtype, subtypes};
 /// Standard account codes (UAE SME chart of accounts).
 pub mod acct {
     pub const CASH: &str = "1000";
@@ -401,6 +403,9 @@ pub struct LedgerSettings {
     pub framework: Option<String>,
     pub basis: Basis,
     pub accounts: Vec<CustomAccount>,
+    /// Sub-types the company chose (code → sub-type; B114): where it differs from `default_subtype`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub subtypes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -414,6 +419,8 @@ pub struct Account {
     /// holds that code).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'static str>,
+    /// Where the statements show it (`subtypes`; B114): its default unless the company chose another.
+    pub subtype: &'static str,
 }
 
 pub async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<LedgerSettings> {
@@ -443,32 +450,22 @@ pub fn chart(s: &LedgerSettings) -> Vec<Account> {
     let mut all: Vec<Account> = DEFAULT_ACCOUNTS
         .iter()
         .filter(|(code, _, _)| !s.accounts.iter().any(|a| a.code == *code))
-        .map(|(code, name, kind)| Account {
-            code: code.to_string(),
-            name: name.to_string(),
-            kind: *kind,
-            custom: false,
-            role: None,
-        })
-        .chain(s.accounts.iter().map(|a| Account {
-            code: a.code.clone(),
-            name: a.name.clone(),
-            kind: a.kind,
-            custom: true,
-            role: None,
-        }))
+        .map(|(code, name, kind)| Account::new(code.to_string(), name.to_string(), *kind, false, None))
+        .chain(s.accounts.iter().map(|a| Account::new(a.code.clone(), a.name.clone(), a.kind, true, None)))
         .chain(ROLE_ACCOUNTS.iter().filter_map(|(code, name, kind)| {
-            Some(Account {
-                code: role_code(&s.accounts, code)?,
-                name: name.to_string(),
-                kind: *kind,
-                custom: false,
-                role: Some(code),
-            })
+            Some(Account::new(role_code(&s.accounts, code)?, name.to_string(), *kind, false, Some(code)))
         }))
         .collect();
     all.sort_by(|a, b| a.code.cmp(&b.code));
-    all
+    statements::chosen(all, s)
+}
+
+impl Account {
+    /// An account with its default sub-type.
+    pub fn new(code: String, name: String, kind: AccountType, custom: bool, role: Option<&'static str>) -> Self {
+        let subtype = default_subtype(&code, role, kind);
+        Self { code, name, kind, custom, role, subtype }
+    }
 }
 
 /// The chart of a company with these accounts of its own (`chart` without the other settings).
@@ -492,11 +489,11 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
     for (code, name) in crate::bank::ledger_codes(st, ctx).await? {
         if !all.iter().any(|a| a.code == code) {
             // A credit card's code (2020–2049) is a liability.
-            all.push(Account { kind: kind_by_code(&code), code, name, custom: false, role: None });
+            all.push(Account::new(code.clone(), name, kind_by_code(&code), false, None));
         }
     }
     all.sort_by(|a, b| a.code.cmp(&b.code));
-    Ok(all)
+    Ok(statements::chosen(all, s))
 }
 
 /// Checks the accounts a purchase names (each an expense account of the chart). A line of a role category without one
@@ -587,13 +584,10 @@ impl Chart {
         Ok(Self::of(full_chart(st, ctx, &settings(st, ctx).await?).await?))
     }
     fn get(&self, code: &str) -> Account {
-        self.0.get(code).cloned().unwrap_or_else(|| Account {
-            code: code.into(),
-            name: code.into(),
-            kind: kind_by_code(code),
-            custom: false,
-            role: None,
-        })
+        self.0
+            .get(code)
+            .cloned()
+            .unwrap_or_else(|| Account::new(code.into(), code.into(), kind_by_code(code), false, None))
     }
 }
 
@@ -2921,13 +2915,15 @@ impl Books {
     pub fn account(&self, code: &str) -> Account {
         self.chart.get(code)
     }
-    /// Expense accounts holding depreciation and amortisation: 7200, the right-of-use role (7210) and the expense
-    /// account of each registered asset's class (EBITDA, `corporate_tax::period_input`).
+    /// Expense accounts holding depreciation and amortisation: 7200, the right-of-use role (7210), the expense
+    /// account of each registered asset's class and the accounts of sub-type `depreciation` (EBITDA,
+    /// `corporate_tax::period_input`).
     pub fn depreciation_codes(&self) -> std::collections::BTreeSet<String> {
         let mut out: std::collections::BTreeSet<String> =
             self.src.assets.iter().map(|a| a.data.terms.accounts().2.to_string()).collect();
         out.insert(acct::DEPRECIATION.into());
         out.extend(role_code(&self.src.custom, "7210"));
+        out.extend(self.chart.0.values().filter(|a| a.subtype == "depreciation").map(|a| a.code.clone()));
         out
     }
     /// The tax tags of the expenses `keep` selects, from postings already derived.
@@ -3451,7 +3447,8 @@ async fn accounts(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<R
             .map(|a| {
                 let b = balances.get(&a.code).copied().unwrap_or_default();
                 let natural = if matches!(a.kind, AccountType::Asset | AccountType::Expense) { b } else { -b };
-                json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "role": a.role, "balance": natural })
+                json!({ "code": a.code, "name": a.name, "type": a.kind, "custom": a.custom, "role": a.role,
+                        "subtype": a.subtype, "balance": natural })
             })
             .collect::<Vec<_>>()
     )))
@@ -3488,10 +3485,17 @@ async fn general_ledger_report(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Query(q): Query<ReportQuery>,
-) -> AppResult<Json<GeneralLedger>> {
+) -> AppResult<Response> {
     let r = report_ctx(&st, &ctx, &q).await?;
     let code = q.account.as_deref().ok_or_else(|| AppError::field("account", "required"))?;
-    Ok(Json(general_ledger_of(&r.postings, r.chart.get(code), r.from, r.to)))
+    let gl = general_ledger_of(&r.postings, r.chart.get(code), r.from, r.to);
+    match q.format.as_deref() {
+        None | Some("json") => Ok(Json(gl).into_response()),
+        Some(f) => {
+            let name = format!("general-ledger-{}-{}", gl.account.code, r.to);
+            statements::download(&st, &ctx, f, &name, statements::gl_sheet(&gl)).await
+        }
+    }
 }
 
 async fn list_postings(
@@ -4070,6 +4074,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/ledger/settings", get(get_settings).put(put_settings))
         .route("/api/companies/{cid}/ledger/accounts", get(accounts).post(add_account))
+        .route("/api/companies/{cid}/ledger/accounts/{code}", put(statements::classify))
         .route("/api/companies/{cid}/ledger/journals", get(list_journals).post(create_journal))
         .route("/api/companies/{cid}/ledger/journals/{id}/reverse", post(reverse_journal))
         .route("/api/companies/{cid}/ledger/postings", get(list_postings))
@@ -4085,6 +4090,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/ledger/reports/profit-and-loss", get(profit_and_loss_report))
         .route("/api/companies/{cid}/ledger/reports/balance-sheet", get(balance_sheet_report))
         .route("/api/companies/{cid}/ledger/reports/general-ledger", get(general_ledger_report))
+        .route("/api/companies/{cid}/ledger/reports/statement", get(statements::report))
 }
 
 pub const ROTATED: &[Rotated] = &[

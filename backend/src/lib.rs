@@ -31,6 +31,7 @@ pub mod corporate_tax;
 pub mod crm;
 pub mod crm_import;
 pub mod crypto;
+pub mod ct_schedule;
 pub mod custom_fields;
 pub mod customers;
 pub mod dbsc;

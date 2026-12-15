@@ -4,8 +4,33 @@ import type { Key } from '#lib/i18n/index.svelte.ts';
 
 export type Basis = 'accrual' | 'cash';
 export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense';
-/** `role`: kept for a role of the backend's ROLE_ACCOUNTS (interest income or expense), on its code or the next free one. */
-export type Account = { code: string; name: string; type: AccountType; custom: boolean; role?: string; balance?: string };
+/** `role`: kept for a role of the backend's ROLE_ACCOUNTS (interest income or expense), on its code or the next free one.
+ * `subtype`: where the statements show it (`SUBTYPES`; docs/LEDGER.md "Account sub-types"). */
+export type Account = { code: string; name: string; type: AccountType; custom: boolean; role?: string; subtype?: string; balance?: string };
+
+/** The sub-types an account of each type may have (the backend's `ledger::subtypes`). */
+export const SUBTYPES: Record<AccountType, string[]> = {
+	asset: ['current', 'cash', 'ppe', 'intangible', 'financial', 'non_current'],
+	liability: ['current', 'non_current', 'borrowings', 'borrowings_non_current'],
+	equity: ['share_capital', 'retained_earnings', 'other_equity'],
+	income: ['operating', 'interest', 'dividends', 'fx'],
+	expense: ['operating', 'salaries', 'depreciation', 'finance_cost', 'fx']
+};
+
+export type StatementKind = 'profit_and_loss' | 'balance_sheet' | 'trial_balance' | 'cash_flow' | 'changes_in_equity';
+/** A column: a period (`from`–`to`; a balance at `to` without `from`) or `total`, `change`, `percent`, `debit`, `credit`, an equity component. */
+export type StatementColumn = { key: string; from: string | null; to: string | null };
+/** `key`: the account's code for an `account` row, else the label's key; `amounts` follow the columns. */
+export type StatementRow = { kind: 'heading' | 'account' | 'line' | 'subtotal' | 'total'; key: string; name?: string; role?: string; amounts: (string | null)[] };
+/** `GET /ledger/reports/statement` (docs/LEDGER.md "Financial statements"). */
+export type Statement = {
+	kind: StatementKind;
+	layout: string;
+	basis: Basis;
+	columns: StatementColumn[];
+	rows: StatementRow[];
+	income?: { accrual: string; cash: string };
+};
 export type LedgerSettings = {
 	framework?: string;
 	basis: Basis;

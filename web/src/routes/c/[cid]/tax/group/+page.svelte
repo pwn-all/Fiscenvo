@@ -14,6 +14,7 @@
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import CtEmaraTax from '#lib/components/CtEmaraTax.svelte';
 
 	const cid = $derived(page.params.cid!);
 	let groups = $state<Group[] | null>(null);
@@ -362,6 +363,9 @@
 						<div class="skeleton" style="height: 240px"></div>
 					{/if}
 				</section>
+				{#if report?.schedule && report.tax_summary}
+					<CtEmaraTax schedule={report.schedule} summary={report.tax_summary} audit={{ required: !!report.audit?.required, reasons: report.audit?.required ? ['tax_group'] : [], audited: report.audit?.audited }} />
+				{/if}
 				<div class="row">
 					<button class="btn" onclick={openSetup}><Icon name="edit" size={18} />{t('tg.edit')}</button>
 					<button class="btn ghost" onclick={remove}><Icon name="trash" size={18} />{t('tg.remove')}</button>

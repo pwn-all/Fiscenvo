@@ -276,6 +276,10 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     tax credit; unused credit is carried forward and the oldest is used first, also in Tax Groups. It is not available
     with Small Business Relief, and the credits used must be repaid if, within five years of a claim, the company
     applies Small Business Relief, becomes a Qualifying Free Zone Person or stops being taxable.
+  - **The return as EmaraTax shows it**: the accounting schedule (profit or loss, other comprehensive income,
+    financial position, average employees, EBITDA, audit) and the tax summary lines 1–26 in whole dirhams, also for a
+    Tax Group's aggregated statements; Excel and PDF, sealed; a warning when audited statements are required (MD
+    84/2025).
 - **After filing**: an **FTA account** with what each return owes, payments (recorded or from the bank line), the
   late-payment penalty estimate (14% a year, monthly), credits with their five-year lapse, the FTA's offsets and refund
   applications; **voluntary disclosures** prepared from the filed figures with the 20-business-day deadline, the
@@ -375,7 +379,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - chart of accounts and journals;
   - prepaid expenses, accruals and deferred revenue by service period;
   - fixed assets with depreciation;
-  - profit and loss, balance sheet, trial balance and general ledger, on the accrual or cash basis.
+  - profit and loss, a classified balance sheet, cash flows (indirect method) and changes in equity under IFRS for
+    SMEs or IFRS 18, the trial balance and the general ledger, on the accrual or cash basis: by month, quarter or year
+    or beside earlier periods with the change, every amount opening its ledger, as PDF, Excel or CSV.
 - **Budgets** by account and month, drafted from last year's figures, with budget against actual
   by month, quarter or year to date ([details](docs/BUDGETS.md)).
 - **Custom reports**: your own tables and charts from invoices, expenses, payments, customers, ledger

@@ -463,6 +463,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         || (*method == Method::PUT && tail.starts_with("files/folders/"))
         // Custom field definitions are a setting; automation rules email customers and call webhooks.
         || (*method == Method::PUT && tail == "custom-fields")
+        // An account's sub-type is a ledger setting: it moves the statements and what Corporate Tax reads as interest.
+        || (*method == Method::PUT && tail.starts_with("ledger/accounts/"))
         || (first == "automation-rules" && !read)
         // Sanctions lists, UAE PASS, the ownership register and AML cases: a read token must not change them.
         || ((first == "screening" || first == "uaepass" || first == "registers" || first == "aml") && !read);
@@ -1408,6 +1410,9 @@ mod tests {
         let alert = p("/ledger/forecast-settings");
         assert!(!ok(Scope::Write, Method::PUT, &alert) && ok(Scope::Full, Method::PUT, &alert), "a policy setting");
         assert!(ok(Scope::Write, Method::POST, &p("/ledger/forecast-items")), "a what-if item is record data");
+        let subtype = p("/ledger/accounts/4150");
+        assert!(!ok(Scope::Write, Method::PUT, &subtype) && ok(Scope::Full, Method::PUT, &subtype), "a ledger setting");
+        assert!(ok(Scope::Write, Method::POST, &p("/ledger/accounts")), "a new account as before");
         for (m, tail) in [
             (Method::PUT, "/ct-profile"),
             (Method::POST, "/automation/run"),
