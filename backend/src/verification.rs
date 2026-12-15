@@ -315,11 +315,10 @@ pub async fn remind(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
             (&c.data.supplier_name, format!("{}/c/{}/suppliers/{}", st.cfg.public_url, ctx.id, c.supplier_id));
         let body = format!(
             "The supplier check for {name} expires on {until}. Review the supplier and record a new check if you still \
-             buy from them.\n\nتنتهي صلاحية التحقق من المورد {name} في {until}. يرجى مراجعة المورد وتسجيل تحقق جديد إذا \
-             كنت لا تزال تشتري منه.\n\n{link}{}",
+             buy from them.\n\nتنتهي صلاحية شيك المورد {name} في {until}. راجع المورد وسجل شيكًا جديدًا إذا كنت لا تزال تشتري منه.\n\n{link}{}",
             crate::mail::FOOTER
         );
-        let subject = "Supplier check expiring / انتهاء صلاحية التحقق من المورد".to_string();
+        let subject = "Supplier check expiring / انتهاء صلاحية شيك المورد".to_string();
         crate::mail::send_later(st, to.clone(), subject, body);
         ctx.audit(&st.db, "supplier.check_reminder", json!({"check_id":c.id})).await;
         sent += 1;

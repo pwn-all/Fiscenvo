@@ -1867,10 +1867,10 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .await?;
         let n = docs.len();
         let body = format!(
-            "{n} file(s) expire soon or have expired. Open Fiscenvo → Files → Expiring to see which.\n\n{n} ملف (ملفات) تنتهي صلاحيتها قريبًا أو انتهت. افتح Fiscenvo ← الملفات ← قاربت على الانتهاء لمعرفتها.{}",
+            "{n} file(s) expire soon or have expired. Open Fiscenvo → Files → Expiring to see which.\n\n{n} الملفات (الملف) ستنتهي صلاحيتها قريبًا أو انتهت صلاحيتها بالفعل. افتح Fiscenvo → الملفات → الملفات التي ستنتهي صلاحيتها لمعرفة أيها.{}",
             crate::mail::FOOTER
         );
-        if to.is_empty() || !crate::mail::send_later(st, to, "Files expiring / ملفات تنتهي صلاحيتها".into(), body)
+        if to.is_empty() || !crate::mail::send_later(st, to, "Files expiring / الملفات التي تنتهي صلاحيتها".into(), body)
         {
             continue;
         }

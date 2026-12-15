@@ -1439,12 +1439,11 @@ pub async fn bell(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 
 fn reminder_text(received: i64, issued: i64) -> (String, String) {
     (
-        "Cheques due this week / شيكات مستحقة هذا الأسبوع".into(),
+        "Cheques due this week / الشيكات المستحقة هذا الأسبوع".into(),
         format!(
             "Within {REMIND_DAYS} days {received} cheque(s) received reach their date (to deposit) and {issued} cheque(s) \
              issued fall due (keep the account funded). Open Fiscenvo → Bank → Cheques to see which.\n\n\
-             خلال {REMIND_DAYS} أيام يحين تاريخ {received} من الشيكات المستلمة (للإيداع) ويستحق {issued} من الشيكات \
-             الصادرة (حافظ على رصيد الحساب). افتح Fiscenvo ← البنك ← الشيكات لمعرفتها.{}",
+             في غضون {REMIND_DAYS} يومًا، تصل الشيكات المستلمة {received} إلى تاريخها (لإيداعها) وتصبح الشيكات الصادرة {issued} مستحقة الدفع (للحفاظ على رصيد الحساب). افتح Fiscenvo → «البنك» → «الشيكات» لمعرفة التفاصيل.{}",
             crate::mail::FOOTER
         ),
     )
@@ -2018,9 +2017,9 @@ mod tests {
     #[test]
     fn reminder_counts_are_bilingual() {
         let (subject, body) = super::reminder_text(3, 5);
-        assert!(subject.contains("Cheques due") && subject.contains("شيكات مستحقة"));
+        assert!(subject.contains("Cheques due") && subject.contains("الشيكات المستحقة"));
         for text in
-            ["7 days 3 cheque(s) received", "5 cheque(s) issued", "7 أيام", "3 من الشيكات المستلمة", "5 من الشيكات"]
+            ["7 days 3 cheque(s) received", "5 cheque(s) issued", "7 يومًا", "الشيكات المستلمة 3", "الشيكات الصادرة 5"]
         {
             assert!(body.contains(text), "{text}");
         }

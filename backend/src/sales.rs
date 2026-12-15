@@ -1312,7 +1312,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
         DocKind::Invoice => format!("Invoice {n} from {c}"),
     };
     let subject_ar = match f.kind {
-        _ if f.proforma => format!("فاتورة مبدئية {n} من {c}"),
+        _ if f.proforma => format!("فاتورة أولية {n} من {c}"),
         DocKind::Quote => format!("عرض سعر {n} من {c}"),
         DocKind::Order => format!("أمر البيع {n} من {c}"),
         DocKind::Delivery => format!("إشعار التسليم {n} من {c}"),
@@ -1324,7 +1324,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
     match f.kind {
         _ if f.proforma => {
             en.push(format!("{c} has sent you proforma invoice {n} for {total}."));
-            ar.push(format!("أرسلت إليكم {c} الفاتورة المبدئية {n} بمبلغ {total}."));
+            ar.push(format!("{c} أرسلت إليك فاتورة أولية {n} بقيمة {total}."));
             en.push("It is not a tax invoice.".into());
             ar.push("هذه ليست فاتورة ضريبية.".into());
         }
@@ -2811,12 +2811,11 @@ async fn credit_blocked(st: &AppState, ctx: &CompanyCtx, name: &str, rid: Uuid, 
         _ => return,
     };
     let link = format!("{}/c/{}/recurring/{rid}", st.cfg.public_url.trim_end_matches('/'), ctx.id);
-    let subject = format!("Recurring invoice held: credit limit / فاتورة متكررة موقوفة: حد الائتمان ({name})");
+    let subject = format!("Recurring invoice held: credit limit / الفواتير المتكررة المعلقة: الحد الائتماني ({name})");
     let body = format!(
         "The recurring invoice \"{name}\" of {date} was not issued: it would take the customer past its credit limit, \
          or the customer is on credit hold. The draft is kept and the schedule is paused. Review it here:\n{link}\n\n\
-         لم تصدر الفاتورة المتكررة \"{name}\" بتاريخ {date}: فهي تتجاوز حد الائتمان للعميل، أو أن العميل موقوف ائتمانيًا. \
-         حُفظت المسودة وأُوقف الجدول مؤقتًا. راجعها هنا:\n{link}{}",
+         لم يتم إصدار الفاتورة المتكررة \"{name}\" الخاصة بـ {date}: لأن ذلك سيؤدي إلى تجاوز العميل لحد الائتمان المسموح به، أو لأن حساب العميل موقوف مؤقتًا. يتم الاحتفاظ بالمسودة ويتم إيقاف الجدول مؤقتًا. راجعها هنا:\n{link}{}",
         crate::mail::FOOTER
     );
     crate::mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
@@ -3040,9 +3039,9 @@ struct Reminded {
 
 fn when(r: &Reminded) -> (String, String) {
     match r.days {
-        d if d > 0 => (format!("{d} days ago"), format!("قبل {d} يومًا")),
+        d if d > 0 => (format!("{d} days ago"), format!("{d} منذ أيام")),
         0 => ("today".into(), "اليوم".into()),
-        d => (format!("in {} days", -d), format!("بعد {} يومًا", -d)),
+        d => (format!("in {} days", -d), format!("في {} يومًا", -d)),
     }
 }
 
@@ -3071,12 +3070,14 @@ fn letter(
             subject_en = format!("Reminder: invoice {n} from {c} is overdue");
             subject_ar = format!("تذكير: الفاتورة {n} من {c} متأخرة");
             en.push(format!("This is a friendly reminder that invoice {n} for {total} was due on {d} ({w_en}). The balance due is {b}."));
-            ar.push(format!("نذكّركم بأن الفاتورة {n} بمبلغ {total} كانت مستحقة في {d} ({w_ar}). الرصيد المستحق {b}."));
+            ar.push(format!("هذا تذكير ودي بأن الفاتورة {n} الخاصة بـ {total} كان موعد استحقاقها في {d} ({w_ar}). الرصيد المستحق هو {b}."));
         } else {
             subject_en = format!("Reminder: invoice {n} from {c} is due on {d}");
-            subject_ar = format!("تذكير: الفاتورة {n} من {c} مستحقة في {d}");
+            subject_ar = format!("تذكير: الفاتورة {n} الصادرة عن {c} مستحقة الدفع في {d}");
             en.push(format!("This is a friendly reminder that invoice {n} for {total} is due on {d} ({w_en}). The balance due is {b}."));
-            ar.push(format!("نذكّركم بأن الفاتورة {n} بمبلغ {total} مستحقة في {d} ({w_ar}). الرصيد المستحق {b}."));
+            ar.push(format!(
+                "هذا تذكير ودي بأن الفاتورة {n} الخاصة بـ {total} مستحقة الدفع في {d} ({w_ar}). الرصيد المستحق هو {b}."
+            ));
         }
         en.push("If you have already paid, please ignore this message.".into());
         ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة.".into());
@@ -3093,24 +3094,24 @@ fn letter(
         subject_en = format!("Payment reminder: {k} invoices from {c}");
         subject_ar = format!("تذكير بالدفع: {k} فواتير من {c}");
         en.push(format!("This is a friendly reminder about {k} invoices on your account with {c}:"));
-        ar.push(format!("نذكّركم بالفواتير التالية ({k}) في حسابكم لدى {c}:"));
+        ar.push(format!("هذا تذكير ودي بشأن {k} الفواتير المسجلة في حسابك لدى {c}:"));
         let mut due: BTreeMap<&str, Decimal> = BTreeMap::new();
         for r in list {
             let (w_en, w_ar) = when(r);
             let (d, b) = (human_date(&r.due), format!("{} {}", r.currency, grouped(r.balance)));
             en.push(format!("• {}: {b} due on {d} ({w_en}) {}", r.number, r.url));
-            ar.push(format!("• {}: {b} مستحقة في {d} ({w_ar}) {}", r.number, r.url));
+            ar.push(format!("• {}: {b} مستحق في {d} ({w_ar}) {}", r.number, r.url));
             *due.entry(&r.currency).or_default() += r.balance;
         }
         let total: Vec<String> = due.iter().map(|(cur, x)| format!("{cur} {}", grouped(*x))).collect();
         en.push(format!("\nTotal due: {}.", total.join("; ")));
-        ar.push(format!("\nإجمالي المستحق: {}.", total.join("؛ ")));
+        ar.push(format!("\nالمبلغ الإجمالي المستحق: {}.", total.join("؛ ")));
         en.push("If you have already paid, please ignore this message. PDF copies are attached.".into());
-        ar.push("إذا كنتم قد سددتم المبلغ، يرجى تجاهل هذه الرسالة. نسخ PDF مرفقة.".into());
+        ar.push("إذا كنت قد سددت المبلغ بالفعل، فيرجى تجاهل هذه الرسالة. نسخ PDF مرفقة.".into());
     }
     if statement {
         en.push("Your statement of open items is attached.".into());
-        ar.push("كشف البنود المفتوحة في حسابكم مرفق.".into());
+        ar.push("مرفق طيه كشف حسابك الخاص بالبنود المفتوحة.".into());
     }
     let with = |lead: &str, body: Vec<String>| {
         let lead = if lead.is_empty() { String::new() } else { format!("{lead}\n\n") };
@@ -3856,10 +3857,10 @@ mod tests {
         assert!(subject.starts_with("Reminder: invoice INV-7") && subject.contains("تذكير"));
         assert!(body.starts_with("Thank you") && body.contains("AED 500.00") && body.contains("1 Nov 2026"));
         assert!(
-            body.contains("(14 days ago)") && body.contains("قبل 14 يومًا") && body.contains("Pay online: https://pay")
+            body.contains("(14 days ago)") && body.contains("14 منذ أيام") && body.contains("Pay online: https://pay")
         );
         let (subject, body) = letter("Falcon", &[r("INV-8", -3)], (String::new(), String::new()), None, false, "en");
-        assert!(subject.contains("is due on 1 Nov 2026") && body.contains("(in 3 days)") && !body.contains("قبل"));
+        assert!(subject.contains("is due on 1 Nov 2026") && body.contains("(in 3 days)") && !body.contains("منذ"));
         let (subject, body) = letter(
             "Falcon",
             &[r("INV-1", 35), r("INV-2", 10)],
@@ -3917,7 +3918,7 @@ mod tests {
         assert_eq!(subject, "Quotation INV-00007 from Falcon");
         assert!(!body.contains("قبل") && body.contains("A PDF copy is attached."));
         let (subject, body) = compose(&Facts { kind: DocKind::Order, proforma: true, date: None, ..f }, "both", None);
-        assert!(subject.starts_with("Proforma invoice INV-00007 from Falcon / فاتورة مبدئية"));
+        assert!(subject.starts_with("Proforma invoice INV-00007 from Falcon / فاتورة أولية"));
         assert!(body.contains("It is not a tax invoice.") && body.contains("هذه ليست فاتورة ضريبية."));
     }
 }

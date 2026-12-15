@@ -234,7 +234,7 @@ pub const ALERTS: &[Alert] = &[
         "supplier.bank_details_changed",
         To::Admins,
         "A supplier's bank details (IBAN or BIC) were changed, so supplier payments now go to another account. Confirm the change with the supplier through a contact you already know.",
-        "تم تغيير التفاصيل المصرفية للمورد (IBAN أو BIC)، لذا تُحوّل مدفوعات المورد الآن إلى حساب آخر. تأكد من التغيير مع المورد من خلال جهة اتصال تعرفها بالفعل.",
+        "تم تغيير التفاصيل المصرفية لأحد الموردين (رقم IBAN أو رمز BIC)، لذا تُحوّل مدفوعات المورد الآن إلى حساب آخر. قم بتأكيد التغيير مع المورد من خلال جهة اتصال تعرفها مسبقًا.",
     ),
     alert(
         "company.recovery_key_replaced",

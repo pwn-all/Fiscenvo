@@ -200,7 +200,7 @@ async fn registers_chain_history_boundaries_and_roles() {
     assert!(tasks.as_array().unwrap().iter().all(|t| t["source"] != "register:change:2026-06-01"));
     let (_, _, xlsx) = raw(&admin, &format!("{base}/registers/export?format=xlsx&lang=ar")).await;
     assert!(xlsx.windows("محمد".len()).any(|w| w == "محمد".as_bytes()), "the spreadsheet keeps the Arabic name");
-    let ar_header = "المستفيدون الحقيقيون";
+    let ar_header = "المالكين الفعليين";
     assert!(xlsx.windows(ar_header.len()).any(|w| w == ar_header.as_bytes()), "the Arabic export has Arabic headings");
     let (status, kind, pdf) = raw(&admin, &format!("{base}/registers/export?format=pdf&lang=ar")).await;
     assert!(status == StatusCode::OK && kind.contains("pdf") && pdf.starts_with(b"%PDF"), "an Arabic name in a PDF");
