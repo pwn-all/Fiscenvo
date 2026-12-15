@@ -268,7 +268,7 @@
 		try {
 			const list = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
 			others = list
-				.filter((x) => x.status === 'issued' && !x.debit_note && x.customer_id === inv.customer_id && x.currency === inv.currency && x.id !== inv.credit_note?.original_invoice_id)
+				.filter((x) => x.status === 'issued' && !x.debit_note && x.customer_id === inv.customer_id && x.currency === inv.currency && (x.principal_id || null) === (inv.principal_id || null) && x.id !== inv.credit_note?.original_invoice_id)
 				.map((x) => ({ id: x.id, number: x.number, issue_date: x.issue_date, total: x.total }));
 		} catch {
 			// The original invoice alone.

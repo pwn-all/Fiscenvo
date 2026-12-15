@@ -104,6 +104,9 @@ pub(super) async fn check(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, s: &Sto
     let docs = load_kinds(&mut *tx, ctx, s.kind == "self_billed").await?;
     for id in ids {
         let original = docs.iter().find(|o| o.id == id && o.issued()).ok_or_else(AppError::not_found)?;
+        if !original.doc.input.same_principal(&s.doc.input) {
+            return Err(AppError::field("credit_note.original_invoice_id", "invalid"));
+        }
         ensure_creditable(original)?;
     }
     let mut balances = history(&docs, s.doc.input.customer_id);

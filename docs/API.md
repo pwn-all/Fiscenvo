@@ -929,7 +929,7 @@ attachments?, embed_pdf?, issue_date_reason?`.
   number and date taken from the invoices); `422 credit_note.references.N.invoice_id: required | invalid |
   duplicate`, `credit_note.references: invalid` with asset or advance lines. Issuing settles the original first,
   then these in order. The credit must fit the remaining taxable amounts, VAT and returned quantities across
-  all references (`409 credit_exceeds_original`). A write-off blocks a credit until reversed or recovered.
+  all references (`409 credit_exceeds_original`). All references and applications must have the same principal. A write-off blocks a credit until reversed or recovered.
 - `issue_date_reason`: why an e-invoice is dated another day than it is issued (up to 500). From the company's
   mandatory e-invoicing go-live an e-invoice dated another day without it is `422 issue_date: must_be_today`
   ([E-INVOICING.md](E-INVOICING.md#issue-date)).

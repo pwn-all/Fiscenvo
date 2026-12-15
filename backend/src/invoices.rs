@@ -581,6 +581,11 @@ impl InvoiceInput {
     pub fn agent(&self) -> bool {
         self.flag(pint_ae::FLAG_AGENT)
     }
+    /// Art. 9(1): only the principal reports a disclosed agent's supplies.
+    fn same_principal(&self, other: &Self) -> bool {
+        self.agent() == other.agent() && self.principal_id == other.principal_id
+    }
+
     /// A deemed supply (flag 2, Decree-Law Art. 11): goods or services given away or put to private use.
     pub fn deemed(&self) -> bool {
         self.flag(pint_ae::FLAG_DEEMED)
@@ -1312,7 +1317,7 @@ impl Stored {
             "number": self.number, "issue_date": self.doc.input.issue_date, "due_date": self.doc.input.due_date,
             "currency": self.doc.input.currency, "customer_id": self.doc.input.customer_id, "customer_name": customer_name, "total": t.tax_inclusive, "due": t.due,
             "total_aed": t.tax_inclusive_aed, "einvoice_status": self.doc.einvoice.status, "overdue": self.overdue(&t, today),
-            "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c,
+            "einvoice_env": self.doc.einvoice.env(), "b2c": self.doc.b2c, "principal_id": self.doc.input.principal_id,
             "einvoice_due": self.doc.einvoice_due, "einvoice_excluded": self.doc.excluded(),
             "einvoice_late": due_unsent(&self.doc).is_some_and(|d| d < today),
             "imported_cutover": self.imported.map(|d| d.to_string()), "debit_note": self.doc.input.debit_note.is_some(),
@@ -2676,6 +2681,7 @@ pub(crate) async fn issue_loaded(
             || o.kind != invoice
             || o.doc.input.credit()
             || o.doc.input.customer_id != s.doc.input.customer_id
+            || !o.doc.input.same_principal(&s.doc.input)
         {
             return Err(invalid());
         }
@@ -3097,10 +3103,12 @@ async fn credit_references(
             || o.doc.input.debit_note.is_some()
             || o.doc.input.deposit
             || o.doc.input.customer_id != s.doc.input.customer_id
+            || !o.doc.input.same_principal(&s.doc.input)
             || o.doc.input.currency != s.doc.input.currency
             || o.doc.fx() != s.doc.fx()
             || Some(o.doc.b2c) != b2c
             || Some(o.doc.deemed) != deemed
+            || o.doc.intra_group != s.doc.intra_group
             || excluded != *exclusion
             || o.doc.bad_debts().unrecovered > Decimal::ZERO
             || o.imported.is_some()
@@ -3927,7 +3935,12 @@ pub async fn apply_credit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ApplyI
         .ok_or_else(|| AppError::field("invoice_id", "required"))?;
     let mut inv = load(st, ctx, target).await.map_err(|_| AppError::field("invoice_id", "invalid"))?;
     let (a, b) = (&inv.doc.input, &cn.doc.input);
-    if !inv.issued() || inv.kind != "invoice" || a.currency != b.currency || a.customer_id != b.customer_id {
+    if !inv.issued()
+        || inv.kind != "invoice"
+        || a.currency != b.currency
+        || a.customer_id != b.customer_id
+        || !a.same_principal(b)
+    {
         return Err(AppError::field("invoice_id", "invalid"));
     }
     let held = crate::payments::held_by_refunds(st, ctx, &cn).await?;

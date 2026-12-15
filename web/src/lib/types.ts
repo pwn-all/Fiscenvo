@@ -639,6 +639,7 @@ export type InvoiceSummary = {
 	einvoice_excluded?: string | null;
 	imported_cutover?: string | null;
 	overdue: boolean;
+	principal_id?: string | null;
 	debit_note?: boolean;
 	/** Our sale a customer raised for us under self-billing (never sent from here). */
 	raised_by_buyer?: boolean;

@@ -893,3 +893,22 @@ async fn unapplied_multi_invoice_credit_keeps_the_secondary_supply_credited() {
         .await;
     assert_eq!(field(&off, "amount").as_deref(), Some("credited"));
 }
+
+#[tokio::test]
+async fn credit_cannot_mix_principals() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let principal =
+        customer(&mut b, &base, json!({"name":"Principal","legal_name":"Principal LLC","trn":"100555666700003"})).await;
+    let mut body = invoice(&buyer, "2026-01-10", json!([line("Work", "S", "100", "S")]));
+    let a = id(&issued(&mut b, &base, body.clone()).await);
+    body["principal_id"] = json!(principal);
+    let second = id(&issued(&mut b, &base, body).await);
+    let mut note = b.ok("POST", &format!("{base}/invoices/{a}/credit-note"), None).await;
+    let path = format!("{base}/invoices/{}", id(&note));
+    note["credit_note"]["references"] = json!([{"invoice_id":second}]);
+    note["lines"][0]["unit_price"] = json!("200");
+    b.ok("PUT", &path, Some(note)).await;
+    let err = b.call("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(field(&err, "credit_note.references.0.invoice_id").as_deref(), Some("invalid"));
+}

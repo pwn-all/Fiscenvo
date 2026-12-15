@@ -336,7 +336,7 @@
 		try {
 			const all = await get<InvoiceSummary[]>(`/api/companies/${cid}/invoices?kind=invoice`);
 			openInvoices = all.filter(
-				(i) => i.status === 'issued' && i.customer_id === cn.customer_id && i.currency === cn.currency && Number(i.due) > 0
+				(i) => i.status === 'issued' && i.customer_id === cn.customer_id && i.currency === cn.currency && (i.principal_id || null) === (cn.principal_id || null) && Number(i.due) > 0
 			);
 		} catch (e) {
 			return toastError(e);

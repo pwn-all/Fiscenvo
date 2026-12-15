@@ -614,7 +614,7 @@ document states a moment that never existed; a sale a till made without the netw
 "References to these multiple electronic Tax Invoices can be provided in one electronic Tax Credit Note" (MoF
 guidelines §12.2(3)). A credit note names its original invoice and, in `credit_note.references`, the other issued
 invoices it also credits (the editor's *Also credits* list: the customer's other issued invoices in the currency).
-Each must be an issued invoice of the same buyer, currency and rate, booked and e-invoiced as the original (a
+Each must be an issued invoice of the same buyer, principal, currency and rate, booked and e-invoiced as the original (a
 consumer's, a deemed supply, an excluded transaction alike), not an advance, not written off; otherwise `422
 credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices. Not with lines
 returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
