@@ -249,6 +249,38 @@ export type TaxGroupReport = {
 	schedule?: import('./types.ts').CtSchedule;
 	tax_summary?: import('./types.ts').CtSummaryLine[];
 	audit?: { required: boolean; audited: boolean | null };
+	/** A filed return's voluntary disclosures, oldest first. */
+	disclosures?: GroupDisclosureView[];
+	/** Filed returns before an open one whose losses no longer add up after a disclosure (each needs its own). */
+	losses_changed?: string[];
+	/** Members whose own disclosure changed the losses they brought into the group, against what is declared. */
+	pre_grouping_changed?: { company: string; declared: string; corrected: string }[];
+};
+
+/** A group return's figures before or after a voluntary disclosure (backend `disclosures::shown`). */
+export type DisclosedCt = {
+	taxable_income: string;
+	income_before_losses: string;
+	losses: { available: string; used: string; created: string; forfeited: string; carried_forward: string };
+	tax_due: string;
+	payable: string;
+	ct_result: CtResult;
+};
+
+/** A voluntary disclosure of a filed group return, worked out or as submitted (backend tax_group.rs `disclosure_json`). */
+export type GroupDisclosureView = {
+	rows: { company: string; amount: string; note: string }[];
+	reason: string;
+	aware_on: string;
+	submitted_on?: string | null;
+	reference?: string | null;
+	deadline: string;
+	payment_due?: string | null;
+	before: DisclosedCt;
+	after: DisclosedCt;
+	difference: string;
+	route: 'required' | 'optional' | 'next_return';
+	penalty: { months: number; audit: boolean; amount: string };
 };
 
 // R&D Tax Credit (Cabinet Decision 215/2025, Ministerial Decision 24/2026; backend corporate_tax.rs `rd_credit`).

@@ -106,6 +106,7 @@
 					<label class="check"><input type="checkbox" bind:checked={p.exempt} /><span>{t('ctp.exempt')}</span></label>
 					{#if p.entity !== 'natural_person'}
 						<label class="check"><input type="checkbox" bind:checked={p.listed} /><span>{t('ctp.listed')}</span></label>
+						<label class="check"><input type="checkbox" bind:checked={p.regulated} /><span>{t('ctp.regulated')}</span></label>
 					{/if}
 				</div>
 				{#if p.exempt}

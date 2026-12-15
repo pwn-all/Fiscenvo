@@ -1155,9 +1155,11 @@ taxable income before losses, losses used, the loss of the period and the losses
 change to the losses alone is submitted even with no tax difference: later periods are taxed on it. Later open
 returns start from the corrected losses. A return approved or filed in between keeps the losses it used and passes the
 rest on; when it used more than is now there, or less than it had to, the open return flags it
-(`ct_filed_return_losses_changed`) for a disclosure of its own. Under Small Business Relief a period still neither uses
-nor creates losses (Art. 21(2)(d)). A Tax Group's return is not disclosed here
-([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)).
+(`ct_filed_return_losses_changed`) for a disclosure of its own, which then starts from the losses that reach it now,
+not those it carried in when filed. Losses given back keep the period they arose in; a return whose ownership
+continuity failed passes none on. Under Small Business Relief a period still neither uses nor creates losses (Art.
+21(2)(d)). A Tax Group's return is disclosed on the group's page the same way, member by member, with the members'
+pre-grouping losses ([CORPORATE-TAX.md](CORPORATE-TAX.md#tax-groups)).
 
 The corrected tax limits the foreign tax credit per source, then the R&D credits applied oldest first
 (CT Law Arts. 44 and 47, Cabinet Decision 215/2025 Art. 6). Unused foreign tax credit lapses. Unused R&D credit

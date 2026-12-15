@@ -1976,6 +1976,48 @@ fn rd_claim(input: &mut corporate_tax::Input, carried: &corporate_tax::RdCarry, 
     dropped.iter().map(|p: &corporate_tax::RdSpend| p.project_id.to_string()).collect()
 }
 
+/// A Corporate Tax result from a return's approved figures (or a disclosure's). One kept before `continuity_failed` was
+/// recorded takes it from the return's answer, which alone decided when nothing was carried in (`register_continuity`).
+pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
+    let mut r = corporate_tax::Result::deserialize(&figures["ct_result"]).ok()?;
+    if figures["ct_result"].get("continuity_failed").is_none() {
+        r.continuity_failed = r.taxable_person && figures["inputs"]["loss_continuity"] == json!(false);
+    }
+    Some(r)
+}
+
+/// The losses the filed Corporate Tax return starting `start` carries in now, when a submitted disclosure of an earlier
+/// return changed them: the oldest such disclosure's corrected result passed through the returns approved or filed after
+/// it (`corporate_tax::losses_through`), as `ct_figures` replays them. `None` without one: the return's own as filed.
+// shortcut: a period between that is neither approved nor filed here ends the chain (it would need its books replayed):
+// the return then starts from what it carried in when filed. Returns are filed in order, so this is not expected.
+pub(crate) async fn ct_carried_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+) -> AppResult<Option<Vec<corporate_tax::LossBlock>>> {
+    // In submission order: the last one of a period wins.
+    let corrected: BTreeMap<Date, Value> = crate::disclosures::load_all(st, ctx)
+        .await?
+        .into_iter()
+        .filter(|d| d.kind == "ct" && d.status == "submitted" && d.period_start < start)
+        .filter_map(|d| Some((d.period_start, d.data.figures?)))
+        .collect();
+    let Some((first, r)) = corrected.iter().next().and_then(|(p, f)| Some((*p, ct_result(f)?))) else {
+        return Ok(None);
+    };
+    let s = require_settings(st, ctx).await?;
+    let (mut q, mut carry) = (ct_period(&s, first), r.losses_after);
+    while let Some(next) = q.end.next_day().filter(|d| *d < start) {
+        q = ct_period(&s, next);
+        let past = load(st, ctx, "ct", q).await?;
+        let figures = corrected.get(&q.start).or(past.data.approved.as_ref().map(|a| &a.figures));
+        let Some(r) = figures.and_then(ct_result) else { return Ok(None) };
+        carry = corporate_tax::losses_through(&r, &carry, q.end).0;
+    }
+    Ok((q.end.next_day() == Some(start)).then_some(carry))
+}
+
 async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> AppResult<(Value, Vec<Check>)> {
     let s = settings(&st.db, ctx.id)
         .await?
@@ -2033,8 +2075,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         let q = *q;
         let past = load(st, ctx, "ct", q).await?;
         let approved = past.data.approved.as_ref().map(|a| &a.figures);
-        let snapshot = corrected.get(&q.start).or(approved).map(|a| &a["ct_result"]).filter(|r| r.is_object());
-        let snapshot: Option<corporate_tax::Result> = snapshot.and_then(|r| serde_json::from_value(r.clone()).ok());
+        let snapshot = corrected.get(&q.start).or(approved).and_then(ct_result);
         let filed = snapshot.is_some();
         let result: corporate_tax::Result = match snapshot {
             Some(r) => r,
@@ -2148,7 +2189,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let parties = &profile.related_parties;
     let txns =
         transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
-    let tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    let mut tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    // Art. 36(6): no Market Value limit on payments to Connected Persons, so no add-back of theirs either.
+    let connected_exempt = profile.connected_limit_exempt();
+    let mut connected_excess_dropped = false;
+    if connected_exempt {
+        tp.without_connected_limit();
+        connected_excess_dropped = adjustments.remove("connected_excess").is_some_and(|x| !x.is_zero());
+    }
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(parties, &inp.expenses);
     for (key, amount) in [("tp_upward", tp.upward), ("tp_downward", tp.downward)] {
         if !amount.is_zero() {
@@ -2257,7 +2305,14 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let connected_paid = pl.tax.connected_persons.max(connected_paid);
     let market_values =
         tp.connected.iter().any(|c| c.recorded.as_ref().is_some_and(|v| v.market_expenditure.is_some()));
-    if connected_paid > Decimal::ZERO && !f.data.adjustments.contains_key("connected_excess") && !market_values {
+    if connected_excess_dropped {
+        check(&mut checks, "ct_connected_excess_exempt", "warning", vec!["connected_excess".into()]);
+    }
+    if !connected_exempt
+        && connected_paid > Decimal::ZERO
+        && !f.data.adjustments.contains_key("connected_excess")
+        && !market_values
+    {
         check(&mut checks, "ct_connected_persons_review", "warning", vec![connected_paid.to_string()]);
     }
     check(&mut checks, "ct_connected_untagged", "warning", untagged.iter().map(Uuid::to_string).collect());
@@ -3129,7 +3184,10 @@ pub(crate) async fn group_tp(
     let mut txns =
         transfer_pricing::collect(parties, &inp.invoices, &inp.expenses, &f.data.tp_overrides, &f.data.tp_manual);
     txns.retain(|t| !t.id.is_some_and(&removed));
-    let tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    let mut tp = transfer_pricing::schedule(parties, &txns, &f.data.tp_values);
+    if profile.connected_limit_exempt() {
+        tp.without_connected_limit();
+    }
     Ok((tp.upward, tp.downward))
 }
 
@@ -3193,12 +3251,18 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
         if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
             l.retain(|k, _| a.contains_key(k));
         }
-        // The breakdown of credits used was absent on older approvals. The totals still compare.
-        for path in ["/rd", "/ct_result/rd"] {
-            if approved.pointer(path).is_some_and(|s| s.get("used_from").is_none())
+        // The breakdown of credits used and the losses brought in were absent on older approvals. The totals still
+        // compare.
+        for (path, key) in [
+            ("/rd", "used_from"),
+            ("/ct_result/rd", "used_from"),
+            ("/ct_result", "losses_brought_in"),
+            ("/ct_result", "continuity_failed"),
+        ] {
+            if approved.pointer(path).is_some_and(|s| s.get(key).is_none())
                 && let Some(s) = live.pointer_mut(path).and_then(Value::as_object_mut)
             {
-                s.remove("used_from");
+                s.remove(key);
             }
         }
         for v in [&mut live, &mut approved] {

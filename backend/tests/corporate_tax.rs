@@ -1161,6 +1161,54 @@ async fn a_disclosure_that_changes_a_loss_carries_it_on() {
     assert_eq!(losses(&f)[1], "0.00");
     let flagged = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_filed_return_losses_changed");
     assert_eq!(flagged.map(|c| c["refs"].clone()), Some(json!(["2027-01-01"])), "{}", f["checks"]);
+
+    // 2027's own disclosure starts from the 500,000 that 2026 now leaves it, not the 800,000 it carried in when filed:
+    // 1,000,000 less leaves 400,000 of income, 300,000 of it (75%) relieved by the 2026 loss; the 200,000 left keeps
+    // its date (2026), not CT's start. 2028 then receives it and is no longer told 2027 does not add up.
+    let vd = disclose(&mut ceo, &base, &ct27, "-1000000", "2026-12-05").await;
+    assert_eq!(
+        losses(&vd["after"]),
+        ["400000.00", "300000.00", "0.00", "200000.00", "100000.00", "0.00"],
+        "{}",
+        vd["after"]
+    );
+    assert_eq!(
+        vd["after"]["ct_result"]["losses_after"],
+        json!([{ "origin_end": "2026-12-31", "amount": "200000.00" }])
+    );
+    let f = ceo.ok("GET", &ct28, None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "200000.00", "{}", f["ct"]["losses"]);
+    assert!(!has_check(&f, "ct_filed_return_losses_changed"), "{}", f["checks"]);
+}
+
+/// A return whose ownership continuity failed passes nothing on (Art. 39), even when it had no losses then: 2027 said
+/// more than 50% changed hands while nothing was carried in, and was filed; a disclosure then gives 2026 a loss of
+/// 800,000, which does not reach 2028.
+#[tokio::test]
+async fn a_loss_restored_later_does_not_pass_a_return_whose_continuity_failed() {
+    let Some(mut ceo) = owner("ct-vd-cont").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let (ct26, ct27, ct28) = (
+        format!("{base}/filings/ct/2026-01-01"),
+        format!("{base}/filings/ct/2027-01-01"),
+        format!("{base}/filings/ct/2028-01-01"),
+    );
+    for (date, amount) in [("2026-03-15", "500000"), ("2027-03-15", "1000000"), ("2028-03-15", "1000000")] {
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, "1010", "4000", amount))).await;
+    }
+    approve(&mut ceo, &ct26).await;
+    ceo.ok("POST", &format!("{ct26}/mark-filed"), Some(json!({ "reference": "CT-26", "filed_at": "2026-12-01" })))
+        .await;
+    ceo.ok("PUT", &ct27, Some(json!({ "adjustments": {}, "ct": { "loss_continuity": false } }))).await;
+    approve(&mut ceo, &ct27).await;
+    ceo.ok("POST", &format!("{ct27}/mark-filed"), Some(json!({ "reference": "CT-27", "filed_at": "2026-12-02" })))
+        .await;
+    let vd = disclose(&mut ceo, &base, &ct26, "-1300000", "2026-12-03").await;
+    assert_eq!(vd["after"]["losses"]["carried_forward"], "800000.00");
+    let f = ceo.ok("GET", &ct28, None).await;
+    assert_eq!(f["ct"]["losses"]["available"], "0.00", "{}", f["ct"]["losses"]);
+    assert!(!has_check(&f, "ct_filed_return_losses_changed"), "{}", f["checks"]);
 }
 
 /// The return as EmaraTax shows it (B117; docs/CORPORATE-TAX.md "The return as EmaraTax shows it"): sales, cost of
