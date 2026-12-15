@@ -271,7 +271,9 @@ pub async fn put(
 }
 
 /// The members whose books a VAT return of `[start, end]` of `ctx` pools: `None` outside a group. The group's return
-/// is opened only from its representative, by an owner of every member in a browser session (their keys).
+/// is opened only from its representative; each other member is read with the key of the person preparing it, an
+/// owner of that member in a browser session, else with the grant that member's owner made for the group return
+/// (`put_grant`), and only while that member's own sealed registration is this group's.
 pub async fn participants(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -295,17 +297,88 @@ pub async fn participants(
                 "A member joined or left the VAT group within these dates: split them on that day",
             ));
         }
-        let c = owner(st, &ctx.auth, m.company).await.map_err(|_| {
-            AppError::new(
-                StatusCode::FORBIDDEN,
-                "vat_group_owner",
-                "The VAT group's return is prepared by an owner of every member, signed in",
-            )
-        })?;
-        if load(st, &c).await?.as_ref() != Some(&g) {
-            return Err(AppError::conflict("vat_group_changed", "Review VAT group membership"));
-        }
-        members.push(c);
+        members.push(member_ctx(st, ctx, &g, m.company).await?);
     }
     Ok(Some((g, members)))
+}
+
+/// Member `company` of group `g` for the group's return at its representative `ctx`: read with the key of the person
+/// preparing it when they are an owner of that member in a browser session, the representative itself as `ctx`, else
+/// with the grant that member's owner made (`put_grant`); only while the member's own sealed registration is `g`.
+pub(crate) async fn member_ctx(st: &AppState, ctx: &CompanyCtx, g: &Group, company: Uuid) -> AppResult<CompanyCtx> {
+    let c = match owner(st, &ctx.auth, company).await {
+        Ok(c) => c,
+        // The representative's own books: whoever may prepare its return reads them already.
+        Err(_) if company == ctx.id => ctx.clone(),
+        Err(_) => crate::plugins::jobs::company_ctx(st, crate::plugins::jobs::Grant::VatGroup, company).await.map_err(
+            |_| {
+                AppError::new(
+                    StatusCode::FORBIDDEN,
+                    "vat_group_owner",
+                    "The VAT group's return needs an owner of every member signed in, or each member owner's grant",
+                )
+            },
+        )?,
+    };
+    if load(st, &c).await?.as_ref() != Some(g) {
+        return Err(AppError::conflict("vat_group_changed", "Review VAT group membership"));
+    }
+    Ok(c)
+}
+
+/// Settings → Tax, "VAT group return": whether this member's owner granted the representative's return access
+/// (`put_grant`) and whether it can be granted here.
+async fn grant_out(st: &AppState, ctx: &CompanyCtx) -> AppResult<serde_json::Value> {
+    let on: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vat_group_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let group = load(st, ctx).await?;
+    let member = group.as_ref().is_some_and(|g| g.representative != ctx.id && g.member(ctx.id).is_some());
+    Ok(json!({ "available": st.cfg.plugins.key.is_some(), "on": on, "member": member,
+               "representative": group.filter(|_| member).map(|g| g.representative) }))
+}
+
+pub async fn get_grant(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(grant_out(&st, &ctx).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct GrantIn {
+    on: bool,
+}
+
+/// Grants (or revokes) the representative's VAT group return this member's company key: whoever prepares the group's
+/// return or FAF at the representative then reads this member's books without an owner of it signed in. The owner's
+/// own decision in a session of their own: never an admin, never an API token. Revoking deletes the sealed copy and
+/// rotates the key.
+pub async fn put_grant(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<GrantIn>,
+) -> AppResult<Json<serde_json::Value>> {
+    if ctx.auth.token.is_some() {
+        return Err(AppError::forbidden());
+    }
+    ctx.require(Role::Owner)?;
+    if req.on && !load(&st, &ctx).await?.is_some_and(|g| g.representative != ctx.id && g.member(ctx.id).is_some()) {
+        return Err(AppError::conflict("not_vat_group_member", "Only a member of a registered VAT group grants this"));
+    }
+    let had: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vat_group_grants WHERE company_id = $1)")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let rotated =
+        crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::VatGroup, req.on)
+            .await?;
+    tx.commit().await?;
+    let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
+    match (had, req.on) {
+        (false, true) => ctx.audit(&st.db, "vat_group.access_granted", json!({})).await,
+        (true, false) => ctx.audit(&st.db, "vat_group.access_revoked", json!({})).await,
+        _ => {}
+    }
+    Ok(Json(grant_out(&st, &ctx).await?))
 }

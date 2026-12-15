@@ -324,6 +324,36 @@ pub fn credit_lapses(
 }
 
 /// One notice, in English and Arabic, with its link: the subject and the body.
+/// An e-invoicing date of the company's phase ahead (`mandate::automate`; MD 244/2025 Art. 5(1) as amended by MD
+/// 66/2026): appointing a provider (`einvoicing_asp_deadline*`) or the go-live (`einvoicing_golive`).
+pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String) {
+    let (who_en, who_ar) = match code {
+        "einvoicing_asp_deadline_large" => ("Revenue of AED 50 million or more", "إيرادات 50 مليون درهم أو أكثر"),
+        "einvoicing_asp_deadline_government" => ("Government Entities", "الجهات الحكومية"),
+        _ => ("Revenue under AED 50 million", "إيرادات أقل من 50 مليون درهم"),
+    };
+    let (en, ar) = if code == "einvoicing_golive" {
+        (
+            format!(
+                "E-invoicing becomes mandatory for your business on {due}: from then on every invoice and credit note to a business goes through your service provider."
+            ),
+            format!(
+                "تصبح الفوترة الإلكترونية إلزامية لأعمالك اعتبارًا من {due}: ومن ذلك التاريخ تمر كل فاتورة وإشعار دائن لعميل تجاري عبر مزوّد الخدمة."
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Appoint an accredited e-invoicing service provider (ASP) by {due} ({who_en}). Record the date in Settings → E-invoicing once done."
+            ),
+            format!(
+                "عيّن مزوّد خدمة فوترة إلكترونية معتمدًا (ASP) قبل {due} ({who_ar}). سجّل التاريخ في الإعدادات ← الفوترة الإلكترونية بعد ذلك."
+            ),
+        )
+    };
+    notice(&format!("E-invoicing deadline {due} / موعد الفوترة الإلكترونية"), &en, &ar, link)
+}
+
 pub fn notice(subject: &str, en: &str, ar: &str, link: &str) -> (String, String) {
     (subject.to_string(), format!("{en}\n{link}\n\n{ar}\n{link}{FOOTER}"))
 }

@@ -12,6 +12,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import StepLegal from '#lib/components/StepLegal.svelte';
 	import StepTax from '#lib/components/StepTax.svelte';
+	import VatGroupGrant from '#lib/components/VatGroupGrant.svelte';
 	import StepAddress from '#lib/components/StepAddress.svelte';
 	import StepBranding from '#lib/components/StepBranding.svelte';
 	import { useDirhamSign } from '#lib/format.ts';
@@ -376,6 +377,7 @@
 						{#if manageTax}<div class="row end"><button class="btn primary" type="submit">{t('common.save')}</button></div>{/if}
 					</form>
 				</section>
+				<VatGroupGrant {cid} />
 				<PublicHolidays {cid} manage={manageTax} />
 				<VatRecoverySettings {cid} />
 				<History {cid} kind="tax_settings" id={cid} />

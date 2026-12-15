@@ -85,6 +85,14 @@ key). It decides when the checks, deadlines and notices of this page start:
 - **Getting ready**: the day the ASP was appointed (the reminder to appoint one stops), the day of
   onboarding through EmaraTax, and whether the ASP confirmed the Peppol participant identifier.
 
+**Notices and reminder emails.** Until they pass, the dashboard and the bell show the day to appoint the ASP of the
+company's phase (`einvoicing_asp_deadline_large`: Revenue of AED 50 million or more, 30 October 2026;
+`einvoicing_asp_deadline`: under AED 50 million, 31 March 2027; `einvoicing_asp_deadline_government`: Government
+Entities, 31 March 2027; until the appointment is recorded) and its mandatory date (`einvoicing_golive`). The same
+dates are emailed to owners and admins 90, 30 and 7 days before each, once per stage (`reminder_log`, audited
+`einvoicing.reminder_sent`), from the automation run (the profile is sealed), unless **Settings → Tax → Email
+reminders** is off. A company that sells only to consumers gets neither.
+
 The go-live (`filings::einvoicing_golive`) is the voluntary start, else the mandatory date; the VAT return's
 e-invoice checks, the [deadlines](#deadlines-and-penalties) and the dashboard notices use it. Changing the
 profile never changes a filed return (it keeps its approved figures and checks).
@@ -778,7 +786,17 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   `GET /invoices?direction=incoming&tin=…` and `/credit-notes?…`, then `GET /{invoices|credit-notes}/{uuid}/source`
   for each new one's XML. A-Cube has no cursor or date filter: pages are read newest first until a page holds
   only documents already here (when its dates show it is newest first), at most 10 a fetch
-  ([INBOUND.md](INBOUND.md#from-the-provider)).
+  ([INBOUND.md](INBOUND.md#from-the-provider)). The same document under a second A-Cube reference is matched by its
+  UUID and sender, kept once and its new reference remembered, so it is not downloaded again.
+- **Registration at A-Cube** (Settings → E-invoicing, owners and admins; `GET …/einvoicing/registration`): the
+  company's legal entity as A-Cube holds it, found by TIN among the account's (`GET /legal-entities`, the OpenAPI's
+  `LegalEntityOutput`): its onboarding status (`Reserved`, `Pending`, `Active`, `Inactive`), whether it is enabled,
+  the legal name and VAT TRN A-Cube took from EmaraTax, the Peppol capabilities it publishes for receiving, and when
+  it last published them. A legal name or TRN that differs from the company profile is named: after a change of
+  registered data the FTA confirmed, it shows whether A-Cube has it. *Publish on Peppol again*
+  (`POST …/einvoicing/registration/sync`, an admin, token `full`, audited `einvoicing.capabilities_published`)
+  calls A-Cube's `POST /legal-entities/{uuid}/sync`, which pushes the current capabilities to the Peppol SMP.
+  A-Cube's API offers no way to send it changed registered data: those reach it from EmaraTax.
 - **Terms**: A-Cube publishes no API terms that restrict client software; its
   [partner programme](https://www.acubeapi.com/en/partners) and [privacy policy](https://www.iubenda.com/privacy-policy/43171605)
   are public. Pricing for production is by agreement with A-Cube.
@@ -1080,8 +1098,12 @@ then on it is an e-invoice like any other (Art. 4(3)).
 group's, and its TIN, its e-invoicing identifier, is the first 10 digits of its own Corporate Tax TRN, not the
 group representative's (MoF Mandatory Fields v1.1 §2; Guidelines §13.2). The TIN then defaults from the
 Corporate Tax TRN, never from the VAT TRN, and saving the profile without either is refused (`422 tin:
-required`). The seller's second tax identifier that PINT AE allows for group members (IBT-032, optional) is not
-written. Once the group is registered on **Consolidation** ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)),
+required`). The seller's tax registration identifier (IBT-032) is not written: PINT AE 1.0.4 does not allow
+it next to the group TRN (IBR-134-AE: the seller VAT identifier IBT-031 is required on a tax invoice; IBR-178-AE
+and IBR-133-AE: with IBT-032 present, no seller tax scheme may be `VAT`), so a member writes the group TRN as
+IBT-031 and its own TIN as its endpoint (IBT-034), which is what identifies it on Peppol
+([rules](https://docs.peppol.eu/poac/ae/pint-ae/trn-invoice/rule/PINT-jurisdiction-aligned-rules/), checked
+15 December 2026). Once the group is registered on **Consolidation** ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)),
 a member's documents carry the registration's group TRN from its first day in the group whatever TRN its profile
 holds, so the profile may keep the member's own TRN (consolidation then tells the members apart), and a sale to
 another member is excluded as `tax_group` and issued out of scope without the customer being marked.
@@ -1100,7 +1122,8 @@ the two dates is changed). Until then the dashboard and the bell show the next d
 shows its penalty, AED 250 a day up to AED 5,000 a calendar month (CD 173/2026), for the days from the company's
 mandatory date (voluntary e-invoicing is not penalised). A company with only consumers as customers is not
 subject (MD 244/2025 Art. 5(2)): it reports the change to the FTA only, with no ASP to tell. A-Cube's
-`POST /legal-entities/{uuid}/sync` only republishes the Peppol capabilities, so it is not offered as the notice.
+`POST /legal-entities/{uuid}/sync` only republishes the Peppol capabilities, so it is not the notice to the ASP;
+[Registration at A-Cube](#a-cube-acube) shows whether A-Cube's copy of the registered data has changed.
 
 ## Field mapping (selection)
 

@@ -72,7 +72,15 @@ export const en = {
 	'err.already_mirrored': 'The buyer already has this document.',
 	'err.company_changed': 'A company of the group changed meanwhile. Reload and try again.',
 	'err.inbox_busy': 'The buyer’s inbox is being updated. Try again in a moment.',
-	'err.file_in_use': 'This laboratory report is linked to an item for excise tax. Remove the link on the item first.'
+	'err.file_in_use': 'This laboratory report is linked to an item for excise tax. Remove the link on the item first.',
+	'vg.grant_title': 'VAT group return',
+	'vg.grant_intro': 'This company is a member of a VAT group. The representative files one return and one FAF for all members, which reads this company\'s books.',
+	'vg.grant_switch': 'Let the representative prepare the group return without an owner of this company signed in',
+	'vg.grant_hint': 'Whoever prepares VAT returns at the representative, by browser or API token, can then read this company\'s books for the group\'s return and FAF only. Turn it off at any time: the access ends and this company\'s key is changed.',
+	'vg.grant_owner_only': 'Only an owner of this company can turn this on or off.',
+	'vg.grant_unavailable': 'This server is not set up for background access (PLUGIN_KEY): an owner of every member must be signed in to prepare the group return.',
+	'vg.grant_on': 'The representative can now prepare the group return.',
+	'vg.grant_off': 'Access for the group return ended.',
 };
 export const ar: Record<keyof typeof en, string> = {
 	'vg.annual': 'سنوي',
@@ -146,5 +154,13 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.already_mirrored': 'المشتري لديه هذا المستند بالفعل.',
 	'err.company_changed': 'في غضون ذلك، تغيرت إحدى شركات المجموعة. أعد التحميل وحاول مرة أخرى.',
 	'err.inbox_busy': 'يتم تحديث صندوق الوارد الخاص بالمشتري. يرجى المحاولة مرة أخرى بعد قليل.',
-	'err.file_in_use': 'يرتبط تقرير المختبر هذا ببند خاص بالضريبة الانتقائية. قم أولاً بإزالة الارتباط من البند.'
+	'err.file_in_use': 'يرتبط تقرير المختبر هذا ببند خاص بالضريبة الانتقائية. قم أولاً بإزالة الارتباط من البند.',
+	'vg.grant_title': 'VAT group return',
+	'vg.grant_intro': 'This company is a member of a VAT group. The representative files one return and one FAF for all members, which reads this company\'s books.',
+	'vg.grant_switch': 'Let the representative prepare the group return without an owner of this company signed in',
+	'vg.grant_hint': 'Whoever prepares VAT returns at the representative, by browser or API token, can then read this company\'s books for the group\'s return and FAF only. Turn it off at any time: the access ends and this company\'s key is changed.',
+	'vg.grant_owner_only': 'Only an owner of this company can turn this on or off.',
+	'vg.grant_unavailable': 'This server is not set up for background access (PLUGIN_KEY): an owner of every member must be signed in to prepare the group return.',
+	'vg.grant_on': 'The representative can now prepare the group return.',
+	'vg.grant_off': 'Access for the group return ended.',
 };

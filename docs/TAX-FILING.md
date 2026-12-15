@@ -924,8 +924,22 @@ each member's own figures, and the reconciliation shows the group's difference f
 `409 vat_group_membership_changed`: split them on the day a member joined or left), as [FAF.md](FAF.md#vat-group-export)
 describes.
 
-**Limits.** The group's return and audit file open with the keys of every member: they need a browser session of an
-owner of every member (`403 vat_group_owner` for API tokens and other roles). A backup restored into a new company
+**Preparing it without every owner signed in.** The group's return and audit file read every member's books, which
+needs each member's key. Whoever prepares them at the representative reads a member with their own key when they are
+an owner of that member in a browser session; otherwise with that member's **grant**: in the member's **Settings →
+Tax → VAT group return**, its owner (in a session of their own: never an admin, never an API token) lets the
+representative prepare the group's return (`PUT /api/companies/{cid}/vat-group/grant {on}`, `409
+not_vat_group_member` for a company that is not a member other than the representative, `409 background_unavailable`
+without `PLUGIN_KEY`; audited `vat_group.access_granted`, `vat_group.access_revoked`). The grant is made like the
+e-invoice webhooks' grant ([SECURITY-MODEL.md](SECURITY-MODEL.md)): the member's key sealed to a token of its own,
+whose secret is wrapped under `PLUGIN_KEY`. Only the group return's reading of members (`vat_group::participants`)
+opens it, and only while that member's own sealed registration is the group's; it reads with the granting owner's
+access capped at accountant. Then whoever may prepare VAT returns at the representative (an accountant, an API token
+with the scope the route needs) prepares and files the group return and its FAF. Turning it off deletes the sealed
+key and rotates the member's key; the granting owner losing the membership, a replaced `PLUGIN_KEY` or a restore
+ends it too. Without an owner signed in or a grant for every member: `403 vat_group_owner`.
+
+**Limits.** A backup restored into a new company
 leaves the registration out, because it names the other members: register the restored company again. A company
 that joins an existing group later is not modelled (the members are fixed when the group is registered); capital
 assets moved into or out of the group are entered as the table above says.

@@ -843,8 +843,9 @@ async fn qfzp_free_zone_schedule() {
     assert!(line(&mine)["amount"].is_string() && line(&theirs)["amount"].is_null(), "{}", line(&theirs));
 }
 
-/// A loss stays until it is used, however old (Art. 37; B133). The return replays at most eight earlier Tax Periods,
-/// and an approved one hands its pool on: a 2024 loss still reaches the 2034 return, ten periods on.
+/// A loss stays until it is used, however old (Art. 37; B133). The return replays every earlier Tax Period back to the
+/// first, and an approved one hands its pool on: a 2024 loss still reaches the 2034 return, ten periods on, with or
+/// without a return approved in between.
 #[tokio::test]
 async fn loss_from_ten_periods_back_still_available() {
     let Some(mut ceo) = owner("ct-old").await else { return };
@@ -854,14 +855,18 @@ async fn loss_from_ten_periods_back_still_available() {
                        "category": "professional_fees", "currency": "AED", "net_amount": "1000000", "vat_amount": "0",
                        "treatment": "zero", "recoverable_percent": "100" });
     ceo.ok("POST", &format!("{base}/expenses"), Some(cost)).await;
-    approve(&mut ceo, &format!("{base}/filings/ct/2026-01-01")).await;
-    let y34 = ceo.ok("GET", &format!("{base}/filings/ct/2034-01-01"), None).await;
-    assert_eq!(
-        (y34["ct"]["losses"]["available"].as_str(), y34["ct"]["losses"]["carried_forward"].as_str()),
-        (Some("1000000.00"), Some("1000000.00")),
-        "{}",
-        y34["ct"]
-    );
+    for approved in [false, true] {
+        if approved {
+            approve(&mut ceo, &format!("{base}/filings/ct/2026-01-01")).await;
+        }
+        let y34 = ceo.ok("GET", &format!("{base}/filings/ct/2034-01-01"), None).await;
+        assert_eq!(
+            (y34["ct"]["losses"]["available"].as_str(), y34["ct"]["losses"]["carried_forward"].as_str()),
+            (Some("1000000.00"), Some("1000000.00")),
+            "approved 2026: {approved}: {}",
+            y34["ct"]
+        );
+    }
 }
 
 /// The R&D Tax Credit (Cabinet Decision 215/2025; Ministerial Decision 24/2026) from a pre-approved project: what the

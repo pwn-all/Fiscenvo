@@ -624,6 +624,10 @@ mandatory date. Record the day you appointed your provider and the day you onboa
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
 
+The dashboard and the bell remind you of the day to appoint your provider (for your phase: AED 50 million or more,
+under AED 50 million, or a Government Entity) until you record it, and of your mandatory date. Owners and admins are
+also emailed 90, 30 and 7 days before each date, once each, unless **Settings → Tax → Email reminders** is off.
+
 To connect your ASP (owner or admin):
 
 1. Open **Settings → E-invoicing**.
@@ -651,6 +655,12 @@ needs the server's background key (otherwise the switch says it is not available
 
 Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
 also replaces the company key. Admins see the setting and the address but cannot turn it on.
+
+**Registration at A-Cube.** With A-Cube, **Settings → E-invoicing → Check registration** shows how A-Cube has your
+company registered: its onboarding status, the legal name and TRN it took from EmaraTax, and the document types it
+publishes on Peppol for you. When those details differ from your company profile, it says so: after the FTA confirms
+a change of your registered data, check that A-Cube has it too. **Publish on Peppol again** asks A-Cube to publish
+your capabilities again.
 
 To send an issued invoice yourself:
 
@@ -1368,7 +1378,9 @@ scope or reverse charge), so a mixed invoice reports each part in its own VAT bo
 app adds the VAT you account for. The expense keeps the supplier's date and the day you received it, which
 decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
 **Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
-purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
+purchase order, Fiscenvo offers to bill that order, line by line. A line whose GTIN is one of your items'
+barcodes, or whose supplier item code is one of your SKUs, shows that item and bills the order line of that item.
+When it is the expected bill of a recurring bill,
 Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a supplier's attachments embedded)
 is listed as **Not brought in**, with your provider's reference: open it in your provider's portal; the e-invoices
 after it still arrive.
@@ -2001,6 +2013,11 @@ A filed return never changes.
    until the end of 2028; record purchases from another member as out of scope.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
    period in every member.
+
+When the members have different owners, an owner of each other member can open **Settings → Tax → VAT group return**
+in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
+its API tokens) can then prepare and file the group return and FAF without that owner signed in. Untick it to end it
+at any time.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox
@@ -2646,6 +2663,11 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
   not use it for real estate, personal status matters, cheques, or documents that need a notary or a
   government registration.
+- **Sign with UAE PASS** (PDFs only): set up your UAE PASS client first (**Settings → Compliance → UAE PASS**,
+  production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
+  with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
+  the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
+  one. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
 - **Expiry date**: give a file an expiry date (an establishment card, a permit, a certificate). Owners and
   admins are emailed 60, 30 and 7 days before (the email gives a count, never the file), the bell shows how
   many expire within 60 days, **Files → Expiring** lists them, and automation rules can act on

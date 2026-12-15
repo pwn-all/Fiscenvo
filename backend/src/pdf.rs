@@ -1626,6 +1626,13 @@ const PROBE_MEMORY: usize = 1 << 30;
 /// The probe child's CPU time, in seconds.
 const PROBE_CPU_SECONDS: u64 = 20;
 
+/// The Job Object's limits on Windows (`windows_limits`), from the Unix ones: the process memory in bytes and the
+/// user CPU time in the 100-nanosecond units `PerProcessUserTimeLimit` takes.
+#[cfg(any(windows, test))]
+const fn job_limits() -> (usize, i64) {
+    (PROBE_MEMORY, PROBE_CPU_SECONDS as i64 * 10_000_000)
+}
+
 /// The Unix limits on Windows (B165): this process in a Job Object of its own that caps its memory at `PROBE_MEMORY`
 /// (an allocation past it fails, and the reader's process ends) and its CPU time at `PROBE_CPU_SECONDS`. False when
 /// the job cannot be set up.
@@ -1638,8 +1645,7 @@ fn windows_limits() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
-    info.BasicLimitInformation.PerProcessUserTimeLimit = PROBE_CPU_SECONDS as i64 * 10_000_000; // in 100 ns
-    info.ProcessMemoryLimit = PROBE_MEMORY;
+    (info.ProcessMemoryLimit, info.BasicLimitInformation.PerProcessUserTimeLimit) = job_limits();
     // SAFETY: Win32 calls with a struct of the documented layout (windows-sys) and its size; the job's handle stays open
     // (and its limits with it) until this short-lived process exits.
     unsafe {
@@ -2336,6 +2342,12 @@ mod tests {
     use super::*;
     use crate::customers::CustomerData;
     use crate::invoices::Line;
+
+    /// B165: the Windows probe child's Job Object takes the Unix limits, 1 GiB and 20 s of CPU in 100 ns units.
+    #[test]
+    fn the_windows_job_takes_the_unix_limits() {
+        assert_eq!(job_limits(), (1_073_741_824, 200_000_000));
+    }
 
     /// A grey `w` × `h` PNG.
     pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {

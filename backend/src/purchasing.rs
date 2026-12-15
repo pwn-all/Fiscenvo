@@ -1418,21 +1418,24 @@ pub async fn match_for(
     Ok(best.map(|(_, p)| json!({ "id": p.id, "number": p.number, "total": p.doc.totals().total, "status": p.status })))
 }
 
-/// A supplier invoice line as `map_lines` reads it: the order line it names (BT-132), its description, quantity, unit
-/// price and amount.
-pub type InvoiceLine = (Option<String>, String, Decimal, Option<Decimal>, Decimal);
+/// A supplier invoice line as `map_lines` reads it: the order line it names (BT-132), the company's item it is
+/// (`inbound::line_items`: by GTIN, else the seller's item id), its description, quantity, unit price and amount.
+pub type InvoiceLine = (Option<String>, Option<Uuid>, String, Decimal, Option<Decimal>, Decimal);
 
 /// A supplier invoice's lines on the order's lines: by the order line it names (BT-132, numbered from 1 as on the
-/// order), else the same description, else the same position when both have as many lines. Returns the billed lines
-/// and the amounts of the invoice lines that are on none (each order line takes one invoice line).
+/// order), else the order line of the same item, else the same description, else the same position when both have as
+/// many lines. Returns the billed lines and the amounts of the invoice lines that are on none (each order line takes
+/// one invoice line).
 pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Decimal>) {
     let order = &po.input.lines;
     let (mut taken, mut billed, mut unordered) = (std::collections::HashSet::new(), Vec::new(), Vec::new());
-    for (i, (reference, description, quantity, price, net)) in lines.iter().enumerate() {
+    for (i, (reference, item, description, quantity, price, net)) in lines.iter().enumerate() {
         let by_ref = reference.as_deref().and_then(|r| r.trim().parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+        let by_item =
+            || item.and_then(|item| (0..order.len()).find(|n| order[*n].item_id == Some(item) && !taken.contains(n)));
         let by_name = || order.iter().position(|l| v::fold(&l.description) == v::fold(description));
         let by_place = || (lines.len() == order.len()).then_some(i);
-        let found = [by_ref.filter(|n| *n < order.len()), by_name(), by_place()]
+        let found = [by_ref.filter(|n| *n < order.len()), by_item(), by_name(), by_place()]
             .into_iter()
             .flatten()
             .find(|n| !taken.contains(n));
@@ -2211,8 +2214,9 @@ mod tests {
         let mut po = order(vec![line("10", "5", "S"), line("2", "100", "S")]);
         po.doc.input.lines[0].description = "A4 paper".into();
         po.doc.input.lines[1].description = "Toner".into();
-        let l =
-            |r: Option<&str>, d_: &str, q: &str, net: &str| (r.map(str::to_string), d_.to_string(), d(q), None, d(net));
+        let l = |r: Option<&str>, d_: &str, q: &str, net: &str| {
+            (r.map(str::to_string), None, d_.to_string(), d(q), None, d(net))
+        };
         // By reference (BT-132 "2" is the second line), by description, and a freight line on neither.
         let (billed, rest) = map_lines(
             &po.doc,
@@ -2226,6 +2230,14 @@ mod tests {
         // Same number of lines, other names: by position.
         let (billed, rest) = map_lines(&po.doc, &[l(None, "Paper", "10", "50"), l(None, "Ink", "2", "200")]);
         assert_eq!((billed.len(), billed[1].line, rest.len()), (2, 1, 0));
+        // The company's item (by GTIN or the seller's item id) finds its order line before the description or place.
+        let toner = Uuid::new_v4();
+        po.doc.input.lines[1].item_id = Some(toner);
+        let mut cartridge = l(None, "A4 paper", "2", "200");
+        cartridge.1 = Some(toner);
+        let (billed, rest) = map_lines(&po.doc, &[cartridge, l(None, "a4 paper", "10", "50")]);
+        assert_eq!(billed.iter().map(|b| (b.line, b.quantity)).collect::<Vec<_>>(), [(1, d("2")), (0, d("10"))]);
+        assert!(rest.is_empty());
     }
 
     #[test]

@@ -245,6 +245,8 @@ pub fn route_scope(write: bool, tail: &str) -> Option<Scope> {
             ..,
         ] => one(Settings),
         ["payment-settings" | "setup" | "fx-settings", ..] => one(Settings),
+        // A VAT group member's grant for the representative's return (`vat_group::put_grant`): the owner's setting.
+        ["vat-group", "grant"] => one(Settings),
         // Whole-company copies: every area must be visible.
         ["export" | "import" | "migrate" | "archive" | "backup" | "opening-items", ..] => {
             Some(Scope::In(Settings, &Area::ALL))

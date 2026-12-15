@@ -365,6 +365,61 @@ pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {
     }
 }
 
+/// The company's registration at its provider where the provider's API shows it (A-Cube's legal entity:
+/// `acube::legal_entity`), and what differs from the company profile: the provider's copy of the registered data
+/// (from EmaraTax) is what a change of registered data must reach (MD 243/2025 Art. 5(3)). `None`: the provider
+/// shows none.
+pub async fn registration(
+    st: &AppState,
+    s: &AspSettings,
+    p: &crate::company::CompanyProfile,
+) -> AppResult<Option<Value>> {
+    if s.provider != "acube" {
+        return Ok(None);
+    }
+    let tin = p.tin.as_deref().ok_or_else(|| asp_error("The company has no TIN, by which A-Cube knows it"))?;
+    let Some(e) = acube::legal_entity(st, s, tin).await? else {
+        return Ok(Some(json!({ "found": false })));
+    };
+    Ok(Some(registration_json(&e, p)))
+}
+
+pub(crate) fn registration_json(e: &Value, p: &crate::company::CompanyProfile) -> Value {
+    let caps: Vec<&str> = e["enabledCapabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| nonblank(&c["key"]))
+        .take(50)
+        .collect();
+    let mut differs = Vec::new();
+    if nonblank(&e["nameEn"]).is_some_and(|n| !n.trim().eq_ignore_ascii_case(p.legal_name.trim())) {
+        differs.push("legal_name");
+    }
+    let trn = p.trn.as_deref().filter(|_| p.vat_registered);
+    if nonblank(&e["vatTrn"]).is_some_and(|t| Some(t) != trn) {
+        differs.push("trn");
+    }
+    let cut = |v: &Value| nonblank(v).map(|s| s.chars().take(200).collect::<String>());
+    json!({
+        "found": true, "id": cut(&e["uuid"]), "status": cut(&e["status"]), "enabled": e["isEnabled"].as_bool(),
+        "name_en": cut(&e["nameEn"]), "vat_trn": cut(&e["vatTrn"]), "capabilities": caps,
+        "smp_sync_at": cut(&e["smpSyncAt"]), "registry_sync_at": cut(&e["registrySyncAt"]), "differs": differs,
+    })
+}
+
+/// Publishes the company's Peppol capabilities again at its provider (A-Cube only; `409 not_supported` otherwise).
+pub async fn republish(st: &AppState, s: &AspSettings, p: &crate::company::CompanyProfile) -> AppResult<()> {
+    if s.provider != "acube" {
+        return Err(AppError::conflict("not_supported", "Only A-Cube publishes capabilities on request"));
+    }
+    let tin = p.tin.as_deref().ok_or_else(|| asp_error("The company has no TIN, by which A-Cube knows it"))?;
+    let e = acube::legal_entity(st, s, tin)
+        .await?
+        .ok_or_else(|| asp_error("A-Cube has no legal entity of this company: onboard it in A-Cube first"))?;
+    acube::republish(st, s, nonblank(&e["uuid"]).unwrap_or_default()).await
+}
+
 /// Whether `participant` (`scheme:value`) can receive over Peppol, as the company's ASP reads it from the network
 /// (SML, then SMP): Flick's lookup, or the bridge protocol's `GET /participants/{participant}` answering
 /// `{ "is_registered": true|false }` (docs/E-INVOICING.md "Buyers not on Peppol"). The participant goes to the ASP
@@ -739,6 +794,48 @@ mod acube {
             }
         }
         Ok(out)
+    }
+
+    /// The company's legal entity at A-Cube (`GET /legal-entities`, the account's, read until the one of `tin`): its
+    /// onboarding status, the registry data A-Cube holds from EmaraTax and the Peppol capabilities it publishes
+    /// (`LegalEntityOutput` of the OpenAPI). `None`: not onboarded under this account.
+    pub async fn legal_entity(st: &AppState, s: &AspSettings, tin: &str) -> AppResult<Option<Value>> {
+        with_session(st, s, |token| async move {
+            for page in 1..=10 {
+                let Some(found) = read(st, s, &token, &format!("/legal-entities?itemsPerPage=100&page={page}")).await?
+                else {
+                    break;
+                };
+                let all = items(&found);
+                if let Some(e) = all.iter().find(|e| e["tin"].as_str() == Some(tin)) {
+                    return Ok(Some(e.clone()));
+                }
+                if all.len() < 100 {
+                    break;
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    /// Has A-Cube publish the legal entity's capabilities on the Peppol SMP again (`POST /legal-entities/{uuid}/sync`).
+    pub async fn republish(st: &AppState, s: &AspSettings, uuid: &str) -> AppResult<()> {
+        let path = format!("/legal-entities/{}/sync", segment(uuid)?);
+        with_session(st, s, |token| {
+            let path = path.clone();
+            async move {
+                let url = checked_url(st, s.endpoint_url.as_deref(), &path)?;
+                let res = st.asp_http.post(url).bearer_auth(&token).header(ACCEPT, "application/json").send().await;
+                let code = res.map_err(offline)?.status();
+                match code {
+                    StatusCode::UNAUTHORIZED => Err(expired()),
+                    c if c.is_success() => Ok(()),
+                    c => Err(asp_error(format!("A-Cube did not publish the capabilities again (HTTP {c})"))),
+                }
+            }
+        })
+        .await
     }
 
     pub async fn check(st: &AppState, s: &AspSettings) -> AppResult<()> {

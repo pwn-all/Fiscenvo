@@ -61,8 +61,11 @@ the order is billed (turned into a purchase).
   that order (an invoice only: a supplier credit note bills no order, `422 purchase_order_id: invalid`). A match needs the same supplier (TRN, else name), the same currency, and a net amount within
   1% (at least 1.00) of what is still billable on it (received and not billed, or ordered and not billed when
   nothing was received). The e-invoice's lines are matched to the order's: by the order line they name
-  (`OrderLineReference/LineID`, BT-132, numbered from 1 as on the order), else the same description, else the same
-  position when both have as many lines; a line on no order line is a difference (`unordered`). The purchase is the
+  (`OrderLineReference/LineID`, BT-132, numbered from 1 as on the order), else the order line of the same item, else
+  the same description, else the same position when both have as many lines; a line on no order line is a difference
+  (`unordered`). A line is one of your items when its GTIN (BT-157, `StandardItemIdentification`, scheme 0160) is that
+  item's barcode, else when the seller's item identifier (BT-155, `SellersItemIdentification`) is its SKU (case aside),
+  and only one item matches; the e-invoice's detail names it under the line (`line_items`). The purchase is the
   e-invoice as the supplier issued it.
 
 ## Several bills and matching
