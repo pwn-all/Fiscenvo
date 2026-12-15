@@ -275,6 +275,8 @@ export type GroupDisclosureView = {
 	reason: string;
 	aware_on: string;
 	submitted_on?: string | null;
+	/** A preview's: sent back when recording, refused (`409 changed`) once the disclosure works out otherwise. */
+	revision?: string;
 	reference?: string | null;
 	deadline: string;
 	payment_due?: string | null;

@@ -309,7 +309,7 @@
 					<p class="small muted">{t('vd.rows_hint')}</p>
 				</div>
 				{#each form.rows as r, i (i)}
-					<div class="grid {kind === 'ct' ? 'c2' : 'c3'} row-item">
+					<div class="grid {kind === 'ct' ? 'c2 ct' : 'c3'} row-item">
 						<Field id="vd-box-{i}" label={t('vd.box')} bind:value={r.box} options={BOXES[kind].map((b) => ({ value: b, label: boxLabel(b) }))} disabled={!editable} error={errors[`rows.${i}.box`]} />
 						<Field id="vd-amount-{i}" label={t('vd.amount')} bind:value={r.amount} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.amount`]} />
 						{#if kind !== 'ct'}<Field id="vd-tax-{i}" label={t('vd.tax')} bind:value={r.vat} inputmode="decimal" readonly={!editable} error={errors[`rows.${i}.vat`]} />{/if}
@@ -397,6 +397,12 @@
 	.row-item {
 		padding-block-end: var(--s2);
 		border-block-end: 1px solid var(--border);
+	}
+	/* A Corporate Tax row's box names are long ("Losses received from a group company"): the box takes more room. */
+	@media (min-width: 640px) {
+		.row-item.ct {
+			grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+		}
 	}
 	.span3 {
 		grid-column: 1 / -1;

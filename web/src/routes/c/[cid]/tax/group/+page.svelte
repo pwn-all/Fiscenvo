@@ -2,7 +2,7 @@
 	// Tax Group: a parent and its 95% subsidiaries file one Corporate Tax return (docs/CORPORATE-TAX.md).
 	// Defined on one of the user's consolidation groups; needs the Owner role in every member.
 	import { untrack } from 'svelte';
-	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -175,7 +175,9 @@
 		vdErrs = {};
 		vdBusy = true;
 		const key = vdKey;
-		const body = { ...vd, start, view: undefined, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
+		// Recorded only as previewed: the preview's revision goes back (`409 changed` once the figures differ).
+		const revision = record ? vd.view?.revision : undefined;
+		const body = { ...vd, start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
 		try {
 			const view = await post<GroupDisclosureView>(`/api/groups/${selected}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
 			if (!record) {
@@ -191,6 +193,14 @@
 				await loadReport(selected, start);
 			}
 		} catch (err) {
+			if (record && err instanceof ApiError && err.error === 'changed') {
+				// The group's returns or this disclosure's figures changed since the preview: worked out again, to review.
+				toastError(err);
+				vdChecked = '';
+				vdBusy = false;
+				await disclose(e, false);
+				return;
+			}
 			vdErrs = fieldErrors(err);
 			if (vd && Object.keys(vdErrs).some((k) => !['reference', 'submitted_on'].includes(k))) vd.view = null;
 			toastError(err);

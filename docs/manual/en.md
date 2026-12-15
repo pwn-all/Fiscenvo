@@ -2221,7 +2221,8 @@ What the computation includes:
   it. A Tax Group with years marked filed cannot be removed, nor its dates changed to leave such a year out: take the
   filed marks back first (a year with a disclosure stays filed). Once the group has ended and its last year is filed,
   any error is disclosed, whatever its amount. If the figures change between **Work it out** and **Record as
-  submitted**, work it out again. If a member's own
+  submitted** (another disclosure recorded meanwhile, a changed amount or day), the disclosure is worked out again
+  and shown to check before you record it. If a member's own
   return from before it joined is corrected by a disclosure, the group page says what it now brings in: update its
   pre-grouping losses in the group's setup. **Losses moved between companies**: transfer a Tax Loss from one company of the group to another (75%
   common ownership, both returns open, at most what the first has left after its own use): both returns show it,
