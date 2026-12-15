@@ -2619,7 +2619,7 @@ pub(crate) async fn issue_loaded(
     let mut inherited_b2c = None;
     let mut inherited_deemed = None;
     let mut inherited_exclusion = None;
-    let mut inherited_intra = None;
+    let mut corrected = None;
     let mut bill = None;
     if let Some(original) = original {
         let field = if credit { "credit_note.original_invoice_id" } else { "debit_note.original_invoice_id" };
@@ -2658,7 +2658,6 @@ pub(crate) async fn issue_loaded(
         }
         inherited_b2c = (o.issued() && o.imported.is_none()).then_some(o.doc.b2c);
         inherited_deemed = Some(o.doc.deemed);
-        inherited_intra = Some(o.doc.intra_group);
         if credit {
             ensure_creditable(&o)?;
         }
@@ -2677,6 +2676,7 @@ pub(crate) async fn issue_loaded(
             // Checked again as what it now is: a deduction line saved on the draft is no longer one.
             validate(&s.doc.input)?;
         }
+        corrected = Some(o);
     }
     // A credit note drafted with a date of supply counts in the period it is issued all the same (as `normalize`).
     if credit {
@@ -2693,33 +2693,36 @@ pub(crate) async fn issue_loaded(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(&s)).await?;
     // A registered VAT group (docs/TAX-FILING.md "VAT groups"): a member's documents carry the group TRN, and a supply
     // to another member is disregarded (Decree-Law Art. 14(4)): out of scope. A note follows the invoice it corrects.
-    if let Some(g) = crate::vat_group::load(st, ctx).await? {
+    let g = crate::vat_group::load(st, ctx).await?;
+    let mut member = false;
+    if let Some(g) = &g {
         let on = crate::filings::tax_date(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
-        let member = g.member(ctx.id).is_some_and(|m| m.covers(on));
+        member = g.member(ctx.id).is_some_and(|m| m.covers(on));
         if member {
             seller.trn = Some(g.trn.clone());
         }
-        s.doc.intra_group =
-            inherited_intra.unwrap_or_else(|| member && g.internal(ctx.id, customer.data.trn.as_deref(), on));
-        if member || s.doc.intra_group {
-            customer.data.same_vat_group = s.doc.intra_group;
+    }
+    let trn = customer.data.trn.as_deref();
+    s.doc.intra_group =
+        crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &s.doc.input, corrected.as_ref(), trn);
+    if member || s.doc.intra_group {
+        customer.data.same_vat_group = s.doc.intra_group;
+    }
+    if s.doc.intra_group {
+        if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
+            return Err(AppError::field("customer_id", "invalid"));
         }
-        if s.doc.intra_group {
-            if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
-                return Err(AppError::field("customer_id", "invalid"));
-            }
-            // Freeze category percentages before the VAT group collapses their bases into O.
-            let amounts = s.doc.totals().adjustments;
-            for l in &mut s.doc.input.lines {
-                l.tax_category = "O".into();
-                l.would_be_taxable = false;
-                l.exemption_code = None;
-            }
-            for (a, t) in s.doc.input.adjustments.iter_mut().zip(amounts) {
-                (a.amount, a.percent) = (Some(t.amount), None);
-                a.tax_category = "O".into();
-                a.exemption_code = None;
-            }
+        // Freeze category percentages before the VAT group collapses their bases into O.
+        let amounts = s.doc.totals().adjustments;
+        for l in &mut s.doc.input.lines {
+            l.tax_category = "O".into();
+            l.would_be_taxable = false;
+            l.exemption_code = None;
+        }
+        for (a, t) in s.doc.input.adjustments.iter_mut().zip(amounts) {
+            (a.amount, a.percent) = (Some(t.amount), None);
+            a.tax_category = "O".into();
+            a.exemption_code = None;
         }
     }
     s.doc.type_code = Some(pint_ae::type_code(&s.doc.input).into());
@@ -3256,7 +3259,7 @@ pub async fn received_sale(
     ctx: &CompanyCtx,
     inbound_id: Uuid,
     p: &crate::inbound::Parsed,
-    customer: Customer,
+    mut customer: Customer,
     exchange_rate: Option<Decimal>,
 ) -> AppResult<Stored> {
     let credit = p.kind == "credit_note";
@@ -3274,17 +3277,16 @@ pub async fn received_sale(
     let on = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date))
         .ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     let seller = seller_on(st, ctx, on).await?;
+    // The buyer with the TRN its document names (a card found by TIN may have none, or the member's own): what a sister
+    // member is known by, here and in the VAT return (`vat_group::Group::internal_sale`).
+    if let Some(trn) = p.buyer.trn.as_ref().filter(|t| v::is_trn(t)) {
+        customer.data.trn = Some(trn.clone());
+    }
     // A supply to another member of its VAT group is disregarded (Decree-Law Art. 14(4)): out of scope, as issuing
     // books it (a note as the invoice it corrects); one the buyer taxed is for it to correct.
-    let intra_group = match &original {
-        Some(o) => o.doc.intra_group,
-        None => {
-            let noted =
-                input.credit_note.as_ref().and_then(|c| c.original_issue_date.as_deref()).and_then(v::parse_date);
-            let trn = customer.data.trn.as_deref();
-            crate::vat_group::load(st, ctx).await?.is_some_and(|g| g.internal(ctx.id, trn, noted.unwrap_or(on)))
-        }
-    };
+    let g = crate::vat_group::load(st, ctx).await?;
+    let trn = customer.data.trn.as_deref();
+    let intra_group = crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, original.as_ref(), trn);
     let mut categories =
         input.lines.iter().map(|l| &l.tax_category).chain(input.adjustments.iter().map(|a| &a.tax_category));
     if intra_group && categories.any(|c| c != "O") {

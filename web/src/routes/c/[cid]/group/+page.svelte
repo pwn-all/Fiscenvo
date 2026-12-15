@@ -46,17 +46,23 @@
 		const p = path;
 		if (p) untrack(() => load(p));
 	});
+	// The latest request wins: an older answer, even to the same filters asked again, never overwrites a newer one.
+	let seq = 0;
 	async function load(p: string) {
-		if (!/^\d{4}-\d{2}-\d{2}$/.test(to) || (kind === 'pl' && !/^\d{4}-\d{2}-\d{2}$/.test(from))) return;
+		const n = ++seq;
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(to) || (kind === 'pl' && !/^\d{4}-\d{2}-\d{2}$/.test(from))) {
+			loading = false;
+			return;
+		}
 		loading = true;
 		error = '';
 		try {
 			const r = await get<GroupReport>(p);
-			if (p === path) report = r;
+			if (n === seq) report = r;
 		} catch (e) {
-			error = errorText(e);
+			if (n === seq) error = errorText(e);
 		} finally {
-			loading = false;
+			if (n === seq) loading = false;
 		}
 	}
 	const data = $derived(report && report.kind === kind && report.group.id === selected ? report : null);

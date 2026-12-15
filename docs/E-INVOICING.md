@@ -489,10 +489,13 @@ arrangements with customers".
   (their quantity and price when these give the line's amount, else one unit at it), its discounts and charges, its
   dates (a due date or date of supply that is not a date is left out), currency and rate, its UUID and type code,
   and the customer's number with its TRN as the number (`SB-00001/100123456700003`: customers' series overlap). A
-  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. A sale to another member of
-  the group on its date of supply (a note: as the invoice it corrects) is disregarded (Decree-Law Art. 14(4)): booked
-  out of scope like one you issue when every line, discount and charge is in category `O`, else refused
-  (`409 vat_group_internal`: the buyer corrects it, or record it by hand). Each item code is read from whichever
+  VAT group member's sale keeps the group's TRN as its seller's, as one it issues does. Its buyer keeps the TRN the
+  document names (a customer found by TIN may have none, or its own instead of the group's). A sale to another member
+  of the group is disregarded (Decree-Law Art. 14(4)) by the rule issuing follows ([TAX-FILING.md](TAX-FILING.md#vat-groups)):
+  the buyer's TRN is the group's or a member's on its date of supply, a note as the return reads the invoice it
+  corrects (also one booked before the registration was recorded), and without a registration the group's TRN on the
+  company profile. It is booked out of scope like one you issue when every line, discount and charge is in category
+  `O`, else refused (`409 vat_group_internal`: the buyer corrects it, or record it by hand). Each item code is read from whichever
   `CommodityClassification` carries it (0..n). A
   domestic reverse-charge line (`AE`) keeps its goods type (`NatureCode`, BTAE-09) and GTIN (another line keeps a
   `StandardItemIdentification` only when it is a GTIN, 8 to 14 digits), and the supply needs what issuing one needs
@@ -1146,7 +1149,9 @@ with the test unchanged)
 15 December 2026). Once the group is registered on **Consolidation** ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)),
 a member's documents carry the registration's group TRN from its first day in the group whatever TRN its profile
 holds, so the profile may keep the member's own TRN (consolidation then tells the members apart), and a sale to
-another member is excluded as `tax_group` and issued out of scope without the customer being marked.
+another member is excluded as `tax_group` and issued out of scope without the customer being marked. Without a
+registration, a sale to a customer whose TRN is the profile's (the group's) is one to another member too: issued out
+of scope and marked so.
 
 ## Changes of registered data
 
