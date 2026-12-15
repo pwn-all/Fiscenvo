@@ -1176,9 +1176,12 @@ async fn recurring_bills_and_journals() {
     assert_eq!((tb_amount(&books, "1300"), tb_amount(&books, "2000")), (Decimal::from(50), Decimal::from(-1050)));
 
     // Its e-invoice replaces the next expected bill: one cost, one VAT, and the schedule's history follows.
+    // Dated this month: fixed dates would leave it unpaid six months after its due date, its VAT taken back.
     let xml = include_str!("fixtures/supplier-invoice.xml")
         .replace("100123456700003", "100222333444003")
-        .replace("GP-2026-0412", "GP-R-1");
+        .replace("GP-2026-0412", "GP-R-1")
+        .replace("2026-12-10", &month(0).0.to_string())
+        .replace("2027-01-09", &month(0).1.to_string());
     let up = ceo.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
     let inbound = format!("{base}/inbound/{}", up["id"].as_str().unwrap());
     let detail = ceo.ok("GET", &inbound, None).await;
@@ -1256,7 +1259,12 @@ async fn recurring_bills_and_journals() {
     let paused = ceo.ok("GET", &format!("{journals}/{late_id}"), None).await;
     assert_eq!((paused["paused"].as_bool(), paused["history"].as_array().unwrap().len()), (Some(true), 0), "{paused}");
     assert!(paused["last_error"].as_str().unwrap().starts_with(&month(2).1.to_string()), "{paused}");
-    assert_eq!(paused["next_run"].as_str(), Some(month(1).1.to_string().as_str()), "the closed month is skipped");
+    // Monthly from that month's last day: the same day of the next month, a shorter month's last (30 November gives
+    // 30 December, 31 October 30 November).
+    let start = month(2).1;
+    let (first, last) = month(1);
+    let next = first.replace_day(start.day().min(last.day())).unwrap().to_string();
+    assert_eq!(paused["next_run"].as_str(), Some(next.as_str()), "the closed month is skipped");
     let again = ceo.ok("GET", &format!("{journals}/{jid}"), None).await;
     assert_eq!(again["history"].as_array().unwrap().len(), 2, "no second copy of a closed month");
     ceo.ok("POST", &format!("{journals}/{late_id}/pause"), Some(json!({ "paused": false }))).await;
@@ -1264,7 +1272,7 @@ async fn recurring_bills_and_journals() {
     let resumed = ceo.ok("GET", &format!("{journals}/{late_id}"), None).await;
     let made: Vec<&str> =
         resumed["history"].as_array().unwrap().iter().map(|h| h["run_date"].as_str().unwrap()).collect();
-    assert_eq!(made, [month(1).1.to_string()], "the next month still comes: {resumed}");
+    assert_eq!(made, [next], "the next month still comes: {resumed}");
     assert_eq!(ceo.ok("GET", &format!("{bills}/{sid}"), None).await["history"].as_array().unwrap().len(), 3);
 }
 

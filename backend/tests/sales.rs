@@ -132,6 +132,7 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         .unwrap()
         .to_string();
     let base = format!("/api/companies/{cid}");
+    outside_einvoicing(&mut ceo, &base).await;
     let customer_email = format!("ap-{run}@oasis.ae");
     let customer = ceo
         .ok(
@@ -524,6 +525,12 @@ async fn company(
     Some((app, db, inbox, ceo, format!("/api/companies/{cid}"), run))
 }
 
+/// Only consumers as customers, so not subject to e-invoicing: these scenarios issue invoices dated in the past, which an
+/// e-invoice cannot be once the company's go-live (1 July 2027) has passed (`invoices::issue`, `must_be_today`).
+async fn outside_einvoicing(ceo: &mut Browser, base: &str) {
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
+}
+
 async fn customer(ceo: &mut Browser, base: &str, name: &str, email: Option<&str>, trn: &str) -> String {
     let c = ceo
         .ok(
@@ -574,6 +581,7 @@ async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust
 #[tokio::test]
 async fn statements_ageing_and_whatsapp() {
     let Some((app, db, inbox, mut ceo, base, run)) = company("stmt").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
     let oasis = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     let dune = customer(&mut ceo, &base, "Dune", Some(&format!("ap-{run}@dune.ae")), "100765432200003").await;
     let coral = customer(&mut ceo, &base, "Coral", Some(&format!("ap-{run}@coral.ae")), "100765432300003").await;
@@ -881,6 +889,7 @@ async fn draft(ceo: &mut Browser, base: &str, cust: &str, price: &str) -> String
 #[tokio::test]
 async fn credit_control_and_dunning() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("credit").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
     let mut acc = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "block" } }))).await;
     let falcon =
@@ -1105,6 +1114,7 @@ async fn credit_control_and_dunning() {
 #[tokio::test]
 async fn opening_items_at_cutover() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("open").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
     let cut = day(-40);
     let rows = json!([
         { "number": "INV-00042", "date": day(-70), "due_date": day(-50), "contact": "Sahara Trading", "trn": "100765432100003", "open": "1000" },
@@ -1404,10 +1414,12 @@ async fn subscriptions_prorate_changes_and_report_mrr_and_churn() {
         )
         .await;
     let id = sub["id"].as_str().unwrap().to_string();
+    // MRR is as of today: none before the schedule starts on 1 January 2027.
+    let mrr = if today() < time::macros::date!(2027 - 01 - 01) { "0" } else { "1000.00" };
     assert_eq!(
         (sub["mrr"].as_str(), sub["subscription"]["changes"].as_array().unwrap().len()),
-        (Some("0"), 1),
-        "the log is the app's: it starts with the schedule (no MRR before 1 January)"
+        (Some(mrr), 1),
+        "the log is the app's: it starts with the schedule"
     );
     // Two simultaneous upgrades wait for the schedule: the second sees the new price and adds nothing.
     let mut tx = db.begin().await.unwrap();
@@ -1552,6 +1564,7 @@ async fn a_change_before_the_periods_invoice_bills_each_day_once() {
 #[tokio::test]
 async fn a_prorated_change_keeps_each_lines_vat_category() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subvat").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
     let start = month_start(1);
     let days = rust_decimal::Decimal::from(time::util::days_in_month(start.month(), start.year()));
     let id =
@@ -1586,10 +1599,38 @@ async fn a_prorated_change_keeps_each_lines_vat_category() {
     }
 }
 
+/// Two prorated changes before the period's first invoice, the second moving the plan from standard-rated to
+/// zero-rated: the invoice bills each day once at the price and VAT category it had, 1,000 standard-rated for 9 days,
+/// 1,500 standard-rated for 10 and 1,500 zero-rated for the rest, and VAT only on the standard-rated part.
+#[tokio::test]
+async fn two_changes_before_the_first_invoice_keep_each_days_price_and_vat() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subtwo").await else { return };
+    let start = month_start(1);
+    let n = rust_decimal::Decimal::from(time::util::days_in_month(start.month(), start.year()));
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, Some(1)).await;
+    let path = format!("{base}/recurring/{id}/change");
+    for (lines, day) in [(json!([plan_line("1500", "S")]), 9), (json!([plan_line("1500", "Z")]), 19)] {
+        let change = json!({ "lines": lines, "date": (start + Duration::days(day)).to_string(), "prorate": true });
+        let up = ceo.ok("POST", &path, Some(change)).await;
+        assert!(up["prorated_document_id"].is_null(), "the period's own invoice takes it: {up}");
+    }
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let inv = run_invoice(&mut ceo, &base, &id, start).await;
+    let d = rust_decimal::Decimal::from;
+    let standard = (d(1000) * d(9) + d(1500) * d(10)) / n;
+    let zero = d(1500) * (n - d(19)) / n;
+    let cent = rust_decimal::Decimal::new(2, 2);
+    let net = dec(&inv["totals"]["tax_exclusive"]);
+    assert!((net - standard - zero).abs() <= cent, "net {net}, owed {}: {inv}", standard + zero);
+    let vat = dec(&inv["totals"]["tax_total"]);
+    assert!((vat - standard * rust_decimal::Decimal::new(5, 2)).abs() <= cent, "VAT {vat} on {standard}: {inv}");
+}
+
 /// A downgrade needs its period's own issued invoice, even if a later one has been issued.
 #[tokio::test]
 async fn a_downgrade_credits_the_invoice_of_its_period() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subcn").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
     let (first, second) = (month_start(2), month_start(1));
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), first, Some(2)).await;
     ceo.ok("POST", &format!("{base}/automation/run"), None).await;

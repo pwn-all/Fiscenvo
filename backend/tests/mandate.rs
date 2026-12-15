@@ -79,6 +79,12 @@ fn done(readiness: &Value, item: &str) -> bool {
     readiness["checklist"].as_array().unwrap().iter().any(|i| i["item"] == item && i["done"] == true)
 }
 
+/// Of `dates`, those still to come: the dashboard reminds of a provider or go-live date until it passes.
+fn upcoming(dates: &[(&str, &str)]) -> Vec<(String, String)> {
+    let today = fiscenvo::filings::today().to_string();
+    dates.iter().filter(|(_, d)| today.as_str() <= *d).map(|(c, d)| (c.to_string(), d.to_string())).collect()
+}
+
 fn notices(overview: &Value) -> Vec<(String, String)> {
     overview["notices"]
         .as_array()
@@ -122,7 +128,7 @@ async fn the_phase_follows_the_revenue_of_the_last_financial_year() {
         "{p}"
     );
     let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
-    assert_eq!(notices(&overview), [("einvoicing_golive".to_string(), "2027-01-01".to_string())]);
+    assert_eq!(notices(&overview), upcoming(&[("einvoicing_golive", "2027-01-01")]));
     // A credit of 0.01 leaves AED 49,999,999.99: the second phase.
     let mut cn = ceo.ok("POST", &format!("{a}/invoices/{}/credit-note", inv["id"].as_str().unwrap()), None).await;
     let cn_id = cn["id"].as_str().unwrap().to_string();
@@ -137,16 +143,16 @@ async fn the_phase_follows_the_revenue_of_the_last_financial_year() {
     let overview = ceo.ok("GET", &format!("{a}/filings"), None).await;
     assert_eq!(
         notices(&overview),
-        [
-            ("einvoicing_asp_deadline".to_string(), "2027-03-31".to_string()),
-            ("einvoicing_golive".to_string(), "2027-07-01".to_string())
-        ]
+        upcoming(&[("einvoicing_asp_deadline", "2027-03-31"), ("einvoicing_golive", "2027-07-01")])
     );
     // Once the provider is appointed, only the go-live is left to remind of.
     let mut body = p["profile"].clone();
     body["asp_appointed_on"] = json!("2026-12-01");
     ceo.ok("PUT", &profile, Some(body.clone())).await;
-    assert_eq!(notices(&ceo.ok("GET", &format!("{a}/filings"), None).await).len(), 1);
+    assert_eq!(
+        notices(&ceo.ok("GET", &format!("{a}/filings"), None).await),
+        upcoming(&[("einvoicing_golive", "2027-07-01")])
+    );
 
     // The profile: entered Revenue (financial statements), a Government Entity, only consumers, voluntary adoption.
     for (bad, field, code) in [

@@ -306,12 +306,13 @@ async fn letters_of_credit_and_trust_receipts() {
     assert_eq!(status, StatusCode::CONFLICT);
 
     // A 100,000 credit drawn 40,000 leaves 60,000; expiring within 30 days it is in the bell.
+    let expiry = (fiscenvo::invoices::today() + time::Duration::days(20)).to_string();
     let soon = ceo
         .ok(
             "POST",
             &facilities,
             Some(json!({ "kind": "lc", "name": "LC 2201", "bank": "Emirates NBD", "amount": "100000", "start": "2026-12-01",
-                         "expiry": "2027-01-05", "margin_percent": "10" })),
+                         "expiry": expiry, "margin_percent": "10" })),
         )
         .await;
     let f = ceo
@@ -324,7 +325,7 @@ async fn letters_of_credit_and_trust_receipts() {
     assert_eq!(f["open_amount"], "60000");
     let n = ceo.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
     assert!(
-        n["notices"].as_array().unwrap().iter().any(|x| x["code"] == "facility_expiry" && x["date"] == "2027-01-05"),
+        n["notices"].as_array().unwrap().iter().any(|x| x["code"] == "facility_expiry" && x["date"] == expiry.as_str()),
         "{n}"
     );
 }

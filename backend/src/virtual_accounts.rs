@@ -130,6 +130,12 @@ async fn latest(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Op
 /// the account must not make it open again (and printed on invoices).
 async fn save(st: &AppState, ctx: &CompanyCtx, va: &Va, was: &str) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, ctx, va, was).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, va: &Va, was: &str) -> AppResult<()> {
     let done = sqlx::query(
         "UPDATE virtual_accounts SET status = $3, data = $4, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = $5",
@@ -144,7 +150,6 @@ async fn save(st: &AppState, ctx: &CompanyCtx, va: &Va, was: &str) -> AppResult<
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("virtual_account_changed", "The virtual account changed meanwhile: reload it"));
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -599,6 +604,17 @@ async fn statement(
     let lines = statement_lines(&v);
     let refs: Vec<String> = lines.iter().filter_map(|l| l.reference.clone()).filter(|r| norm(r).len() >= 6).collect();
     if refs.iter().any(|r| !va.data.refs.contains(r)) {
+        // Added to the references as stored now, under the row's lock: a statement asked meanwhile keeps its own.
+        let mut tx = ctx.begin(&st.db).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM virtual_accounts WHERE id = $1 AND company_id = $2 FOR UPDATE"
+        )))
+        .bind(va.id)
+        .bind(ctx.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let was = va.status.clone();
+        va = decode(&ctx, &r)?;
         for r in refs {
             if !va.data.refs.contains(&r) {
                 va.data.refs.push(r);
@@ -606,7 +622,8 @@ async fn statement(
         }
         let over = va.data.refs.len().saturating_sub(MAX_REFS);
         va.data.refs.drain(..over);
-        save(&st, &ctx, &va, &va.status).await?;
+        save_in(&mut tx, &ctx, &va, &was).await?;
+        tx.commit().await?;
     }
     let file = if req.save {
         let company = ctx.profile(&st.db).await?.display_name().to_string();

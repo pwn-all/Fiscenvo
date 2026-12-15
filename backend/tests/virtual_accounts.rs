@@ -28,6 +28,8 @@ struct Fake {
     received: Vec<String>,
     /// A virtual account another request closes while the bank answers the next statement.
     close_meanwhile: Option<String>,
+    /// The references of the next statements' first line, one per statement (then the usual one).
+    refs: Vec<&'static str>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -125,7 +127,8 @@ fn answer(fake: &Shared, b: &Value) -> (u16, Value) {
             200,
             json!({ "lines": [
                             { "id": "v1", "booking_date": "2026-12-01", "amount": "315.00", "currency": "AED",
-                              "description": "Transfer", "reference": "TT2612010000417" },
+                              "description": "Transfer",
+                              "reference": if f.refs.is_empty() { "TT2612010000417" } else { f.refs.remove(0) } },
                             { "id": "v2", "booking_date": "bad", "amount": "1", "currency": "AED" }] }),
         ),
         _ => (400, json!({ "error": "invalid_request", "message": "action" })),
@@ -602,4 +605,76 @@ async fn restored_pending_virtual_account_keeps_its_key() {
     ceo.ok("DELETE", &va, None).await;
     let close = fake.lock().unwrap().calls.last().unwrap().clone();
     assert_eq!(close["idempotency_key"], format!("{}:close", pending["id"].as_str().unwrap()));
+}
+
+/// Two statements of one virtual account asked at once, the bank naming another reference in each: both references are
+/// kept, so a receipt naming either is suggested for the customer's invoice.
+#[tokio::test]
+async fn overlapping_statements_keep_both_references() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (bridge_url, fake) = fake_bridge(&db, true).await;
+    let mut cfg = test_config(url.clone());
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db.clone(), cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("va-refs-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = company(&mut ceo, "Falcon Trading LLC").await;
+    let main = ceo
+        .ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main", "opening_balance": "0" })))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let feeds = format!("{base}/bank-feeds");
+    let feed = ceo.ok("POST", &feeds, Some(json!({ "provider": "gulf" }))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{feeds}/{feed}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{feeds}/{feed}/mapping"), Some(json!({ "mapping": { "ext-aed": main } }))).await;
+    let oasis = customer(&mut ceo, &base, "Oasis Retail").await;
+    let va = format!("{base}/customers/{oasis}/virtual-account");
+    let opened = ceo.ok("POST", &va, Some(json!({ "bank_account_id": main }))).await;
+    let invoices = [invoice(&mut ceo, &base, &oasis, "300").await, invoice(&mut ceo, &base, &oasis, "400").await];
+    fake.lock().unwrap().refs = vec!["RA0000001", "RB0000002"];
+    // Both have the bank's answer before either writes it.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM virtual_accounts WHERE id = $1::uuid FOR UPDATE")
+        .bind(opened["id"].as_str().unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (statement, day) = (format!("{va}/statement"), json!({ "from": "2026-12-01", "to": "2026-12-01" }));
+    let mut other = ceo.clone();
+    // One after the other at the bank (each holds the connection's lease for its call), then both wait to write.
+    let (one, two, ()) = tokio::join!(
+        ceo.call("POST", &statement, Some(day.clone())),
+        async {
+            common::wait_blocked(&db, 1, "virtual_accounts").await;
+            other.call("POST", &statement, Some(day)).await
+        },
+        async {
+            common::wait_blocked(&db, 2, "virtual_accounts").await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!(one.0.is_success() && two.0.is_success(), "{one:?} {two:?}");
+    let today = fiscenvo::invoices::today();
+    let csv = format!(
+        "Date,Description,Amount\n{today},INWARD TT REF RA0000001,315.00\n{today},INWARD TT REF RB0000002,420.00\n"
+    );
+    ceo.ok(
+        "POST",
+        &format!("{base}/bank/accounts/{main}/import"),
+        Some(json!({ "content": csv, "filename": "s.csv" })),
+    )
+    .await;
+    // Each receipt names the account by a reference of its statement, and its amount: matched to its invoice.
+    for inv in &invoices {
+        let now = ceo.ok("GET", &format!("{base}/invoices/{}", inv["id"].as_str().unwrap()), None).await;
+        assert_eq!(now["payment_status"], "paid", "{}", now["totals"]);
+    }
 }

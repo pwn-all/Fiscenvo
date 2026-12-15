@@ -142,6 +142,8 @@ async fn customer_portal() {
         .unwrap()
         .to_string();
     let base = format!("/api/companies/{cid}");
+    // Outside e-invoicing: the scenario dates invoices in the past, which an e-invoice cannot be after the go-live.
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
     let customer = |name: &str, trn: &str| {
         json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"), "trn": trn,
                 "email": format!("ap-{run}@{}.ae", name.to_lowercase()),

@@ -824,6 +824,88 @@ async fn restored_batch_without_its_file_record() {
     assert_eq!(sent["status"], "sent", "{sent}");
 }
 
+/// A batch's first file download and its first send through the bank at the same moment, both having read it approved
+/// with nothing downloaded or sent: one goes through, the other is refused, so it is never paid both ways.
+#[tokio::test]
+async fn first_download_and_first_bank_send_at_once() {
+    let Some((db, fake, mut ceo, base, main, _)) = bank_company().await else { return };
+    let batches = format!("{base}/payment-batches");
+    let g = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let b = id(&ceo.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g] }))).await);
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
+        .bind(&b)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = ceo.clone();
+    let (file, send) = (format!("{batches}/{b}/file?format=csv"), format!("{batches}/{b}/bank-send"));
+    let (downloaded, sent, ()) =
+        tokio::join!(other.call("GET", &file, None), ceo.call("POST", &send, Some(json!({ "live": false }))), async {
+            common::wait_blocked(&db, 2, "SELECT updated_at FROM payment_batches WHERE id = $1").await;
+            tx.commit().await.unwrap();
+        });
+    assert!(downloaded.0.is_success() != sent.0.is_success(), "exactly one: {downloaded:?} {sent:?}");
+    let refused = if sent.0.is_success() { &downloaded } else { &sent };
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+    let at_bank = fake.lock().unwrap().calls.iter().any(|c| c.0 == "/v1/payments");
+    assert_eq!(at_bank, sent.0.is_success());
+    // Whichever won, the other way stays closed.
+    let detail = ceo.ok("GET", &format!("{batches}/{b}"), None).await;
+    if sent.0.is_success() {
+        assert_eq!(ceo.call("GET", &file, None).await.0, StatusCode::CONFLICT, "{detail}");
+    } else {
+        assert!(detail["file_at"].is_string(), "{detail}");
+        let (s, e) = ceo.call("POST", &send, Some(json!({ "live": false }))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_file_downloaded")));
+    }
+}
+
+/// The bank rejects one transfer of a sent batch while the bank line of the other is being matched: the rejected bill
+/// is open again, the matched one paid, and the batch, nothing of it left unpaid, is paid.
+#[tokio::test]
+async fn a_rejection_arriving_while_the_other_transfer_is_matched() {
+    let Some((db, fake, mut ceo, base, main, _)) = bank_company().await else { return };
+    let (batches, exp) = (format!("{base}/payment-batches"), format!("{base}/expenses"));
+    let g = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
+    let d = id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", "DI-1", "200", "10"))).await);
+    let b = id(&ceo.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [g, d] }))).await);
+    let sent = ceo.ok("POST", &format!("{batches}/{b}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!(sent["status"], "sent", "{sent}");
+    {
+        let mut f = fake.lock().unwrap();
+        let paid = f.calls.iter().rfind(|c| c.0 == "/v1/payments").unwrap().1["payments"].clone();
+        for p in paid.as_array().unwrap() {
+            let status = if p["amount"] == "105.00" { "completed" } else { "rejected" };
+            f.held.insert(p["idempotency_key"].as_str().unwrap().into(), status);
+        }
+    }
+    let statement = format!("Date,Description,Amount\n{},TRANSFER GULF PAPER,-105.00\n", day(0));
+    let import = json!({ "content": statement, "filename": "s.csv" });
+    ceo.ok("POST", &format!("{base}/bank/accounts/{main}/import"), Some(import)).await;
+    let line = id(&ceo.ok("GET", &format!("{base}/bank/transactions?account_id={main}"), None).await["items"][0]);
+    // The bank's answer waits for the batch while the line is matched.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM payment_batches WHERE id = $1::uuid FOR UPDATE")
+        .bind(&b)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut other = ceo.clone();
+    let status = format!("{batches}/{b}/bank-status");
+    let (asked, ()) = tokio::join!(other.call("POST", &status, None), async {
+        common::wait_blocked(&db, 1, "FROM payment_batches WHERE id = $1 AND company_id = $2 FOR UPDATE").await;
+        let links = json!({ "links": [{ "kind": "expense", "id": g }] });
+        ceo.ok("POST", &format!("{base}/bank/transactions/{line}/match"), Some(links)).await;
+        tx.commit().await.unwrap();
+    });
+    assert!(asked.0.is_success(), "{asked:?}");
+    let batch = ceo.ok("GET", &format!("{batches}/{b}"), None).await;
+    assert_eq!(batch["status"], "paid", "{batch}");
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{g}"), None).await["open_balance"], "0.00");
+    assert_eq!(ceo.ok("GET", &format!("{exp}/{d}"), None).await["open_balance"], "210.00", "open again");
+}
+
 /// A payment status the bank pushed reaches the app only as an event of its pull, and is counted, never applied: the
 /// batch follows the app's own status query, which the bridge answers from the bank's enquiry. Here the events say
 /// rejected and completed while the bank holds the payment pending: no bill is released to be paid again, nothing is

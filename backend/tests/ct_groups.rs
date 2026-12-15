@@ -355,9 +355,10 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     // A's standalone profit 2026: 35.5m + 0.1m − 5.5m − 0.6m (plus the manual interest is not booked).
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["loss_created"], "100000.00", "{}", r["result"]);
-    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
     assert_eq!(r["period"]["start"], "2026-01-01");
-    assert_eq!(r["periods"].as_array().unwrap().len(), 2);
+    let starts: Vec<&str> = r["periods"].as_array().unwrap().iter().map(|p| p["start"].as_str().unwrap()).collect();
+    assert_eq!(starts[..2], ["2025-01-01", "2026-01-01"], "from the group's start up to today's period");
     let m = r["members"].as_array().unwrap();
     assert_eq!(
         (m[0]["eliminated_income"].as_str(), m[1]["eliminated_costs"].as_str()),
@@ -412,7 +413,7 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     let mut e = ceo.ok("GET", &bill, None).await;
     e["deductibility"] = json!("client_entertainment");
     ceo.ok("PUT", &bill, Some(e)).await;
-    let tagged = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
+    let tagged = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
     assert_eq!(tagged["result"]["income_before_losses"], res["income_before_losses"], "{}", tagged["members"]);
     assert_eq!(tagged["members"][1]["add_backs"], "0.00");
     // Continuity fails in 2025: B's pre-grouping losses are forfeited for good with the group's
@@ -420,7 +421,7 @@ async fn transfer_pricing_qfzp_and_tax_groups() {
     ceo.ok("PUT", &format!("{base}/filings/ct/2025-01-01"), Some(json!({ "ct": { "loss_continuity": false } }))).await;
     let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["losses_forfeited"], "50000.00", "{}", r["result"]);
-    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax"), None).await;
+    let r = ceo.ok("GET", &format!("/api/groups/{gid}/corporate-tax?start=2026-01-01"), None).await;
     assert_eq!(
         (r["result"]["pre_grouping_used"].as_str(), r["result"]["losses_used"].as_str()),
         (Some("0.00"), Some("100000.00")),
@@ -1249,6 +1250,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_group_members")));
     let report = format!("/api/groups/{}/corporate-tax", g["id"].as_str().unwrap());
     let filed = format!("{report}/filed");
+    let y26 = format!("{report}?start=2026-01-01");
     let (status, err) =
         ceo.call("POST", &filed, Some(json!({ "start": "2025-01-01", "filed_on": "2025-12-31" }))).await;
     assert_eq!((status, err["fields"]["filed_on"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
@@ -1268,7 +1270,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     // 2026: 2,000,000 of group income, room for 1,500,000 of losses: the whole 1,000,000 of 2025 is used.
     sell(&mut ceo, &pco, &pc, "2026-06-01", &[("S", "1200000")]).await;
     let used = |r: &Value| r["result"]["losses_used"].as_str().unwrap().to_string();
-    let r26 = ceo.ok("GET", &report, None).await;
+    let r26 = ceo.ok("GET", &y26, None).await;
     assert_eq!(
         (used(&r26).as_str(), r26["periods"][0]["filed"].as_bool()),
         ("1000000.00", Some(true)),
@@ -1283,7 +1285,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     let r25 = ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(r25["result"]["loss_created"], "1000000.00");
     assert_eq!(r25["schedule"], schedule, "the schedule as filed");
-    assert_eq!(used(&ceo.ok("GET", &report, None).await), "1000000.00");
+    assert_eq!(used(&ceo.ok("GET", &y26, None).await), "1000000.00");
     // Taken back, 2025 is computed from the books again and its larger loss reaches 2026.
     let (status, _) = ceo.call("DELETE", &format!("{filed}?start=2025-01-01"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1291,7 +1293,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
         ceo.ok("GET", &format!("{report}?start=2025-01-01"), None).await["result"]["loss_created"],
         "1050000.00"
     );
-    assert_eq!(used(&ceo.ok("GET", &report, None).await), "1050000.00");
+    assert_eq!(used(&ceo.ok("GET", &y26, None).await), "1050000.00");
 
     // Two requests marking the same return filed at once: one wins, the other is told; the group keeps one filing.
     let mut tab = ceo.clone();
@@ -1310,7 +1312,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     let income = |r: &Value| r["result"]["income_before_losses"].as_str().unwrap().parse::<f64>().unwrap();
     let lc = customer(&mut ceo, &pco, "Falcon Ventures LLC", "100234234200003").await;
     sell(&mut ceo, &pco, &lc, "2026-07-01", &[("S", "100000")]).await;
-    let plain = income(&ceo.ok("GET", &report, None).await);
+    let plain = income(&ceo.ok("GET", &y26, None).await);
     let parties = json!({ "parties": [
         { "name": "Oasis LLC", "customer_id": pc, "country": "AE", "related_party": true, "basis": "control" },
         { "name": "Falcon Ventures LLC", "customer_id": lc, "country": "AE", "related_party": true, "basis": "ownership" },
@@ -1323,7 +1325,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     } });
     ceo.ok("POST", &format!("{pct}/reopen"), None).await;
     ceo.ok("PUT", &format!("{pct}/classification"), Some(values)).await;
-    assert_eq!(income(&ceo.ok("GET", &report, None).await) - plain, 100000.0);
+    assert_eq!(income(&ceo.ok("GET", &y26, None).await) - plain, 100000.0);
 }
 
 /// Registers `a` (representative) and `c` as a VAT group from `joined`; returns the group's path.
@@ -1435,7 +1437,15 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
             Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai })),
         )
         .await;
-    let purchase = json!({ "date": "2026-10-05", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003", "description": "Goods",
+    // Bought in the quarter before today's (from the group's start), verified today: the next return releases it.
+    let quarter = |d: time::Date| {
+        let month = time::Month::try_from((u8::from(d.month()) - 1) / 3 * 3 + 1).unwrap();
+        time::Date::from_calendar_date(d.year(), month, 1).unwrap()
+    };
+    let joined = time::Date::from_calendar_date(2026, time::Month::October, 1).unwrap();
+    let period = quarter(quarter(fiscenvo::filings::today()).previous_day().unwrap()).max(joined);
+    let next = quarter(period + time::Duration::days(100));
+    let purchase = json!({ "date": period.replace_day(5).unwrap().to_string(), "supplier_name": "Echo Trading", "supplier_trn": "100000000005003", "description": "Goods",
         "category": "cost_of_sales", "currency": "AED", "net_amount": "12000", "vat_amount": "600", "treatment": "standard",
         "document_number": "E-1" });
     let bought = b.ok("POST", &format!("{other}/expenses"), Some(purchase)).await["id"].as_str().unwrap().to_string();
@@ -1443,20 +1453,21 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
         let row = f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
         row["adjustment"].as_str().unwrap().to_string()
     };
-    let q4 = format!("/api/companies/{a}/filings/vat/2026-10-01");
+    let q4 = format!("/api/companies/{a}/filings/vat/{period}");
     assert_eq!(adjustment(&b.ok("GET", &q4, None).await), "-600.00", "the member's unverified input tax waits");
     for item in fiscenvo::filings::VAT_CHECKLIST {
         b.ok("POST", &format!("{q4}/confirm"), Some(json!({ "item": item }))).await;
     }
     b.ok("POST", &format!("{q4}/approve"), None).await;
-    b.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "VAT-G", "filed_at": "2027-01-15" }))).await;
+    b.ok("POST", &format!("{q4}/mark-filed"), Some(json!({ "reference": "VAT-G", "filed_at": next.to_string() })))
+        .await;
     // Verified after the group filed: the group's next return takes it back, once.
     let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
                         "identity_document": true, "premises": "visit", "premises_fit": true });
     b.ok("POST", &format!("{other}/suppliers/{}/checks", echo["id"].as_str().unwrap()), Some(check)).await;
     let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
     b.ok("PUT", &format!("{other}/expenses/{bought}/verification"), Some(supply)).await;
-    let q1 = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2027-01-01"), None).await;
+    let q1 = b.ok("GET", &format!("/api/companies/{a}/filings/vat/{next}"), None).await;
     assert_eq!(
         (adjustment(&q1).as_str(), q1["released_input_tax"].as_str()),
         ("600.00", Some("600.00")),

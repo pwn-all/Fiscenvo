@@ -18,6 +18,11 @@ fn dec(v: &str) -> Decimal {
 
 /// A VAT-registered company on calendar quarters (tax years April to March, Art. 55(1)(c)).
 async fn setup() -> Option<(Browser, String)> {
+    setup_keyed().await.map(|(b, base, _)| (b, base))
+}
+
+/// `setup`, with the company's recovery key.
+async fn setup_keyed() -> Option<(Browser, String, String)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
@@ -34,17 +39,14 @@ async fn setup() -> Option<(Browser, String)> {
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
         "bank": { "iban": "AE070331234567890123456" }
     });
-    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let base = format!("/api/companies/{cid}");
+    let made = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
     let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     owner.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
     // Outside e-invoicing, so sales of later tax years can be dated as the scenarios need (an e-invoice is dated the
     // day it is issued from the go-live: docs/E-INVOICING.md "Issue date").
     owner.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
-    Some((owner, base))
+    Some((owner, base, made["recovery_key"].as_str().unwrap().to_string()))
 }
 
 fn purchase(date: &str, net: &str, vat: &str, attribution: &str, extra: Value) -> Value {
@@ -1011,7 +1013,13 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     assert_eq!((a["disposed"].as_str(), a["sale"]["returned"].as_str()), (None, Some(back.as_str())));
     // The months it was away are not depreciated; the rest of its life follows.
     let schedule: Vec<&str> = a["schedule"].as_array().unwrap().iter().map(|x| x["date"].as_str().unwrap()).collect();
-    assert_eq!((schedule.len(), schedule[4], schedule[5]), (60, "2026-05-31", "2026-12-31"));
+    // Back today: depreciated again from this month's end; scrapped three month ends later.
+    let month_end = |d: time::Date| d.replace_day(time::util::days_in_month(d.month(), d.year())).unwrap();
+    let resumed =
+        month_end(time::Date::parse(&back, time::macros::format_description!("[year]-[month]-[day]")).unwrap());
+    let scrapped = month_end(resumed + time::Duration::days(70)).to_string();
+    let after = month_end(month_end(resumed + time::Duration::days(70)).next_day().unwrap()).to_string();
+    assert_eq!((schedule.len(), schedule[4], schedule[5]), (60, "2026-05-31", resumed.to_string().as_str()));
     for (account, want) in [
         ("4000", "0"),
         ("4100", "0"),
@@ -1032,16 +1040,16 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     let mut scrap = van;
     scrap["disposed"] = json!("2026-06-30");
     assert_eq!(refused(&mut b, "PUT", &path, scrap.clone()).await["disposed"], "out_of_range");
-    scrap["disposed"] = json!("2027-03-31");
+    scrap["disposed"] = json!(scrapped);
     scrap["proceeds"] = json!("0.01");
     assert_eq!(refused(&mut b, "PUT", &path, scrap.clone()).await["proceeds"], "invoice_required");
     scrap["proceeds"] = json!("0");
     b.ok("PUT", &path, Some(scrap)).await;
     for code in ["1500", "1590"] {
-        assert_eq!(balance(&mut b, &base, code, "2027-04-30").await, dec("0"));
+        assert_eq!(balance(&mut b, &base, code, &after).await, dec("0"));
     }
     let list = b.ok("GET", &assets, None).await;
-    assert_eq!(list[0]["schedule"].as_array().unwrap().last().unwrap()["date"], "2027-03-31");
+    assert_eq!(list[0]["schedule"].as_array().unwrap().last().unwrap()["date"], scrapped.as_str());
     let mut bill =
         purchase("2026-07-01", "60000", "3000", "taxable", json!({"capitalize":true,"useful_life_months":60}));
     let equipment = post(&mut b, &base, bill.clone()).await;
@@ -1630,6 +1638,74 @@ async fn an_unpaid_bills_residual_input_tax_is_taken_back_as_recovered() {
     assert_eq!(vat_box(&q1, "9").2, "25", "{}", q1["vat"]["input_vat"]);
     assert_eq!(balance(&mut b, &base, "1310", "2028-01-15").await, Decimal::ZERO);
     assert_eq!(q1["vat_accounts"]["ok"], true, "{}", q1["vat_accounts"]);
+}
+
+/// A return filed before residual input tax followed its bills (a legacy one) took back only the direct 50 of a mixed
+/// bill unpaid six months after its due date, not the 33.50 of residual VAT its quarter recovered. Its payments, in two
+/// parts, give back only those 50: the residual the filed return never took back is never recovered a second time.
+#[tokio::test]
+async fn a_legacy_return_keeps_a_mixed_bills_later_changes_direct() {
+    let Some((mut b, base, recovery)) = setup_keyed().await else { return };
+    b.ok("PUT", &format!("{base}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    post(&mut b, &base, purchase("2027-01-05", "1000", "50", "taxable", json!({}))).await;
+    post(&mut b, &base, purchase("2027-01-06", "1000", "50", "exempt", json!({}))).await;
+    let line = |attribution: &str| {
+        json!({ "description": "Goods", "category": "office", "net_amount": "1000", "vat_amount": "50",
+                "treatment": "standard", "attribution": attribution })
+    };
+    let extra =
+        json!({ "document_number": "M-1", "due_date": "2027-01-31", "lines": [line("taxable"), line("residual")] });
+    let bill = post(&mut b, &base, purchase("2027-01-10", "0", "0", "taxable", extra)).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await;
+    // 100 taxable against 50 exempt: 67%, so 33.50 of the residual 50.
+    assert_eq!(n(&q1["vat"]["recovery"]["recoverable"]), "33.5", "{}", q1["vat"]["recovery"]);
+    approve_and_file(&mut b, &base, "2027-01-01").await;
+    // Unpaid on 1 August: today's app takes back 83.50 (the direct 50 and the residual 33.50).
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2027-07-01"), None).await;
+    assert_eq!(vat_box(&q3, "9").2, "-83.5", "{}", q3["vat"]["input_vat"]);
+    approve_and_file(&mut b, &base, "2027-07-01").await;
+    // As an older version filed it: the direct 50 only.
+    let cid: uuid::Uuid = base.rsplit('/').next().unwrap().parse().unwrap();
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT recovery_wrapped_dek FROM companies WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let raw = fiscenvo::crypto::parse_recovery_key(&recovery).unwrap();
+    let aad = fiscenvo::company::recovery_aad(cid, 1);
+    let dek = fiscenvo::crypto::open_sealed_key(&fiscenvo::crypto::recovery_secret(&raw), &aad, &wrapped).unwrap();
+    let q3_start = time::macros::date!(2027 - 07 - 01);
+    let at = fiscenvo::filings::aad_for(cid, "vat", q3_start);
+    let sealed: Vec<u8> =
+        sqlx::query_scalar("SELECT data FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2")
+            .bind(cid)
+            .bind(q3_start)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let mut data: Value =
+        serde_json::from_slice(&fiscenvo::crypto::decrypt(&dek, at.as_bytes(), &sealed).unwrap()).unwrap();
+    let changes = data["approved"]["figures"]["input_vat"]["changes"].as_array_mut().unwrap();
+    let row = changes.iter_mut().find(|c| c["expense_id"] == bill.as_str()).unwrap();
+    row["box9"] = json!("-50.00");
+    sqlx::query("UPDATE filings SET data = $3 WHERE company_id = $1 AND kind = 'vat' AND period_start = $2")
+        .bind(cid)
+        .bind(q3_start)
+        .bind(fiscenvo::crypto::encrypt(&dek, at.as_bytes(), &serde_json::to_vec(&data).unwrap()))
+        .execute(&db)
+        .await
+        .unwrap();
+    // Half paid in November, the rest in January: 25 back each time.
+    for (date, quarter) in [("2027-11-10", "2027-10-01"), ("2028-01-20", "2028-01-01")] {
+        let body = json!({ "date": date, "amount": "1050", "method": "bank_transfer" });
+        b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
+        let r = b.ok("GET", &format!("{base}/filings/vat/{quarter}"), None).await;
+        assert_eq!(vat_box(&r, "9").2, "25", "{quarter}: {}", r["vat"]["input_vat"]);
+    }
+    let changes = b.ok("GET", &format!("{base}/expenses/{bill}"), None).await["input_vat_changes"].clone();
+    let total: Decimal = changes.as_array().unwrap().iter().map(|c| dec(c["box9"].as_str().unwrap())).sum();
+    assert_eq!(total, dec("0"), "what the filed return took back, given back once: {changes}");
 }
 
 /// B041 for residual input tax: a bill of AED 120,000 to be paid in cash recovers none of its 6,000 residual VAT in Q1;

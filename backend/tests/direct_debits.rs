@@ -624,6 +624,58 @@ async fn direct_debits_through_the_bank() {
     assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
     assert_eq!(statuses(&c["instalments"]), ["pending", "pending"]);
 
+    // --- Restored from a backup into another company, the bank connected again: the instalments are asked about under
+    // the keys the bank knows, and what it paid is recorded once on the restored invoice ---------------------------------
+    let keys7: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .rev()
+        .filter(|c| c.0 == "/v1/direct_debits/collections")
+        .take(2)
+        .map(|c| c.1["idempotency_key"].as_str().unwrap().to_string())
+        .collect();
+    let copy = format!("/api/companies/{}", company(&mut ceo, "Falcon Copy").await);
+    common::backup_into(&mut ceo, &base, &copy, "correct horse battery staple").await;
+    let accounts = ceo.ok("GET", &format!("{copy}/bank/accounts"), None).await;
+    let main2 = id(accounts["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Current").unwrap());
+    let connect = json!({ "provider": "ddbank", "credentials": { "client_id": "c" } });
+    let feed2 = id(&ceo.ok("POST", &format!("{copy}/bank-feeds"), Some(connect)).await);
+    ceo.ok("POST", &format!("{copy}/bank-feeds/{feed2}/accounts"), None).await;
+    ceo.ok("PUT", &format!("{copy}/bank-feeds/{feed2}/mapping"), Some(json!({ "mapping": { "ext-aed": main2 } })))
+        .await;
+    ceo.ok("PUT", &format!("{copy}/direct-debits/settings"), Some(json!({ "enabled": true, "account_id": main2 })))
+        .await;
+    let listed = ceo.ok("GET", &format!("{copy}/direct-debits/collections"), None).await;
+    let restored = listed.as_array().unwrap().iter().find(|x| x["total"] == c["total"] && x["status"] == "approved");
+    let restored = restored.unwrap_or_else(|| panic!("{listed}")).clone();
+    for k in &keys7 {
+        fake.lock().unwrap().held.insert(k.clone(), "paid");
+    }
+    let after = ceo.ok("POST", &format!("{copy}/direct-debits/collections/{}/status", id(&restored)), None).await;
+    assert_eq!(statuses(&after["instalments"]), ["paid", "paid"], "{after}");
+    let asked: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .rev()
+        .filter(|c| c.0 == "/v1/direct_debits/collections/status")
+        .take(2)
+        .map(|c| c.1["idempotency_key"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        asked.iter().collect::<std::collections::HashSet<_>>(),
+        keys7.iter().collect(),
+        "the keys the bank knows"
+    );
+    let doc = ceo.ok("GET", &format!("{copy}/invoices/{}", restored["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!((doc["payments"].as_array().unwrap().len(), doc["totals"]["due"].as_str()), (2, Some("0.00")), "{doc}");
+    ceo.ok("POST", &format!("{copy}/direct-debits/collections/{}/status", id(&restored)), None).await;
+    let doc = ceo.ok("GET", &format!("{copy}/invoices/{}", restored["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!(doc["payments"].as_array().unwrap().len(), 2, "once");
+
     // --- Its bank line matched by hand while the bank's "paid" is being recorded: recorded once ---------------------------
     let inv8 = invoice(&mut ceo, &base, &customer, "1000").await;
     let plan8 = json!({ "invoice_id": inv8, "mandate_id": mid,
@@ -661,6 +713,64 @@ async fn direct_debits_through_the_bank() {
         (1, Some("550.00")),
         "once: {doc}"
     );
+
+    // --- The payment recorded, the collection's own save lost: the bank's same "paid" again records nothing more -------
+    let inv10 = invoice(&mut ceo, &base, &customer, "100").await;
+    let one = json!({ "invoice_id": inv10, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c10 = id(&ceo.ok("POST", &collections, Some(one)).await);
+    ceo.ok("POST", &format!("{collections}/{c10}/send"), Some(json!({ "live": false }))).await;
+    let k10 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    fake.lock().unwrap().held.insert(k10, "paid");
+    // Another write lands on the collection while the bank answers: the status check's save after the payment fails.
+    let (pool, written) = (db.clone(), c10.clone());
+    meanwhile(&fake, "/v1/direct_debits/collections/status", async move {
+        sqlx::query("UPDATE dd_collections SET updated_at = updated_at + interval '1 second' WHERE id = $1::uuid")
+            .bind(&written)
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let status10 = format!("{collections}/{c10}/status");
+    let (s, e) = acc.call("POST", &status10, None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("changed")), "{e}");
+    let paid = acc.ok("GET", &format!("{base}/invoices/{inv10}"), None).await["payments"].clone();
+    assert_eq!(paid.as_array().unwrap().len(), 1, "the payment stands: {paid}");
+    let listed = acc.ok("GET", &format!("{collections}?invoice_id={inv10}"), None).await;
+    assert_eq!(listed[0]["instalments"][0]["payment_id"], Value::Null, "{listed}");
+    let c = acc.ok("POST", &status10, None).await;
+    assert_eq!((&c["instalments"][0]["status"], &c["instalments"][0]["payment_id"]), (&json!("paid"), &paid[0]["id"]));
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv10}"), None).await;
+    assert_eq!((doc["payments"].as_array().unwrap().len(), doc["totals"]["due"].as_str()), (1, Some("0.00")), "{doc}");
+
+    // --- Approved and cancelled at once: one of them wins, and the approval request agrees with the collection ----------
+    let inv11 = invoice(&mut ceo, &base, &customer, "100").await;
+    let one = json!({ "invoice_id": inv11, "mandate_id": mid, "instalments": [{ "date": day(5), "amount": "105" }] });
+    let c11 = id(&acc.ok("POST", &collections, Some(one)).await);
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM dd_collections WHERE id = $1::uuid FOR UPDATE")
+        .bind(&c11)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (mut a, mut b) = (adm.clone(), acc.clone());
+    let (approving, cancelling) = (format!("{collections}/{c11}/approve"), format!("{collections}/{c11}/cancel"));
+    let (approved, cancelled, ()) =
+        tokio::join!(a.call("POST", &approving, Some(json!({}))), b.call("POST", &cancelling, None), async {
+            common::wait_blocked(&db, 2, "UPDATE dd_collections SET status").await;
+            held.commit().await.unwrap();
+        });
+    assert!(approved.0.is_success() != cancelled.0.is_success(), "{approved:?} {cancelled:?}");
+    let c = acc.ok("GET", &format!("{collections}?invoice_id={inv11}"), None).await[0].clone();
+    let queue = adm.ok("GET", &format!("{base}/approvals"), None).await;
+    let queued = queue["requests"].as_array().unwrap().iter().any(|r| r["record_id"] == c11.as_str());
+    if approved.0.is_success() {
+        assert_eq!((c["status"].as_str(), c["approval"]["status"].as_str()), (Some("approved"), Some("approved")));
+        assert!(!queued);
+    } else {
+        assert_eq!((c["status"].as_str(), queued), (Some("cancelled"), false), "{c}");
+        let (s, _) = adm.call("POST", &format!("{collections}/{c11}/approve"), Some(json!({}))).await;
+        assert_eq!(s, StatusCode::CONFLICT, "nothing left to approve");
+    }
 
     // --- The company key rotated while the bank answers: the answer is not sealed with the old key -------------------------
     let inv9 = invoice(&mut ceo, &base, &customer, "100").await;
@@ -780,5 +890,5 @@ async fn direct_debits_through_the_bank() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(kept, 8, "the mandate and its collections outlive the purge");
+    assert_eq!(kept, 10, "the mandate and its collections outlive the purge");
 }
