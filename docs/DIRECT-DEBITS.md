@@ -72,13 +72,23 @@ real money)** or **live**; the request carries what was confirmed (`live`) and i
 changed meanwhile (`409 bank_mode_changed`). Automation and the assistant never send: there is no tool for it, and
 automation only asks the bank for statuses. API tokens need the `full` scope for every direct-debit call that writes.
 
+**One debit per cycle.** A send collects one instalment: the earliest one due. The next becomes due only once a full
+cycle of the mandate's frequency has passed since the day the mandate's last debit was sent (a month for a monthly
+mandate), whichever invoice it collected: the frequency binds the payer's account, and their bank refuses a second
+debit within a cycle. This also holds when earlier sends were missed and
+several instalments are due at once: they go one cycle apart, later than their planned days. An instalment
+the bank never received (**Not received**) or that was cancelled does not count; one returned unpaid or refused
+does. The collection shows `due` only on the instalment a send takes now, and `can_send` only while there is one.
+One send per mandate runs at a time, also through another connection of the bank: it reads the mandate's debits and
+marks its instalment sent before the next may start (`409 sync_running` meanwhile).
+
 **Never twice.** Each instalment has its own random idempotency key, stored (sealed) before it is sent; the bridge
 derives the bank's reference from it, so a repeated request is refused by the bank as a duplicate and answered with
 the first one's status. An instalment whose answer never came stays **Not confirmed** and is never due again by
 itself: once the bank has had nothing under its key for 15 minutes it becomes **Not received** and may be sent again,
-under the same key. Each instalment is marked sent (with its own time) just before it leaves, one after the other,
-so one still waiting its turn is never taken for one the bank did not receive; a send stops starting new debits after
-8 minutes, inside the connection's 10-minute lease, and what is left stays due for the next **Send to the bank**.
+under the same key. The instalment is marked sent (with its own time and day) just before it leaves, so one still
+waiting its turn is never taken for one the bank did not receive; a send starts no debit after 8 minutes, inside the
+connection's 10-minute lease, and what did not go stays due for the next **Send to the bank**.
 Before anything is sent, the invoice must still owe what goes now plus what the bank may still collect
 (`409 invoice_owes_less`).
 
