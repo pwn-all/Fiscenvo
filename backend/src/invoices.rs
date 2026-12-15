@@ -2493,7 +2493,7 @@ pub async fn issue(
         return Ok((StatusCode::ACCEPTED, Json(out)));
     }
     // Boxed: issuing is a large future, and the assistant calls this deep inside its own (messenger turns).
-    Ok((StatusCode::OK, Json(Box::pin(issue_with(&st, &ctx, id, None, reason)).await?.to_json(None))))
+    Ok((StatusCode::OK, Json(Box::pin(issue_with(&st, &ctx, id, None, reason, None)).await?.to_json(None))))
 }
 
 /// Freezes a draft into a legal document: PINT AE checks, gapless number, UUID, snapshots.
@@ -2516,21 +2516,27 @@ pub(crate) fn posting_dates(s: &Stored) -> Vec<Date> {
 /// docs/POS.md) instead of the profile's invoice series; the unique index still refuses a number used twice.
 /// Credit notes always use the credit note series.
 pub async fn issue_in_series(st: &AppState, ctx: &CompanyCtx, id: Uuid, number: Option<&str>) -> AppResult<Stored> {
-    issue_with(st, ctx, id, number, None).await
+    issue_with(st, ctx, id, number, None, None).await
 }
 
-/// [`issue_in_series`], past the customer's credit limit or hold with an owner's or admin's `credit_override_reason`.
+/// [`issue_in_series`], past the customer's credit limit or hold with an owner's or admin's `credit_override_reason`;
+/// `approved`: the draft's `updated_at` an approval was given for, the only version it issues (an edit committed after
+/// the approver's check is refused, never issued: the issue below writes only the draft as loaded).
 pub async fn issue_with(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     number: Option<&str>,
     credit_override_reason: Option<&str>,
+    approved: Option<&str>,
 ) -> AppResult<Stored> {
     ctx.require(Role::Accountant)?;
     let mut s = load_any(st, ctx, id, true).await?;
     if s.issued() {
         return Err(AppError::conflict("conflict", "Already issued"));
+    }
+    if approved.is_some_and(|v| v != rfc3339(s.updated_at)) {
+        return Err(changed());
     }
     need_assets(ctx, &s.doc.input)?;
     let mut seller = ctx.profile(&st.db).await?;

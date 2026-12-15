@@ -1011,6 +1011,53 @@ async fn document_approvals() {
     }
 }
 
+/// The maker's save committing after the approver's check and before the issue (`approvals::decide`), then the issue
+/// the approval makes.
+async fn approve_after_a_save(
+    axum::extract::State(st): axum::extract::State<AppState>,
+    ctx: fiscenvo::company::CompanyCtx,
+    axum::extract::Path((_, id)): axum::extract::Path<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<axum::Json<Value>, fiscenvo::error::AppError> {
+    let mut s = fiscenvo::invoices::load_any(&st, &ctx, id, true).await?;
+    let approved = fiscenvo::rfc3339(s.updated_at);
+    s.doc.input.lines[0].unit_price = Decimal::from(99_000);
+    fiscenvo::invoices::save(&st, &ctx, &mut s).await?;
+    let issued = fiscenvo::invoices::issue_with(&st, &ctx, id, None, None, Some(&approved)).await?;
+    Ok(axum::Json(json!({ "number": issued.number })))
+}
+
+/// An approval issues only the version it was given for: a save landing between its check and the issue is refused,
+/// and the draft stays unnumbered.
+#[tokio::test]
+async fn an_approval_issues_only_the_version_approved() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (smtp, inbox) = fake_smtp().await;
+    let mut cfg = test_config(url);
+    cfg.smtp_url = Some(smtp);
+    let state = AppState::new(db, cfg);
+    let app = app(state.clone());
+    let (mut ceo, base, _) = company(&app, &inbox, "aprrace").await;
+    let customer = ceo
+        .ok("POST", &format!("{base}/customers"), Some(json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC",
+             "trn": "100999888777003", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } })))
+        .await;
+    let draft = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": fiscenvo::invoices::today().to_string(),
+        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let mut race = ceo.clone();
+    race.app = axum::Router::new()
+        .route("/api/companies/{cid}/approve-race-test/{id}", axum::routing::post(approve_after_a_save))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), fiscenvo::auth::require_session))
+        .with_state(state.clone());
+    let (status, out) = race.call("POST", &format!("{base}/approve-race-test/{id}"), None).await;
+    assert_eq!((status, out["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")), "{out}");
+    let now = ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await;
+    assert_eq!((now["status"].as_str(), now["number"].as_str()), (Some("draft"), None), "{now}");
+}
+
 /// The first day of the month `back` months before this one (UAE time), and the last day of that month.
 fn month(back: i32) -> (time::Date, time::Date) {
     let today = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).date();
