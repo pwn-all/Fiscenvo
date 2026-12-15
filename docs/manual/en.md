@@ -2710,7 +2710,7 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
   not use it for real estate, personal status matters, cheques, or documents that need a notary or a
   government registration.
-- **Sign with UAE PASS** (PDFs only): set up your UAE PASS client first (**Settings → Compliance → UAE PASS**,
+- **Sign with UAE PASS** (PDFs only): set up your UAE PASS client first (**Settings → Services → UAE PASS**,
   production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
   with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
   the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
