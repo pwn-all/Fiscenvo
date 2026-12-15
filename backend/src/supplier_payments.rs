@@ -331,6 +331,9 @@ pub struct BatchData {
     pub approved_at: Option<String>,
     pub sent_at: Option<String>,
     pub remitted_at: Option<String>,
+    /// When its bank file was first downloaded: from then on it is never sent through the bank as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_at: Option<String>,
     /// AED per unit of the batch currency when it was made (the approval threshold is in AED).
     pub rate: Decimal,
     /// `cheque`: paid by cheques, one per supplier, issued when the batch is marked sent (`cheques.rs`); empty: a
@@ -724,7 +727,7 @@ fn summary(ctx: &CompanyCtx, b: &Batch, accounts: &HashMap<Uuid, String>) -> Val
         "suppliers": suppliers.len(),
         "execution_date": b.data.execution_date, "note": b.data.note, "created_by_name": b.data.created_by_name,
         "approved_by_name": b.data.approved_by_name, "approved_at": b.data.approved_at, "sent_at": b.data.sent_at,
-        "remitted_at": b.data.remitted_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
+        "remitted_at": b.data.remitted_at, "file_at": b.data.file_at, "created_at": rfc3339(b.created_at), "updated_at": rfc3339(b.updated_at),
         "can_approve": b.status == "pending" && can_approve(ctx, b),
         "method": if b.data.method.is_empty() { "transfer" } else { b.data.method.as_str() }, "cheques": b.data.cheques,
         "bank": b.data.bank.as_ref().map(|s| json!({
@@ -1036,8 +1039,15 @@ async fn read(
     if let (true, Ok(feature)) = (sendable(&b) && ctx.role >= Role::Admin, feature(&b)) {
         let route = bankfeeds::pay_route(&st, &ctx, b.account_id, feature).await.ok().flatten();
         let rules = settings(&st, &ctx).await?;
+        let (warnings, downloaded) = match route {
+            Some(_) => {
+                (iban_warnings(&st, &ctx, &b).await?, b.data.bank.is_none() && file_downloaded(&st, &ctx, &b).await?)
+            }
+            None => (Vec::new(), false),
+        };
         out["bank_route"] = json!(route.map(|r| json!({ "provider_name": r.provider_name, "sandbox": r.sandbox,
-            "enabled": rules.bank_payments, "purpose": rules.bank_purpose })));
+            "enabled": rules.bank_payments, "purpose": rules.bank_purpose, "iban_warnings": warnings,
+            "file_downloaded": downloaded })));
     }
     Ok(Json(out))
 }
@@ -1457,7 +1467,7 @@ async fn file(
     Query(q): Query<FileQuery>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
-    let b = load_batch(&st, &ctx, id).await?;
+    let mut b = load_batch(&st, &ctx, id).await?;
     if !matches!(b.status.as_str(), "approved" | "sent" | "paid") {
         return Err(AppError::conflict("batch_status", "The batch needs its approval before the bank file"));
     }
@@ -1471,7 +1481,16 @@ async fn file(
     if b.data.total().is_zero() {
         return Err(AppError::conflict("nothing_to_pay", "Its credit notes cover every bill: mark it sent, no file"));
     }
+    if !matches!(q.format.as_str(), "pain001" | "csv") {
+        return Err(AppError::field("format", "invalid"));
+    }
     let d = debtor(&st, &ctx, &b).await?;
+    if b.data.file_at.is_none() {
+        // Recorded before the file leaves, on the version read: a send through the bank racing it fails one of the two.
+        b.data.file_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        let status = b.status.clone();
+        transition(&st, &ctx, &mut b, &[status.as_str()], &status).await?;
+    }
     let company = ctx.profile(&st.db).await?;
     let company = company.legal_name.clone();
     let (body, kind, ext) = match q.format.as_str() {
@@ -1771,15 +1790,41 @@ const NOT_SENT_AFTER: i64 = 15 * 60;
 /// Automation asks the bank about a batch's open instructions at most this often.
 const CHECK_EVERY: i64 = 15 * 60;
 
-/// A batch sent through the bank refuses what would pay it another way: its file, "mark sent". Unless the bank rejected
-/// all of it: an instruction it did not receive (`not_sent`) is sent again or the batch cancelled, as a file would
-/// leave it to be sent a second time.
+/// A batch sent through the bank refuses what would pay it another way: its file, "mark sent" (it could be paid twice).
+/// An instruction the bank did not receive (`not_sent`) is sent again or the batch cancelled; one the bank rejected
+/// went back to the bills to pay.
 fn through_bank(b: &Batch) -> AppResult<()> {
-    let sent = |s: &BankSend| s.payments.iter().any(|p| p.status != "rejected");
-    if b.data.method == "biller" || b.data.bank.as_ref().is_some_and(sent) {
-        return Err(AppError::conflict("bank_batch", "This batch is paid through the bank connection"));
+    if b.data.method == "biller" || b.data.bank.is_some() {
+        return Err(AppError::conflict(
+            "bank_batch",
+            "This batch was sent through the bank connection: no bank file or \"mark sent\" for it (it could be paid twice)",
+        ));
     }
     Ok(())
+}
+
+/// Whether the batch's bank file was downloaded (it may be paid with it): recorded on the batch; for one downloaded
+/// before that record existed, the audit log's `payment_batch.exported`.
+async fn file_downloaded(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<bool> {
+    if b.data.file_at.is_some() {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'payment_batch.exported' \
+         AND details->>'batch_id' = $2)",
+    )
+    .bind(ctx.id)
+    .bind(b.id.to_string())
+    .fetch_one(&st.db)
+    .await?)
+}
+
+fn file_downloaded_error() -> AppError {
+    AppError::conflict(
+        "batch_file_downloaded",
+        "This batch's bank file was downloaded, so it may be paid with that file: it cannot be sent through the bank as \
+         well. Mark it sent once the file is uploaded, or cancel it and make a new batch to pay through the bank",
+    )
 }
 
 /// The bridge capability that pays a batch.
@@ -1853,6 +1898,24 @@ struct SendIn {
     /// What the confirmation showed: `true` for a live connection, `false` for a sandbox. It must still be so.
     live: Option<bool>,
     purpose: Option<String>,
+    /// The owner or admin checked the suppliers whose IBAN the bank did not confirm as theirs (`iban_warnings`).
+    ibans_confirmed: bool,
+}
+
+/// Suppliers of a transfer batch whose latest bank check of the IBAN it pays warns (another holder, no such account):
+/// shown in the confirmation step of "Send through your bank", where the owner or admin confirms them.
+async fn iban_warnings(st: &AppState, ctx: &CompanyCtx, b: &Batch) -> AppResult<Vec<Value>> {
+    if !b.data.method.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines: Vec<(Uuid, &str)> =
+        b.data.items.iter().filter_map(|i| Some((i.supplier_id?, i.iban.as_str()))).collect();
+    let mut out = crate::verification::iban_warnings(st, ctx, "supplier", &lines).await?;
+    for w in &mut out {
+        let item = b.data.items.iter().find(|i| i.supplier_id.is_some_and(|s| w["supplier_id"] == json!(s)));
+        w["name"] = json!(item.map(|i| &i.supplier_name));
+    }
+    Ok(out)
 }
 
 /// Sends an approved batch through the company's bank connection (owner or admin, after the batch's approval, never
@@ -1882,6 +1945,18 @@ async fn send_bank(
     if route.sandbox == live {
         return Err(mode_changed());
     }
+    let warned = iban_warnings(&st, &ctx, &b).await?;
+    if !warned.is_empty() {
+        if !req.ibans_confirmed {
+            return Err(AppError::conflict(
+                "iban_unconfirmed",
+                "The bank did not confirm the IBAN of some suppliers as theirs: check them with the suppliers, then confirm",
+            ));
+        }
+        let suppliers: Vec<&Value> = warned.iter().map(|w| &w["supplier_id"]).collect();
+        ctx.audit(&st.db, "payment_batch.iban_warnings_confirmed", json!({ "batch_id": id, "suppliers": suppliers }))
+            .await;
+    }
     let lease = bankfeeds::lease(&st, route.feed).await?;
     let res = send_locked(&st, &ctx, id, &route, feature, purpose).await;
     lease.release().await; // on errors too
@@ -1905,6 +1980,9 @@ async fn send_locked(
     let before = b.data.bank.clone();
     if !sendable(&b) {
         return Err(AppError::conflict("batch_status", "Nothing of this batch is left to send"));
+    }
+    if b.data.bank.is_none() && file_downloaded(st, ctx, &b).await? {
+        return Err(file_downloaded_error());
     }
     match &mut b.data.bank {
         None => {
@@ -2110,9 +2188,15 @@ pub async fn check_bank(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<
         .ok_or_else(no_route)?;
     let path = if feature == "payments" { "payments/status" } else { "bill_payments/status" };
     let lease = bankfeeds::lease(st, route.feed).await?;
-    let res =
-        bankfeeds::call_locked(st, ctx, route.feed, feature, path, json!({ "batch_key": s.batch_key(), "payments": open }))
-            .await;
+    let res = bankfeeds::call_locked(
+        st,
+        ctx,
+        route.feed,
+        feature,
+        path,
+        json!({ "batch_key": s.batch_key(), "payments": open }),
+    )
+    .await;
     lease.release().await;
     apply(st, ctx, id, &res?["payments"]).await
 }

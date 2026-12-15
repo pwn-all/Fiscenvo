@@ -127,6 +127,12 @@ async fn fake_bridge() -> (String, Shared) {
                     }
                     reply(StatusCode::OK, states(&f, &keys))
                 }
+                // Every IBAN belongs to another holder.
+                "/v1/verify_iban" => reply(
+                    StatusCode::OK,
+                    json!({ "iban": b["iban"], "valid": true, "result": "not_matched", "account_title": "OthXXX",
+                            "checked_at": "2026-12-14T10:00:00Z" }),
+                ),
                 _ => reply(StatusCode::OK, states(&f, b["payments"].as_array().unwrap())),
             }
         })
@@ -138,7 +144,7 @@ async fn fake_bridge() -> (String, Shared) {
                 Json(json!({ "providers": [
                     { "id": "paybank", "name": "Pay Bank", "country": "AE", "auth": "credentials",
                       "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
-                      "features": ["statements", "payments", "bill_payments"], "sandbox": true },
+                      "features": ["statements", "payments", "bill_payments", "verify_iban"], "sandbox": true },
                     { "id": "plainbank", "name": "Plain Bank", "country": "AE", "auth": "credentials", "fields": [],
                       "features": ["statements"] }] }))
             }),
@@ -150,7 +156,8 @@ async fn fake_bridge() -> (String, Shared) {
         .route("/v1/bill_payments", handle(fake.clone(), "/v1/bill_payments"))
         .route("/v1/bill_payments/status", handle(fake.clone(), "/v1/bill_payments/status"))
         .route("/v1/bill_payments/billers", handle(fake.clone(), "/v1/bill_payments/billers"))
-        .route("/v1/bill_payments/inquiry", handle(fake.clone(), "/v1/bill_payments/inquiry"));
+        .route("/v1/bill_payments/inquiry", handle(fake.clone(), "/v1/bill_payments/inquiry"))
+        .route("/v1/verify_iban", handle(fake.clone(), "/v1/verify_iban"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -258,7 +265,8 @@ async fn supplier_payments_through_the_bank() {
     let sup = format!("{base}/suppliers");
     acc.ok("POST", &sup, Some(json!({ "name": "Gulf Paper", "iban": "AE580260001015333439201", "bic": "EBILAEAD" })))
         .await;
-    acc.ok("POST", &sup, Some(json!({ "name": "Desert Ink", "iban": "AE070331234567890123456" }))).await;
+    let desert =
+        id(&acc.ok("POST", &sup, Some(json!({ "name": "Desert Ink", "iban": "AE070331234567890123456" }))).await);
     let exp = format!("{base}/expenses");
     let g1 = id(&ceo.ok("POST", &exp, Some(bill("Gulf Paper", "GP-1", "100", "5"))).await);
     let d1 = id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", "DI-1", "200", "10"))).await);
@@ -288,7 +296,8 @@ async fn supplier_payments_through_the_bank() {
     let detail = adm.ok("GET", &format!("{batches}/{b1}"), None).await;
     assert_eq!(
         detail["bank_route"],
-        json!({ "provider_name": "Pay Bank", "sandbox": true, "enabled": true, "purpose": "GDI" }),
+        json!({ "provider_name": "Pay Bank", "sandbox": true, "enabled": true, "purpose": "GDI", "iban_warnings": [],
+                "file_downloaded": false }),
         "the confirmation step's facts"
     );
     assert!(acc.ok("GET", &format!("{batches}/{b1}"), None).await.get("bank_route").is_none(), "admins only");
@@ -451,6 +460,60 @@ async fn supplier_payments_through_the_bank() {
         (out["status"].as_str(), out["bank"]["payments"][0]["status"].as_str()),
         (Some("cancelled"), Some("rejected"))
     );
+
+    // --- A bank file downloaded: never sent through the bank as well (it could be paid twice) --------------------
+    let sent_before = fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/payments").count();
+    let d2 = id(&ceo.ok("POST", &exp, Some(bill("Desert Ink", "DI-2", "40", "2"))).await);
+    let b5 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [d2] }))).await);
+    assert_eq!(acc.call("GET", &format!("{batches}/{b5}/file?format=csv"), None).await.0, StatusCode::OK);
+    let held = adm.ok("GET", &format!("{batches}/{b5}"), None).await;
+    assert!(held["file_at"].is_string() && held["bank_route"]["file_downloaded"] == true, "{held}");
+    let (s, e) = adm.call("POST", &format!("{batches}/{b5}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_file_downloaded")));
+    acc.ok("POST", &format!("{batches}/{b5}/cancel"), None).await;
+    // A batch whose file left before the batch kept that record: the audit log tells.
+    let b6 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [d2] }))).await);
+    sqlx::query(
+        "INSERT INTO audit_log (company_id, action, details) \
+         VALUES ($1::uuid, 'payment_batch.exported', jsonb_build_object('batch_id', $2::text, 'format', 'csv'))",
+    )
+    .bind(&cid)
+    .bind(&b6)
+    .execute(&db)
+    .await
+    .unwrap();
+    let (s, e) = adm.call("POST", &format!("{batches}/{b6}/bank-send"), Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("batch_file_downloaded")));
+    acc.ok("POST", &format!("{batches}/{b6}/cancel"), None).await;
+    assert_eq!(fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/payments").count(), sent_before);
+
+    // --- A supplier whose IBAN the bank did not confirm: the owner or admin confirms before it goes -------------
+    let checked = acc.ok("POST", &format!("{base}/suppliers/{desert}/iban-check"), None).await;
+    assert_eq!(checked["result"], "not_matched");
+    let b7 = id(&acc.ok("POST", &batches, Some(json!({ "account_id": main, "expense_ids": [d2] }))).await);
+    let route = adm.ok("GET", &format!("{batches}/{b7}"), None).await["bank_route"].clone();
+    assert_eq!(
+        route["iban_warnings"],
+        json!([{ "supplier_id": desert, "name": "Desert Ink", "result": "not_matched", "valid": true }]),
+        "{route}"
+    );
+    let send7 = format!("{batches}/{b7}/bank-send");
+    let (s, e) = adm.call("POST", &send7, Some(json!({ "live": false }))).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("iban_unconfirmed")));
+    assert_eq!(fake.lock().unwrap().calls.iter().filter(|c| c.0 == "/v1/payments").count(), sent_before);
+    let sent7 = adm.ok("POST", &send7, Some(json!({ "live": false, "ibans_confirmed": true }))).await;
+    assert_eq!(sent7["status"], "sent", "{sent7}");
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1::uuid \
+         AND action = 'payment_batch.iban_warnings_confirmed'",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert!(audit[0].contains(&b7) && audit[0].contains(&desert) && !audit[0].contains("AE07"), "ids only: {audit:?}");
+    assert_eq!(acc.call("GET", &format!("{batches}/{b7}/file?format=csv"), None).await.0, StatusCode::CONFLICT);
 
     // --- The bridge is down; bill payments off at the bank; another company ------------------------------------
     fake.lock().unwrap().down = true;

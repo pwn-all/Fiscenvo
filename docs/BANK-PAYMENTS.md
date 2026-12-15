@@ -37,8 +37,18 @@ and asks for the purpose code (prefilled from Payment rules). The request carrie
 - Before the first send the bills are checked as for a file (`409 batch_changed`), and the suppliers' screening
   holds as for an approval.
 - The instructions are recorded **before** the bank is called. From then on the batch has no file and cannot be marked
-  sent unless the bank rejected all of it, and it cannot be cancelled while the bank has, or may have, any of it
-  (`409 bank_batch`).
+  sent (`409 bank_batch`: it could be paid twice), and it cannot be cancelled while the bank has, or may have, any of
+  it. What the bank rejected goes back to the bills to pay.
+- **A file downloaded is the other way.** Once the batch's bank file (pain.001 or CSV) was downloaded, it may be paid
+  with that file, so it is never sent through the bank as well: `409 batch_file_downloaded` (the batch's `file_at`
+  records the first download, under the batch's version, so a download and a send racing each other cannot both
+  pass; for a batch downloaded before that record existed, the audit log's `payment_batch.exported` counts). Mark it
+  sent once the file is uploaded, or cancel it and make a new batch to pay through the bank.
+- **IBANs the bank did not confirm.** When the latest IBAN check with the bank of a supplier in the batch warns
+  (another holder, or no such account: [BANK-CONNECTORS.md](BANK-CONNECTORS.md#iban-verification-verify_iban)), the
+  confirmation step lists those suppliers and the owner or admin ticks that they checked the IBANs with the
+  suppliers; the request then carries `ibans_confirmed: true`, else `409 iban_unconfirmed` and nothing is sent. The
+  audit log records `payment_batch.iban_warnings_confirmed` with the batch and supplier ids only.
 - **Send again** applies to a batch still approved or sent, through the same provider in the same mode (sandbox or
   live; else `409 bank_payments_unavailable` or `bank_mode_changed`): a cancelled or paid batch is never sent again.
   The batch key is the one its instructions' keys carry, which a restored backup keeps; a live batch is never checked
@@ -92,15 +102,17 @@ See [API.md](API.md#payment-batches) and the protocol in [BANK-CONNECTORS.md](BA
 | `GET /payment-batches/bank?account_id=` | accountant+ | `{ enabled, purpose, payments: { provider_name, sandbox } \| null, bill_payments: { provider_name, sandbox, billers? } \| null }` |
 | `POST /payment-batches/bill-inquiry` | accountant+ | `{ account_id, biller, consumer_number, bill_type?, auth_code? }` → `{ amount_due, currency, bill_reference, customer_name }` |
 | `POST /payment-batches` | accountant+ | as before; `method: "biller"` with `biller: { biller, name?, consumer_number, bill_type?, auth_code?, amount_due? }` |
-| `POST /payment-batches/:id/bank-send` | owner, admin; token `full` | `{ live, purpose? }` → the batch |
+| `POST /payment-batches/:id/bank-send` | owner, admin; token `full` | `{ live, purpose?, ibans_confirmed? }` → the batch |
 | `POST /payment-batches/:id/bank-status` | accountant+ | the batch, statuses refreshed |
 
-A batch read by an owner or admin carries `bank_route: { provider_name, sandbox, enabled, purpose }` while it can be
-sent; every batch carries `bank` once sent (`payments: [{ end_to_end, amount, status, reference, reason, released }]`,
+A batch read by an owner or admin carries `bank_route: { provider_name, sandbox, enabled, purpose, iban_warnings:
+[{ supplier_id, name, result, valid }], file_downloaded }` while it can be sent; every batch carries `file_at` once its
+file was downloaded; every batch carries `bank` once sent (`payments: [{ end_to_end, amount, status, reference, reason, released }]`,
 `attempts`, `checked_at`, `live`) and `biller` for utility bills (`has_auth_code`, never the code). Bills to pay
 carry `batch.bank`, their transfer's status.
 
-Errors: `409 bank_payments_off`, `bank_payments_unavailable`, `bank_mode_changed`, `bank_batch`, `batch_status`
+Errors: `409 bank_payments_off`, `bank_payments_unavailable`, `bank_mode_changed`, `bank_batch`,
+`batch_file_downloaded`, `iban_unconfirmed`, `batch_status`
 (nothing left to send), `nothing_to_pay`, `sync_running`; the bridge's `bank_*` codes
 ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `422` on `method` (`bank_payments_off`, `bank_unavailable`),
 `biller.*`, `purpose`, `live`.

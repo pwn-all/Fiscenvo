@@ -10,7 +10,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { bankTone, tone, type Batch } from '#lib/suppliers.ts';
+	import { bankTone, ibanOutcome, tone, type Batch, type IbanCheck } from '#lib/suppliers.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -51,6 +51,7 @@
 		busy = format;
 		try {
 			downloadBlob(await getBlob(`${base}/file?format=${format}`), `${batch.number}.${format === 'csv' ? 'csv' : 'xml'}`);
+			batch = await get<Batch>(base); // a downloaded file takes "Send through your bank" away
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -81,7 +82,9 @@
 	let confirmOpen = $state(false);
 	let purpose = $state('');
 	let purposeError = $state('');
+	let ibansOk = $state(false);
 	const route = $derived(batch?.bank_route ?? null);
+	const warned = $derived(route?.iban_warnings ?? []);
 	const bank = $derived(batch?.bank ?? null);
 	// What the bank has not answered yet: sent again with the same keys.
 	const unanswered = $derived(bank?.payments.filter((p) => p.status === 'unknown' || p.status === 'not_sent') ?? []);
@@ -90,6 +93,7 @@
 	function confirmSend() {
 		purpose = route?.purpose ?? '';
 		purposeError = '';
+		ibansOk = false;
 		confirmOpen = true;
 	}
 
@@ -98,7 +102,11 @@
 		busy = 'bank';
 		purposeError = '';
 		try {
-			batch = await post<Batch>(`${base}/bank-send`, { live: !route.sandbox, purpose: batch?.method === 'biller' ? undefined : purpose.trim() || undefined });
+			batch = await post<Batch>(`${base}/bank-send`, {
+				live: !route.sandbox,
+				purpose: batch?.method === 'biller' ? undefined : purpose.trim() || undefined,
+				ibans_confirmed: warned.length ? ibansOk : undefined
+			});
 			confirmOpen = false;
 			toast(t('bpay.sent_toast'));
 		} catch (e) {
@@ -127,8 +135,8 @@
 	}
 
 	const is = (...s: string[]) => !!batch && s.includes(batch.status);
-	// Paid through the bank: no "mark sent" unless the bank rejected all of it; no cancel while it has (or may have) any.
-	const viaBank = $derived(batch?.method === 'biller' || !!bank?.payments.some((p) => p.status !== 'rejected'));
+	// Sent through the bank: no "mark sent" or file (it could be paid twice); no cancel while the bank has (or may have) any.
+	const viaBank = $derived(batch?.method === 'biller' || !!bank);
 	// Bills of one supplier account travel as one transfer (`end_to_end`).
 	const transfers = $derived(
 		batch?.items
@@ -169,7 +177,7 @@
 							<Icon name="approve" size={18} />{t('spay.approve')}
 						</button>
 					{/if}
-					{#if is('approved') && route?.enabled && isAdmin() && !bank}
+					{#if is('approved') && route?.enabled && !route.file_downloaded && isAdmin() && !bank}
 						<button class="btn primary" onclick={confirmSend} disabled={!!busy}><Icon name="send" size={18} />{t('bpay.send')}</button>
 					{/if}
 					{#if is('approved') && !viaBank}
@@ -238,7 +246,8 @@
 						<span class="badge {route.sandbox ? 'info' : 'danger'}">{route.sandbox ? t('bpay.sandbox') : t('bpay.live')}</span>
 					</div>
 					<p class="small muted">{t(batch.method === 'biller' ? 'bpay.intro_biller' : 'bpay.intro', { bank: route.provider_name })}</p>
-					{#if !route.enabled}<p class="small">{t('bpay.off_hint')} <a href="/c/{cid}/supplier-payments">{t('spay.settings')}</a></p>{/if}
+					{#if route.file_downloaded}<p class="alert small" role="status">{t('bpay.file_downloaded')}</p>
+					{:else if !route.enabled}<p class="small">{t('bpay.off_hint')} <a href="/c/{cid}/supplier-payments">{t('spay.settings')}</a></p>{/if}
 				{/if}
 				{#if batch.method === 'biller' && batch.biller}
 					<h2>{t('bpay.biller_card')}</h2>
@@ -312,9 +321,22 @@
 					{#if batch.method !== 'biller' && !bank}
 						<Field id="bp-purpose" label={t('bpay.purpose')} bind:value={purpose} maxlength={3} dir="ltr" hint={t('bpay.purpose_hint')} error={purposeError} />
 					{/if}
+					{#if warned.length}
+						<!-- IBAN checks with the bank that warn (docs/BANK-CONNECTORS.md "IBAN verification"): confirmed before money moves. -->
+						<div class="alert warn stack tight" role="alert">
+							<strong>{t('bpay.iban_warn_title')}</strong>
+							<ul class="warned">
+								{#each warned as w (w.supplier_id)}
+									<li>{w.name ?? '—'} · {t(`ibc.result.${ibanOutcome({ valid: w.valid, result: w.result } as IbanCheck).key}`)}</li>
+								{/each}
+							</ul>
+							<span class="small">{t('bpay.iban_warn_body')}</span>
+							<label class="row small"><input type="checkbox" bind:checked={ibansOk} />{t('bpay.iban_confirm')}</label>
+						</div>
+					{/if}
 					<div class="row end">
 						<button class="btn" onclick={() => (confirmOpen = false)}>{t('common.cancel')}</button>
-						<button class="btn primary" class:danger={!route.sandbox} onclick={sendBank} disabled={!!busy}>{busy === 'bank' ? t('common.loading') : t('bpay.confirm')}</button>
+						<button class="btn primary" class:danger={!route.sandbox} onclick={sendBank} disabled={!!busy || (warned.length > 0 && !ibansOk)}>{busy === 'bank' ? t('common.loading') : t('bpay.confirm')}</button>
 					</div>
 				</div>
 			</Modal>
@@ -323,6 +345,10 @@
 </div>
 
 <style>
+	.warned {
+		margin: 0;
+		padding-inline-start: 1.2em;
+	}
 	.actions,
 	.wrap {
 		flex-wrap: wrap;

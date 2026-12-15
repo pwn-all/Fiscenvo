@@ -525,7 +525,8 @@ async fn send_mandate(
 ) -> AppResult<Mandate> {
     let m = load_mandate(st, ctx, id).await?;
     let res =
-        bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/mandates", mandate_body(&m.data, form)).await;
+        bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/mandates", mandate_body(&m.data, form))
+            .await;
     let mut m = load_mandate(st, ctx, id).await?;
     match res {
         Ok(v) => {
@@ -1272,9 +1273,7 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         match bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/collections", body).await {
             Ok(v) => take(&mut c.data.instalments[n], &v, false),
             // No answer: the bank may have it. It stays `unknown` until the bank says, or it is sent again.
-            Err(Fail::Bridge("provider_unavailable")) => {
-                failure = Some(Fail::Bridge("provider_unavailable").into())
-            }
+            Err(Fail::Bridge("provider_unavailable")) => failure = Some(Fail::Bridge("provider_unavailable").into()),
             // Refused before it reached the bank: this attempt is undone.
             Err(e) => {
                 c.data.instalments[n] = before.instalments[n].clone();

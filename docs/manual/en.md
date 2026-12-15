@@ -1149,7 +1149,8 @@ months, and above AED 375,000 the supplier check also needs a bank's confirmatio
    on the Supplier checks card asks your bank whether the supplier's UAE IBAN has an account and whose it is. The
    answer is kept as evidence and printed in the register; another holder or no account shows a warning on the
    supplier and its purchases, which still go ahead. It supports the bank confirmation above AED 375,000 but does not
-   tick it for you.
+   tick it for you. Owners and admins can turn these checks off in **Settings** (Supplier verification policy:
+   **Verify IBANs with the bank**), since a bank may charge for each.
 
 The VAT return warns about input tax from purchases that are not verified yet (**Input VAT from suppliers or
 supplies not verified**) with the amount at risk; it never changes the boxes. **Purchases → Suppliers → Register of
@@ -1375,7 +1376,11 @@ only for the rest. **Release** makes it payable again. Details: [PURCHASING.md](
 and admins, instead of the file:
 
 1. Open the batch and choose **Send through your bank**. Check the purpose code and read the confirmation: it says
-   whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**.
+   whether the connection is a **sandbox** (the bank's test environment, no real money) or **live**. If the bank did
+   not confirm a supplier's IBAN as theirs, the confirmation lists the supplier: check the IBAN with them, then tick
+   **I checked these IBANs with the suppliers**. A batch whose bank file you already downloaded is not sent through
+   the bank as well (it could be paid twice): mark it sent once you upload the file, or cancel it and make a new
+   batch.
 2. The batch is sent: each transfer shows the bank's answer. **Check status** asks again (it is also asked when
    someone opens the company). A **rejected** payment puts its bills back among the bills to pay. If the bank did not
    answer, the batch shows **Not confirmed**: check the status, or choose **Send again** (the bank never pays the

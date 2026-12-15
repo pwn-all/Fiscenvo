@@ -89,7 +89,6 @@ export const en = {
 	'err.bank_file_busy': 'This pay run is being sent to the bank or checked. Try again in a moment.',
 	'err.bank_file_unconfirmed': 'The bank has no record of this file yet. Try again in a few minutes.',
 	'err.bank_not_configured': 'Choose the bank connection and the account in Payroll → WPS settings → Through the bank.',
-	'err.bank_mode_changed': 'The bank connection changed. Check it and confirm again.',
 	'err.nothing_to_pay': 'This run pays nobody.'
 };
 
@@ -183,6 +182,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.bank_file_busy': 'يتم إرسال مسير الرواتب هذا إلى البنك أو يتم التحقق منه. يرجى المحاولة مرة أخرى بعد قليل.',
 	'err.bank_file_unconfirmed': 'لا يوجد لدى البنك أي سجل لهذا الملف حتى الآن. يرجى المحاولة مرة أخرى بعد بضع دقائق.',
 	'err.bank_not_configured': 'اختر الارتباط المصرفي والحساب في «الرواتب» → «إعدادات نظام حماية الأجور» → «عبر البنك».',
-	'err.bank_mode_changed': 'لقد تغيرت معلومات الاتصال بالبنك. يرجى التحقق منها وتأكيدها مرة أخرى.',
 	'err.nothing_to_pay': 'هذه العملية لا تدفع رواتب لأي شخص.'
 };

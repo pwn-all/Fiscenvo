@@ -231,7 +231,16 @@ export type Batch = {
 	bank?: BankSend | null;
 	biller?: { biller: string; name: string; consumer_number: string; bill_type: string | null; has_auth_code: boolean; amount_due: string | null } | null;
 	/** Owners and admins, while the batch can be sent through the bank. */
-	bank_route?: { provider_name: string; sandbox: boolean; enabled: boolean; purpose: string | null } | null;
+	bank_route?: {
+		provider_name: string;
+		sandbox: boolean;
+		enabled: boolean;
+		purpose: string | null;
+		/** Suppliers whose latest bank check of the IBAN paid warns: confirmed before sending. */
+		iban_warnings: { supplier_id: string; name: string | null; result: IbanCheck['result']; valid: boolean }[];
+		/** Its bank file was downloaded: never sent through the bank as well. */
+		file_downloaded: boolean;
+	} | null;
 };
 
 // --- Through the bank (docs/BANK-PAYMENTS.md) --------------------------------------------------------------

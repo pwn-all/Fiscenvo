@@ -14,7 +14,7 @@
 //!   (`verify_iban`, docs/BANK-CONNECTORS.md), the answer kept sealed as evidence for Art. 3(4)(a); so is an employee's
 //!   salary IBAN before a WPS file. A mismatch warns where the IBAN is used and never blocks anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -797,13 +797,14 @@ fn verifiable(iban: Option<&str>) -> Option<&str> {
 /// check of that IBAN.
 async fn iban_state(st: &AppState, ctx: &CompanyCtx, subject: &str, id: Uuid, iban: Option<&str>) -> AppResult<Value> {
     let iban = verifiable(iban);
+    let off = iban_checks_off(st, ctx).await?;
     let offer = match iban {
-        Some(_) => crate::bankfeeds::offer(st, ctx, "verify_iban", None).await?,
-        None => None,
+        Some(_) if !off => crate::bankfeeds::offer(st, ctx, "verify_iban", None).await?,
+        _ => None,
     };
     let checks = iban_checks(st, ctx, subject, &[id]).await?;
     Ok(json!({
-        "iban": iban, "available": offer.is_some(), "sandbox": offer.as_ref().is_some_and(|o| o.sandbox),
+        "iban": iban, "available": offer.is_some(), "off": off, "sandbox": offer.as_ref().is_some_and(|o| o.sandbox),
         "provider": offer.map(|o| o.provider_name), "last": iban.and_then(|i| latest(&checks, id, i)).map(StoredIbanCheck::to_json),
     }))
 }
@@ -820,21 +821,28 @@ async fn verify_iban(
 ) -> AppResult<Value> {
     let iban = verifiable(iban)
         .ok_or_else(|| AppError::conflict("iban_not_verifiable", "Only a UAE IBAN can be verified with the bank"))?;
+    if iban_checks_off(st, ctx).await? {
+        return Err(AppError::conflict("iban_checks_off", "IBAN checks with the bank are turned off in Settings"));
+    }
     // The protocol takes one line (an imported name may hold a tab or a line break).
     let name: &str = &name.split_whitespace().collect::<Vec<_>>().join(" ").replace(char::is_control, "");
-    let since = OffsetDateTime::now_utc() - time::Duration::seconds(IBAN_CACHE_SECS);
-    let checks = iban_checks(st, ctx, subject, &[id]).await?;
-    if let Some(c) = checks.iter().find(|c| c.data.iban == iban && c.data.name == name && c.created_at > since) {
-        let mut out = c.to_json();
-        out["cached"] = json!(true);
-        return Ok(out);
-    }
-    st.guard.hit(&format!("iban-check:{}", ctx.id), 60, 3600).await?;
     let offer = crate::bankfeeds::offers(st, ctx)
         .await?
         .into_iter()
         .find(|o| o.offers("verify_iban"))
         .ok_or_else(|| AppError::conflict("bank_not_supported", "The bank connection does not verify IBANs"))?;
+    let since = OffsetDateTime::now_utc() - time::Duration::seconds(IBAN_CACHE_SECS);
+    let checks = iban_checks(st, ctx, subject, &[id]).await?;
+    // A test environment's answer is never reused once the connection is live (nor the other way round).
+    if let Some(c) = checks
+        .iter()
+        .find(|c| c.data.iban == iban && c.data.name == name && c.data.sandbox == offer.sandbox && c.created_at > since)
+    {
+        let mut out = c.to_json();
+        out["cached"] = json!(true);
+        return Ok(out);
+    }
+    st.guard.hit(&format!("iban-check:{}", ctx.id), 60, 3600).await?;
     let body = json!({ "iban": iban, "name": name });
     let answer = crate::bankfeeds::capability(st, ctx, offer.feed, "verify_iban", "verify_iban", body, false).await?;
     let mut data = IbanCheck::from_bridge(&answer, iban).ok_or_else(|| {
@@ -861,16 +869,25 @@ async fn verify_iban(
     Ok(StoredIbanCheck { id: check, subject_id: id, created_at, data }.to_json())
 }
 
-/// Payroll run lines (employee, the IBAN the line pays) whose latest bank check warns: listed before the WPS file is
-/// made (docs/PAYROLL.md), `[{ employee_id, result, valid }]`.
-pub(crate) async fn iban_warnings(st: &AppState, ctx: &CompanyCtx, lines: &[(Uuid, &str)]) -> AppResult<Vec<Value>> {
+/// The records among `lines` (an employee or supplier, the IBAN to be paid) whose latest bank check of that IBAN warns:
+/// listed before a payroll run's WPS file (docs/PAYROLL.md) and before a payment batch goes through the bank
+/// (docs/BANK-PAYMENTS.md), `[{ <subject>_id, result, valid }]`.
+pub(crate) async fn iban_warnings(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    subject: &'static str,
+    lines: &[(Uuid, &str)],
+) -> AppResult<Vec<Value>> {
     let ids: Vec<Uuid> = lines.iter().map(|l| l.0).collect();
-    let checks = iban_checks(st, ctx, "employee", &ids).await?;
+    let checks = iban_checks(st, ctx, subject, &ids).await?;
+    let key = format!("{subject}_id");
+    let mut seen = HashSet::new();
     Ok(lines
         .iter()
+        .filter(|l| seen.insert(*l))
         .filter_map(|(id, iban)| latest(&checks, *id, iban))
         .filter(|c| c.data.warns())
-        .map(|c| json!({ "employee_id": c.subject_id, "result": c.data.result, "valid": c.data.valid }))
+        .map(|c| json!({ key.as_str(): c.subject_id, "result": c.data.result, "valid": c.data.valid }))
         .collect())
 }
 
@@ -929,6 +946,15 @@ pub struct Policy {
     pub supervisor: Option<Uuid>,
     pub responsibilities: Option<String>,
     pub adopted_on: Option<String>,
+    /// Owners and admins turned IBAN checks with the bank off (each may be charged by the bank). Left out of a `PUT`, it
+    /// stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iban_checks_off: Option<bool>,
+}
+
+/// Whether owners and admins turned IBAN checks with the bank off (`Policy::iban_checks_off`).
+async fn iban_checks_off(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(load_policy(st, ctx).await?.and_then(|p| p.iban_checks_off) == Some(true))
 }
 
 async fn load_policy(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Policy>> {
@@ -971,8 +997,15 @@ async fn get_policy(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
 }
 
 /// Owners and admins set the policy; its history is kept and the change audited.
-async fn put_policy(State(st): State<AppState>, ctx: CompanyCtx, Input(p): Input<Policy>) -> AppResult<Json<Value>> {
+async fn put_policy(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut p): Input<Policy>,
+) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
+    if p.iban_checks_off.is_none() {
+        p.iban_checks_off = load_policy(&st, &ctx).await?.and_then(|o| o.iban_checks_off);
+    }
     let mut e = Errors::default();
     e.opt_text("responsibilities", &p.responsibilities, 8000);
     e.opt("adopted_on", &p.adopted_on, |d| v::parse_date(d).is_some(), "invalid_date");
@@ -985,18 +1018,44 @@ async fn put_policy(State(st): State<AppState>, ctx: CompanyCtx, Input(p): Input
         }
     }
     e.finish()?;
+    save_policy(&st, &ctx, &p).await?;
+    ctx.audit(&st.db, "verification.policy_updated", json!({})).await;
+    Ok(Json(policy_json(&st, &ctx, Some(p)).await?))
+}
+
+async fn save_policy(st: &AppState, ctx: &CompanyCtx, p: &Policy) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    crate::revisions::track(&mut tx, &ctx, "supplier_check_settings", ctx.id, &p).await?;
+    crate::revisions::track(&mut tx, ctx, "supplier_check_settings", ctx.id, p).await?;
     sqlx::query(
         "INSERT INTO supplier_check_settings (company_id, data) VALUES ($1, $2) \
          ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
     )
     .bind(ctx.id)
-    .bind(seal_doc(&ctx.dek, "supplier_check_settings", ctx.id, &p))
+    .bind(seal_doc(&ctx.dek, "supplier_check_settings", ctx.id, p))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    ctx.audit(&st.db, "verification.policy_updated", json!({})).await;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IbanChecksIn {
+    off: bool,
+}
+
+/// Owners and admins turn IBAN checks with the bank off or on again (Settings; docs/BANK-CONNECTORS.md "IBAN
+/// verification"); the answers already kept stay.
+async fn put_iban_checks(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(req): Input<IbanChecksIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut p = load_policy(&st, &ctx).await?.unwrap_or_default();
+    p.iban_checks_off = Some(req.off);
+    save_policy(&st, &ctx, &p).await?;
+    ctx.audit(&st.db, "verification.iban_checks_updated", json!({ "off": req.off })).await;
     Ok(Json(policy_json(&st, &ctx, Some(p)).await?))
 }
 
@@ -1011,6 +1070,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/suppliers/checks/export", get(export))
         .route("/api/companies/{cid}/expenses/{id}/verification", get(purchase).put(put_supply_check))
         .route("/api/companies/{cid}/tax-settings/verification", get(get_policy).put(put_policy))
+        .route("/api/companies/{cid}/tax-settings/iban-checks", put(put_iban_checks))
         .route("/api/companies/{cid}/suppliers/{id}/iban-check", get(supplier_iban).post(verify_supplier_iban))
         .route("/api/companies/{cid}/employees/{id}/iban-check", get(employee_iban).post(verify_employee_iban))
 }

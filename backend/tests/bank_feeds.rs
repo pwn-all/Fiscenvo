@@ -60,7 +60,8 @@ fn authorised(h: &HeaderMap) -> bool {
     h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"))
 }
 
-/// A bridge with two providers: "demo" (credentials) and "demo-redirect" (consent page).
+/// A bridge with three providers: "demo" (credentials, a test environment), "demo-redirect" (consent page) and
+/// "demo-live" (credentials, live).
 async fn fake_bridge() -> (String, Shared) {
     let fake: Shared = Arc::default();
     let rec = |f: &Shared, path: &str, body: &Value| f.lock().unwrap().calls.push((path.into(), body.clone()));
@@ -85,7 +86,10 @@ async fn fake_bridge() -> (String, Shared) {
                                  { "name": "client_secret", "label": "Client secret", "secret": true, "required": true }],
                       "features": ["statements", "balances", "verify_iban"], "sandbox": true },
                     { "id": "demo-redirect", "name": "Demo Consent Bank", "country": "AE", "auth": "redirect",
-                      "fields": [], "features": ["statements"] }] })))
+                      "fields": [], "features": ["statements"] },
+                    { "id": "demo-live", "name": "Demo Live Bank", "country": "AE", "auth": "credentials",
+                      "fields": [{ "name": "client_id", "label": "Client id", "secret": false, "required": true }],
+                      "features": ["statements", "verify_iban"] }] })))
             }),
         )
         .route(
@@ -469,7 +473,7 @@ async fn a_company_bridge_set_in_the_panel() {
     assert_eq!((saved["own"].as_bool(), saved["has_token"].as_bool()), (Some(true), Some(true)));
     assert!(!ceo.ok("GET", &bridge, None).await.to_string().contains(TOKEN), "the token is never returned");
     ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
-    assert_eq!(ceo.ok("POST", &format!("{bridge}/test"), None).await["providers"], 2, "re-sealed by key rotation");
+    assert_eq!(ceo.ok("POST", &format!("{bridge}/test"), None).await["providers"], 3, "re-sealed by key rotation");
     ceo.ok("PUT", &bridge, Some(json!({ "url": bridge_url }))).await; // the token is kept for the same URL
     assert_eq!(ceo.ok("GET", &feeds, None).await["configured"], true);
     let connect = json!({ "provider": "demo", "credentials": { "client_id": "C-1", "client_secret": SECRET } });
@@ -799,6 +803,48 @@ async fn iban_checks_with_the_bank() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+
+    // --- Switched to a live connection: a test environment's answer of the same question is not reused ---------
+    let feeds = format!("{base}/bank-feeds");
+    let old = ceo.ok("GET", &feeds, None).await["connections"][0]["id"].as_str().unwrap().to_string();
+    ceo.ok("DELETE", &format!("{feeds}/{old}"), None).await;
+    ceo.ok("POST", &feeds, Some(json!({ "provider": "demo-live", "credentials": { "client_id": "C-1" } }))).await;
+    let before = asked(&fake);
+    let live = acct.ok("POST", &check, None).await;
+    assert_eq!(
+        (live["cached"].as_bool(), live["sandbox"].as_bool(), live["result"].as_str()),
+        (None, Some(false), Some("matched")),
+        "asked again: {live}"
+    );
+    assert_eq!(asked(&fake), before + 1);
+    assert_eq!(acct.ok("POST", &check, None).await["cached"], true, "a live answer is reused within the day");
+
+    // --- Settings: owners and admins turn IBAN checks off; nothing asks the bank until it is on again ----------
+    let switch = format!("{base}/tax-settings/iban-checks");
+    assert_eq!(acct.call("PUT", &switch, Some(json!({ "off": true }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ceo.ok("PUT", &switch, Some(json!({ "off": true }))).await["iban_checks_off"], true);
+    let st = viewer.ok("GET", &check, None).await;
+    assert_eq!(
+        (st["available"].as_bool(), st["off"].as_bool(), st["last"]["id"].as_str()),
+        (Some(false), Some(true), live["id"].as_str())
+    );
+    let (status, err) = acct.call("POST", &check, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("iban_checks_off")));
+    assert_eq!(asked(&fake), before + 1);
+    // Saving the verification policy keeps the switch as it is.
+    let policy = format!("{base}/tax-settings/verification");
+    ceo.ok("PUT", &policy, Some(json!({ "responsibilities": "The accountant checks new suppliers." }))).await;
+    assert_eq!(ceo.ok("GET", &policy, None).await["iban_checks_off"], true);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_log WHERE company_id = $1::uuid AND action = 'verification.iban_checks_updated'",
+    )
+    .bind(&cid)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(audit, vec![r#"{"off": true}"#.to_string()]);
+    ceo.ok("PUT", &switch, Some(json!({ "off": false }))).await;
+    assert_eq!(viewer.ok("GET", &check, None).await["available"], true);
 
     // --- The bank turns the service off for this client: hidden for a day -----------------------------------
     ceo.ok("PUT", &format!("{base}/suppliers/{sid}"), Some(supplier("AE450331234567890123451"))).await;

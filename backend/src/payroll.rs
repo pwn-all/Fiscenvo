@@ -861,7 +861,7 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     j["totals"]["reimbursements"] = json!(round2(total));
     // Before the WPS file: lines whose IBAN the bank did not confirm as the employee's (docs/PAYROLL.md).
     let lines: Vec<(Uuid, &str)> = run.data.lines.iter().map(|l| (l.employee_id, l.iban.as_str())).collect();
-    j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, &lines).await?);
+    j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, "employee", &lines).await?);
     j["bank_file"] = bank::for_run(st, ctx, run).await?;
     if run.status == "draft" && !imported(run) && run.kind == "regular" {
         let suggested = attendance_suggestions(st, ctx, run, &load_runs(st, ctx).await?).await?;

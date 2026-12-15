@@ -184,7 +184,13 @@ Fiscenvo uses it for UAE IBANs (`AE…`, the central bank's records behind the b
   data, never as evidence). The register of supplier checks prints the latest answer for the supplier's current
   IBAN.
 - **Once a day.** The same IBAN and name of the same supplier or employee within 24 hours returns the stored answer
-  (`cached: true`) without asking the bank, and a company asks the bank at most 60 times an hour.
+  (`cached: true`) without asking the bank, and a company asks the bank at most 60 times an hour. An answer of a test
+  environment is never reused once the connection offering the check is live (nor the other way round).
+- **Off switch.** Owners and admins turn IBAN checks with the bank off in Settings (the supplier verification policy
+  card: `PUT /tax-settings/iban-checks { off }`, API tokens `full`, audited as `verification.iban_checks_updated`):
+  the button goes, `POST …/iban-check` answers `409 iban_checks_off`, and the answers already kept stay.
+- **Payments.** "Send through your bank" lists the suppliers whose latest check warns and asks the owner or admin to
+  confirm them ([BANK-PAYMENTS.md](BANK-PAYMENTS.md#sending-a-batch)).
 - **Access.** API tokens read the state with any scope and need `full` to ask the bank (`iban-check`, like every
   call out); the audit log records `iban.checked` with the record and check ids only.
 
