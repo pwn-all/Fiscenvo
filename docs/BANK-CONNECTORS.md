@@ -92,6 +92,7 @@ replaces the stored one.
 | `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after? }], next_cursor?, connection? }` |
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
 | `POST /v1/verify_iban` | `{ provider, connection, iban, name? }` | `{ iban, valid, result: "matched" \| "not_matched" \| "unknown", account_title?, bank_name?, bic?, reference?, checked_at, connection? }` |
+| `POST /v1/virtual_accounts` | `{ provider, connection, action, account, … }`, see [Virtual accounts](#virtual-accounts-virtual_accounts) | `{ virtual_account: { id?, iban?, currency?, status, reason? }, connection? }`, or `{ lines, connection? }` for `statement` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
 | `POST /v1/payroll_files` | `{ provider, connection, idempotency_key, account, value_date, purpose: "salary" \| "end_of_service", file_name, content }` | `{ status, reference, code?, records?: [{ row, status, code? }], connection? }` ([Capabilities](#capabilities)) |
 | `POST /v1/payroll_files/status` | `{ provider, connection, idempotency_key }` | As `payroll_files`, or `status: "not_found"` |
@@ -138,6 +139,7 @@ Errors that happen before the request leaves are the app's own (`not_supported`,
 | `verify_iban` | Whether an IBAN has an account and whose it is | [IBAN verification](#iban-verification-verify_iban) |
 | `payments`, `bill_payments` | Transfers and utility bills from a connected account | [Payments](#payments) |
 | `direct_debits` | Customers' mandates and collections under them | [Direct debits](#direct-debits) |
+| `virtual_accounts` | An IBAN per customer at the bank, its status and statement | [Virtual accounts](#virtual-accounts-virtual_accounts) |
 | `payroll_files` | The bank pays a WPS salary information file (SIF) from `account` on `value_date` | [PAYROLL.md → Through the bank](PAYROLL.md#through-the-bank) |
 | `wps_status` | The employer's WPS status by salary month, as MOHRE reports it | Payroll → WPS |
 | `wage_verification` | The workers MOHRE lists for the employer, with the registered wage when the bank gives it | Payroll → WPS |
@@ -249,6 +251,29 @@ digits, dashes) and the bank's codes (capitals, digits, underscores).
   `provider_unavailable` after the bank may have taken it, means "unknown": the caller asks the status with the same
   key before anything else. Any other error means nothing was sent. A client the bank has not subscribed, or that
   lacks the bank's codes for direct debits, answers `not_supported`.
+
+### Virtual accounts (`virtual_accounts`)
+
+An IBAN per payer at the bank, whose payments arrive in one of the connection's accounts (`account`, the bank's
+id of it) and name the payer ([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)). One `action` per call:
+
+| `action` | Further fields | Answer |
+| --- | --- | --- |
+| `create` | `reference` (the payer's id at the company, 1–105 characters), `name?` (shown at the bank, up to 105), `idempotency_key` | `virtual_account` |
+| `status` | `idempotency_key` (of a `create`) | `virtual_account`; `status: "not_found"` only when the bank says it never received it (any answer without the request is `pending`): `create` may be sent again with the same key |
+| `close` | `id` (the virtual account's number), `idempotency_key` | `virtual_account` (`closed`, or `pending` while the bank works); safe to repeat with the same key |
+| `statement` | `id`, `from`, `to` | `{ lines }`, statement lines as `/v1/statements` gives them (money in positive): the bank's own record of the virtual account; `provider_unavailable` with `retry_after` while the bank prepares it |
+
+`virtual_account` is `{ id?, iban?, currency?, status: "pending" | "active" | "rejected" | "closed" | "not_found",
+reason? }`: `id` once the bank has numbered it, `iban` only with valid check digits, `reason` a bank code (never free
+text) when it refused. Banks open virtual accounts asynchronously, so `create` may answer `pending`. The bridge
+derives the bank's request reference from `idempotency_key`, so a repeated request is the same request at the bank.
+Fiscenvo forgets a `create` that fails, so any error other than `provider_unavailable` (outcome unknown: kept as
+being opened, then asked with `status`) must mean the bank did not take the request; once the bank has it, an answer
+that cannot be read is `pending`, never an error (the same for `close`).
+Fiscenvo sends `create` and `close` only for an owner or admin (signed in, or an API token with the `full` scope),
+with the virtual account's id as the key (`<id>:close` to close it), checks every field of the answer, and prints an
+IBAN only when its check digits hold.
 
 ## API
 

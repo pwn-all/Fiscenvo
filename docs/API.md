@@ -530,7 +530,8 @@ Field errors use these codes: `required`, `too_short`, `too_long`, `invalid`, `i
 phone, consent day through today and `en` or `ar`. Clear it with null. Customer timeline entries can carry
 `delivery` (accepted, held, sent, delivered, read or failed). See [MESSENGERS.md](MESSENGERS.md#customer-templates).
 
-`GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id`.
+`GET|POST /api/companies/:cid/customers`, `GET|PUT|DELETE /api/companies/:cid/customers/:id` (`DELETE` answers
+`409 virtual_account_open` while its [virtual account](#virtual-accounts) is being opened, open or being closed).
 
 `POST /api/companies/:cid/customers/:id/peppol-check` (accountant; API tokens need `full`) asks the company's
 e-invoicing provider whether the customer is on Peppol (its `peppol_endpoint`, else `0235:` and its TIN) and saves
@@ -607,6 +608,34 @@ type Customer = {
 ```
 
 Suppliers carry the declarations the company gave them (`rc_declarations_given`, the same shape, metal scrap allowed).
+
+### Virtual accounts
+
+A customer's own IBAN at the company's bank, through a bank connection whose bank offers virtual accounts
+([VIRTUAL-ACCOUNTS.md](VIRTUAL-ACCOUNTS.md)). Sales and a view of the bank area; writes need an API token with the
+`full` scope.
+
+```ts
+type VirtualAccount = {
+  id: string; customer_id: string; status: "pending" | "active" | "closing" | "rejected" | "closed";
+  number: string | null; iban: string | null;   // iban only with valid check digits
+  currency: string | null; bank_account_id: string | null; bank_account: string | null; // the account it pays into
+  provider: string; sandbox: boolean;            // a bank's test environment: no real money
+  reason: string | null;                         // the bank's reason code, or `bank_unavailable` while its answer is unknown
+  created_at: string; updated_at: string;
+};
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/customers/:id/virtual-account` | – | `{virtual_account: VirtualAccount \| null, offers: {bank_account_id, name, currency, provider, sandbox}[]}`: its live one, else its latest; `offers` (for owners and admins without a live one) are the mapped accounts of connections that offer virtual accounts |
+| POST | `/api/companies/:cid/customers/:id/virtual-account` | `{bank_account_id}` | `VirtualAccount` (`active`, `rejected`, or `pending`: the bank is opening it, or its answer was lost, `reason: bank_unavailable`). Owner/admin. `422 bank_account_id: invalid` (no offer for it); `409 virtual_account_exists`; `bank_*` errors (nothing is kept); `409 sync_running` |
+| POST | `/api/companies/:cid/customers/:id/virtual-account/refresh` | – | `VirtualAccount`: asks the bank about a pending opening (sent again with the same key when the bank never received it) or a closing. Owner/admin; `404` without a live one; `409 bank_not_supported` when no connection reaches it now (a sandbox one is never reached through a live connection); `409 virtual_account_changed` when another request changed it meanwhile |
+| DELETE | `/api/companies/:cid/customers/:id/virtual-account` | – | `VirtualAccount` (`closed`, or `closing` while the bank works). Owner/admin; `409 virtual_account_pending`; `409 virtual_account_changed`; `bank_*` errors |
+| POST | `/api/companies/:cid/customers/:id/virtual-account/statement` | `{from, to, save?}` | `{lines: {id, date, amount, currency, description, reference}[], file_id, sandbox}`: the bank's statement of it (`save`: a PDF in Files linked to the customer). Accountant+; `422 from \| to: invalid_date \| out_of_range` (from ≤ to ≤ today, at most 366 days); `409 virtual_account_pending`; `409 virtual_account_changed` (closed meanwhile: nothing remembered) |
+
+Customer statements (`GET /customers/:id/statement`) carry `party.pay_to: {iban, currency} | null`, and bank line
+suggestions the reason `virtual_account`.
 
 ## Invoices and credit notes
 

@@ -924,11 +924,6 @@ impl Offer {
     pub fn offers(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
     }
-
-    /// The account at the bank mapped to the app's bank `account`.
-    pub fn account(&self, account: Uuid) -> Option<&str> {
-        self.mapping.iter().find(|(_, app)| *app == account).map(|(ext, _)| ext.as_str())
-    }
 }
 
 /// A capability refused for a connection stays hidden for a day, or until its accounts are loaded again.
@@ -988,17 +983,20 @@ async fn list_offers(st: &AppState, ctx: &CompanyCtx) -> Result<Vec<Offer>, Fail
     Ok(out)
 }
 
-/// The first connection offering `feature` (and mapping the app's bank `account`, when given); none while the bridge
-/// does not answer.
-pub async fn offer(st: &AppState, ctx: &CompanyCtx, feature: &str, account: Option<Uuid>) -> AppResult<Option<Offer>> {
-    let list = match list_offers(st, ctx).await {
-        Err(Fail::Bridge(_)) => return Ok(None),
-        r => r?,
-    };
-    Ok(list.into_iter().find(|o| o.offers(feature) && account.is_none_or(|a| o.account(a).is_some())))
+/// `offers` of `feature`; none while the bridge does not answer.
+async fn offering(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Vec<Offer>> {
+    match list_offers(st, ctx).await {
+        Err(Fail::Bridge(_)) => Ok(Vec::new()),
+        r => Ok(r?.into_iter().filter(|o| o.offers(feature)).collect()),
+    }
 }
 
-/// A connection paying from one of the app's bank accounts: the offer and that account's id at the bank.
+/// The first connection offering `feature` (`verify_iban`); none while the bridge does not answer.
+pub async fn offer(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Option<Offer>> {
+    Ok(offering(st, ctx, feature).await?.into_iter().next())
+}
+
+/// One of the app's bank accounts that a connection offering a capability maps, and its id at the bank.
 #[derive(Clone, Debug)]
 pub struct PayRoute {
     pub feed: Uuid,
@@ -1006,18 +1004,36 @@ pub struct PayRoute {
     pub provider_name: String,
     /// The account's id at the bank.
     pub account: String,
+    /// The app's bank account.
+    pub bank_account_id: Uuid,
     pub sandbox: bool,
 }
 
-/// `offer` for a capability that works on one of the app's bank accounts (`payments`, `direct_debits`).
+/// Every app bank account that a connection offering `feature` maps (`payments`, `direct_debits`, `virtual_accounts`
+/// work on one); none while the bridge does not answer.
+pub async fn pay_routes(st: &AppState, ctx: &CompanyCtx, feature: &str) -> AppResult<Vec<PayRoute>> {
+    Ok(offering(st, ctx, feature)
+        .await?
+        .into_iter()
+        .flat_map(|o| {
+            o.mapping
+                .iter()
+                .map(|(ext, app)| PayRoute {
+                    feed: o.feed,
+                    provider: o.provider.clone(),
+                    provider_name: o.provider_name.clone(),
+                    account: ext.clone(),
+                    bank_account_id: *app,
+                    sandbox: o.sandbox,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+/// The route of the app's bank `account` for `feature`, if a connection offers it.
 pub async fn pay_route(st: &AppState, ctx: &CompanyCtx, account: Uuid, feature: &str) -> AppResult<Option<PayRoute>> {
-    Ok(offer(st, ctx, feature, Some(account)).await?.map(|o| PayRoute {
-        account: o.account(account).unwrap_or_default().to_string(),
-        feed: o.feed,
-        provider: o.provider,
-        provider_name: o.provider_name,
-        sandbox: o.sandbox,
-    }))
+    Ok(pay_routes(st, ctx, feature).await?.into_iter().find(|r| r.bank_account_id == account))
 }
 
 /// The connection's lease (one bridge writer per connection: syncs, mapping, capability calls); `409 sync_running`

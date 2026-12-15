@@ -314,6 +314,7 @@ const ROTATED_SETS: &[&[Rotated]] = &[
     crate::sanctions::ROTATED,
     crate::uaepass::ROTATED,
     crate::direct_debits::ROTATED,
+    crate::virtual_accounts::ROTATED,
 ];
 
 pub fn rotated() -> impl Iterator<Item = &'static Rotated> {
@@ -440,6 +441,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(crate::facilities::routes())
         .merge(bankfeeds::routes())
         .merge(crate::direct_debits::routes())
+        .merge(crate::virtual_accounts::routes())
         .merge(payroll::routes())
         .merge(attendance::routes())
         .merge(crate::people::routes())

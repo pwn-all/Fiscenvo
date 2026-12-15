@@ -774,6 +774,14 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
         json!({ "customer_ids": [cust], "filter": "all", "from": "2026-11-01", "until": "2026-12-31", "type": "activity",
                 "message": format!("{m} run") })
     );
+    // A virtual account needs a bank bridge, which this world has not: its bodies are swept all the same (refused, never
+    // a server error; docs/VIRTUAL-ACCOUNTS.md).
+    bodies.push(("POST", format!("customers/{cust}/virtual-account"), json!({ "bank_account_id": cust })));
+    bodies.push((
+        "POST",
+        format!("customers/{cust}/virtual-account/statement"),
+        json!({ "from": "2026-12-01", "to": "2026-12-01", "save": true }),
+    ));
     b.ok("POST", &url(&format!("invoices/{inv}/whatsapp")), None).await; // no body
     let pause = json!({ "pause": { "until": "2027-01-31", "reason": format!("{m} disputed") } });
     b.ok("PUT", &url(&format!("invoices/{inv}/reminders")), Some(pause.clone())).await;
@@ -1739,7 +1747,9 @@ async fn api_token_scopes() {
                     || (t.starts_with("payroll/") && t.split('/').any(|s| s == "bank"))))
             // Direct debits register mandates with banks and collect money (docs/DIRECT-DEBITS.md).
             || (t.starts_with("direct-debits") && r.method != "GET")
-            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"));
+            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"))
+            // A customer's virtual account is opened and closed at the bank.
+            || (r.method == "POST" && t.starts_with("customers/") && t.contains("/virtual-account"));
         let path = seeded.ids.fill(&r.path, &cid).unwrap();
         if n % 300 == 0 {
             // Each token may make 600 requests a minute; this sweep makes more.

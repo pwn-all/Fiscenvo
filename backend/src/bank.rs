@@ -1763,6 +1763,20 @@ pub(crate) async fn ledger_code(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> Ap
     Ok(load_account(st, ctx, id).await?.ledger_code)
 }
 
+/// An app bank account's bank and BIC (`virtual_accounts::payee` prints them with a virtual account's IBAN); none once
+/// the account is gone.
+pub(crate) async fn bank_details(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+) -> AppResult<(Option<String>, Option<String>)> {
+    match load_account(st, ctx, id).await {
+        Ok(a) => Ok((a.bank, a.bic)),
+        Err(AppError::Api { code: "not_found", .. }) => Ok((None, None)),
+        Err(e) => Err(e),
+    }
+}
+
 /// The company's bank accounts (id, name, currency), for mapping feed accounts (a cash float has no bank).
 pub(crate) async fn account_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, String, String)>> {
     Ok(load_accounts(st, ctx)
@@ -1931,7 +1945,7 @@ const STOP: [&str; 14] = [
     "TRANSFER",
 ];
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
 }
 
@@ -1949,6 +1963,8 @@ struct InvoiceCandidate {
     due: Decimal,
     currency: String,
     issued: Date,
+    /// What names the customer's virtual account in a bank line (`virtual_accounts::identifiers`).
+    virtual_account: Vec<String>,
 }
 
 struct ExpenseCandidate {
@@ -2012,6 +2028,7 @@ pub async fn payout_lines(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<
 async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
     let customers = invoices::customer_map(st, ctx).await?;
     let all = invoices::load_all(st, ctx).await?;
+    let virtual_accounts = crate::virtual_accounts::identifiers(st, ctx).await?;
     let invoices = all
         .iter()
         .filter(|s| s.issued() && s.kind == "invoice")
@@ -2024,6 +2041,13 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                 due,
                 currency: s.doc.input.currency.clone(),
                 issued: v::parse_date(&s.doc.input.issue_date).unwrap_or(Date::MIN),
+                virtual_account: s
+                    .doc
+                    .input
+                    .customer_id
+                    .and_then(|c| virtual_accounts.get(&c))
+                    .cloned()
+                    .unwrap_or_default(),
             })
         })
         .collect();
@@ -2229,6 +2253,11 @@ fn suggest(d: &TxData, (id, date): (Uuid, Date), (currency, code): (&str, &str),
             if has_name(&inv.customer) {
                 score += 20;
                 reasons.push("name");
+            }
+            // Paid into the customer's own virtual account: the bank line names it (docs/VIRTUAL-ACCOUNTS.md).
+            if inv.virtual_account.iter().any(|v| flat.contains(v.as_str())) {
+                score += 40;
+                reasons.push("virtual_account");
             }
             if date < inv.issued {
                 score -= 10;
@@ -2599,12 +2628,14 @@ fn clear_winner(cands: &[Candidate]) -> Option<&Candidate> {
 /// Stricter, for automation: an invoice paid in full (or a recorded payment of exactly the line) with its number or
 /// reference in the bank text, and no other such number in the text.
 fn auto_pick(cands: &[Candidate]) -> Option<&Candidate> {
-    let top = cands.first().filter(|c| {
-        ["invoice", "payment", "cheque"].contains(&c.kind)
-            && c.reasons.contains(&"amount")
-            && c.reasons.contains(&"number")
-    })?;
-    (cands.iter().filter(|c| c.reasons.contains(&"number")).count() == 1).then_some(top)
+    // Its number in the bank text, or its exact amount paid into its customer's virtual account.
+    let named = |c: &&Candidate| {
+        c.reasons.contains(&"number") || (c.reasons.contains(&"virtual_account") && c.reasons.contains(&"amount"))
+    };
+    let top = cands
+        .first()
+        .filter(|c| ["invoice", "payment", "cheque"].contains(&c.kind) && c.reasons.contains(&"amount") && named(c))?;
+    (cands.iter().filter(named).count() == 1).then_some(top)
 }
 
 async fn suggestions(
@@ -5204,6 +5235,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-01"),
+                    virtual_account: vec!["000012345678".into(), "AE300330000000012345678".into()],
                 },
                 InvoiceCandidate {
                     id: Uuid::from_u128(2),
@@ -5212,6 +5244,7 @@ mod tests {
                     due: d("1050.00"),
                     currency: "AED".into(),
                     issued: day("2026-11-02"),
+                    virtual_account: Vec::new(),
                 },
             ],
             expenses: vec![ExpenseCandidate {
@@ -5396,6 +5429,22 @@ mod tests {
         assert_eq!(auto_pick(&c).map(|x| x.id), None, "two invoice numbers need a person");
         let c = suggest(&line("1050.00", "transfer"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
         assert!(clear_winner(&c).is_none(), "two equally likely invoices need a person");
+        // Paid into a customer's virtual account (its number or IBAN in the bank's text): that customer's invoice.
+        for text in ["INWARD TT BENE ACCT:000012345678", "CREDIT AE30 0330 0000 0001 2345 678"] {
+            let c = suggest(&line("1050.00", text), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+            assert_eq!(
+                (c[0].id, c[0].reasons.as_slice()),
+                (Uuid::from_u128(1), ["amount", "virtual_account"].as_slice())
+            );
+            assert_eq!(auto_pick(&c).map(|x| x.id), Some(Uuid::from_u128(1)), "{text}");
+        }
+        let c =
+            suggest(&line("500.00", "BENE ACCT:000012345678"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        assert_eq!(c[0].id, Uuid::from_u128(1), "a part payment is still that customer's");
+        assert!(auto_pick(&c).is_none(), "but not matched by itself");
+        let c =
+            suggest(&line("1050.00", "000012345678 INV-00005"), (Uuid::nil(), day("2026-12-05")), ("AED", "1010"), &b);
+        assert!(auto_pick(&c).is_none(), "the account of one customer, the invoice of another: a person decides");
         assert!(
             suggest(&line("1050.00", "INV-00004"), (Uuid::nil(), day("2026-12-05")), ("USD", "1010"), &b).is_empty(),
             "currency must match"

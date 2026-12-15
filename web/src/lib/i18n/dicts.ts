@@ -95,6 +95,7 @@ import * as rd from './modules/rd.ts';
 import * as statements from './modules/statements.ts';
 import * as dimensions from './modules/dimensions.ts';
 import * as ibancheck from './modules/ibancheck.ts';
+import * as va from './modules/va.ts';
 
 export const en = {
 	...coreEn,
@@ -190,6 +191,7 @@ export const en = {
 	...statements.en,
 	...dimensions.en,
 	...ibancheck.en,
+	...va.en,
 };
 
 export type Locale = 'en' | 'ar' | 'ru' | 'zh' | 'hi' | 'es';
@@ -290,4 +292,5 @@ export const ar: Record<Key, string> = {
 	...statements.ar,
 	...dimensions.ar,
 	...ibancheck.ar,
+	...va.ar,
 };

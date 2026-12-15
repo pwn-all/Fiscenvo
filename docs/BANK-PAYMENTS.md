@@ -20,7 +20,7 @@ paid by file or cheque as before.
 
 The paying account then offers, per connection: transfers (when its provider lists `payments`) and utility bills
 (`bill_payments`). A provider that answers `not_supported` for this connection (the bank has the service off for
-the client) hides the feature for it until the bank's accounts are loaded again (Bank feeds → **Load accounts**).
+the client) hides the feature for it for a day, or until the bank's accounts are loaded again (Bank feeds → **Load accounts**).
 
 ## Sending a batch
 

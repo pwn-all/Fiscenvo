@@ -3112,7 +3112,14 @@ async fn remind(
             });
         }
         if level.attach_statement {
-            let s = crate::statements::customer_statement(&invoices::load_all(st, ctx).await?, c, today, today);
+            let pay = crate::virtual_accounts::pay_to(st, ctx).await?;
+            let s = crate::statements::customer_statement(
+                &invoices::load_all(st, ctx).await?,
+                c,
+                today,
+                today,
+                pay.get(&c.id),
+            );
             let pdf = crate::statements::pdf(&company, &s, "open").await?;
             attachments.push((format!("Statement-{today}.pdf"), "application/pdf".to_string(), pdf));
         }

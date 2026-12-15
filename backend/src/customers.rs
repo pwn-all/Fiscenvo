@@ -688,6 +688,7 @@ pub async fn remove(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
+    crate::virtual_accounts::ensure_none_live(&st, &ctx, id).await?;
     // Issued invoices keep their own customer snapshot, so deleting a customer never alters them.
     crate::trash::move_to_trash(&st, &ctx, "customer", id).await?;
     Ok(StatusCode::NO_CONTENT)

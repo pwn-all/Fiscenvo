@@ -24,6 +24,7 @@
 	import CustomerPortal from '#lib/components/CustomerPortal.svelte';
 	import AccountStatement from '#lib/components/AccountStatement.svelte';
 	import CustomerMandates from '#lib/components/CustomerMandates.svelte';
+	import VirtualAccount from '#lib/components/VirtualAccount.svelte';
 
 	type Tab = 'timeline' | 'statement' | 'deals' | 'tasks' | 'contracts' | 'calls' | 'portal';
 	const TABS: Tab[] = ['timeline', 'statement', 'deals', 'tasks', 'contracts', 'calls', 'portal'];
@@ -330,6 +331,7 @@
 		{:else if tab === 'calls'}
 			<CallPanel {cid} {customer} onchange={refresh} />
 		{:else if tab === 'statement'}
+			{#if level('bank') !== 'none'}<VirtualAccount {cid} customerId={customer.id} name={customer.legal_name ?? customer.name} />{/if}
 			<AccountStatement {cid} customerId={customer.id} email={customer.email ?? null} credit={customer.credit ?? null} />
 			{#if level('bank') !== 'none'}<CustomerMandates {cid} {customer} />{/if}
 		{:else if tab === 'portal'}

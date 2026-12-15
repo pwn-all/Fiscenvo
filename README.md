@@ -425,6 +425,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
     has an account and whose it is), kept as evidence for the supplier checks; a mismatch warns on the supplier's
     purchases and before the WPS file, and never blocks anything
     ([details](docs/BANK-CONNECTORS.md#iban-verification-verify_iban));
+  - **virtual accounts**: a customer's own IBAN at your bank, opened on request through the bank bridge, printed on
+    its invoices (e-invoices included) and statements; its payments are matched to its invoices by themselves, and the
+    bank's statement of it is kept as evidence ([details](docs/VIRTUAL-ACCOUNTS.md));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for

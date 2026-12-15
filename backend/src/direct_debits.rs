@@ -1726,6 +1726,7 @@ mod tests {
             provider: "bank".into(),
             provider_name: "Bank".into(),
             account: "1".into(),
+            bank_account_id: Uuid::nil(),
             sandbox: false,
         };
         let mandate = |status: &str, provider: &str, sandbox: bool, expiry: Option<&str>| Mandate {

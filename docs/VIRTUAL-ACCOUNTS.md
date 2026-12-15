@@ -1,0 +1,63 @@
+# Virtual accounts
+
+A virtual account is an IBAN the company's bank gives one customer. The customer pays into it; the money lands in
+the company's own bank account, and the bank's records name the virtual account, so every receipt says who paid.
+Fiscenvo opens one per customer on request, through a connected bank that offers them
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md), capability `virtual_accounts`).
+
+## What it does
+
+- **Opened on request.** On a customer's page (**Statement** tab), an owner or admin chooses the bank account the
+  payments arrive in and confirms. The confirmation says whether the connection is the bank's **sandbox** (test
+  data, no real money) or **live**. Banks open virtual accounts asynchronously: it shows **Being opened** until the
+  bank completes it, then **Open** with its IBAN.
+- **Printed where the customer pays.** While it is open, the customer's invoices carry its IBAN as their bank
+  details: on the PDF and as the e-invoice's payee account (`PayeeFinancialAccount`, IBT-084, with payment means 30),
+  with the bank and BIC of the account it pays into. The IBAN is fixed on each invoice when it is issued, so later
+  changes never alter an issued invoice. Invoices in another currency than the virtual account's keep the company's
+  own bank details. The customer's statements (PDF, XLSX, CSV, email and the monthly run) say "Pay to IBAN …" for
+  the currency of the virtual account.
+- **Receipts matched to the customer.** A bank line (from a bank feed or an imported statement file) whose text
+  names the virtual account's number or IBAN, or the reference of a line of its bank statement, is suggested for
+  that customer's open invoices (reason "paid into its virtual account"). When its amount is exactly one of them,
+  automation matches it by itself, as it does for an invoice number in the bank's text; a line naming one
+  customer's virtual account and another customer's invoice is left to a person. A number, IBAN or reference that
+  several customers' virtual accounts name (a test bank's fixed answers) names none of them.
+- **The bank's statement as evidence.** Accountants fetch the bank's own statement of the virtual account for a
+  period (at most 366 days, up to today); **Save to Files** keeps it as a PDF in Files, linked to the customer. The
+  references of its lines are remembered for the matching above.
+- **Closed** by an owner or admin: the bank stops taking payments into it and it is no longer printed; payments
+  already matched stay matched. A new one can be opened afterwards.
+
+## Rules and limits
+
+- One live virtual account per customer (being opened, open or being closed).
+- Opening and closing change something at the bank: owners and admins only, in the app or with an API token of the
+  `full` scope; the assistant and automation never open or close one. Each request carries an idempotency key (the
+  virtual account's id; closing uses `<id>:close`), so a retry is the same request at the bank. When the bank's
+  answer is lost, it stays **Being opened**: **Refresh** asks the bank about the same key, and sends the request
+  again with that key only when the bank never received it.
+- Opened in a bank's sandbox, it is reached only through a sandbox connection: switched to the live bank, its test
+  number is never refreshed, closed or asked for a statement there (`409 bank_not_supported`).
+- A bank that refuses the request leaves nothing behind (the error is shown); a bank that has the service off for
+  the company answers `not_supported`, and the feature is hidden for that connection for a day, or until its accounts are loaded again.
+- An IBAN is printed only when its check digits are valid; an open virtual account without one shows a warning.
+- Stored sealed with the company key (`virtual_accounts.data`, covered by key rotation); in the backup (bank
+  module). The audit log records `virtual_account.created`, `virtual_account.closed` and
+  `virtual_account.statement` with ids only.
+- A customer with a virtual account being opened, open or being closed cannot be deleted (`409 virtual_account_open`):
+  close it first, so no account stays open at the bank with nothing in the app to close it.
+- Rate limits: 30 opening, refreshing or closing requests per company and hour, 30 statements per hour.
+
+## Setup
+
+1. A bank bridge (Settings → Services → Bank bridge, or the operator's) and a bank connection on the **Bank**
+   page whose bank offers virtual accounts. Some banks need extra connection fields for them (the bank's ids of
+   the company's virtual account service): the connection form lists them.
+2. Map the bank's account to an account in Fiscenvo (Bank feeds → **Into account**): virtual accounts pay into
+   mapped accounts.
+3. Open one on a customer's page.
+
+## API
+
+See [API.md](API.md#virtual-accounts).

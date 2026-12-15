@@ -333,8 +333,8 @@ wage due counts as unpaid.
 
 When the company's bank is connected through the bank bridge ([BANK-CONNECTORS.md](BANK-CONNECTORS.md)) and the
 bank offers it, payroll can go through the bank instead of downloading the SIF and uploading it by hand. What the
-connection does not offer stays hidden, and so does what the bank refuses for this client (`not_supported`) until
-its accounts are loaded again in **Bank → Bank feeds**.
+connection does not offer stays hidden, and so does what the bank refuses for this client (`not_supported`) for a
+day, or until its accounts are loaded again in **Bank → Bank feeds**.
 
 **Setup** (**Payroll → WPS settings → Through the bank**, owners and admins, step by step): the bank connection; the
 AED account the salaries are paid from (when the bank takes salary files); the employer's WPS registration number

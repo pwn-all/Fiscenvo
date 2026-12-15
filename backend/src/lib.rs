@@ -115,6 +115,7 @@ mod vat_group;
 pub mod vat_records;
 pub mod verification;
 pub mod version;
+pub mod virtual_accounts;
 pub mod voice;
 pub mod vouchers;
 pub mod web;
