@@ -118,6 +118,11 @@ from the approved return, so nothing is typed by hand:
    file with two versions) and the audit trail records `filing.template_filled` (the period and the file's id).
 3. In EmaraTax, upload the completed template, check boxes 2 and 6 and submit.
 
+**Tried on EmaraTax.** On 15 December 2026 a template filled this way (the VAT 201 offline template EmaraTax marks
+"last updated 06/09/2022", with a demo company's return for August to October 2026) was uploaded into EmaraTax, and
+EmaraTax read every box as filled: box 1b AED 44,900 and VAT 2,245, box 9 AED 1,000 and VAT 50, box 14 2,195
+([FTA answer pack, test case 3](fta/test-cases.md#case-3-vat-return-file-in-the-fta-format)).
+
 What is written, from the approved snapshot (a return approved before 14 December 2026 reads as today's form: a box 10
 adjustment it held is box 9's):
 
