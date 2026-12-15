@@ -270,7 +270,7 @@ async fn put_settings(
     let rotated = if wants && ctx.auth.token.is_some() {
         false
     } else {
-        crate::plugins::jobs::sync_stripe_grant(&mut tx, &st, &ctx, wants).await?
+        crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::Stripe, wants).await?
     };
     tx.commit().await?;
     let ctx = if rotated { CompanyCtx::load(&st, ctx.auth.clone(), ctx.id).await? } else { ctx };
@@ -1495,8 +1495,12 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
         let kind: String = x["type"].as_str().unwrap_or("adjustment").chars().take(40).collect();
         let source = &x["source"];
         let source_id = source.as_str().or(source["id"].as_str()).unwrap_or(id);
+        // A charge, and a dispute of one (its chargeback reverses the receipt recorded under that intent, B062), go by
+        // the payment intent; the rest by their own id.
+        let dispute = source["object"] == "dispute" || source_id.starts_with("dp_");
         let reference = match kind.as_str() {
             "charge" | "payment" => source["payment_intent"].as_str().unwrap_or(source_id),
+            _ if dispute => source["payment_intent"].as_str().unwrap_or(source_id),
             _ => source_id,
         };
         let line = |key: String, amount: i64, description: String, reference: &str| crate::bank::FeedLine {
@@ -1518,9 +1522,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
             "payout" => "Stripe payout".to_string(),
             "dispute" | "dispute_reversal" => "Stripe dispute".into(),
             "adjustment"
-                if source["object"] == "dispute"
-                    || source_id.starts_with("dp_")
-                    || matches!(x["reporting_category"].as_str(), Some("dispute" | "dispute_reversal")) =>
+                if dispute || matches!(x["reporting_category"].as_str(), Some("dispute" | "dispute_reversal")) =>
             {
                 "Stripe dispute".into()
             }
@@ -1762,22 +1764,23 @@ const STRIPE_SESSION: time::Duration = time::Duration::hours(1);
 /// company's id), the invoice and the provider's name behind a pay link. Anything that does not match is
 /// the same 404: a guessed address learns nothing.
 async fn pay_link(st: &AppState, install: Uuid, invoice: Uuid, token: &str) -> AppResult<(CompanyCtx, Stored, String)> {
-    let (ctx, provider, name) = match crate::plugins::jobs::stripe_ctx(st, install).await {
-        Ok(ctx) => {
-            require_stripe(&load_settings(st, &ctx).await?).map_err(|_| link_gone())?;
-            (ctx, "stripe".to_string(), "Stripe".to_string())
-        }
-        Err(_) => {
-            let ctx = crate::plugins::jobs::plugin_ctx(st, install).await.map_err(|_| link_gone())?;
-            let i = crate::plugins::payment_provider(st, &ctx, &install.to_string(), None)
-                .await
-                .map_err(|_| link_gone())?;
-            if !i.manifest.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
-                return Err(link_gone());
+    let (ctx, provider, name) =
+        match crate::plugins::jobs::company_ctx(st, crate::plugins::jobs::Grant::Stripe, install).await {
+            Ok(ctx) => {
+                require_stripe(&load_settings(st, &ctx).await?).map_err(|_| link_gone())?;
+                (ctx, "stripe".to_string(), "Stripe".to_string())
             }
-            (ctx, format!("plugin:{install}"), i.manifest.name)
-        }
-    };
+            Err(_) => {
+                let ctx = crate::plugins::jobs::plugin_ctx(st, install).await.map_err(|_| link_gone())?;
+                let i = crate::plugins::payment_provider(st, &ctx, &install.to_string(), None)
+                    .await
+                    .map_err(|_| link_gone())?;
+                if !i.manifest.provides.payment.as_ref().is_some_and(|p| p.on_demand) {
+                    return Err(link_gone());
+                }
+                (ctx, format!("plugin:{install}"), i.manifest.name)
+            }
+        };
     let s = invoices::load(st, &ctx, invoice).await.map_err(|_| link_gone())?;
     let ok = s.issued()
         && s.kind == "invoice"

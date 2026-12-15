@@ -67,7 +67,7 @@
 			{#if snap.kind === 'delivery_note'}
 				<DeliveryDocument note={snap.doc as unknown as Delivery} seller={snap.seller} logo={snap.logo} />
 			{:else}
-				<InvoiceDocument invoice={snap.doc} seller={snap.seller} logo={snap.logo} />
+				<InvoiceDocument invoice={snap.doc} seller={snap.seller} logo={snap.logo} proforma={!!snap.proforma} />
 			{/if}
 			<p class="small muted no-print secure"><Icon name="lock" size={14} />{t('pub.secure')}</p>
 		</main>

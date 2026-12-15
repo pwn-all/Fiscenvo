@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, get, logoUrl, post } from '#lib/api.ts';
@@ -268,6 +268,30 @@
 		if (status === 'ready' && cashier && away) goto(`/c/${cid}/pos`, { replaceState: true });
 	});
 
+	// Every section's name shows when they all fit beside the company's; else only the open one's (the others keep their
+	// icon, the name is its tooltip). Measured with the names, again on any change of width, sections, language or page.
+	let topBar = $state<HTMLElement>();
+	let compact = $state(true);
+	async function fit() {
+		if (!topBar) return;
+		compact = false;
+		await tick();
+		// The company's button gives way first: its name cut short below its own limit (260px) is squeezed too.
+		const [company, name] = ['.company', '.cname'].map((s) => topBar!.querySelector<HTMLElement>(s));
+		const squeezed = !!name && name.scrollWidth > name.clientWidth && (company?.clientWidth ?? 0) < 250;
+		compact = topBar.scrollWidth > topBar.clientWidth || squeezed;
+	}
+	$effect(() => {
+		[nav, i18n.locale, page.url.pathname];
+		untrack(() => void fit());
+	});
+	$effect(() => {
+		if (!topBar) return;
+		const watch = new ResizeObserver(() => void fit());
+		watch.observe(topBar);
+		return () => watch.disconnect();
+	});
+
 	// Close menus and the sheet whenever navigation happens (only then: not when loading finishes).
 	$effect(() => {
 		page.url.pathname;
@@ -317,7 +341,7 @@
 {/snippet}
 
 <div class="shell">
-	<header class="top no-print">
+	<header class="top no-print" class:compact bind:this={topBar}>
 		<button type="button" class="company" popovertarget="company-menu" aria-label={t('nav.switch_company')}>
 			{@render brandMark()}
 			<span class="cname">{name}</span>
@@ -675,7 +699,18 @@
 		overflow: hidden;
 		clip: rect(0 0 0 0);
 	}
-	/* Below 1440px the inactive pills keep only their icon; the active one keeps its label (nine sections). */
+	/* Below 1440px the inactive pills keep only their icon; the active one keeps its label (nine sections). Wider, the
+	   same when the names do not all fit beside the company (`compact`: many sections, a long current page). */
+	.top.compact .pill:not([aria-current='page']):not(.on) {
+		padding: 0 14px;
+	}
+	.top.compact .pill:not([aria-current='page']):not(.on) .txt {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+	}
 	@media (max-width: 1439px) {
 		.pill:not([aria-current='page']):not(.on) {
 			padding: 0 14px;

@@ -1156,3 +1156,376 @@ async fn a_corrected_einvoice_takes_the_records_again() {
     let xml = fake.lock().unwrap().last.clone();
     assert!(xml.contains("AE950210000000693123456"), "the supplier's account: {xml}");
 }
+
+/// Status webhooks (docs/E-INVOICING.md "Checks"): with the owner's grant, Flick's signed events and A-Cube's
+/// token-carrying ones have the document they name checked at once, through the provider. Nothing in a body is believed
+/// but which document; an event is taken once; another company's document is out of reach; revoking, another provider
+/// or a replaced PLUGIN_KEY ends it, while a rotated company key and a restore keep or drop it consistently.
+#[tokio::test]
+async fn status_webhooks_apply_at_once() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = acube(fake.clone()).merge(flick(fake.clone()));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let state = AppState::new(db.clone(), cfg.clone());
+    let app = app(state.clone());
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("hook-{run}@falcon.ae"), pw).await;
+    let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" },
+        "bank": { "iban": "AE070331234567890123456" } });
+    let company = async |b: &mut Browser| {
+        let cid = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let base = format!("/api/companies/{cid}");
+        let calendar =
+            json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+        b.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
+        let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC",
+            "trn": "100765432100003", "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        let customer =
+            b.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].as_str().unwrap().to_string();
+        (cid, base, customer)
+    };
+    let (cid, base, customer) = company(&mut ceo).await;
+    // Issued and handed over: Flick and A-Cube both answer "still processing".
+    let sent = async |b: &mut Browser, base: &str, customer: &str| {
+        let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2027-01-05", "currency": "AED",
+            "payment_means": "30", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+            "unit_price": "100", "tax_category": "S" }] });
+        let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        let s = b.ok("POST", &format!("{base}/invoices/{id}/submit"), None).await;
+        assert_eq!(s["einvoice"]["status"], "submitted", "{s}");
+        (id, s["einvoice"]["asp_ref"].as_str().unwrap().to_string())
+    };
+    let settled = async |b: &mut Browser, path: &str, want: &str| {
+        for _ in 0..150 {
+            let v = b.ok("GET", path, None).await;
+            if v["einvoice"]["status"] == want {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{path} never became {want}");
+    };
+    let post = async |path: &str, body: &str, headers: &[(&str, &str)]| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", common::random_ip());
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+    };
+    let sign = |secret: &str, body: &str| {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        format!("sha256={}", crypto::hex(&mac.finalize().into_bytes()))
+    };
+    let event = |id: &str, doc: &str| {
+        json!({ "id": id, "event": "document.completed", "timestamp": "2027-01-05T10:00:00Z", "participant_id": PARTICIPANT,
+                "attempt": 1, "data": { "document_id": doc, "document_identifier": "INV-1", "direction": "outgoing",
+                "status": "completed" } })
+        .to_string()
+    };
+    let audited = async |action: &str| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE company_id = $1::uuid AND action = $2")
+            .bind(&cid)
+            .bind(action)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let next_at = async |id: &str| {
+        sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(
+            "SELECT einvoice_next_at FROM invoices WHERE id = $1::uuid",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let einv = format!("{base}/einvoicing");
+    let hook = format!("{einv}/webhook");
+    let path_of = |v: &Value| v["url"].as_str().map(|u| u[u.find("/api/").unwrap()..].to_string());
+    let flick_settings = |account: &str| json!({ "provider": "flick", "endpoint_url": fake_url, "account": account, "api_key": "flick_ae_test" });
+
+    // --- Only the owner, in a session, for a provider that sends webhooks ---------------------------------
+    let off = ceo.ok("GET", &hook, None).await;
+    assert_eq!((off["available"].as_bool(), off["on"].as_bool(), off["url"].as_str()), (Some(true), Some(false), None));
+    let (status, err) = ceo.call("PUT", &hook, Some(json!({ "on": true }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("webhooks_unsupported")), "{err}");
+    ceo.ok("PUT", &einv, Some(flick_settings(PARTICIPANT))).await;
+    let invite = ceo
+        .ok(
+            "POST",
+            &format!("{base}/invitations"),
+            Some(json!({ "email": format!("hook-admin-{run}@falcon.ae"), "role": "admin" })),
+        )
+        .await;
+    let mut admin = Browser::new(&app);
+    admin.register("Omar", &format!("hook-admin-{run}@falcon.ae"), pw).await;
+    admin.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    let (status, _) = admin.call("PUT", &hook, Some(json!({ "on": true, "secret": "whsec_0123456789abcdef" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an admin sees it but does not grant it");
+    assert_eq!(admin.ok("GET", &hook, None).await["on"], false);
+    // An API token never grants it (a person's decision), even with the full scope.
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token =
+        ceo.ok("POST", &format!("{base}/tokens"), Some(json!({ "name": "erp", "scope": "full" }))).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(&hook)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(r#"{"on":true}"#))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let (status, err) = ceo.call("PUT", &hook, Some(json!({ "on": true, "secret": "short" }))).await;
+    assert_eq!(
+        (status, err["fields"]["secret"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "{err}"
+    );
+    // Without PLUGIN_KEY the server cannot hold the grant: a clear 409, and no address answers.
+    let mut bare = cfg.clone();
+    bare.plugins.key = None;
+    let bare_app = app_for(AppState::new(db.clone(), bare));
+    let mut owner_elsewhere = Browser::new(&bare_app);
+    owner_elsewhere.register("Aisha", &format!("hook-bare-{run}@falcon.ae"), pw).await;
+    let (bare_cid, ..) = company(&mut owner_elsewhere).await;
+    let bare_base = format!("/api/companies/{bare_cid}");
+    owner_elsewhere.ok("PUT", &format!("{bare_base}/einvoicing"), Some(flick_settings(PARTICIPANT))).await;
+    let (status, err) =
+        owner_elsewhere.call("PUT", &format!("{bare_base}/einvoicing/webhook"), Some(json!({ "on": true }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("background_unavailable")), "{err}");
+    assert_eq!(owner_elsewhere.ok("GET", &format!("{bare_base}/einvoicing/webhook"), None).await["available"], false);
+
+    // --- Granted; the address answers only with Flick's signature over the very body ---------------------
+    let on = ceo.ok("PUT", &hook, Some(json!({ "on": true }))).await;
+    assert_eq!((on["on"].as_bool(), on["has_secret"].as_bool()), (Some(true), Some(false)), "{on}");
+    let url = path_of(&on).unwrap();
+    assert!(url.starts_with(&format!("/api/einvoice-hooks/flick/{cid}/")), "{url}");
+    assert_eq!(path_of(&admin.ok("GET", &hook, None).await).as_deref(), Some(url.as_str()), "admins see the address");
+    assert_eq!(audited("einvoice.webhook_granted").await, 1);
+    let (inv, filed) = sent(&mut ceo, &base, &customer).await;
+    let hashed: Option<Vec<u8>> = sqlx::query_scalar("SELECT einvoice_ref_hash FROM invoices WHERE id = $1::uuid")
+        .bind(&inv)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(hashed.as_deref(), Some(crypto::sha256(filed.as_bytes()).as_slice()));
+    let secret = "whsec_3pQ7rTfWm2XkL9vNc5BdYh8JgZaE4sUw6yKnQxRtM1o";
+    let body = event("evt_1", &filed);
+    assert_eq!(
+        post(&url, &body, &[("x-flick-signature", &sign(secret, &body))]).await,
+        StatusCode::UNAUTHORIZED,
+        "no secret yet"
+    );
+    let set = ceo.ok("PUT", &hook, Some(json!({ "on": true, "secret": secret }))).await;
+    assert_eq!((set["has_secret"].as_bool(), path_of(&set)), (Some(true), Some(url.clone())), "{set}");
+    assert!(set.get("secret").is_none(), "write-only");
+    assert_eq!(audited("einvoice.webhook_secret_updated").await, 1);
+    fake.lock().unwrap().detail = Some(json!({ "status": "completed",
+        "exchange": { "status": "delivered", "settled": true, "ok": true },
+        "reporting": { "status": "reported", "settled": true, "ok": true }, "references": { "reporting_reference": "R1" } }));
+    let tampered = body.replace("evt_1", "evt_2");
+    for (what, headers) in [
+        ("missing", vec![]),
+        ("another secret", vec![("x-flick-signature", sign("whsec_other", &body))]),
+        ("another body", vec![("x-flick-signature", sign(secret, &tampered))]),
+        ("no scheme", vec![("x-flick-signature", sign(secret, &body).replace("sha256=", ""))]),
+    ] {
+        let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(post(&url, &body, &h).await, StatusCode::UNAUTHORIZED, "{what}");
+    }
+    let wrong_address = format!("{}x", &url[..url.len() - 1]);
+    assert_eq!(
+        post(&wrong_address, &body, &[("x-flick-signature", &sign(secret, &body))]).await,
+        StatusCode::NOT_FOUND
+    );
+    let other_company = url.replace(&cid, &uuid::Uuid::now_v7().to_string());
+    assert_eq!(
+        post(&other_company, &body, &[("x-flick-signature", &sign(secret, &body))]).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await["einvoice"]["status"], "submitted");
+    // Signed: accepted at once, and the status comes from Flick (the body's own status is not read).
+    assert_eq!(post(&url, &body, &[("x-flick-signature", &sign(secret, &body))]).await, StatusCode::ACCEPTED);
+    let now = settled(&mut ceo, &format!("{base}/invoices/{inv}"), "accepted").await;
+    assert_eq!(now["einvoice"]["reporting"]["reference"], "R1", "{now}");
+    assert_eq!(next_at(&inv).await, None, "nothing left to check");
+    // Flick delivers at least once: the same event again is answered and does nothing (not even a mark).
+    let again = event("evt_1", &filed);
+    assert_eq!(post(&url, &again, &[("x-flick-signature", &sign(secret, &again))]).await, StatusCode::OK);
+    assert_eq!(next_at(&inv).await, None);
+    // A document of no company here, and a received one: answered, nothing touched.
+    let unknown = event("evt_3", &uuid::Uuid::now_v7().to_string());
+    assert_eq!(post(&url, &unknown, &[("x-flick-signature", &sign(secret, &unknown))]).await, StatusCode::ACCEPTED);
+    let received = r#"{"id":"evt_4","event":"document.received","data":{"document_id":"x","direction":"incoming"}}"#;
+    assert_eq!(post(&url, received, &[("x-flick-signature", &sign(secret, received))]).await, StatusCode::ACCEPTED);
+    // Signed bodies that are not what Flick sends never reach a server error.
+    for odd in ["", "null", "[]", r#"{"id":5}"#, r#"{"id":"evt_5","data":{"document_id":["x"]}}"#, "\u{0}"] {
+        let s = post(&url, odd, &[("x-flick-signature", &sign(secret, odd))]).await;
+        assert!(s.is_success() || s.is_client_error(), "{odd:?} → {s}");
+    }
+
+    // --- Another company's document is out of reach of this address ----------------------------------
+    let (other_cid, other_base, other_customer) = company(&mut ceo).await;
+    ceo.ok("PUT", &format!("{other_base}/einvoicing"), Some(flick_settings(PARTICIPANT))).await;
+    let (theirs, their_ref) = sent(&mut ceo, &other_base, &other_customer).await;
+    let before = next_at(&theirs).await;
+    let foreign = event("evt_6", &their_ref);
+    assert_eq!(post(&url, &foreign, &[("x-flick-signature", &sign(secret, &foreign))]).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(next_at(&theirs).await, before);
+    assert_eq!(
+        ceo.ok("GET", &format!("{other_base}/invoices/{theirs}"), None).await["einvoice"]["status"],
+        "submitted"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{other_base}/einvoicing/webhook"), None).await["on"], false);
+    let _ = other_cid;
+
+    // --- A rotated company key keeps the grant (its sealed copy follows, as a plugin's) -----------------
+    ceo.ok("POST", &format!("{base}/rotate-key"), None).await;
+    let (second, second_ref) = sent(&mut ceo, &base, &customer).await;
+    let ev = event("evt_7", &second_ref);
+    assert_eq!(post(&url, &ev, &[("x-flick-signature", &sign(secret, &ev))]).await, StatusCode::ACCEPTED);
+    settled(&mut ceo, &format!("{base}/invoices/{second}"), "accepted").await;
+
+    // --- A restore lands without it (grants are not in backups); the source keeps its own -----------------
+    let copy = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
+        .as_str()
+        .map(|c| format!("/api/companies/{c}"))
+        .unwrap();
+    common::backup_into(&mut ceo, &base, &copy, pw).await;
+    let restored = ceo.ok("GET", &format!("{copy}/einvoicing/webhook"), None).await;
+    assert_eq!((restored["on"].as_bool(), restored["url"].as_str()), (Some(false), None), "{restored}");
+    assert_eq!(ceo.ok("GET", &hook, None).await["on"], true);
+
+    // --- Revoked: the sealed key is gone, the company key rotates, the address is dead --------------------
+    let version = |c: &str| {
+        let db = db.clone();
+        let c = c.to_string();
+        async move {
+            sqlx::query_scalar::<_, i32>("SELECT key_version FROM companies WHERE id = $1::uuid")
+                .bind(c)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let sealed_copies = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM token_company_keys k JOIN api_tokens t ON t.id = k.token_id \
+             WHERE k.company_id = $1::uuid AND t.kind = 'plugin'",
+        )
+        .bind(&cid)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(sealed_copies().await, 1);
+    let v0 = version(&cid).await;
+    let (third, third_ref) = sent(&mut ceo, &base, &customer).await;
+    let off = ceo.ok("PUT", &hook, Some(json!({ "on": false }))).await;
+    assert_eq!((off["on"].as_bool(), off["url"].as_str()), (Some(false), None));
+    assert_eq!((sealed_copies().await, version(&cid).await), (0, v0 + 1));
+    assert_eq!(audited("einvoice.webhook_revoked").await, 1);
+    let ev = event("evt_8", &third_ref);
+    assert_eq!(post(&url, &ev, &[("x-flick-signature", &sign(secret, &ev))]).await, StatusCode::NOT_FOUND);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{third}"), None).await["einvoice"]["status"], "submitted");
+
+    // --- Granted again: a new address. Another Flick participant revokes it ------------------------------
+    let again = ceo.ok("PUT", &hook, Some(json!({ "on": true, "secret": secret }))).await;
+    let url2 = path_of(&again).unwrap();
+    assert_ne!(url2, url);
+    ceo.ok(
+        "PUT",
+        &einv,
+        Some(json!({ "provider": "flick", "endpoint_url": fake_url, "account": PARTICIPANT, "auto_submit": true })),
+    )
+    .await;
+    assert_eq!(ceo.ok("GET", &hook, None).await["on"], true, "the same account keeps it");
+    ceo.ok("PUT", &einv, Some(flick_settings("019fc2bd-5623-7e33-aeca-a95afb39541b"))).await;
+    assert_eq!(ceo.ok("GET", &hook, None).await["on"], false);
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT details->>'reason' FROM audit_log WHERE company_id = $1::uuid AND action = 'einvoice.webhook_revoked' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&cid)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(reason.as_deref(), Some("provider_changed"));
+    assert_eq!(post(&url2, &ev, &[("x-flick-signature", &sign(secret, &ev))]).await, StatusCode::NOT_FOUND);
+
+    // --- A-Cube: its shared token in the header the event destination is given --------------------------
+    let acube_settings =
+        json!({ "provider": "acube", "endpoint_url": fake_url, "account": "ops@falcon.ae", "api_key": "pw" });
+    ceo.ok("PUT", &einv, Some(acube_settings)).await;
+    let token = "acube-hook-token-0123456789";
+    let on = ceo.ok("PUT", &hook, Some(json!({ "on": true, "secret": token }))).await;
+    let url3 = path_of(&on).unwrap();
+    assert!(url3.starts_with(&format!("/api/einvoice-hooks/acube/{cid}/")), "{url3}");
+    assert_eq!(on["token_header"], "x-auth-token");
+    let (fourth, fourth_ref) = sent(&mut ceo, &base, &customer).await;
+    let ev = json!({ "eventId": "01a0ab23-2611-7c3e-9d41-5b7e8f0a1c22", "eventType": "invoice.outbound", "status": "accepted",
+                     "invoiceUuid": fourth_ref })
+    .to_string();
+    assert_eq!(post(&url3, &ev, &[]).await, StatusCode::UNAUTHORIZED, "no token");
+    assert_eq!(post(&url3, &ev, &[("x-auth-token", "acube-hook-token-0123456788")]).await, StatusCode::UNAUTHORIZED);
+    let flick_path = url3.replacen("/acube/", "/flick/", 1);
+    assert_eq!(
+        post(&flick_path, &ev, &[("x-auth-token", token)]).await,
+        StatusCode::NOT_FOUND,
+        "the address is A-Cube's"
+    );
+    assert_eq!(post(&url3, &ev, &[("x-auth-token", token)]).await, StatusCode::ACCEPTED);
+    settled(&mut ceo, &format!("{base}/invoices/{fourth}"), "accepted").await;
+    // Its tax report is still pending (no Tax Data Document yet): the next check stays where it was put.
+    let planned = next_at(&fourth).await;
+    assert_eq!(post(&url3, &ev, &[("x-auth-token", token)]).await, StatusCode::OK, "taken once");
+    assert_eq!(next_at(&fourth).await, planned);
+
+    // --- A replaced PLUGIN_KEY revokes it at start-up --------------------------------------------------------
+    sqlx::query("UPDATE einvoice_grants SET key_fp = '\\x00' WHERE company_id = $1::uuid")
+        .bind(&cid)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(fiscenvo::plugins::jobs::revoke_stale(&state).await.unwrap() >= 1);
+    assert_eq!(ceo.ok("GET", &hook, None).await["on"], false);
+    assert_eq!(post(&url3, &ev, &[("x-auth-token", token)]).await, StatusCode::NOT_FOUND);
+}
+
+fn app_for(state: AppState) -> axum::Router {
+    app(state)
+}

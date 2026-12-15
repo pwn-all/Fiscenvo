@@ -180,6 +180,20 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     assert_eq!((snap["kind"].as_str(), snap["doc"]["number"].as_str()), (Some("quote"), Some("QUO-00001")));
     assert_eq!(snap["doc"]["customer"]["name"], "Oasis");
     assert!(!snap.to_string().contains("Slow payer"), "the contact's notes stay inside: {snap}");
+    // Its proforma invoice (B157) has a link of its own: the quote's link stays the quote.
+    let plain = ceo.ok("POST", &format!("{base}/quotes/{qid}/share"), None).await;
+    let pf = ceo.ok("POST", &format!("{base}/quotes/{qid}/share?proforma=1"), None).await;
+    assert_ne!(pf["id"], plain["id"]);
+    let card = ceo.ok("GET", &format!("{base}/quotes/{qid}/sales"), None).await;
+    assert_eq!((&card["share"]["id"], &card["proforma_share"]["id"]), (&plain["id"], &pf["id"]), "{card}");
+    let (_, pf_snap) = open_link(&app, pf["url"].as_str().unwrap()).await;
+    let (_, quote_snap) = open_link(&app, plain["url"].as_str().unwrap()).await;
+    assert_eq!(
+        (pf_snap.unwrap()["proforma"].as_bool(), quote_snap.unwrap()["proforma"].as_bool()),
+        (Some(true), Some(false))
+    );
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{qid}/share?proforma=1"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "only a quote or an order is a proforma: {err}");
     assert_eq!(ceo.ok("GET", &format!("{base}/quotes/{qid}"), None).await["status"], "sent");
     assert_eq!(
         ceo.ok("POST", &format!("{base}/quotes/{qid}/status"), Some(json!({ "status": "accepted" }))).await["status"],

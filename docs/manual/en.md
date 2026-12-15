@@ -556,7 +556,8 @@ A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
 **Proforma.** On a quote or a sales order, **Proforma** downloads it as a *Proforma Invoice* (for an advance, a
 letter of credit or customs), and **Send** offers **Send as a proforma invoice**. It states that it is not a tax
-invoice and books nothing.
+invoice and books nothing. **Copy proforma link** under *Share link* copies a customer link to the proforma (its own
+link: the quote's link stays the quote).
 
 ### 4.3 Tax invoices
 
@@ -637,6 +638,22 @@ To connect your ASP (owner or admin):
    and point-of-sale invoices included.
 4. Tick **Bring in the e-invoices the provider receives for you** so your suppliers' e-invoices arrive in
    **Purchases → Incoming e-invoices** (5.6).
+
+**Status at once (optional, Flick and A-Cube, owner only).** Without it, the app checks each invoice's status
+with the provider by itself while someone has it open. To have the provider's answer applied the moment it
+changes, the owner turns on **Apply provider status at once** in **Settings → E-invoicing**. This lets the
+server open the company on its own, with your company key sealed for this purpose only: when the provider says
+an invoice changed, the server asks the provider about that invoice and records the answer, nothing else. It
+needs the server's background key (otherwise the switch says it is not available). Then:
+
+1. Copy the address shown and register it with your provider: in Flick, a webhook subscription for
+   *document.completed* and *document.failed*; in A-Cube, an event destination for *invoice.outbound* and
+   *credit_note.outbound* with *authType* `header`, *authKey* `X-Auth-Token` and a token you choose.
+2. Paste Flick's signing secret (shown once when you create the subscription), or the same A-Cube token, and
+   save. Requests without it are refused.
+
+Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
+also replaces the company key. Admins see the setting and the address but cannot turn it on.
 
 To send an issued invoice yourself:
 
@@ -853,7 +870,8 @@ balance** account in **Bank → Add account**, chooses the provider, how its fee
 which charges no VAT once it has your TRN) and the date from which its payments are booked there. Payments received
 earlier stay where they were. For Stripe, Fiscenvo reads Stripe's balance as that account's statement: each card
 payment is matched with its invoice, each fee is booked as a purchase from Stripe, and the payout is offered as a
-transfer when it arrives in your bank.
+transfer when it arrives in your bank. A chargeback reopens the invoice it took back (the customer owes it again; a
+dispute you win pays it again); if the money never comes back, write the invoice off as a bad debt.
 
 **Receipt vouchers.** The receipt icon next to a payment downloads its receipt voucher (RV) in English and Arabic:
 who paid, the amount in figures and words, how, and the invoices it settled with what is left of each. It gets its
@@ -1183,8 +1201,9 @@ checks** downloads every check with its evidence and the policy, sealed, for an 
 
 #### Supplier checks and advance bills
 
-Owners and admins can open the supplier from the bell during the last 30 days of a check. Automation also
-emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
+Owners and admins can open the supplier from the bell during the last 30 days of the check its purchases need
+(above AED 375,000 the one with the bank's confirmation, even when a newer standard check runs longer). Automation
+also emails them once per check. Record the new check on the supplier page. If the supplier bills in advance,
 open the billed purchase order and select **Receive** as each delivery arrives.
 
 When reviewing sales, filter invoice reports by **Written off**. Approving an invoice whose customer is past its
@@ -1325,7 +1344,8 @@ A purchase order does not affect VAT or Corporate Tax until it is billed. Only d
 **Several bills.** A supplier may bill an order in parts. **Bill order** shows each line with what was ordered,
 received and billed, and what this bill charges (the supplier's quantities and prices; set a line to 0 when the bill
 does not cover it). The order is **Partly billed** until every line is billed, and still takes deliveries. When the
-rest will not come, **Close order**. Billed orders are final.
+rest will not come, **Close order**. An order billed in full before its goods arrive still takes them; if some never
+come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
 
 **Matching.** Each bill is checked line by line. On the Documents tab of **Purchases → Approvals** an admin chooses
 whether a bill may cover what was ordered (two-way) or only what was received (three-way), and how far above the
@@ -1350,14 +1370,14 @@ Supplier e-invoices in UBL or PINT AE format arrive in **Purchases → Incoming 
 provider (4.4; **Check the provider** fetches now), uploaded, or delivered to your inbox address. Fiscenvo
 checks the arithmetic, that you are the buyer, and looks for duplicates. You review each one and convert it to
 an expense: each line becomes a purchase line with its own VAT treatment (standard, zero-rated, exempt, out of
-scope or reverse charge), so a mixed invoice reports each part in its own VAT box; on a reverse-charge line the
-app adds the VAT you account for. The expense keeps the supplier's date and the day you received it, which
-decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
-**Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
-purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
-Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a supplier's attachments embedded)
-is listed as **Not brought in**, with your provider's reference: open it in your provider's portal; the e-invoices
-after it still arrive.
+scope, reverse charge, or goods for the margin scheme when the supplier sold under it), so a mixed invoice reports
+each part in its own VAT box; on a reverse-charge line the app adds the VAT you account for. The expense keeps the
+supplier's date and the day you received it, which decides the VAT period. An e-invoice whose totals do not add up,
+or that names another buyer, is marked **Needs review**: convert it only with a reason, which is kept with the
+expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. When it is the
+expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
+supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
+provider's portal; the e-invoices after it still arrive.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or
 gross total, check the selection or record the purchase manually. Unpaid self-billed invoices also appear as
@@ -1960,6 +1980,10 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
+It also works out the tax losses again: a correction that turns income into a loss, or changes a loss or the losses
+used, shows the corrected losses and carries them into the next open return, even when the tax does not change. If
+a later return was already filed with the old losses, the next open return names it in a warning: it may need its
+own disclosure.
 A second disclosure starts from the last submitted figures.
 
 Tax → **Disclosures** lists them all.

@@ -1110,6 +1110,11 @@ async fn put_asp(
     .bind(same)
     .execute(&mut *tx)
     .await?;
+    // The owner's grant for the provider's status webhooks serves this account only: another provider, URL or
+    // account revokes it (and rotates the company key, the sealed copy gone).
+    let revoked = !(same && ["flick", "acube"].contains(&current.provider.as_str()))
+        && crate::plugins::jobs::sync_company_grant(&mut tx, &st, &ctx, crate::plugins::jobs::Grant::Einvoice, false)
+            .await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,
@@ -1117,6 +1122,9 @@ async fn put_asp(
         json!({ "provider": current.provider, "auto_submit": current.auto_submit, "fetch_inbound": current.fetch_inbound }),
     )
     .await;
+    if revoked {
+        ctx.audit(&st.db, "einvoice.webhook_revoked", json!({ "reason": "provider_changed" })).await;
+    }
     Ok(Json(asp_out(&current)))
 }
 

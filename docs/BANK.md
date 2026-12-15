@@ -208,7 +208,8 @@ against the **ledger balance** of the account's code, with what lies between:
 
 - **book entries not on the statement yet** (unpresented payments, outstanding receipts): entries on the code up to the
   date that no reconciled line of the account stands for, e.g. a cheque handed over and not cleared, a payment
-  recorded by hand; entries before the statement's start (the account's opening date, else its first line) are in the
+  recorded by hand (a line stands for one payment of a document: of two transfers on one invoice on the same day, the
+  one no line reconciled stays outstanding); entries before the statement's start (the account's opening date, else its first line) are in the
   balance it starts from;
 - **statement lines not in the books**: lines up to the date still to reconcile, or ignored.
 
@@ -393,7 +394,13 @@ from which the provider's receipts go to it, and archive the old one.
   corrections under VAT Decree-Law Article 78(1)(i).
   For local standard-rated fees on plugin and terminal imports the exact description `Provider fee` books the fee
   against the account name as supplier. Check the supplier and supporting invoice. Use a rule or enter other fees manually.
-- **Disputes.** A Stripe dispute debits other expenses (7900) against clearing. A win reverses that entry.
+- **Disputes.** A chargeback of a card payment recorded on an invoice (the dispute names the payment intent the
+  receipt was recorded under) reopens the invoice: the line records a negative payment on it on the dispute's day
+  (Dr 1100 Receivables / Cr clearing, "Payment reversed"), so the customer owes it again (reminders, statements,
+  ageing); undoing the line removes it. A dispute won pays it again the same way. It is not a credit note: the sale and
+  its VAT stand (a debt never recovered is written off as a bad debt, [TAX-FILING.md](TAX-FILING.md)). A dispute of a
+  charge with no such receipt (before the switch date, another currency) debits other expenses (7900) against
+  clearing, and its win reverses that entry.
   The customer payment stays recorded. Fee refunds are supplier credits. Review other adjustments manually.
 - **Balance.** Give the Stripe connection Balance read access. A sync stores available plus pending for the account
   currency, replacing that Dubai day's earlier reading. Compare it with the ledger through that date in Bank.

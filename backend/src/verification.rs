@@ -202,6 +202,7 @@ impl CheckData {
     }
 }
 
+#[derive(Clone)]
 pub struct Check {
     pub id: Uuid,
     pub supplier_id: Uuid,
@@ -252,23 +253,16 @@ async fn load_checks(st: &AppState, ctx: &CompanyCtx, supplier: Option<Uuid>) ->
         .collect()
 }
 
-/// Each supplier's last complete check (the one its page shows, `Assessor::state`) when it ends within 30 days: an
-/// older check a newer one replaced reminds of nothing. Deleted suppliers are left out.
+/// Each supplier's covering check (the one its page shows, `Assessor::state`) when it ends within 30 days: an older
+/// check a newer one replaced reminds of nothing, while a newer standard check does not hide an expiring enhanced one
+/// above AED 375,000. Deleted suppliers are left out.
 async fn expiring(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Check, Date)>> {
-    let today = crate::filings::today();
-    let active: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM suppliers WHERE company_id = $1").bind(ctx.id).fetch_all(&st.db).await?;
-    let active: std::collections::HashSet<_> = active.into_iter().collect();
-    let mut last: HashMap<Uuid, (Check, Date)> = HashMap::new();
-    for c in load_checks(st, ctx, None).await? {
-        let Some(until) = c.data.valid_until().filter(|_| c.data.level() > Level::None) else { continue };
-        if active.contains(&c.supplier_id) && last.get(&c.supplier_id).is_none_or(|(_, u)| until > *u) {
-            last.insert(c.supplier_id, (c, until));
-        }
+    if load_checks(st, ctx, None).await?.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut due: Vec<(Check, Date)> = last.into_values().filter(|(_, until)| due_soon(*until, today)).collect();
-    due.sort_by_key(|(c, until)| (*until, c.id));
-    Ok(due)
+    let today = crate::filings::today();
+    let a = Assessor::load(st, ctx, today).await?;
+    Ok(a.expiring_on(today))
 }
 
 /// The bell's notices (`crm::notifications`) for owners and admins with Purchases.
@@ -447,7 +441,9 @@ impl SupplyCheck {
 }
 
 fn facts(profile: Option<&Profile>, d: &ExpenseData) -> Facts {
-    let cash = d.payment_method.as_deref() == Some("cash") || d.paid().iter().any(|p| p.method == "cash");
+    // Art. 4(2)(b) + MD 256/2026 Art. 4(1): any cash payment path (paid in cash, by an employee in cash, out of the
+    // cash account, or a bill intended to be paid in cash while still open).
+    let cash = d.cash_share(None) > Decimal::ZERO;
     let foreign_account =
         profile.is_some_and(|p| p.data.iban.as_deref().is_some_and(|i| !i.starts_with(&p.data.country)));
     Facts { cash, foreign_account }
@@ -504,10 +500,11 @@ pub(crate) fn profile_of<'a>(profiles: &'a [Profile], d: &ExpenseData) -> Option
     }
 }
 
-/// The supplier a purchase is from: its profile (linked, else the one that fits it), else its TRN, else its name.
+/// The supplier a purchase is from: its linked profile id (even if the profile was deleted, so surviving checks keep
+/// covering it), else the matching active profile, else its TRN, else its name.
 fn key(profiles: &[Profile], d: &ExpenseData) -> String {
-    match (profile_of(profiles, d), &d.supplier_trn) {
-        (Some(p), _) => p.id.to_string(),
+    match (d.supplier_id.or_else(|| profile_of(profiles, d).map(|p| p.id)), &d.supplier_trn) {
+        (Some(id), _) => id.to_string(),
         (None, Some(t)) => format!("trn:{t}"),
         (None, None) => format!("name:{}", v::fold(&d.supplier_name)),
     }
@@ -560,8 +557,9 @@ impl Assessor {
             },
         };
         let facts = facts(profile, d);
+        let sid = d.supplier_id.or_else(|| profile.map(|p| p.id));
         let covered =
-            |p: &Profile| self.checks.iter().any(|c| c.supplier_id == p.id && day.is_some_and(|x| c.covers(x, need)));
+            |sid: Uuid| self.checks.iter().any(|c| c.supplier_id == sid && day.is_some_and(|x| c.covers(x, need)));
         let vat = d
             .parts()
             .iter()
@@ -576,8 +574,8 @@ impl Assessor {
             previous,
             next,
             expected,
-            supplier_id: profile.map(|p| p.id),
-            supplier_ok: need == Level::None || profile.is_some_and(covered),
+            supplier_id: sid,
+            supplier_ok: need == Level::None || sid.is_some_and(covered),
             supply_ok: need == Level::None || d.supply_check.as_ref().is_some_and(|c| c.complete(facts)),
             facts,
             vat,
@@ -592,8 +590,9 @@ impl Assessor {
             return None;
         }
         let day = v::parse_date(&d.date)?;
-        let supplier = profile_of(&self.profiles, d).and_then(|p| {
-            let covering = self.checks.iter().filter(|c| c.supplier_id == p.id && c.covers(day, a.need));
+        let sid = d.supplier_id.or_else(|| profile_of(&self.profiles, d).map(|p| p.id));
+        let supplier = sid.and_then(|id| {
+            let covering = self.checks.iter().filter(|c| c.supplier_id == id && c.covers(day, a.need));
             covering.filter_map(|c| v::parse_date(&c.data.performed_on)).min()
         });
         let uae = time::macros::offset!(+4);
@@ -606,9 +605,10 @@ impl Assessor {
         supplier.into_iter().chain(supply).max()
     }
 
-    /// A profile's checks as of `today`: the best one in force, the last complete one, and what its next purchase
-    /// needs from its supplies around today.
-    fn state(&self, p: &Profile, today: Date) -> Value {
+    /// What `p` needs on `today`, its current covering level, and the check that ends its cover: when sufficient, the
+    /// latest check meeting `need` (so a newer standard check does not hide an expiring enhanced one above AED 375,000);
+    /// otherwise the latest complete check at all.
+    fn cover<'a>(&'a self, p: &Profile, today: Date) -> Cover<'a> {
         let key = p.id.to_string();
         let previous = self.volume(&key, year_before(today), today, Uuid::nil());
         let next = self.volume(&key, today, year_after(today), Uuid::nil());
@@ -623,20 +623,55 @@ impl Assessor {
         };
         let mine = || self.checks.iter().filter(|c| c.supplier_id == p.id && c.data.level() > Level::None);
         let level = mine().filter(|c| c.covers(today, Level::Standard)).map(|c| c.data.level()).max();
-        let last = mine().filter_map(|c| c.data.valid_until()).max();
+        let sufficient = level.is_some_and(|l| l >= need);
+        let last = mine()
+            .filter(|c| !sufficient || c.data.level() >= need)
+            .filter_map(|c| c.data.valid_until().map(|u| (c, u)))
+            .max_by_key(|(c, u)| (*u, c.id));
+        Cover { previous, next, requirement, need, level, last }
+    }
+
+    /// Active suppliers whose covering check ends within 30 days of `today`.
+    fn expiring_on(&self, today: Date) -> Vec<(Check, Date)> {
+        let mut due: Vec<(Check, Date)> = self
+            .profiles
+            .iter()
+            .filter_map(|p| self.cover(p, today).last)
+            .filter(|(_, until)| due_soon(*until, today))
+            .map(|(c, until)| (c.clone(), until))
+            .collect();
+        due.sort_by_key(|(c, until)| (*until, c.id));
+        due
+    }
+
+    /// A profile's checks as of `today`: the best one in force, the covering one, and what its next purchase needs
+    /// from its supplies around today.
+    fn state(&self, p: &Profile, today: Date) -> Value {
+        let c = self.cover(p, today);
+        let last = c.last.map(|(_, d)| d);
+        let expected = p.data.expected_annual_aed;
         json!({
-            "level": level.unwrap_or_default(),
+            "level": c.level.unwrap_or_default(),
             // The check in force is what its purchases need: an enhanced one above AED 375,000.
-            "sufficient": level.is_some_and(|l| l >= need),
+            "sufficient": c.level.is_some_and(|l| l >= c.need),
             "valid_until": last.map(|d| d.to_string()),
             "expired": last.is_some_and(|d| d < today),
             "due_soon": last.is_some_and(|d| due_soon(d, today)),
-            "requirement": requirement,
-            "previous_12m": previous,
+            "requirement": c.requirement,
+            "previous_12m": c.previous,
             // Recorded from today on, or the company's expectation when larger.
-            "next_12m": next.max(expected.unwrap_or_default()),
+            "next_12m": c.next.max(expected.unwrap_or_default()),
         })
     }
+}
+
+struct Cover<'a> {
+    previous: Decimal,
+    next: Decimal,
+    requirement: &'static str,
+    need: Level,
+    level: Option<Level>,
+    last: Option<(&'a Check, Date)>,
 }
 
 /// The purchases of a VAT return whose input tax the supplier charged and the decision's checks do not cover yet, with
@@ -1011,7 +1046,8 @@ async fn policy_json(st: &AppState, ctx: &CompanyCtx, p: Option<Policy>) -> AppR
     let names = member_names(st, ctx, &ids).await?;
     let name = |id: Option<Uuid>| id.and_then(|i| names.get(&i).cloned());
     let complete =
-        [p.implementer, p.reviewer, p.supervisor].iter().all(Option::is_some) && p.responsibilities.is_some();
+        [p.implementer, p.reviewer, p.supervisor].iter().all(|id| id.is_some_and(|i| names.contains_key(&i)))
+            && p.responsibilities.is_some();
     let mut out = json!(p);
     out["names"] =
         json!({ "implementer": name(p.implementer), "reviewer": name(p.reviewer), "supervisor": name(p.supervisor) });
@@ -1351,8 +1387,15 @@ async fn put_supply_check(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
-    (c.by, c.by_name, c.at) =
-        (Some(ctx.auth.user_id), Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
+    let profiles = crate::suppliers::load_all(&st, &ctx).await?;
+    let f = facts(profile_of(&profiles, &e.data), &e.data);
+    // An edit that leaves an already-complete supply check complete (e.g. adding notes) keeps its completion stamp,
+    // which input-VAT deferral reads.
+    let keep = e.data.supply_check.as_ref().filter(|prev| prev.complete(f) && c.complete(f) && prev.at.is_some());
+    (c.by, c.by_name, c.at) = match keep {
+        Some(prev) => (prev.by, prev.by_name.clone(), prev.at.clone()),
+        None => (Some(ctx.auth.user_id), Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc()))),
+    };
     if !crate::expenses::amend(&st, &ctx, id, e.updated_at, |d| d.supply_check = Some(c)).await? {
         return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
     }
@@ -1468,5 +1511,115 @@ mod tests {
         assert!(!s.complete(Facts { cash: true, foreign_account: false }), "cash needs its reason");
         assert!(!s.complete(Facts { cash: false, foreign_account: true }), "an account abroad needs its explanation");
         assert!(!SupplyCheck { goods_origin: Some(false), ..s.clone() }.complete(Facts::default()));
+    }
+
+    fn purchase(edit: impl Fn(&mut ExpenseData)) -> ExpenseData {
+        let mut e = ExpenseData {
+            date: "2026-10-15".into(),
+            supplier_name: "Gulf Trading LLC".into(),
+            currency: "AED".into(),
+            net_amount: aed("20000"),
+            vat_amount: aed("1000"),
+            treatment: "standard".into(),
+            recoverable_percent: aed("100"),
+            ..Default::default()
+        };
+        edit(&mut e);
+        e
+    }
+
+    fn check(supplier: Uuid, on: &str, enhanced: bool) -> Check {
+        let data = CheckData {
+            performed_on: on.into(),
+            person: "legal".into(),
+            incorporation: true,
+            identity_document: true,
+            premises: Some("visit".into()),
+            premises_fit: true,
+            bank_confirmation: enhanced,
+            public_review: enhanced,
+            ..Default::default()
+        };
+        let at = OffsetDateTime::UNIX_EPOCH;
+        Check { id: Uuid::now_v7(), supplier_id: supplier, data, created_at: at, updated_at: at }
+    }
+
+    /// Art. 4(2)(b): a consideration paid in cash, however, needs its documented reason: by an employee in cash, a bill
+    /// to be paid in cash, or one paid out of the cash account (the cash limit's reading, MD 256/2026 Art. 4(1)).
+    #[test]
+    fn every_cash_payment_needs_its_reason() {
+        assert!(!facts(None, &purchase(|_| {})).cash);
+        assert!(facts(None, &purchase(|e| e.payment_method = Some("cash".into()))).cash);
+        let employee =
+            |cash: bool| purchase(move |e| (e.payment_method, e.paid_in_cash) = (Some("employee".into()), cash));
+        assert!(facts(None, &employee(true)).cash);
+        assert!(!facts(None, &employee(false)).cash);
+        let bill = |method: Option<&str>, payments: Vec<crate::expenses::BillPayment>| {
+            purchase(move |e| {
+                (e.due_date, e.intended_payment_method) = (Some("2026-11-15".into()), method.map(str::to_string));
+                e.payments = Some(payments.clone());
+            })
+        };
+        assert!(!facts(None, &bill(Some("bank_transfer"), Vec::new())).cash);
+        assert!(facts(None, &bill(Some("cash"), Vec::new())).cash);
+        // Paid out of the cash account, whatever method was typed.
+        let till = crate::expenses::BillPayment {
+            date: "2026-10-20".into(),
+            amount: aed("21000"),
+            account: Some(crate::ledger::acct::CASH.into()),
+            ..Default::default()
+        };
+        assert_eq!(till.method, "bank_transfer");
+        assert!(facts(None, &bill(None, vec![till])).cash);
+    }
+
+    /// Checks outlive a deleted profile (docs/SUPPLIERS.md): its purchases stay covered by them, from their day.
+    #[test]
+    fn a_check_outlives_its_deleted_profile() {
+        let gone = Uuid::now_v7();
+        let a =
+            Assessor { profiles: Vec::new(), checks: vec![check(gone, "2026-10-01", false)], volumes: HashMap::new() };
+        let supply = SupplyCheck {
+            commercial_reason: Some("Our regular wholesaler".into()),
+            market_price: true,
+            licensed_activity: true,
+            at: Some("2026-10-20T08:00:00Z".into()),
+            ..Default::default()
+        };
+        let p = purchase(|e| (e.supplier_id, e.supply_check) = (Some(gone), Some(supply.clone())));
+        let x = a.assess(Uuid::now_v7(), &p);
+        assert_eq!((x.need, x.supplier_ok, x.at_risk()), (Level::Standard, true, false));
+        assert_eq!(a.verified_on(&x, &p), Some(d("2026-10-20")));
+    }
+
+    /// Above AED 375,000 the enhanced check is what counts (Art. 3(4)): a newer standard one does not hide that the
+    /// enhanced one ends soon.
+    #[test]
+    fn the_check_the_supplier_needs_is_the_one_that_expires() {
+        let id = Uuid::now_v7();
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let profile = |expected: Option<Decimal>| {
+            let data = crate::suppliers::SupplierData {
+                name: "Delta Trading".into(),
+                expected_annual_aed: expected,
+                ..Default::default()
+            };
+            Profile { id, data, created_at: at, updated_at: at }
+        };
+        let checks = vec![check(id, "2026-10-01", true), check(id, "2026-12-31", false)];
+        let enhanced_id = checks[0].id;
+        let large = profile(Some(aed("400000")));
+        let a = Assessor { profiles: vec![profile(Some(aed("400000")))], checks, volumes: HashMap::new() };
+        let s = a.state(&large, d("2027-09-15"));
+        assert_eq!((s["sufficient"].as_bool(), s["valid_until"].as_str()), (Some(true), Some("2027-09-30")), "{s}");
+        assert_eq!(s["due_soon"], true);
+        let due = a.expiring_on(d("2027-09-15"));
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].0.id, due[0].1), (enhanced_id, d("2027-09-30")));
+        let s = a.state(&large, d("2027-10-01"));
+        assert_eq!((s["sufficient"].as_bool(), s["valid_until"].as_str()), (Some(false), Some("2027-12-30")), "{s}");
+        // A supplier that needs the standard checks only: the later check is what ends its cover.
+        let s = a.state(&profile(None), d("2027-09-15"));
+        assert_eq!((s["valid_until"].as_str(), s["due_soon"].as_bool()), (Some("2027-12-30"), Some(false)), "{s}");
     }
 }

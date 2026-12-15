@@ -748,6 +748,11 @@ impl EInvoiceState {
         self.env() == "live" && self.handed_over()
     }
 
+    /// `invoices.einvoice_ref_hash`: how a provider's webhook finds the document (`einvoices::hook_ref`).
+    pub fn ref_hash(&self) -> Option<[u8; 32]> {
+        self.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(crate::einvoices::hook_ref)
+    }
+
     /// When the automation run (`einvoices::automate`) acts on it next: a queued document is handed over again
     /// 5 minutes after a failed attempt, doubling up to 6 hours; one whose status, delivery or reporting is still
     /// pending at the provider is checked again, more rarely as it ages (from 10 minutes up to 12 hours), for 30
@@ -1510,7 +1515,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond'), \
-             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7 \
+             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7, einvoice_ref_hash = $8 \
              WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
         )
         .bind(s.id)
@@ -1520,6 +1525,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         .bind(s.issued().then_some(&s.doc.einvoice.status))
         .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
         .bind(due_unsent(&s.doc).filter(|_| s.issued()))
+        .bind(s.doc.einvoice.ref_hash().filter(|_| s.issued()).map(|h| h.to_vec()))
         .fetch_optional(&mut *tx)
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
@@ -1687,6 +1693,7 @@ pub fn normalize(input: &mut InvoiceInput) {
         l.item_type = l.item_type.to_ascii_uppercase();
         l.unit_code = l.unit_code.to_ascii_uppercase();
         l.hs_code = l.hs_code.take().map(|h| h.replace(['.', ' '], ""));
+        trimmed(&mut l.gtin);
         if l.unit_code.is_empty() {
             l.unit_code = "C62".into();
         }
@@ -2007,13 +2014,15 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             if !l.rc_goods_type.as_deref().is_some_and(|c| RC_GOODS.contains(&c)) {
                 e.add(f("rc_goods_type"), "required");
             }
-            match &l.gtin {
-                None => e.add(f("gtin"), "required"),
-                Some(g) if !(8..=14).contains(&g.len()) || !g.bytes().all(|b| b.is_ascii_digit()) => {
-                    e.add(f("gtin"), "invalid")
-                }
-                _ => {}
+            if l.gtin.is_none() {
+                e.add(f("gtin"), "required");
             }
+        }
+        // A GTIN goes out under scheme 0160 on any line (`StandardItemIdentification`): 8 to 14 digits wherever given.
+        if let Some(g) = &l.gtin
+            && (!(8..=14).contains(&g.len()) || !g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            e.add(f("gtin"), "invalid");
         }
     }
     if let Some(r) = &input.retention {
@@ -2197,6 +2206,9 @@ async fn read(
         _ => None,
     };
     let mut out = s.to_json(live.as_ref());
+    if s.doc.input.retention.is_some() && s.issued() {
+        out = crate::retention::with_state(out, &s, &load_all(&st, &ctx).await?);
+    }
     // A draft names its principal as it is now (the issued document keeps its own copy).
     if let (None, Some(p)) = (&s.doc.principal, s.doc.input.principal_id) {
         out["principal"] = json!(customers::load(&st.db, &ctx, p).await.ok());
@@ -3116,6 +3128,7 @@ pub fn received_input(
     p: &crate::inbound::Parsed,
     customer: Uuid,
     original: Option<&Stored>,
+    exchange_rate: Option<Decimal>,
 ) -> AppResult<InvoiceInput> {
     let credit = p.kind == "credit_note";
     if let Some(o) = original.filter(|_| credit) {
@@ -3170,7 +3183,7 @@ pub fn received_input(
         due_date: p.due_date.clone().filter(|d| !credit && *d >= p.issue_date),
         supply_date: p.tax_point.clone().filter(|d| !credit && *d < p.issue_date),
         currency: p.currency.clone(),
-        exchange_rate: p.exchange_rate.filter(|_| p.currency != "AED"),
+        exchange_rate: p.exchange_rate.or(exchange_rate).filter(|_| p.currency != "AED"),
         credit_note: credit.then(|| CreditNoteRef {
             original_invoice_id: original.map(|o| o.id),
             original_number: p.preceding.clone().map(|n| n.chars().take(100).collect()),
@@ -3203,6 +3216,7 @@ pub async fn received_sale(
     inbound_id: Uuid,
     p: &crate::inbound::Parsed,
     customer: Customer,
+    exchange_rate: Option<Decimal>,
 ) -> AppResult<Stored> {
     let credit = p.kind == "credit_note";
     let original = match p.preceding.as_deref().filter(|_| credit) {
@@ -3214,7 +3228,7 @@ pub async fn received_sale(
         }),
         None => None,
     };
-    let mut input = received_input(p, customer.id, original.as_ref())?;
+    let mut input = received_input(p, customer.id, original.as_ref(), exchange_rate)?;
     let seller = ctx.profile(&st.db).await?;
     // The establishment that made the supply, frozen as on issue (Executive Regulation Art. 72(2): its box 1 row).
     input.emirate = seller.address.emirate.clone();

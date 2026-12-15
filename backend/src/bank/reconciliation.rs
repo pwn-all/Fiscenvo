@@ -100,6 +100,15 @@ pub(super) async fn locked_until(
     .await?)
 }
 
+/// A document a booked line stands for (`compute`).
+struct Stand {
+    date: Date,
+    /// Its entry is dated the line's day (a payment the match recorded or moved).
+    exact: bool,
+    aed: Decimal,
+    used: bool,
+}
+
 /// The reconciliation of account `id` as at `date` (AED accounts: the ledger is in dirhams).
 async fn compute(
     st: &AppState,
@@ -121,15 +130,18 @@ async fn compute(
     let covered = |t: &&Tx| t.date <= date && start.is_none_or(|s| t.date >= s);
     let booked: Vec<&Tx> =
         lines.iter().filter(covered).filter(|t| matches!(t.data.status(), "matched" | "categorised")).collect();
-    // What the booked lines stand for: the documents they paid, each with the line's day and whether the document's
-    // entry for it is dated that day (a payment a match recorded) rather than its own (an expense paid earlier).
-    let mut stands: HashMap<Uuid, Vec<(Date, bool)>> = HashMap::new();
+    // What the booked lines stand for: the documents they paid, each with the line's day, whether the document's entry
+    // for it is dated that day (a payment a match recorded) rather than its own (an expense paid earlier), and for such
+    // an entry the AED it moved. Each of those stands for one entry only: two same-day payments of one invoice with
+    // one line matched leave the other outstanding.
+    let mut stands: HashMap<Uuid, Vec<Stand>> = HashMap::new();
     for t in &booked {
-        stands.entry(t.id).or_default().push((t.date, false));
+        stands.entry(t.id).or_default().push(Stand { date: t.date, exact: false, aed: Decimal::ZERO, used: false });
         for l in &t.data.links {
             let exact = matches!(l.kind.as_str(), "invoice" | "payment" | "payroll_return")
                 || (l.kind == "expense" && l.settled);
-            stands.entry(l.id).or_default().push((t.date, exact));
+            let aed = l.rate.map_or(l.amount, |r| round2(l.amount * r)).abs();
+            stands.entry(l.id).or_default().push(Stand { date: t.date, exact, aed, used: false });
         }
     }
     // This account's leg of a transfer whose other leg posts it (`build_postings`): the other account's code, the AED.
@@ -145,23 +157,37 @@ async fn compute(
         .collect();
     let basis = ledger::settings(st, ctx).await?.basis;
     let code = a.ledger_code.as_str();
-    let (mut ledger_balance, mut outstanding) = (Decimal::ZERO, Vec::new());
-    for p in ledger::postings(st, ctx, basis).await?.iter().filter(|p| p.date <= date) {
-        let amount: Decimal = p.lines.iter().filter(|l| l.account == code).map(|l| l.debit - l.credit).sum();
-        if amount.is_zero() {
-            continue;
+    let postings = ledger::postings(st, ctx, basis).await?;
+    let entries: Vec<(&ledger::Posting, Decimal)> = postings
+        .iter()
+        .filter(|p| p.date <= date)
+        .map(|p| (p, p.lines.iter().filter(|l| l.account == code).map(|l| l.debit - l.credit).sum::<Decimal>()))
+        .filter(|(_, amount)| !amount.is_zero())
+        .collect();
+    let ledger_balance: Decimal = entries.iter().map(|e| e.1).sum();
+    // Two cheques against the same invoice can clear on the same day. Only the payment carrying this statement line is
+    // reconciled, even on the cash basis.
+    let clearing = |p: &ledger::Posting| p.lines.iter().filter(|l| l.account == code).find_map(|l| l.bank_line);
+    let mut linked: Vec<bool> =
+        entries.iter().map(|(p, _)| clearing(p).is_some_and(|l| stands.contains_key(&l))).collect();
+    // The other entries by their document: first those of the AED a line moved, then any other of that day.
+    for same_amount in [true, false] {
+        for (i, (p, amount)) in entries.iter().enumerate() {
+            if linked[i] || clearing(p).is_some() {
+                continue;
+            }
+            let Some(v) = p.source_id.and_then(|id| stands.get_mut(&id)) else { continue };
+            if v.iter().any(|s| !s.exact) {
+                linked[i] = true;
+            } else if let Some(s) =
+                v.iter_mut().find(|s| !s.used && s.date == p.date && (!same_amount || s.aed == amount.abs()))
+            {
+                (s.used, linked[i]) = (true, true);
+            }
         }
-        ledger_balance += amount;
-        // Two cheques against the same invoice can clear on the same day. Only the payment
-        // carrying this statement line is reconciled, even on the cash basis.
-        let clearing = p.lines.iter().filter(|l| l.account == code).find_map(|l| l.bank_line);
-        let linked = match clearing {
-            Some(line) => stands.contains_key(&line),
-            None => p
-                .source_id
-                .and_then(|i| stands.get(&i))
-                .is_some_and(|v| v.iter().any(|(d, exact)| !exact || *d == p.date)),
-        };
+    }
+    let mut outstanding = Vec::new();
+    for ((p, amount), linked) in entries.into_iter().zip(linked) {
         let leg = p.source == "bank"
             && legs.iter().any(|(other, aed, d)| {
                 (p.date - *d).whole_days().abs() <= 5

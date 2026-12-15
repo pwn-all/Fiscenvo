@@ -528,6 +528,36 @@ async fn cheque_reconciliation_distinguishes_same_day_receipts() {
     }
 }
 
+/// Two same-day transfers paying one invoice, one recorded by hand into the bank (its line not imported yet) and one by
+/// matching its line: the hand-recorded payment stays outstanding, the matched line stands for its own payment only.
+#[tokio::test]
+async fn same_day_transfers_on_one_invoice_reconcile_one_by_one() {
+    let Some((mut co, account, _, invoice)) = start("Oasis Transfers LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let accounts = u.get(&format!("{base}/bank/accounts")).await;
+    let code =
+        accounts["accounts"].as_array().unwrap().iter().find(|a| a["id"] == account.as_str()).unwrap()["ledger_code"]
+            .clone();
+    let by_hand = json!({"date":"2026-07-02","amount":"500","method":"30","reference":"TT-1","account":code});
+    u.post(&format!("{base}/invoices/{invoice}/payments"), by_hand).await;
+    u.post(&format!("{base}/bank/accounts/{account}/import"), statement(&[("2026-07-02", "TT-2 OASIS", "", "700.00")]))
+        .await;
+    let line = line(u, &base, "TT-2").await;
+    let link = json!({ "links": [{ "kind": "invoice", "id": invoice, "amount": "700" }] });
+    u.post(&format!("{base}/bank/transactions/{line}/match"), link).await;
+    for basis in ["accrual", "cash"] {
+        u.put(&format!("{base}/ledger/settings"), json!({ "basis": basis })).await;
+        let r = u
+            .get(&format!("{base}/bank/accounts/{account}/reconciliation?date=2026-07-02&statement_balance=700"))
+            .await;
+        let outstanding: Vec<&str> =
+            r["outstanding"].as_array().unwrap().iter().map(|i| i["amount"].as_str().unwrap()).collect();
+        assert_eq!(outstanding, ["500.00"], "{basis}: {r}");
+        assert_eq!(dec(r["difference"].as_str().unwrap()), dec("0"), "{basis}: {r}");
+    }
+}
+
 #[tokio::test]
 async fn cheque_batch_checks_each_payees_link_limit() {
     let Some((mut co, account, _, _)) = start("Oasis Large Batch LLC").await else { return };

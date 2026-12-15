@@ -604,7 +604,7 @@ export type Invoice = InvoiceInput & {
 	issued_at?: string;
 	/** Retention released or written off, and what it withholds and still holds (upfront). */
 	retention_events?: RetentionEvent[];
-	retention_totals?: { withheld: string; held: string };
+	retention_totals?: { withheld: string; held: string; releasable?: boolean };
 	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
 	write_offs?: WriteOff[];
 	relief_from?: string | null;

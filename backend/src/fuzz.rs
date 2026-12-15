@@ -565,7 +565,7 @@ mod xml {
             // As a sale a customer raised for us (self-billing): booked from it, or refused with a field error.
             let us = crate::inbound::Us { trn: Some("100123456700003".into()), ..Default::default() };
             let _ = (crate::inbound::raised_by_buyer(&p, &us), crate::inbound::checks(&p, &us));
-            if let Ok(input) = crate::invoices::received_input(&p, uuid::Uuid::nil(), None) {
+            if let Ok(input) = crate::invoices::received_input(&p, uuid::Uuid::nil(), None, None) {
                 let t = crate::calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE);
                 assert!(input.lines.len() <= 500 && t.breakdown.iter().all(|b| b.taxable >= Decimal::ZERO), "{t:?}");
             }
@@ -1941,6 +1941,36 @@ mod opening_items {
             }
         });
     }
+
+    /// The payments of a restored sales document (`io::restored_payments`, a backup's untrusted rows): a card chargeback
+    /// it lets through never takes back more than the Stripe receipts of its payment intent brought in.
+    #[test]
+    fn fuzz_restored_card_payments() {
+        let s = seeds(&[
+            r#"[{"id":"00000000-0000-0000-0000-000000000001","date":"2026-11-12","amount":"100","method":"54","reference":"pi_2","provider":"stripe"},{"id":"00000000-0000-0000-0000-000000000002","date":"2026-12-01","amount":"-100","method":"54","reference":"pi_2 · 1"}]"#,
+            r#"[{"id":"00000000-0000-0000-0000-000000000001","date":"2026-11-12","amount":"60","method":"54","reference":"pi_2 · 9"},{"id":"00000000-0000-0000-0000-000000000002","date":"2026-12-01","amount":"-60.5","method":"54","reference":"pi_2"}]"#,
+        ]);
+        const D: &[&[u8]] =
+            &[b"\"amount\":", b"\"-", b"\"pi_2", b" \xc2\xb7 ", b"\"stripe\"", b"\"cheque\":", b"null", b"0.001"];
+        fuzz("restored card payments", s, D, nasty_texts(), 3000, |b| {
+            let Ok(payments) = serde_json::from_slice::<Vec<crate::invoices::Payment>>(b) else { return };
+            let mut doc = crate::invoices::InvoiceDoc::default();
+            doc.input.kind = "invoice".into();
+            doc.payments = payments;
+            if crate::io::restored_payments(&doc, true, &[], None).is_err() {
+                return;
+            }
+            let card = |p: &crate::invoices::Payment| {
+                p.reference.as_deref().is_some_and(|r| r.trim_start().starts_with("pi_"))
+                    && (p.provider.as_deref() == Some("stripe")
+                        || p.reference.as_deref().is_some_and(|r| r.contains(" · ")))
+            };
+            let brought: Decimal =
+                doc.payments.iter().filter(|p| p.amount > Decimal::ZERO && card(p)).map(|p| p.amount).sum();
+            let back: Decimal = doc.payments.iter().filter(|p| p.amount < Decimal::ZERO).map(|p| -p.amount).sum();
+            assert!(back <= brought, "{back} taken back of {brought}");
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2011,6 +2041,8 @@ mod hooks {
             r#"{"update_id":1,"message":{"chat":{"id":42,"type":"private"},"text":"**hi** <b>&"}}"#,
             r#"{"update_id":2,"callback_query":{"id":"x","data":"c:018f0000-0000-7000-8000-000000000000","message":{"chat":{"id":42}}}}"#,
             r#"{"entry":[{"changes":[{"value":{"metadata":{"phone_number_id":"1"},"messages":[{"id":"w1","from":"9715","text":{"body":"hi"}}]}}]}]}"#,
+            r#"{"id":"evt_1","event":"document.completed","data":{"document_id":"01a02885-b49b-7e49-a972-f76ed024bf03","direction":"outgoing"}}"#,
+            r#"{"eventId":"e1","eventType":"invoice.outbound","status":"accepted","invoiceUuid":"u1"}"#,
         ]);
         const D: &[&[u8]] =
             &[b"\"id\":", b"9223372036854775808", b"-1", b"null", b"[", b"{", b"**", b"<", b"&", b"\"private\""];
@@ -2022,6 +2054,12 @@ mod hooks {
                 let stripped = html.replace("<b>", "").replace("</b>", "");
                 assert!(!stripped.contains('<') && !stripped.contains('>'), "{html}");
             }
+            for provider in ["flick", "acube"] {
+                if let Some(e) = crate::einvoices::hook_event(provider, b) {
+                    assert!(!e.id.is_empty() && e.id.len() <= 100 && !e.document.is_empty() && e.document.len() <= 100);
+                }
+            }
+            let _ = crate::einvoices::flick_signed("whsec_x", b, Some(&lossy(b)));
             let s = lossy(b);
             let _ = crate::messengers::telegram_html(&s);
             let _ = crate::calls::parse_key(&s);

@@ -2881,8 +2881,9 @@ async fn order_share(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(q): axum::extract::Query<crate::sales::PrintQuery>,
 ) -> AppResult<Response> {
-    Ok(crate::sales::share(&st, &ctx, DocKind::Order, id).await?.into_response())
+    Ok(crate::sales::share(&st, &ctx, DocKind::Order, id, &q).await?.into_response())
 }
 
 async fn note_share(
@@ -2890,7 +2891,7 @@ async fn note_share(
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Response> {
-    Ok(crate::sales::share(&st, &ctx, DocKind::Delivery, id).await?.into_response())
+    Ok(crate::sales::share(&st, &ctx, DocKind::Delivery, id, &Default::default()).await?.into_response())
 }
 
 async fn order_email(

@@ -25,9 +25,7 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{
-    Employee, Run, digits, load_employees, load_run, load_settings, sif, uae_now, update_settings, wps_account,
-};
+use super::{Employee, Run, load_employees, load_run, load_settings, sif, uae_now, update_settings, wps_account};
 use crate::access::Area;
 use crate::bankfeeds::{self, Offer};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -181,7 +179,7 @@ async fn put_settings(
                 |r| r.len() <= 32 && r.bytes().all(|b| b.is_ascii_alphanumeric()),
                 "invalid",
             );
-            e.opt("emirates_id", &s.emirates_id, |x| digits(x, 15, 15) && x.starts_with("784"), "invalid");
+            e.opt("emirates_id", &s.emirates_id, v::is_emirates_id, "invalid");
             e.finish()?;
             Some(s)
         }
