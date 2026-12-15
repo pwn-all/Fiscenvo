@@ -1998,7 +1998,7 @@ test('UAE payment day changes at 20:00 UTC, including year end', () => {
 	assert.equal(uaeToday(new Date('2026-12-31T20:00:00Z')), '2027-01-01');
 });
 
-const variable = { amount_type: 'variable', min_amount: null, max_amount: '2000', start_date: '2026-12-15', expiry_date: null } as const;
+const variable = { amount_type: 'variable', min_amount: null, max_amount: '2000', start_date: '2026-12-15', expiry_date: null, frequency: 'monthly' } as const;
 
 test('direct debits: a fixed mandate must cover the exact balance in 1 to 24 payments', () => {
 	const fixed = { ...variable, amount_type: 'fixed', max_amount: '1000' } as const;
@@ -2028,6 +2028,18 @@ test('direct debits: every monthly date must fit the mandate, including its star
 	assert.deepEqual(plan('10', 2, '2026-12-14', m), []);
 	assert.deepEqual(plan('10', 2, '2026-12-16', m), []);
 	assert.deepEqual(plan('10', 2, m.start_date, m).map((i) => i.date), [m.start_date, m.expiry_date]);
+});
+
+test('direct debits: instalments as often as the mandate allows, and within its expiry', () => {
+	const dates = (frequency: string, expiry: string | null = null) =>
+		plan('400', 4, '2027-01-31', { ...variable, frequency, expiry_date: expiry }).map((i) => i.date);
+	assert.deepEqual(dates('daily'), ['2027-01-31', '2027-02-01', '2027-02-02', '2027-02-03']);
+	assert.deepEqual(dates('weekly'), ['2027-01-31', '2027-02-07', '2027-02-14', '2027-02-21']);
+	assert.deepEqual(dates('quarterly'), ['2027-01-31', '2027-04-30', '2027-07-31', '2027-10-31']);
+	assert.deepEqual(dates('half_yearly'), ['2027-01-31', '2027-07-31', '2028-01-31', '2028-07-31']);
+	assert.deepEqual(dates('yearly'), ['2027-01-31', '2028-01-31', '2029-01-31', '2030-01-31']);
+	assert.deepEqual(dates('quarterly', '2027-10-30'), [], 'the last debit after the expiry');
+	assert.equal(dates('quarterly', '2027-10-31').length, 4);
 });
 
 test('direct debits: monthly instalments in equal parts, the cents left over on the last, end of month kept', () => {

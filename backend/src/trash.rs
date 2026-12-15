@@ -305,9 +305,15 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
         "DELETE FROM crm_notes WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM crm_tasks WHERE deleted_at < now() - interval '30 days' RETURNING id",
         "DELETE FROM contracts WHERE deleted_at < now() - interval '30 days' RETURNING id",
-        // Files before their folders (a purged folder takes the trashed files still in it).
-        "DELETE FROM files WHERE deleted_at < now() - interval '30 days' RETURNING id",
-        "DELETE FROM file_folders WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // Files before their folders (a purged folder takes the trashed files still in it). A direct-debit mandate's
+        // signed form is the payer's authorisation: it stays, and so do the folders holding it; a mandate whose form is
+        // not known yet (recorded before migration 0316) keeps the company's whole trash until a visit reads it.
+        "DELETE FROM files f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS (SELECT 1 FROM dd_mandates m \
+         WHERE m.company_id = f.company_id AND (m.form_file_id = f.id OR NOT m.form_indexed)) RETURNING id",
+        "DELETE FROM file_folders f WHERE f.deleted_at < now() - interval '30 days' AND NOT EXISTS ( \
+         WITH RECURSIVE tree(id) AS (SELECT f.id UNION ALL SELECT c.id FROM file_folders c JOIN tree t ON c.parent_id = t.id) \
+         SELECT 1 FROM files x JOIN dd_mandates m ON m.company_id = x.company_id \
+         AND (m.form_file_id = x.id OR NOT m.form_indexed) WHERE x.folder_id IN (SELECT id FROM tree)) RETURNING id",
     ] {
         let ids: Vec<Uuid> = sqlx::query_scalar(table).fetch_all(db).await?;
         total += ids.len() as u64;

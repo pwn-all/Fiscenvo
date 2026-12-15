@@ -122,6 +122,51 @@ impl Group {
         cuts
     }
 }
+/// What a member keeps of one of its VAT group's approved returns (`filings::group_inputs`): what each of its purchases
+/// of the period recovered and its part of the yearly adjustments the return reports. The member's own books, purchase
+/// screens and later returns (after it leaves too) follow the group's figures for that period through it
+/// (`filings::residual_bills`), without the other members' keys.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Share {
+    pub start: Date,
+    pub end: Date,
+    pub recovered: std::collections::BTreeMap<Uuid, (rust_decimal::Decimal, rust_decimal::Decimal)>,
+    pub adjustments: Vec<recovery::GroupAdjustment>,
+}
+
+/// Seals each member's share of the group's return being approved into that member (`companies.vat_group_shares_enc`),
+/// replacing an earlier approval's of the same period.
+pub(crate) async fn keep_shares(st: &AppState, members: &[CompanyCtx], shares: &[(Uuid, Share)]) -> AppResult<()> {
+    for (company, share) in shares {
+        let Some(c) = members.iter().find(|m| m.id == *company) else { continue };
+        let mut tx = c.begin_exclusive(&st.db).await?;
+        let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_group_shares_enc FROM companies WHERE id = $1")
+            .bind(c.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut all: Vec<Share> =
+            enc.map(|b| open_doc(&c.dek, "vat_group_shares", c.id, &b)).transpose()?.unwrap_or_default();
+        all.retain(|x| x.start != share.start);
+        all.push(share.clone());
+        sqlx::query("UPDATE companies SET vat_group_shares_enc = $2 WHERE id = $1")
+            .bind(c.id)
+            .bind(seal_doc(&c.dek, "vat_group_shares", c.id, &all))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The shares of its VAT group's approved returns the company keeps (`keep_shares`).
+pub(crate) async fn shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Share>> {
+    let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_group_shares_enc FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(enc.map(|b| open_doc(&ctx.dek, "vat_group_shares", ctx.id, &b)).transpose()?.unwrap_or_default())
+}
+
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Group>> {
     let enc: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT vat_group_enc FROM companies WHERE id = $1").bind(ctx.id).fetch_one(&st.db).await?;

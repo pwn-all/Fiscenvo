@@ -714,7 +714,8 @@ in by the host, not trusted:
   - **What it cannot:** believe anything in a webhook but which document (the status is the provider's answer to the
     server's own request); reach a document of another company (the document is looked up in the company of the
     address only); act for an admin's or an API token's decision (only the owner, in a session of their own, grants
-    it); survive revoking, another provider or account, a replaced `PLUGIN_KEY` or the owner leaving.
+    it); survive revoking, another provider or account, a replaced `PLUGIN_KEY`, or the granting owner leaving the
+    company or stepping down from owner (the grant is deleted then, with its sealed copy, and the key rotates).
   - **Checks before any work:** the per-company address carries a secret derived from `PLUGIN_KEY` and the grant
     (compared in constant time; unknown, guessed or revoked addresses answer `404`); then Flick's HMAC-SHA256
     signature over the raw body, or A-Cube's shared token (it signs nothing for its UAE service), against the
@@ -732,7 +733,9 @@ in by the host, not trusted:
   - **What it opens:** that member's books, read with the granting owner's access capped at accountant, by the code
     that pools the group's return and audit file (`vat_group::participants`) and by nothing else, and only while the
     member's own sealed registration names the same group, representative and members as the representative's.
-    Filing the group's return then locks the member's period as filing with an owner signed in does.
+    Filing the group's return then locks the member's period as filing with an owner signed in does, and approving it
+    seals into the member its share of the group's figures (`companies.vat_group_shares_enc`, TAX-FILING.md "Each
+    member keeps the group's figures"), as an owner signed in would.
   - **Who uses it:** whoever may prepare VAT returns at the representative, in a browser or with an API token of the
     representative (`read` to see the return and the FAF, `full` to file). That is the consent the owner gives: the
     representative files for the member and is liable with it (Decree-Law Art. 14).

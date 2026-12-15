@@ -184,7 +184,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   single FTA Audit File from the books of all its member companies. Sales between the member companies are outside the
   scope of VAT and stay out of e-invoicing until 2028. Companies can join later, and a member can join or leave on a
   day the FTA sets within a period (its own return takes the rest); the representative's input VAT deferral setting
-  applies to every member. VAT periods assigned by the FTA (first, final and annual) are
+  applies to every member. Input VAT used for both kinds of supply is recovered at the group's percentage, and once a
+  group return is approved each member's own books and bills follow it. VAT periods assigned by the FTA (first, final
+  and annual) are
   supported, and a shorter tax year gets a proportional actual-use threshold. E-commerce supplies above AED 100
   million are reported per emirate of receipt. Members with other owners can grant the representative a revocable
   access for the group return, so it is prepared without every owner signed in
@@ -386,7 +388,7 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   number to customers who agreed; open invoices and bills at a cut-over imported from a spreadsheet
   ([details](docs/STATEMENTS.md)).
 - **Direct debits** through the company's bank connection: customers' mandates registered with their banks, and
-  invoices collected in one payment or in monthly instalments after the approval rule, sent by an owner or admin
+  invoices collected in one payment or in instalments as often as the mandate allows after the approval rule, sent by an owner or admin
   after a confirmation that says sandbox or live, never twice; a paid debit is recorded on the invoice, a debit
   returned unpaid lets the payment reminders go on ([details](docs/DIRECT-DEBITS.md)).
 - **Projects and time tracking**: hourly, per-member or fixed-fee projects, a timer that keeps running

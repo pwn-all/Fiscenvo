@@ -55,6 +55,8 @@ pub fn test_config(url: String) -> Config {
         calls: fiscenvo::calls::CallsConfig { hours: (0, 24), ..Default::default() },
         agent: Default::default(),
         bank_bridge: None,
+        bank_budget: fiscenvo::bankfeeds::SYNC_BUDGET,
+        dd_days_ahead: 0,
         // Webhooks on (a fixed test key); delivering to the local fake needs allow_private.
         webhooks: fiscenvo::webhooks::WebhookConfig {
             key: Some(zeroize::Zeroizing::new([7u8; 32])),

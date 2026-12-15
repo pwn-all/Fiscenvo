@@ -63,7 +63,7 @@ export type DdCollection = {
 export const FREQUENCIES = ['daily', 'weekly', 'monthly', 'quarterly', 'half_yearly', 'yearly'] as const;
 export const ID_TYPES = ['emirates_id', 'passport', 'trade_licence', 'other'] as const;
 
-type Limits = Pick<Mandate, 'amount_type' | 'min_amount' | 'max_amount' | 'start_date' | 'expiry_date'>;
+type Limits = Pick<Mandate, 'amount_type' | 'min_amount' | 'max_amount' | 'start_date' | 'expiry_date' | 'frequency'>;
 
 /** Counts that collect the whole balance within the per-debit limits (direct_debits::check_instalments). */
 export function debitCounts(total: string, m: Limits): number[] {
@@ -74,10 +74,20 @@ export function debitCounts(total: string, m: Limits): number[] {
 	return Array.from({ length: 24 }, (_, i) => i + 1).filter((n) => min * BigInt(n) <= cents && cents <= max * BigInt(n));
 }
 
-/** Monthly debits for the full balance. Keep spare cents on the last debit unless its cap requires sharing them. */
+/** The day of debit `n` (from 0) after `first`, as often as the mandate allows (direct_debits::next_debit). */
+export function debitDate(first: string, n: number, frequency: string): string {
+	if (frequency === 'daily' || frequency === 'weekly') {
+		const [y, m, d] = first.split('-').map(Number) as [number, number, number];
+		return new Date(Date.UTC(y, m - 1, d + (frequency === 'weekly' ? 7 : 1) * n)).toISOString().slice(0, 10);
+	}
+	const months = { quarterly: 3, half_yearly: 6, yearly: 12 }[frequency] ?? 1;
+	return addMonths(first, months * n);
+}
+
+/** Debits for the full balance at the mandate's frequency. Keep spare cents on the last debit unless its cap requires sharing them. */
 export function plan(total: string, count: number, first: string, m: Limits): { date: string; amount: string }[] {
 	if (!debitCounts(total, m).includes(count) || !isDate(first) || first < m.start_date) return [];
-	if (m.expiry_date && addMonths(first, count - 1) > m.expiry_date) return [];
+	if (m.expiry_date && debitDate(first, count - 1, m.frequency) > m.expiry_date) return [];
 	const cents = toCents(total);
 	const part = cents / BigInt(count);
 	const remainder = cents % BigInt(count);
@@ -85,7 +95,7 @@ export function plan(total: string, count: number, first: string, m: Limits): { 
 	return Array.from({ length: count }, (_, i) => {
 		let extra = i === count - 1 ? remainder : 0n;
 		if (spread) extra = BigInt(count - i) <= remainder ? 1n : 0n;
-		return { date: addMonths(first, i), amount: fmtCents(part + extra) };
+		return { date: debitDate(first, i, m.frequency), amount: fmtCents(part + extra) };
 	});
 }
 

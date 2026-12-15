@@ -2716,21 +2716,32 @@ pub(crate) async fn sources_in_group(
 }
 
 /// What each purchase's own VAT period recovered of its residual input tax, as the books use it (`sources`): for the
-/// input VAT changes a purchase shows (`expenses::vat_context`), its deferrals `windows` set.
+/// input VAT changes `listed` purchases show (`expenses::vat_context`), with the deferrals `windows` set. Only the VAT
+/// periods holding them are worked out, from their own purchases; their supplies are read only on the supplies basis
+/// (tax years from October 2027), whose percentage needs them.
 pub(crate) async fn residual(
     st: &AppState,
     ctx: &CompanyCtx,
     windows: &HashMap<Uuid, expenses::Deferral>,
+    listed: &[&StoredExpense],
 ) -> AppResult<crate::recovery::Residual> {
     let Some(cal) = crate::filings::settings(&st.db, ctx.id).await? else { return Ok(Default::default()) };
     let s = crate::recovery::load(st, ctx).await?;
-    let income = crate::bank::income(st, ctx).await?;
-    let invoices: Vec<Stored> = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
-    let mut expenses = expenses::load_range(st, ctx, None, None).await?;
+    let period = |d: Date| crate::filings::vat_period(&cal, d).end;
+    let ends: std::collections::BTreeSet<Date> = listed.iter().filter_map(|e| e.data.tax_point()).map(period).collect();
+    let Some(&last) = ends.last() else { return Ok(Default::default()) };
+    // A tax point is never before the purchase's date: these hold every purchase of those periods.
+    let mut expenses = expenses::load_range(st, ctx, None, Some(last)).await?;
+    expenses.retain(|e| e.data.tax_point().is_some_and(|d| ends.contains(&period(d))));
     for e in &mut expenses {
         e.deferral = windows.get(&e.id).copied();
     }
-    let stored = load_assets(st, ctx).await?;
+    let (mut invoices, mut income, mut stored) = (Vec::new(), Vec::new(), Vec::new());
+    if ends.iter().any(|end| crate::recovery::on_supplies_basis(&s, &cal, *end)) {
+        invoices = invoices::load_all(st, ctx).await?.into_iter().filter(|s| s.issued()).collect();
+        income = crate::bank::income(st, ctx).await?;
+        stored = load_assets(st, ctx).await?;
+    }
     Box::pin(residual_of(st, ctx, (&cal, &s, &income), &invoices, &expenses, &stored)).await
 }
 
@@ -2742,9 +2753,6 @@ async fn residual_of(
     expenses: &[StoredExpense],
     stored: &[StoredAsset],
 ) -> AppResult<crate::recovery::Residual> {
-    if expenses.iter().all(|e| e.data.residual_by_box() == [Decimal::ZERO; 2]) {
-        return Ok(Default::default());
-    }
     let sales = disposals(&assets(stored, expenses));
     let docs = crate::recovery::Docs {
         invoices: invoices.iter().filter(|i| crate::filings::in_returns(i)).collect(),
@@ -2782,7 +2790,12 @@ fn register(src: &Sources) -> Vec<Asset> {
                 .or_insert_with(|| crate::recovery::period(s, cal, &docs, p.start, p.end).percent)
         };
         // In a VAT group's books, what the group's return recovered of it.
-        let pooled = src.residual.recovered.get(&e.id).filter(|_| src.group).map(|(box9, box10)| box9 + box10);
+        let pooled = src
+            .residual
+            .recovered
+            .get(&e.id)
+            .filter(|_| src.group || src.residual.pooled.contains(&e.id))
+            .map(|(box9, box10)| box9 + box10);
         a.capital_vat = src.closed_capital_vat.get(&e.id).copied().unwrap_or_else(|| {
             residual - pooled.unwrap_or_else(|| round2(residual * percent() / Decimal::ONE_HUNDRED))
         });
@@ -2844,14 +2857,14 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
             capital: &capital,
             income,
         };
-        let group = src.group.then_some(&src.residual);
         out.extend(crate::recovery::postings_net_of_assets(
             s,
             cal,
             &docs,
             crate::filings::today(),
             &capitalised,
-            group,
+            &src.residual,
+            src.group,
         ));
     }
     // Unrealised exchange differences are an accrual measure (IAS 21.23): the cash basis books money only.

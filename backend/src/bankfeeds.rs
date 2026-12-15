@@ -59,7 +59,7 @@ const EVENT_CALLS: usize = 10;
 const EVENTS_PER_CALL: usize = 500;
 /// A sync stops starting bridge calls after this long and resumes next time: its 10-minute lease
 /// (`crate::try_lock`) must outlast it, or a second sync could overwrite the sealed row.
-pub(crate) const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
+pub const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
 
 pub const ROTATED: &[Rotated] = &[
     Rotated {
@@ -726,7 +726,7 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             );
             continue;
         }
-        if started.elapsed() > SYNC_BUDGET {
+        if started.elapsed() > st.cfg.bank_budget {
             skipped.get_or_insert_with(|| ext.clone());
             results.push(
                 json!({ "account": ext, "bank_account_id": app, "imported": 0, "duplicates": 0, "incomplete": true }),
@@ -750,7 +750,7 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         };
         let (mut lines, mut bad, mut latest) = (Vec::new(), 0, None::<Date>);
         for _ in 0..MAX_PAGES {
-            if started.elapsed() > SYNC_BUDGET {
+            if started.elapsed() > st.cfg.bank_budget {
                 break; // the cursor is kept below, so the next sync resumes here
             }
             let mut body = json!({ "provider": f.provider, "connection": f.data.connection, "account": ext,
@@ -796,8 +796,11 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
                 }
             }
         }
-        let balance =
-            if started.elapsed() > SYNC_BUDGET { Value::Null } else { balance_check(st, ctx, &mut f, &ext, app).await };
+        let balance = if started.elapsed() > st.cfg.bank_budget {
+            Value::Null
+        } else {
+            balance_check(st, ctx, &mut f, &ext, app).await
+        };
         if incomplete {
             unfinished.get_or_insert_with(|| ext.clone());
         }
@@ -887,7 +890,7 @@ async fn events_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, started: Insta
     let (mut received, mut imported, mut error) = (0, 0, None);
     let mut ack: Vec<String> = Vec::new();
     for call_no in 0..=EVENT_CALLS {
-        if started.elapsed() > SYNC_BUDGET {
+        if started.elapsed() > st.cfg.bank_budget {
             break; // the lease must outlast the run: the rest (acknowledgement included) waits for the next one
         }
         let v = match feed_call(st, ctx, &mut f, EVENTS, EVENTS, json!({ "ack": ack })).await {

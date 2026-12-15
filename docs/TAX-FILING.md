@@ -488,7 +488,7 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 
 | Column | What it holds |
 | ------ | ------------- |
-| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group the difference between its yearly partial exemption adjustments and those each member's books post at its own figures (the members' books hold the group's share of each period's residual input tax) |
+| Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group a member's own wash-up the group's return does not report (the tax year that ended the day before it joined; the members' books hold the group's share of each period's residual input tax and of its yearly adjustments) |
 | Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
 
@@ -940,8 +940,23 @@ order, as a registration change locks them. The return file carries the group TR
 return deferred until its supplier is verified ([below](#deferring-unverified-input-vat)) is released by the group's
 next return, as the representative's filed return records it. Read as the group (the reconciliation and the group's
 audit file), each member's books hold the share the group recovered of its own purchases (the rest moves to 7260 at
-the period's end), not its own percentage's; the yearly wash-up, actual-use and capital assets scheme entries stay at
-each member's own figures, and the reconciliation shows the group's difference from them as entered in the return.
+the period's end), not its own percentage's, and post their share of the group's yearly adjustments instead of their
+own: the wash-up and actual-use adjustment by purchase (each purchase's share of what the year's final percentage
+recovers, less its share of what each period recovered, both on running totals so the members' entries add up to the
+return's to the fils) and the capital assets scheme years of their own assets at the group's percentage. Only a
+member's own wash-up of the tax year that ended the day before it joined, which the group's return does not report,
+stays at its own figures (shown as entered in the reconciliation).
+
+**Each member keeps the group's figures.** Approving a group return (only then are its figures final) seals into
+every member, with that member's key, what its purchases of the period recovered and its part of the yearly
+adjustments the return reports (`companies.vat_group_shares_enc`; a new approval of the same period replaces it). The
+member's own books, its bills' input VAT changes (an unpaid bill taken back after six months, a credit note) and its
+own later returns then use the group's percentage for those purchases, without the other members' keys; before the
+group's return is approved they show the member's own. After a member leaves, its tax year ends that day (Executive
+Regulation Art. 55(4)(c)) and its input tax is no longer the representative's (Art. 12(1)(g) holds only while it is
+registered in the group), so its new purchases are apportioned at its own percentage; a purchase from its time in the group keeps what
+the group recovered, which is what Art. 54(2) and 55(7) take back or recover again. Group periods approved before
+this was kept show each member's own figures until the group's return is approved again (a filed one stays as filed).
 
 **FTA Audit File.** Exported from the representative for dates within one membership (otherwise
 `409 vat_group_membership_changed`: split them on the day a member joined or left), as [FAF.md](FAF.md#vat-group-export)

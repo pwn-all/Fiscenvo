@@ -62,6 +62,11 @@ pub struct Config {
     pub agent: crate::outreach::AgentConfig,
     /// `BANK_BRIDGE_URL` and `BANK_BRIDGE_TOKEN`: the bank feed bridge (docs/BANK-CONNECTORS.md).
     pub bank_bridge: Option<crate::bankfeeds::Bridge>,
+    /// How long one run under a bank connection's lease starts bridge calls (`bankfeeds::SYNC_BUDGET`; tests shorten it,
+    /// never longer than the lease).
+    pub bank_budget: std::time::Duration,
+    /// Direct-debit instalments fall due as on this many days after today: 0, except in tests of what falls due later.
+    pub dd_days_ahead: i64,
     /// Outbound webhooks: `WEBHOOK_KEY` and `ALLOW_PRIVATE_WEBHOOKS` (docs/WEBHOOKS.md).
     pub webhooks: crate::webhooks::WebhookConfig,
     /// OAuth apps for moving from Zoho Books, QuickBooks Online and Xero (docs/MIGRATION.md).
@@ -158,6 +163,8 @@ impl Config {
             calls: crate::calls::CallsConfig::from_env(),
             agent: crate::outreach::AgentConfig::from_env(),
             bank_bridge: crate::bankfeeds::Bridge::from_env(),
+            bank_budget: crate::bankfeeds::SYNC_BUDGET,
+            dd_days_ahead: 0,
             webhooks: crate::webhooks::WebhookConfig::from_env(),
             migrate: crate::migrate::MigrateConfig::from_env(),
             plugins: crate::plugins::PluginConfig::from_env(),
@@ -327,6 +334,8 @@ pub(crate) mod tests {
             calls: Default::default(),
             agent: Default::default(),
             bank_bridge: None,
+            bank_budget: crate::bankfeeds::SYNC_BUDGET,
+            dd_days_ahead: 0,
             webhooks: Default::default(),
             migrate: Default::default(),
             plugins: Default::default(),

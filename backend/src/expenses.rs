@@ -1920,10 +1920,9 @@ pub async fn to_json_for(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> 
 }
 
 /// Sets each purchase's deferral until verified (`filings::deferrals`) and returns the residual input tax each one's
-/// own VAT period recovered, so its later input VAT changes are the ones the return and the books work out.
-// shortcut: a member of a VAT group sees its own percentage's residual changes here (the group's return uses the
-// group's), and the residual map is worked out from all purchases on each read; show the group's and keep the map with
-// the books once members are read together outside the return or purchase lists get slow.
+/// own VAT period recovered, so its later input VAT changes are the ones the return and the books work out: worked out
+/// once per request, for the VAT periods of the purchases listed only. A VAT group member's purchases of the group's
+/// approved returns show what the group recovered (`filings::residual_bills`).
 async fn vat_context(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1933,11 +1932,13 @@ async fn vat_context(
     for e in list.iter_mut() {
         e.deferral = windows.get(&e.id).copied();
     }
-    let changes = |e: &StoredExpense| e.is_bill() || e.deferral.is_some();
-    if !list.iter().any(|e| changes(e) && e.data.residual_by_box() != [Decimal::ZERO; 2]) {
+    let changes = |e: &&StoredExpense| e.is_bill() || e.deferral.is_some();
+    let listed: Vec<&StoredExpense> =
+        list.iter().filter(changes).filter(|e| e.data.residual_by_box() != [Decimal::ZERO; 2]).collect();
+    if listed.is_empty() {
         return Ok(Default::default());
     }
-    Box::pin(crate::ledger::residual(st, ctx, &windows)).await
+    Box::pin(crate::ledger::residual(st, ctx, &windows, &listed)).await
 }
 
 /// `out` with the input VAT changes the return and the books work out (`vat_context`).

@@ -656,8 +656,10 @@ needs the server's background key (otherwise the switch says it is not available
 2. Paste Flick's signing secret (shown once when you create the subscription), or the same A-Cube token, and
    save. Requests without it are refused.
 
-Turning it off, choosing another provider or account, or the owner leaving the company ends it; turning it off
-also replaces the company key. Admins see the setting and the address but cannot turn it on.
+Invoices sent to the provider before you turned it on are covered at once. Turning it off, choosing another
+provider or account, or the owner who turned it on leaving the company or no longer being an owner ends it (the
+switch then shows it off, for another owner to turn on again); turning it off also replaces the company key. Admins
+see the setting and the address but cannot turn it on.
 
 **Registration at A-Cube.** With A-Cube, **Settings → E-invoicing → Check registration** shows how A-Cube has your
 company registered: its onboarding status, the legal name and TRN it took from EmaraTax, and the document types it
@@ -1108,7 +1110,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
   steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
-  offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
+  offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
+  balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid, or a send the bank refused before
@@ -2041,6 +2044,11 @@ When the members have different owners, an owner of each other member can open *
 in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
 its API tokens) can then prepare and file the group return and FAF without that owner signed in. Untick it to end it
 at any time.
+
+Input VAT used for both taxable and exempt supplies is recovered at the group's percentage. Once the representative
+approves a group return, each member's own books and bills show what the group recovered of its purchases, and its
+share of the group's yearly adjustments; a member that leaves keeps that for its purchases from its time in the group
+and uses its own percentage after.
 
 On the same page, **Intercompany reconciliation** compares what each company owes the other on the report date and
 lists documents that only one side recorded; **Create purchase draft** puts a sale into the buyer's purchases inbox

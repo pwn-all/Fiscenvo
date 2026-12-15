@@ -533,8 +533,11 @@ struct Inputs {
     bad_debt_candidates: Vec<Uuid>,
     rc_unmet: Vec<String>,
     /// A VAT group's return: the partial exemption adjustments (wash-up, actual use, capital assets scheme) its
-    /// members' books post, each at its own figures (`group_inputs`; `entered`).
+    /// members' books post: the group's, shared over them, and a member's own wash-up the group does not report (the
+    /// tax year that ended the day before it joined) (`group_inputs`; `entered`).
     members_adjustment: Option<Decimal>,
+    /// A VAT group's return: what each member keeps of it once approved (`vat_group::keep_shares`).
+    shares: Vec<(Uuid, crate::vat_group::Share)>,
 }
 
 /// What the check `expense_without_einvoice` reads (Decree-Law Art. 55(1)(c), 65(5)).
@@ -621,6 +624,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Inputs
         bad_debt_candidates,
         rc_unmet: Vec::new(),
         members_adjustment: None,
+        shares: Vec::new(),
     })
 }
 
@@ -1130,11 +1134,25 @@ pub(crate) async fn residual_bills(
     cal: &Settings,
     docs: &recovery::Docs<'_>,
 ) -> AppResult<recovery::Residual> {
-    let Some((frozen, filed)) = Box::pin(returned(st, ctx, cal, docs.expenses)).await? else {
-        return Ok(Default::default());
-    };
-    let mut r = recovery::residual_bills(s, cal, docs, &frozen);
-    flag_legacy(cal, docs.expenses, &filed, &mut r, |_, _| true);
+    let returned = Box::pin(returned(st, ctx, cal, docs.expenses)).await?;
+    let mut r = returned.as_ref().map(|(frozen, _)| recovery::residual_bills(s, cal, docs, frozen)).unwrap_or_default();
+    // A VAT group member's purchases of the group's approved returns recovered what the group allocated them, and its
+    // books post the group's yearly adjustments of those periods (Executive Regulation Art. 12(1)(g)); after it leaves,
+    // its own returns take back or recover again from what the group recovered (Art. 54(2), 55(7)).
+    for share in crate::vat_group::shares(st, ctx).await? {
+        for e in docs.expenses {
+            if let Some(amounts) = share.recovered.get(&e.id) {
+                r.recovered.insert(e.id, *amounts);
+                r.legacy.remove(&e.id);
+                r.pooled.insert(e.id);
+            }
+        }
+        r.adjustments.extend(share.adjustments);
+        r.windows.push((share.start, share.end));
+    }
+    if let Some((_, filed)) = &returned {
+        flag_legacy(cal, docs.expenses, filed, &mut r, |_, _| true);
+    }
     Ok(r)
 }
 
@@ -3010,9 +3028,13 @@ async fn group_inputs(
     members: &[CompanyCtx],
 ) -> AppResult<Inputs> {
     let mut all = vat_inputs(st, ctx, p, None).await?;
-    // The partial exemption adjustments each member's books post at its own figures.
-    let own = |r: &Option<Box<recovery::Figures>>| r.as_ref().map_or(Decimal::ZERO, |r| r.adjustment);
+    // The wash-up each member's books post at its own figures where the group reports none (`members_adjustment`).
+    let own = |r: &Option<Box<recovery::Figures>>| {
+        r.as_ref().and_then(|r| r.annual.as_ref()).map_or(Decimal::ZERO, recovery::Annual::total)
+    };
     let mut members_adjustment = own(&all.recovery);
+    // Whose each pooled purchase and asset is: what a member keeps of the return (`Share`).
+    let mut whose: std::collections::HashMap<Uuid, Uuid> = Default::default();
     let cal = require_settings(st, ctx).await?;
     let s = recovery::load(st, ctx).await?;
     // Whose each purchase is: the group's return reports a member's changes only while it is one.
@@ -3034,13 +3056,15 @@ async fn group_inputs(
             None => crate::vat_group::member_ctx(st, ctx, g, m.company).await?,
         };
         let (bills, sales, assets) = ledger::recovery_sources(st, &c, from.max(joined), p.end.min(left)).await?;
-        expenses.extend(
-            bills
-                .into_iter()
-                .filter(|e| e.data.tax_point().is_some_and(|d| m.covers(d) && !g.internal_purchase(c.id, &e.data))),
-        );
+        let bills: Vec<StoredExpense> = bills
+            .into_iter()
+            .filter(|e| e.data.tax_point().is_some_and(|d| m.covers(d) && !g.internal_purchase(c.id, &e.data)))
+            .collect();
+        let assets: Vec<recovery::CapitalAsset> = assets.into_iter().filter(|_| m.covers(p.end)).collect();
+        whose.extend(bills.iter().map(|e| (e.id, c.id)).chain(assets.iter().map(|a| (a.id, c.id))));
+        expenses.extend(bills);
         disposals.extend(sales.into_iter().filter(|(d, _)| m.covers(*d)));
-        capital.extend(assets.into_iter().filter(|_| m.covers(p.end)));
+        capital.extend(assets);
         income.extend(crate::bank::income(st, &c).await?.into_iter().filter(|i| m.covers(i.date)));
         let valid = |i: &Stored| tax_date(i).is_some_and(|d| m.covers(d));
         let emirate = c.profile(&st.db).await?.address.emirate;
@@ -3124,6 +3148,37 @@ async fn group_inputs(
         let reports = |e: &StoredExpense, d: Date| owner.get(&e.id).is_some_and(|m| m.covers(d));
         flag_legacy(&cal, &all.history, &filed, &mut all.residual, reports);
     }
+    // The yearly adjustments the return reports, shared over the members' purchases and assets: their books post the
+    // group's figures (`recovery::postings_net_of_assets`), so the reconciliation finds nothing left to explain.
+    let adjustments = recovery::group_adjustments(&s, &cal, &docs, p.start, p.end);
+    if adjustments.iter().any(|a| !a.capital) {
+        members_adjustment = Decimal::ZERO; // each member's own wash-up of that day gives way to the group's
+    }
+    members_adjustment += adjustments.iter().map(|a| a.amount).sum::<Decimal>();
+    // What each member keeps once the return is approved: what its purchases of the period recovered, and its part of
+    // the adjustments.
+    let in_period = |e: &&StoredExpense| e.data.tax_point().is_some_and(|d| p.start <= d && d <= p.end);
+    // A member in the group for part of the period (a day the FTA set) keeps the group's figures for its days only.
+    let new = |id: Uuid| {
+        let days = g.member(id).and_then(|m| m.part(p)).unwrap_or(*p);
+        crate::vat_group::Share { start: days.start, end: days.end, recovered: BTreeMap::new(), adjustments: vec![] }
+    };
+    let mut shares: BTreeMap<Uuid, crate::vat_group::Share> = members.iter().map(|m| (m.id, new(m.id))).collect();
+    for e in expenses.iter().filter(in_period) {
+        if let (Some(c), Some(amounts)) = (whose.get(&e.id), all.residual.recovered.get(&e.id))
+            && let Some(x) = shares.get_mut(c)
+        {
+            x.recovered.insert(e.id, *amounts);
+        }
+    }
+    for a in &adjustments {
+        if let Some(x) = whose.get(&a.id).and_then(|c| shares.get_mut(c)) {
+            x.adjustments.push(a.clone());
+        }
+    }
+    all.shares = shares.into_iter().collect();
+    all.residual.adjustments = adjustments;
+    all.residual.windows = vec![(p.start, p.end)];
     all.members_adjustment = Some(members_adjustment);
     Ok(all)
 }
@@ -4774,7 +4829,7 @@ pub async fn approve(
     if !missing.is_empty() {
         return Err(AppError::conflict("checklist_incomplete", format!("Not confirmed yet: {missing:?}")));
     }
-    let (live, checks, _) = figures(&st, &ctx, &f).await?;
+    let (live, checks, inp) = figures(&st, &ctx, &f).await?;
     let unreviewed: Vec<&str> =
         review_items(&kind, &checks).into_iter().filter(|i| !f.data.checklist.iter().any(|c| c.item == *i)).collect();
     if !unreviewed.is_empty() {
@@ -4794,6 +4849,12 @@ pub async fn approve(
             "deductible_negative",
             "Box 7 (deductible tax) is below zero: reduce the negative correction before approving",
         ));
+    }
+    // Each VAT group member keeps its part of the figures approved (`vat_group::Share`).
+    if !inp.shares.is_empty()
+        && let Some((_, members)) = crate::vat_group::participants(&st, &ctx, p.start, p.end).await?
+    {
+        crate::vat_group::keep_shares(&st, &members, &inp.shares).await?;
     }
     f.data.approved = Some(Approved {
         by: ctx.auth.name.clone(),

@@ -1017,6 +1017,83 @@ async fn group_apportions_residual_input_tax_over_all_members() {
     assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
 }
 
+/// The group's percentage reaches each member's own records (Executive Regulation Art. 12(1)(g): one taxable person):
+/// its books post their share of the group's yearly wash-up, so the reconciliation has nothing to explain; once the
+/// group's return is approved the member's bill shows what the group recovered; and after it leaves its own return
+/// takes back what the group recovered of an unpaid bill (Art. 54(2)), not its own percentage's nothing.
+#[tokio::test]
+async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vgw-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon Homes LLC", "100765432100003").await;
+    let group = vat_group(&mut b, &a, &c, "2025-04-01").await;
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings/recovery"), Some(json!({ "exempt_supplies": true }))).await;
+    let buy = |date: &str, net: &str, vat: &str, attribution: &str| {
+        json!({ "date": date, "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100999888700003",
+            "supplier_country": "AE", "description": "Purchase", "category": "office", "currency": "AED",
+            "net_amount": net, "vat_amount": vat, "treatment": "standard", "recoverable_percent": "100",
+            "attribution": attribution })
+    };
+    // Q2 2025: 100 taxable, 100 exempt: 50% of the member's 200. Q3: 300 taxable only: 100% of its 100. The tax year
+    // (April to March): 400 / 500 = 80% of 300 = 240 against 200 recovered: 40 more, in the return holding 1 April.
+    b.ok("POST", &format!("/api/companies/{a}/expenses"), Some(buy("2025-04-10", "2000", "100", "taxable"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2025-04-11", "2000", "100", "exempt"))).await;
+    let mut bill = buy("2025-05-02", "4000", "200", "residual");
+    bill["due_date"] = json!("2025-06-30");
+    let bill =
+        b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("/api/companies/{a}/expenses"), Some(buy("2025-07-10", "6000", "300", "taxable"))).await;
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(buy("2025-07-11", "2000", "100", "residual"))).await;
+    let d = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap().normalize().to_string();
+    let washup = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(d(&washup["vat"]["recovery"]["annual"]["adjustment"]), "40", "{}", washup["vat"]["recovery"]);
+    // The member's books, read as the group, post its share of it: nothing is left as entered.
+    let accounts = &washup["vat_accounts"];
+    assert_eq!(
+        (accounts["input"]["entered"].as_str(), accounts["ok"].as_bool()),
+        (Some("0.00"), Some(true)),
+        "{accounts}"
+    );
+    let faf = b.ok("GET", &format!("/api/companies/{a}/faf/check?from=2026-04-01&to=2026-06-30"), None).await;
+    assert_eq!(faf["vat_accounts"]["ok"], true, "{}", faf["vat_accounts"]);
+
+    // Approved, the group's Q2 return is kept by each member: the bill's own screen shows the group's 50% of it taken
+    // back once unpaid six months after it was due (its own 0% would show nothing).
+    let changes = |e: &Value| -> String {
+        let total: rust_decimal::Decimal = e["input_vat_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["box9"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
+            .sum();
+        total.normalize().to_string()
+    };
+    let q2 = format!("/api/companies/{a}/filings/vat/2025-04-01");
+    let r = b.ok("GET", &q2, None).await;
+    assert_eq!(d(&r["vat"]["recovery"]["percent"]), "50");
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{q2}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{q2}/approve"), None).await;
+    let own = b.ok("GET", &format!("/api/companies/{c}/expenses/{bill}"), None).await;
+    assert_eq!(changes(&own), "-100", "{}", own["input_vat_changes"]);
+    let listed = b.ok("GET", &format!("/api/companies/{c}/expenses?from=2025-05-01&to=2025-05-31"), None).await;
+    assert_eq!(changes(&listed[0]), "-100", "the list, worked out for its period only");
+
+    // It leaves the group after Q3; its own Q4 return takes back what the group recovered.
+    let registration = json!({"trn":"100444444400003","representative":a,"members":[
+        {"company":a,"joined":"2025-04-01"},{"company":c,"joined":"2025-04-01","left":"2025-09-30"}]});
+    b.ok("PUT", &format!("{group}/vat-group"), Some(registration)).await;
+    let q4 = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2025-10-01"), None).await;
+    assert_eq!(d(&q4["vat"]["input_vat"]["box9"]), "-100", "{}", q4["vat"]["input_vat"]);
+}
+
 /// A bill from before the company joined: its own Q1 return recovered 25 of its 50 residual VAT at 50%; unpaid when its
 /// six months end on 30 September, the group's Q4 return takes back those 25 (Executive Regulation Art. 54(2)).
 #[tokio::test]

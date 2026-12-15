@@ -313,6 +313,12 @@ pub const ROTATED: &[Rotated] = &[
         update: "UPDATE companies SET vat_group_enc = $2 WHERE id = $1",
     },
     Rotated {
+        column: "companies.vat_group_shares_enc",
+        aad: "vat_group_shares",
+        select: "SELECT id, vat_group_shares_enc AS data FROM companies WHERE id = $1 AND vat_group_shares_enc IS NOT NULL",
+        update: "UPDATE companies SET vat_group_shares_enc = $2 WHERE id = $1",
+    },
+    Rotated {
         column: "companies.vat_recovery_enc",
         aad: "vat_recovery",
         select: "SELECT id, vat_recovery_enc AS data FROM companies WHERE id = $1 AND vat_recovery_enc IS NOT NULL",
@@ -383,6 +389,11 @@ pub fn whole_percent(part: Decimal, whole: Decimal) -> Option<Decimal> {
     }
     let p = (part * Decimal::ONE_HUNDRED / whole).round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
     Some(p.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED))
+}
+
+/// The percentage of the tax year holding `d` divides supplies, not input tax (`period`).
+pub(crate) fn on_supplies_basis(s: &Settings, cal: &Calendar, d: Date) -> bool {
+    tax_year(s, cal, d).0 > supplies_basis_after()
 }
 
 /// The VAT tax year holding `d` (Art. 55(1)-(3)): the calendar year for monthly periods; for quarterly ones the year
@@ -757,7 +768,7 @@ impl Apportionment {
 
 /// The apportionment of the VAT period `[start, end]` (Art. 55(6)-(8)).
 pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Apportionment {
-    let supplies_basis = tax_year(s, cal, start).0 > supplies_basis_after();
+    let supplies_basis = on_supplies_basis(s, cal, start);
     let it = docs.input_tax(start, end);
     let sup = supplies_basis.then(|| docs.supplies(start, end));
     let (method, reference, percent) = match s.special_for(start) {
@@ -787,6 +798,25 @@ pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date)
 pub(crate) struct Residual {
     pub recovered: BTreeMap<Uuid, (Decimal, Decimal)>,
     pub legacy: BTreeSet<Uuid>,
+    /// Purchases whose `recovered` is a VAT group's return's (`filings::group_inputs`, kept with each member by
+    /// `vat_group::keep_shares`): the books move the rest of their period's residual input tax to 7260 at it.
+    pub pooled: BTreeSet<Uuid>,
+    /// A VAT group's yearly adjustments by the purchase or asset each is for (`group_adjustments`): a member's books
+    /// post those of its own purchases and assets instead of its own wash-up reported on the same day and its own
+    /// capital assets scheme entries reported in the group's periods `windows`.
+    pub adjustments: Vec<GroupAdjustment>,
+    pub windows: Vec<(Date, Date)>,
+}
+
+/// One purchase's share of a VAT group's wash-up and actual-use adjustments of a tax year, or one capital asset's
+/// scheme adjustment by the group (`capital`), reported `on`: positive is more input tax.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct GroupAdjustment {
+    pub id: Uuid,
+    pub on: Date,
+    pub capital: bool,
+    pub memo: String,
+    pub amount: Decimal,
 }
 
 impl Residual {
@@ -976,6 +1006,73 @@ fn year_reported_in(s: &Settings, cal: &Calendar, start: Date, end: Date) -> Opt
         .find(|y| (start..=end).contains(&reported_on(s, cal, y.1)))
 }
 
+/// The yearly adjustments a VAT group's return for `[start, end]` reports (Executive Regulation Art. 12(1)(g): one
+/// taxable person), split so each member's books can post its own part (`postings_net_of_assets`): the wash-up and
+/// actual-use adjustment of the tax year by purchase (its share of what the final percentage recovers less its share
+/// of what each period recovered, both on running totals, so they add up to the return's figures to the fils), and the
+/// capital assets scheme adjustments by asset.
+pub(crate) fn group_adjustments(
+    s: &Settings,
+    cal: &Calendar,
+    docs: &Docs,
+    start: Date,
+    end: Date,
+) -> Vec<GroupAdjustment> {
+    let mut out = Vec::new();
+    if let Some(y) = year_reported_in(s, cal, start, end)
+        && let Some(w) = annual(s, cal, docs, y)
+    {
+        let allocate =
+            |list: &[(Uuid, Decimal)], percent: Decimal, sign: Decimal, into: &mut BTreeMap<Uuid, Decimal>| {
+                let share = |x: Decimal| round2(x * percent / Decimal::ONE_HUNDRED);
+                let mut total = Decimal::ZERO;
+                for (id, x) in list {
+                    let before = share(total);
+                    total += x;
+                    *into.entry(*id).or_default() += sign * (share(total) - before);
+                }
+            };
+        let (mut shares, mut year) = (BTreeMap::new(), Vec::new());
+        for p in periods(cal, y.0, y.1) {
+            let (from, to) = (p.start.max(y.0), p.end.min(y.1));
+            let a = period(s, cal, docs, from, to);
+            if a.method == "alternative" {
+                continue;
+            }
+            let mut list: Vec<(Uuid, Decimal)> = docs.expenses(from, to).map(|e| (e.id, residual_of(e))).collect();
+            list.retain(|x| !x.1.is_zero());
+            list.sort();
+            allocate(&list, a.percent, Decimal::NEGATIVE_ONE, &mut shares);
+            year.extend(list);
+        }
+        year.sort();
+        let percent = match &w.actual_use {
+            Some(a) if !a.adjustment.is_zero() => a.percent.unwrap_or_default(),
+            _ => w.percent,
+        };
+        allocate(&year, percent, Decimal::ONE, &mut shares);
+        let (on, memo) =
+            (reported_on(s, cal, y.1), format!("Input VAT annual adjustment (VAT group), tax year to {}", y.1));
+        out.extend(shares.into_iter().map(|(id, amount)| GroupAdjustment {
+            id,
+            on,
+            capital: false,
+            memo: memo.clone(),
+            amount,
+        }));
+    }
+    for (on, c) in capital_adjustments(s, cal, docs, |on| start <= on && on <= end) {
+        let memo = format!("Capital assets scheme (VAT group), {}: year {} of {}", c.name, c.year, c.intervals);
+        out.push(GroupAdjustment { id: c.asset_id, on, capital: true, memo, amount: c.adjustment });
+    }
+    out
+}
+
+/// A purchase's residual input tax as the apportionment counts it (`Docs::input_tax`): its lines used for both.
+fn residual_of(e: &StoredExpense) -> Decimal {
+    e.data.parts().iter().filter(|d| d.attribution == "residual").map(|d| d.totals().residual_vat_aed).sum()
+}
+
 /// The percentage residual input tax is finally recovered at for the tax year `y`: an approved alternative method's,
 /// the actual use when its adjustment applies, else the year's wash-up percentage.
 fn year_percent(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Decimal {
@@ -1163,22 +1260,22 @@ pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: D
 /// to 7260 (a cost); once a tax year has ended, its wash-up and actual-use adjustments, and the capital assets scheme
 /// adjustments, on the day they are reported on (`reported_on`).
 pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<Posting> {
-    postings_net_of_assets(s, cal, docs, today, &Default::default(), None)
+    postings_net_of_assets(s, cal, docs, today, &Default::default(), &Default::default(), false)
 }
 
-/// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `group`: the
-/// allocation of a VAT group's return (`Books::load_in_group`), which recovers the pooled percentage: a member's
-/// periods it covers keep what their purchases were allocated, not the member's own percentage.
-// shortcut: in a VAT group the yearly wash-up and capital assets scheme entries stay at each member's own figures (the
-// reconciliation counts the group's difference as entered, `filings::entered`); post the group's share once groups
-// whose percentage moves within a tax year need it.
+/// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `residual`
+/// with `group`: the allocation of a VAT group's return (`Books::load_in_group`), which recovers the pooled percentage:
+/// a member's periods it covers keep what their purchases were allocated, not the member's own percentage; without
+/// `group`, the periods of purchases the group's approved returns allocated (`Residual::pooled`). The group's yearly
+/// adjustments of the member's purchases and assets (`Residual::adjustments`) replace its own.
 pub(crate) fn postings_net_of_assets(
     s: &Settings,
     cal: &Calendar,
     docs: &Docs,
     today: Date,
     capitalised: &std::collections::BTreeMap<Date, Decimal>,
-    group: Option<&Residual>,
+    residual: &Residual,
+    group: bool,
 ) -> Vec<Posting> {
     let entry = |date: Date, memo: String, amount: Decimal| {
         let (debit, credit) = if amount > Decimal::ZERO {
@@ -1207,7 +1304,8 @@ pub(crate) fn postings_net_of_assets(
     for start in starts {
         let p = filings::vat_period(cal, start);
         let a = period(s, cal, docs, p.start, p.end);
-        let pooled = group.and_then(|r| r.not_recovered(docs.expenses(p.start, p.end)));
+        let ours = group || docs.expenses(p.start, p.end).any(|e| residual.pooled.contains(&e.id));
+        let pooled = ours.then(|| residual.not_recovered(docs.expenses(p.start, p.end))).flatten();
         let lost = pooled.unwrap_or_else(|| a.not_recoverable()) - capitalised.get(&p.end).copied().unwrap_or_default();
         if !lost.is_zero() {
             let memo = match pooled {
@@ -1218,9 +1316,13 @@ pub(crate) fn postings_net_of_assets(
         }
         years.insert(tax_year(s, cal, start));
     }
+    let group_days: BTreeSet<Date> = residual.adjustments.iter().filter(|a| !a.capital).map(|a| a.on).collect();
     for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today) {
-        let Some(w) = annual(s, cal, docs, y) else { continue };
         let on = reported_on(s, cal, y.1);
+        if group_days.contains(&on) {
+            continue;
+        }
+        let Some(w) = annual(s, cal, docs, y) else { continue };
         if !w.adjustment.is_zero() {
             out.push(entry(on, format!("Input VAT annual adjustment, tax year to {}", y.1), -w.adjustment));
         }
@@ -1228,11 +1330,20 @@ pub(crate) fn postings_net_of_assets(
             out.push(entry(on, format!("Input VAT actual-use adjustment, tax year to {}", y.1), -a.adjustment));
         }
     }
-    for (on, c) in capital_adjustments(s, cal, docs, |on| on <= today) {
+    let pooled = |d: Date| residual.windows.iter().any(|(a, b)| *a <= d && d <= *b);
+    for (on, c) in capital_adjustments(s, cal, docs, |on| on <= today && !pooled(on)) {
         if !c.adjustment.is_zero() {
             let memo = format!("Capital assets scheme, {}: year {} of {}", c.name, c.year, c.intervals);
             out.push(entry(on, memo, -c.adjustment));
         }
+    }
+    let mine: BTreeSet<Uuid> = docs.expenses.iter().map(|e| e.id).chain(docs.capital.iter().map(|c| c.id)).collect();
+    let mut shares: BTreeMap<(Date, &str), Decimal> = BTreeMap::new();
+    for a in residual.adjustments.iter().filter(|a| a.on <= today && mine.contains(&a.id)) {
+        *shares.entry((a.on, a.memo.as_str())).or_default() += a.amount;
+    }
+    for ((on, memo), amount) in shares.into_iter().filter(|x| !x.1.is_zero()) {
+        out.push(entry(on, memo.to_string(), -amount));
     }
     out
 }
@@ -2179,5 +2290,63 @@ mod tests {
             (p[0].date, p[0].lines[0].account.as_str(), p[0].lines[0].debit),
             (day("2029-04-01"), acct::VAT_NOT_RECOVERED, d("100000.00"))
         );
+    }
+
+    /// A VAT group's wash-up shared over its members' purchases adds up to the return's to the fils (running totals of
+    /// each period's recovery and of the year's), and a member's books post its own purchases' part on the reporting
+    /// day instead of its own wash-up; the group's capital assets scheme years go by asset.
+    #[test]
+    fn a_groups_yearly_adjustments_reach_each_members_books() {
+        let q = cal(3, "2026-01-01"); // tax years April to March
+        let mine = [expense("2026-04-20", "33.33", "residual"), expense("2026-07-20", "100.01", "residual")];
+        let theirs = [
+            expense("2026-04-10", "100", "taxable"),
+            expense("2026-04-11", "100", "exempt"),
+            expense("2026-04-21", "66.67", "residual"),
+            expense("2026-07-10", "300", "taxable"),
+        ];
+        let all: Vec<StoredExpense> = mine.iter().chain(&theirs).cloned().collect();
+        let id = uuid::Uuid::now_v7();
+        let tower = asset(id, CapitalScheme { building: true, ..Default::default() }, "2025-05-10", "100000", None);
+        let tower =
+            CapitalAsset { scheme: CapitalScheme { initial_percent: Some(d("50")), ..tower.scheme.clone() }, ..tower };
+        let s = Settings { exempt_supplies: true, ..Default::default() };
+        let group = docs_of(&[], &all, std::slice::from_ref(&tower));
+        // 50% of 100.00 in Q2, 100% of 100.01 in Q3; the year: 400 / 500 = 80% of 200.01 = 160.01, so 10.00 more.
+        let (start, end) = (day("2027-04-01"), day("2027-06-30"));
+        let w = for_return(&s, &q, &group, start, end).unwrap();
+        assert_eq!(w.annual.as_ref().map(Annual::total), Some(d("10.00")));
+        let shared = group_adjustments(&s, &q, &group, start, end);
+        let washup: Vec<&GroupAdjustment> = shared.iter().filter(|a| !a.capital).collect();
+        assert_eq!(washup.iter().map(|a| a.amount).sum::<Decimal>(), d("10.00"), "{shared:?}");
+        assert!(washup.iter().all(|a| a.on == start));
+        // The tower's year 2 at the year's 80% against its 50%: what the return reports, by asset.
+        let capital: Vec<(Uuid, Decimal)> = shared.iter().filter(|a| a.capital).map(|a| (a.id, a.amount)).collect();
+        assert_eq!(capital, w.capital_assets.iter().map(|c| (c.asset_id, c.adjustment)).collect::<Vec<_>>());
+        assert_eq!(capital, [(id, d("3000.00"))]);
+        // The member holding `mine` and the tower: 26.66 + 80.01 = 106.67 of 160.01, less 16.67 + 100.01 recovered.
+        let share: Decimal = washup.iter().filter(|a| mine.iter().any(|e| e.id == a.id)).map(|a| a.amount).sum();
+        assert_eq!(share, d("-10.01"));
+        let r = Residual { adjustments: shared.clone(), windows: vec![(start, end)], ..Default::default() };
+        let books = postings_net_of_assets(
+            &s,
+            &q,
+            &docs_of(&[], &mine, std::slice::from_ref(&tower)),
+            day("2027-12-31"),
+            &Default::default(),
+            &r,
+            false,
+        );
+        let on = |memo: &str| -> Vec<Decimal> {
+            books
+                .iter()
+                .filter(|p| p.date == start && p.memo.starts_with(memo))
+                .map(|p| p.lines.iter().filter(|l| l.account == acct::VAT_INPUT).map(|l| l.debit - l.credit).sum())
+                .collect()
+        };
+        assert_eq!(on("Input VAT annual adjustment (VAT group)"), [d("-10.01")]);
+        assert_eq!(on("Capital assets scheme (VAT group)"), [d("3000.00")]);
+        assert!(on("Input VAT annual adjustment, tax year").is_empty(), "not its own wash-up as well");
+        assert!(on("Capital assets scheme, Tower").is_empty(), "nor its own scheme year");
     }
 }
