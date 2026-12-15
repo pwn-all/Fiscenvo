@@ -250,14 +250,14 @@ pub(crate) async fn identifiers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Ha
 
 /// A customer with a live virtual account is not deleted: purged with it, the account would stay open at the bank with
 /// nothing left in the app to close it or to name its payer.
-pub(crate) async fn ensure_none_live(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
+pub(crate) async fn ensure_none_live(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, customer: Uuid) -> AppResult<()> {
     let live: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM virtual_accounts WHERE company_id = $1 AND customer_id = $2 \
          AND status IN ('pending', 'active', 'closing'))",
     )
     .bind(ctx.id)
     .bind(customer)
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
     if live {
         return Err(AppError::conflict("virtual_account_open", "Close the customer's virtual account first"));
@@ -423,6 +423,16 @@ async fn create(
         },
     };
     let mut tx = ctx.begin(&st.db).await?;
+    // The customer as it is now, held until this commits: a deletion meanwhile waits and then sees this account
+    // (`trash::move_to_trash`), or went first and this one is refused.
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM customers WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR SHARE",
+    )
+    .bind(c.id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
     let made = sqlx::query(
         "INSERT INTO virtual_accounts (id, company_id, customer_id, status, created_by, data) VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT DO NOTHING",

@@ -120,7 +120,7 @@ impl EmployeeData {
     /// come later, once the work permit is issued.
     pub(crate) fn check_person(&self, e: &mut Errors) {
         e.text("name", &self.name, 1, 200);
-        e.opt("emirates_id", &self.emirates_id, |x| digits(x, 15, 15) && x.starts_with("784"), "invalid");
+        e.opt("emirates_id", &self.emirates_id, v::is_emirates_id, "invalid");
         if !self.person_id.is_empty() && !digits(&self.person_id, 1, 14) {
             e.add("person_id", "invalid");
         }

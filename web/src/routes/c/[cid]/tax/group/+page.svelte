@@ -10,7 +10,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import type { TaxGroupDef, TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -186,8 +186,6 @@
 		}
 	}
 
-	const adjustments = (m: TaxGroupReport['members'][number]) => String(Number(m.add_backs) - Number(m.exempt_income) - Number(m.other_deductions));
-	const removed = (m: TaxGroupReport['members'][number]) => String(Number(m.eliminated_costs) - Number(m.eliminated_income));
 	const carried = $derived(String((report?.result.losses_after ?? []).reduce((s, l) => s + Number(l.amount), 0)));
 </script>
 
@@ -327,8 +325,8 @@
 												{#if m.parent}<span class="badge accent">{t('tg.parent_badge')}</span>{:else if m.ownership}<span class="small muted">{m.ownership}%</span>{/if}
 											</td>
 											<td class="num">{money(m.accounting_income)}</td>
-											<td class="num">{money(adjustments(m))}</td>
-											<td class="num">{Number(removed(m)) ? money(removed(m)) : ''}</td>
+											<td class="num">{money(memberRow(m).adjustments)}</td>
+											<td class="num">{Number(memberRow(m).removed) ? money(memberRow(m).removed) : ''}</td>
 											<td class="num strong">{money(m.contribution)}</td>
 											<td class="num">{Number(m.pre_grouping_used) ? money(m.pre_grouping_used) : ''}</td>
 										</tr>

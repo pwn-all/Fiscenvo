@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "bridge-secret";
 const IBAN: &str = "AE070331234567890123456";
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 #[derive(Default)]
 struct Fake {
@@ -33,6 +34,14 @@ struct Fake {
     fail_next: Option<(&'static str, bool)>,
     /// Direct debits answer `not_supported` (the bank has them off for this client).
     off: bool,
+    /// Another request's work, done while the bank answers the next call of this path.
+    meanwhile: Option<(&'static str, Meanwhile)>,
+}
+
+type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+fn meanwhile(fake: &Shared, path: &'static str, work: impl std::future::Future<Output = ()> + Send + 'static) {
+    fake.lock().unwrap().meanwhile = Some((path, Box::pin(work)));
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -51,6 +60,13 @@ async fn fake_bridge() -> (String, Shared) {
     let fake: Shared = Arc::default();
     let handle = |f: Shared, path: &'static str| {
         post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+            let work = {
+                let mut f = f.lock().unwrap();
+                f.meanwhile.take_if(|m| m.0 == path).map(|m| m.1)
+            };
+            if let Some(work) = work {
+                work.await;
+            }
             let mut f = f.lock().unwrap();
             f.calls.push((path.into(), b.clone()));
             if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {TOKEN}")) {
@@ -70,7 +86,7 @@ async fn fake_bridge() -> (String, Shared) {
                     if b["payer"]["iban"] == "AE580260001015333439201" {
                         return reply(StatusCode::BAD_REQUEST, json!({ "error": "invalid_request", "message": "no" }));
                     }
-                    if b["payer"]["iban"] == "GB82WEST12345698765432" {
+                    if b["payer"]["iban"] == "AE500331234567890123458" {
                         return reply(
                             StatusCode::BAD_GATEWAY,
                             json!({ "error": "provider_unavailable", "message": "x" }),
@@ -218,6 +234,27 @@ fn mandate(customer: &str, iban: &str) -> Value {
                        "email": "ap@oasis.ae" } })
 }
 
+/// Waits until a session waits on a lock in a statement containing one of `needles`.
+async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
+    for _ in 0..500 {
+        for needle in needles {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock' AND strpos(query, $1) > 0",
+            )
+            .bind(needle)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nothing blocked on {needles:?}");
+}
+
 fn last(fake: &Shared, path: &str) -> Value {
     fake.lock().unwrap().calls.iter().rev().find(|c| c.0 == path).unwrap().1.clone()
 }
@@ -299,8 +336,15 @@ async fn direct_debits_through_the_bank() {
     let (s, e) = adm.call("POST", &mandates, Some(mandate(&customer, "AE580260001015333439201"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bank_invalid_request")));
     assert_eq!(viewer.ok("GET", &mandates, None).await, json!([]));
-    // No answer: kept `unknown` (sent again under the same key), and an owner or admin may give it up.
+    // The Central Bank's system debits UAE accounts only; an Emirates ID is 15 digits from 784.
     let (s, e) = adm.call("POST", &mandates, Some(mandate(&customer, "GB82WEST12345698765432"))).await;
+    assert_eq!((s, e["fields"]["payer.iban"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let mut eid = mandate(&customer, IBAN);
+    eid["payer"]["id_type"] = json!("emirates_id");
+    let (s, e) = adm.call("POST", &mandates, Some(eid.clone())).await;
+    assert_eq!((s, e["fields"]["payer.id_number"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    // No answer: kept `unknown` (sent again under the same key), and an owner or admin may give it up.
+    let (s, e) = adm.call("POST", &mandates, Some(mandate(&customer, "AE500331234567890123458"))).await;
     assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_GATEWAY, Some("bank_unavailable")));
     let lost = viewer.ok("GET", &mandates, None).await;
     assert_eq!(lost[0]["status"], "unknown", "{lost}");
@@ -525,6 +569,8 @@ async fn direct_debits_through_the_bank() {
     assert_eq!((s, e["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("bank_rate_limited")), "{e}");
     let list = acc.ok("GET", &format!("{collections}?invoice_id={inv4}"), None).await;
     assert_eq!(list[0]["instalments"][0]["status"], "scheduled", "nothing left");
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv4}"), None).await;
+    assert_eq!(doc["dunning_pause"], Value::Null, "nothing at the bank: its reminders go on");
     let k4 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
     let c = ceo.ok("POST", &format!("{collections}/{c4}/send"), Some(json!({ "live": false }))).await;
     assert_eq!(c["instalments"][0]["status"], "pending");
@@ -559,6 +605,122 @@ async fn direct_debits_through_the_bank() {
     assert_eq!((c["status"].as_str(), c["instalments"][0]["status"].as_str()), (Some("cancelled"), Some("cancelled")));
     let queue = adm.ok("GET", &format!("{base}/approvals"), None).await;
     assert!(!queue["requests"].as_array().unwrap().iter().any(|r| r["record_id"] == c5.as_str()), "out of the queue");
+
+    // --- Two instalments due at once: each is marked sent only as it leaves ---------------------------------------------
+    let inv7 = invoice(&mut ceo, &base, &customer, "200").await;
+    let both = json!({ "invoice_id": inv7, "mandate_id": mid,
+                       "instalments": [{ "date": day(0), "amount": "100" }, { "date": day(0), "amount": "110" }] });
+    let c7 = id(&ceo.ok("POST", &collections, Some(both)).await);
+    let seen: Arc<Mutex<Value>> = Arc::default();
+    let (mut v, into, list) = (viewer.clone(), seen.clone(), format!("{collections}?invoice_id={inv7}"));
+    meanwhile(&fake, "/v1/direct_debits/collections", async move {
+        let now = v.ok("GET", &list, None).await[0]["instalments"].clone();
+        *into.lock().unwrap() = now;
+    });
+    let c = ceo.ok("POST", &format!("{collections}/{c7}/send"), Some(json!({ "live": false }))).await;
+    let statuses = |l: &Value| -> Vec<String> {
+        l.as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(statuses(&seen.lock().unwrap()), ["unknown", "scheduled"], "the second waits while the first leaves");
+    assert_eq!(statuses(&c["instalments"]), ["pending", "pending"]);
+
+    // --- Its bank line matched by hand while the bank's "paid" is being recorded: recorded once ---------------------------
+    let inv8 = invoice(&mut ceo, &base, &customer, "1000").await;
+    let plan8 = json!({ "invoice_id": inv8, "mandate_id": mid,
+                        "instalments": [{ "date": day(0), "amount": "500" }, { "date": day(30), "amount": "550" }] });
+    let c8 = id(&ceo.ok("POST", &collections, Some(plan8)).await);
+    ceo.ok("POST", &format!("{collections}/{c8}/send"), Some(json!({ "live": false }))).await;
+    let k8 = last(&fake, "/v1/direct_debits/collections")["idempotency_key"].as_str().unwrap().to_string();
+    fake.lock().unwrap().held.insert(k8, "paid");
+    // The status check is held between its read of the invoice and its payment (the bank accounts locked).
+    let hold: Arc<tokio::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>> = Arc::default();
+    let (into, pool) = (hold.clone(), db.clone());
+    meanwhile(&fake, "/v1/direct_debits/collections/status", async move {
+        let mut t = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE bank_accounts IN ACCESS EXCLUSIVE MODE").execute(&mut *t).await.unwrap();
+        *into.lock().await = Some(t);
+    });
+    let (mut a, path) = (acc.clone(), format!("{collections}/{c8}/status"));
+    let checking = tokio::spawn(async move { a.call("POST", &path, None).await });
+    common::wait_blocked(&db, 1, "FROM bank_accounts WHERE id").await;
+    let (by_hand, pay8) =
+        (json!({ "date": day(0), "amount": "500", "method": "30" }), format!("{base}/invoices/{inv8}/payments"));
+    let paying = acc.call("POST", &pay8, Some(by_hand));
+    let (s, e) = tokio::time::timeout(std::time::Duration::from_secs(30), paying).await.expect("not held");
+    assert_eq!(s, StatusCode::OK, "{e}");
+    hold.lock().await.take().unwrap().rollback().await.unwrap();
+    let (s, c) = checking.await.unwrap();
+    assert_eq!(
+        (s, c["instalments"][0]["status"].as_str(), c["instalments"][0]["not_recorded"].as_str()),
+        (StatusCode::OK, Some("paid"), Some("already_recorded")),
+        "{c}"
+    );
+    let doc = acc.ok("GET", &format!("{base}/invoices/{inv8}"), None).await;
+    assert_eq!(
+        (doc["payments"].as_array().unwrap().len(), doc["totals"]["due"].as_str()),
+        (1, Some("550.00")),
+        "once: {doc}"
+    );
+
+    // --- The company key rotated while the bank answers: the answer is not sealed with the old key -------------------------
+    let inv9 = invoice(&mut ceo, &base, &customer, "100").await;
+    let one = json!({ "invoice_id": inv9, "mandate_id": mid, "instalments": [{ "date": day(0), "amount": "105" }] });
+    let c9 = id(&ceo.ok("POST", &collections, Some(one)).await);
+    ceo.ok("POST", &format!("{collections}/{c9}/send"), Some(json!({ "live": false }))).await;
+    let (mut owner, rotate) = (ceo.clone(), format!("{base}/rotate-key"));
+    meanwhile(&fake, "/v1/direct_debits/collections/status", async move {
+        owner.call("POST", &rotate, None).await;
+    });
+    let (s, e) = acc.call("POST", &format!("{collections}/{c9}/status"), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{e}");
+    let list = acc.ok("GET", &format!("{collections}?invoice_id={inv9}"), None).await;
+    assert_eq!(list[0]["instalments"][0]["status"], "pending", "readable, as it was: {list}");
+    let c = acc.ok("POST", &format!("{collections}/{c9}/status"), None).await;
+    assert_eq!(c["instalments"][0]["status"], "pending", "asked again");
+    // A mandate's answer written while a rotation re-seals it: refused once the rotation commits, never sealed with
+    // the old key over the new one.
+    let form = ceo.ok("POST", &format!("{base}/files"), Some(json!({ "filename": "mandate.png", "file": PNG }))).await;
+    eid["payer"]["id_number"] = json!("784-1990-1234567-1");
+    eid["form_file_id"] = form["id"].clone();
+    let mid2 = id(&adm.ok("POST", &mandates, Some(eid)).await);
+    let sent = last(&fake, "/v1/direct_debits/mandates");
+    assert_eq!(
+        (sent["payer"]["id_number"].as_str(), sent["form"]["file_name"].as_str()),
+        (Some("784199012345671"), Some("mandate.png"))
+    );
+    let key2 = sent["idempotency_key"].as_str().unwrap().to_string();
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM dd_mandates WHERE id = $1::uuid FOR UPDATE")
+        .bind(&mid2)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (mut owner, rotate) = (ceo.clone(), format!("{base}/rotate-key"));
+    let rotation = tokio::spawn(async move { owner.call("POST", &rotate, None).await.0 });
+    common::wait_blocked(&db, 1, "UPDATE dd_mandates SET data").await;
+    let (mut a, path) = (acc.clone(), format!("{mandates}/{mid2}/status"));
+    let checking = tokio::spawn(async move { a.call("POST", &path, None).await });
+    // Its write waits: behind the held row and the rotation, or for the rotation's company lock.
+    wait_any_blocked(&db, &["UPDATE dd_mandates SET status", "FROM companies WHERE id = $1 FOR KEY SHARE"]).await;
+    held.commit().await.unwrap();
+    assert_eq!(rotation.await.unwrap(), StatusCode::OK);
+    let (s, e) = checking.await.unwrap();
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{e}");
+    let listed = viewer.ok("GET", &mandates, None).await;
+    let m2 = listed.as_array().unwrap().iter().find(|m| m["id"] == mid2.as_str()).unwrap().clone();
+    assert_eq!(m2["status"], "pending", "readable: {m2}");
+
+    // --- Cancelled while the bank answers a status check: the late answer does not bring it back ------------------------
+    fake.lock().unwrap().mandates.insert(key2, "active");
+    let (mut admin, cancel2) = (adm.clone(), format!("{mandates}/{mid2}/cancel"));
+    meanwhile(&fake, "/v1/direct_debits/mandates/status", async move {
+        admin.call("POST", &cancel2, None).await;
+    });
+    let m = acc.ok("POST", &format!("{mandates}/{mid2}/status"), None).await;
+    assert_eq!((m["status"].as_str(), m["mandate_reference"].as_str()), (Some("cancelled"), None), "{m}");
+    // Its signed form stays in Files, as the payer's authorisation.
+    let (s, e) = ceo.call("DELETE", &format!("{base}/files/{}", id(&form)), None).await;
+    assert_eq!((s, e["error"].as_str()), (StatusCode::CONFLICT, Some("file_in_use")));
 
     // --- The bank turns direct debits off for this client: hidden until the accounts are loaded again ---------------------
     fake.lock().unwrap().off = true;
@@ -618,5 +780,5 @@ async fn direct_debits_through_the_bank() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(kept, 5, "the mandate and its collections outlive the purge");
+    assert_eq!(kept, 8, "the mandate and its collections outlive the purge");
 }

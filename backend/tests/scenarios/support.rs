@@ -400,6 +400,23 @@ pub async fn file_vat(u: &mut User, base: &str, start: &str, reference: &str, fi
     u.post(&format!("{p}/mark-filed"), json!({ "reference": reference, "filed_at": filed_at })).await
 }
 
+/// Records the payment of a filed VAT return's tax in the FTA account, on `on` (bad-debt relief needs the return
+/// settled, Decree-Law Art. 64(1)(a)).
+pub async fn settle_vat(u: &mut User, base: &str, start: &str, on: &str) {
+    let account = u.get(&format!("{base}/tax-account")).await;
+    let due = account["obligations"]
+        .as_array()
+        .and_then(|list| {
+            list.iter().find(|o| o["kind"] == "vat" && o["period_start"] == start && o["disclosure_id"].is_null())
+        })
+        .map(|o| d(&o["outstanding"]))
+        .unwrap_or_else(|| panic!("no VAT obligation for {start}: {account}"));
+    if due > Decimal::ZERO {
+        let paid = json!({ "entry": "payment", "kind": "vat", "amount": due.to_string(), "on_date": on, "period_start": start });
+        u.post(&format!("{base}/tax-account/entries"), paid).await;
+    }
+}
+
 /// The ledger balance of the bank account `id` (its own code) equals `statement` (the statement's closing
 /// balance) once every line is reconciled.
 pub async fn check_bank(u: &mut User, base: &str, account_id: &str, as_of: &str, statement: Decimal, phase: &str) {

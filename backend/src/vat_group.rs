@@ -58,14 +58,27 @@ impl Group {
             })
     }
     /// A sales document of member `id` between members: marked so on issue, or dated in the membership with another
-    /// member's TRN (issued before the registration was recorded); a note as the invoice it corrects.
+    /// member's TRN (issued before the registration was recorded); a note as the invoice it corrects. One issued with
+    /// the registration recorded (the group's TRN on it) is what its mark says: a note took its invoice's, so a note in
+    /// the group of a supply made before it stays taxable, even for an invoice issued in the group for a supply before.
     pub fn internal_sale(&self, id: Uuid, s: &crate::invoices::Stored) -> bool {
+        if s.doc.intra_group || s.doc.seller.as_ref().and_then(|p| p.trn.as_deref()) == Some(self.trn.as_str()) {
+            return s.doc.intra_group;
+        }
         let reference = if s.doc.input.credit() { &s.doc.input.credit_note } else { &s.doc.input.debit_note };
         let corrected = reference.as_ref().and_then(|r| r.original_issue_date.as_deref()).and_then(v::parse_date);
         s.doc.intra_group
             || corrected
                 .or_else(|| filings::tax_date(s))
                 .is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
+    }
+    /// A purchase of member `id` from another member: a supply made in the membership, by the supplier's date (its
+    /// invoice received after joining is still for a supply made before). A note follows the supply it corrects: one
+    /// charging VAT is for a supply made outside the group, as a supplier's note of a supply between members carries
+    /// none (`internal_sale`; Decree-Law Art. 14(4)).
+    pub fn internal_purchase(&self, id: Uuid, e: &crate::expenses::ExpenseData) -> bool {
+        let taxed_note = (e.credit_note || e.debit_note) && !e.totals().vat_aed.is_zero();
+        !taxed_note && v::parse_date(&e.date).is_some_and(|d| self.internal(id, e.supplier_trn.as_deref(), d))
     }
     /// The tax years joining and leaving end (Executive Regulation Art. 55(4)(b)-(c)).
     pub fn boundaries(&self, id: Uuid) -> Vec<recovery::YearEnd> {
@@ -199,6 +212,11 @@ pub async fn put(
             || filings::vat_period(&rep_cal, *joined).end != filings::vat_period(cal, *joined).end
         {
             return Err(AppError::field(format!("{key}.calendar"), "period_mismatch"));
+        }
+        // And it leaves at the end of one of the group's periods (Executive Regulation Art. 11(2)(a)): the group's
+        // return holds a member for whole periods (`participants`), even one whose own last period ends mid-quarter.
+        if m.left.as_deref().and_then(v::parse_date).is_some_and(|d| filings::vat_period(&rep_cal, d).end != d) {
+            return Err(AppError::field(format!("{key}.left"), "not_period_end"));
         }
         // Deregistering (a final VAT period) ends the membership by then.
         if [cal.vat_final, rep_cal.vat_final]

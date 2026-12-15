@@ -237,8 +237,11 @@ async fn load_mandate(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Ma
     decode_mandate(ctx, &r)
 }
 
-/// Saves the mandate as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409.
+/// Saves the mandate as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409. In the company
+/// transaction: a key rotated while the bank answered (it does not move `updated_at`) refuses it, never seals it with
+/// the old key.
 async fn save_mandate(st: &AppState, ctx: &CompanyCtx, m: &mut Mandate) -> AppResult<()> {
+    let mut tx = ctx.begin(&st.db).await?;
     let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE dd_mandates SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
@@ -248,9 +251,10 @@ async fn save_mandate(st: &AppState, ctx: &CompanyCtx, m: &mut Mandate) -> AppRe
     .bind(&m.status)
     .bind(seal_doc(&ctx.dek, "dd_mandates", m.id, &m.data))
     .bind(m.updated_at)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
     m.updated_at = at.ok_or_else(changed)?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -307,7 +311,8 @@ fn check_mandate(m: &MandateIn, currency: &str, today: time::Date) -> Errors {
     };
     let p = &m.payer;
     one_line(&mut e, "payer.name", &p.name, 140);
-    if !v::is_iban(&p.iban) {
+    // The Central Bank's direct debit system debits accounts at UAE banks.
+    if !v::is_iban(&p.iban) || (m.currency == "AED" && !p.iban.starts_with("AE")) {
         e.add("payer.iban", "invalid");
     }
     if !["individual", "business"].contains(&p.kind.as_str()) {
@@ -317,7 +322,9 @@ fn check_mandate(m: &MandateIn, currency: &str, today: time::Date) -> Errors {
         e.add("payer.id_type", "invalid");
     }
     e.text("payer.id_number", &p.id_number, 1, 40);
-    if !p.id_number.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'/') {
+    if !p.id_number.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'/')
+        || (p.id_type == "emirates_id" && !v::is_emirates_id(&p.id_number))
+    {
         e.add("payer.id_number", "invalid");
     }
     one_line(&mut e, "payer.reference", &p.reference, 35);
@@ -380,10 +387,11 @@ fn mandate_body(d: &MandateData, form: Option<(String, String)>) -> Value {
 }
 
 /// The bank's answer on a mandate: its status, references and refusal code. `not_found` and anything unreadable
-/// leave it as it was.
+/// leave it as it was, and so does any answer once it is cancelled (one asked before the cancellation may come after).
 fn take_mandate(status: &mut String, d: &mut MandateData, v: &Value) {
-    let Some(s) =
-        v["status"].as_str().filter(|s| ["pending", "active", "rejected", "cancelled", "expired"].contains(s))
+    let Some(s) = v["status"]
+        .as_str()
+        .filter(|s| *status != "cancelled" && ["pending", "active", "rejected", "cancelled", "expired"].contains(s))
     else {
         return;
     };
@@ -396,6 +404,22 @@ fn take_mandate(status: &mut String, d: &mut MandateData, v: &Value) {
         d.mandate_reference = reference(&v["mandate_reference"]);
     }
     d.reason = code(&v["reason"]).filter(|_| s == "rejected");
+}
+
+/// Whether a mandate (of any status) names `file` as its signed form: the payer's authorisation is kept with it, so the
+/// file is not deleted (`files::remove`).
+pub(crate) async fn form_in_use(st: &AppState, ctx: &CompanyCtx, file: Uuid) -> AppResult<bool> {
+    let rows =
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MANDATE_COLUMNS} FROM dd_mandates WHERE company_id = $1")))
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
+    for r in &rows {
+        if decode_mandate(ctx, r)?.data.form_file_id == Some(file) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The signed form for the bank: a PDF, JPEG or PNG in Files this member may open, at most 1 MiB.
@@ -440,8 +464,15 @@ async fn list_mandates(
 
 /// Registers a customer's signed mandate with the payer's bank through the collection account's connection. It is
 /// stored before it is sent; an answer that never came leaves it `unknown`, to send again with the same key.
-async fn register(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<MandateIn>) -> AppResult<Json<Value>> {
+async fn register(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(mut req): Input<MandateIn>,
+) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
+    if req.payer.id_type == "emirates_id" {
+        req.payer.id_number = v::compact_upper(&req.payer.id_number); // 784-1990-1234567-1 as the bank takes it
+    }
     crate::integrations::require_full_scope(&ctx.auth)?;
     let s = settings(&st, &ctx).await?;
     if !s.enabled {
@@ -749,11 +780,13 @@ async fn load_collection(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult
     decode_collection(ctx, &r)
 }
 
-/// Saves the collection as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409.
+/// Saves the collection as it was loaded (`updated_at`): a write meanwhile wins and this one answers 409; a key rotated
+/// meanwhile too (`save_mandate`).
 async fn save_collection(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResult<()> {
     if c.status == "approved" && c.data.instalments.iter().all(Instalment::is_final) {
         c.status = "done".into();
     }
+    let mut tx = ctx.begin(&st.db).await?;
     let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "UPDATE dd_collections SET status = $3, data = $4, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
          WHERE id = $1 AND company_id = $2 AND updated_at = $5 RETURNING updated_at",
@@ -763,9 +796,10 @@ async fn save_collection(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) ->
     .bind(&c.status)
     .bind(seal_doc(&ctx.dek, "dd_collections", c.id, &c.data))
     .bind(c.updated_at)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
     c.updated_at = at.ok_or_else(changed)?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1079,36 +1113,51 @@ async fn resume(st: &AppState, ctx: &CompanyCtx, c: &mut Collection) -> AppResul
 
 /// Records a paid instalment on the invoice, into the collection account, on the day the bank paid it (the first
 /// open day after a filed VAT period, as online payments are); once only, also after a write that did not land.
+/// The checks hold for the version the payment is written on: a payment recorded meanwhile (its bank line matched by
+/// hand) fails the write, and they run again.
 async fn record(st: &AppState, ctx: &CompanyCtx, c: &Collection, i: &Instalment) -> AppResult<Uuid> {
     let reference = format!("DD {}", i.reference.as_deref().unwrap_or(&i.key[..16]));
-    let s = invoices::load(st, ctx, c.invoice_id).await?;
-    if let Some(p) = s.doc.payments.iter().find(|p| p.reference.as_deref() == Some(reference.as_str())) {
-        return Ok(p.id);
+    for _ in 0..3 {
+        let s = invoices::load(st, ctx, c.invoice_id).await?;
+        if let Some(p) = s.doc.payments.iter().find(|p| p.reference.as_deref() == Some(reference.as_str())) {
+            return Ok(p.id);
+        }
+        // Its bank line matched to the invoice by hand before the bank's answer came: recorded already, not twice.
+        if already_recorded(&s.doc.payments, i) {
+            return Err(AppError::conflict(
+                "already_recorded",
+                "A payment of this amount was recorded since it was sent",
+            ));
+        }
+        let account = crate::bank::ledger_code(st, ctx, c.data.account_id.ok_or_else(AppError::not_found)?).await?;
+        let paid =
+            i.processed_on.as_deref().and_then(v::parse_date).unwrap_or_else(invoices::today).min(invoices::today());
+        let locked = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
+        let date = crate::filings::first_open_day(&locked, paid).to_string();
+        let req = invoices::PaymentIn {
+            date,
+            amount: i.amount,
+            method: "49".into(),
+            reference: Some(reference.clone()),
+            account: Some(account),
+            ..Default::default()
+        };
+        match invoices::record_payment_on(st, ctx, s, req).await {
+            Ok(s) => {
+                return s
+                    .doc
+                    .payments
+                    .iter()
+                    .rev()
+                    .find(|p| p.reference.as_deref() == Some(reference.as_str()))
+                    .map(|p| p.id)
+                    .ok_or_else(changed);
+            }
+            Err(AppError::Api { code: "invoice_changed", .. }) => continue,
+            Err(e) => return Err(e),
+        }
     }
-    // Its bank line matched to the invoice by hand before the bank's answer came: recorded already, not twice.
-    if already_recorded(&s.doc.payments, i) {
-        return Err(AppError::conflict("already_recorded", "A payment of this amount was recorded since it was sent"));
-    }
-    let account = crate::bank::ledger_code(st, ctx, c.data.account_id.ok_or_else(AppError::not_found)?).await?;
-    let paid = i.processed_on.as_deref().and_then(v::parse_date).unwrap_or_else(invoices::today).min(invoices::today());
-    let locked = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
-    let date = crate::filings::first_open_day(&locked, paid).to_string();
-    let req = invoices::PaymentIn {
-        date,
-        amount: i.amount,
-        method: "49".into(),
-        reference: Some(reference.clone()),
-        account: Some(account),
-        ..Default::default()
-    };
-    let s = invoices::record_payment(st, ctx, c.invoice_id, req).await?;
-    s.doc
-        .payments
-        .iter()
-        .rev()
-        .find(|p| p.reference.as_deref() == Some(reference.as_str()))
-        .map(|p| p.id)
-        .ok_or_else(changed)
+    Err(changed())
 }
 
 /// A payment of the instalment's amount recorded on the invoice since it was sent, other than a direct debit's: most
@@ -1209,6 +1258,7 @@ fn usable(m: &Mandate, route: &PayRoute, today: time::Date) -> Option<String> {
 }
 
 async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute) -> AppResult<Collection> {
+    let started = std::time::Instant::now(); // the lease was taken just before
     let mut c = load_collection(st, ctx, id).await?;
     if c.status != "approved" {
         return Err(AppError::conflict("collection_status", "This collection is not approved to be sent"));
@@ -1243,45 +1293,66 @@ async fn send_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, route: &PayRoute
         return Err(AppError::conflict("invoice_owes_less", "The invoice no longer owes this: cancel the collection"));
     }
     crate::sanctions::hold_customer(st, ctx, m.customer_id).await?;
-    let before = c.data.clone();
-    let at = now();
-    for n in &due {
-        let i = &mut c.data.instalments[*n];
-        (i.status, i.sent_at) = ("unknown".into(), Some(at.clone()));
-    }
+    let statuses: Vec<String> = c.data.instalments.iter().map(|i| i.status.clone()).collect();
+    let paused = c.data.paused;
     (c.data.provider, c.data.sandbox) = (Some(route.provider.clone()), Some(route.sandbox));
     c.data.sent_by_name = Some(ctx.auth.name.clone());
-    // Stored before anything leaves: an answer that never comes leaves them `unknown`, never `scheduled`.
-    save_collection(st, ctx, &mut c).await?;
-    ctx.audit(&st.db, "direct_debit.sent", json!({ "collection_id": id, "instalments": due.len() })).await;
-    if !c.data.paused
-        && !c.data.instalments.iter().any(|i| matches!(i.status.as_str(), "bounced" | "rejected"))
-        && let Err(e) = pause(st, ctx, &mut c).await
-    {
-        tracing::warn!("direct debit {id}: reminders not paused: {e:?}");
-    }
-    let statuses: Vec<String> = before.instalments.iter().map(|i| i.status.clone()).collect();
-    let mut failure: Option<AppError> = None;
+    let (mut failure, mut went): (Option<AppError>, usize) = (None, 0);
     for n in due {
-        if failure.is_some() {
-            c.data.instalments[n] = before.instalments[n].clone(); // never left
-            continue;
+        // None leaves once the connection's lease may run out before its answer: the rest stay due.
+        if started.elapsed() > bankfeeds::SYNC_BUDGET {
+            break;
         }
+        // Each is stored `unknown`, with its own time, just before it leaves: an answer that never comes leaves it
+        // `unknown`, never `scheduled`, and one not sent yet is never taken for one the bank did not receive.
+        let was = c.data.instalments[n].clone();
+        let i = &mut c.data.instalments[n];
+        (i.status, i.sent_at) = ("unknown".into(), Some(now()));
+        if let Err(e) = save_collection(st, ctx, &mut c).await {
+            if went == 0 {
+                return Err(e);
+            }
+            c.data.instalments[n] = was;
+            failure = Some(e);
+            break;
+        }
+        if went == 0
+            && !c.data.paused
+            && !c.data.instalments.iter().any(|i| matches!(i.status.as_str(), "bounced" | "rejected"))
+            && let Err(e) = pause(st, ctx, &mut c).await
+        {
+            tracing::warn!("direct debit {id}: reminders not paused: {e:?}");
+        }
+        went += 1;
         let i = &c.data.instalments[n];
         let body = json!({ "account": route.account, "idempotency_key": i.key, "mandate": mandate,
                            "payer_iban": m.data.payer.iban, "amount": format!("{:.2}", i.amount), "currency": c.data.currency });
         match bankfeeds::call_locked(st, ctx, route.feed, FEATURE, "direct_debits/collections", body).await {
             Ok(v) => take(&mut c.data.instalments[n], &v, false),
             // No answer: the bank may have it. It stays `unknown` until the bank says, or it is sent again.
-            Err(Fail::Bridge("provider_unavailable")) => failure = Some(Fail::Bridge("provider_unavailable").into()),
+            Err(Fail::Bridge("provider_unavailable")) => {
+                failure = Some(Fail::Bridge("provider_unavailable").into());
+                break;
+            }
             // Refused before it reached the bank: this attempt is undone.
             Err(e) => {
-                c.data.instalments[n] = before.instalments[n].clone();
+                c.data.instalments[n] = was;
                 failure = Some(e.into());
+                break;
             }
         }
     }
+    if went > 0 {
+        ctx.audit(&st.db, "direct_debit.sent", json!({ "collection_id": id, "instalments": went })).await;
+    }
     settle(st, ctx, &mut c, &statuses).await;
+    // Paused for this attempt, of which nothing reached the bank, and nothing else is there: the reminders go on.
+    if !paused
+        && !c.data.instalments.iter().any(Instalment::at_bank)
+        && let Err(e) = resume(st, ctx, &mut c).await
+    {
+        tracing::warn!("direct debit {id}: reminders not resumed: {e:?}");
+    }
     // The bank's answer stands even if it cannot be kept now: what stays `unknown` is asked again.
     if let Err(e) = save_collection(st, ctx, &mut c).await {
         tracing::warn!("direct debit {id}: the bank's answer was not kept: {e:?}");
