@@ -8,7 +8,7 @@
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
-	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { t, tc, type Key } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { bankTone, ibanOutcome, tone, type Batch, type IbanCheck } from '#lib/suppliers.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -34,11 +34,21 @@
 		});
 	});
 
-	async function act(name: string, run: () => Promise<Batch>, done: string) {
+	// Only GET includes the current bank route, including warnings and whether another send is possible.
+	async function refresh() {
+		try {
+			batch = await get<Batch>(base);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+
+	async function act(name: string, run: () => Promise<Batch>, done: Key) {
 		busy = name;
 		try {
 			batch = await run();
-			toast(t(done as 'spay.sent_toast'));
+			toast(t(done));
+			if (name === 'approve' || name === 'check') await refresh();
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -51,7 +61,7 @@
 		busy = format;
 		try {
 			downloadBlob(await getBlob(`${base}/file?format=${format}`), `${batch.number}.${format === 'csv' ? 'csv' : 'xml'}`);
-			batch = await get<Batch>(base); // a downloaded file takes "Send through your bank" away
+			await refresh(); // a downloaded file takes "Send through your bank" away
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -65,7 +75,7 @@
 			const r = await post<{ sent: number; skipped: number; failed: number }>(`${base}/email`, {});
 			toast(t('spay.email_toast', { n: r.sent }));
 			if (r.skipped) toast(t('spay.email_skipped', { n: r.skipped }));
-			batch = await get<Batch>(base);
+			await refresh();
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -109,6 +119,7 @@
 			});
 			confirmOpen = false;
 			toast(t('bpay.sent_toast'));
+			await refresh();
 		} catch (e) {
 			purposeError = fieldErrors(e).purpose ?? '';
 			if (!purposeError) {
@@ -122,16 +133,8 @@
 		}
 	}
 
-	async function checkBank() {
-		busy = 'check';
-		try {
-			batch = await post<Batch>(`${base}/bank-status`);
-			toast(t('bpay.checked_toast'));
-		} catch (e) {
-			toastError(e);
-		} finally {
-			busy = '';
-		}
+	function checkBank() {
+		return act('check', () => post<Batch>(`${base}/bank-status`), 'bpay.checked_toast');
 	}
 
 	const is = (...s: string[]) => !!batch && s.includes(batch.status);

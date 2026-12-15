@@ -1,6 +1,7 @@
 // Direct debits (docs/DIRECT-DEBITS.md): the shapes of `/direct-debits` and the instalment plan the collect step
 // proposes. Amounts are decimal strings; the server checks everything again.
 import { fmtCents, parseDec } from './calc.ts';
+import { isDate } from './validators.ts';
 import { addMonths } from './notices.ts';
 
 export type DdAccount = { id: string; name: string; currency: string; provider_name: string; sandbox: boolean };
@@ -59,24 +60,33 @@ export type DdCollection = {
 	approval: { status: string; decision?: { comment?: string | null; by_name: string } | null } | null;
 };
 
-/** Today in the UAE, as the server dates mandates and collections (a browser elsewhere may be a day off). */
-export const uaeToday = (): string => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(new Date());
-
 export const FREQUENCIES = ['daily', 'weekly', 'monthly', 'quarterly', 'half_yearly', 'yearly'] as const;
 export const ID_TYPES = ['emirates_id', 'passport', 'trade_licence', 'other'] as const;
 
-/** `count` monthly instalments of `total` from `first`: equal parts, the cents left over on the last; none when the
- * total is not an amount or the count is outside 1–24. */
-export function plan(total: string, count: number, first: string): { date: string; amount: string }[] {
-	const d = parseDec(total);
-	if (!d || d.s > 2 || !Number.isInteger(count) || count < 1 || count > 24) return [];
+type Limits = Pick<Mandate, 'amount_type' | 'min_amount' | 'max_amount' | 'start_date' | 'expiry_date'>;
+
+/** Counts that collect the whole balance within the per-debit limits (direct_debits::check_instalments). */
+export function debitCounts(total: string, m: Limits): number[] {
 	const cents = toCents(total);
-	if (cents <= 0n) return [];
+	const max = toCents(m.max_amount);
+	const min = m.amount_type === 'fixed' ? max : toCents(m.min_amount ?? '0.01');
+	if (min <= 0n) return [];
+	return Array.from({ length: 24 }, (_, i) => i + 1).filter((n) => min * BigInt(n) <= cents && cents <= max * BigInt(n));
+}
+
+/** Monthly debits for the full balance. Keep spare cents on the last debit unless its cap requires sharing them. */
+export function plan(total: string, count: number, first: string, m: Limits): { date: string; amount: string }[] {
+	if (!debitCounts(total, m).includes(count) || !isDate(first) || first < m.start_date) return [];
+	if (m.expiry_date && addMonths(first, count - 1) > m.expiry_date) return [];
+	const cents = toCents(total);
 	const part = cents / BigInt(count);
-	return Array.from({ length: count }, (_, i) => ({
-		date: addMonths(first, i),
-		amount: fmtCents(i === count - 1 ? cents - part * BigInt(count - 1) : part)
-	}));
+	const remainder = cents % BigInt(count);
+	const spread = part + remainder > toCents(m.max_amount);
+	return Array.from({ length: count }, (_, i) => {
+		let extra = i === count - 1 ? remainder : 0n;
+		if (spread) extra = BigInt(count - i) <= remainder ? 1n : 0n;
+		return { date: addMonths(first, i), amount: fmtCents(part + extra) };
+	});
 }
 
 /** An amount of at most two decimals in cents (0 when it is none). */

@@ -969,8 +969,8 @@
 								<div class="field">
 									<label for="l{i}-account">{t('dim.account')}</label>
 									<select id="l{i}-account" bind:value={line.account} aria-invalid={!!lineErr(i, 'account')}>
-										<option value={null}>{t('dim.account_default')}</option>
-										{#each incomeAccounts.filter((a) => a.code !== '4000') as a (a.code)}<option value={a.code}>{a.code} · {a.name}</option>{/each}
+										<option value={null}>{t('dim.no_override')}</option>
+										{#each incomeAccounts as a (a.code)}<option value={a.code}>{a.code} · {a.name}</option>{/each}
 									</select>
 									{#if lineErr(i, 'account')}<span class="err">{tc('v', lineErr(i, 'account'))}</span>{/if}
 								</div>

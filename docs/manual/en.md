@@ -1078,7 +1078,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
   steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
-  asks for what is due in one payment or in monthly instalments; after your approval rule, an owner or admin presses
+  offers one payment or monthly instalments that cover the full balance within the mandate’s limits. If no split
+  fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
   **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
   recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
   reminders go on. Sending again never collects twice.
