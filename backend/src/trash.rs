@@ -283,7 +283,9 @@ pub async fn restore(
 pub async fn purge(db: &PgPool) -> AppResult<u64> {
     let mut total = 0;
     for table in [
-        "DELETE FROM customers WHERE deleted_at < now() - interval '30 days' RETURNING id",
+        // One with direct-debit mandates stays in the trash: its mandates and collections are what banks were told.
+        "DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
+         AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) RETURNING id",
         // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
         // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
         "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \

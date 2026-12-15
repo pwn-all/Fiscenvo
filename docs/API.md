@@ -135,6 +135,48 @@ purpose?}`; API tokens need the `full` scope), `POST /payment-batches/:id/bank-s
 /payment-batches/bill-inquiry` (accountant+), `GET /payment-batches/bank?account_id=` (accountant+). Automation
 also asks the bank about sent payments not asked for 15 minutes (statuses only).
 
+### Direct debits
+
+Mandates registered with customers' banks and collections of issued invoices under them, through the bank connection
+of the collection account ([DIRECT-DEBITS.md](DIRECT-DEBITS.md)). Every write needs an API token with the `full` scope.
+
+```ts
+type Overview = { settings: { enabled: boolean; account_id: string | null };
+  accounts: { id: string; name: string; currency: string; provider_name: string; sandbox: boolean }[]; // offering direct debits
+  route: Overview["accounts"][number] | null }; // the collection account's
+type Mandate = { id: string; customer_id: string; status: "unknown" | "pending" | "active" | "rejected" | "cancelled" | "expired";
+  provider_name: string; sandbox: boolean; payer: { name: string; iban: string /* masked */; type: string; id_type: string; reference: string };
+  currency: string; start_date: string; expiry_date: string | null; amount_type: "fixed" | "variable"; max_amount: string;
+  min_amount: string | null; frequency: string; purpose: string | null; form_file_id: string | null; reference: string | null;
+  mandate_reference: string | null; reason: string | null; sent_at: string | null; checked_at: string | null; by_name: string; created_at: string };
+type Collection = { id: string; invoice_id: string; mandate_id: string; status: "pending_approval" | "approved" | "rejected" | "cancelled" | "done";
+  label: string; currency: string; account_id: string; total: string; sandbox: boolean | null;
+  instalments: { date: string; amount: string; due: boolean; reference: string | null; reason: string | null; sent_at: string | null;
+    status: "scheduled" | "unknown" | "not_sent" | "pending" | "paid" | "bounced" | "rejected" | "cancelled";
+    processed_on: string | null; payment_id: string | null; not_recorded: string | null }[];
+  sent_by_name: string | null; checked_at: string | null; can_send: boolean; can_cancel: boolean; approval: ApprovalSummary | null; created_at: string };
+```
+
+| Method | Path | Body | Response |
+| ------ | ---- | ---- | -------- |
+| GET | `/api/companies/:cid/direct-debits` | – | `Overview`. Viewer+ |
+| PUT | `/api/companies/:cid/direct-debits/settings` | `{enabled, account_id}` | `Overview`. Owner/admin; `422 account_id: required \| invalid` (no connection of it offers direct debits) |
+| GET | `/api/companies/:cid/direct-debits/mandates?customer_id=` | – | `Mandate[]` (newest first). Viewer+ |
+| POST | `/api/companies/:cid/direct-debits/mandates` | `{customer_id, payer: {name, iban, type, id_type, id_number, reference, mobile?, email?}, currency, start_date, expiry_date?, amount_type, max_amount, min_amount?, frequency, purpose?, form_file_id?}` | `Mandate`, registered with the bank. Owner/admin; `422` field errors (`currency: other_currency`: not the collection account's); `409 direct_debits_off \| direct_debits_unavailable \| sanctions_hold`; `bank_*` errors (a refusal keeps nothing; `502 bank_unavailable` keeps it `unknown`) |
+| POST | `/api/companies/:cid/direct-debits/mandates/:id/status` | – | `Mandate` as the bank says now. Accountant+; `409 mandate_status` (nothing to ask) |
+| POST | `/api/companies/:cid/direct-debits/mandates/:id/send` | – | `Mandate`: an `unknown` registration sent again with the same key. Owner/admin |
+| POST | `/api/companies/:cid/direct-debits/mandates/:id/cancel` | – | `Mandate` (`cancelled`): an unconfirmed, pending or active one. Owner/admin; `409 mandate_status` |
+| GET | `/api/companies/:cid/direct-debits/collections?invoice_id=` | – | `Collection[]`. Viewer+ |
+| POST | `/api/companies/:cid/direct-debits/collections` | `{invoice_id, mandate_id, instalments: [{date, amount}]}` | `Collection` (`pending_approval` when the approval rule asks for it). Accountant+; `422 instalments: out_of_range \| above_due`, `instalments.<n>.date \| amount: out_of_range`; `409 not_issued \| mandate_not_active \| collection_open \| other_currency \| direct_debits_off` |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/approve` | `{comment?, updated_at?}` | `Collection`. Admin or owner other than the requester (`409 own_document \| not_pending \| changed`) |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/reject` | `{comment, updated_at?}` | Same |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/send` | `{live}` (what the confirmation showed) | `Collection`: the due instalments sent. Owner/admin; `422 live: required`; `409 bank_mode_changed \| collection_status \| mandate_not_active \| no_instalment_due \| invoice_owes_less \| direct_debits_unavailable`; `bank_*` errors (`502 bank_unavailable`: kept `unknown`, never due again until the bank has nothing under its key for 15 minutes) |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/status` | – | `Collection` as the bank says now; paid instalments recorded on the invoice. Accountant+ |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/cancel` | – | `Collection` (`cancelled`). Accountant+; `409 collection_at_bank \| collection_status` |
+
+Automation (`POST /automation/run`) asks the bank about open collections and pending mandates, at most every 15
+minutes each (`direct_debits: {checked, mandates}`); it never sends.
+
 ### Messengers (session only; no API token reaches these)
 
 ```ts

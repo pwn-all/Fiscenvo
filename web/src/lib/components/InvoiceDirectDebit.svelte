@@ -1,0 +1,265 @@
+<script lang="ts">
+	// Collecting an issued invoice by direct debit (docs/DIRECT-DEBITS.md): asking for it in one payment or in
+	// instalments under the customer's active mandate (accountants up; the approval rule may hold it), sending what is
+	// due after a confirmation that names the connection a sandbox or live (owners and admins), and the bank's answers.
+	import { untrack } from 'svelte';
+	import { get, post } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
+	import { date, dateTime, money } from '#lib/format.ts';
+	import { atBank, dueTotal, plan, type DdCollection, type DdOverview, type Mandate, uaeToday } from '#lib/directdebits.ts';
+	import Field from './Field.svelte';
+	import Modal from './Modal.svelte';
+
+	let {
+		cid,
+		invoice,
+		onchange
+	}: { cid: string; invoice: { id: string; customer_id?: string | null; currency: string; totals: { due: string }; customer?: { name?: string } | null }; onchange?: () => void } = $props();
+	const base = $derived(`/api/companies/${cid}/direct-debits`);
+	let o = $state<DdOverview | null>(null);
+	let list = $state<DdCollection[]>([]);
+	let mandates = $state<Mandate[]>([]);
+	let busy = $state('');
+
+	async function load() {
+		try {
+			const customer = invoice.customer_id;
+			[o, list, mandates] = await Promise.all([
+				get<DdOverview>(base),
+				get<DdCollection[]>(`${base}/collections?invoice_id=${invoice.id}`),
+				customer ? get<Mandate[]>(`${base}/mandates?customer_id=${customer}`) : Promise.resolve([])
+			]);
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	$effect(() => {
+		invoice.id;
+		invoice.totals.due;
+		untrack(load);
+	});
+
+	const ready = $derived(!!o?.settings.enabled && !!o.route);
+	const active = $derived(mandates.filter((m) => m.status === 'active' && m.currency === invoice.currency));
+	const open = $derived(list.some((c) => c.status === 'pending_approval' || c.status === 'approved'));
+	const owed = $derived(Number(invoice.totals.due) > 0);
+
+	// --- Asking to collect -----------------------------------------------------------------------------------------
+	let asking = $state(false);
+	let f = $state({ mandate: '', how: 'once', count: '3', first: uaeToday() });
+	let errs = $state<Record<string, string>>({});
+	const instalments = $derived(f.how === 'once' ? plan(invoice.totals.due, 1, f.first) : plan(invoice.totals.due, Number(f.count), f.first));
+
+	function startAsk() {
+		f = { mandate: active[0]?.id ?? '', how: 'once', count: '3', first: uaeToday() };
+		errs = {};
+		asking = true;
+	}
+
+	async function request() {
+		busy = 'ask';
+		try {
+			await post(`${base}/collections`, { invoice_id: invoice.id, mandate_id: f.mandate, instalments });
+			asking = false;
+			toast(t('ddb.requested_toast'));
+			await load();
+		} catch (err) {
+			errs = fieldErrors(err);
+			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	// --- Sending, checking, cancelling ----------------------------------------------------------------------------
+	let confirming = $state<DdCollection | null>(null);
+	let confirmOpen = $state(false);
+	const mandateOf = (c: DdCollection) => mandates.find((m) => m.id === c.mandate_id);
+	// The connection of the collection's own account (the setting may have moved since): the one the bank call uses.
+	const routeOf = (c: DdCollection) => o?.accounts.find((a) => a.id === c.account_id) ?? null;
+
+	async function send() {
+		const route = confirming && routeOf(confirming);
+		if (!confirming || !route) return;
+		busy = confirming.id;
+		try {
+			await post(`${base}/collections/${confirming.id}/send`, { live: !route.sandbox });
+			toast(t('ddb.sent_toast'));
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = '';
+			confirmOpen = false;
+			await load();
+			onchange?.();
+		}
+	}
+
+	async function act(c: DdCollection, verb: 'status' | 'cancel') {
+		if (verb === 'cancel' && !(await ask({ title: t('ddb.cancel'), body: t('ddb.cancel_body'), confirm: t('ddb.cancel'), danger: true }))) return;
+		busy = c.id;
+		try {
+			await post(`${base}/collections/${c.id}/${verb}`);
+			toast(t(verb === 'status' ? 'ddb.checked_toast' : 'ddb.cancelled_toast'));
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = '';
+			await load();
+			onchange?.();
+		}
+	}
+
+	const stBadge: Record<string, string> = { paid: 'ok', pending: 'info', unknown: 'warn', not_sent: 'warn', bounced: 'danger', rejected: 'danger', scheduled: '', cancelled: '' };
+	const csBadge: Record<string, string> = { pending_approval: 'warn', approved: 'info', done: 'ok', rejected: 'danger', cancelled: '' };
+</script>
+
+{#if o && (list.length || (ready && owed))}
+	<section class="card stack tight" aria-labelledby="dd-title">
+		<div class="row between wrap">
+			<h2 id="dd-title">{t('ddb.title')}</h2>
+			{#if o.route}<span class="badge {o.route.sandbox ? 'warn' : 'ok'}">{o.route.sandbox ? t('ddb.sandbox') : t('ddb.live')}</span>{/if}
+		</div>
+		{#each list as c (c.id)}
+			<div class="stack tight collection">
+				<div class="row between wrap">
+					<span class="badge {csBadge[c.status] ?? ''}">{tc('ddb.cs', c.status)}</span>
+					<span class="num strong">{money(c.total, c.currency)}</span>
+				</div>
+				{#if c.status === 'pending_approval'}
+					<p class="small muted">{t('ddb.waiting_approval')} <a href="/c/{cid}/approvals?tab=documents">{t('ddb.open_approvals')}</a></p>
+				{:else if c.status === 'rejected' && c.approval?.decision}
+					<p class="small">{t('ddb.rejected_by', { name: c.approval.decision.by_name })}{#if c.approval.decision.comment}: “{c.approval.decision.comment}”{/if}</p>
+				{/if}
+				<ul class="list plain">
+					{#each c.instalments as i, n (n)}
+						<li class="stack tight inst">
+							<!-- The amount keeps its line; the status wraps under the date in a narrow column. -->
+							<div class="line">
+								<span class="row wrap tight-row">
+									<span class="small">{date(i.date)}</span>
+									<span class="badge {stBadge[i.status] ?? ''}">{tc('ddb.st', i.status)}</span>
+								</span>
+								<span class="num">{money(i.amount, c.currency)}</span>
+							</div>
+							{#if i.reason}<span class="small muted">{t('ddb.reason', { code: i.reason })}</span>{/if}
+							{#if i.not_recorded === 'already_recorded'}<p class="small warn-text">{t('ddb.already_recorded')}</p>
+							{:else if i.not_recorded}<p class="small err">{t('ddb.not_recorded', { code: i.not_recorded })}</p>{/if}
+						</li>
+					{/each}
+				</ul>
+				{#if c.instalments.some((i) => i.status === 'unknown' || i.status === 'not_sent')}<p class="alert warn small">{t('ddb.unknown_hint')}</p>{/if}
+				{#if c.instalments.some((i) => i.status === 'bounced' || i.status === 'rejected')}<p class="small muted">{t('ddb.bounced_hint')}</p>{/if}
+				{#if atBank(c)}<p class="small muted">{t('ddb.paused_note')}</p>{/if}
+				{#if c.sent_by_name || c.checked_at}
+					<p class="small muted">
+						{#if c.sent_by_name}{t('ddb.sent_by', { name: c.sent_by_name })}{/if}{#if c.sent_by_name && c.checked_at}{' · '}{/if}{#if c.checked_at}{t('ddb.checked', { date: dateTime(c.checked_at) })}{/if}
+					</p>
+				{/if}
+				<div class="row wrap">
+					{#if c.can_send && routeOf(c)}
+						<button class="btn sm primary" onclick={() => ((confirming = c), (confirmOpen = true))} disabled={!!busy}>{t('ddb.send_bank')}</button>
+					{/if}
+					{#if canWrite() && atBank(c)}<button class="btn sm" onclick={() => act(c, 'status')} disabled={!!busy}>{t('ddb.check')}</button>{/if}
+					{#if canWrite() && c.can_cancel}<button class="btn sm ghost danger" onclick={() => act(c, 'cancel')} disabled={!!busy}>{t('ddb.cancel')}</button>{/if}
+				</div>
+			</div>
+		{/each}
+		{#if ready && owed && !open && canWrite()}
+			{#if active.length}
+				<p class="small muted">{t('ddb.collect_intro', { customer: invoice.customer?.name ?? active[0].payer.name })}</p>
+				<div class="row"><button class="btn" onclick={startAsk}>{t('ddb.collect')}</button></div>
+			{:else}
+				<p class="small muted">{t('ddb.no_mandate')}</p>
+			{/if}
+		{/if}
+	</section>
+{/if}
+
+<Modal bind:open={asking} title={t('ddb.collect')}>
+	<div class="stack">
+		{#if active.length > 1}
+			<Field id="dd-mandate" label={t('ddb.mandate')} bind:value={f.mandate} error={errs.mandate_id} options={active.map((m) => ({ value: m.id, label: `${m.payer.name} · ${m.payer.iban}` }))} />
+		{/if}
+		<div class="tabs seg" role="radiogroup" aria-label={t('ddb.how')}>
+			{#each ['once', 'plan'] as h (h)}
+				<button type="button" role="radio" aria-checked={f.how === h} onclick={() => (f.how = h)}>{tc('ddb.how', h)}</button>
+			{/each}
+		</div>
+		<div class="grid2">
+			{#if f.how === 'plan'}
+				<Field id="dd-count" label={t('ddb.count')} bind:value={f.count} options={Array.from({ length: 23 }, (_, i) => ({ value: String(i + 2), label: String(i + 2) }))} />
+			{/if}
+			<Field id="dd-first" label={t('ddb.first_date')} type="date" bind:value={f.first} min={uaeToday()} error={errs['instalments.0.date']} />
+		</div>
+		<ul class="list plain">
+			{#each instalments as i, n (n)}
+				<li class="row between inst">
+					<span class="small">{date(i.date)}</span>
+					<span class="num">{money(i.amount, invoice.currency)}</span>
+				</li>
+				{#if errs[`instalments.${n}.amount`] || errs[`instalments.${n}.date`]}
+					<li class="small err" role="alert">{tc('v', errs[`instalments.${n}.amount`] ?? errs[`instalments.${n}.date`])}</li>
+				{/if}
+			{/each}
+		</ul>
+		{#if errs.instalments}<p class="small err" role="alert">{tc('v', errs.instalments)}</p>{/if}
+		<div class="row end">
+			<button class="btn ghost" type="button" onclick={() => (asking = false)}>{t('common.cancel')}</button>
+			<button class="btn primary" type="button" onclick={request} disabled={!!busy || !instalments.length || !f.mandate}>{t('ddb.request')}</button>
+		</div>
+	</div>
+</Modal>
+
+<Modal bind:open={confirmOpen} title={confirming ? t('ddb.confirm_title', { amount: money(dueTotal(confirming), confirming.currency) }) : ''}>
+	{@const route = confirming && routeOf(confirming)}
+	{#if confirming && route}
+		{@const m = mandateOf(confirming)}
+		<div class="stack">
+			<p class="row wrap">
+				<span class="badge {route.sandbox ? 'warn' : 'danger'}">{route.sandbox ? t('ddb.sandbox') : t('ddb.live')}</span>
+				<span class="small">{route.sandbox ? t('ddb.sandbox_note') : t('ddb.live_note')}</span>
+			</p>
+			<p class="small">{t('ddb.confirm_body', { bank: route.provider_name, payer: m?.payer.name ?? '', mandate: m?.mandate_reference ?? '' })}</p>
+			<div class="row end">
+				<button class="btn ghost" type="button" onclick={() => (confirmOpen = false)}>{t('common.cancel')}</button>
+				<button class="btn primary" type="button" onclick={send} disabled={!!busy}>{t('ddb.confirm')}</button>
+			</div>
+		</div>
+	{/if}
+</Modal>
+
+<style>
+	.collection + .collection {
+		border-block-start: 1px solid var(--border);
+		padding-block-start: var(--s2);
+	}
+	.inst {
+		padding-block: 4px;
+	}
+	.line {
+		display: flex;
+		justify-content: space-between;
+		align-items: baseline;
+		gap: var(--s2);
+	}
+	.line > :first-child {
+		min-width: 0;
+	}
+	.line .num {
+		white-space: nowrap;
+	}
+	.tight-row {
+		gap: 6px;
+	}
+	.warn-text {
+		color: var(--warn);
+	}
+	.grid2 {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+		gap: var(--s2) var(--s3);
+	}
+</style>

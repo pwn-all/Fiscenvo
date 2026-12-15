@@ -86,6 +86,7 @@ import * as forecast from './modules/forecast.ts';
 import * as dirham from './modules/dirham.ts';
 import * as subscriptions from './modules/subscriptions.ts';
 import * as loyalty from './modules/loyalty.ts';
+import * as directdebit from './modules/directdebit.ts';
 import * as compliance from './modules/compliance.ts';
 import * as vatgroup from './modules/vatgroup.ts';
 import * as ctextras from './modules/ctextras.ts';
@@ -180,6 +181,7 @@ export const en = {
 	...dirham.en,
 	...subscriptions.en,
 	...loyalty.en,
+	...directdebit.en,
 	...compliance.en,
 	...vatgroup.en,
 	...ctextras.en,
@@ -279,6 +281,7 @@ export const ar: Record<Key, string> = {
 	...dirham.ar,
 	...subscriptions.ar,
 	...loyalty.ar,
+	...directdebit.ar,
 	...compliance.ar,
 	...vatgroup.ar,
 	...ctextras.ar,

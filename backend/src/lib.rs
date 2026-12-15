@@ -36,6 +36,7 @@ pub mod custom_fields;
 pub mod customers;
 pub mod dbsc;
 pub mod dimensions;
+pub mod direct_debits;
 pub mod disclosures;
 pub mod documents;
 pub mod einvoices;

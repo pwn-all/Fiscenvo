@@ -31,7 +31,7 @@
 	let ruleErrs = $state<Record<string, string>>({});
 	let busy = $state('');
 
-	const KINDS = ['invoices', 'credit_notes', 'purchase_orders', 'journals'] as const;
+	const KINDS = ['invoices', 'credit_notes', 'purchase_orders', 'journals', 'direct_debits'] as const;
 	type DocRules = Record<(typeof KINDS)[number], { enabled: boolean; threshold_aed: string }> & {
 		bill_on: 'ordered' | 'received';
 		qty: string;
@@ -46,6 +46,7 @@
 			credit_notes: r(s.credit_notes),
 			purchase_orders: r(s.purchase_orders),
 			journals: r(s.journals),
+			direct_debits: r(s.direct_debits),
 			bill_on: s.matching?.bill_on ?? 'ordered',
 			qty: s.matching?.quantity_tolerance_pct ?? '0',
 			price: s.matching?.price_tolerance_pct ?? '0'
@@ -99,6 +100,7 @@
 				credit_notes: r(other.credit_notes),
 				purchase_orders: r(other.purchase_orders),
 				journals: r(other.journals),
+				direct_debits: r(other.direct_debits),
 				matching: { bill_on: other.bill_on, quantity_tolerance_pct: other.qty.trim() || '0', price_tolerance_pct: other.price.trim() || '0' }
 			});
 			fill(s);

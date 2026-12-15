@@ -2388,6 +2388,58 @@ mod payroll_bank {
 }
 
 // ---------------------------------------------------------------------------
+// The bank bridge's answers on direct debits (direct_debits.rs)
+// ---------------------------------------------------------------------------
+
+mod direct_debits {
+    use super::*;
+
+    /// Whatever the bridge answers on a collection or a mandate, a final status never changes, statuses stay within
+    /// their sets, and what is kept of references, codes and dates is short and on one line.
+    #[test]
+    fn fuzz_direct_debit_answers() {
+        let valid = json!({ "idempotency_key": "k1", "status": "paid", "reference": "COL-1", "processed_on": "2026-12-16",
+                            "mandate_reference": "MDT-1", "reason": "INSUFFICIENT_FUNDS" });
+        const D: &[&[u8]] = &[
+            b"\"status\":\"bounced\"",
+            b"\"status\":\"not_found\"",
+            b"\"status\":\"active\"",
+            b"\"status\":\"rejected\"",
+            b"\"idempotency_key\":\"k1\"",
+            b"\"reference\":",
+            b"null",
+            b"9999-12-31",
+            b"[",
+            b"]",
+            b"{",
+            b"}",
+        ];
+        let mut corpus = nasty_texts();
+        corpus.push(
+            format!("{{\"idempotency_key\":\"k1\",\"status\":\"paid\",\"reference\":\"{}\"}}", "R".repeat(100_000))
+                .into_bytes(),
+        );
+        fuzz("direct debit answers", vec![valid.to_string().into_bytes()], D, corpus, 2000, |b| {
+            let Ok(answer) = serde_json::from_slice::<Value>(b) else { return };
+            for (first, waited) in [("unknown", true), ("pending", false), ("paid", true), ("bounced", false)] {
+                let [(i, texts), (m, more)] = crate::direct_debits::after_answer(first, &answer, waited);
+                assert!(["unknown", "not_sent", "pending", "paid", "bounced", "rejected"].contains(&i.as_str()), "{i}");
+                assert!(
+                    ["pending", "active", "rejected", "cancelled", "expired", "paid", "bounced", "unknown"]
+                        .contains(&m.as_str())
+                );
+                if matches!(first, "paid" | "bounced") {
+                    assert_eq!(i, first, "a final status stays");
+                }
+                for t in texts.iter().chain(&more).flatten() {
+                    assert!(t.len() <= 64 && !t.chars().any(char::is_control), "{t}");
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stripe balance transactions (the statement of the Stripe clearing account, B062)
 // ---------------------------------------------------------------------------
 

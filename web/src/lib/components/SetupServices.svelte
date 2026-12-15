@@ -152,6 +152,7 @@
 									<a class="btn" href="/c/{cid}/bank"><Icon name="bank" size={18} />{t('onb.bank.open')}</a>
 								</div>
 								<p class="small muted">{t('ibc.onboarding')}</p>
+								<p class="small muted">{t('ddb.onboarding')}</p>
 								<BridgeSettings {cid} ondone={refresh} />
 								<div class="row between link">
 									<p class="small grow">{t('pbk.onb_note')}</p>

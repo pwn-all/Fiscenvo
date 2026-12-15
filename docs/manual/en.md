@@ -1062,6 +1062,14 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
   sends appear on the customer's timeline.
 - **WhatsApp.** **WhatsApp** next to **Send by email** (and on the portal card) opens WhatsApp with the customer's mobile
   number and a short English and Arabic message with the document's link and the amount due.
+- **Direct debits.** Where your bank connection offers them, an owner or admin switches them on in **Settings → Payments
+  → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
+  customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
+  steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
+  asks for what is due in one payment or in monthly instalments; after your approval rule, an owner or admin presses
+  **Send to the bank** and confirms (the confirmation says **Sandbox**, no real money, or **Live**). A paid debit is
+  recorded on the invoice and its bank line matches it; a debit returned unpaid leaves the invoice open and its
+  reminders go on. Sending again never collects twice.
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT

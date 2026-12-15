@@ -97,6 +97,10 @@ replaces the stored one.
 | `POST /v1/payroll_files/status` | `{ provider, connection, idempotency_key }` | As `payroll_files`, or `status: "not_found"` |
 | `POST /v1/wps_status` | `{ provider, connection, registration_number, emirates_id }` | `{ months: [{ month: "YYYY-MM", status, date? }], connection? }` |
 | `POST /v1/wage_verification` | `{ provider, connection, registration_number, emirates_id }` | `{ employees: [{ emirates_id?, unified_number?, active, wage? }], connection? }` |
+| `POST /v1/direct_debits/mandates` | `{ provider, connection, idempotency_key, payer: { name, iban, type, id_type, id_number, reference, mobile?, email? }, currency, start_date, expiry_date?, amount_type, max_amount, min_amount?, frequency, purpose?, form? }` | `{ status, reference?, mandate_reference?, reason?, connection? }` |
+| `POST /v1/direct_debits/mandates/status` | `{ provider, connection, reference }` | as above |
+| `POST /v1/direct_debits/collections` | `{ provider, connection, account, idempotency_key, mandate, payer_iban, amount, currency }` | `{ idempotency_key, status, reference?, reason?, processed_on?, connection? }` |
+| `POST /v1/direct_debits/collections/status` | `{ provider, connection, idempotency_key, mandate, sent_on, reference? }` | as above |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
 lines signed like any account's (a purchase negative, a payment to the card positive), and the user maps it to
@@ -133,6 +137,7 @@ Errors that happen before the request leaves are the app's own (`not_supported`,
 | `statements`, `balances` | Statement lines and the balance (above) | Bank feeds |
 | `verify_iban` | Whether an IBAN has an account and whose it is | [IBAN verification](#iban-verification-verify_iban) |
 | `payments`, `bill_payments` | Transfers and utility bills from a connected account | [Payments](#payments) |
+| `direct_debits` | Customers' mandates and collections under them | [Direct debits](#direct-debits) |
 | `payroll_files` | The bank pays a WPS salary information file (SIF) from `account` on `value_date` | [PAYROLL.md → Through the bank](PAYROLL.md#through-the-bank) |
 | `wps_status` | The employer's WPS status by salary month, as MOHRE reports it | Payroll → WPS |
 | `wage_verification` | The workers MOHRE lists for the employer, with the registered wage when the bank gives it | Payroll → WPS |
@@ -212,6 +217,32 @@ that does not say is treated as live. Fiscenvo sends these only after its approv
   nothing was sent.
 - A provider whose bank has the service off for this client answers `not_supported`: Fiscenvo hides the feature for
   that connection as any capability (above).
+
+### Direct debits
+
+A provider listing `direct_debits` in `features` registers customers' mandates with their banks and collects under
+them ([DIRECT-DEBITS.md](DIRECT-DEBITS.md)). The calls carry no free text back: statuses, references (letters,
+digits, dashes) and the bank's codes (capitals, digits, underscores).
+
+- **Mandates.** `payer.type` is `individual` or `business`; `payer.id_type` `emirates_id`, `passport`,
+  `trade_licence` or `other`; `payer.reference` the payer's number in the company's books; `amount_type` `fixed`
+  (`max_amount` is the amount of each debit, no `min_amount`) or `variable` (up to `max_amount`, from `min_amount`);
+  `frequency` `daily`, `weekly`, `monthly`, `quarterly`, `half_yearly` or `yearly`; `form` the signed mandate as
+  `{ file_name, content }` (a `.pdf`, `.jpg` or `.png`, base64, at most 1 MiB) for banks that take a scan. The answer's
+  `status` is `pending` (the payer's bank decides), `active` (with `mandate_reference`, which collections name),
+  `rejected` (with `reason`), `cancelled`, `expired` or `not_found`. `idempotency_key` is the caller's id of the
+  mandate: a repeated registration carries the same bank reference.
+- **Collections.** One debit of `amount` (positive, two decimals at most) into the connection's `account`, under the
+  mandate's `mandate_reference`, from `payer_iban`. `idempotency_key` is the caller's id of the instruction: the bridge
+  derives the bank's reference from it, so the same key never collects twice; a repeated request answers with the
+  first one's status. `status` is `pending`, `paid` (with `processed_on`), `bounced` (returned unpaid by the payer's
+  bank, with `reason`), `rejected` (refused by the bank, nothing debited) or `not_found` (the bank has nothing under
+  the key: it never arrived, and the same key may be sent again). `sent_on` is the day it was sent, where the bridge
+  searches the bank's records from.
+- **Money moves.** The bridge never repeats a collection on its own. An answer that does not come, or
+  `provider_unavailable` after the bank may have taken it, means "unknown": the caller asks the status with the same
+  key before anything else. Any other error means nothing was sent. A client the bank has not subscribed, or that
+  lacks the bank's codes for direct debits, answers `not_supported`.
 
 ## API
 
