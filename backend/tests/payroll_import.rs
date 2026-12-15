@@ -139,6 +139,12 @@ async fn payroll_register_import() {
     // --- Re-importing the month replaces the draft (with employer costs this time) -------------------
     go["rows"][1]["employer_costs"] = json!("300");
     go["rows"][1]["person_id"] = json!("98765432109876");
+    assert_eq!(ceo.call("POST", &import, Some(go.clone())).await.0, StatusCode::CONFLICT);
+    go["dry_run"] = json!(true);
+    go["expected_run"] = ceo.ok("POST", &import, Some(go.clone())).await["expected_run"].clone();
+    assert_eq!(go["expected_run"]["id"], r["id"]);
+    assert_eq!(go["expected_run"]["updated_at"], r["updated_at"]);
+    go["dry_run"] = json!(false);
     let again = ceo.ok("POST", &import, Some(go.clone())).await;
     assert_eq!(
         (again["replaced"].as_bool(), again["new_employees"].as_i64()),

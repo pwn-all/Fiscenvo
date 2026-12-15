@@ -460,7 +460,10 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    it, create the WPS file and mark it as paid exactly as for any other run. The ledger postings are
    the same.
 
-Re-importing a month replaces its draft run. If the run is already approved or paid, the import is
+Checking the register returns `expected_run` with the month, draft ID and revision. With no draft, the ID
+and revision are null. Repeat that object on import. A new, deleted or edited draft requires a fresh
+preview (`409 run_changed`). Clients omitting it can only import into an empty month.
+If the run is already approved or paid, the import is
 refused (`409 run_locked`). Approving, editing or marking a run paid checks that it is still in the
 state it was read in: if an import replaced the draft meanwhile, the action fails with
 `409 run_changed` instead of approving the new draft unseen. Nothing is written when a row has a problem. Importing and saving presets
@@ -618,7 +621,7 @@ All routes require Owner or Admin.
 | ------ | ---- | ------------- |
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
-| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
+| POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown?, expected_run? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, expected_run: { month, id, updated_at }, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?` |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |

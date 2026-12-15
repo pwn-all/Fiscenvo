@@ -234,6 +234,7 @@ export type WpsCompliance = { year: number; months: WpsMonth[]; ministry_checked
 export type PayrollImportReport = {
 	dry_run: boolean;
 	month: string;
+	expected_run: { month: string; id: string | null; updated_at: string | null };
 	existing_run: string | null;
 	replaces_draft: boolean;
 	rows: { row: number; match: 'employee_id' | 'person_id' | 'emirates_id' | 'iban' | 'name' | 'new' | 'unknown'; employee_id: string | null; name: string; gross: string; deductions: string; net: string; employer_costs: string; errors: Record<string, string> }[];

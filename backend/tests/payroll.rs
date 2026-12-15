@@ -2454,3 +2454,29 @@ async fn employee_deletion_waits_for_a_new_advance() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("employee_has_loans")));
     assert_eq!(tb_of(&mut w.ceo, &w.base, "2026-04-30", "accrual").await["1460"], Decimal::from(5000));
 }
+
+#[tokio::test]
+async fn payroll_import_replaces_only_the_previewed_draft() {
+    let Some(mut w) = Wps::new().await else { return };
+    let import = format!("{}/payroll/import", w.base);
+    let mut body =
+        json!({ "month": "2026-04", "dry_run": true, "rows": [{ "person_id": "12345678", "basic": "6000" }] });
+    let preview = w.ceo.ok("POST", &import, Some(body.clone())).await;
+    let draft = w.ceo.ok("POST", &format!("{}/payroll/runs", w.base), Some(json!({ "month": "2026-04" }))).await;
+    let url = w.runs(draft["id"].as_str().unwrap());
+    body["dry_run"] = json!(false);
+    body["expected_run"] = preview["expected_run"].clone();
+    assert_eq!(w.ceo.call("POST", &import, Some(body.clone())).await.0, StatusCode::CONFLICT);
+    body["dry_run"] = json!(true);
+    let preview = w.ceo.ok("POST", &import, Some(body.clone())).await;
+    body["dry_run"] = json!(false);
+    body["expected_run"] = preview["expected_run"].clone();
+    let edit = json!({ "updated_at": draft["updated_at"], "lines": [
+        { "employee_id": draft["lines"][0]["employee_id"], "variable": "300" }
+    ] });
+    let changed = w.ceo.ok("PUT", &url, Some(edit)).await;
+    assert_eq!(w.ceo.call("POST", &import, Some(body.clone())).await.0, StatusCode::CONFLICT);
+    body["month"] = json!("2026-05");
+    assert_eq!(w.ceo.call("POST", &import, Some(body)).await.0, StatusCode::CONFLICT);
+    assert_eq!(w.ceo.ok("GET", &url, None).await["totals"], changed["totals"]);
+}

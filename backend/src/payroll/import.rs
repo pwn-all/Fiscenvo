@@ -102,12 +102,30 @@ struct RowIn {
     monthly_gross: Option<Decimal>,
 }
 
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ExpectedRun {
+    month: String,
+    id: Option<Uuid>,
+    updated_at: Option<String>,
+}
+
+impl ExpectedRun {
+    fn new(month: time::Date, draft: Option<(Uuid, time::OffsetDateTime)>) -> Self {
+        Self {
+            month: month_key(month),
+            id: draft.map(|(id, _)| id),
+            updated_at: draft.map(|(_, at)| crate::rfc3339(at)),
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct ImportIn {
     month: String,
     rows: Vec<RowIn>,
     dry_run: bool,
+    expected_run: Option<ExpectedRun>,
     /// Create the employees the register names but the company does not have yet.
     create_unknown: bool,
 }
@@ -194,13 +212,14 @@ pub async fn import_register(
     }
     let mut employees = load_employees(&st, &ctx).await?;
     let known = employees.len();
-    let existing: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, status FROM payroll_runs WHERE company_id = $1 AND month = $2 AND kind = 'regular'")
-            .bind(ctx.id)
-            .bind(start)
-            .fetch_optional(&st.db)
-            .await?;
-    let locked = existing.as_ref().is_some_and(|(_, status)| status != "draft");
+    let existing: Option<(Uuid, String, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT id, status, updated_at FROM payroll_runs WHERE company_id = $1 AND month = $2 AND kind = 'regular'",
+    )
+    .bind(ctx.id)
+    .bind(start)
+    .fetch_optional(&st.db)
+    .await?;
+    let locked = existing.as_ref().is_some_and(|(_, status, _)| status != "draft");
 
     let max = Decimal::from(10_000_000);
     let mut lines = Vec::new();
@@ -359,7 +378,8 @@ pub async fn import_register(
     let total = |f: fn(&RunLine) -> Decimal| round2(lines.iter().map(f).sum());
     let mut report = json!({
         "dry_run": req.dry_run, "month": month_key(start),
-        "existing_run": existing.as_ref().map(|(_, s)| s.clone()), "replaces_draft": existing.is_some() && !locked,
+        "expected_run": ExpectedRun::new(start, existing.as_ref().map(|(id, _, at)| (*id, *at))),
+        "existing_run": existing.as_ref().map(|(_, s, _)| s), "replaces_draft": existing.is_some() && !locked,
         "rows": rows_out, "problems": problems, "new_employees": new_employees.len(),
         "totals": { "employees": lines.len(), "gross": total(RunLine::gross), "deductions": total(|l| l.deductions),
                     "net": total(RunLine::net), "employer_costs": total(|l| l.employer_costs) },
@@ -378,8 +398,19 @@ pub async fn import_register(
     let (id, data) = (Uuid::now_v7(), RunData { lines, source: Some("imported".into()), ..Default::default() });
     // Serialise with attendance applications, including a new register with no draft row to lock.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
+    let runs = super::load_runs_in(&mut *tx, &ctx).await?;
+    let draft = runs.iter().find(|r| r.kind == "regular" && r.month == start);
+    if draft.is_some_and(|r| r.status != "draft") {
+        return Err(AppError::conflict("run_locked", "This month's payroll run is already approved or paid"));
+    }
+    // A client that supplied no preview may only insert into an empty month.
+    let expected = req.expected_run.unwrap_or_else(|| ExpectedRun::new(start, None));
+    let changed = || AppError::conflict("run_changed", "Check the register again before replacing this month's draft");
+    if expected != ExpectedRun::new(start, draft.map(|r| (r.id, r.updated_at))) {
+        return Err(changed());
+    }
     let covered = data.lines.iter().map(|l| (l.employee_id, start)).collect();
-    for other in super::load_runs_in(&mut *tx, &ctx).await?.iter().filter(|r| r.month > start) {
+    for other in runs.iter().filter(|r| r.month > start) {
         super::check_attendance(&other.data.lines, &covered)?;
     }
     for x in new_employees {
@@ -391,16 +422,20 @@ pub async fn import_register(
             .await?;
     }
     super::keep_employees(&mut tx, &ctx, &data.lines.iter().map(|l| l.employee_id).collect::<Vec<_>>()).await?;
-    // Replace a draft; an approved or paid run (also one approved meanwhile) is never touched.
-    let replaced = sqlx::query(
-        "DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft' AND kind = 'regular'",
-    )
-    .bind(ctx.id)
-    .bind(start)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
+    let replaced = draft.is_some();
+    if let Some(draft) = draft {
+        sqlx::query(
+            "DELETE FROM payroll_runs WHERE company_id = $1 AND month = $2 AND status = 'draft' \
+             AND kind = 'regular' AND id = $3 AND updated_at = $4 RETURNING id",
+        )
+        .bind(ctx.id)
+        .bind(start)
+        .bind(draft.id)
+        .bind(draft.updated_at)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(changed)?;
+    }
     let updated_at = sqlx::query_scalar(
         "INSERT INTO payroll_runs (id, company_id, month, status, data) VALUES ($1, $2, $3, 'draft', $4) \
          ON CONFLICT (company_id, month) WHERE kind = 'regular' DO NOTHING RETURNING updated_at",
@@ -411,7 +446,7 @@ pub async fn import_register(
     .bind(seal_doc(&ctx.dek, "payroll_runs", id, &data))
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| AppError::conflict("run_locked", "This month's payroll run is already approved or paid"))?;
+    .ok_or_else(changed)?;
     let run = Run { id, month: start, status: "draft".into(), kind: "regular".into(), data, updated_at };
     tx.commit().await?;
     ctx.audit(
