@@ -38,6 +38,11 @@ both can open the companies that granted it. Replacing it revokes every grant at
 Stripe); Stripe pay links then answer 404 until an owner or admin saves Settings → Payments again, which
 makes a new grant (links created before keep their address).
 
+**`PLUGIN_KEY` and e-invoice status webhooks.** An owner may also let the server apply Flick's or A-Cube's status
+webhooks at once (`einvoice_grants`, made the same way; [E-INVOICING.md](E-INVOICING.md), "Status webhooks"). Without
+`PLUGIN_KEY` the switch is unavailable and statuses come from the automation run's checks; replacing the key revokes
+these grants too, and their webhook addresses: the owner turns it on again and gives the provider the new address.
+
 The two UNLOGGED tables skip the write-ahead log because they are written on almost every request.
 After a database crash or a failover to a replica they start empty. That only reopens a rate-limit
 window and the 5-minute window in which a captured request could be replayed, and a replay still

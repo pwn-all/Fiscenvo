@@ -748,6 +748,11 @@ impl EInvoiceState {
         self.env() == "live" && self.handed_over()
     }
 
+    /// `invoices.einvoice_ref_hash`: how a provider's webhook finds the document (`einvoices::hook_ref`).
+    pub fn ref_hash(&self) -> Option<[u8; 32]> {
+        self.asp_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(crate::einvoices::hook_ref)
+    }
+
     /// When the automation run (`einvoices::automate`) acts on it next: a queued document is handed over again
     /// 5 minutes after a failed attempt, doubling up to 6 hours; one whose status, delivery or reporting is still
     /// pending at the provider is checked again, more rarely as it ages (from 10 minutes up to 12 hours), for 30
@@ -1510,7 +1515,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         // next step, in plaintext for the automation run (migration 0105), always follow the sealed document.
         let stamp: Option<OffsetDateTime> = sqlx::query_scalar(
             "UPDATE invoices SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond'), \
-             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7 \
+             einvoice_status = $5, einvoice_next_at = $6, einvoice_due = $7, einvoice_ref_hash = $8 \
              WHERE id = $1 AND company_id = $2 AND updated_at = $4 RETURNING updated_at",
         )
         .bind(s.id)
@@ -1520,6 +1525,7 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
         .bind(s.issued().then_some(&s.doc.einvoice.status))
         .bind(s.issued().then(|| s.doc.einvoice.next_at()).flatten())
         .bind(due_unsent(&s.doc).filter(|_| s.issued()))
+        .bind(s.doc.einvoice.ref_hash().filter(|_| s.issued()).map(|h| h.to_vec()))
         .fetch_optional(&mut *tx)
         .await?;
         stamps.push(stamp.ok_or_else(changed)?);
@@ -3587,7 +3593,14 @@ async fn add_payment(
 
 /// Records a manual payment (used by the API and the AI agent).
 pub async fn record_payment(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: PaymentIn) -> AppResult<Stored> {
-    let (s, stale) = record_payment_replacing(st, ctx, id, req, None).await?;
+    ctx.require(Role::Accountant)?;
+    record_payment_on(st, ctx, load(st, ctx, id).await?, req).await
+}
+
+/// `record_payment` on the version `s` the caller loaded and checked: 409 `invoice_changed` if the invoice changed
+/// since, so a check of its payments still holds when the payment is written.
+pub async fn record_payment_on(st: &AppState, ctx: &CompanyCtx, s: Stored, req: PaymentIn) -> AppResult<Stored> {
+    let (s, stale) = record_payment_to(st, ctx, s, req, None).await?;
     crate::payments::switch_off(st, ctx, stale).await;
     Ok(s)
 }
@@ -3603,7 +3616,18 @@ pub async fn record_payment_replacing(
     replacing: Option<Uuid>,
 ) -> AppResult<(Stored, Option<String>)> {
     ctx.require(Role::Accountant)?;
-    let mut s = load(st, ctx, id).await?;
+    record_payment_to(st, ctx, load(st, ctx, id).await?, req, replacing).await
+}
+
+async fn record_payment_to(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut s: Stored,
+    req: PaymentIn,
+    replacing: Option<Uuid>,
+) -> AppResult<(Stored, Option<String>)> {
+    ctx.require(Role::Accountant)?;
+    let id = s.id;
     if let Some(cid) = s.doc.input.customer_id {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }

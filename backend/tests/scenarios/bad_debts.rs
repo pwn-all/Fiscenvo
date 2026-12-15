@@ -110,9 +110,7 @@ async fn a_payment_while_retention_is_held_recovers_the_bad_debt() {
     assert_eq!(d(&issued["totals"]["due"]), dec("9500"));
     check_books(u, &base, "2026-01-31", "January", Expect::default()).await;
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
-    // Relief needs the return's VAT paid (Decree-Law Art. 64(1)(a)): recorded in the FTA account.
-    let paid = json!({ "entry": "payment", "kind": "vat", "amount": "500", "on_date": "2026-02-25", "period_start": "2026-01-01" });
-    u.post(&p("tax-account/entries"), paid).await;
+    settle_vat(u, &base, "2026-01-01", "2026-02-25").await;
 
     let off = json!({ "date": "2026-07-15", "notified_on": "2026-07-14", "reason": "Insolvent" });
     u.post(&p(&format!("invoices/{a}/write-offs")), off).await;
@@ -172,13 +170,7 @@ async fn a_release_a_write_off_or_a_filed_recovery_rests_on_stays() {
     }
     let (a, b) = (&issued[0], &issued[1]);
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
-    // Relief needs the return settled by the claim (Decree-Law Art. 64(1)(a)): its VAT paid on time.
-    let account = u.get(&p("tax-account")).await;
-    let owed = account["obligations"].as_array().unwrap().iter().find(|o| o["period_start"] == "2026-01-01").unwrap()
-        ["outstanding"]
-        .clone();
-    let paid = json!({ "entry": "payment", "kind": "vat", "period_start": "2026-01-01", "on_date": "2026-02-25", "amount": owed });
-    u.post(&p("tax-account/entries"), paid).await;
+    settle_vat(u, &base, "2026-01-01", "2026-02-25").await;
     let release = |x: &str, date: &str| {
         (format!("{base}/invoices/{x}/retention/release"), json!({ "amount": "500", "date": date }))
     };

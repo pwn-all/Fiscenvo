@@ -170,16 +170,16 @@ type Collection = { id: string; invoice_id: string; mandate_id: string; status: 
 | GET | `/api/companies/:cid/direct-debits` | – | `Overview`. Viewer+ |
 | PUT | `/api/companies/:cid/direct-debits/settings` | `{enabled, account_id}` | `Overview`. Owner/admin; `422 account_id: required \| invalid` (no connection of it offers direct debits) |
 | GET | `/api/companies/:cid/direct-debits/mandates?customer_id=` | – | `Mandate[]` (newest first). Viewer+ |
-| POST | `/api/companies/:cid/direct-debits/mandates` | `{customer_id, payer: {name, iban, type, id_type, id_number, reference, mobile?, email?}, currency, start_date, expiry_date?, amount_type, max_amount, min_amount?, frequency, purpose?, form_file_id?}` | `Mandate`, registered with the bank. Owner/admin; `422` field errors (`currency: other_currency`: not the collection account's); `409 direct_debits_off \| direct_debits_unavailable \| sanctions_hold`; `bank_*` errors (a refusal keeps nothing; `502 bank_unavailable` keeps it `unknown`) |
-| POST | `/api/companies/:cid/direct-debits/mandates/:id/status` | – | `Mandate` as the bank says now. Accountant+; `409 mandate_status` (nothing to ask) |
+| POST | `/api/companies/:cid/direct-debits/mandates` | `{customer_id, payer: {name, iban, type, id_type, id_number, reference, mobile?, email?}, currency, start_date, expiry_date?, amount_type, max_amount, min_amount?, frequency, purpose?, form_file_id?}` | `Mandate`, registered with the bank. Owner/admin; `422` field errors (`currency: other_currency`: not the collection account's; `payer.iban: invalid` also for a non-UAE IBAN in AED; `payer.id_number: invalid` for an Emirates ID other than 15 digits from 784, dashes ignored); `409 direct_debits_off \| direct_debits_unavailable \| sanctions_hold`; `bank_*` errors (a refusal keeps nothing; `502 bank_unavailable` keeps it `unknown`) |
+| POST | `/api/companies/:cid/direct-debits/mandates/:id/status` | – | `Mandate` as the bank says now (a mandate cancelled meanwhile stays `cancelled`). Accountant+; `409 mandate_status` (nothing to ask), `409 key_rotated` (the company key was rotated while the bank answered: nothing kept, ask again) |
 | POST | `/api/companies/:cid/direct-debits/mandates/:id/send` | – | `Mandate`: an `unknown` registration sent again with the same key. Owner/admin |
 | POST | `/api/companies/:cid/direct-debits/mandates/:id/cancel` | – | `Mandate` (`cancelled`): an unconfirmed, pending or active one. Owner/admin; `409 mandate_status` |
 | GET | `/api/companies/:cid/direct-debits/collections?invoice_id=` | – | `Collection[]`. Viewer+ |
 | POST | `/api/companies/:cid/direct-debits/collections` | `{invoice_id, mandate_id, instalments: [{date, amount}]}` | `Collection` (`pending_approval` when the approval rule asks for it). Accountant+; `422 instalments: out_of_range \| above_due`, `instalments.<n>.date \| amount: out_of_range`; `409 not_issued \| mandate_not_active \| collection_open \| other_currency \| direct_debits_off` |
 | POST | `/api/companies/:cid/direct-debits/collections/:id/approve` | `{comment?, updated_at?}` | `Collection`. Admin or owner other than the requester (`409 own_document \| not_pending \| changed`) |
 | POST | `/api/companies/:cid/direct-debits/collections/:id/reject` | `{comment, updated_at?}` | Same |
-| POST | `/api/companies/:cid/direct-debits/collections/:id/send` | `{live}` (what the confirmation showed) | `Collection`: the due instalments sent. Owner/admin; `422 live: required`; `409 bank_mode_changed \| collection_status \| mandate_not_active \| no_instalment_due \| invoice_owes_less \| direct_debits_unavailable`; `bank_*` errors (`502 bank_unavailable`: kept `unknown`, never due again until the bank has nothing under its key for 15 minutes) |
-| POST | `/api/companies/:cid/direct-debits/collections/:id/status` | – | `Collection` as the bank says now; paid instalments recorded on the invoice. Accountant+ |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/send` | `{live}` (what the confirmation showed) | `Collection`: the due instalments sent. Owner/admin; `422 live: required`; `409 bank_mode_changed \| collection_status \| mandate_not_active \| no_instalment_due \| invoice_owes_less \| direct_debits_unavailable`; `bank_*` errors (`502 bank_unavailable`: kept `unknown`, never due again until the bank has nothing under its key for 15 minutes). Instalments go one at a time, each stored `unknown` just before it leaves; none starts after 8 minutes (the rest stay due) |
+| POST | `/api/companies/:cid/direct-debits/collections/:id/status` | – | `Collection` as the bank says now; paid instalments recorded on the invoice. Accountant+; `409 key_rotated` (as for mandates) |
 | POST | `/api/companies/:cid/direct-debits/collections/:id/cancel` | – | `Collection` (`cancelled`). Accountant+; `409 collection_at_bank \| collection_status` |
 
 Automation (`POST /automation/run`) asks the bank about open collections and pending mandates, at most every 15
@@ -1056,6 +1056,10 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | GET | `/api/companies/:cid/einvoicing/readiness` | – | `{checklist: [{item, done}], company: string[], customers: [{id, name, missing}], items: [{id, name, missing}]}` (customers and items with sales access) |
 | PUT | `/api/companies/:cid/einvoicing/changes/:id` | `{fta_confirmed_on?, asp_notified_on?, evidence?}` | the change `{id, changed_on, fields, fta_confirmed_on, asp_notified_on, evidence, fta_due, asp_due, open, exposure_aed}` (`exposure_aed`: CD 173/2026 item 4 for the days late from the mandatory date, none for a `b2c_only` company). Owner/admin; API tokens need `full`; audited `einvoicing.data_change_updated`. `422 …: out_of_range` for a date in the future, an FTA confirmation before the change, or the provider told before the FTA confirmed (the dates given checked against those already recorded) |
 | POST | `/api/companies/:cid/einvoicing/test` | – | `{ok: true}`; `424 asp_error` (owner/admin; API tokens need `full`) |
+| GET | `/api/companies/:cid/einvoicing/webhook` | – | `{available, on, has_secret, url, token_header}`: the provider's status webhooks applied at once ([E-INVOICING.md](E-INVOICING.md), "Status webhooks"). `available`: the server has `PLUGIN_KEY`; `url` (owners and admins, while `on`): the address to give Flick or A-Cube; `token_header`: where A-Cube's token goes |
+| PUT | `/api/companies/:cid/einvoicing/webhook` | `{on, secret?}` | same as GET. Owner only, browser session only (`403` for admins and API tokens). `on: true` grants the server the company key for this purpose (audited `einvoice.webhook_granted`); `secret`: Flick's signing secret or A-Cube's token, write-only (`einvoice.webhook_secret_updated`); `on: false` deletes the grant and rotates the company key (`einvoice.webhook_revoked`). Saving another provider, URL or account in `…/einvoicing` revokes it too. `409 webhooks_unsupported` (provider not Flick or A-Cube), `409 background_unavailable` (no `PLUGIN_KEY`), `422 secret: invalid` (16–256 printable characters) |
+| POST | `/api/einvoice-hooks/flick/:company/:secret` | Flick's webhook body | Public, for Flick. `401` without a valid `X-Flick-Signature` (`sha256=<hex HMAC-SHA256 of the raw body>`), `404` for an unknown or revoked address, `202` taken (the document it names is checked at once), `200` an event `id` already taken. 64 KiB at most, 120 a minute per company |
+| POST | `/api/einvoice-hooks/acube/:company/:secret` | A-Cube's webhook body | Public, for A-Cube: as Flick's, with the token in `X-Auth-Token` instead of a signature; dedupe by `eventId` |
 
 `provider` is `"none"`, `"sandbox"` (built-in simulator that accepts valid documents), `"http"`
 (generic connector, see `docs/E-INVOICING.md`), or a native adapter: `"acube"` (A-Cube) or `"flick"` (Flick
@@ -1432,9 +1436,11 @@ type Expense = ExpenseInput & {
   cash_blocked: boolean;        // the cash limit took its input tax at its tax point (recoverable_vat_aed is 0)
   // how the input tax the bill recovered changes after its tax point (`box9`, and `box10` for the reverse charge), each
   // in box 9's adjustment column of the return of `date` (TAX-FILING.md "Unpaid bills and cash payments"); future days
-  // while unpaid are what will happen unless it is paid by then. Residual VAT appears in the return's input_vat.
-  input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash"; box9: string; box10: string;
-                       suspended: string; cost: string }[];
+  // while unpaid are what will happen unless it is paid by then. Residual VAT counts at what its own period recovered,
+  // and input tax deferred until verified is held and released as the return does (company's own figures; a VAT
+  // group's return applies the group's percentage).
+  input_vat_changes: { date: string; reason: "unpaid" | "bad_debt" | "paid" | "cash" | "deferred" | "released";
+                       box9: string; box10: string; suspended: string; cost: string }[];
   // `reversal`, `corrects`, `payments` and `bad_debt_notice` are set by the server only (ignored in a body)
 };
 ```
@@ -1546,8 +1552,7 @@ type TaxSettings = {
                                   // out, unchanged; 422 rc_declarations: invalid)
   defer_unverified_vat: boolean;  // keep input VAT out of box 9 until the supplier and the supply are verified
                                   // (TAX-FILING.md "Deferring unverified input VAT"; PUT: left out, unchanged; a VAT
-                                  // group member's change: 409 vat_group_setting; the representative's goes to its
-                                  // members, audited with their ids)
+                                  // group member: its representative's value, another one 409 vat_group_setting)
   defer_set_by_group?: true;      // GET: a VAT group member, whose representative decides defer_unverified_vat
 };
 ```
@@ -1607,8 +1612,9 @@ Account-level, like consolidation, and only in a browser session (API tokens: `4
   or a member's last day. `422` field errors: `trn: invalid_trn`, `members: vat_group_members` (not exactly the
   consolidation group's companies, or fewer than two), `representative: invalid`, and per member
   `members.<company>.joined` (`invalid_date`, `not_period_start`, `period_locked`), `.left` (`invalid_date`,
-  `not_period_end`, `same_period` (joined and left within one period), `required` once the representative left,
-  `deregistered`, `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
+  `not_period_end`: not the last day of one of its own VAT periods and of the representative's, unless `fta_set`;
+  `same_period`: joined and left within one period; `required` once the representative left, `deregistered`,
+  `period_locked`), `.fta_set` (`invalid` for the representative), `.tin`
   (`vat_group_tin`: not VAT registered, no TIN of its own, the group TRN's or another member's), `.calendar`
   (`no_calendar`, `period_mismatch`); `409 vat_group_history` (another registration, TRN, representative or first
   day; a last day already set), `409 company_changed` (a member changed meanwhile). Audited `vat_group.updated`
@@ -1804,7 +1810,8 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 `correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`;
-Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, and for the R&D tax credit
+Corporate Tax: `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_losses_changed`
+(approved or filed earlier periods whose losses no longer add up after a disclosure), and for the R&D tax credit
 `ct_rd_claim_blocked`, `ct_rd_project_not_approved`, `ct_rd_clawback`, `ct_rd_forfeited_continuity`,
 `ct_rd_audit_required`, `ct_rd_claim_documents`.
 
@@ -1818,7 +1825,7 @@ still owing is `due`, then `overdue`), and the overview a `registration` block:
 | Method | Path | Body | Who | Effect |
 | ------ | ---- | ---- | --- | ------ |
 | GET | `/api/companies/:cid/filings/:kind/:start` | – | all | live figures (or the approved snapshot plus `changed_since_approval`); for a return submitted through a filing plugin, the plugin's answer as `integrator_answer`. Writes nothing |
-| PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?, ct_errors?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9 (any sign: every input tax adjustment), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`); box 10 has no adjustment column on EmaraTax (`422 adjustments.10: use_box_9`; a zero is dropped, and one stored before shows in `adjustments["9"]`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not before this return), `.box: invalid` (1a–1g, 3, 4, 5, 6, 9, 10), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today), `.box: already_disclosed` (a submitted voluntary disclosure corrected that box of that period); Excise `corrections` take boxes 1-5 and 7 (value and tax); Corporate Tax `ct_errors` (left out: unchanged): `[{period, increase, description}]`, at most 20, `422 ct_errors.N.period: invalid_date \| out_of_range` (an earlier Tax Period's first day) `\| already_disclosed`, `.increase` (0.01 and up), `.description: required \| too_long`; on another kind `corrections` (Corporate Tax), `ct_errors`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `ct_errors`, `prefilled`, `box7` |
+| PUT | `…/:kind/:start` | `{adjustments, corrections?, prefilled?, box7?, notes?, sbr_elected?, refund_requested?, ct_errors?}` | accountant+ | status `open`/`in_review` only. Editable VAT adjustments: 1a–1g (≤ 0: bad debt relief etc.), 9 (any sign: every input tax adjustment), and `7` (box 7's VAT alone, as before `box7`); the totals 8 and 11 are computed (`422 adjustments.8: invalid`); box 10 has no adjustment column on EmaraTax (`422 adjustments.10: use_box_9`; a zero is dropped, and one stored before shows in `adjustments["9"]`). VAT `prefilled` (left out: unchanged; all of it when sent): `{"2": {amount, vat}, "6": {amount, vat}}`, boxes 2 and 6 as EmaraTax shows them; box 2 zero or negative and only for a company in the Tax Refunds for Tourists Scheme (`422 prefilled.2: invalid`, `prefilled.2.amount \| .vat: out_of_range`); other keys `prefilled.N: invalid`. VAT `box7` (left out: unchanged): `{amount, vat, reference?, note}`, signed, the note required when not zero (`422 box7.note: required`, `box7.reference: too_long` above 50). VAT `corrections` (left out: unchanged): `[{period, box, amount, vat, note, found_on?}]`, at most 50, corrections of an earlier return added to the box's Amount and VAT columns ([TAX-FILING.md](TAX-FILING.md#corrections-of-earlier-returns)); `422 corrections.N.period: invalid_date \| out_of_range` (not the first day of a return before this one: a VAT period's, an excise month's), `.box: invalid` (1a–1g, 3, 4, 5, 9, 10; boxes 2 and 6 are prefilled on EmaraTax — import adjustments go in `box7`), `.vat: out_of_range` (boxes 4 and 5 have no VAT), `.note: required \| too_long`, `.found_on: invalid_date \| out_of_range` (after today), `.box: already_disclosed` (a submitted voluntary disclosure corrected that box of that period); Excise `corrections` take boxes 1-5 and 7 (value and tax); Corporate Tax `ct_errors` (left out: unchanged): `[{period, increase, description}]`, at most 20, `422 ct_errors.N.period: invalid_date \| out_of_range` (an earlier Tax Period's first day) `\| already_disclosed`, `.increase` (0.01 and up), `.description: required \| too_long`; on another kind `corrections` (Corporate Tax), `ct_errors`, `prefilled`, `box7: invalid`. The filing returns them as `corrections`, `ct_errors`, `prefilled`, `box7` |
 | POST | `…/:kind/:start/request-review` | – | accountant+ | status → `in_review`; emails owners, admins and accountants asking them to confirm the checklist |
 | POST | `…/:kind/:start/confirm` | `{item, note?, confirmed: boolean}` | accountant+ | ticks or unticks a checklist item; an item with `reason` needs the note (`422 note: required`) |
 | POST | `…/:kind/:start/ai-review` | – | accountant+ | runs the AI reviewer, stores `ai_review` (not on a `filed` return: `409 conflict`) |
@@ -1899,11 +1906,11 @@ reference are sealed, the dates plaintext.
 | PUT | `/api/companies/:cid/disclosures/:id` | as POST | accountant+ | `Disclosure` (an approved one goes back to draft; `409 submitted`) |
 | DELETE | `/api/companies/:cid/disclosures/:id` | – | accountant+ | `204` (`409 submitted`) |
 | POST | `/api/companies/:cid/disclosures/:id/approve` | – | admin+ | draft → `approved` |
-| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
+| POST | `/api/companies/:cid/disclosures/:id/submit` | `{reference, submitted_on}` | admin+ | Finalises the disclosure and records the tax difference in the FTA account. A change to Corporate Tax can be submitted even when credits keep the payable at zero, or when only its losses change. Errors include `422 reference`, `422 submitted_on` (invalid date, before `aware_on` or after today), `409 period_locked`, `409 no_difference`, `409 already_corrected` if a later return including a draft already corrects that period and box, and `409 disclosure_order` when dated before a disclosure of the same return already submitted (on the same day, one recorded later). |
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,
-Corporate Tax `taxable_income` (no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
+Corporate Tax `taxable_income` (taxable income before losses; no tax column). `aware_on` not after today; `reason` 1–2000 characters; `book_to` an
 expense or asset account of the chart (`422 book_to: invalid`; left out: nothing is booked for the tax). Audited
 `disclosure.created`, `.updated`, `.approved`, `.submitted`, `.deleted`, `.exported`.
 
@@ -1916,6 +1923,7 @@ type Disclosure = {
   rows: { box: string; amount: string; vat: string; note: string }[]; reason: string; audit_notified: boolean;
   notes: string | null; book_to: string | null; reference: string | null; approved: { by: string; at: string } | null;
   before: object; after: object;    // previously declared and corrected figures, including recalculated CT credits in `ct_result`
+                                    // and CT `income_before_losses` and `losses` ({available, used, created, forfeited, carried_forward})
   difference: string; route: "required" | "optional" | "next_return";
   penalty: { months: number; rate: string; rule: "2026" | "2021"; audit: boolean; amount: string };
   // rule "2026": 1% a month or part (rate), 15% more after an audit notice; "2021" (VAT and Excise submitted before

@@ -920,15 +920,54 @@ live provider is set up; a live transmission is final (`409 Already submitted`).
   rarely as the document ages (a quarter of its age, from 10 minutes up to 12
   hours), for 30 days after the provider took it. An answer that says nothing new writes nothing: no new
   version, no amendment. Documents submitted before this release are checked once they are refreshed or changed.
-  Providers' webhooks are not taken in: these checks are the source of status. A-Cube's UAE event destinations
-  authenticate with a shared token only ([Securing webhooks](https://docs.acubeapi.com/documentation/gov-ae/webhooks/security);
-  its Ed25519 [HTTP signatures](https://docs.acubeapi.com/documentation/common/http-signature) are not documented for
-  the UAE service), and tax reporting sends no event. Flick signs its UAE webhooks (`X-Flick-Signature`, an
-  HMAC-SHA256 of the body under a secret shown once; delivered at least once, the event `id` deduplicates:
-  [API reference](https://developer.flick.network/api-references/regional/uae/reference), *Webhooks*). Either way the
-  server holds no company key: an event could reach the sealed invoice only at the next automation run, which asks
-  the provider anyway. Applying it at once would need a background grant like the Stripe pay page's, which is the
-  owner's decision and is not built.
+- **Status webhooks: applied at once** (Settings → E-invoicing, *Apply provider status at once*, Flick and A-Cube,
+  owner only; optional). Without it the checks above are the source of status, as before. With it the provider tells
+  the server which document changed and the server asks the provider about it at once, through the same check
+  (`refresh`, under the document's lease: `409 einvoice_busy` meanwhile, so never two writers at once; a busy
+  document is tried again after 5 and 10 seconds). Nothing in the webhook is believed but *which document*: the
+  status comes from the provider's own answer, so a forged or replayed event can at worst cause one more check.
+  - **What it needs.** The server holds no company key, so the owner grants one, as for Stripe's pay page: the
+    company key sealed to a token of its own whose secret is wrapped under the operator's `PLUGIN_KEY`
+    ([SECURITY-MODEL.md](SECURITY-MODEL.md), "E-invoice status webhooks"). Only the owner turns it on, in a session
+    of their own (admins see it and the address; API tokens never reach it); without `PLUGIN_KEY` it is refused
+    (`409 background_unavailable`). It acts with the owner's role capped at accountant and only for this: opening a
+    document a webhook names, asking the provider and recording the answer. Audited as `einvoice.webhook_granted`,
+    `einvoice.webhook_secret_updated` and `einvoice.webhook_revoked` (identifiers only).
+  - **Ends.** Turning it off deletes the sealed copy and rotates the company key. Another provider, endpoint URL or
+    account revokes it as well (`reason: provider_changed`), a replaced `PLUGIN_KEY` revokes it at start-up, and it
+    stops working when the owner who granted it leaves the company. A rotated company key keeps it (the sealed
+    copy is re-sealed, as every token's); a backup does not carry it (restored companies grant it again).
+  - **Address and secret.** The settings show the address to give the provider:
+    `https://<server>/api/einvoice-hooks/<flick|acube>/<company>/<secret>`, where the secret is derived from
+    `PLUGIN_KEY` and the grant (a new grant makes a new address; only owners and admins see it). The owner pastes the
+    provider's webhook secret, which is write-only and kept encrypted under `PLUGIN_KEY` so it is checked before the
+    company is opened. Unknown or revoked addresses answer `404`, a bad signature or token `401`, anything else
+    `202` (or `200` for an event already taken); bodies above 64 KiB are refused, 120 calls a minute per company.
+  - **Flick** signs each delivery: `X-Flick-Signature: sha256=<hex HMAC-SHA256 of the raw body>` under the
+    subscription's signing secret (`whsec_…`, shown once when the subscription is made or its key rotated:
+    [API reference](https://developer.flick.network/api-references/regional/uae/reference), *Webhooks*). In Flick,
+    create a subscription with the address for `document.completed` and `document.failed` (or the stage events
+    `document.reporting.*` and `document.exchange.*`, not both levels), then paste its secret. The signature is
+    checked over the raw body in constant time before anything is parsed. Flick's reference does not say whether
+    the HMAC key is the secret as shown or the 256 bits it encodes, so either is accepted. Used from the body: `id`
+    (deduplication) and `data.document_id`; `document.received` (`direction: incoming`) is left to the inbound
+    feed.
+  - **A-Cube** signs nothing for its UAE service and authenticates event destinations with a shared token only
+    ([Securing webhooks](https://docs.acubeapi.com/documentation/gov-ae/webhooks/security)). Because a webhook only
+    names a document, that is enough: in A-Cube, create event destinations (`POST /event-destinations`) for
+    `invoice.outbound` and `credit_note.outbound` with the address as `target`, `"authType": "header"`,
+    `"authKey": "X-Auth-Token"` and a token of your own (16 to 256 characters) as `authToken`, and paste the same
+    token here; it is compared in constant time. Used from the body: `eventId` and `invoiceUuid` or
+    `creditNoteUuid` (`documentId` in destinations made before 20 November 2026,
+    [Webhook Event Types](https://docs.acubeapi.com/documentation/gov-ae/webhooks/types)); `*.inbound`,
+    `document.received` and `legal_entity.*` are ignored.
+  - **Finding the document.** Both providers deliver at least once: an event `id` is taken once per company (kept
+    30 days). The document is found by the provider's reference, through a SHA-256 of it kept next to the sealed
+    document (`invoices.einvoice_ref_hash`), in the company of the address only; a document of another company or
+    of none is ignored and logged without content. Documents handed over before this release get that hash at their
+    next check. The document is first marked for the next automation run, then checked at once in the background
+    (the provider is answered without waiting): whatever stops the check (the provider down, the document busy, the
+    granting owner gone), the automation run asks.
 - **Several at once.** Invoices → filter *E-invoices to send* → **Send n e-invoices** (`POST
   /einvoices/submit`): not sent yet, queued, or validated only in a sandbox or test service.
 - **Alerts.** A refusal (*rejected*, *failed*) in the live environment emails the owners and admins

@@ -257,6 +257,8 @@ pub const PUBLIC: &[&str] = &[
     "/api/pay/{install}/{invoice}/{token}",
     "/api/inbound/{token}",
     "/api/plugin-hooks/{install}/{name}/{secret}",
+    "/api/einvoice-hooks/flick/{id}/{secret}",
+    "/api/einvoice-hooks/acube/{id}/{secret}",
     "/api/messengers/telegram",
     "/api/messengers/telegram/{bot}",
     "/api/messengers/whatsapp",
@@ -1513,6 +1515,10 @@ mod ladder {
         if role == Role::Admin && OWNER_ONLY.contains(&template) {
             return Some("owner only");
         }
+        // The background grant for the provider's status webhooks: admins see it, only an owner grants it.
+        if role == Role::Admin && write && template == "einvoicing/webhook" {
+            return Some("owner only");
+        }
         None
     }
 
@@ -2367,6 +2373,9 @@ pub mod public {
         ("/api/pay/{install}/{invoice}/{token}", "POST", "{}", &[404]),
         ("/api/inbound/{token}", "POST", "<Invoice/>", &[404]),
         ("/api/plugin-hooks/{install}/{name}/{secret}", "POST", "{}", &[404]),
+        // E-invoice status webhooks (docs/E-INVOICING.md "Checks"): no grant behind a guessed address.
+        ("/api/einvoice-hooks/flick/{id}/{secret}", "POST", "{}", &[404]),
+        ("/api/einvoice-hooks/acube/{id}/{secret}", "POST", "{}", &[404]),
         // Webhooks of messengers and Twilio: an unsigned or unknown call does nothing.
         ("/api/messengers/telegram", "POST", "{}", &[200, 401, 403, 404]),
         ("/api/messengers/telegram/{bot}", "POST", "{}", &[401, 403, 404]),

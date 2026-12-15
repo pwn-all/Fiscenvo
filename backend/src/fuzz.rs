@@ -2011,6 +2011,8 @@ mod hooks {
             r#"{"update_id":1,"message":{"chat":{"id":42,"type":"private"},"text":"**hi** <b>&"}}"#,
             r#"{"update_id":2,"callback_query":{"id":"x","data":"c:018f0000-0000-7000-8000-000000000000","message":{"chat":{"id":42}}}}"#,
             r#"{"entry":[{"changes":[{"value":{"metadata":{"phone_number_id":"1"},"messages":[{"id":"w1","from":"9715","text":{"body":"hi"}}]}}]}]}"#,
+            r#"{"id":"evt_1","event":"document.completed","data":{"document_id":"01a02885-b49b-7e49-a972-f76ed024bf03","direction":"outgoing"}}"#,
+            r#"{"eventId":"e1","eventType":"invoice.outbound","status":"accepted","invoiceUuid":"u1"}"#,
         ]);
         const D: &[&[u8]] =
             &[b"\"id\":", b"9223372036854775808", b"-1", b"null", b"[", b"{", b"**", b"<", b"&", b"\"private\""];
@@ -2022,6 +2024,12 @@ mod hooks {
                 let stripped = html.replace("<b>", "").replace("</b>", "");
                 assert!(!stripped.contains('<') && !stripped.contains('>'), "{html}");
             }
+            for provider in ["flick", "acube"] {
+                if let Some(e) = crate::einvoices::hook_event(provider, b) {
+                    assert!(!e.id.is_empty() && e.id.len() <= 100 && !e.document.is_empty() && e.document.len() <= 100);
+                }
+            }
+            let _ = crate::einvoices::flick_signed("whsec_x", b, Some(&lossy(b)));
             let s = lossy(b);
             let _ = crate::messengers::telegram_html(&s);
             let _ = crate::calls::parse_key(&s);

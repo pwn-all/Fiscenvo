@@ -306,7 +306,7 @@ pub async fn archive_return(
 ) -> AppResult<Vec<uuid::Uuid>> {
     let folder = period_folder(st, ctx, kind, p).await?;
     let mut ids = Vec::new();
-    let (name, csv, seal) = crate::faf::file(st, ctx, p.start, p.end, kind == "excise").await?;
+    let (name, csv, seal) = crate::faf::file(st, ctx, p.start, p.end, kind == "excise", false).await?;
     ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
     ids.push(
         crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,
@@ -359,7 +359,9 @@ pub async fn archive_or_log(st: &AppState, ctx: &CompanyCtx, kind: &str, p: crat
 }
 
 /// When the books are closed to `until`: the VAT audit file (and the Excise one of a registered company) of the days
-/// closed `[from, until]` with their seals and the audit trail, in "Tax archive/Books closed <from> – <until>".
+/// closed `[from, until]` with their seals and the audit trail, in "Tax archive/Books closed <from> – <until>". The VAT
+/// file is of the company's own books: a VAT group's member closes its books without the representative and across the
+/// days it joined or left, and the group's file is kept with the group's return (`archive_return`).
 pub async fn archive_books(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -373,7 +375,7 @@ pub async fn archive_books(
     let mut ids = Vec::new();
     let excise = crate::excise::load_profile(st, ctx).await?.registered;
     for excise in [false, true].into_iter().filter(|x| !x || excise) {
-        let (name, csv, seal) = crate::faf::file(st, ctx, from, until, excise).await?;
+        let (name, csv, seal) = crate::faf::file(st, ctx, from, until, excise, true).await?;
         ids.push(crate::files::archive_file(st, ctx, folder, &name, csv.as_bytes(), "text/csv").await?);
         ids.push(
             crate::files::archive_file(st, ctx, folder, &format!("{name}.seal"), seal.as_bytes(), "text/plain").await?,

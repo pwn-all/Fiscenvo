@@ -1183,6 +1183,9 @@ async fn remove(
     {
         return Err(AppError::conflict("file_in_use", "An excise item relies on this laboratory report"));
     }
+    if crate::direct_debits::form_in_use(&st, &ctx, id).await? {
+        return Err(AppError::conflict("file_in_use", "It is the signed form of a direct-debit mandate"));
+    }
     crate::trash::move_to_trash(&st, &ctx, "file", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

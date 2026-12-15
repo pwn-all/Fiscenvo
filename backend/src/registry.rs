@@ -513,6 +513,7 @@ pub fn public_routes() -> Router<AppState> {
         .merge(crate::calls::public_routes())
         .merge(crate::plugins::public_routes())
         .merge(crate::payments::public_routes())
+        .merge(crate::einvoices::public_routes())
         .merge(crate::recruit::public_routes())
         .merge(crate::files::links::public_routes())
 }
