@@ -1655,6 +1655,7 @@ async fn evidence_of_input_tax() {
     let xml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/supplier-invoice.xml"))
         .unwrap()
         .replace("2026-12-10", "2027-04-01")
+        .replace("2027-01-09", "2027-05-01")
         .replace("GP-2026-0412", &format!("EI-{run}"))
         .replace("100123456700003", "100765432100003");
     let inbound = b.ok("POST", &format!("{base}/inbound"), Some(json!({ "xml": xml }))).await;
@@ -2224,12 +2225,16 @@ async fn registration_thresholds_and_the_exempt_person_deadline() {
         let body = json!({ "kind": "invoice", "customer_id": walk_in["id"], "issue_date": day, "currency": "AED",
             "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "Design work", "item_type": "S",
             "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": category,
-            "exemption_code": (category == "E").then_some("DL8.46.2") }] });
+            "exemption_code": (category == "E").then_some("DL8.46.2") }],
+            "adjustments": if price=="370000.00" {json!([
+                {"charge":true,"amount":"10000","reason":"Freight","tax_category":"O"},
+                {"charge":false,"amount":"5000","reason":"Discount","tax_category":"O"}
+            ])} else { json!([]) } });
         let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
         b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
     };
     // 375,000.00 of supplies, and 500,000 of exempt ones: not above the threshold.
-    sale(&mut b, "375000.00", "O").await;
+    sale(&mut b, "370000.00", "O").await;
     sale(&mut b, "500000", "E").await;
     let reg = b.ok("GET", &format!("{base}/filings"), None).await["registration"].clone();
     assert_eq!((reg["supplies"].as_str(), reg["status"].as_str()), (Some("375000.00"), Some("voluntary")), "{reg}");
@@ -2293,7 +2298,7 @@ async fn input_vat_deferred_until_verified() {
         .ok(
             "POST",
             &format!("{base}/suppliers"),
-            Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai })),
+            Some(json!({ "name": "Echo Trading", "trn": "100000000005003", "address": dubai, "expected_annual_aed":"120000" })),
         )
         .await;
     let buy = async |b: &mut Browser, date: &str, net: &str| {
@@ -2305,7 +2310,7 @@ async fn input_vat_deferred_until_verified() {
         id(&b.ok("POST", &format!("{base}/expenses"), Some(body)).await)
     };
     let before = buy(&mut b, "2026-09-30", "12000").await;
-    let after = buy(&mut b, "2026-10-05", "12000").await;
+    let after = buy(&mut b, "2026-10-05", "8000").await;
     let q4 = format!("{base}/filings/vat/2026-10-01");
     let box9 = |r: &Value| {
         let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
@@ -2313,32 +2318,39 @@ async fn input_vat_deferred_until_verified() {
     };
     // Off: as before this setting existed.
     let off = b.ok("GET", &q4, None).await;
-    assert_eq!(box9(&off), ("600.00".to_string(), "0.00".to_string()));
+    assert_eq!(box9(&off), ("400.00".to_string(), "0.00".to_string()));
     assert!(off["vat"].get("input_vat").is_none() && off["deferred_input_tax"].is_null());
-    // On: 600.00 out of box 9 and in 1310; the purchase of 30 September is never deferred.
+    // On: 400.00 out of box 9 and in 1310; the purchase of 30 September is never deferred.
     let settings = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": true });
     assert_eq!(b.ok("PUT", &format!("{base}/tax-settings"), Some(settings)).await["defer_unverified_vat"], true);
     let on = b.ok("GET", &q4, None).await;
-    assert_eq!(box9(&on), ("600.00".to_string(), "-600.00".to_string()), "{}", on["vat"]);
-    assert_eq!(on["deferred_input_tax"], "600.00");
+    assert_eq!(box9(&on), ("400.00".to_string(), "-400.00".to_string()), "{}", on["vat"]);
+    assert_eq!(on["deferred_input_tax"], "400.00");
     assert_eq!(refs_of(&on, "input_tax_deferred").unwrap().1, vec![after.clone()]);
     assert!(refs_of(&on, "input_tax_supplier_unverified").unwrap().1.contains(&after));
-    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "600.00");
+    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "400.00");
     let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
     assert_eq!(box9(&q3).1, "0.00", "dated 30 September: {before}");
     // Q4 filed with it deferred; the checks completed afterwards: Q1 2027 takes it, once, and Q4 stays as filed.
     file_vat(&mut b, &base, "2026-10-01", "2027-01-15").await;
+    let profile = format!("{base}/suppliers/{}", id(&echo));
+    let mut lower = echo.clone();
+    lower["expected_annual_aed"] = json!("80000");
+    b.ok("PUT", &profile, Some(lower)).await;
+    assert_eq!(balance(&mut b, &base, "2026-12-31", "1310").await, "400.00");
+    assert_eq!(box9(&b.ok("GET", &format!("{base}/filings/vat/2027-01-01"), None).await).1, "400.00");
+    b.ok("PUT", &profile, Some(echo.clone())).await;
     let check = json!({ "performed_on": fiscenvo::filings::today().to_string(), "person": "legal", "incorporation": true,
                         "identity_document": true, "premises": "visit", "premises_fit": true });
     b.ok("POST", &format!("{base}/suppliers/{}/checks", id(&echo)), Some(check)).await;
     let supply = json!({ "commercial_reason": "Our regular wholesaler", "market_price": true, "licensed_activity": true, "goods_origin": true });
     b.ok("PUT", &format!("{base}/expenses/{after}/verification"), Some(supply)).await;
     let filed = b.ok("GET", &q4, None).await;
-    assert_eq!((box9(&filed).1.as_str(), filed["status"].as_str()), ("-600.00", Some("filed")));
+    assert_eq!((box9(&filed).1.as_str(), filed["status"].as_str()), ("-400.00", Some("filed")));
     let q1 = format!("{base}/filings/vat/2027-01-01");
     for _ in 0..2 {
         let r = b.ok("GET", &q1, None).await;
-        assert_eq!((box9(&r).1.as_str(), r["released_input_tax"].as_str()), ("600.00", Some("600.00")), "{}", r["vat"]);
+        assert_eq!((box9(&r).1.as_str(), r["released_input_tax"].as_str()), ("400.00", Some("400.00")), "{}", r["vat"]);
     }
     assert_eq!(balance(&mut b, &base, "2027-03-31", "1310").await, "0.00");
     // Owners and admins switch it.

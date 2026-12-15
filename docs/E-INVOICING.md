@@ -378,7 +378,8 @@ e-invoicing system.
   the official sample *Self Billing.xml*. It is submitted to our ASP like any e-invoice.
 - **Books:** it is our purchase. Issuing books it as an expense in the same step, exactly as a received
   supplier e-invoice is converted ([INBOUND.md](INBOUND.md)), with the XML attached: input VAT (box 9),
-  the payable, the expense category suggested from the lines. Pay it and change its category on that
+  the payable and the expense category suggested from the lines. Unpaid amounts become open bills due on the
+  invoice due date. Issuing the document moves no bank funds. Pay it and change its category on that
   expense (*Open the purchase*). Self-billed invoices never appear among sales, receivables, payment
   links, the customer portal or the sales VAT boxes.
 - PDF and print are headed by the supplier, billed to us, titled **Tax Invoice raised by buyer** /

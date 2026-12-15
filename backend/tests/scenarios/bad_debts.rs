@@ -50,6 +50,11 @@ async fn bad_debts_written_off_and_partly_recovered() {
     check_books(u, &base, "2026-01-31", "January", Expect::default()).await;
     check_vat(u, &base, "2026-01-01", "2026-01-31", "January").await;
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
+    u.post(
+        &p("tax-account/entries"),
+        json!({"entry":"payment","kind":"vat","amount":"600","on_date":"2026-02-20","period_start":"2026-01-01"}),
+    )
+    .await;
 
     // --- July: both debts written off after six months, the customer told first ---------------------------------
     let off = |date: &str, notified: &str| json!({ "date": date, "notified_on": notified, "reason": "Insolvent" });
@@ -104,6 +109,9 @@ async fn a_payment_while_retention_is_held_recovers_the_bad_debt() {
     assert_eq!(d(&issued["totals"]["due"]), dec("9500"));
     check_books(u, &base, "2026-01-31", "January", Expect::default()).await;
     file_vat(u, &base, "2026-01-01", "FTA-JAN", "2026-02-20").await;
+    // Relief needs the return's VAT paid (Decree-Law Art. 64(1)(a)): recorded in the FTA account.
+    let paid = json!({ "entry": "payment", "kind": "vat", "amount": "500", "on_date": "2026-02-25", "period_start": "2026-01-01" });
+    u.post(&p("tax-account/entries"), paid).await;
 
     let off = json!({ "date": "2026-07-15", "notified_on": "2026-07-14", "reason": "Insolvent" });
     u.post(&p(&format!("invoices/{a}/write-offs")), off).await;

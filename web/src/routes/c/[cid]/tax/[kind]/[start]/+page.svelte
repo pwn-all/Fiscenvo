@@ -6,7 +6,7 @@
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
-	import { sumAmounts } from '#lib/calc.ts';
+	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { rdBody, rdErrors, rdInputs } from '#lib/ct.ts';
@@ -297,21 +297,22 @@
 	}
 
 	// Check references point at expenses or invoices depending on the check.
+	const source = (id: string) => f?.ref_companies?.[id] ?? cid;
 	const refHref = (code: string, id: string) =>
 		code.startsWith('expense_') ||
 		code.startsWith('input_tax_') ||
 		code.startsWith('cash_') ||
 		['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'input_tax_recovered_late'].includes(code)
-			? `/c/${cid}/expenses?open=${id}`
-			: code === 'bank_income'
-				? `/c/${cid}/bank`
+			? `/c/${source(id)}/expenses?open=${id}`
+			: code.startsWith('bank_income')
+				? `/c/${source(id)}/bank`
 				: code.startsWith('correction_')
-					? `/c/${cid}/tax/vat/${id}`
+					? `/c/${source(id)}/tax/vat/${id}`
 					: code === 'income_outside_documents'
-						? `/c/${cid}/accounting?tab=journal`
+						? `/c/${source(id)}/accounting?tab=journal`
 						: code === 'excise_content_missing'
-							? `/c/${cid}/items?open=${id}`
-							: `/c/${cid}/invoices/${id}`;
+							? `/c/${source(id)}/items?open=${id}`
+							: `/c/${source(id)}/invoices/${id}`;
 	const title = $derived(kind === 'vat' ? t('tx.vat_return') : kind === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const sevTone = { info: 'info', warning: 'warn', error: 'danger' } as const;
 	const show = (v: string | null | undefined) => (v === null || v === undefined ? '—' : money(v));
@@ -451,7 +452,12 @@
 												<td class="num" data-label={t('fw.col_amount')}>{money(r.amount)}</td>
 												<td class="num" data-label={t('fw.col_vat')}>{money(r.vat)}</td>
 												<td class="num" data-label={t('fw.col_adjustment')}>
-													{#if editable}{@render adjInput(online ? r.box : id, t('fw.col_adjustment'))}{:else}{money(r.adjustment)}{/if}
+													{#if editable}
+														{@const key = online ? r.box : id}
+														{@const automatic = automaticAdjustment(r.adjustment, f.adjustments[key])}
+														{@render adjInput(key, t('fw.col_adjustment'))}
+														{#if automatic !== '0.00'}<span class="hint block">{t('bd.box_plus', { amount: money(automatic) })}</span>{/if}
+													{:else}{money(r.adjustment)}{/if}
 												</td>
 											</tr>
 										{/each}
@@ -505,7 +511,7 @@
 								<tbody>
 									{#each f.vat.input_vat.changes as c, i (i)}
 										<tr>
-											<td class="nowrap"><a href="/c/{cid}/expenses?open={c.expense_id}">{date(c.date)}</a></td>
+											<td class="nowrap"><a href="/c/{source(c.expense_id)}/expenses?open={c.expense_id}">{date(c.date)}</a></td>
 											<td>{tc('ivat.reason', c.reason)}</td>
 											<td class="num nowrap">{money(sumAmounts([c.box9, c.box10]))}</td>
 										</tr>

@@ -145,7 +145,7 @@ async fn write_off(
             return Err(AppError::field("notice_file_id", "invalid"));
         }
     }
-    ensure_reported(&st, &ctx, &s).await?;
+    ensure_reported(&st, &ctx, &s, date).await?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
@@ -173,7 +173,7 @@ async fn write_off(
 /// `409 vat_not_reported` unless the return of the supply's period is filed: the relief adjusts output tax "paid for
 /// any previous Tax Period" (Art. 64(1)). A document brought over at a cut-over was reported in the previous app's
 /// returns (docs/MIGRATION.md).
-async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
+async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored, date: Date) -> AppResult<()> {
     if s.imported.is_some() {
         return Ok(());
     }
@@ -181,16 +181,53 @@ async fn ensure_reported(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResu
         || AppError::conflict("vat_not_reported", "The VAT return of this invoice's period is not filed yet");
     let supplied = crate::filings::tax_date(s).ok_or_else(not_reported)?;
     // By the dates of the return filed: the tax calendar may have changed since (monthly to quarterly).
-    let filed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start <= $2 \
-         AND $2 <= period_end AND status IN ('filed', 'submitted')) \
-         OR EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND period_start <= $2 AND $2 <= period_end)",
+    let mut filer = ctx.id;
+    if let Some(group) = crate::vat_group::load(st, ctx).await?
+        && group.member(ctx.id).is_some_and(|m| m.covers(supplied))
+        && group.representative != ctx.id
+    {
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 \
+             AND $2 BETWEEN period_start AND period_end)",
+        )
+        .bind(ctx.id)
+        .bind(supplied)
+        .fetch_one(&st.db)
+        .await?;
+        if !locked {
+            return Err(not_reported());
+        }
+        filer = group.representative;
+    }
+    let start: Date = sqlx::query_scalar(
+        "SELECT period_start FROM filings WHERE company_id = $1 AND kind = 'vat' \
+         AND $2 BETWEEN period_start AND period_end AND status = 'filed'",
     )
-    .bind(ctx.id)
+    .bind(filer)
     .bind(supplied)
-    .fetch_one(&st.db)
-    .await?;
-    if filed { Ok(()) } else { Err(not_reported()) }
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(not_reported)?;
+    // Art. 64(1)(a): settlement (including offsets or nothing payable) by the claim date.
+    let cutoff = date.min(crate::filings::today());
+    let mut entries = crate::tax_account::load(&st.db, filer).await?;
+    // A return filed before the FTA account was kept has no assessment to settle: being filed is all it shows.
+    if !entries
+        .iter()
+        .any(|e| e.entry == "assessed" && e.kind == "vat" && e.period_start == Some(start) && e.disclosure_id.is_none())
+    {
+        return Ok(());
+    }
+    entries.retain(|e| e.on_date <= cutoff);
+    let account = crate::tax_account::compute(&entries, cutoff);
+    if account.obligation("vat", start).is_some_and(|o| o.outstanding.is_zero()) {
+        Ok(())
+    } else {
+        Err(AppError::conflict(
+            "vat_unpaid",
+            "Record settlement of the VAT return in the FTA account before claiming relief",
+        ))
+    }
 }
 
 /// Takes a write-off back (entered by mistake): its own date and the dates of the payments that recovered it must be

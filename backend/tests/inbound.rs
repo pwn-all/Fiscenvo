@@ -367,6 +367,7 @@ async fn sale(
             "POST",
             &format!("{seller}/customers"),
             Some(json!({ "kind": "business", "name": format!("Buyer {trn}"), "legal_name": format!("Buyer {trn} LLC"), "trn": trn,
+                         "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "DED",
                          "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
         )
         .await;
@@ -489,7 +490,7 @@ async fn received_from_the_provider_and_checked_before_booking() {
     let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
     // A reference longer than 1 KB (the stored, indexed one) is skipped.
     let long = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Lead", "150", "S")]).await;
-    fake.lock().unwrap().bridge = vec![("br-1".into(), d), ("x".repeat(1025), long)];
+    fake.lock().unwrap().bridge = vec![("ac-in-3".into(), d), ("x".repeat(1025), long)];
     let bridge =
         json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
     ceo.ok("PUT", &einv, Some(bridge)).await;
@@ -576,6 +577,32 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
             .unwrap();
     };
 
+    let service = sale(&mut ceo, &seller, ours, "2027-04-01", "AED", &[("Services", "10000", "O")]).await;
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":service}))).await;
+    let path = format!("{buyer}/inbound/{}", doc["id"].as_str().unwrap());
+    let shown = ceo.ok("GET", &format!("{path}?treatment=reverse_charge&category=rent"), None).await;
+    assert_eq!(shown["preview"][0]["category"], "rent");
+    let recorded =
+        ceo.ok("POST", &format!("{path}/convert"), Some(json!({"treatment":"reverse_charge","category":"rent"}))).await;
+    assert_eq!(shown["preview"][0]["vat_amount"], "500.00");
+    assert_eq!(shown["preview"][0]["vat_amount"], recorded["expense"]["vat_amount"]);
+    // A documented advance settles only its own share. Applying it does not pay it a second time.
+    let advance = json!({
+        "date":"2026-10-02", "supplier_name":"Falcon Trading LLC", "supplier_trn":"100123456700003",
+        "description":"Advance", "category":"supplier_advance", "currency":"AED", "net_amount":"200",
+        "vat_amount":"0", "treatment":"out_of_scope", "payment_method":"bank_transfer"
+    });
+    let advance = ceo.ok("POST", &format!("{buyer}/expenses"), Some(advance)).await;
+    let partial = sale(&mut ceo, &seller, ours, "2026-11-30", "AED", &[("Goods", "1000", "S")]).await.replace(
+        r#"<cbc:PayableAmount currencyID="AED">1050.00"#,
+        r#"<cbc:PrepaidAmount currencyID="AED">200.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">850.00"#,
+    );
+    let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":partial}))).await;
+    let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
+    assert_eq!(doc["advances"][0]["id"], advance["id"]);
+    let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
+    assert_eq!(booked["expense"]["open_balance"], "850.00");
+    assert_eq!(booked["expense"]["payments"][0]["method"], "advance");
     // The seller issues its domestic reverse-charge supply without the buyer's declarations on file (warned only).
     let mut settings = calendar.clone();
     settings["rc_declarations"] = json!("warn");

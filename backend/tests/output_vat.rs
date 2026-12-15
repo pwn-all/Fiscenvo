@@ -82,7 +82,13 @@ async fn file_vat(owner: &mut Browser, base: &str, start: &str, filed_at: &str) 
         owner.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
     }
     owner.ok("POST", &format!("{path}/approve"), None).await;
-    owner.ok("POST", &format!("{path}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": filed_at }))).await;
+    owner
+        .ok(
+            "POST",
+            &format!("{path}/mark-filed"),
+            Some(json!({ "reference": "FTA-1", "filed_at": filed_at, "paid_at":filed_at })),
+        )
+        .await;
 }
 
 /// `(amount, vat, adjustment)` of a box.
@@ -129,7 +135,28 @@ async fn bad_debt_relief_follows_article_64() {
     // The VAT was not reported in a filed return yet (Art. 64(1)(a); VATP024).
     let res = owner.call("POST", &off(&big), Some(w("2026-07-11", "2026-07-11"))).await;
     assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("vat_not_reported")), "{}", res.1);
-    file_vat(&mut owner, &base, "2026-01-01", "2026-04-20").await;
+    let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let path = format!("{base}/filings/vat/2026-01-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        owner.ok("POST", &format!("{path}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    owner.ok("POST", &format!("{path}/approve"), None).await;
+    for state in ["submitted", "approved"] {
+        sqlx::query("UPDATE filings SET status=$2 WHERE company_id=$1::uuid AND kind='vat'")
+            .bind(base.rsplit('/').next().unwrap())
+            .bind(state)
+            .execute(&db)
+            .await
+            .unwrap();
+        let res = owner.call("POST", &off(&big), Some(w("2026-07-11", "2026-07-11"))).await;
+        assert_eq!(res.1["error"], "vat_not_reported", "{state}");
+    }
+    owner.ok("POST", &format!("{path}/mark-filed"), Some(json!({"reference":"FTA-1","filed_at":"2026-04-20"}))).await;
+    let res = owner.call("POST", &off(&big), Some(w("2026-07-11", "2026-07-11"))).await;
+    assert_eq!(res.1["error"], "vat_unpaid");
+    let payment =
+        json!({"entry":"payment","kind":"vat","amount":"510","on_date":"2026-07-11","period_start":"2026-01-01"});
+    owner.ok("POST", &format!("{base}/tax-account/entries"), Some(payment)).await;
 
     // Six months after 10 January is 10 July: "more than 6 months" starts on the 11th.
     let res = owner.call("POST", &off(&big), Some(w("2026-07-10", "2026-07-10"))).await;
@@ -214,6 +241,12 @@ async fn bad_debt_relief_follows_article_64() {
     let back = owner.ok("DELETE", &format!("{base}/invoices/{part}/write-offs/{wid}"), None).await;
     assert_eq!(back["totals"]["due"], "105.00");
     owner.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    // A return filed before the FTA account was kept has no assessment: filed is all it can show.
+    sqlx::query("DELETE FROM tax_account_entries WHERE company_id = $1::uuid AND period_start = '2026-01-01'")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
     let res = owner.call("POST", &off(&part), Some(w("2026-11-20", "2026-11-20"))).await;
     assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
 }

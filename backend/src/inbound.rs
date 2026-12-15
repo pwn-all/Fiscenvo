@@ -621,6 +621,16 @@ pub fn expense_from(
     let blocked = crate::expenses::BLOCKED_CATEGORIES.contains(&category.as_str());
     let mut data = ExpenseData {
         date: p.issue_date.clone(),
+        // An amount still payable is a bill, even if due on receipt. Credit notes are
+        // handled separately (a refund or credit against the original bill). A due date the purchase
+        // would refuse (unreadable, before the invoice, over five years on) falls back to the invoice date.
+        due_date: (p.kind == "invoice" && p.payable > Decimal::ZERO).then(|| {
+            let issued = v::parse_date(&p.issue_date);
+            let usable = |d: &String| {
+                v::parse_date(d).zip(issued).is_some_and(|(due, i)| due >= i && (due - i).whole_days() <= 366 * 5)
+            };
+            p.due_date.clone().filter(usable).unwrap_or_else(|| p.issue_date.clone())
+        }),
         supplier_name: p.supplier.name.chars().take(200).collect(),
         supplier_trn: p.supplier.trn.clone().filter(|t| v::is_trn(t)),
         supplier_country: p.supplier.country.clone().filter(|c| v::is_country(c)).unwrap_or_else(|| "AE".into()),
@@ -661,6 +671,17 @@ pub fn expense_from(
     data
 }
 
+pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
+    // Recipient VAT on a reverse charge is not part of the supplier's gross.
+    if data.net_amount != round2(p.tax_exclusive) || data.gross() != round2(p.tax_inclusive) {
+        return Err(AppError::conflict(
+            "totals_mismatch",
+            "The purchase lines do not match the supplier's totals. Check the treatment or record the purchase manually.",
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
@@ -691,6 +712,22 @@ impl InboundDoc {
             Ok(p) => Self { filename, xml, parsed: Some(p), ..Default::default() },
             Err(e) => Self { filename, xml, error: Some(e), ..Default::default() },
         }
+    }
+
+    // Older ready rows kept the totals but no category detail (VAT Decree-Law Art. 39).
+    // Only the pending view is refreshed. Never rewrite a booked document.
+    fn refresh(mut self, status: &str) -> Self {
+        if status == "ready"
+            && self
+                .parsed
+                .as_ref()
+                .is_some_and(|p| p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero()))
+        {
+            if let Ok(p) = parse_ubl(&self.xml) {
+                self.parsed = Some(p);
+            }
+        }
+        self
     }
 
     fn identity(&self) -> (String, Option<String>) {
@@ -762,13 +799,24 @@ impl Stored {
     }
 
     fn detail(&self, dup: Option<Duplicate>, us: &Us) -> Value {
+        self.preview(dup, us, ConvertIn::default())
+    }
+
+    fn preview(&self, dup: Option<Duplicate>, us: &Us, choices: ConvertIn) -> Value {
         let mut o = self.summary(dup, us);
         o["parsed"] = json!(self.doc.parsed);
         // A document a customer raised for us is booked as our sale: no purchase to preview.
         if let Some(p) = self.doc.parsed.as_ref().filter(|p| !raised_by_buyer(p, us)) {
             o["suggestion"] = json!({ "treatment": suggest_treatment(p), "category": suggest_category(p) });
-            // The purchase lines a conversion makes without other choices.
-            let lines = expense_from(p, None, None, None, None).parts();
+            let data = expense_from(
+                p,
+                choices.treatment,
+                choices.category,
+                choices.recoverable_percent,
+                choices.exchange_rate,
+            );
+            o["totals_match"] = json!(reconcile(p, &data).is_ok());
+            let lines = data.parts();
             o["preview"] = json!(
                 lines
                     .iter()
@@ -799,7 +847,8 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
                 status: r.get("status"),
                 expense_id: r.get("expense_id"),
                 received_at: r.get("received_at"),
-                doc: open_doc(&ctx.dek, "inbound_invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                doc: open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, r.get::<Vec<u8>, _>("data").as_slice())?
+                    .refresh(r.get("status")),
             })
         })
         .collect()
@@ -996,24 +1045,38 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 
 async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::AspSettings) -> AppResult<Value> {
     let all = load_all(st, ctx).await?;
+    // The existing unique index covers the scoped reference. Unscoped legacy
+    // references are learned again by sender/UUID (or identical XML).
+    let feed = |s: &crate::company::AspSettings| {
+        let identity = json!([s.provider, s.endpoint_url, s.account]).to_string();
+        format!("feed:{}:", crypto::hex(&crypto::sha256(identity.as_bytes())))
+    };
+    let prefix = feed(settings);
     let known: std::collections::HashSet<String> =
         sqlx::query_scalar("SELECT unnest(array_append(asp_aliases, asp_ref)) FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL")
             .bind(ctx.id)
             .fetch_all(&st.db)
             .await?
             .into_iter()
+            .filter_map(|s:String|s.strip_prefix(&prefix).map(str::to_owned))
             .collect();
-    let cursor: Option<String> = sqlx::query_scalar("SELECT einvoice_inbound_cursor FROM companies WHERE id = $1")
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
+    let (cursor, enc): (Option<String>, Vec<u8>) =
+        sqlx::query_as("SELECT einvoice_inbound_cursor, asp_enc FROM companies WHERE id = $1")
+            .bind(ctx.id)
+            .fetch_one(&st.db)
+            .await?;
+    let changed = || AppError::conflict("company_changed", "The provider changed. Fetch again");
+    if feed(&open_doc(&ctx.dek, "companies-asp", ctx.id, &enc)?) != prefix {
+        return Err(changed());
+    }
     let tin = ctx.profile(&st.db).await?.tin;
     let (docs, next) = match crate::asp::incoming(st, settings, tin.as_deref(), cursor.as_deref(), &known).await {
         Ok(x) => x,
         Err(AppError::Api { code: "asp_cursor", .. }) => {
             // The provider's feed starts over: documents stored already are skipped by their reference.
-            sqlx::query("UPDATE companies SET einvoice_inbound_cursor = NULL WHERE id = $1")
+            sqlx::query("UPDATE companies SET einvoice_inbound_cursor = NULL WHERE id = $1 AND asp_enc=$2")
                 .bind(ctx.id)
+                .bind(&enc)
                 .execute(&st.db)
                 .await?;
             return Ok(json!({ "fetched": 0, "restarted": true }));
@@ -1024,6 +1087,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     let mut tx = ctx.begin(&st.db).await?;
     let mut stored = 0;
     for d in docs {
+        let scoped = format!("{prefix}{}", d.asp_ref);
         // One too large to bring in (`asp::Incoming`): recorded with the reason, so it is known and the feed moves on.
         let Some(xml) = d.xml else {
             let error = format!(
@@ -1033,7 +1097,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
                 d.asp_ref
             );
             let doc = InboundDoc { error: Some(error), ..Default::default() };
-            if insert_fetched(&mut tx, ctx, &doc, &d.asp_ref, d.received_at).await?.is_some() {
+            if insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await?.is_some() {
                 stored += 1;
             }
             continue;
@@ -1048,21 +1112,27 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             )
             .bind(same)
             .bind(ctx.id)
-            .bind(&d.asp_ref)
+            .bind(&scoped)
             .execute(&mut *tx)
             .await?;
             continue;
         }
-        if let Some(id) = insert_fetched(&mut tx, ctx, &doc, &d.asp_ref, d.received_at).await? {
+        if let Some(id) = insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await? {
             stored += 1;
             seen.insert(identity, id);
         }
     }
-    sqlx::query("UPDATE companies SET einvoice_inbound_cursor = $2 WHERE id = $1")
+    if sqlx::query("UPDATE companies SET einvoice_inbound_cursor = $2 WHERE id = $1 AND asp_enc=$3")
         .bind(ctx.id)
         .bind(next.or(cursor))
+        .bind(&enc)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(changed());
+    }
     tx.commit().await?;
     if stored > 0 {
         ctx.audit(&st.db, "inbound.fetched", json!({ "count": stored })).await;
@@ -1103,6 +1173,7 @@ struct ConvertIn {
     exchange_rate: Option<Decimal>,
     recoverable_percent: Option<Decimal>,
     allow_duplicate: bool,
+    advance_id: Option<Uuid>,
     /// The open purchase order this invoice bills (see `purchasing::match_for`).
     purchase_order_id: Option<Uuid>,
     /// The expected bill (a recurring bill's, `expenses::expected_for`) this invoice is: it goes to the trash as the
@@ -1154,6 +1225,7 @@ async fn convert(
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
     let mut data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
+    reconcile(p, &data)?;
     // Input tax is recovered from the day the tax invoice is received, and a credit note reduces it then (Decree-Law
     // Art. 55(1), 63(2)): the supplier's date stays, the received date decides the period and the lock (B039).
     let received = item.received_at.to_offset(time::macros::offset!(+4)).date();
@@ -1180,7 +1252,23 @@ async fn convert(
         None => None,
     };
     let file = Some((item.doc.xml.as_bytes(), "application/xml"));
-    let (expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
+    let advance = if partial(p) {
+        // apply_in refuses an advance a payment batch holds, under its lock.
+        Some(opts.advance_id.ok_or_else(|| AppError::field("advance_id", "required"))?)
+    } else {
+        None
+    };
+    let (mut expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
+    if let Some(credit) = advance {
+        let (after, pid) = expenses::apply_in(st, &mut tx, ctx, expense.id, credit, Some(p.prepaid), true).await?;
+        ctx.audit_tx(
+            &mut tx,
+            "expense.credit_applied",
+            json!({"expense_id":expense.id,"credit_id":credit,"payment_id":pid}),
+        )
+        .await?;
+        expense = after;
+    }
     let done = sqlx::query(
         "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = 'ready'",
@@ -1269,15 +1357,49 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
     Ok(Json(all.iter().map(|s| s.summary(s.duplicate(&all, &exp), &us)).collect()))
 }
 
+fn partial(p: &Parsed) -> bool {
+    p.kind == "invoice" && p.prepaid > Decimal::ZERO && p.payable > Decimal::ZERO
+}
+
+fn advances(out: &mut Value, expenses: &[expenses::StoredExpense], doc: &InboundDoc) {
+    if let Some(p) = doc.parsed.as_ref().filter(|p| partial(p) && out.get("preview").is_some()) {
+        let eligible = expenses.iter().filter(|e| {
+            e.booked()
+                && e.data.category == "supplier_advance"
+                && e.data.currency == p.currency
+                && e.open_balance() >= p.prepaid
+                && crate::suppliers::same(
+                    e.data.supplier_trn.as_deref(),
+                    &e.data.supplier_name,
+                    p.supplier.trn.as_deref(),
+                    &p.supplier.name,
+                )
+        });
+        out["advances"] = Value::Array(
+            eligible
+                .map(|e| {
+                    json!({
+                        "id": e.id, "date": e.data.date, "description": e.data.description, "balance": e.open_balance()
+                    })
+                })
+                .collect(),
+        );
+    }
+}
+
 async fn read(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(choices): axum::extract::Query<ConvertIn>,
 ) -> AppResult<Json<Value>> {
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let us = Us::load(&st, &ctx).await?;
-    let mut out = s.detail(s.duplicate(&all, &exp), &us);
+    let mut out = s.preview(s.duplicate(&all, &exp), &us, choices);
+    if s.status == "ready" {
+        advances(&mut out, &exp, &s.doc);
+    }
     // Only an invoice bills an order (a credit note is converted on its own).
     let invoice = s.doc.parsed.as_ref().is_some_and(|p| p.kind == "invoice");
     let named = match s.doc.purchase_order_id.filter(|_| s.status == "ready" && invoice) {
@@ -1327,7 +1449,9 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     let stored = store(&st, &ctx, req.xml, filename).await?;
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let us = Us::load(&st, &ctx).await?;
-    Ok((StatusCode::CREATED, Json(stored.detail(stored.duplicate(&all, &exp), &us))).into_response())
+    let mut out = stored.detail(stored.duplicate(&all, &exp), &us);
+    advances(&mut out, &exp, &stored.doc);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
 async fn download(
@@ -1895,6 +2019,28 @@ mod tests {
         let got: Vec<(Decimal, Decimal)> = parts.iter().map(|l| (l.net_amount, l.vat_amount)).collect();
         assert_eq!(got, [(dec("1200.00"), dec("60.00")), (dec("-200.00"), dec("-10.00"))]);
         assert_eq!(parts[1].description, "Discount");
+        let mut old = json!(InboundDoc::new(xml, None));
+        old["parsed"].as_object_mut().unwrap().remove("allowance_charges");
+        let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
+        let booked = expense_from(doc.parsed.as_ref().unwrap(), None, None, None, None);
+        assert_eq!(booked.gross(), dec("1050"));
+        let mut wrong = p.clone();
+        wrong.allowance_charges.clear();
+        assert!(reconcile(&wrong, &expense_from(&wrong, None, None, None, None)).is_err());
+    }
+
+    #[test]
+    fn unpaid_invoice_keeps_its_terms() {
+        let mut p = parse_ubl(&invoice_of(&[("1000.00", "S", "5")], "")).unwrap();
+        p.due_date = Some("2027-03-01".into());
+        let e = expense_from(&p, None, None, None, None);
+        assert_eq!(e.due_date, p.due_date);
+        assert_eq!(e.gross(), dec("1050"));
+        for odd in ["2000-01-01", "not a date"] {
+            p.due_date = Some(odd.into());
+            assert_eq!(expense_from(&p, None, None, None, None).due_date, Some(p.issue_date.clone()), "{odd}");
+        }
+        assert!(expense_from(&p, None, None, None, None).validate().is_ok());
     }
 
     #[test]
@@ -1919,6 +2065,31 @@ mod tests {
         assert!(blocking(&generic.checks).is_empty());
         let odd = parse_ubl(&SAMPLE.replace(">380<", ">386<")).unwrap();
         assert_eq!(blocking(&odd.checks), ["type_unknown"]);
+    }
+
+    #[test]
+    fn received_credit_after_write_off() {
+        use crate::invoices::{InvoiceDoc, Stored, WriteOff, received_input};
+        let now = time::OffsetDateTime::now_utc();
+        let original = Stored {
+            id: Uuid::now_v7(),
+            status: "issued".into(),
+            kind: "invoice".into(),
+            number: None,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+            doc: InvoiceDoc {
+                write_offs: vec![WriteOff { amount: dec("105"), ..Default::default() }],
+                ..Default::default()
+            },
+        };
+        let mut p = parse_ubl(SAMPLE).unwrap();
+        p.kind = "credit_note".into();
+        assert!(matches!(
+            received_input(&p, Uuid::now_v7(), Some(&original)),
+            Err(AppError::Api { code: "written_off", .. })
+        ));
     }
 
     #[test]

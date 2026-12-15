@@ -633,7 +633,7 @@ async fn acube_and_flick_adapters() {
         "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
     let desert_id =
         ceo.ok("POST", &format!("{base}/customers"), Some(desert.clone())).await["id"].as_str().unwrap().to_string();
-    let draft = json!({ "kind": "invoice", "customer_id": desert_id, "issue_date": "2027-01-05", "currency": "AED",
+    let draft = json!({ "kind": "invoice", "customer_id": desert_id,"purchase_order":"PO-123", "issue_date": "2027-01-05", "currency": "AED",
         "payment_means": "30", "lines": [{ "description": "Laptop", "item_type": "G", "hs_code": "847130", "quantity": "2",
         "unit_code": "H87", "unit_price": "1500", "tax_category": "S" }] });
     let refused_id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
@@ -655,11 +655,14 @@ async fn acube_and_flick_adapters() {
     ceo.ok("PUT", &format!("{base}/customers/{desert_id}"), Some(fixed)).await;
     let mut lines = issued["lines"].clone();
     lines[0]["name"] = json!("Laptop 14 inch");
-    let corrected = ceo.ok("POST", &correct, Some(json!({ "lines": lines, "buyer_reference": "PO-77" }))).await;
+    let corrected = ceo
+        .ok("POST", &correct, Some(json!({ "lines": lines, "purchase_order":"", "buyer_reference": "PO-77" })))
+        .await;
     assert_eq!(
         (corrected["number"].as_str(), corrected["totals"].clone()),
         (issued["number"].as_str(), issued["totals"].clone())
     );
+    assert!(corrected["purchase_order"].is_null());
     assert_ne!(corrected["uuid"], issued["uuid"], "a new UUID");
     assert_eq!(corrected["einvoice"]["status"], "submitted", "{corrected}");
     assert_eq!(fake.lock().unwrap().acube_pages, pages + 2, "no unanswered attempt: the latest page only, twice");
