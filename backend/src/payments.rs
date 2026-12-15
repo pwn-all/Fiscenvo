@@ -655,6 +655,13 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     for (provider, link_id) in links {
         if let Some(install) = provider.strip_prefix("plugin:") {
             match crate::plugins::payment_status(st, ctx, install, &link_id, &s.doc.input.currency).await {
+                Ok((status, ..)) if status == "partially_captured" => {
+                    // The final captured amount is not known yet. Reopening checkout for the
+                    // whole balance could charge the customer twice.
+                    inconclusive = true;
+                    problem.get_or_insert_with(|| "A partial capture awaits settlement at the provider".into());
+                    unread.insert((provider, link_id));
+                }
                 Ok((status, paid, settlement)) => {
                     closed |= link.on_demand
                         && status != "pending"

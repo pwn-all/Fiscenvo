@@ -508,8 +508,8 @@ Stripe works the same way where `PLUGIN_KEY` is set, under the company's id inst
   when retried, the first one's session); a click within 10 minutes of the last session, for the same
   amount, gets that session again, so a double click or a second tab never opens two payable sessions
   (Stripe instead expires its last session and opens a new one on every click).
-  The session must still be open: once the provider reports it anything but `pending` (rejected,
-  expired, cancelled), the next click opens a new one.
+  A rejected, expired or cancelled session allows a new one. A `partially_captured` answer blocks
+  replacement until the provider closes the transaction and reports the amount actually captured.
   A session made for an amount that is no longer due (a manual payment, a credit note) ends: it is still
   checked for a day, and what it took beyond the amount due is never captured (audit
   `payments.overpayment_skipped`).

@@ -17,7 +17,8 @@ click on *Pay with Tabby* there opens a fresh Tabby checkout for the amount due 
 2. `payment_status` (`GET /api/v2/payments/{id}`): `AUTHORIZED` (no capture yet) → `authorized`;
    `CLOSED` with captures → `paid` (the captured sum, dated on the capture in UAE time); `CLOSED` without a
    capture → `closed` (cancelled); `REJECTED`, `EXPIRED` → themselves; `CREATED` → `pending`; `AUTHORIZED`
-   with a partial capture made in the dashboard → `partially_captured` (not recorded).
+   with a partial capture made in the dashboard → `partially_captured`. New sessions wait for Tabby
+   to close the payment. The amount captured then reduces the balance for the next session.
 3. Fiscenvo checks an `authorized` payment like any payment (currency, date, never above the amount due)
    and only then calls `payment_capture` (`POST /api/v2/payments/{id}/captures`, the full amount,
    `reference_id = capture-<payment id>` so a retry never captures twice; a refused capture falls back to

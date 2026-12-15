@@ -1265,6 +1265,16 @@ async fn an_on_demand_provider_opens_a_session_per_click_for_what_is_due() {
     .unwrap();
     assert_eq!(changed, (1, 0), "a customer's click writes and emails nothing");
 
+    // A provider with money captured but still open must finish reconciliation before a new session.
+    *w.fake.report.lock().unwrap() = json!({"status":"partially_captured","amount":"400.00"});
+    let (status, err) = public(&w.app, "POST", &api, &ip, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("payment_error")));
+    assert_eq!(w.fake.links.lock().unwrap().len(), 1);
+    let held = w.owner.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(held["online_payment"]["link_id"], "L-1");
+    assert!(held["online_payment"]["last_error"].is_string());
+    *w.fake.report.lock().unwrap() = Value::Null;
+
     // --- The amount due changed: the next clicks make one new session between them --------------------
     let pay = json!({ "date": "2026-12-02", "amount": "50", "method": "10" });
     w.owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(pay)).await;
