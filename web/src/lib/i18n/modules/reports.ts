@@ -404,7 +404,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'rb.v.unpaid': 'غير مدفوعة',
 	'rb.v.partial': 'مدفوعة جزئيًا',
 	'rb.v.paid': 'مدفوعة',
-	'rb.v.written_off': 'تم شطبها',
+	'rb.v.written_off': 'مشطوب',
 	'rb.v.overdue': 'متأخرة',
 	'rb.v.approved': 'معتمدة',
 	'rb.v.invoice': 'فاتورة',

@@ -75,14 +75,14 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.adjusting_entries_only': 'التصحيحات عن طريق تعديل القيود فقط مفعّلة: قم بعكسها وأدخلها مرة أخرى بدلاً من ذلك.',
 	'err.already_reversed': 'تم عكسها وتبقى كما هي.',
 	'amd.kind.suppliers': 'ملفات تعريف الموردين',
-	'amd.kind.supplier_checks': 'عمليات التحقق من الموردين',
+	'amd.kind.supplier_checks': 'التحقق من الموردين',
 	'amd.kind.supplier_check_settings': 'سياسة التحقق من الموردين',
 	'amd.kind.employees': 'الموظفون',
-	'amd.kind.bank_rules': 'قواعد البنوك',
+	'amd.kind.bank_rules': 'القواعد المصرفية',
 	'amd.kind.purchasing_settings': 'إعدادات الموافقة على المشتريات',
 	'amd.kind.payment_batch_settings': 'إعدادات الدفع للموردين',
 	'amd.kind.recurring': 'الفواتير المتكررة',
 	'amd.kind.purchase_orders': 'أوامر الشراء',
-	'amd.kind.recurring_bills': 'فواتير الموردين المتكررة',
-	'amd.kind.recurring_journals': 'قيود اليومية المتكررة'
+	'amd.kind.recurring_bills': 'الفواتير المتكررة',
+	'amd.kind.recurring_journals': 'القيود المتكررة'
 };
