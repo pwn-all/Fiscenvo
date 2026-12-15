@@ -31,6 +31,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider no longer knows starts over too.
 - The received time is the provider's when it says (Flick), else the time it was stored.
 - At most 100 new documents a fetch (10 pages of a list or feed); the rest come with the next one.
+- A document larger than 2 MB (as an upload may be) or not UTF-8 text is not brought in: it is listed as invalid,
+  "Not brought in", with the provider's reference to open it at the provider, so it is known and never holds up
+  the documents after it (Flick's feed moves on past it). A download that breaks off is read again next time.
 - A provider that does not answer leaves the automation run going; the documents come next time.
 
 ## Parsing and checks

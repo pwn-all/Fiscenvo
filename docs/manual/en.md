@@ -647,16 +647,20 @@ If the provider does not answer, the invoice is **queued** and sent again automa
 under **Attempts**); the bell shows how many are waiting. If the provider **refuses** an invoice (the bell and an
 email to owners and admins tell you), fix the customer's or your company's details in their record, then choose
 **Correct and resubmit** on the invoice: the same number, dates and amounts go out again with the corrected
-details (you can also fix each line's item name, type, HS code and GTIN, and the references). If the buyer
-already has the e-invoice, choose **Credit and re-issue** instead: a credit note cancels it and a copy opens as a
-new draft to correct and issue.
+details (you can also fix each line's item name, type, HS code and GTIN, and the references). A transmission
+that **failed** while its delivery to the buyer or its report to the FTA is still under way waits until the
+provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
+holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
+**Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
+credit note cancels it and a copy opens as a new draft to correct and issue.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
 registered, within 14 business days). The invoice shows its deadline; **Invoices → E-invoices late** and the
 bell list those past it, and the e-invoice filters show what is left to do with the penalties at stake (AED 100
-each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date). The VAT
-return also warns about tax invoices and credit notes issued more than 14 days late (AED 2,500 each).
+each, at most AED 5,000 a month for invoices and as much for credit notes, from your mandatory date; none for an
+excluded transaction you sent voluntarily or its credit notes). The VAT return also warns about tax invoices and
+credit notes issued more than 14 days late (AED 2,500 each).
 
 **Excluded transactions.** Sales to a member of your own VAT group (until 31 December 2028; tick **Member of the
 same VAT group as us** on the customer), exempt financial services, and the airline and government cases are not
@@ -668,7 +672,8 @@ your TIN comes from it, not from the group's TRN.
 **When your registered details change** (name, address, licence, TRN, VAT group), report the change to the FTA
 in EmaraTax within 20 business days and tell your provider within 5 business days of the FTA confirming it.
 **Settings → E-invoicing** lists each change: enter the day the FTA confirmed it and the day you told the
-provider. Until then the bell reminds you.
+provider (not before the FTA confirmed it). Until then the bell reminds you. If you sell only to consumers you
+have no provider to tell: the FTA reminder stays.
 
 The XML sent to your provider is kept exactly as sent, with the provider's answers (**E-invoice record**), and
 **Download XML** gives you that copy. Invoices to consumers are not e-invoices: they have no XML and
@@ -1344,7 +1349,9 @@ app adds the VAT you account for. The expense keeps the supplier's date and the 
 decides the VAT period. An e-invoice whose totals do not add up, or that names another buyer, is marked
 **Needs review**: convert it only with a reason, which is kept with the expense. When it matches an open
 purchase order, Fiscenvo offers to bill that order, line by line. When it is the expected bill of a recurring bill,
-Fiscenvo offers to book it in its place.
+Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a supplier's attachments embedded)
+is listed as **Not brought in**, with your provider's reference: open it in your provider's portal; the e-invoices
+after it still arrive.
 
 ### 5.7 Imported goods and customs
 

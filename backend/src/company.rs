@@ -1039,7 +1039,9 @@ async fn put_asp(
             Some(u) if p == "acube" && !asp::ACUBE_HOSTS.contains(&u) && !insecure(u) => {
                 e.add("endpoint_url", "invalid")
             }
-            Some(u) if !(v::is_https_url(u) || insecure(u)) => e.add("endpoint_url", "invalid_url"),
+            Some(u) if !(v::is_https_url(u) || insecure(u)) || !asp::plain_endpoint(u) => {
+                e.add("endpoint_url", "invalid_url")
+            }
             Some(u) if !st.cfg.url_allowed(u) || (p == "acube" && !st.cfg.url_allowed(asp::acube_login(u))) => {
                 e.add("endpoint_url", "residency_blocked")
             }

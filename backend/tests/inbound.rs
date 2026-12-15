@@ -442,6 +442,25 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert!(rows.as_array().unwrap().iter().all(|r| r["status"] == "ready" && r["blocking"] == json!([])), "{rows}");
 
     assert_eq!(fake.lock().unwrap().downloads, 3, "the alias is known too");
+    // A received document larger than a fetch takes (2 MB: a supplier's files embedded) is recorded as not brought
+    // in, with the provider's reference, and never holds up the documents after it.
+    let big = format!("<Invoice>{}</Invoice>", " ".repeat(2 * 1024 * 1024));
+    let e = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Nickel", "400", "S")]).await;
+    fake.lock().unwrap().acube.extend([("ac-big".to_string(), big.clone()), ("ac-in-4".to_string(), e)]);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    let not_taken = async |b: &mut Browser, asp_ref: &str| {
+        let rows = b.ok("GET", &format!("{buyer}/inbound"), None).await;
+        let mut found = Vec::new();
+        for r in rows.as_array().unwrap().iter().filter(|r| r["source"] == "asp" && r["status"] == "invalid") {
+            let d = b.ok("GET", &format!("{buyer}/inbound/{}", r["id"].as_str().unwrap()), None).await;
+            if d["error"].as_str().is_some_and(|e| e.contains(&format!("(reference {asp_ref})"))) {
+                found.push(d);
+            }
+        }
+        found.len()
+    };
+    assert_eq!(not_taken(&mut ceo, "ac-big").await, 1);
     // --- Flick: the incoming feed, acknowledged only once what it gave is stored ----------------------------
     let c = sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Zinc", "300", "S")]).await;
     fake.lock().unwrap().flick = vec![(uuid::Uuid::new_v4().to_string(), c)];
@@ -455,6 +474,16 @@ async fn received_from_the_provider_and_checked_before_booking() {
         ["flick:", "flick:c1"],
         "the second fetch acknowledges the first's position"
     );
+    // Flick's feed moves on past a document too large to bring in.
+    let (big_id, f) = (
+        uuid::Uuid::new_v4().to_string(),
+        sale(&mut ceo, &seller, ours, "2027-01-22", "AED", &[("Iron", "250", "S")]).await,
+    );
+    fake.lock().unwrap().flick.extend([(big_id.clone(), big), (uuid::Uuid::new_v4().to_string(), f)]);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 2);
+    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
+    assert_eq!(fake.lock().unwrap().asked[2..], ["flick:c1", "flick:c3"].map(String::from));
+    assert_eq!(not_taken(&mut ceo, &big_id).await, 1);
 
     // --- The bridge: GET /inbox?after= ------------------------------------------------------------------------
     let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
@@ -467,8 +496,8 @@ async fn received_from_the_provider_and_checked_before_booking() {
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 1);
     assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
     // Read on to the end of the inbox, then from where it ended.
-    assert_eq!(fake.lock().unwrap().asked[2..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
-    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 4);
+    assert_eq!(fake.lock().unwrap().asked[4..], ["bridge:", "bridge:b2", "bridge:b2"].map(String::from));
+    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 8);
     let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
     assert_eq!(ceo.ok("PUT", &einv, Some(sandbox)).await["fetch_inbound"], false, "the sandbox receives nothing");
     assert_eq!(ceo.call("POST", &format!("{buyer}/inbound/fetch"), None).await.0, StatusCode::CONFLICT);
