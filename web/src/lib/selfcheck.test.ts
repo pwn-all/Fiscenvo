@@ -1256,7 +1256,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 	assert.deepEqual(withoutIloe(staff, docs, '2026-12-14').map((p) => p.id), ['b', 'd']);
 });
 
-import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
+import { linkState as fileLinkState, LINK_AREAS, LINK_KINDS, parseTags, recordHref, seesLink, signedBy, tagsOf, trail as folderTrail, tree as folderTree, uploadProblem, type FileItem, type Folder } from './files.ts';
 
 test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(uploadProblem('Lease.PDF', 1000), null);
@@ -1283,6 +1283,16 @@ test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(seesLink('delivery_note', lv(['inventory']), false), false, 'a delivery note shows stock locations');
 	assert.equal(seesLink('invoice', lv(['files']), true), false, 'no Files, no linked files');
 	assert.equal(seesLink('supplier', lv([]), false), true);
+});
+
+test('signed versions: the typed name and time, or the UAE PASS signer and time', () => {
+	const typed = { signer: 'Khalid', email: null, typed_name: 'Khalid Nasser', accepted_at: '2026-12-01T10:00:00Z', ip: null, user_agent: null, sha256: 'ab' };
+	assert.deepEqual(signedBy(typed), { name: 'Khalid Nasser', at: '2026-12-01T10:00:00Z' });
+	const uae = { method: 'uaepass' as const, environment: 'staging' as const, signer: 'Khalid', signed_at: '2026-12-02T09:00:00Z', sha256: 'ab', signed_sha256: 'cd' };
+	assert.deepEqual(signedBy(uae), { name: 'Khalid', at: '2026-12-02T09:00:00Z' });
+	assert.equal(signedBy({ ...uae, signer: null }).name, '—');
+	const certified = { ...uae, certificate_name: 'KHALID NASSER', timestamp: '2026-12-02T08:59:58Z' };
+	assert.deepEqual(signedBy(certified), { name: 'KHALID NASSER', at: '2026-12-02T08:59:58Z' }, 'what UAE PASS certified first');
 });
 
 test('custom fields: list filters, import columns, display and pruning', () => {

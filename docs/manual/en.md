@@ -492,7 +492,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    box and send. The run shows what the bank did (**Check status**; employees the bank did not pay are named). If
    the bank did not answer, **Send again** asks the bank first and sends the same file again only when the bank has
    no record of it some minutes after it was sent; it shows the account and the kind of bank the file first went
-   to. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
+   to, and sends nothing if the bank refused that file while you were confirming (look again, then send a new file).
+   A run's file and its checks stay on the run after you change these settings. A run is paid either with its WPS file or through the bank, never both: once you download its WPS file it is
    not sent through the bank (pay it with the file and mark it paid), and a run the bank has offers no WPS file. A
    run restored from a backup counts as downloaded unless the bank already has it. In **WPS**, **Check
    now** shows the ministry's WPS status per month, and **Compare now** lists the workers the ministry has that are
@@ -1117,7 +1118,8 @@ Details: [STATEMENTS.md](../STATEMENTS.md) and [SALES.md](../SALES.md#payment-re
 - **Direct debits.** Where your bank connection offers them, an owner or admin switches them on in **Settings → Payments
   → Direct debits** and picks the account collections go into ([DIRECT-DEBITS.md](../DIRECT-DEBITS.md)). With a
   customer's signed mandate, **Register a mandate** on its **Statement of account** tab sends it to the bank in three
-  steps; the customer's bank approves it later (**Check status**). On an issued invoice, **Collect by direct debit**
+  steps; the customer's bank approves it later (**Check status**). Only mandates registered with the bank of the
+  collection account's connection (and in its mode, sandbox or live) can collect. On an issued invoice, **Collect by direct debit**
   offers one payment or instalments as often as the mandate allows (monthly, quarterly and so on) that cover the full
   balance within the mandate’s limits. If no split
   fits, choose another mandate or payment method. After your approval rule, an owner or admin presses
@@ -2006,15 +2008,17 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
    Tax: taxable income), say why the return was wrong and when you found the error.
-2. Choose the account the extra tax is booked against, or *Nothing* when the books are already right.
+2. Choose the account the extra tax is booked against (an expense account, or 1310 Input VAT suspended when
+   it recovers deferred input tax), or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
    already notified a tax audit. A VAT or Excise disclosure submitted before 14 April 2026 shows the earlier rule:
    5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice.
 4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
    EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
-   EmaraTax reference. It is final from then on: its tax is due 20 business days later and appears in the FTA
-   account, the penalty is booked on 7370 Tax penalties, and a later return cannot correct the same box again.
+   EmaraTax reference (a disclosure changed after approval is saved and approved again first). It is final from
+   then on: its tax is due 20 business days later and appears in the FTA account, the penalty is booked on 7370 Tax
+   penalties, and a later return cannot correct the same box again.
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
@@ -2748,7 +2752,9 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
   with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
   the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
-  one. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
+  one. The file's history shows the name on the signer's UAE PASS certificate and the time UAE PASS stamped. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
+  Changing the environment or the client id needs the client secret again: the saved one stays with the client it
+  was given for.
 - **Expiry date**: give a file an expiry date (an establishment card, a permit, a certificate). Owners and
   admins are emailed 60, 30 and 7 days before (the email gives a count, never the file), the bell shows how
   many expire within 60 days, **Files → Expiring** lists them, and automation rules can act on

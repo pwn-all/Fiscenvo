@@ -28,7 +28,9 @@
 		onbox7: () => void;
 	} = $props();
 
-	const recorded = $derived(f.vat?.recorded_6);
+	// The server sends `recorded_6` once customs' figure is saved; before that, box 6 itself holds the imports recorded.
+	const box6 = $derived(f.vat?.boxes.find((b) => b.box === '6'));
+	const recorded = $derived(f.vat?.recorded_6 ?? (box6 && { amount: box6.amount ?? '0', vat: box6.vat ?? '0' }));
 	const proposed = $derived(recorded && importDifference(recorded, pre6));
 	const showBox2 = $derived(tourist || !!f.prefilled?.['2']);
 	const useProposed = () => {
@@ -58,7 +60,7 @@
 			<Field id="vbx-6-amount" label={t('vbx.amount')} bind:value={pre6.amount} inputmode="decimal" dir="ltr" optional hint={t('vbx.box6_hint')} error={errors['prefilled.6.amount'] ?? errors['prefilled.6']} />
 			<Field id="vbx-6-vat" label={t('vbx.vat')} bind:value={pre6.vat} inputmode="decimal" dir="ltr" optional error={errors['prefilled.6.vat']} />
 		</div>
-		{#if recorded}<p class="small muted">{t('vbx.recorded', { amount: money(recorded.amount), vat: money(recorded.vat) })}</p>{/if}
+		{#if recorded && proposed}<p class="small muted">{t('vbx.recorded', { amount: money(recorded.amount), vat: money(recorded.vat) })}</p>{/if}
 	</fieldset>
 	{#if proposed && (Number(proposed.amount) || Number(proposed.vat))}
 		<div class="alert info row between wrap" role="status">

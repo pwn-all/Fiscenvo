@@ -77,9 +77,11 @@
 		busy = 'proforma';
 		try {
 			const s = await post<{ url: string }>(`${base}/share?proforma=1`);
-			await navigator.clipboard.writeText(s.url);
-			toast(t('share.copied'));
-			await load();
+			await load(); // the link shows (to select, open or revoke) even when the browser refuses the copy
+			await navigator.clipboard.writeText(s.url).then(
+				() => toast(t('share.copied')),
+				() => toast(t('pf.copy_manual'), 'err')
+			);
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -239,6 +241,7 @@
 			{/if}
 		{/if}
 		{#if (kind === 'quote' || kind === 'sales-order') && canWrite()}
+			{#if card.proforma_share}<input class="mono" readonly value={card.proforma_share.url} dir="ltr" aria-label={t('pf.copy_link')} onfocus={(e) => e.currentTarget.select()} />{/if}
 			<div class="row wrap">
 				<button class="btn sm" onclick={copyProforma} disabled={!!busy} title={t('pf.hint')}><Icon name="copy" size={16} />{t('pf.copy_link')}</button>
 				{#if card.proforma_share}

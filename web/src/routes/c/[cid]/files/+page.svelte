@@ -17,6 +17,7 @@
 		linkState,
 		previewable,
 		readDataUrl,
+		signedBy,
 		size,
 		tagsOf,
 		trail,
@@ -593,7 +594,7 @@
 									{#if l.has_password}<span class="badge"><Icon name="lock" size={12} />{t('fl.protected')}</span>{/if}
 								</span>
 								<span class="small muted">
-									{#if l.kind === 'signature'}{l.recipient}{#if l.evidence}{' · '}{t('fl.signed_by', { name: l.evidence.typed_name, date: dateTime(l.evidence.accepted_at) })}{/if}{:else}{t('fl.downloads', { n: l.uses })}{/if}{#if l.expires_at && (s === 'active' || s === 'open' || s === 'expired')}{' · '}{t('fl.expires', { date: date(l.expires_at) })}{/if}{' · '}{t('fl.by', { name: l.requested_by })}
+									{#if l.kind === 'signature'}{l.recipient}{#if l.evidence}{' · '}{t('fl.signed_by', { name: signedBy(l.evidence).name, date: dateTime(signedBy(l.evidence).at) })}{/if}{:else}{t('fl.downloads', { n: l.uses })}{/if}{#if l.expires_at && (s === 'active' || s === 'open' || s === 'expired')}{' · '}{t('fl.expires', { date: date(l.expires_at) })}{/if}{' · '}{t('fl.by', { name: l.requested_by })}
 								</span>
 							</span>
 							{#if live(l)}

@@ -86,7 +86,8 @@
 		busy = label;
 		try {
 			const res = await fn();
-			if (res) inv = res;
+			// Most actions answer with the invoice alone: what its retention still holds comes with the detail.
+			if (res) inv = res.retention_totals && res.retention_totals.releasable === undefined ? await get<Invoice>(base).catch(() => res) : res;
 			if (okText) toast(okText);
 			return true;
 		} catch (e) {

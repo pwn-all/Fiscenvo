@@ -7,7 +7,8 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import type { TaxAccount, TaxKind } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -22,7 +23,7 @@
 	let failed = $state('');
 	const ENTRIES = ['payment', 'penalty', 'opening', 'offset', 'refund_requested', 'refund_decided', 'refund_paid'];
 	const KINDS: TaxKind[] = ['vat', 'excise', 'ct'];
-	let form = $state({ entry: 'payment', kind: 'vat' as TaxKind, target: '', refund_id: '', on_date: today(), amount: '', reference: '', origin_end: '' });
+	let form = $state({ entry: 'payment', kind: 'vat' as TaxKind, target: '', refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '' });
 
 	onMount(load);
 	async function load() {
@@ -35,16 +36,21 @@
 
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const period = (start: string | null, end: string) => (start ? t('tx.period', { from: date(start), to: date(end) }) : t('fa.origin') + ' ' + date(end));
-	// What a payment or a penalty can be for: the returns and disclosures of the tax chosen.
-	const targets = $derived(
-		(acc?.obligations ?? [])
+	// What a payment or a penalty can be for: the returns and disclosures of the tax chosen. Disclosures of one period
+	// are told apart by when their tax is due and what is left of it, else by their identifier.
+	const targets = $derived.by(() => {
+		const list = (acc?.obligations ?? [])
 			.filter((o) => o.kind === form.kind)
-			.map((o) => ({ value: o.disclosure_id ? `d:${o.disclosure_id}` : `p:${o.period_start}`, label: `${o.disclosure_id ? t('fa.disclosure') + ' · ' : ''}${period(o.period_start, o.period_end)}` }))
-	);
+			.map((o) => ({
+				value: o.disclosure_id ? `d:${o.disclosure_id}` : `p:${o.period_start}`,
+				label: o.disclosure_id ? `${t('fa.disclosure')} · ${period(o.period_start, o.period_end)} · ${t('fa.due')} ${date(o.due)} · ${money(o.outstanding)}` : period(o.period_start, o.period_end)
+			}));
+		return list.map((x) => (list.some((y) => y !== x && y.label === x.label) ? { ...x, label: `${x.label} · ${x.value.slice(2, 10)}` } : x));
+	});
 	const refunds = $derived((acc?.refunds ?? []).filter((r) => r.kind === form.kind).map((r) => ({ value: r.id, label: `${date(r.submitted_on)} · ${money(r.amount)}${r.reference ? ' · ' + r.reference : ''}` })));
 
 	function start(entry = 'payment', kind: TaxKind = 'vat', target = '') {
-		form = { entry, kind, target, refund_id: '', on_date: today(), amount: '', reference: '', origin_end: '' };
+		form = { entry, kind, target, refund_id: '', on_date: uaeToday(), amount: '', reference: '', origin_end: '' };
 		errors = {};
 		open = true;
 	}

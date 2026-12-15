@@ -518,11 +518,11 @@ box 9 may be positive or negative. Fiscenvo follows that: the box 1 adjustment c
 values.
 
 A return's **corrections** (`corrections` on `PUT /filings/vat/:start`) are rows of `{ period, box, amount, vat,
-note, found_on }`: the first day of the return corrected (earlier than this one), the box (1a–1g, 3, 4, 5, 6 for
+note, found_on }`: the first day of the return corrected (earlier than this one), the box (1a–1g, 3, 4, 5 for
 output figures, the RD's code `OA`; 9 or 10 for input tax, `IA`), the signed net amount and VAT (none for boxes 4
 and 5), what was wrong, and optionally the day the error was found. They add to the box's Amount and VAT columns,
 appear in the FTA Audit File's supply listing (`OA`, boxes 1a–1g, 4, 5) or purchase listing (`IA`, and `OA` for
-boxes 3 and 6), dated on the last day of the reporting return. A correction books nothing: the books were right and
+box 3), dated on the last day of the reporting return. A correction books nothing: the books were right and
 the return was not (a document missing from the books is recorded instead, dated in an open period, and lands in its
 box by itself).
 
@@ -1086,6 +1086,9 @@ stateDiagram-v2
 ```
 
 - **Checklist.** Any accountant, admin or owner can confirm each item (with a note).
+- **Unsaved edits.** On the return's screen, an edit not saved yet (an adjustment, box 2, 6 or 7, a correction, the
+  notes) is saved before *Request review*, a checklist item, *Mark handled*, the AI review or *Approve* runs, so an
+  approval covers what the screen shows and no edit is lost; a save the server refuses stops the action.
   - VAT items: sales complete, purchases complete, imports and reverse charge recorded, adjustments
     reviewed, figures reconciled.
   - CT items: revenue complete, expenses complete, adjustments reviewed, Small Business Relief decision,
@@ -1236,10 +1239,12 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   out_of_range`).
 - **Workflow.** Accountants prepare and change drafts; owners and admins approve and record the submission (EmaraTax
   reference and date): it is final from then on. *Approve* asks first and saves the form as shown, so what is approved
-  is what was on screen. Its tax is due 20 Business Days after the submission and goes into
+  is what was on screen; an approved disclosure changed on screen is saved first (back to draft) and approved again
+  before its submission is recorded. Its tax is due 20 Business Days after the submission and goes into
   the [FTA account](#fta-account), where late payment then runs.
 - **Books.** On its submission day the disclosure books the tax difference against the account it names (an expense
-  account; none when the books already hold the right figures, as after filing approved figures that differed from
+  account, or an asset account other than cash and bank, such as 1310 Input VAT suspended when it recovers deferred
+  input tax; none when the books already hold the right figures, as after filing approved figures that differed from
   the books) with 2100, 2150 or 2600, and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
 - **Before submission.** If a later return, even a draft, already corrects this period and box (for Corporate Tax,

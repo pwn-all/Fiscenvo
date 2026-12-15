@@ -127,23 +127,24 @@ async fn latest(st: &AppState, ctx: &CompanyCtx, customer: Uuid) -> AppResult<Op
 }
 
 /// Writes `va` back only while its status is still `was` (as read): a statement fetched while another request closed
-/// the account must not make it open again (and printed on invoices).
-async fn save(st: &AppState, ctx: &CompanyCtx, va: &Va, was: &str) -> AppResult<()> {
+/// the account must not make it open again (and printed on invoices). Without `data`, its status only: a closing
+/// changes nothing else, and the references a statement stored meanwhile stay.
+async fn save(st: &AppState, ctx: &CompanyCtx, va: &Va, was: &str, data: bool) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    save_in(&mut tx, ctx, va, was).await?;
+    save_in(&mut tx, ctx, va, was, data).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, va: &Va, was: &str) -> AppResult<()> {
+async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, va: &Va, was: &str, data: bool) -> AppResult<()> {
     let done = sqlx::query(
-        "UPDATE virtual_accounts SET status = $3, data = $4, updated_at = now() \
+        "UPDATE virtual_accounts SET status = $3, data = coalesce($4, data), updated_at = now() \
          WHERE id = $1 AND company_id = $2 AND status = $5",
     )
     .bind(va.id)
     .bind(ctx.id)
     .bind(&va.status)
-    .bind(seal_doc(&ctx.dek, AAD, va.id, &va.data))
+    .bind(data.then(|| seal_doc(&ctx.dek, AAD, va.id, &va.data)))
     .bind(was)
     .execute(&mut *tx)
     .await?;
@@ -463,7 +464,7 @@ async fn create(
             .await?;
         return Err(e);
     }
-    save(&st, &ctx, &va, "pending").await?;
+    save(&st, &ctx, &va, "pending", true).await?;
     ctx.audit(&st.db, "virtual_account.created", json!({ "virtual_account_id": va.id, "customer_id": c.id })).await;
     Ok(Json(out(&va, &banks)))
 }
@@ -512,7 +513,7 @@ async fn refresh(
             {
                 if !matches!(e, AppError::Api { code: "sync_running" | "bank_rate_limited", .. }) {
                     (va.status, va.data.reason) = ("rejected".into(), Some(code(&e)));
-                    save(&st, &ctx, &va, &was).await?;
+                    save(&st, &ctx, &va, &was, true).await?;
                 }
                 return Err(e);
             }
@@ -521,7 +522,7 @@ async fn refresh(
         // Open: nothing to ask, and nothing written back over a close made meanwhile.
         _ => return Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?))),
     }
-    save(&st, &ctx, &va, &was).await?;
+    save(&st, &ctx, &va, &was, was == "pending").await?;
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
 }
 
@@ -557,7 +558,7 @@ async fn close(
     }
     let (was, offer) = (va.status.clone(), route(&st, &ctx, &va).await?);
     send_close(&st, &ctx, &mut va, offer.feed).await?;
-    save(&st, &ctx, &va, &was).await?;
+    save(&st, &ctx, &va, &was, false).await?;
     ctx.audit(&st.db, "virtual_account.closed", json!({ "virtual_account_id": va.id, "customer_id": customer })).await;
     Ok(Json(out(&va, &crate::bank::account_names(&st, &ctx).await?)))
 }
@@ -622,7 +623,7 @@ async fn statement(
         }
         let over = va.data.refs.len().saturating_sub(MAX_REFS);
         va.data.refs.drain(..over);
-        save_in(&mut tx, &ctx, &va, &was).await?;
+        save_in(&mut tx, &ctx, &va, &was, true).await?;
         tx.commit().await?;
     }
     let file = if req.save {

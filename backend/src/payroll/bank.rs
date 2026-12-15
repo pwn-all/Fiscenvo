@@ -480,6 +480,17 @@ struct SubmitIn {
     value_date: Option<String>,
     /// What the member confirmed: `sandbox` (the bank's test environment) or `live`.
     mode: String,
+    /// The unanswered file the member confirmed sending again; unsaid, a new instruction (or the waiting one again).
+    file_id: Option<Uuid>,
+    /// The bank account (its id at the bank) the confirmation of a new instruction named.
+    account: Option<String>,
+}
+
+fn file_changed() -> AppError {
+    AppError::conflict(
+        "bank_file_changed",
+        "The run's bank file or payroll account changed meanwhile: review and confirm again",
+    )
 }
 
 async fn submit(
@@ -520,6 +531,11 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     // Paid meanwhile (by hand, say), a file not answered could still reach the bank and pay twice.
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Only an approved run that is not paid yet goes to the bank"));
+    }
+    // A resend confirmed for a file the bank has since refused (or another one) never becomes a new instruction of
+    // another day or account: that is confirmed on its own.
+    if req.file_id.is_some_and(|id| live.as_ref().map(|f| f.id) != Some(id)) {
+        return Err(file_changed());
     }
     if let Some(mut f) = live {
         // Sent and not answered: the bank may have it all the same, so it is asked first. The same instruction (same
@@ -563,6 +579,9 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
     }
     let bank = settings.bank.clone().unwrap_or_default();
     let (Some(connection), Some(account)) = (bank.connection, bank.account) else { return Err(not_configured()) };
+    if req.account.as_ref().is_some_and(|a| *a != account) {
+        return Err(file_changed());
+    }
     // The member confirmed a test or a live bank: it must still be the one the file goes to.
     let offer = confirmed(st, ctx, connection, &req.mode).await?;
     if !offer.accounts.iter().any(|a| a.0 == account && a.2.eq_ignore_ascii_case("AED")) {

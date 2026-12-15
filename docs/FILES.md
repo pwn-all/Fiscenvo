@@ -207,8 +207,11 @@ paper. The app never calls this signature qualified or reliable, and says so on 
 page and the audit trail.
 
 **UAE PASS signatures.** A PDF can be signed with UAE PASS instead (`method: "uaepass"`), once the company has
-stored its own UAE PASS client in **Settings → Services** (staging or production; the secret is write-only and is
-not in backups; `409 not_configured` without it, `409 file_type` for anything but a PDF). The flow is the eSign flow
+stored its own UAE PASS client in **Settings → Services** (staging or production; the secret is write-only, is
+not in backups, and is kept only while the environment and client id stay the same; `409 not_configured` without
+it, `409 file_type` for anything but a PDF). Only UAE PASS's two hosts are accepted: a plain http address on this
+machine (a test double) only with `ALLOW_INSECURE_ASP`, and one saved before that rule is never sent the secret
+(`409 not_configured`). The flow is the eSign flow
 of the [UAE PASS signature integration guide](https://docs.uaepass.ae/feature-guides/signature-integration-guide):
 
 1. Asking for the signature, the server takes an access token of the company's client (`client_credentials`, scope
@@ -228,13 +231,20 @@ of the [UAE PASS signature integration guide](https://docs.uaepass.ae/feature-gu
    other status (`failed`, `failed_documents`, `canceled`) changes nothing and the page offers to try again.
 4. A member's next visit (the server holds no company key between visits) fetches the signed PDF
    (`GET {document}/content` with a new token) and keeps it as the file's newest version, *(signed with UAE PASS)*,
-   only when it is the document sent with a signature added after it (a PAdES signature is an incremental update:
-   the signed file starts with every byte of the original and adds a `/Sig` dictionary). The version's sealed
-   evidence records the level (qualified: Decree-Law 46/2021 Art. 18(3), equal to a handwritten signature), the
-   environment, the process, and the SHA-256 of the document sent and of the signed file; the signer's identity is
-   in the PDF's signature, not in the audit log. The process is then deleted at UAE PASS. A document UAE PASS no
-   longer has, or one that is not the document sent, is not kept: the link opens for signing again (audited
-   `file.signature_invalid`).
+   only when it is the document sent with a signature added after it. A PAdES signature is an incremental update:
+   the signed file starts with every byte of the original, and a signature added after it (`ETSI.CAdES.detached`;
+   UAE PASS's document timestamp and validation data (`/DSS`) may follow in later revisions) must cover the file
+   from its first byte through the original, with its CMS `messageDigest` (SHA-256/384/512) equal to the digest of
+   exactly the bytes its `/ByteRange` names. The signature value and the certificate chain are not verified here
+   (the file comes from UAE PASS over TLS with the company's client; any PDF reader verifies them). The version's
+   sealed evidence records the level (qualified: Decree-Law 46/2021 Art. 18(3), equal to a handwritten signature),
+   the environment, the process, the SHA-256 of the document sent and of the signed file, the common name on the
+   signing certificate (`certificate_name`; no other certificate attribute, such as an ID number, is kept) and the
+   time of UAE PASS's signature timestamp (`timestamp`, UTC); the file's history shows that name and time. Neither
+   is in the audit log. The process is deleted at UAE PASS only once that version is
+   stored: a visit that cannot store it (the company key rotated meanwhile) leaves it for the next visit. A
+   document UAE PASS no longer has, or one that is not the document sent (an early `finished`), is not kept: the
+   link opens for signing again with the same process (audited `file.signature_invalid`).
 
 Not done, and why: UAE PASS asks integrators to add long-term validation (LTV) after signing through a SOAP call
 (`/trustedx-gw/SoapGateway`, client id and secret as a WS-Security user name and password), but its published
@@ -392,7 +402,7 @@ type PublicLink = { id: string; kind: "share" | "signature" | "request"; status:
 | POST | `/files/folders/:id/share` | same | `PublicLink` (`409 folder_empty \| too_many_files \| too_large`) |
 | POST | `/files/:id/signature` | `{name, email?, message?, days?, send, method?: "simple" \| "uaepass"}` | `PublicLink & {emailed?, method?}` (`409 file_type` unless a PDF or image (`uaepass`: a PDF), or for a PDF that cannot be read; `409 busy` while two other PDFs are being checked for 30 s; `uaepass`: `409 not_configured`, `409 uaepass_refused`, `424 uaepass_unavailable`) |
 | GET | `/files/expiring` | – | `FileItem[]` expiring within 60 days that this member can see |
-| PUT | `/uaepass/settings` | `{base_url: "https://id.uaepass.ae" \| "https://stg-id.uaepass.ae", client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one) |
+| PUT | `/uaepass/settings` | `{base_url: "https://id.uaepass.ae" \| "https://stg-id.uaepass.ae", client_id, client_secret?}` | `{secret: true}` (the secret is omitted to keep the saved one, for the same `base_url` and `client_id` only: `422 client_secret: required` otherwise; `409 key_rotated` when the company key rotated meanwhile) |
 | GET | `/uaepass/settings` | – | `{base_url, client_id, secret}` (never the secret) |
 | POST | `/api/file-links/:id/uaepass` (public, `X-Link-Proof`) | `{status, signer_process_id}` as UAE PASS sent them back | `{status: "accepted", done_at}` for `finished`, else `{status}` (`404` for another process, `409 already_signed`) |
 | POST | `/files/requests` | `{title, message?, due_date?, folder_id?, member_id? \| customer_id? \| name, email?, links?, days?, send}` | `PublicLink & {emailed?}` (`422 recipient: required`, `due_date: in_past`) |

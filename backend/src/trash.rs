@@ -283,9 +283,13 @@ pub async fn purge(db: &PgPool) -> AppResult<u64> {
     for table in [
         // One with direct-debit mandates or virtual accounts (closed ones too) stays in the trash: they are what banks
         // were told, and its invoices printed the virtual IBAN; one still open would have nothing left to close it.
-        "DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
+        // A document's sends (an invoice's reminders) stay with the document and no longer name the customer (its
+        // timeline): a backup's rows may only refer to its own records.
+        "WITH gone AS (DELETE FROM customers c WHERE c.deleted_at < now() - interval '30 days' \
          AND NOT EXISTS (SELECT 1 FROM dd_mandates m WHERE m.customer_id = c.id) \
-         AND NOT EXISTS (SELECT 1 FROM virtual_accounts v WHERE v.customer_id = c.id) RETURNING id",
+         AND NOT EXISTS (SELECT 1 FROM virtual_accounts v WHERE v.customer_id = c.id) RETURNING id), \
+         cleared AS (UPDATE sales_emails s SET customer_id = NULL FROM gone WHERE s.customer_id = gone.id) \
+         SELECT id FROM gone",
         // What went to a purged customer (statements, reminder letters, its portal link on WhatsApp) goes with it: a
         // backup's rows may only refer to its own records (`backup::restore` refuses the file otherwise).
         "DELETE FROM sales_emails s WHERE s.doc_kind = 'customer' \

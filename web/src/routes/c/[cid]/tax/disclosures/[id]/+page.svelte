@@ -8,7 +8,8 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, money, today } from '#lib/format.ts';
+	import { date, money } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Account } from '#lib/ledger.ts';
 	import type { Disclosure, DisclosureRow } from '#lib/types.ts';
@@ -27,9 +28,9 @@
 	let errors = $state<Record<string, string>>({});
 	let busy = $state('');
 	let accounts = $state<Account[]>([]);
-	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: today(), audit_notified: false, notes: '', book_to: '7900' });
+	let form = $state({ rows: [] as DisclosureRow[], reason: '', aware_on: uaeToday(), audit_notified: false, notes: '', book_to: '7900' });
 	let submitOpen = $state(false);
-	let sub = $state({ reference: '', submitted_on: today() });
+	let sub = $state({ reference: '', submitted_on: uaeToday() });
 
 	const BOXES: Record<string, string[]> = {
 		vat: ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7', '9', '10'],
@@ -49,6 +50,10 @@
 	const ctValue = (f: Record<string, unknown>, path: string) =>
 		String(path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], f) ?? '0');
 	const editable = $derived(canWrite() && (isNew || (!!d && d.status !== 'submitted')));
+	/** The form as a disclosure holds it. */
+	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, aware_on: x.aware_on, audit_notified: x.audit_notified, notes: x.notes ?? '', book_to: x.book_to ?? '' });
+	// What is submitted is what was approved: a changed form is saved (back to draft) and approved again first.
+	const unsaved = $derived(!!d && JSON.stringify(form) !== JSON.stringify(formOf(d)));
 
 	$effect(() => {
 		const [c, i] = [cid, id];
@@ -65,16 +70,20 @@
 				d = await get<Disclosure>(`/api/companies/${c}/disclosures/${i}`);
 				kind = d.kind;
 				start = d.period_start;
-				form = { rows: d.rows.map((r) => ({ ...r })), reason: d.reason, aware_on: d.aware_on, audit_notified: d.audit_notified, notes: d.notes ?? '', book_to: d.book_to ?? '' };
+				form = formOf(d);
 			} catch (e) {
 				error = errorText(e);
 			}
 		});
 	});
 
+	// As the server takes them (disclosures.rs `checked`): expense accounts, and asset accounts other than cash and bank
+	// (10xx), e.g. 1310 Input VAT suspended for deferred input tax recovered; the tax payable accounts are liabilities.
 	const bookOptions = $derived([
 		{ value: '', label: t('vd.book_none') },
-		...accounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
+		...accounts
+			.filter((a) => a.type === 'expense' || (a.type === 'asset' && !a.code.startsWith('10')))
+			.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
 	]);
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const dec = (v: string) => decimalInput(v.trim() || '0').trim();
@@ -98,6 +107,7 @@
 				await goto(`/c/${cid}/tax/disclosures/${made.id}`, { replaceState: true });
 			} else {
 				d = await put<Disclosure>(`/api/companies/${cid}/disclosures/${id}`, body());
+				form = formOf(d);
 				if (!quiet) toast(t('vd.saved'));
 			}
 			return true;
@@ -120,6 +130,7 @@
 		errors = {};
 		try {
 			d = await post<Disclosure>(`/api/companies/${cid}/disclosures/${id}/${what}`, what === 'submit' ? sub : undefined);
+			form = formOf(d);
 			submitOpen = false;
 		} catch (e) {
 			errors = fieldErrors(e);
@@ -277,8 +288,9 @@
 					<button class="btn {d?.status === 'draft' && isAdmin() ? '' : 'primary'}" onclick={() => save()} disabled={!!busy}>{busy === 'save' ? t('common.loading') : t('vd.save')}</button>
 				{/if}
 				{#if isAdmin() && d?.status === 'draft'}<button class="btn primary" onclick={() => act('approve')} disabled={!!busy}>{t('vd.approve')}</button>{/if}
-				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }}>{t('vd.submit')}</button>{/if}
+				{#if isAdmin() && d?.status === 'approved'}<button class="btn primary" onclick={() => { errors = {}; submitOpen = true; }} disabled={unsaved} aria-describedby={unsaved ? 'vd-unsaved' : undefined}>{t('vd.submit')}</button>{/if}
 			</div>
+			{#if isAdmin() && d?.status === 'approved' && unsaved}<p id="vd-unsaved" class="small muted unsaved">{t('vd.submit_unsaved')}</p>{/if}
 		</div>
 	{/if}
 </div>
@@ -296,6 +308,9 @@
 </Modal>
 
 <style>
+	.unsaved {
+		text-align: end;
+	}
 	.cell-line {
 		display: block;
 	}

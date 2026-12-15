@@ -99,7 +99,7 @@ tax code?"**
   | `EX` | VAT | Exempt supplies and purchases |
   | `RC` | VAT | Reverse charge: imported services, domestic reverse charge (gold, electronic devices, hydrocarbons), and imports of goods through customs |
   | `OS` | VAT | Out of scope supplies and purchases (also purchases from suppliers not registered for VAT) |
-  | `OA` | VAT | Correction of an earlier return's output figures (boxes 1a–1g, 3, 4, 5, 6) reported in a later return |
+  | `OA` | VAT | Correction of an earlier return's output figures (boxes 1a–1g, 3, 4, 5; box 6 is prefilled by customs, adjusted in box 7) reported in a later return |
   | `IA` | VAT | Correction of an earlier return's input tax (boxes 9, 10) reported in a later return |
   | `T` | Excise | Excise due: an import, a release from a designated zone |
   | `D` | Excise | Deductible: an export of duty-paid goods |

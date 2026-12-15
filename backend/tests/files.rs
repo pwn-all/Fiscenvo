@@ -1110,13 +1110,16 @@ fn tiny_pdf() -> Vec<u8> {
     out
 }
 
-/// What the fake UAE PASS saw and serves: the PDF it was given, whether it hands back another document, and how
-/// many processes were deleted.
+/// What the fake UAE PASS saw and serves: the PDF it was given, whether it hands back another document, how many
+/// processes were deleted (a deleted process's document is gone until the next one), and a pause in handing the
+/// signed document over (`arrived`, then `go`).
 #[derive(Default)]
 struct UaePass {
     document: Vec<u8>,
     tamper: bool,
     deleted: usize,
+    gone: bool,
+    hold: Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>,
 }
 
 /// UAE PASS's signing API as docs.uaepass.ae describes it: a client-credentials token, a signer process created
@@ -1152,7 +1155,8 @@ fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) 
                     assert!(text.contains("\"finish_callback_url\":\"https://books.test/f/"), "{text}");
                     let start = text.find("%PDF").unwrap();
                     let end = text.rfind("%%EOF\n").unwrap() + 6;
-                    state.lock().unwrap().document = body[start..end].to_vec();
+                    let mut s = state.lock().unwrap();
+                    (s.document, s.gone) = (body[start..end].to_vec(), false);
                     let out = json!({ "id": "sp_c4eed0a1", "type": "SignerProcess",
                         "tasks": { "pending": [{ "type": "UserBrowserTask", "url": format!("{base}/trustedx-resources/esignsp/v2/ui?signerProcessId=sp_c4eed0a1") }] },
                         "documents": [{ "url": format!("{base}/trustedx-resources/esignsp/v2/documents/dc_1") }] });
@@ -1166,12 +1170,20 @@ fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) 
                 let state = s2.clone();
                 async move {
                     assert_eq!(h.get("authorization").unwrap(), "Bearer t-1");
+                    let hold = state.lock().unwrap().hold.take();
+                    if let Some((arrived, go)) = hold {
+                        arrived.notify_one();
+                        go.notified().await;
+                    }
                     let s = state.lock().unwrap();
+                    if s.gone {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     // Tampered: another document (a larger page).
                     let other = || String::from_utf8(tiny_pdf()).unwrap().replace("200 200", "300 300").into_bytes();
-                    let mut pdf = if s.tamper { other() } else { s.document.clone() };
-                    pdf.extend(b"4 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached >>\nendobj\n%%EOF\n");
-                    ([("content-type", "application/pdf")], pdf)
+                    let sent = if s.tamper { other() } else { s.document.clone() };
+                    let pdf = common::pades::pades(&sent, "KHALID NASSER", "20261214093000Z");
+                    ([("content-type", "application/pdf")], pdf).into_response()
                 }
             }),
         )
@@ -1180,7 +1192,8 @@ fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) 
             delete(move || {
                 let state = s3.clone();
                 async move {
-                    state.lock().unwrap().deleted += 1;
+                    let mut s = state.lock().unwrap();
+                    (s.deleted, s.gone) = (s.deleted + 1, true);
                     StatusCode::NO_CONTENT
                 }
             }),
@@ -1190,7 +1203,9 @@ fn uaepass_fake(base: String, state: std::sync::Arc<std::sync::Mutex<UaePass>>) 
 /// A PDF signed with UAE PASS (docs/COMPLIANCE.md "UAE PASS signatures"): the signer process is created with the
 /// document when a member asks; the signer comes back with UAE PASS's status, which only this link's process may
 /// carry; a member's next visit fetches the signed PDF, keeps it only when it is the document sent with a signature
-/// added, and deletes the process. Not configured, or not a PDF: refused.
+/// added, and deletes the process only once that version is stored. Not configured, or not a PDF: refused. Only
+/// UAE PASS's hosts (a local one needs the development switch), its secret only with the client it was given for,
+/// and saved under the company lock.
 #[tokio::test]
 async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
@@ -1201,7 +1216,9 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let state = std::sync::Arc::new(std::sync::Mutex::new(UaePass::default()));
     let router = uaepass_fake(fake_url.clone(), state.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut cfg = test_config(url.clone());
+    cfg.allow_insecure_asp = true; // UAE PASS below is a local stand-in
+    let app = app(AppState::new(db.clone(), cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Nora", &format!("pass-{run}@falcon.ae"), PW).await;
@@ -1263,7 +1280,21 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let (status, _) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
     assert_eq!(status, StatusCode::CONFLICT, "once");
 
-    ceo.ok("GET", &at("files/links"), None).await; // a member's visit fetches the signed PDF
+    // The company key rotates while UAE PASS hands the signed PDF over: nothing is stored with the retired key, and
+    // the process stays at UAE PASS for the next visit.
+    let (arrived, go) =
+        (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    state.lock().unwrap().hold = Some((arrived.clone(), go.clone()));
+    let (mut member, links) = (ceo.clone(), at("files/links"));
+    let visit = tokio::spawn(async move { member.call("GET", &links, None).await.0 });
+    tokio::time::timeout(std::time::Duration::from_secs(60), arrived.notified()).await.expect("the visit fetches");
+    ceo.ok("POST", &at("rotate-key"), None).await;
+    go.notify_one();
+    visit.await.unwrap(); // the rest of that visit reads with the retired key too
+    assert_eq!(state.lock().unwrap().deleted, 0, "kept at UAE PASS until the signed version is stored");
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{deed}")), None).await["versions"], 1);
+
+    ceo.ok("GET", &at("files/links"), None).await; // the next member's visit fetches the signed PDF
     let signed = ceo.ok("GET", &at(&format!("files/{deed}")), None).await;
     let newest = &signed["history"][0];
     assert_eq!(
@@ -1275,13 +1306,19 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
         (e["method"].as_str(), e["level"].as_str(), e["environment"].as_str(), e["sha256"].as_str()),
         (Some("uaepass"), Some("qualified"), Some("staging"), Some(crypto::hex(&crypto::sha256(&pdf)).as_str()))
     );
+    assert_eq!(
+        (e["certificate_name"].as_str(), e["timestamp"].as_str(), e["signer"].as_str()),
+        (Some("KHALID NASSER"), Some("2026-12-14T09:30:00Z"), Some("Khalid Nasser")),
+        "the name on UAE PASS's certificate and its timestamp, next to the signer as asked"
+    );
     let copy = bytes(&ceo, &at(&format!("files/{deed}/content"))).await.1;
     assert!(copy.starts_with(&pdf) && copy.len() > pdf.len(), "the document sent, with the signature added");
     assert_eq!(state.lock().unwrap().deleted, 1, "the process is deleted at UAE PASS");
 
-    // UAE PASS hands back another document: not kept, the link opens for signing again.
+    // UAE PASS hands back another document (or the one sent, unsigned, after an early `finished`): not kept, the link
+    // opens for signing again, and its process stays for the signer to finish.
     state.lock().unwrap().tamper = true;
-    let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
+    let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
     let sl = link_of(sign["url"].as_str().unwrap());
     let uae = format!("/api/file-links/{}/uaepass", sl.id);
     public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
@@ -1292,5 +1329,81 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(reopened, "open");
+    assert_eq!((reopened.as_str(), state.lock().unwrap().deleted), ("open", 1));
+    state.lock().unwrap().tamper = false;
+    let (_, r) = public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
+    assert_eq!(r["status"], "accepted", "{r}");
+    ceo.ok("GET", &at("files/links"), None).await;
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{deed}")), None).await["versions"], 3);
+    assert_eq!(state.lock().unwrap().deleted, 2);
+
+    // Two members' visits at once: one stores it; the other, finding the process gone after that, leaves the link
+    // signed and records nothing invalid.
+    let sign = ceo.ok("POST", &at(&format!("files/{deed}/signature")), Some(ask.clone())).await;
+    let sl = link_of(sign["url"].as_str().unwrap());
+    let uae = format!("/api/file-links/{}/uaepass", sl.id);
+    public(&mut visitor, "POST", &uae, &sl.proof, None, Some(back("finished", "sp_c4eed0a1"))).await;
+    let (arrived, go) =
+        (std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(tokio::sync::Notify::new()));
+    state.lock().unwrap().hold = Some((arrived.clone(), go.clone()));
+    let (mut member, links) = (ceo.clone(), at("files/links"));
+    let slow = tokio::spawn(async move { member.call("GET", &links, None).await.0 });
+    tokio::time::timeout(std::time::Duration::from_secs(60), arrived.notified()).await.expect("the visit fetches");
+    ceo.ok("GET", &at("files/links"), None).await;
+    go.notify_one();
+    assert_eq!(slow.await.unwrap(), StatusCode::OK);
+    let (status, invalid): (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT count(*) FROM audit_log WHERE action = 'file.signature_invalid' \
+         AND details->>'link_id' = l.id::text) FROM file_links l WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&sl.id).unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), invalid, state.lock().unwrap().deleted), ("signed", 0, 3));
+    assert_eq!(ceo.ok("GET", &at(&format!("files/{deed}")), None).await["versions"], 4);
+
+    // The saved secret stays only with the environment and client it was given for.
+    let settings = at("uaepass/settings");
+    for other in [
+        json!({ "base_url": "https://stg-id.uaepass.ae", "client_id": "client" }),
+        json!({ "base_url": fake_url, "client_id": "client-2" }),
+    ] {
+        let (status, err) = ceo.call("PUT", &settings, Some(other)).await;
+        assert_eq!(
+            (status, err["fields"]["client_secret"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("required")),
+            "{err}"
+        );
+    }
+    ceo.ok("PUT", &settings, Some(json!({ "base_url": fake_url, "client_id": "client" }))).await;
+
+    // Saved while a key rotation re-seals the settings: refused once the rotation commits, never sealed with the
+    // retired key over the new one.
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM uaepass_settings WHERE company_id = $1::uuid FOR UPDATE")
+        .bind(&cid)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (mut owner, rotate) = (ceo.clone(), at("rotate-key"));
+    let rotation = tokio::spawn(async move { owner.call("POST", &rotate, None).await.0 });
+    wait_blocked(&db, 1, "UPDATE uaepass_settings SET data").await;
+    let (mut admin, path) = (ceo.clone(), settings.clone());
+    let body = json!({ "base_url": fake_url, "client_id": "client", "client_secret": "secret-value" });
+    let saving = tokio::spawn(async move { admin.call("PUT", &path, Some(body)).await });
+    wait_any_blocked(&db, &["INSERT INTO uaepass_settings", "FROM companies WHERE id = $1 FOR KEY SHARE"]).await;
+    held.commit().await.unwrap();
+    assert_eq!(rotation.await.unwrap(), StatusCode::OK);
+    let (status, err) = saving.await.unwrap();
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{err}");
+    assert_eq!(ceo.ok("GET", &settings, None).await["client_id"], "client", "readable with the new key");
+    ceo.ok("POST", &at("rotate-key"), None).await;
+
+    // Without the development switch a local address is not saved, and one saved before is never sent the secret.
+    ceo.app = fiscenvo::app(AppState::new(db.clone(), test_config(url)));
+    let (status, err) = ceo.call("PUT", &settings, Some(json!({ "base_url": fake_url, "client_id": "client" }))).await;
+    assert_eq!((status, err["fields"]["base_url"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let (status, err) = ceo.call("POST", &at(&format!("files/{deed}/signature")), Some(ask)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_configured")), "{err}");
 }

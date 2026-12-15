@@ -1,6 +1,8 @@
 //! Shared helpers for the end-to-end tests.
 #![allow(dead_code)]
 
+pub mod pades;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -487,6 +489,48 @@ pub async fn wait_blocked(db: &sqlx::PgPool, n: i64, needle: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("{n} sessions never blocked on {needle:?}");
+}
+
+/// Waits until `n` sessions wait for a lock the session `holder` (its backend pid) holds, directly or queued behind
+/// another such waiter: unlike `wait_blocked`, blind to other tests blocked on the same statements.
+pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE behind(pid) AS (SELECT a.pid FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid)) \
+             UNION SELECT a.pid FROM pg_stat_activity a, behind b WHERE b.pid = ANY(pg_blocking_pids(a.pid))) \
+             SELECT count(*) FROM behind",
+        )
+        .bind(holder)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{n} sessions never waited behind {holder}");
+}
+
+/// Waits until a session waits on a lock in a statement containing one of `needles`.
+pub async fn wait_any_blocked(db: &sqlx::PgPool, needles: &[&str]) {
+    for _ in 0..500 {
+        for needle in needles {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock' AND strpos(query, $1) > 0",
+            )
+            .bind(needle)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nothing blocked on {needles:?}");
 }
 
 /// Raw messages of a fake IMAP mailbox; a message's UID is its position + 1.

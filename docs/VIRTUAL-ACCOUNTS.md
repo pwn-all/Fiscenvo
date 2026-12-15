@@ -26,7 +26,8 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   several customers' virtual accounts name (a test bank's fixed answers) names none of them.
 - **The bank's statement as evidence.** Accountants fetch the bank's own statement of the virtual account for a
   period (at most 366 days, up to today); **Save to Files** keeps it as a PDF in Files, linked to the customer. The
-  references of its lines are remembered for the matching above.
+  references of its lines are remembered for the matching above. A closing changes the account's status only, so
+  references a statement stores meanwhile stay.
 - **Closed** by an owner or admin: the bank stops taking payments into it and it is no longer printed; payments
   already matched stay matched. A new one can be opened afterwards.
 

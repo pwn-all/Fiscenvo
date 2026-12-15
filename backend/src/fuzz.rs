@@ -2042,8 +2042,23 @@ mod asp_answers {
             r#"{"uuid":"le-1","tin":"1001234567","status":"Active","nameEn":"Falcon","vatTrn":"100123456700003","isEnabled":true,"enabledCapabilities":[{"key":"billing.invoice"}],"smpSyncAt":"2026-12-01T10:00:00+00:00"}"#,
             r#"{"status":null,"enabledCapabilities":{"key":1},"nameEn":"","vatTrn":12}"#,
             "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n/Sig",
+            &String::from_utf8(crate::uaepass::pades::pades(SENT, "Khalid Nasser", "20261214093000Z")).unwrap(),
         ]);
-        const D: &[&[u8]] = &[b"\"key\":", b"null", b"[", b"{", b"\"nameEn\":", b"/Sig", b"%PDF", b"%%EOF"];
+        const SENT: &[u8] = b"%PDF-1.4\n%sent\n";
+        const D: &[&[u8]] = &[
+            b"\"key\":",
+            b"null",
+            b"[",
+            b"{",
+            b"\"nameEn\":",
+            b"/Sig",
+            b"%PDF",
+            b"%%EOF",
+            b"/ByteRange [0 ",
+            b"3082",
+            b"<",
+            b">",
+        ];
         let profile = crate::company::CompanyProfile {
             legal_name: "Falcon".into(),
             trn: Some("100123456700003".into()),
@@ -2061,6 +2076,12 @@ mod asp_answers {
             }
             let half = b.len() / 2;
             let _ = crate::uaepass::signs(&b[..half], b);
+            if let Some(s) = crate::uaepass::signs(SENT, b) {
+                assert!(
+                    s.name.as_ref().is_none_or(|n| n.chars().count() <= 200 && !n.chars().any(char::is_control)),
+                    "{s:?}"
+                );
+            }
         });
     }
 }

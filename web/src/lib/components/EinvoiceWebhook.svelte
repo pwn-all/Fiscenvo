@@ -3,7 +3,7 @@
 	// that lets the server check an e-invoice the moment Flick or A-Cube says it changed. Admins see it and the address.
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
-	import { fieldErrors, isOwner, toast, toastError } from '#lib/state.svelte.ts';
+	import { errorText, fieldErrors, isOwner, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -14,17 +14,21 @@
 	let secret = $state('');
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
+	let failed = $state('');
 	const path = $derived(`/api/companies/${cid}/einvoicing/webhook`);
 
-	onMount(async () => {
+	onMount(load);
+	async function load() {
+		failed = '';
 		try {
 			hook = await get<Hook>(path);
 		} catch (e) {
-			toastError(e);
+			failed = errorText(e);
 		}
-	});
+	}
 
-	async function save(on: boolean, withSecret = false) {
+	/** `box`: the switch, set back to what is saved when the change is refused. */
+	async function save(on: boolean, withSecret = false, box?: HTMLInputElement) {
 		busy = true;
 		errs = {};
 		try {
@@ -32,6 +36,7 @@
 			secret = '';
 			toast(withSecret ? t('common.saved') : t(on ? 'asp.hook.on_done' : 'asp.hook.off_done'));
 		} catch (e) {
+			if (box && hook) box.checked = hook.on;
 			errs = fieldErrors(e);
 			toastError(e);
 		} finally {
@@ -50,13 +55,15 @@
 		<h2>{t('asp.hook.title')}</h2>
 		<p class="small muted">{t('asp.hook.intro')}</p>
 	</div>
-	{#if !hook}
+	{#if !hook && failed}
+		<div class="alert danger row between wrap" role="alert">{failed}<button class="btn sm" onclick={load}>{t('common.retry')}</button></div>
+	{:else if !hook}
 		<div class="skeleton" style="height: 64px"></div>
 	{:else if !hook.available}
 		<div class="alert warn" role="status">{t('asp.hook.unavailable')}</div>
 	{:else}
 		<label class="check top">
-			<input type="checkbox" checked={hook.on} disabled={!isOwner() || busy} onchange={(e) => save(e.currentTarget.checked)} aria-describedby="hook-grant" />
+			<input type="checkbox" checked={hook.on} disabled={!isOwner() || busy} onchange={(e) => save(e.currentTarget.checked, false, e.currentTarget)} aria-describedby="hook-grant" />
 			<span class="stack tight">
 				<span>{t('asp.hook.switch')}</span>
 				<span id="hook-grant" class="small muted">{t('asp.hook.grant')}</span>

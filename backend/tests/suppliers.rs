@@ -495,6 +495,23 @@ async fn suppliers_portal_and_payments() {
     assert_eq!((small["status"].as_str(), small["total_aed"].as_str()), (Some("approved"), Some("105.00")));
 
     // --- Files ---------------------------------------------------------------------------------------
+    // Its copy cannot be kept in the archive: no file leaves, and nothing records one downloaded.
+    let fail = format!("fail_archive_{run}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.company_id = '{cid}' THEN RAISE EXCEPTION 'storage down'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER {fail} BEFORE INSERT ON files FOR EACH ROW EXECUTE FUNCTION {fail}();"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    let status = ceo.call("GET", &file("pain001"), None).await.0;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER {fail} ON files; DROP FUNCTION {fail}();")))
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ceo.ok("GET", &format!("{batches}/{batch_id}"), None).await["file_at"], Value::Null);
     let (status, xml) = ceo.call("GET", &file("pain001"), None).await;
     assert_eq!(status, StatusCode::OK);
     let xml = xml.as_str().unwrap().to_string();
