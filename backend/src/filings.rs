@@ -1838,6 +1838,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     // shortcut: only the 8 periods replayed here are read; a chain of failures older than that is not seen (CT
     // started in June 2023, so not before about 2035). Store the status per period when such histories appear.
     let mut failed: Vec<Option<&'static str>> = Vec::new();
+    // Approved or filed periods whose losses no longer add up with what is carried into them now.
+    let mut losses_changed = Vec::new();
     // Submitted disclosures supersede the computation for carry-forward only. Approved and
     // filed returns continue to display exactly what was approved.
     let corrected: BTreeMap<_, _> = crate::disclosures::load_all(st, ctx)
@@ -1908,7 +1910,17 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         // it. The oldest one replayed hands on its own snapshot: what it carried in is not replayed.
         rd = if filed && i > 0 { corporate_tax::rd_through(&result, &rd, q.end) } else { result.rd_after.clone() };
         if result.taxable_person {
-            (losses, interest) = (result.losses_after.clone(), result.interest_after.clone());
+            // So do the losses it used and transferred (Art. 37(4)).
+            losses = if filed && i > 0 {
+                let (through, fits) = corporate_tax::losses_through(&result, &losses, q.end);
+                if !fits {
+                    losses_changed.push(q.start.to_string());
+                }
+                through
+            } else {
+                result.losses_after.clone()
+            };
+            interest = result.interest_after.clone();
             if !prior.iter().any(|p| p.start == q.start) {
                 prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
             }
@@ -2040,6 +2052,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     if register_disagrees {
         check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
     }
+    check(&mut checks, "ct_filed_return_losses_changed", "warning", losses_changed);
     for w in &r.warnings {
         let severity = if ["sbr_available", "period_before_ct", "natural_person_below_threshold", "exemption_pending"]
             .contains(&w.as_str())
