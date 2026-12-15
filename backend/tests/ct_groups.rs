@@ -1331,6 +1331,12 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     let (status, err) =
         ceo.call("POST", &filed, Some(json!({ "start": "2025-01-01", "filed_on": "2025-12-31" }))).await;
     assert_eq!((status, err["fields"]["filed_on"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")));
+    let (status, err) =
+        ceo.call("POST", &filed, Some(json!({ "start": "2025-01-01", "filed_on": "2026-02-30" }))).await;
+    assert_eq!((status, err["fields"]["filed_on"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_date")));
+    // Only a Tax Period's first day names a return.
+    let (status, err) = ceo.call("GET", &format!("{report}?start=2025-02-01"), None).await;
+    assert_eq!((status, err["fields"]["start"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
     ceo.ok(
         "POST",
         &filed,
@@ -1403,6 +1409,123 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     ceo.ok("POST", &format!("{pct}/reopen"), None).await;
     ceo.ok("PUT", &format!("{pct}/classification"), Some(values)).await;
     assert_eq!(income(&ceo.ok("GET", &y26, None).await) - plain, 100000.0);
+}
+
+/// A loss moves only between companies of the group, the giver and the receiver two different ones, both owned by the
+/// person moving it (an accountant of the receiver cannot take the receiver's tax into account), for a Tax Period's first
+/// day, between financial years that end together (Art. 38(1)(g)); a receiver that becomes a Qualifying Free Zone Person
+/// is told its return cannot use it, and the transfer can be taken back.
+#[tokio::test]
+async fn loss_transfers_need_both_owners_and_one_financial_year() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("ltr-{run}@falcon.ae"), PW).await;
+    let mut other = Browser::new(&app);
+    let other_email = format!("ltr-other-{run}@falcon.ae");
+    other.register("Omar", &other_email, PW).await;
+    let l = company(&mut ceo, "Falcon Ventures LLC", "100234234200003").await;
+    let m = company(&mut ceo, "Falcon Services LLC", "100345345300003").await;
+    let march = company(&mut ceo, "Falcon March LLC", "100456456400003").await;
+    ceo.ok(
+        "PUT",
+        &format!("/api/companies/{march}/tax-settings"),
+        Some(json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 3 })),
+    )
+    .await;
+    // Omar's company, where Aisha is only an accountant.
+    let theirs = company(&mut other, "Oasis Partner LLC", "100567567500003").await;
+    invite(&mut other, &theirs, &mut ceo, &format!("ltr-{run}@falcon.ae"), "accountant").await;
+    spend(&mut ceo, &l, "2025-05-01", "1000000", "Consultant", None).await;
+    let mc = customer(&mut ceo, &m, "Oasis LLC", "100999888700003").await;
+    sell(&mut ceo, &m, &mc, "2026-05-01", &[("S", "800000")]).await;
+
+    let g = ceo.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [l, m, march, theirs] }))).await;
+    let transfers = format!("/api/groups/{}/loss-transfers", g["id"].as_str().unwrap());
+    let body = |from: &str, to: &str, start: &str, amount: &str| json!({ "from": from, "to": to, "period_start": start, "amount": amount, "ownership": "100", "confirmed": true });
+    let stranger = uuid::Uuid::now_v7().to_string();
+    for (req, field, code) in [
+        (body(&stranger, &m, "2026-01-01", "1"), "from", "invalid"),
+        (body(&l, &l, "2026-01-01", "1"), "to", "invalid"),
+        (body(&l, &m, "2026-13-01", "1"), "period_start", "invalid_date"),
+        (body(&l, &march, "2026-01-01", "1"), "to", "financial_year_differs"),
+    ] {
+        let (status, err) = ceo.call("PUT", &transfers, Some(req)).await;
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
+    let (status, err) = ceo.call("PUT", &transfers, Some(body(&l, &theirs, "2026-01-01", "1"))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FORBIDDEN, Some("company_access")), "{err}");
+
+    // Owning both companies is enough, in a group holding one she does not own: the answer and the list show the
+    // transfers of her own companies.
+    let listed = ceo.ok("PUT", &transfers, Some(body(&l, &m, "2026-01-01", "300000"))).await;
+    let mine = json!([{ "from": l, "to": m, "amount": "300000.00", "ownership": "100.00" }]);
+    assert_eq!(listed["transfers"], mine, "{listed}");
+    assert_eq!(ceo.ok("GET", &format!("{transfers}?start=2026-01-01"), None).await["transfers"], mine);
+    let mct = format!("/api/companies/{m}/filings/ct/2026-01-01");
+    assert_eq!(ceo.ok("GET", &mct, None).await["ct"]["ct_result"]["losses_received"], "300000.00");
+    ceo.ok(
+        "PUT",
+        &format!("/api/companies/{m}/ct-profile"),
+        Some(json!({ "resident": true, "qualifying_free_zone": true })),
+    )
+    .await;
+    let f = ceo.ok("GET", &mct, None).await;
+    let barred = f["checks"].as_array().unwrap().iter().find(|c| c["code"] == "ct_loss_transfer_not_allowed").cloned();
+    assert_eq!(barred.map(|c| c["severity"].clone()), Some(json!("error")), "{}", f["checks"]);
+    // Taken back (an amount of zero needs no conditions): both returns lose it.
+    let listed = ceo.ok("PUT", &transfers, Some(body(&l, &m, "2026-01-01", "0"))).await;
+    assert_eq!(listed["transfers"], json!([]), "{listed}");
+    let f = ceo.ok("GET", &mct, None).await;
+    assert!(!has_check(&f, "ct_loss_transfer_not_allowed"), "{}", f["checks"]);
+    let lct = ceo.ok("GET", &format!("/api/companies/{l}/filings/ct/2026-01-01"), None).await;
+    let r = &lct["ct"]["ct_result"];
+    assert_eq!(
+        (r["losses_transferred"].as_str(), r["losses_after"][0]["amount"].as_str()),
+        (None, Some("1000000.00")),
+        "{r}"
+    );
+}
+
+/// Bad debt relief of a VAT group member (Decree-Law Art. 64(1)(a)): its supply was reported in the representative's
+/// return, so the relief waits for that return to be filed and settled, not for a return of the member's own.
+#[tokio::test]
+async fn a_members_bad_debt_waits_for_the_representatives_return() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], _) = vat_group_of_two("vgbd").await;
+    let outside = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    let sale = sell(&mut b, &c, &outside, "2026-04-10", &[("S", "1000")]).await;
+    let off = format!("/api/companies/{c}/invoices/{sale}/write-offs");
+    let w = json!({ "date": "2026-10-11", "notified_on": "2026-10-11", "reason": "Customer insolvent" });
+    let (status, err) = b.call("POST", &off, Some(w.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_not_reported")), "{err}");
+    let q2 = format!("/api/companies/{a}/filings/vat/2026-04-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q2}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{q2}/approve"), None).await;
+    b.ok("POST", &format!("{q2}/mark-filed"), Some(json!({ "reference": "VG-Q2", "filed_at": "2026-07-20" }))).await;
+    let (status, err) = b.call("POST", &off, Some(w.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_unpaid")), "{err}");
+    let acc = b.ok("GET", &format!("/api/companies/{a}/tax-account"), None).await;
+    let owed = acc["obligations"][0]["outstanding"].clone();
+    assert_eq!(owed, "50.00", "the member's 50 of VAT is in the representative's return: {acc}");
+    let pay = json!({ "entry": "payment", "kind": "vat", "amount": owed, "on_date": "2026-07-25", "period_start": "2026-04-01" });
+    b.ok("POST", &format!("/api/companies/{a}/tax-account/entries"), Some(pay)).await;
+    let written = b.ok("POST", &off, Some(w)).await;
+    assert_eq!(
+        (written["payment_status"].as_str(), written["totals"]["due"].as_str()),
+        (Some("written_off"), Some("0.00"))
+    );
+    // The member files no return of its own for its days in the group.
+    let o = b.ok("GET", &format!("/api/companies/{c}/filings"), None).await;
+    let own: Vec<&str> = o["vat"].as_array().unwrap().iter().filter_map(|p| p["period_start"].as_str()).collect();
+    assert!(own.iter().all(|p| *p < "2026-04-01"), "{own:?}");
 }
 
 /// Registers `a` (representative) and `c` as a VAT group from `joined`; returns the group's path.
@@ -1778,6 +1901,17 @@ async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
     let other = json!([{ "company": uuid::Uuid::now_v7(), "amount": "1" }]);
     let (status, err) = ceo.call("POST", &format!("{vd}?preview=true"), Some(body(other, "2026-12-01"))).await;
     assert_eq!((status, err["fields"]["rows.0.company"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    let mut unaware = body(rows.clone(), "2026-12-01");
+    unaware["aware_on"] = json!("2026-11-31");
+    for (path, bad, field) in [
+        (format!("{vd}?preview=true"), unaware, "aware_on"),
+        (format!("{vd}?preview=true"), body(json!([]), "2026-12-01"), "rows"),
+        (vd.clone(), body(rows.clone(), "2026-12-32"), "submitted_on"),
+    ] {
+        let (status, err) = ceo.call("POST", &path, Some(bad)).await;
+        let code = if field == "rows" { "required" } else { "invalid_date" };
+        assert_eq!((status, err["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
 
     let seen = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-12-01"))).await;
     let figures = |f: &Value| {

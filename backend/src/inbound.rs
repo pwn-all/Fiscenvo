@@ -75,6 +75,10 @@ pub struct ParsedLine {
     pub seller_item_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gtin: Option<String>,
+    /// A reverse-charge line's goods type (BTAE-09, `Item/CommodityClassification/NatureCode`), which a sale booked
+    /// from it needs as the GTIN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rc_goods_type: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -142,6 +146,10 @@ pub struct Parsed {
     pub tax_aed: Option<Decimal>,
     pub tax_inclusive: Decimal,
     pub prepaid: Decimal,
+    /// What the supplier rounded the amount payable by (IBT-114, `PayableRoundingAmount`; MoF e-invoicing guidelines
+    /// §12.2(21)): part of what is owed, not of the supply.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub rounding: Decimal,
     pub payable: Decimal,
     /// Arithmetic and identity problems, as codes.
     pub checks: Vec<String>,
@@ -264,6 +272,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
                 gtin: at(l, "cac:Item/cac:StandardItemIdentification/cbc:ID")
                     .filter(|n| n.attribute("schemeID").is_none_or(|s| s == "0160"))
                     .and_then(|n| text(Some(n))),
+                rc_goods_type: text(at(l, "cac:Item/cac:CommodityClassification/cbc:NatureCode")),
             }
         })
         .collect();
@@ -373,6 +382,7 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
         tax_aed,
         tax_inclusive,
         prepaid,
+        rounding,
         payable,
         checks,
     })
@@ -438,9 +448,12 @@ impl Us {
 
 /// A tax invoice (389) or tax credit note (261) a customer raised for us under self-billing (Executive Regulation Art.
 /// 59(9), 60(4); MD 243/2025 Art. 9; PINT AE Self-Billing): we are its seller. It is our sale, booked as one, never a
-/// purchase (docs/E-INVOICING.md "Self-billed by your customers").
+/// purchase (docs/E-INVOICING.md "Self-billed by your customers"). A VAT group's TRN is every member's, each with its
+/// own TIN (MoF e-invoicing guidelines §13.2): with another member's TIN it is that member's document.
 pub fn raised_by_buyer(p: &Parsed, us: &Us) -> bool {
-    let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| us.trns_on(&p.issue_date).any(|u| u == t));
+    let other_tin = p.supplier.tin.as_ref().zip(us.tin.as_ref()).is_some_and(|(a, b)| a != b);
+    let sister = |t: &str| other_tin && us.vat_group.as_ref().is_some_and(|(g, _)| g == t);
+    let ours_trn = p.supplier.trn.as_deref().is_some_and(|t| !sister(t) && us.trns_on(&p.issue_date).any(|u| u == t));
     let ours_tin = p.supplier.tin.is_some() && p.supplier.tin == us.tin;
     matches!(p.type_code.as_deref(), Some("389" | "261")) && (ours_trn || ours_tin)
 }
@@ -550,6 +563,7 @@ fn purchase_lines(
         net: Decimal,
         cat: Option<String>,
         percent: Option<Decimal>,
+        rounding: bool,
     }
     let mut parts: Vec<Part> = p
         .lines
@@ -562,6 +576,7 @@ fn purchase_lines(
             net: round2(l.net),
             cat: l.tax_category.clone(),
             percent: l.tax_percent,
+            rounding: false,
         })
         .collect();
     parts.extend(p.allowance_charges.iter().map(|a| Part {
@@ -569,12 +584,24 @@ fn purchase_lines(
         net: round2(if a.charge { a.amount } else { -a.amount }),
         cat: a.tax_category.clone(),
         percent: a.tax_percent,
+        rounding: false,
     }));
+    // The payable's rounding is owed with the bill but bears no VAT: a line of its own, out of scope.
+    if !round2(p.rounding).is_zero() {
+        let o = Some("O".to_string());
+        parts.push(Part {
+            description: "Rounding".into(),
+            net: round2(p.rounding),
+            cat: o,
+            percent: None,
+            rounding: true,
+        });
+    }
     // shortcut: past the purchase line limit, lines of one category and rate are summed; upgrade if suppliers send more.
     if parts.len() > expenses::MAX_LINES {
         let mut summed: Vec<Part> = Vec::new();
         for x in parts {
-            match summed.iter_mut().find(|s| s.cat == x.cat && s.percent == x.percent) {
+            match summed.iter_mut().find(|s| s.cat == x.cat && s.percent == x.percent && s.rounding == x.rounding) {
                 Some(s) => s.net += x.net,
                 None => summed.push(Part { description: format!("{} …", x.description), ..x }),
             }
@@ -646,7 +673,11 @@ fn purchase_lines(
         .into_iter()
         .zip(vat)
         .map(|(x, vat)| {
-            let treatment = treatment.map_or_else(|| treatment_of(x.cat.as_deref(), p).to_string(), str::to_string);
+            let treatment = match treatment {
+                _ if x.rounding => "out_of_scope".to_string(),
+                Some(t) => t.to_string(),
+                None => treatment_of(x.cat.as_deref(), p).to_string(),
+            };
             let category = category.map_or_else(|| category_of(&x.description).to_string(), str::to_string);
             let blocked = expenses::BLOCKED_CATEGORIES.contains(&category.as_str());
             let mut line = expenses::PurchaseLine {
@@ -730,8 +761,15 @@ pub fn expense_from(
             p.number
         )),
         credit_note: p.kind == "credit_note",
-        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note.
-        debit_note: p.kind == "invoice" && p.preceding.is_some(),
+        // PINT AE has no debit-note type: an invoice that refers to an earlier one is the supplier's debit note,
+        // unless it deducts what was paid before, a final invoice naming its advance invoices (a paid amount or a
+        // negative line: MoF e-invoicing guidelines §12.2(9)-(10), App. 5 §17.1).
+        // shortcut: one that deducts nothing on its face (App. 5 §17.1's example) still reads as a debit note; match
+        // the referenced number with the supplier's advance invoices if that matters.
+        debit_note: p.kind == "invoice"
+            && p.preceding.is_some()
+            && p.prepaid.is_zero()
+            && p.lines.iter().all(|l| l.net >= Decimal::ZERO),
         original_document: p.preceding.clone().map(|n| n.chars().take(100).collect()),
         ..Default::default()
     };
@@ -745,8 +783,9 @@ pub fn expense_from(
 }
 
 pub(crate) fn reconcile(p: &Parsed, data: &ExpenseData) -> AppResult<()> {
-    // Recipient VAT on a reverse charge is not part of the supplier's gross.
-    if data.net_amount != round2(p.tax_exclusive) || data.gross() != round2(p.tax_inclusive) {
+    // Recipient VAT on a reverse charge is not part of the supplier's gross; the payable's rounding is a line of it.
+    let rounding = round2(p.rounding);
+    if data.net_amount != round2(p.tax_exclusive) + rounding || data.gross() != round2(p.tax_inclusive) + rounding {
         return Err(AppError::conflict(
             "totals_mismatch",
             "The purchase lines do not match the supplier's totals. Check the treatment or record the purchase manually.",
@@ -793,14 +832,21 @@ impl InboundDoc {
     // Older ready rows kept the totals but no category detail (VAT Decree-Law Art. 39).
     // Only the pending view is refreshed. Never rewrite a booked document.
     fn refresh(mut self, status: &str) -> Self {
-        // Rows read before the item identifiers were kept: read again for `line_items`.
+        // Rows read before the item identifiers, reverse-charge goods types and the payable's rounding were kept: read
+        // again for `line_items` and booking.
         let ids = |p: &Parsed| {
             p.lines.iter().all(|l| l.seller_item_id.is_none() && l.gtin.is_none())
                 && (self.xml.contains("SellersItemIdentification") || self.xml.contains("StandardItemIdentification"))
         };
+        let later = |p: &Parsed| {
+            (p.lines.iter().all(|l| l.rc_goods_type.is_none()) && self.xml.contains("NatureCode"))
+                || (p.rounding.is_zero() && self.xml.contains("PayableRoundingAmount"))
+        };
         if status == "ready"
             && self.parsed.as_ref().is_some_and(|p| {
-                (p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero())) || ids(p)
+                (p.allowance_charges.is_empty() && (!p.allowances.is_zero() || !p.charges.is_zero()))
+                    || ids(p)
+                    || later(p)
             })
         {
             if let Ok(p) = parse_ubl(&self.xml) {
@@ -840,27 +886,21 @@ struct Duplicate {
 }
 
 /// The company's item each received line is: the one whose barcode is the line's GTIN, else the one whose SKU is the
-/// seller's item identifier (case aside); `None` when none or more than one is.
+/// seller's item identifier (case aside); `None` when none or more than one is. Archived items are not matched.
 pub(crate) fn line_items<'a>(
     lines: &[ParsedLine],
     items: &'a [crate::items::Item],
 ) -> Vec<Option<&'a crate::items::Item>> {
     let only = |mut found: Vec<&'a crate::items::Item>| if found.len() == 1 { found.pop() } else { None };
+    let live = || items.iter().filter(|i| !i.data.archived);
     lines
         .iter()
         .map(|l| {
-            let by_gtin = l
-                .gtin
-                .as_deref()
-                .and_then(|g| only(items.iter().filter(|i| i.data.barcode.as_deref() == Some(g)).collect()));
+            let by_gtin =
+                l.gtin.as_deref().and_then(|g| only(live().filter(|i| i.data.barcode.as_deref() == Some(g)).collect()));
             by_gtin.or_else(|| {
                 let id = l.seller_item_id.as_deref()?;
-                only(
-                    items
-                        .iter()
-                        .filter(|i| i.data.sku.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(id)))
-                        .collect(),
-                )
+                only(live().filter(|i| i.data.sku.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(id))).collect())
             })
         })
         .collect()
@@ -2026,7 +2066,18 @@ mod tests {
             "<cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>SUP-000</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference><cbc:DocumentCurrencyCode>",
             1,
         );
-        assert_eq!(parse_ubl(&debit).unwrap().preceding.as_deref(), Some("SUP-000"));
+        let p = parse_ubl(&debit).unwrap();
+        assert_eq!(p.preceding.as_deref(), Some("SUP-000"));
+        let e = expense_from(&p, None, None, None, None);
+        assert_eq!((e.debit_note, e.original_document.as_deref()), (true, Some("SUP-000")));
+        // A final invoice naming its advance invoice, deducting it as paid (MoF guidelines §12.2(9)-(10)) or on a
+        // negative line (App. 5 §17.1.1), is no debit note.
+        let mut fin = p.clone();
+        (fin.prepaid, fin.payable) = (dec("210"), dec("1050"));
+        assert!(!expense_from(&fin, None, None, None, None).debit_note);
+        let mut fin = p.clone();
+        fin.lines.push(ParsedLine { net: dec("-200"), ..fin.lines[0].clone() });
+        assert!(!expense_from(&fin, None, None, None, None).debit_note);
     }
 
     /// A received line is the company's item with its GTIN as barcode, else the one whose SKU is the seller's item id;
@@ -2079,6 +2130,43 @@ mod tests {
         assert_eq!(found(SAMPLE.to_string(), &items), [None]);
         let twice = [item("A", Some("HOST-12"), None), item("B", Some("host-12"), None)];
         assert_eq!(found(ids(&sku("HOST-12"), ""), &twice), [None], "two candidates: none");
+        // An archived item is no candidate: its SKU and barcode reused on a live item find that one.
+        let mut reused = [item("Old", Some("HOST-12"), Some("5901234123457")), item("New", Some("HOST-12"), None)];
+        reused[0].data.archived = true;
+        assert_eq!(found(ids(&sku("HOST-12"), ""), &reused), [Some("New".to_string())]);
+        assert_eq!(found(ids("", &gtin("0160", "5901234123457")), &reused), [None]);
+    }
+
+    /// A payable the supplier rounded (IBT-114) is what the bill owes: the rounding is a line of its own, out of scope,
+    /// whatever treatment the rest is booked in, and the VAT stays the supplier's.
+    #[test]
+    fn the_payable_rounding_is_owed_with_the_bill() {
+        let xml = SAMPLE.replace(
+            r#"<cbc:PayableAmount currencyID="AED">1260.00"#,
+            r#"<cbc:PayableRoundingAmount currencyID="AED">-0.02</cbc:PayableRoundingAmount><cbc:PayableAmount currencyID="AED">1259.98"#,
+        );
+        let p = parse_ubl(&xml).unwrap();
+        assert!(p.checks.is_empty(), "{:?}", p.checks);
+        for treatment in [None, Some("standard".to_string())] {
+            let e = expense_from(&p, treatment, None, None, None);
+            assert_eq!((e.gross(), e.totals().vat_aed), (dec("1259.98"), dec("60.00")));
+            let last = e.lines.last().unwrap();
+            assert_eq!(
+                (last.net_amount, last.vat_amount, last.treatment.as_str()),
+                (dec("-0.02"), Decimal::ZERO, "out_of_scope")
+            );
+            assert!(reconcile(&p, &e).is_ok());
+        }
+        assert_eq!(
+            expense_from(&parse_ubl(SAMPLE).unwrap(), None, None, None, None).lines.len(),
+            0,
+            "one line is the header"
+        );
+        // A ready document stored before the rounding was read is read again from its XML.
+        let mut old = json!(InboundDoc::new(xml, None));
+        old["parsed"].as_object_mut().unwrap().remove("rounding");
+        let doc = serde_json::from_value::<InboundDoc>(old).unwrap().refresh("ready");
+        assert_eq!(doc.parsed.unwrap().rounding, dec("-0.02"));
     }
 
     #[test]
@@ -2298,6 +2386,31 @@ mod tests {
         ));
     }
 
+    /// A buyer's self-billed domestic reverse charge books with its goods type and GTIN (ibr-166/174-ae); a due date or
+    /// date of supply the buyer wrote that is no date is left out rather than refusing the sale.
+    #[test]
+    fn received_reverse_charge_sale_keeps_goods_type_and_gtin() {
+        let xml = SAMPLE
+            .replace(">380<", ">389<")
+            .replace(
+                "<cac:Item><cbc:Name>Cloud hosting subscription</cbc:Name>",
+                r#"<cac:Item><cbc:Name>Smartphones</cbc:Name><cac:StandardItemIdentification><cbc:ID schemeID="0160">12345678</cbc:ID></cac:StandardItemIdentification><cac:CommodityClassification><cbc:NatureCode>DL8.48.8.2</cbc:NatureCode><cbc:CommodityCode>G</cbc:CommodityCode></cac:CommodityClassification>"#,
+            )
+            .replace("<cbc:ID>S</cbc:ID><cbc:Percent>5</cbc:Percent></cac:ClassifiedTaxCategory>", "<cbc:ID>AE</cbc:ID><cbc:Percent>0</cbc:Percent></cac:ClassifiedTaxCategory>")
+            .replace("2026-12-20", "Net 30")
+            .replace("<cbc:InvoiceTypeCode>", "<cbc:TaxPointDate>01/11/2026</cbc:TaxPointDate><cbc:InvoiceTypeCode>");
+        let p = parse_ubl(&xml).unwrap();
+        let l = &p.lines[0];
+        assert_eq!((l.rc_goods_type.as_deref(), l.gtin.as_deref()), (Some("DL8.48.8.2"), Some("12345678")));
+        let input = crate::invoices::received_input(&p, Uuid::now_v7(), None, None).unwrap();
+        let l = &input.lines[0];
+        assert_eq!(
+            (l.tax_category.as_str(), l.item_type.as_str(), l.rc_goods_type.as_deref(), l.gtin.as_deref()),
+            ("AE", "G", Some("DL8.48.8.2"), Some("12345678"))
+        );
+        assert_eq!((input.due_date, input.supply_date), (None, None));
+    }
+
     #[test]
     fn a_sale_our_customer_raised_needs_that_customers_agreement() {
         let mut p = parse_ubl(&SAMPLE.replace(">380<", ">389<")).unwrap();
@@ -2325,6 +2438,31 @@ mod tests {
         // A 380 naming us as its seller is no self-billed document: another company's buyer, as before.
         let ours = parse_ubl(SAMPLE).unwrap();
         assert!(!raised_by_buyer(&ours, &us));
+        // In a VAT group, the group's TRN with a sister member's TIN is that member's document, not ours; with ours, or
+        // none, it is ours. Our own TRN with another TIN stays ours (a TRN is no other company's).
+        let member = crate::vat_group::Member {
+            company: Uuid::now_v7(),
+            joined: "2026-01-01".into(),
+            left: None,
+            trn: None,
+            fta_set: false,
+        };
+        let group = Us {
+            trn: Some("100765432100003".into()),
+            tin: Some("1007654321".into()),
+            vat_group: Some(("100999999900003".into(), member)),
+            customers: us.customers.clone(),
+        };
+        let mut sister = p.clone();
+        (sister.supplier.trn, sister.supplier.tin) = (Some("100999999900003".into()), Some("1002222222".into()));
+        assert!(!raised_by_buyer(&sister, &group));
+        assert_eq!(blocking(&checks(&sister, &group)), ["buyer_not_us"]);
+        sister.supplier.tin = Some("1007654321".into());
+        assert!(raised_by_buyer(&sister, &group));
+        sister.supplier.tin = None;
+        assert!(raised_by_buyer(&sister, &group));
+        (sister.supplier.trn, sister.supplier.tin) = (group.trn.clone(), Some("1002222222".into()));
+        assert!(raised_by_buyer(&sister, &group));
     }
 
     /// A hostile document within the size limit: 800 lines of 10^13 at a rate of 10^13% and a calculation rate of
@@ -2483,5 +2621,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(import_summary(&e), "Expense from Cloud LLC invoice USD-1: AED 367.25");
+    }
+
+    #[test]
+    fn received_vat_is_shared_out_to_the_fils() {
+        let line = |description: &str, net: &str| ParsedLine {
+            description: description.into(),
+            net: dec(net),
+            tax_category: Some("S".into()),
+            tax_percent: Some(dec("5")),
+            ..Default::default()
+        };
+        let vat = |p: &Parsed| purchase_lines(p, None, None, None).iter().map(|l| l.vat_amount).collect::<Vec<_>>();
+        // Lines netting to nothing with VAT stated: all of it on a line of its sign, else on the last line.
+        let mut p =
+            Parsed { lines: vec![line("Pallets returned", "-100"), line("Pallets", "100")], ..Default::default() };
+        p.tax = dec("0.40");
+        assert_eq!(vat(&p), [dec("0"), dec("0.40")]);
+        p.tax = dec("-0.40");
+        assert_eq!(vat(&p), [dec("-0.40"), dec("0")]);
+        p.lines = vec![line("Sample", "0"), line("Sample", "0")];
+        assert_eq!(vat(&p), [dec("0"), dec("-0.40")]);
+        // Amounts whose product overflows a decimal are shared by ratio instead: the total stays exact.
+        p.lines = vec![line("Tower", "10000000000000000"), line("Tower", "10000000000000000")];
+        p.tax = dec("1000000000000000");
+        assert_eq!(vat(&p), [dec("500000000000000"), dec("500000000000000")]);
+        // A vehicle cost is a blocked category (`expenses::BLOCKED_CATEGORIES`): nothing of its VAT is recoverable.
+        p.lines = vec![line("Fuel for the delivery van", "200")];
+        p.tax = dec("10");
+        let lines = purchase_lines(&p, None, None, None);
+        assert_eq!(
+            (lines[0].category.as_str(), lines[0].vat_amount, lines[0].recoverable_percent),
+            ("vehicles", dec("10"), Decimal::ZERO)
+        );
     }
 }

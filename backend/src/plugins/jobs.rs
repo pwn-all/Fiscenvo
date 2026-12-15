@@ -434,7 +434,6 @@ pub async fn receive(
     let Some(key) = st.cfg.plugins.key.clone().filter(|_| st.cfg.plugins.policy != super::Policy::Off) else {
         return Err(AppError::not_found());
     };
-    st.guard.hit(&format!("plugin-hook:{install}"), 120, 60).await?;
     let row = sqlx::query(
         "SELECT h.secret_hash, i.company_id, i.enabled, i.granted, i.publisher_key, i.package_hash, \
                 EXISTS (SELECT 1 FROM plugin_grants g WHERE g.install_id = i.id) AS background \
@@ -448,6 +447,8 @@ pub async fn receive(
     if !crypto::ct_eq(&crypto::sha256(secret.as_bytes()), &row.get::<Vec<u8>, _>("secret_hash")) {
         return Err(AppError::not_found());
     }
+    // Counted only once the secret matches: a caller without it cannot use up the real sender's allowance.
+    st.guard.hit(&format!("plugin-hook:{install}"), 120, 60).await?;
     let granted: Vec<String> = row.get("granted");
     let revoked =
         st.cfg.plugins.revoked(&row.get::<Vec<u8>, _>("publisher_key"), &row.get::<String, _>("package_hash"));

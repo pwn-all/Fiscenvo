@@ -1487,3 +1487,170 @@ async fn received_lines_bill_the_order_line_of_their_item() {
     let o = ceo.ok("GET", &format!("{pos}/{po_id}"), None).await;
     assert_eq!((o["lines"][0]["billed"].as_str(), o["lines"][1]["billed"].as_str()), (Some("0"), Some("12")), "{o}");
 }
+
+/// What a bill's settlement may not lose: a paid bill stays a bill (turned into a credit note its payments would
+/// vanish); a payment needs a known method and one of the company's accounts; credit comes only from the same
+/// supplier's credit note, never the bill itself; retention is dated on or after the bill's tax point; a supplier
+/// credit note takes no bad-debt notice; a cheque's payment is changed in the register only; a purchase waiting for
+/// approval is not paid.
+#[tokio::test]
+async fn bill_settlement_keeps_its_money_where_it_is() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "settle").await;
+    let bill = |supplier: &str, trn: &str, number: &str, net: &str, credit: bool| {
+        json!({ "date": "2026-03-02", "supplier_name": supplier, "supplier_trn": trn, "document_number": number,
+                "description": "Steel", "category": "cost_of_sales", "currency": "AED", "net_amount": net,
+                "vat_amount": (num(&json!(net)) / Decimal::from(20)).to_string(), "treatment": "standard",
+                "due_date": "2026-04-01", "credit_note": credit })
+    };
+    let a = ceo
+        .ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Steel", "100222333444003", "GS-1", "1000", false)))
+        .await;
+    let a_url = format!("{base}/expenses/{}", a["id"].as_str().unwrap());
+    let pay = |amount: &str, method: &str, account: Option<&str>| json!({ "date": "2026-03-10", "amount": amount, "method": method, "account": account });
+    for (body, f) in [(pay("100", "barter", None), "method"), (pay("100", "bank_transfer", Some("1999")), "account")] {
+        let (status, err) = ceo.call("POST", &format!("{a_url}/payments"), Some(body)).await;
+        assert_eq!((status, err["fields"][f].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+    }
+    ceo.ok("POST", &format!("{a_url}/payments"), Some(pay("500", "bank_transfer", None))).await;
+    let mut edit = ceo.ok("GET", &a_url, None).await;
+    edit["credit_note"] = json!(true);
+    let (status, err) = ceo.call("PUT", &a_url, Some(edit)).await;
+    assert_eq!((status, err["fields"]["category"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("has_payments")));
+
+    // Credit: not the bill itself, not another supplier's.
+    let other = ceo
+        .ok("POST", &format!("{base}/expenses"), Some(bill("Desert Metals", "100333444555003", "DM-C1", "100", true)))
+        .await;
+    for (credit, f, code) in [(&a, "credit_note_id", "invalid"), (&other, "credit_note_id", "not_applicable")] {
+        let (status, err) =
+            ceo.call("POST", &format!("{a_url}/apply-credit"), Some(json!({ "credit_note_id": credit["id"] }))).await;
+        assert_eq!((status, err["fields"][f].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
+    // Retention on the bill's day or later; no bad-debt notice on a credit note.
+    for (date, code) in [("2026-02-30", "invalid_date"), ("2026-03-01", "out_of_range")] {
+        let (status, err) =
+            ceo.call("POST", &format!("{a_url}/retention"), Some(json!({ "percent": "10", "date": date }))).await;
+        assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(code)), "{err}");
+    }
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/expenses/{}/bad-debt-notice", other["id"].as_str().unwrap()),
+            Some(json!({ "date": "2026-12-01", "amount": "10" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_applicable")), "{err}");
+    // A supplier's write-off notice counts from when the input tax was claimed (Decree-Law Art. 64(2)(b)): received in
+    // August, a notice of 15 July is too early even though the supply was more than six months before it.
+    let mut late = bill("Gulf Steel", "100222333444003", "GS-0", "300", false);
+    (late["date"], late["received_on"], late["due_date"]) =
+        (json!("2026-01-01"), json!("2026-08-01"), json!("2026-09-01"));
+    let late = ceo.ok("POST", &format!("{base}/expenses"), Some(late)).await;
+    let (status, err) = ceo
+        .call(
+            "POST",
+            &format!("{base}/expenses/{}/bad-debt-notice", late["id"].as_str().unwrap()),
+            Some(json!({ "date": "2026-07-15", "amount": "10" })),
+        )
+        .await;
+    assert_eq!(
+        (status, err["fields"]["date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "{err}"
+    );
+
+    // A cheque handed over for the rest: its payment on the bill is the register's.
+    let account = ceo
+        .ok(
+            "POST",
+            &format!("{base}/bank/accounts"),
+            Some(json!({ "name": "Current", "iban": "AE070331234567890123456" })),
+        )
+        .await;
+    ceo.ok(
+        "POST",
+        &format!("{base}/cheques"),
+        Some(json!({ "direction": "out", "number": "000777", "party": "Gulf Steel", "amount": "550", "date": "2026-03-11",
+                     "cheque_date": "2026-03-31", "account_id": account["id"], "links": [{ "id": a["id"] }] })),
+    )
+    .await;
+    let paid = ceo.ok("GET", &a_url, None).await;
+    let cheque = paid["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["cheque"].is_string())
+        .unwrap_or_else(|| panic!("{paid}"));
+    let (status, err) = ceo.call("DELETE", &format!("{a_url}/payments/{}", cheque["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cheque_payment")), "{err}");
+    assert_eq!(ceo.ok("GET", &a_url, None).await["open_balance"], "0.00");
+
+    // An accountant's bill waiting for approval is not in the books: nothing is held back from it.
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(json!({ "enabled": true }))).await;
+    let mut acct = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let waiting = acct
+        .ok("POST", &format!("{base}/expenses"), Some(bill("Gulf Steel", "100222333444003", "GS-2", "200", false)))
+        .await;
+    assert_eq!(waiting["approval"], "pending", "{waiting}");
+    let (status, err) = acct
+        .call(
+            "POST",
+            &format!("{base}/expenses/{}/retention", waiting["id"].as_str().unwrap()),
+            Some(json!({ "percent": "10" })),
+        )
+        .await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_posted")), "{err}");
+}
+
+/// A purchase is checked field by field (one change from a valid one each): its dates, a bill paid when bought, the
+/// customs treatment, the Corporate Tax deductibility and an employee benefit's exception (Decree-Law Art. 53's).
+#[tokio::test]
+async fn purchases_are_checked_field_by_field() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "pcheck").await;
+    let valid = json!({ "date": "2026-03-02", "supplier_name": "Gulf Steel", "description": "Steel", "category": "cost_of_sales",
+                        "currency": "AED", "net_amount": "1000", "vat_amount": "50", "treatment": "standard" });
+    let with = |k: &str, v: Value| {
+        let mut x = valid.clone();
+        x[k] = v;
+        x
+    };
+    let benefit = |b: Value| {
+        let mut x = with("category", json!("employee_benefits"));
+        x["employee_benefit"] = b;
+        x
+    };
+    let mut paid_when_bought = with("payment_method", json!("cash"));
+    paid_when_bought["due_date"] = json!("2026-04-01");
+    for (body, f, code) in [
+        (with("received_on", json!("2026-02-30")), "received_on", "invalid_date"),
+        (with("vat_date", json!("soon")), "vat_date", "invalid_date"),
+        (paid_when_bought, "due_date", "invalid"),
+        (
+            {
+                let mut x = with("treatment", json!("import_goods"));
+                x["customs"] = json!("smuggled");
+                x
+            },
+            "customs",
+            "invalid",
+        ),
+        (with("deductibility", json!("half")), "deductibility", "invalid"),
+        (benefit(json!({ "exception": "bonus" })), "employee_benefit.exception", "invalid"),
+        (
+            benefit(json!({ "exception": "health_insurance", "children": 31 })),
+            "employee_benefit.children",
+            "out_of_range",
+        ),
+    ] {
+        let (status, err) = ceo.call("POST", &format!("{base}/expenses"), Some(body.clone())).await;
+        assert_eq!(
+            (status, err["fields"][f].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(code)),
+            "{body}: {err}"
+        );
+    }
+    let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    assert_eq!(list.as_array().map(Vec::len), Some(0), "nothing was recorded");
+}

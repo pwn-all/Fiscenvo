@@ -258,6 +258,36 @@ async fn registers_chain_history_boundaries_and_roles() {
             .await
             .unwrap();
     assert!(audited >= 1);
+
+    // A nominee holding 60% for a person: both are suggested as related parties, the person as beneficial owner.
+    let nominee = json!({ "effective_on": "2026-08-01", "people": [
+        { "name": "Nominee Services LLC", "kind": "legal", "percent": "60",
+          "represented": { "name": "Real Owner", "kind": "natural", "percent": "100" } },
+        person("Z", "natural", "40") ]});
+    let saved = admin.ok("PUT", &holders, Some(nominee)).await;
+    let bos: Vec<(&str, &str)> = saved["beneficial"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap(), b["percent"].as_str().unwrap()))
+        .collect();
+    assert_eq!(bos, [("Real Owner", "60"), ("Z", "40")], "{saved}");
+    let related = admin.ok("GET", &format!("{base}/registers/related-parties"), None).await;
+    let mut names: Vec<&str> =
+        related["suggestions"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Nominee Services LLC", "Real Owner"], "{related}");
+    assert_eq!(acct.call("GET", &format!("{base}/registers/related-parties"), None).await.0, StatusCode::FORBIDDEN);
+    // Past its retention an entry may go.
+    let k = then["people"][0]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE registers SET created_at = now() - interval '6 years' WHERE id = $1::uuid")
+        .bind(&k)
+        .execute(&_db)
+        .await
+        .unwrap();
+    assert_eq!(admin.call("DELETE", &format!("{holders}/{k}"), None).await.0, StatusCode::NO_CONTENT);
+    let gone = admin.ok("GET", &format!("{holders}?as_of=2026-05-25"), None).await;
+    assert!(gone["people"].as_array().unwrap().iter().all(|p| p["id"] != k.as_str()), "{gone}");
 }
 
 /// CT Law Art. 39(1)(a): losses carried forward follow the register continuously, from the start of the period the
@@ -598,6 +628,27 @@ async fn practice_jobs_are_created_once_and_a_template_copies() {
     invite(&mut owner, to, &format!("prac-acct-{run}@books.test"), "accountant", &mut acct).await;
     let (status, _) = acct
         .call("POST", "/api/practice/template-copy", Some(json!({ "from": from, "to": to, "parts": ["fields"] })))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (body, field) in [
+        (json!({ "from": from, "to": from, "parts": ["fields"] }), "to"),
+        (json!({ "from": from, "to": to, "parts": ["everything"] }), "parts"),
+    ] {
+        let (status, e) = owner.call("POST", "/api/practice/template-copy", Some(body)).await;
+        assert_eq!((status, e["fields"][field].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    }
+    // Every kind of job: one task per company for each, none for a kind it does not know.
+    let kinds = ["wps", "gpssa", "reconciliation", "close", "pack", "bogus"];
+    let jobs = owner.ok("POST", "/api/practice/jobs", Some(json!({ "companies": [from], "kinds": kinds }))).await;
+    let mut made: Vec<&str> = jobs["tasks"].as_array().unwrap().iter().map(|t| t["kind"].as_str().unwrap()).collect();
+    made.sort();
+    assert_eq!(made, ["close", "gpssa", "pack", "reconciliation", "wps"]);
+    // The same document asked of several clients: by an admin of each, never by an accountant.
+    let ask = json!({ "companies": [from, &ids[2]], "title": "Trade licence copy", "email": "owner@client.example" });
+    let asked = owner.ok("POST", "/api/practice/requests", Some(ask.clone())).await;
+    assert_eq!(asked["requests"].as_array().map(Vec::len), Some(2), "{asked}");
+    let (status, _) = acct
+        .call("POST", "/api/practice/requests", Some(json!({ "companies": [from], "title": "Trade licence copy" })))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
@@ -1311,6 +1362,25 @@ async fn sanctions_hold_until_a_false_positive_and_a_confirmed_supplier() {
         .call("POST", &format!("{base}/screening/fetch"), Some(json!({ "url": "https://example.com/list.xml" })))
         .await;
     assert!(status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED, "{status}");
+
+    // A list loaded later screens the suppliers already there, an Arabic spelling with hamza as without it.
+    let supplier = json!({ "name": "احمد السالم", "iban": "AE070331234567890123456",
+                           "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let supplier = owner.ok("POST", &format!("{obase}/suppliers"), Some(supplier)).await;
+    let listed = "<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>أحمد</FIRST_NAME><SECOND_NAME>السالم</SECOND_NAME></INDIVIDUAL></CONSOLIDATED_LIST>";
+    let file = data_url("application/xml", listed.as_bytes());
+    owner
+        .ok(
+            "POST",
+            &format!("{obase}/screening/lists"),
+            Some(json!({ "version": format!("w-{run}"), "filename": "local.xml", "file": file })),
+        )
+        .await;
+    let hits = owner.ok("GET", &format!("{obase}/screening/hits"), None).await;
+    let hit = hits.as_array().unwrap().iter().find(|h| h["contact_id"] == supplier["id"]).expect("screened on loading");
+    let decide = format!("{obase}/screening/hits/{}", hit["id"].as_str().unwrap());
+    let (status, e) = owner.call("PUT", &decide, Some(json!({ "decision": "confirmed", "reason": "  " }))).await;
+    assert_eq!((status, e["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
 }
 
 /// A false positive covers the customer as it was cleared: a new date of birth or another listed name opens it again.
