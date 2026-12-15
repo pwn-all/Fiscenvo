@@ -80,6 +80,7 @@ const TOOLSETS: &[&[Tool]] = &[
     crate::people::TOOLS,
     crate::custom_fields::TOOLS,
     crate::cheques::TOOLS,
+    crate::dimensions::TOOLS,
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static Tool> {
@@ -177,6 +178,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         return r;
     }
     if let Some(r) = Box::pin(crate::cheques::call(st, ctx, name, input)).await {
+        return r;
+    }
+    if let Some(r) = crate::dimensions::call(st, ctx, name, input).await {
         return r;
     }
     Ok((json!({ "error": "unknown tool" }), None))
@@ -441,6 +445,7 @@ pub fn private_routes() -> Router<AppState> {
         .merge(purchasing::routes())
         .merge(claims::routes())
         .merge(budgets::routes())
+        .merge(crate::dimensions::routes())
         .merge(reports::routes())
         .merge(packs::routes())
         .merge(consolidation::routes())

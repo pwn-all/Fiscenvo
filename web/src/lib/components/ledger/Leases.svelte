@@ -8,6 +8,7 @@
 	import { addDays, date, money, today } from '#lib/format.ts';
 	import Field from '../Field.svelte';
 	import Modal from '../Modal.svelte';
+	import DimsPicker from '../DimsPicker.svelte';
 
 	let { cid }: { cid: string; } = $props();
 	const url = $derived(`/api/companies/${cid}/ledger/leases`);
@@ -25,7 +26,7 @@
 	let changing = $state('');
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
-	function blank() { return { name: '', start: today().slice(0, 8) + '01', term_months: '60', payment: '', annual_rate: '', incentive: '', monthly: false, exemption: '', options: '' }; }
+	function blank() { return { name: '', start: today().slice(0, 8) + '01', term_months: '60', payment: '', annual_rate: '', incentive: '', monthly: false, exemption: '', options: '', dims: {} as Record<string, string> }; }
 	let f = $state(blank());
 	function nextTerms(l: Lease) {
 		const last = l.modifications.at(-1) ?? l;
@@ -99,6 +100,7 @@
 			{#if !changing}
 			<Field id="lease-name" label={t('fa.lease')} bind:value={f.name} error={errors.name}/>
 			<Field id="lease-exemption" label={t('fa.exemption')} options={['','short_term','low_value'].map(value=>({value,label:value?tc('fa', value):t('common.none')}))} bind:value={f.exemption} error={errors.exemption}/>
+			<DimsPicker {cid} id="lease-dims" bind:value={f.dims} error={errors.dims} />
 			{/if}
 			<Field id="lease-start" type="date" label={t('fa.start')} bind:value={f.start} error={errors.start}/>
 			<Field id="lease-term" label={t('fa.term')} inputmode="numeric" bind:value={f.term_months} error={errors.term_months}/>

@@ -162,6 +162,10 @@ pub(crate) struct TxData {
     /// exclusion of `mandate::EXCLUSIONS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     einvoice_reason: Option<String>,
+    /// Tracking dimension values of a line categorised to one income or expense account (B115); a split line's are on
+    /// its `splits`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    dims: crate::dimensions::Dims,
 }
 
 /// One account of a split line, or a match's difference (`TxData::splits`, `TxData::difference`).
@@ -174,6 +178,9 @@ pub struct Split {
     pub vat: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Tracking dimension values of an income or expense account's share (B115).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// How income booked straight from a bank line is reported (docs/TAX-FILING.md "Income outside invoices"): exempt
@@ -488,7 +495,7 @@ impl RuleData {
                     Decimal::ZERO
                 }
             };
-            out.push(Split { account: x.account.clone(), amount: share, vat: x.vat.clone(), note: None });
+            out.push(Split { account: x.account.clone(), amount: share, vat: x.vat.clone(), ..Default::default() });
         }
         let rest = rest.unwrap_or(out.len() - 1);
         let others = out
@@ -847,7 +854,9 @@ pub(crate) async fn book_disputes(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> 
     for mut t in load_txs(st, ctx, Some(id), Some("unmatched")).await? {
         if t.data.description == "Stripe dispute"
             && t.data.counterparty.as_deref() == Some("Stripe")
-            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None).await.is_ok()
+            && categorise_tx(st, ctx, &mut t, one(acct::OTHER_EXPENSES, None), None, None, None, None, false)
+                .await
+                .is_ok()
         {
             n += 1;
         }
@@ -1876,7 +1885,7 @@ fn tx_json(t: &Tx) -> Value {
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
         "splits": t.data.splits, "difference": t.data.difference, "manual": t.data.manual, "facility": t.data.facility,
-        "einvoice_reason": t.data.einvoice_reason,
+        "einvoice_reason": t.data.einvoice_reason, "dims": t.data.dims,
     })
 }
 
@@ -3515,7 +3524,7 @@ async fn match_payout(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &AccountDa
             return Err(AppError::field("links", "already_linked"));
         }
         t.data.payout = Some(id);
-        categorise_tx(st, ctx, t, one(acct::MARKETPLACE, None), Some(payout.label), None, None, None).await
+        categorise_tx(st, ctx, t, one(acct::MARKETPLACE, None), Some(payout.label), None, None, None, false).await
     }
     .await;
     lease.release().await;
@@ -3538,8 +3547,10 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     {
         return Err(AppError::field("links", "invalid"));
     }
-    categorise_tx(st, ctx, t, one(&oa.ledger_code, None), None, None, None, None).await?;
-    if waits && let Err(e) = categorise_tx(st, ctx, &mut o, one(&a.ledger_code, None), None, None, None, None).await {
+    categorise_tx(st, ctx, t, one(&oa.ledger_code, None), None, None, None, None, false).await?;
+    if waits
+        && let Err(e) = categorise_tx(st, ctx, &mut o, one(&a.ledger_code, None), None, None, None, None, false).await
+    {
         // The other leg went elsewhere meanwhile: this one is not a transfer then.
         if let Err(undo) = reset_tx(st, ctx, t).await {
             tracing::warn!("bank: line {} stays categorised to {} (undo it): {undo:?}", t.id, oa.ledger_code);
@@ -3703,6 +3714,9 @@ struct CategoriseIn {
     lines: Vec<Split>,
     /// Zero-rated income on or after the e-invoicing go-live without an e-invoice: why (B065, `EINVOICE_REASONS`).
     einvoice_reason: Option<String>,
+    /// Tracking dimension values of `account` (B115).
+    #[serde(default)]
+    dims: crate::dimensions::Dims,
 }
 
 /// Why zero-rated income booked from a bank line on or after the e-invoicing go-live needs no e-invoice (B065): a sale
@@ -3719,7 +3733,9 @@ fn one(code: &str, vat: Option<String>) -> Vec<Split> {
 /// Categorises a line to one account (`splits` of one: the whole line) or several (B077: `splits` adding up to the
 /// line, each with its VAT treatment). Zero-rated income on or after the company's e-invoicing go-live needs an
 /// e-invoice (MD 243/2025 Art. 3, 6(1); a zero-rated supply needs a tax invoice anyway, Decree-Law Art. 65(1)): it is
-/// refused (`422 vat: needs_einvoice`) unless `reason` says why there is none, which is audited (B065).
+/// refused (`422 vat: needs_einvoice`) unless `reason` says why there is none, which is audited (B065). `member`: a
+/// member entered the splits, so those on income or expense accounts name the dimensions required on bank lines (B115);
+/// what the app posts itself (rules, facility instalments, disputes, transfers) is never refused for a missing value.
 #[allow(clippy::too_many_arguments)]
 async fn categorise_tx(
     st: &AppState,
@@ -3730,6 +3746,7 @@ async fn categorise_tx(
     rule: Option<Uuid>,
     reason: Option<String>,
     tax_period: Option<Date>,
+    member: bool,
 ) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     let single = splits.len() == 1;
@@ -3752,7 +3769,13 @@ async fn categorise_tx(
         e.add("lines", "out_of_range");
     }
     let field = |i: usize, f: &str| if single { f.to_string() } else { format!("lines.{i}.{f}") };
+    let dimensions = crate::dimensions::load(st, ctx).await?;
     for (i, x) in splits.iter_mut().enumerate() {
+        let pl = matches!(ledger::kind_by_code(&x.account), ledger::AccountType::Income | ledger::AccountType::Expense);
+        let required = (member && pl).then_some("bank");
+        if !x.dims.is_empty() || required.is_some() {
+            crate::dimensions::check(&dimensions, &x.dims, &field(i, "dims"), required, &mut e);
+        }
         x.note = x.note.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         if own.is_some_and(|a| a.ledger_code == x.account) || !chart.iter().any(|(c, _)| *c == x.account) {
             e.add(field(i, "account"), "invalid");
@@ -3792,9 +3815,10 @@ async fn categorise_tx(
     let from = t.data.status();
     if single {
         let x = splits.remove(0);
-        (t.data.account, t.data.vat, t.data.splits) = (Some(x.account), x.vat, Vec::new());
+        (t.data.account, t.data.vat, t.data.splits, t.data.dims) = (Some(x.account), x.vat, Vec::new(), x.dims);
     } else {
         (t.data.account, t.data.vat, t.data.splits) = (None, None, splits);
+        t.data.dims.clear();
     }
     t.data.einvoice_reason = reason;
     t.data.rate = own.filter(|a| a.currency != AED).map(AccountData::rate);
@@ -3840,8 +3864,12 @@ async fn categorise(
     };
     let mut t = load_tx(&st, &ctx, id).await?;
     t.data.facility = None; // posted by hand now, no longer a facility's movement
-    let splits = if req.lines.is_empty() { one(&req.account, req.vat) } else { req.lines };
-    categorise_tx(&st, &ctx, &mut t, splits, req.note, None, req.einvoice_reason, tax_period).await?;
+    let splits = if req.lines.is_empty() {
+        vec![Split { dims: req.dims, ..one(&req.account, req.vat).remove(0) }]
+    } else {
+        req.lines
+    };
+    categorise_tx(&st, &ctx, &mut t, splits, req.note, None, req.einvoice_reason, tax_period, true).await?;
     Ok(Json(tx_json(&t)))
 }
 
@@ -3930,6 +3958,8 @@ struct EntryIn {
     /// movement (`facility`); none of them: a line to reconcile later.
     account: Option<String>,
     vat: Option<String>,
+    /// Tracking dimension values of `account` (B115).
+    dims: crate::dimensions::Dims,
     lines: Vec<Split>,
     note: Option<String>,
     expense: Option<ExpenseData>,
@@ -4020,13 +4050,16 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
     let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, updated_at };
     let done = match (req.account, req.lines, req.expense, transfer, req.facility) {
         (Some(code), lines, ..) if lines.is_empty() => {
-            categorise_tx(st, ctx, &mut t, one(&code, req.vat), req.note, None, req.einvoice_reason, None).await
+            let split = vec![Split { dims: req.dims, ..one(&code, req.vat).remove(0) }];
+            categorise_tx(st, ctx, &mut t, split, req.note, None, req.einvoice_reason, None, true).await
         }
         (_, lines, ..) if !lines.is_empty() => {
-            categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None).await
+            categorise_tx(st, ctx, &mut t, lines, req.note, None, req.einvoice_reason, None, true).await
         }
         (_, _, Some(expense), ..) => expense_for_line(st, ctx, &mut t, expense, None).await.map(|_| ()),
-        (_, _, _, Some(code), _) => categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None).await,
+        (_, _, _, Some(code), _) => {
+            categorise_tx(st, ctx, &mut t, one(&code, None), req.note, None, None, None, false).await
+        }
         (.., Some(f)) if f.kind == "facility" => apply_match(st, ctx, &mut t, &a, vec![f], None, None).await,
         (.., Some(_)) => Err(AppError::field("facility", "invalid")),
         _ => Ok(()),
@@ -4154,7 +4187,9 @@ async fn match_facility(
                 .await?;
         t.data.facility = Some(crate::facilities::Ref { id: l.id, part: part.clone() });
         match plan {
-            crate::facilities::Plan::Post(splits) => categorise_tx(st, ctx, t, splits, None, None, None, None).await,
+            crate::facilities::Plan::Post(splits) => {
+                categorise_tx(st, ctx, t, splits, None, None, None, None, false).await
+            }
             crate::facilities::Plan::Charge { supplier, treatment } => {
                 let draft = expense_draft(t, a, &supplier, "bank_charges", &treatment);
                 expense_for_line(st, ctx, t, draft, by).await.map(|_| ())
@@ -4230,7 +4265,7 @@ async fn invoice_from_line(
                     "unit_code": "C62", "unit_price": t.data.amount.to_string(), "tax_category": "Z" }],
     }))
     .map_err(|_| AppError::field("lines", "invalid"))?;
-    let (draft, _) = invoices::insert_draft(&st, &ctx, input).await?;
+    let (draft, _) = invoices::insert_draft(&st, &ctx, input, false).await?;
     let issued = invoices::issue_one(&st, &ctx, draft.id).await?;
     let link =
         LinkIn { kind: "invoice".into(), id: issued.id, amount: None, employee_id: None, payment_id: None, part: None };
@@ -4727,7 +4762,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         if let Some((rid, rule)) = rules.iter().find(|(_, r)| r.matches(&t.data, t.account_id)) {
             let result = match (rule.parts(t.data.amount), &rule.supplier, &rule.category) {
                 (Some(parts), ..) => {
-                    categorise_tx(st, ctx, t, parts, None, Some(*rid), None, None).await.map(|_| by_rule += 1)
+                    categorise_tx(st, ctx, t, parts, None, Some(*rid), None, None, false).await.map(|_| by_rule += 1)
                 }
                 (None, Some(supplier), Some(category)) if rule.makes_expense() && t.data.amount < Decimal::ZERO => {
                     let mut draft =
@@ -4814,9 +4849,9 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
             // A share against the line's direction (a facility's interest adjustment) is on the other side.
             lines.extend(t.data.splits.iter().zip(shares).map(|(x, share)| {
                 if incoming == (share < Decimal::ZERO) {
-                    PostLine::debit(&x.account, share.abs())
+                    PostLine::debit(&x.account, share.abs()).with_dims(&x.dims)
                 } else {
-                    PostLine::credit(&x.account, share.abs())
+                    PostLine::credit(&x.account, share.abs()).with_dims(&x.dims)
                 }
             }));
             out.push(entry(lines));
@@ -4849,11 +4884,15 @@ fn build_postings(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<Post
                 }
             }
         }
-        out.push(if t.data.amount > Decimal::ZERO {
+        let mut p = if t.data.amount > Decimal::ZERO {
             posting(&a.ledger_code, target, aed)
         } else {
             posting(target, &a.ledger_code, aed)
-        });
+        };
+        for l in p.lines.iter_mut().filter(|l| l.account == target) {
+            l.dims.clone_from(&t.data.dims);
+        }
+        out.push(p);
     }
     out
 }
@@ -4931,6 +4970,7 @@ pub const TOOLS: &[Tool] = &[
             obj(
                 json!({ "transaction_id": { "type": "string" }, "account": { "type": "string" }, "note": { "type": "string" },
                         "vat": { "type": "string", "enum": INCOME_TREATMENTS },
+                        "dims": crate::dimensions::schema(),
                         "einvoice_reason": { "type": "string", "description": "zero-rated income on or after the e-invoicing go-live without an e-invoice: consumer, or an exclusion (financial_services, sovereign, airline_ticket, airline_ancillary, airway_bill, tax_group); else issue an invoice" } }),
                 &["transaction_id", "account"],
             )
@@ -5033,8 +5073,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 t.data.facility = None;
                 let code = str_arg(input, "account").unwrap_or_default();
                 let reason = str_arg(input, "einvoice_reason");
-                categorise_tx(st, ctx, &mut t, one(&code, str_arg(input, "vat")), str_arg(input, "note"), None, reason, None)
-                    .await?;
+                let mut split = one(&code, str_arg(input, "vat"));
+                split[0].dims = crate::dimensions::from_json(&input["dims"]);
+                categorise_tx(st, ctx, &mut t, split, str_arg(input, "note"), None, reason, None, true).await?;
                 Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
             }
             "create_bank_rule" => {

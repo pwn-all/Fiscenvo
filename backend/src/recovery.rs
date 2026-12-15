@@ -1443,6 +1443,8 @@ mod tests {
             retention: false,
             retention_of: None,
             retention_rate: None,
+            account: None,
+            dims: Default::default(),
         };
         Stored {
             id: uuid::Uuid::now_v7(),

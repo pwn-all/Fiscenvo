@@ -769,7 +769,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let mut input = orig.doc.input.clone();
     (input.issue_date, input.due_date, input.supply_date) = (invoices::today().to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
-    let (mut copy, customer) = invoices::insert_draft(st, ctx, input).await?;
+    let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false).await?;
     copy.doc.replaces = Some(id);
     invoices::save(st, ctx, &mut copy).await?;
     let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());

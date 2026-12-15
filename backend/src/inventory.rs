@@ -71,6 +71,10 @@ fn now() -> String {
 pub struct LocationData {
     /// Empty for the main location until it is renamed (the app shows "Main location").
     pub name: String,
+    /// Tracking dimension values (B115) of what is sold from here (the till's sales, invoices naming it) and of its
+    /// stock adjustments, when their lines name none: a branch, say.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     pub code: Option<String>,
     pub address: Option<String>,
     pub archived: bool,
@@ -267,6 +271,7 @@ async fn create_location(
     ctx.require(Role::Admin)?;
     d.normalize();
     d.validate(false)?;
+    crate::dimensions::check_default(&st, &ctx, &d.dims, "dims").await?;
     load_locations(&st, &ctx).await?; // the main location comes first
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -293,6 +298,7 @@ async fn update_location(
     let main = old.main;
     d.normalize();
     d.validate(main)?;
+    crate::dimensions::check_default(&st, &ctx, &d.dims, "dims").await?;
     // Duty status (and whether a zone clears customs: EX200 box 3 or 4) is read from the flags for the whole
     // history: they cannot flip once excise returns are filed.
     if (old.data.designated_zone.is_some(), old.data.zone_customs) != (d.designated_zone.is_some(), d.zone_customs)
@@ -719,6 +725,7 @@ pub async fn transfer_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
                     reference: t.number.clone(),
                     expense_linked: false,
                     receipt: None,
+                    dims: Default::default(),
                     lots,
                 };
                 out.push((l.item_id, e));
@@ -1993,6 +2000,7 @@ mod tests {
             expense_linked: false,
             lots: vec![],
             receipt: None,
+            dims: Default::default(),
         };
         let mut events = vec![event(90, EventKind::Sale, "-1"), event(1, EventKind::Transfer, "-500")];
         let run = |item: &Item, events: Vec<Event>, ordered: &str| {

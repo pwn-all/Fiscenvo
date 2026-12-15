@@ -56,6 +56,9 @@ pub struct EmployeeData {
     pub designation: Option<String>,
     /// For attendance reports by department.
     pub department: Option<String>,
+    /// Tracking dimension values of their pay and its costs (B115): a run keeps the ones of the day it was made.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     pub joining_date: String,
     pub end_date: Option<String>,
     /// CBUAE routing code (9 digits) of the bank or exchange house that pays the employee.
@@ -282,6 +285,9 @@ pub struct RunLine {
     /// The leave-salary and air-ticket provisions measured when the run was approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provision: Option<provisions::Provision>,
+    /// The employee's tracking dimension values when the line was made (B115): its costs are reported in them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// Deduction kinds (Federal Decree-Law No. 33 of 2021, Art. 25(1)): `loan` and `advance` recover an entry of the
@@ -1077,6 +1083,7 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
         end: to.to_string(),
         hours_ratio: terms.ratio(&e.data),
         temporary: terms.temporary.contains(&e.id),
+        dims: e.data.dims.clone(),
         ..Default::default()
     };
     set_pension(&mut l, e);
@@ -1539,7 +1546,13 @@ fn run_postings(
     // Savings schemes seen so far: the gratuity before them is frozen (`provisions::Contribution`).
     let mut schemes: HashMap<Uuid, (Date, Option<Decimal>)> = HashMap::new();
     let mut held = provisions::Held::default();
-    for r in runs.iter().filter(|r| r.status != "draft") {
+    // A run whose employees are in different tracking dimensions (B115) posts one part per dimension group: each part's
+    // income and expense lines in its dimensions, and the parts' entries are put together again below.
+    let parts: Vec<(Run, crate::dimensions::Dims)> =
+        runs.iter().filter(|r| r.status != "draft").flat_map(by_dimensions).collect();
+    let mut marks: Vec<(usize, &crate::dimensions::Dims)> = Vec::new();
+    for (r, dims) in &parts {
+        marks.push((out.len(), dims));
         let (gross, deductions, net) = totals(&r.data.lines);
         let date = r.booked_on();
         let reference = match r.data.settlement {
@@ -1755,7 +1768,81 @@ fn run_postings(
             }
         }
     }
-    out
+    for (k, (start, dims)) in marks.iter().enumerate().filter(|(_, (_, d))| !d.is_empty()) {
+        let end = marks.get(k + 1).map_or(out.len(), |m| m.0);
+        for l in out[*start..end].iter_mut().flat_map(|(_, p)| &mut p.lines) {
+            use crate::ledger::AccountType::{Expense, Income};
+            if matches!(crate::ledger::kind_by_code(&l.account), Income | Expense) {
+                l.dims.clone_from(dims);
+            }
+        }
+    }
+    let split: HashSet<Uuid> = parts.windows(2).filter(|w| w[0].0.id == w[1].0.id).map(|w| w[0].0.id).collect();
+    merge_parts(out, &split)
+}
+
+/// A run as parts with one set of tracking dimension values each (B115): itself when all its lines share theirs, else
+/// one part per set (in line order) with its lines and their salaries returned by the bank.
+fn by_dimensions(r: &Run) -> Vec<(Run, crate::dimensions::Dims)> {
+    let mut sets: Vec<&crate::dimensions::Dims> = Vec::new();
+    for l in &r.data.lines {
+        if !sets.contains(&&l.dims) {
+            sets.push(&l.dims);
+        }
+    }
+    let several = sets.len() > 1;
+    let part = |dims: &crate::dimensions::Dims| {
+        let mine = |id: &Uuid| r.data.lines.iter().any(|l| l.employee_id == *id && l.dims == *dims);
+        let lines = r.data.lines.iter().filter(|l| l.dims == *dims).cloned().collect();
+        let returns = r.data.returns.iter().filter(|x| !several || mine(&x.employee_id)).cloned().collect();
+        let data = RunData { lines, returns, ..r.data.clone() };
+        let run = Run {
+            id: r.id,
+            month: r.month,
+            status: r.status.clone(),
+            kind: r.kind.clone(),
+            data,
+            updated_at: r.updated_at,
+        };
+        (run, dims.clone())
+    };
+    if sets.len() < 2 {
+        return vec![part(sets.first().copied().unwrap_or(&crate::dimensions::Dims::new()))];
+    }
+    sets.into_iter().map(part).collect()
+}
+
+/// The entries of a run posted in parts (`by_dimensions`) put together: one entry per day, memo and basis, each
+/// account and dimension set on one line.
+fn merge_parts(
+    out: Vec<(Option<Basis>, Posting)>,
+    split: &std::collections::HashSet<Uuid>,
+) -> Vec<(Option<Basis>, Posting)> {
+    if split.is_empty() {
+        return out;
+    }
+    let mut merged: Vec<(Option<Basis>, Posting)> = Vec::with_capacity(out.len());
+    for (basis, p) in out {
+        let same = |(b, q): &&mut (Option<Basis>, Posting)| {
+            *b == basis && q.source_id == p.source_id && q.date == p.date && q.memo == p.memo
+        };
+        let into = p.source_id.filter(|id| split.contains(id)).and_then(|_| merged.iter_mut().find(same));
+        let Some((_, q)) = into else {
+            merged.push((basis, p));
+            continue;
+        };
+        for l in p.lines {
+            match q.lines.iter_mut().find(|x| x.account == l.account && x.dims == l.dims) {
+                Some(x) => {
+                    let net = x.debit - x.credit + l.debit - l.credit;
+                    (x.debit, x.credit) = (net.max(Decimal::ZERO), (-net).max(Decimal::ZERO));
+                }
+                None => q.lines.push(l),
+            }
+        }
+        q.lines.retain(|l| !l.debit.is_zero() || !l.credit.is_zero());
+    }
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -1829,6 +1916,7 @@ async fn create_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1853,6 +1941,7 @@ async fn update_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.validate()?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     load_employee(&st, &ctx, id).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;

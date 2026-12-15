@@ -21,7 +21,7 @@ export type Reversal = { at: string; by: string; replaced_by: string | null };
 export type PostLine = { account: string; debit: string; credit: string };
 export type Posting = { date: string; source: string; source_id: string | null; reference: string; memo: string; lines: PostLine[] };
 
-export type JournalLine = { account: string; debit: string; credit: string };
+export type JournalLine = { account: string; debit: string; credit: string; dims?: Record<string, string> };
 export type Journal = {
 	id: string;
 	date: string;
@@ -108,6 +108,8 @@ export type FxReport = {
 export type AssetClass = { id: string; name: string; useful_life_months: number; method: string; rate: string | null; total_units: string | null; };
 export type AssetChange = { date: string; amount: string; };
 export type FixedAsset = {
+	/** Tracking dimension values of its depreciation (B115). */
+	dims?: Record<string, string>;
 	class_id?: string;
 	class?: AssetClass;
 	method: string;

@@ -14,6 +14,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import { dimensionsOf, type Dimension } from '#lib/dimensions.ts';
 
 	let { cid, accounts, basis: defaultBasis }: { cid: string; accounts: Account[]; basis: Basis } = $props();
 
@@ -77,11 +78,18 @@
 
 	// --- New budget --------------------------------------------------------------------------
 	let creating = $state(false);
-	let draft = $state({ name: '', start: '', mode: 'actuals' as 'actuals' | 'empty', percent: '0', is_default: true });
+	let draft = $state({ name: '', start: '', mode: 'actuals' as 'actuals' | 'empty', percent: '0', is_default: true, value_id: '' });
+	// A budget of one tracking dimension value (B115): its actuals are that value's share of the books.
+	let dims = $state<Dimension[]>([]);
+	$effect(() => {
+		dimensionsOf(cid).then((d) => (dims = d));
+	});
+	const valueChoices = $derived(dims.flatMap((d) => d.values.filter((v) => !v.archived).map((v) => ({ value: v.id, label: `${d.name} · ${v.name}` }))));
+	const valueName = (id: string | null | undefined) => dims.flatMap((d) => d.values.map((v) => ({ id: v.id, label: `${d.name} · ${v.name}` }))).find((v) => v.id === id)?.label;
 	let createErrs = $state<Record<string, string>>({});
 	function openCreate() {
 		const start = yearStart(today(), yearEnd);
-		draft = { name: `${t('lg.tab.budgets')} ${start.slice(0, 4)}`, start, mode: 'actuals', percent: '0', is_default: true };
+		draft = { name: `${t('lg.tab.budgets')} ${start.slice(0, 4)}`, start, mode: 'actuals', percent: '0', is_default: true, value_id: '' };
 		createErrs = {};
 		creating = true;
 	}
@@ -100,7 +108,8 @@
 				name: draft.name,
 				start: draft.start,
 				is_default: draft.is_default,
-				from_actuals_percent: draft.mode === 'actuals' ? draft.percent || '0' : undefined
+				from_actuals_percent: draft.mode === 'actuals' ? draft.percent || '0' : undefined,
+				value_id: draft.value_id || undefined
 			});
 			creating = false;
 			month = '';
@@ -153,7 +162,7 @@
 		if (!budget) return;
 		editErrs = {};
 		try {
-			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines });
+			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines, value_id: budget.value_id });
 			editing = false;
 			toast(t('bud.saved'));
 			await loadList();
@@ -168,7 +177,7 @@
 	async function makeDefault() {
 		if (!budget) return;
 		try {
-			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name: budget.name, start: budget.start, is_default: true, lines: budget.lines });
+			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name: budget.name, start: budget.start, is_default: true, lines: budget.lines, value_id: budget.value_id });
 			await loadList();
 		} catch (err) {
 			toastError(err);
@@ -236,7 +245,7 @@
 	{:else}
 		<div class="row between wrap">
 			<div class="row wrap">
-				<Field id="bud-select" label={t('lg.tab.budgets')} bind:value={selected} oninput={() => (month = '')} options={budgets.map((b) => ({ value: b.id, label: `${b.name} · ${date(b.start)}${b.is_default ? ` · ${t('bud.default')}` : ''}` }))} />
+				<Field id="bud-select" label={t('lg.tab.budgets')} bind:value={selected} oninput={() => (month = '')} options={budgets.map((b) => ({ value: b.id, label: `${b.name} · ${date(b.start)}${b.value_id ? ` · ${valueName(b.value_id) ?? ''}` : ''}${b.is_default ? ` · ${t('bud.default')}` : ''}` }))} />
 			</div>
 			<div class="row wrap">
 				{#if canWrite() && budget}
@@ -367,6 +376,9 @@
 	<form class="stack" onsubmit={create} novalidate>
 		<Field id="bud-name" label={t('bud.name')} bind:value={draft.name} error={createErrs.name} />
 		<Field id="bud-start" label={t('bud.year')} bind:value={draft.start} options={yearChoices} error={createErrs.start} />
+		{#if valueChoices.length}
+			<Field id="bud-value" label={t('dim.budget_for')} bind:value={draft.value_id} options={[{ value: '', label: t('dim.all') }, ...valueChoices]} error={createErrs.value_id} />
+		{/if}
 		<Field
 			id="bud-mode"
 			label={t('bud.start_from')}

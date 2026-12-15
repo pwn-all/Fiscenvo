@@ -12,7 +12,8 @@ Each module documents its own endpoints and behaviour:
 | ------ | -------- |
 | Ledger, reports, fixed assets and leases | [LEDGER.md](LEDGER.md) including `GET/POST /ledger/asset-classes`, `GET /ledger/fixed-assets/roll-forward`, `GET/POST /ledger/leases`, `POST /ledger/leases/:id/modify`, `DELETE /ledger/leases/:id` |
 | Stock valuation and replenishment | [ITEMS.md](ITEMS.md) covers `POST /items/:id/movements` (value, supplier declaration) and `GET /stock/reorder` (demand and dates) |
-| Budgets against actuals | [BUDGETS.md](BUDGETS.md) |
+| Budgets against actuals | [BUDGETS.md](BUDGETS.md) (a budget can be for one dimension value: `value_id`) |
+| Tracking dimensions (branch, cost centre, department) and income accounts per invoice line | [DIMENSIONS.md](DIMENSIONS.md#api) (`GET/POST /dimensions`, `PUT /dimensions/:id`, `GET /ledger/reports/by-dimension`; `dims` on invoice, purchase, journal and bank lines and on items, customers, suppliers, employees, stock locations, fixed assets and leases; `account` on invoice lines, `sales_account` and `purchase_account` on items; `dimension` and `value` on the ledger reports) |
 | Custom reports and scheduled management packs | [REPORTS.md](REPORTS.md) (`/custom-reports`, `/custom-reports/:id/run`, `/custom-reports/:id/export?format=csv\|xlsx\|pdf`, `/report-packs`, `/report-packs/:id/email`) |
 | Group consolidation (account-level `/api/groups`), intercompany reconciliation and purchase drafts | [CONSOLIDATION.md](CONSOLIDATION.md) (`GET /api/groups/:id/intercompany?as_of=`, `POST /api/groups/:id/intercompany/:invoice_id/mirror`); VAT groups: [below](#vat-groups) |
 | Corporate Tax computation | [CORPORATE-TAX.md](CORPORATE-TAX.md) (`GET/PUT /api/companies/:cid/ct-profile`, with `exemption`, `bank_or_insurer`, `interest_accounts`, `qfzp_activities`, `mne_group_revenue`, `realisation` (irrevocable: 409 `election_irrevocable`); `PUT /ct-profile/participations`; CT returns under `/filings/ct/:start` accept `ct: { basis, cash_basis_approved, loss_continuity, turnover, qfzp_conditions, foreign_tax, participation_income, ip_assets, audited, audit_opinion, auditor, qfzp_opex, qfzp_capex }` and the adjustments `interest_specific` and `exempt_income_costs`, and show `ct.interest`, `ct.interest_cap` (Schedule 19), `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule`, `ct.tp_documentation` and `ct.loss_continuity: {holds, register}`: what Art. 39 continuity was taken as, and whether the shareholder register decided it while `loss_continuity` is unanswered) |
@@ -355,7 +356,8 @@ Areas: `sales`, `purchases`, `inventory`, `pos`, `crm`, `projects`, `files`, `ba
   at a location); the dashboard needs `reports`, `sales` and `purchases`; `/faf` needs `tax`, `sales`,
   `purchases`, `accounting`; `/export`, `/import`, `/archive`, `/migrate`, `/custom-reports` and
   `/report-packs` need every area; `GET /custom-fields` is open to every member (the forms of every area
-  read it), its `PUT` and `/automation-rules` are the `settings` area, `/custom-fields/values/:object/:id`
+  read it), its `PUT` and `/automation-rules` are the `settings` area; likewise `GET /dimensions` is open to every
+  member and its writes are the `settings` area, `/custom-fields/values/:object/:id`
   the object's areas (a delivery note's also `inventory`, a payment batch's `bank`); `/customers/:id/timeline`
   needs `crm` and `sales`; `/history/:kind/:id`
   the kind's area; `/files` needs `files` (each folder can narrow it to an area or to named members,

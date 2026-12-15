@@ -11,6 +11,8 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import type { Aging } from '#lib/receivables.ts';
+	import { dimensionsOf, type Dimension } from '#lib/dimensions.ts';
+	import DimensionReport from '#lib/components/ledger/DimensionReport.svelte';
 
 	let { cid, accounts, basis: defaultBasis }: { cid: string; accounts: Account[]; basis: Basis } = $props();
 
@@ -30,6 +32,16 @@
 	const data = $derived(result?.view === view ? result.value : null);
 	let error = $state('');
 	let loading = $state(false);
+	// Tracking dimensions (B115): the report of one value (or of the unassigned part), or a column per value.
+	let dims = $state<Dimension[]>([]);
+	$effect(() => {
+		dimensionsOf(cid).then((d) => (dims = d));
+	});
+	let dimension = $state('');
+	let dimValue = $state('columns');
+	const dimView = $derived(!!dimension && (view === 'pl' || view === 'bs' || view === 'tb' || view === 'gl'));
+	const columns = $derived(dimView && dimValue === 'columns' && view !== 'gl');
+	const dimQuery = $derived(dimView && dimValue !== 'columns' ? `&dimension=${dimension}&value=${dimValue}` : '');
 
 	const path = $derived(
 		{
@@ -40,13 +52,13 @@
 			fx: `fx?from=${from}&to=${to}`,
 			ar: `aged-receivables?as_of=${to}&by=${by}&buckets=${buckets.replace(/\s/g, '')}`,
 			ap: `aged-payables?as_of=${to}&by=${by}&buckets=${buckets.replace(/\s/g, '')}`
-		}[view] + `&basis=${basis}`
+		}[view] + `&basis=${basis}${dimQuery}`
 	);
 
 	$effect(() => {
 		const p = path;
 		const v = view;
-		untrack(() => load(p, v));
+		if (!columns) untrack(() => load(p, v));
 	});
 
 	async function load(p: string, v: View) {
@@ -147,7 +159,7 @@
 				<button class="btn" onclick={() => agingFile('pdf')}><Icon name="download" size={18} />PDF</button>
 				<button class="btn" onclick={() => agingFile('xlsx')}>XLSX</button>
 			{/if}
-			<button class="btn" onclick={exportCsv} disabled={!data}><Icon name="download" size={18} />CSV</button>
+			<button class="btn" onclick={exportCsv} disabled={!data || columns}><Icon name="download" size={18} />CSV</button>
 		</div>
 	</div>
 
@@ -179,10 +191,28 @@
 			]}
 		/>
 		{/if}
+		{#if dims.length && (view === 'pl' || view === 'bs' || view === 'tb' || view === 'gl')}
+			<Field id="lg-dim" label={t('dim.filter')} bind:value={dimension} options={[{ value: '', label: t('dim.all') }, ...dims.map((d) => ({ value: d.id, label: d.name }))]} />
+			{#if dimension}
+				<Field
+					id="lg-dim-value"
+					label={t('dim.value')}
+					bind:value={dimValue}
+					options={[
+						{ value: 'columns', label: t(view === 'gl' ? 'dim.all' : 'dim.columns') },
+						...(dims.find((d) => d.id === dimension)?.values ?? []).map((v) => ({ value: v.id, label: v.name })),
+						{ value: 'none', label: t('dim.unassigned') }
+					]}
+				/>
+			{/if}
+		{/if}
 	</div>
 
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 
+	{#if columns}
+		<DimensionReport {cid} report={view as 'pl' | 'tb' | 'bs'} {dimension} {from} {to} {basis} ondrill={drill} />
+	{:else}
 	<section class="card flush" class:dim={loading} aria-busy={loading}>
 		{#if pl}
 			<div class="head">
@@ -394,6 +424,7 @@
 			<div class="skeleton" style="height: 280px"></div>
 		{/if}
 	</section>
+	{/if}
 </div>
 
 <style>

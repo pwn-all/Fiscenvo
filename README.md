@@ -371,6 +371,12 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
   - profit and loss, balance sheet, trial balance and general ledger, on the accrual or cash basis.
 - **Budgets** by account and month, drafted from last year's figures, with budget against actual
   by month, quarter or year to date ([details](docs/BUDGETS.md)).
+- **Tracking dimensions**: up to four of your own (branch, cost centre, department) on invoice, purchase, journal,
+  bank and payroll lines, with defaults from items, customers, suppliers, employees and shops, lines shared by
+  percent (rent 60/40 between two branches), required where you choose; the P&L, trial balance and balance sheet
+  for one value or with a column per value that adds up to the company, budgets per value and custom reports by
+  dimension. Each invoice line can post to an income account of its own, from the item's sales account
+  ([details](docs/DIMENSIONS.md)).
 - **Custom reports**: your own tables and charts from invoices, expenses, payments, customers, ledger
   postings, VAT lines or time, with relative periods, grouping and totals, exported to CSV, Excel and PDF.
   **Management packs** email them with the P&L, balance sheet, cash flow, aged receivables and VAT
@@ -862,6 +868,7 @@ backend/          Rust server (axum, sqlx, RustCrypto)
   src/people.rs, recruit.rs           HR profiles, documents, self-service; recruitment, careers page
   src/projects.rs                     projects, time tracking, timesheets
   src/budgets.rs, consolidation.rs    budgets, group consolidation
+  src/dimensions.rs                   tracking dimensions (branch, cost centre) and reports by them
   src/filings.rs                      tax calendar, VAT 201 prefill, review workflow, reminders
   src/corporate_tax.rs                Corporate Tax computation
   src/tax_group.rs, transfer_pricing.rs, qfzp.rs   Tax Groups, TP disclosure, Free Zone Persons

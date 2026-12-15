@@ -20,6 +20,7 @@ use crate::budgets::add_months;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::customers::Customer;
+use crate::dimensions::Dimension;
 use crate::error::{AppError, AppResult};
 use crate::io::{self, Sheet};
 use crate::ledger::{self, AccountType, Books};
@@ -290,8 +291,20 @@ fn custom_record(source: &str) -> Option<&'static str> {
 }
 
 /// A source with the company's custom fields as `cf.<key>` fields: numbers add up, dates group by month,
-/// choices, yes/no and text group. Links are left out (ids, not names).
-pub fn with_custom(src: &'static Source, defs: &crate::custom_fields::Defs) -> Source {
+/// choices, yes/no and text group. Links are left out (ids, not names). The postings source has the company's tracking
+/// dimensions as `dim.<id>` fields (B115), grouping by value name.
+pub fn with_custom(src: &'static Source, defs: &crate::custom_fields::Defs, dims: &[Dimension]) -> Source {
+    if src.key == "postings" {
+        let mut fields = src.fields.to_vec();
+        fields.extend(dims.iter().map(|d| Field {
+            key: Cow::Owned(format!("dim.{}", d.id)),
+            label: Cow::Owned(d.name.clone()),
+            kind: Kind::Text,
+            group: true,
+            values: &[],
+        }));
+        return Source { fields: Cow::Owned(fields), ..src.clone() };
+    }
     let Some(record) = custom_record(src.key) else { return src.clone() };
     let mut fields = src.fields.to_vec();
     for f in defs.of(record).filter(|f| f.kind != "link") {
@@ -464,8 +477,8 @@ impl Def {
 
 /// Checks a definition against its source's allow-list (with the company's custom fields) and the
 /// member's role.
-pub fn check(def: &Def, role: Role, custom: &crate::custom_fields::Defs) -> AppResult<Source> {
-    let src = with_custom(source(&def.source).ok_or_else(|| AppError::field("source", "invalid"))?, custom);
+pub fn check(def: &Def, role: Role, custom: &crate::custom_fields::Defs, dims: &[Dimension]) -> AppResult<Source> {
+    let src = with_custom(source(&def.source).ok_or_else(|| AppError::field("source", "invalid"))?, custom, dims);
     if src.admin && role < Role::Admin {
         return Err(AppError::forbidden());
     }
@@ -964,7 +977,10 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
         "postings" => {
             // Payroll postings only for members who see them (`access::split`), as in every ledger report.
             let books = Books::load(st, ctx).await?;
-            let basis = ledger::settings(st, ctx).await?.basis;
+            let settings = ledger::settings(st, ctx).await?;
+            let (basis, dims) = (settings.basis, settings.dimensions);
+            let name = |v: &Uuid| dims.iter().flat_map(|d| &d.values).find(|x| x.id == *v).map(|x| x.name.clone());
+            let values: Vec<(Uuid, Vec<Uuid>)> = dims.iter().map(|d| (d.id, d.value_ids())).collect();
             let mut out = Vec::new();
             for p in books.postings(basis) {
                 for l in &p.lines {
@@ -976,18 +992,42 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
                         AccountType::Income => "income",
                         AccountType::Expense => "expense",
                     };
-                    out.push(rec([
-                        ("date", Cell::Date(p.date)),
-                        ("account", t(&l.account)),
-                        ("account_name", t(a.name)),
-                        ("account_type", t(kind)),
-                        ("origin", t(p.source)),
-                        ("reference", t(&p.reference)),
-                        ("memo", t(&p.memo)),
-                        ("debit", n(l.debit)),
-                        ("credit", n(l.credit)),
-                        ("net", n(l.debit - l.credit)),
-                    ]));
+                    // A line shared between values of a dimension (rent 60/40) is a row per value with its share; a
+                    // line splits in one dimension at most, so grouping by any dimension adds up as its report does.
+                    let shared = values.iter().find(|(_, of)| l.dims.keys().filter(|v| of.contains(v)).count() > 1);
+                    let parts: Vec<(Option<Uuid>, Decimal, Decimal)> = match shared {
+                        Some((_, of)) => {
+                            let credits = crate::dimensions::split(l.credit, &l.dims, of);
+                            crate::dimensions::split(l.debit, &l.dims, of)
+                                .into_iter()
+                                .zip(credits)
+                                .map(|((v, debit), (_, credit))| (v, debit, credit))
+                                .collect()
+                        }
+                        None => vec![(None, l.debit, l.credit)],
+                    };
+                    for (value, debit, credit) in parts {
+                        let mut r = rec([
+                            ("date", Cell::Date(p.date)),
+                            ("account", t(&l.account)),
+                            ("account_name", t(a.name.clone())),
+                            ("account_type", t(kind)),
+                            ("origin", t(p.source)),
+                            ("reference", t(&p.reference)),
+                            ("memo", t(&p.memo)),
+                            ("debit", n(debit)),
+                            ("credit", n(credit)),
+                            ("net", n(debit - credit)),
+                        ]);
+                        for (id, of) in &values {
+                            let v = match shared {
+                                Some((s, _)) if s == id => value,
+                                _ => l.dims.keys().find(|v| of.contains(v)).copied(),
+                            };
+                            r.insert(Cow::Owned(format!("dim.{id}")), v.and_then(|v| name(&v)).map_or(Cell::Empty, t));
+                        }
+                        out.push(r);
+                    }
                 }
             }
             out
@@ -1096,7 +1136,8 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
 /// Runs a definition for this member: checked against the allow-list and their role, over their
 /// records, with relative periods resolved today.
 pub async fn execute(st: &AppState, ctx: &CompanyCtx, def: &Def, limit: usize) -> AppResult<Output> {
-    let src = check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?)?;
+    let dims = crate::dimensions::load(st, ctx).await?;
+    let src = check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?, &dims)?;
     let range = def.filters.range(invoices::today(), ledger::year_end_month(st, ctx).await?);
     Ok(query(&src, def, &records(st, ctx, &src).await?, range, limit))
 }
@@ -1179,7 +1220,8 @@ async fn validate(st: &AppState, def: &mut Def, ctx: &CompanyCtx) -> AppResult<(
     if def.name.is_empty() || def.name.chars().count() > 100 {
         return Err(AppError::field("name", if def.name.is_empty() { "required" } else { "too_long" }));
     }
-    check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?).map(|_| ())
+    let dims = crate::dimensions::load(st, ctx).await?;
+    check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?, &dims).map(|_| ())
 }
 
 async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, def: &Def, new: bool) -> AppResult<()> {
@@ -1211,10 +1253,11 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
 /// The allow-list, for the builder.
 async fn sources_route(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let custom = crate::custom_fields::load(&st, &ctx).await?;
+    let dims = crate::dimensions::load(&st, &ctx).await?;
     let sources: Vec<Value> = SOURCES
         .iter()
         .map(|s| {
-            let s = with_custom(s, &custom);
+            let s = with_custom(s, &custom, &dims);
             let fields: Vec<Value> = s
                 .fields
                 .iter()
@@ -1436,7 +1479,7 @@ mod tests {
             vec![agg("count", None), agg("sum", Some("net_aed")), agg("avg", Some("net_aed")), agg("sum", Some("net"))];
         d.filters.status = vec!["paid".into(), "unpaid".into(), "overdue".into()];
         let range = Some((date!(2026 - 01 - 01), date!(2026 - 03 - 31)));
-        check(&d, Role::Viewer, &Default::default()).unwrap();
+        check(&d, Role::Viewer, &Default::default(), &[]).unwrap();
         let out = query(src, &d, &recs, range, 100);
         let keys: Vec<&str> = out.columns.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, ["month", "count", "sum_net_aed", "avg_net_aed", "sum_net"]);
@@ -1498,17 +1541,17 @@ mod tests {
         d.group_by = Some("account".into());
         d.aggregates = vec![agg("sum", Some("debit"))];
         d.filters.account = vec!["6100".into()];
-        check(&d, Role::Accountant, &Default::default()).unwrap();
+        check(&d, Role::Accountant, &Default::default(), &[]).unwrap();
         assert_eq!(query(src, &d, &recs, None, 10).rows, vec![vec![t("6100 Rent"), n(dec("150"))]]);
     }
 
     #[test]
     fn every_name_is_checked_against_the_allow_list() {
-        let field_err = |d: &Def| match check(d, Role::Owner, &Default::default()) {
+        let field_err = |d: &Def| match check(d, Role::Owner, &Default::default(), &[]) {
             Err(AppError::Validation(f)) => f.into_iter().map(|(k, c)| format!("{k}:{c}")).collect::<Vec<_>>(),
             other => panic!("expected field errors, got {:?}", other.map(|s| s.key)),
         };
-        assert!(matches!(check(&def("sql"), Role::Owner, &Default::default()), Err(AppError::Validation(_))));
+        assert!(matches!(check(&def("sql"), Role::Owner, &Default::default(), &[]), Err(AppError::Validation(_))));
         let mut d = def("invoices");
         assert_eq!(field_err(&d), ["columns:required"]);
         d.columns = vec!["number".into(), "data; DROP TABLE invoices".into(), "customer_id".into(), "number".into()];
@@ -1548,10 +1591,10 @@ mod tests {
         let mut d = def("payroll");
         d.columns = vec!["employee".into(), "net".into()];
         assert!(matches!(
-            check(&d, Role::Accountant, &Default::default()),
+            check(&d, Role::Accountant, &Default::default(), &[]),
             Err(AppError::Api { status: StatusCode::FORBIDDEN, .. })
         ));
-        assert!(check(&d, Role::Admin, &Default::default()).is_ok());
+        assert!(check(&d, Role::Admin, &Default::default(), &[]).is_ok());
     }
 
     #[test]

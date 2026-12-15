@@ -2510,3 +2510,73 @@ mod emaratax_template {
         }
     }
 }
+
+mod dimensions {
+    //! Tracking dimension values a client or the assistant sends (B115): any JSON, checked, and shared out whole.
+    use super::*;
+    use crate::dimensions::{self as dims, DimValue, Dimension};
+    use uuid::Uuid;
+
+    const DICT: &[&[u8]] = &[
+        b"{",
+        b"}",
+        b"\"",
+        b":",
+        b",",
+        b"100",
+        b"60",
+        b"40",
+        b"0.01",
+        b"-1",
+        b"1e400",
+        b"79228162514264337593543950335",
+        b"null",
+        b"[]",
+        b"00000000-0000-0000-0000-00000000000a",
+        b"00000000-0000-0000-0000-00000000000b",
+    ];
+
+    /// A branch dimension (values 10 and 11) and a department (20), required on sales.
+    fn all() -> Vec<Dimension> {
+        let value = |n: u128| DimValue { id: Uuid::from_u128(n), name: format!("V{n}"), archived: false };
+        let dimension = |n: u128, values: Vec<DimValue>| Dimension {
+            id: Uuid::from_u128(n),
+            name: format!("D{n}"),
+            values,
+            required_on: vec!["sales".into()],
+            archived: false,
+        };
+        vec![dimension(1, vec![value(10), value(11)]), dimension(2, vec![value(20)])]
+    }
+
+    fn target(b: &[u8]) {
+        let all = all();
+        if let Ok(v) = serde_json::from_slice::<Value>(b) {
+            let d = dims::from_json(&v);
+            let mut e = crate::validate::Errors::default();
+            dims::check(&all, &d, "dims", Some("sales"), &mut e);
+            // Whatever a line names, every amount is shared out whole: its values' parts and the unassigned rest.
+            for amount in
+                [Decimal::new(100_001, 2), Decimal::new(-1, 2), Decimal::ZERO, Decimal::from(1_000_000_000_000i64)]
+            {
+                let parts = dims::split(amount, &d, &all[0].value_ids());
+                assert_eq!(parts.iter().map(|x| x.1).sum::<Decimal>(), amount, "{d:?}");
+            }
+        }
+        // A report's value is one of the dimension's, `none`, or refused.
+        let value = String::from_utf8_lossy(b);
+        if let Ok(Some(f)) = dims::Filter::parse(&all, Some(Uuid::from_u128(1)), Some(&value)) {
+            assert!(f.value.is_none_or(|v| all[0].value_ids().contains(&v)));
+        }
+    }
+
+    #[test]
+    fn fuzz_dimension_values() {
+        let seeds = seeds(&[
+            r#"{"00000000-0000-0000-0000-00000000000a":"60","00000000-0000-0000-0000-00000000000b":"40"}"#,
+            r#"{"00000000-0000-0000-0000-000000000014":100,"00000000-0000-0000-0000-00000000000a":"100"}"#,
+            "none",
+        ]);
+        fuzz("dimension values", seeds, DICT, nasty_texts(), 3000, target);
+    }
+}

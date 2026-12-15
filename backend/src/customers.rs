@@ -20,6 +20,9 @@ use crate::{AppState, rfc3339};
 pub struct CustomerData {
     pub kind: String,
     pub name: String,
+    /// Tracking dimension values its invoice lines take when they name none (B115).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     pub legal_name: Option<String>,
     pub legal_name_ar: Option<String>,
     pub trn: Option<String>,
@@ -523,6 +526,7 @@ pub async fn insert(st: &AppState, ctx: &CompanyCtx, mut data: CustomerData) -> 
     data.normalize();
     data.validate()?;
     crate::pricing::check_list(st, ctx, data.price_list_id, "price_list_id").await?;
+    crate::dimensions::check_default(st, ctx, &data.dims, "dims").await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     let now: OffsetDateTime =
@@ -603,6 +607,7 @@ pub async fn update(
     data.normalize();
     data.validate()?;
     crate::pricing::check_list(&st, &ctx, data.price_list_id, "price_list_id").await?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "customer", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     let saved = store(&st, &ctx, id, data, version).await?;

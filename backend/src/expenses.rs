@@ -156,6 +156,9 @@ pub struct PurchaseLine {
     pub deductibility: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub employee_benefit: Option<EmployeeBenefit>,
+    /// Tracking dimension values of its cost (B115); none: the document's (`ExpenseData::dims`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 impl Default for PurchaseLine {
@@ -173,6 +176,7 @@ impl Default for PurchaseLine {
             project_id: None,
             deductibility: None,
             employee_benefit: None,
+            dims: Default::default(),
         }
     }
 }
@@ -448,6 +452,10 @@ pub struct ExpenseData {
     /// lines). With lines, the header's amounts are their totals and its tax fields the first line's (`normalize`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<PurchaseLine>,
+    /// Tracking dimension values of its cost (B115, docs/DIMENSIONS.md); with lines, of those naming none. Like the
+    /// project, a tag: it labels the postings and moves no balance.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
     /// Employee benefits only (`EmployeeBenefit`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub employee_benefit: Option<EmployeeBenefit>,
@@ -541,6 +549,7 @@ impl Default for ExpenseData {
             corrects_version: None,
             account: None,
             lines: Vec::new(),
+            dims: Default::default(),
             employee_benefit: None,
             received_on: None,
             vat_date: None,
@@ -622,6 +631,7 @@ impl ExpenseData {
                 project_id: l.project_id.or(self.project_id),
                 deductibility: l.deductibility.clone(),
                 employee_benefit: l.employee_benefit.clone(),
+                dims: if l.dims.is_empty() { self.dims.clone() } else { l.dims.clone() },
                 ..head.clone()
             })
             .collect()
@@ -881,6 +891,9 @@ impl ExpenseData {
                 (l.treatment, l.customs, l.recoverable_percent, l.attribution);
             (self.project_id, self.deductibility, self.employee_benefit) =
                 (l.project_id.or(self.project_id), l.deductibility, l.employee_benefit);
+            if !l.dims.is_empty() {
+                self.dims = l.dims;
+            }
         }
         for l in &mut self.lines {
             l.description = l.description.trim().to_string();
@@ -940,6 +953,7 @@ impl ExpenseData {
         let mut d = ExpenseData { custom_fields: Default::default(), ..self.clone() };
         (d.notes, d.project_id, d.deductibility, d.private_percent, d.connected_person) =
             (None, None, None, Decimal::ZERO, false);
+        d.dims.clear(); // a tag, like the project (B115)
         (d.paid_at, d.payment_method, d.paid_account, d.supplier_id, d.fx_source) = (None, None, None, None, None);
         (d.reversal, d.corrects, d.corrects_version) = (None, None, None);
         // A bill's due date, payments, how it is to be paid and a supplier's write-off notice are its settlement too;
@@ -953,6 +967,7 @@ impl ExpenseData {
         }
         for l in &mut d.lines {
             (l.project_id, l.deductibility, l.employee_benefit) = (None, None, None);
+            l.dims.clear();
             for x in [&mut l.net_amount, &mut l.vat_amount, &mut l.recoverable_percent] {
                 *x = x.normalize();
             }
@@ -1855,6 +1870,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     paid_from_float(&st, &ctx, &mut data, float).await?;
     let date = data.validate()?;
     crate::custom_fields::check(&st, &ctx, "expense", None, &mut data.custom_fields).await?;
+    crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
     let e = insert(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     crate::review::consider(&st, &ctx, "expense", e.id, None).await?;
     // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
@@ -1900,6 +1916,7 @@ pub async fn update(
         data.paid_at = e.data.paid_at.clone();
     }
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
     let paid: Decimal = e.data.paid().iter().map(|p| p.amount).sum();
     // With payments or credit applied (an advance: what was applied of it) it keeps what they count on: a bill stays
     // a bill (they would vanish from the books), its currency (they are amounts in it) and its kind (the other

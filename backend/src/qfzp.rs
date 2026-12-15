@@ -207,11 +207,17 @@ fn rule(rules: &[Rule], by: &'static str, key: &str) -> Option<(Option<String>, 
     rules.iter().find(|r| r.by == by && r.key == key).map(|r| (Some(r.class.clone()), by))
 }
 
-/// Class of each invoice line, as shares of the invoice's net amount.
+/// Class of each invoice line booked to `account` (B116: each line's income account; an asset sold, other income),
+/// as shares of their net amount; all lines when none is (revenue of document-level charges).
 fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<String>, &'static str), Decimal)> {
     let customer = s.doc.customer.as_ref().map(|c| c.id.to_string());
     let mut out: Vec<((Option<String>, &'static str), Decimal)> = Vec::new();
-    for (l, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines) {
+    let booked = |l: &crate::invoices::Line| {
+        let default = if l.asset_id.is_some() { crate::ledger::acct::OTHER_INCOME } else { crate::ledger::acct::SALES };
+        l.account.as_deref().unwrap_or(default) == account
+    };
+    let any = s.doc.input.lines.iter().any(booked);
+    for (l, t) in s.doc.input.lines.iter().zip(s.doc.totals().lines).filter(|(l, _)| !any || booked(l)) {
         let class = l
             .item_id
             .and_then(|id| rule(rules, "item", &id.to_string()))
@@ -749,6 +755,8 @@ mod tests {
             retention: false,
             retention_of: None,
             retention_rate: None,
+            account: None,
+            dims: Default::default(),
         };
         let doc = InvoiceDoc {
             input: InvoiceInput {
@@ -809,6 +817,52 @@ mod tests {
         assert!(
             ls.iter().any(|l| l.class.as_deref() == Some("excluded") && l.by == "document" && l.amount == d("1000"))
         );
+    }
+
+    /// B116: each line's revenue is classified under its own income account, by the line's own rules; a line on another
+    /// account takes no share of it.
+    #[test]
+    fn revenue_is_classified_under_each_lines_account() {
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        let item = Uuid::now_v7();
+        let line = |price: &str, item_id: Option<Uuid>, account: &str| InvLine {
+            description: "x".into(),
+            item_type: "S".into(),
+            quantity: Decimal::ONE,
+            unit_code: "C62".into(),
+            unit_price: d(price),
+            tax_category: "S".into(),
+            item_id,
+            account: Some(account.into()),
+            ..Default::default()
+        };
+        let lines = vec![line("600", Some(item), "4010"), line("400", None, "4020")];
+        let doc = InvoiceDoc {
+            input: InvoiceInput { issue_date: "2026-03-01".into(), lines, ..Default::default() },
+            ..Default::default()
+        };
+        let inv = Stored {
+            id: Uuid::now_v7(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-2".into()),
+            doc,
+            imported: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let postings = crate::ledger::invoice_postings(&inv, crate::ledger::Basis::Accrual);
+        let rules = vec![
+            Rule { by: "item".into(), key: item.to_string(), class: "qualifying".into() },
+            Rule { by: "account".into(), key: "4020".into(), class: "non_qualifying".into() },
+        ];
+        let day = date!(2026 - 03 - 01);
+        let income = |a: &str| a.starts_with('4');
+        let ls = classify(&postings, std::slice::from_ref(&inv), income, day, day, &rules, &BTreeMap::new());
+        let got: Vec<(Option<&str>, &str, Decimal)> = ls.iter().map(|l| (l.class.as_deref(), l.by, l.amount)).collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.contains(&(Some("qualifying"), "item", d("600.00"))), "{got:?}");
+        assert!(got.contains(&(Some("non_qualifying"), "account", d("400.00"))), "{got:?}");
     }
 
     /// MD 229/2025 Art. 4: qualifying expenditure 70 of 100 overall and 1,000 of income: the uplift is 21 (30% of 70,

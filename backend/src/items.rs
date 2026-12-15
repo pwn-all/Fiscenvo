@@ -95,6 +95,17 @@ pub struct ItemData {
     /// State): a tax-free tag does not count it (`vat_records::tax_free_value`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tourist_refund_excluded: bool,
+    /// The income account its sales are booked to (B116): an invoice line selling it without an account of its own
+    /// takes it; none: sales (4000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sales_account: Option<String>,
+    /// The expense account a purchase order's bill books it to when it is not stock-tracked (stock is cost of sales
+    /// until received); none: the bill's category decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purchase_account: Option<String>,
+    /// Tracking dimension values its sales and purchases take when their lines name none (B115).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 /// One stock item in a kit or a bill of materials, per unit of the parent.
@@ -242,6 +253,9 @@ impl Default for ItemData {
             weight: None,
             custom_fields: Default::default(),
             tourist_refund_excluded: false,
+            sales_account: None,
+            purchase_account: None,
+            dims: Default::default(),
         }
     }
 }
@@ -445,6 +459,7 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
         return Err(AppError::Validation(errors));
     }
     check_rule_locations(st, ctx, &list).await?;
+    check_ledger_fields(st, ctx, &list).await?;
     crate::assembly::check_components(st, ctx, &list, &[]).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut out = Vec::new();
@@ -465,6 +480,31 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
         crate::rules::emit(st, ctx.id, "item", i.id, "created", &[], &[]).await;
     }
     Ok(out)
+}
+
+/// An item's sales account is an income account of the chart, its purchase account an expense account, its dimensions
+/// active values of the company's (B115, B116).
+async fn check_ledger_fields(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]) -> AppResult<()> {
+    let accounts = list.iter().any(|d| d.sales_account.is_some() || d.purchase_account.is_some());
+    if !accounts && list.iter().all(|d| d.dims.is_empty()) {
+        return Ok(());
+    }
+    let chart = ledger::Chart::load(st, ctx).await?;
+    let all = crate::dimensions::load(st, ctx).await?;
+    let prefix = |i: usize, f: &str| if list.len() > 1 { format!("items.{i}.{f}") } else { f.to_string() };
+    let mut e = Errors::default();
+    for (i, d) in list.iter().enumerate() {
+        for (field, account, kind) in [
+            ("sales_account", &d.sales_account, ledger::AccountType::Income),
+            ("purchase_account", &d.purchase_account, ledger::AccountType::Expense),
+        ] {
+            if account.as_ref().is_some_and(|a| !chart.0.get(a).is_some_and(|x| x.kind == kind)) {
+                e.add(prefix(i, field), "invalid");
+            }
+        }
+        crate::dimensions::check(&all, &d.dims, &prefix(i, "dims"), None, &mut e);
+    }
+    e.finish()
 }
 
 /// Reorder points must name locations of this company.
@@ -519,6 +559,9 @@ pub struct MovementData {
     /// A move: the bin of the same location the units go to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_bin: Option<String>,
+    /// Tracking dimension values of an adjustment's or write-down's cost (B115); left out, its location's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dims: crate::dimensions::Dims,
 }
 
 impl MovementData {
@@ -657,6 +700,8 @@ pub struct Event {
     pub lots: Vec<LotLine>,
     /// A landed cost: the receipt (its movement id) whose units it belongs to.
     pub receipt: Option<Uuid>,
+    /// The tracking dimension values of its cost (B115): a sale's are its invoice line's, a movement's its own.
+    pub dims: crate::dimensions::Dims,
 }
 
 /// An event after valuation: `value` is the signed AED change of the stock account.
@@ -683,6 +728,8 @@ pub struct Applied {
     /// Part of `value` that corrects cost of sales: a receipt settling units sold before they arrived.
     #[serde(skip)]
     pub variance: Decimal,
+    #[serde(skip)]
+    pub dims: crate::dimensions::Dims,
 }
 
 impl Applied {
@@ -968,6 +1015,7 @@ pub fn value_with(mut events: Vec<Event>, start_average: Decimal, per_location_f
             reference: e.reference,
             lots: e.lots,
             expense_linked: e.expense_linked,
+            dims: e.dims,
         };
         for (bin, lot, q) in applied.parts() {
             *places.entry((e.location, bin.map(str::to_string), lot.map(str::to_string))).or_default() += q;
@@ -1266,6 +1314,7 @@ async fn valuations_with(
             expense_linked: m.data.expense_id.is_some(),
             receipt: None,
             lots,
+            dims: m.data.dims.clone(),
         };
         if kind == EventKind::Move {
             // Out of the bins it names (or no bin), into `to_bin`: the same units, the same lots.
@@ -1280,7 +1329,7 @@ async fn valuations_with(
         let (Some(date), Some((kind, sign))) = (v::parse_date(&s.doc.input.issue_date), stock_effect(s)) else {
             continue;
         };
-        let event = |quantity: Decimal, lots: Vec<LotLine>| Event {
+        let event = |quantity: Decimal, lots: Vec<LotLine>, dims: &crate::dimensions::Dims| Event {
             date,
             kind,
             quantity,
@@ -1291,6 +1340,7 @@ async fn valuations_with(
             expense_linked: false,
             receipt: None,
             lots,
+            dims: dims.clone(),
         };
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
@@ -1300,9 +1350,9 @@ async fn valuations_with(
             }
             // A kit issues (or takes back) its components as they were when the document was issued.
             for c in &l.components {
-                push(c.item_id, event(sign * l.quantity * c.quantity, Vec::new()));
+                push(c.item_id, event(sign * l.quantity * c.quantity, Vec::new(), &l.dims));
             }
-            push(item, event(sign * l.quantity, l.lots.clone()));
+            push(item, event(sign * l.quantity, l.lots.clone(), &l.dims));
         }
     }
     for (item, e) in inventory::transfer_events(st, ctx).await? {
@@ -1382,12 +1432,22 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
             (a.variance, acct::COST_OF_SALES, "stock", "Cost of goods sold before receipt settled", false),
         ];
         for (value, other, source, memo, merge) in parts.into_iter().filter(|p| !p.0.is_zero()) {
-            let (debit, credit) =
-                if value > Decimal::ZERO { (acct::INVENTORY, other) } else { (other, acct::INVENTORY) };
             let amount = value.abs();
-            if let Some(p) =
-                out.iter_mut().find(|p| merge && p.source_id == Some(a.source_id) && p.lines[0].account == debit)
-            {
+            // The cost side carries the dimensions of the line or movement (B115); stock, and what a receipt owes,
+            // stay unassigned (balance-sheet lines).
+            let pl = |code: &str| {
+                matches!(ledger::kind_by_code(code), ledger::AccountType::Income | ledger::AccountType::Expense)
+            };
+            let cost = |l: PostLine| if pl(&l.account) { l.with_dims(&a.dims) } else { l };
+            let lines = if value > Decimal::ZERO {
+                vec![PostLine::debit(acct::INVENTORY, amount), cost(PostLine::credit(other, amount))]
+            } else {
+                vec![cost(PostLine::debit(other, amount)), PostLine::credit(acct::INVENTORY, amount)]
+            };
+            let same = |p: &&mut Posting| {
+                (0..2).all(|i| p.lines[i].account == lines[i].account && p.lines[i].dims == lines[i].dims)
+            };
+            if let Some(p) = out.iter_mut().filter(|p| merge && p.source_id == Some(a.source_id)).find(same) {
                 p.lines[0].debit += amount;
                 p.lines[1].credit += amount;
                 continue;
@@ -1398,7 +1458,7 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
                 source_id: Some(a.source_id),
                 reference: a.reference.clone(),
                 memo: format!("{memo}: {}", item.data.name),
-                lines: vec![PostLine::debit(debit, amount), PostLine::credit(credit, amount)],
+                lines,
             });
         }
     }
@@ -1423,6 +1483,8 @@ fn billed_receipts(
         if amount <= Decimal::ZERO {
             continue;
         }
+        // Out of the bill's cost where it was booked: its first line's account and dimensions (B115).
+        let dims = e.data.parts().into_iter().next().map(|p| p.dims).unwrap_or_default();
         for (basis, date) in clearing_dates(e, a.date) {
             let account = e.data.cost_account();
             out.push((
@@ -1433,7 +1495,10 @@ fn billed_receipts(
                     source_id: Some(a.source_id),
                     reference: e.data.document_number.clone().unwrap_or_default(),
                     memo: format!("Stock received, billed: {}", item.data.name),
-                    lines: vec![PostLine::debit(acct::PAYABLES, amount), PostLine::credit(&account, amount)],
+                    lines: vec![
+                        PostLine::debit(acct::PAYABLES, amount),
+                        PostLine::credit(&account, amount).with_dims(&dims),
+                    ],
                 },
             ));
         }
@@ -1599,6 +1664,15 @@ pub async fn checked_movement(
         crate::excise::ensure_open(st, ctx, d, &[item.id]).await?;
     }
     m.location_id = Some(inventory::location_for(st, ctx, m.location_id).await?);
+    let all = crate::dimensions::load(st, ctx).await?;
+    if !all.is_empty() {
+        let locations = inventory::load_locations(st, ctx).await?;
+        let here = locations.iter().find(|l| Some(l.id) == m.location_id).map(|l| l.data.dims.clone());
+        crate::dimensions::fill(&all, &mut m.dims, &[&here.unwrap_or_default()]);
+        let mut e = Errors::default();
+        crate::dimensions::check(&all, &m.dims, "dims", None, &mut e);
+        e.finish()?;
+    }
     if let Some(eid) = m.expense_id {
         let bill = expenses::load_one(st, ctx, eid).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
         // The link adds the clearing entry; it must not land in a filed period either.
@@ -1991,6 +2065,7 @@ async fn update(
     let changed = crate::custom_fields::check(&st, &ctx, "item", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
+    check_ledger_fields(&st, &ctx, std::slice::from_ref(&data)).await?;
     crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
     ensure_stock_kept(&st, &ctx, &load_item(&st, &ctx, id).await?, &data).await?;
     crate::excise::ensure_item_unchanged(&st, &ctx, id, &data).await?;
@@ -2340,6 +2415,7 @@ mod tests {
             reference: String::new(),
             expense_linked: false,
             receipt: None,
+            dims: Default::default(),
             lots: Vec::new(),
         }
     }

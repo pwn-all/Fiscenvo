@@ -2004,6 +2004,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             account: code.clone(),
             debit: (*x).max(Decimal::ZERO),
             credit: (-*x).max(Decimal::ZERO),
+            ..Default::default()
         })
         .collect();
     let difference = debits - credits;
@@ -2055,6 +2056,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     account: CLEARING.into(),
                     debit: (-net).max(Decimal::ZERO),
                     credit: net.max(Decimal::ZERO),
+                    ..Default::default()
                 });
             }
             let j = JournalData {

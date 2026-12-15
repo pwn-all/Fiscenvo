@@ -34,6 +34,9 @@ against that list on the server (`reports::check`); anything else is a `422` fie
 The `invoices`, `expenses` and `customers` sources also offer the company's custom fields of sales
 documents, purchases and customers as `cf.<key>` (links excepted; [CUSTOMIZATION.md](CUSTOMIZATION.md#lists-exports-imports-reports)).
 A saved report that uses a custom field deleted since answers `422 columns.N: invalid` until it is edited.
+The `postings` source also has a field per tracking dimension, `dim.<id>`, labelled with its name, to group or filter
+by a value's name ([DIMENSIONS.md](DIMENSIONS.md#reports)); a line shared between values is a row per value with its
+share, so grouping by a dimension gives the columns of the P&L by that dimension.
 
 Field kinds: `money` (AED or ledger amounts), `amount` (in the record's own currency), `number`, `date`,
 `text`, and `id` (filters only). Amounts in a record's own currency are added up only where every record

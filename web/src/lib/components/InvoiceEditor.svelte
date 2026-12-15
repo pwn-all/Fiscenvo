@@ -43,6 +43,7 @@
 	import { trimLots, type Item } from '#lib/items.ts';
 	import type { Locations, LookupMatch } from '#lib/inventory.ts';
 	import LotsEditor from './LotsEditor.svelte';
+	import DimsPicker from './DimsPicker.svelte';
 	import CustomFields from './CustomFields.svelte';
 	import type { ProjectList } from '#lib/projects.ts';
 	import type { FixedAsset } from '#lib/ledger.ts';
@@ -120,6 +121,8 @@
 	let catalogue = $state<Item[]>([]);
 	let locs = $state<Locations | null>(null);
 	let projects = $state<{ id: string; name: string; active: boolean }[]>([]);
+	// Income accounts for the line's account (B116), for members who keep the books.
+	let incomeAccounts = $state<{ code: string; name: string }[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -153,6 +156,11 @@
 			(r) => (projects = r.projects.map((p) => ({ id: p.id, name: p.name, active: p.status === 'active' }))),
 			() => {}
 		);
+		if (level('accounting') !== 'none')
+			get<{ code: string; name: string; type: string }[]>(`/api/companies/${cid}/ledger/accounts`).then(
+				(list) => (incomeAccounts = list.filter((a) => a.type === 'income')),
+				() => {}
+			);
 		try {
 			customers = (await get<Customer[]>(`/api/companies/${cid}/customers`)).sort((a, b) => a.name.localeCompare(b.name));
 		} catch (e) {
@@ -179,6 +187,9 @@
 			line.exemption_code = item.tax_category === 'E' ? item.exemption_code : undefined;
 		}
 		line.hs_code = item.item_type === 'S' ? undefined : item.hs_code;
+		// Its sales account and dimensions (B115, B116); the server fills them too when left out.
+		line.account = item.sales_account ?? line.account;
+		if (item.dims && Object.keys(item.dims).length && !Object.keys(line.dims ?? {}).length) line.dims = { ...item.dims };
 		if (item.currency === inv.currency) line.unit_price = item.price;
 		// A deemed supply is valued at what the goods cost (Decree-Law Art. 37).
 		if (flags[DEEMED] && item.cost) line.unit_price = item.cost;
@@ -954,6 +965,17 @@
 									</select>
 								</div>
 							{/if}
+							{#if incomeAccounts.length > 1 && !line.asset_id && !line.deposit_id && !line.retention && !line.retention_of}
+								<div class="field">
+									<label for="l{i}-account">{t('dim.account')}</label>
+									<select id="l{i}-account" bind:value={line.account} aria-invalid={!!lineErr(i, 'account')}>
+										<option value={null}>{t('dim.account_default')}</option>
+										{#each incomeAccounts.filter((a) => a.code !== '4000') as a (a.code)}<option value={a.code}>{a.code} · {a.name}</option>{/each}
+									</select>
+									{#if lineErr(i, 'account')}<span class="err">{tc('v', lineErr(i, 'account'))}</span>{/if}
+								</div>
+							{/if}
+							<DimsPicker {cid} id="l{i}-dims" bind:value={line.dims} required={selfBilled ? undefined : 'sales'} error={lineErr(i, 'dims')} />
 							{#if line.item_type !== 'S'}
 								<div class="field">
 									<label for="l{i}-hs">{t('line.hs_code')}</label>
@@ -1427,7 +1449,8 @@
 	.line-grid .full {
 		grid-column: 1 / -1;
 	}
-	.line-grid label:not(.check) {
+	/* Global: the dimension pickers' labels (a child component) look the same. */
+	.line-grid :global(label:not(.check)) {
 		font-size: 0.75rem;
 		color: var(--muted);
 		font-weight: 550;
