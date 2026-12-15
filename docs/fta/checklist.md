@@ -3,7 +3,7 @@
 Each item quotes the FTA *Certification Guidelines for Tax Accounting Software Providers* (September
 2017), Appendix 2 "Self-Review Checklist" (the same form is in the *Certification Application Forms*,
 pp. 8–14). "RD" is the FTA *Requirements Document for Tax Accounting Software* (October 2017), which
-the checklist assesses against. Answers describe version `0.1.0-beta.1`, as the official signed release
+the checklist assesses against. Answers describe version `1.0.1-beta`, as the official signed release
 or the vendor's hosted service ([RELEASES.md](../RELEASES.md)).
 
 "Evidence" names a file written by the evidence generator (`backend/tests/fta_evidence.rs`, see
@@ -18,7 +18,7 @@ Answers that are not a plain "Yes" are explained, and every shortfall is listed 
 | No. | Item | Answer | Where to see it |
 | --- | ---- | ------ | --------------- |
 | 1.1 | Name(s) of tax accounting software | Fiscenvo | Settings → Preferences → About; manual [§1](../manual/en.md#1-about-this-manual-and-the-accredited-product) |
-| 1.2 | Version number(s) of tax accounting software | `0.1.0-beta.1` (the release tag `v0.1.0-beta.1`) | Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`; Screen 19; Evidence `build.json`; [RELEASES.md → Build identity](../RELEASES.md#build-identity) |
+| 1.2 | Version number(s) of tax accounting software | `1.0.1-beta` (the release tag `v1.0.1-beta`) | Settings → Preferences → About, `GET /api/health` → `build`, the FAF `ProductVersion`; Screen 19; Evidence `build.json`; [RELEASES.md → Build identity](../RELEASES.md#build-identity) |
 | 1.3 | Location of data centre(s) | The vendor's hosted service, in a UAE region (provider and emirate filled in by the vendor); backups in a second UAE location | [HOSTING.md](../HOSTING.md) "Where to host" and "Answers for the FTA application form" |
 
 ## Section 2: Compliance with principles (guidelines pp. 13–16)

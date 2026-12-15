@@ -727,8 +727,8 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 Fiscenvo also runs on your own computer, without Docker or a server: download the file for your system
 from the [releases](https://github.com/pwn-all/Fiscenvo/releases) (Windows, macOS Apple silicon or Intel,
 Linux x86_64 or ARM64), unpack it and double-click `fiscenvo`. It brings its own PostgreSQL and opens in your
-browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The first public build,
-`0.1.0-beta.1`, is a beta.
+browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The current release,
+`1.0.1-beta`, is a beta.
 
 - The programs are not code-signed by Apple or Microsoft yet: on macOS choose **Open Anyway** in System
   Settings → Privacy & Security, on Windows **More info → Run anyway**. Check the download against the signed

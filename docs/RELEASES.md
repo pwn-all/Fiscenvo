@@ -32,9 +32,10 @@ chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
 Each archive holds the program and a short `README.txt`. The same program runs as a server when
 `DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
 
-**The beta.** `0.1.0-beta.1` is the first public build: a pre-release on GitHub, for trying Fiscenvo and
-reporting problems before 0.1.0. Keep your own backups (the data folder and the in-app backup of each
-company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions upgrade the data in place.
+**The beta.** `1.0.1-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
+trying Fiscenvo and reporting problems before a stable release. Keep your own backups (the data folder and
+the in-app backup of each company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions
+upgrade the data in place.
 
 **Other devices.** The owner can open the install to other devices in Settings → Preferences → Who can open
 Fiscenvo, always over https: on the local network with the install's own certificate authority, or on the
@@ -123,7 +124,7 @@ the tag matches `backend/Cargo.toml`, builds the web app once, then on GitHub's 
 (Linux x86_64 and ARM64, macOS Apple silicon and Intel, Windows x86_64) builds the program with the web app
 and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, and builds the container
 image from the `Dockerfile`. It attaches to the GitHub release (a pre-release for versions like
-`0.1.0-beta.1`):
+`1.0.1-beta`):
 
 | File | Content |
 | ---- | ------- |
@@ -167,7 +168,7 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 
 `sha256sum`. Download the release files into an empty folder, then:
 
 ```bash
-V=v0.1.0-beta.1   # the release you check
+V=v1.0.1-beta     # the release you check
 
 # 1. The checksums were signed by the release workflow of pwn-all/Fiscenvo for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \

@@ -26,7 +26,7 @@ guidelines' references follow an earlier numbering of the RD.
 
 ## How to use it
 
-1. **Check the product version.** The pack describes version `0.1.0-beta.1`. The accredited product
+1. **Check the product version.** The pack describes version `1.0.1-beta`. The accredited product
    is the official signed release and the vendor's hosted service ([RELEASES.md](../RELEASES.md),
    [HOSTING.md](../HOSTING.md)); a community build is not.
 2. **Regenerate the evidence** from a fresh sample company (about ten seconds after the build):

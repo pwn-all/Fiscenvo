@@ -121,7 +121,7 @@ label, amount, VAT, adjustment); `vat-return/2026Q4-emaratax-template.xlsx`.
 | "Registration Number - a unique number which will be assigned to the vendor by the FTA at the time of certification and registration" | When set (`FTA_VENDOR_REGISTRATION`): `vendor_fta_registration` (JSON), `VendorFTARegistration` (XML); assigned only at certification |
 | "Company Name - tax accounting software vendor name" | When set (`FTA_VENDOR_NAME`): `vendor_name` (JSON, CSV), `VendorName` (XML), a line of the `.xlsx` header |
 | "Tax Accounting Software (TAS) name" | Yes: `generator` (JSON), row 2 of the `.xlsx` |
-| "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 0.1.0-beta.1 (official build …)`) |
+| "Tax Accounting Software (TAS) version number" | Yes: `generator` (for example `Fiscenvo 1.0.1-beta (official build …)`) |
 | "Tax Registration Number (TRN) for which the VAT return is generated" | Yes: `taxpayer.trn` (JSON), row 2 of the `.xlsx` |
 
 **Result: partly met**: sealed, not encrypted ([Gap 1](checklist.md#gaps)). The vendor's name and registration
