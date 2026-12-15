@@ -213,7 +213,9 @@ retention carried VAT on its invoice: to claim it back, release it first and wri
 write-off entered by mistake is undone (`DELETE`), in an open period; dates in a filed or closed period answer
 `409 period_locked`. A release a later bad-debt write-off took stays while the write-off does (`409
 bad_debt_written_off`: without it the write-off would be more than was owed on its day, and its VAT relief too), and
-so does one whose removal would change a recovery in a filed or closed period (`409 period_locked`).
+so does one whose removal would change a recovery in a filed or closed period (`409 period_locked`). A release dated
+before a payment makes that payment settle it rather than recover a bad debt written off, or the reverse: one that
+would move such a recovery in or out of a filed or closed period is refused the same way.
 
 **Report and reminders.** *Reports → Retention* (`GET /reports/retention`) lists per invoice what is withheld,
 released, written off and held, its next scheduled release and days overdue, and for on-release retention the day

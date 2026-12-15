@@ -122,6 +122,35 @@ impl Group {
         cuts
     }
 }
+/// The dates of VAT period `p` an FTA Audit File of company `id` covers (`participants_whole`): a member's own days of
+/// a period it joined or left within (`Member::outside`); the representative's period split on each day a member
+/// joined or left within it, one file each.
+pub(crate) fn faf_ranges(g: Option<&Group>, id: Uuid, p: &filings::Period) -> AppResult<Vec<(Date, Date)>> {
+    let whole = vec![(p.start, p.end)];
+    let Some(g) = g else { return Ok(whole) };
+    if id != g.representative {
+        return Ok(match g.member(id) {
+            Some(m) => m.outside(p)?.map_or(whole, |d| vec![(d.start, d.end)]),
+            None => whole,
+        });
+    }
+    // The first day of each part after the first.
+    let mut cuts = std::collections::BTreeSet::new();
+    for m in &g.members {
+        cuts.extend(v::parse_date(&m.joined).filter(|d| p.start < *d && *d <= p.end));
+        let left = m.left.as_deref().and_then(v::parse_date).filter(|d| p.start <= *d && *d < p.end);
+        cuts.extend(left.and_then(Date::next_day));
+    }
+    let mut out = Vec::new();
+    let mut from = p.start;
+    for cut in cuts {
+        out.push((from, cut.previous_day().expect("a day")));
+        from = cut;
+    }
+    out.push((from, p.end));
+    Ok(out)
+}
+
 /// What a member keeps of one of its VAT group's approved returns (`filings::group_inputs`): what each of its purchases
 /// of the period recovered and its part of the yearly adjustments the return reports. The member's own books, purchase
 /// screens and later returns (after it leaves too) follow the group's figures for that period through it
@@ -132,18 +161,32 @@ pub(crate) struct Share {
     pub end: Date,
     pub recovered: std::collections::BTreeMap<Uuid, (rust_decimal::Decimal, rust_decimal::Decimal)>,
     pub adjustments: Vec<recovery::GroupAdjustment>,
+    /// The input tax of its purchases the return deferred until verified and released, by purchase (`filings::deferrals`
+    /// reads them once the return is filed, as the representative's filed return records them).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deferred: std::collections::BTreeMap<Uuid, rust_decimal::Decimal>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub released: std::collections::BTreeMap<Uuid, Date>,
 }
 
 /// Seals each member's share of the group's return being approved into that member (`companies.vat_group_shares_enc`),
-/// replacing an earlier approval's of the same period.
-pub(crate) async fn keep_shares(st: &AppState, members: &[CompanyCtx], shares: &[(Uuid, Share)]) -> AppResult<()> {
+/// replacing an earlier approval's of the same period, in the approval's transaction (`tx`, every member's row taken
+/// with the representative's): a refused approval keeps none.
+pub(crate) async fn keep_shares(
+    tx: &mut sqlx::PgConnection,
+    members: &[CompanyCtx],
+    shares: &[(Uuid, Share)],
+) -> AppResult<()> {
     for (company, share) in shares {
         let Some(c) = members.iter().find(|m| m.id == *company) else { continue };
-        let mut tx = c.begin_exclusive(&st.db).await?;
-        let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_group_shares_enc FROM companies WHERE id = $1")
-            .bind(c.id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let (version, enc): (i32, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT key_version, vat_group_shares_enc FROM companies WHERE id = $1")
+                .bind(c.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if version != c.key_version {
+            return Err(AppError::conflict("key_rotated", "A member's key was rotated, please retry"));
+        }
         let mut all: Vec<Share> =
             enc.map(|b| open_doc(&c.dek, "vat_group_shares", c.id, &b)).transpose()?.unwrap_or_default();
         all.retain(|x| x.start != share.start);
@@ -153,18 +196,30 @@ pub(crate) async fn keep_shares(st: &AppState, members: &[CompanyCtx], shares: &
             .bind(seal_doc(&c.dek, "vat_group_shares", c.id, &all))
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
     }
     Ok(())
 }
 
-/// The shares of its VAT group's approved returns the company keeps (`keep_shares`).
+/// The shares of its VAT group's returns the company keeps (`keep_shares`) whose return is still approved (submitted or
+/// filed): reopening one leaves its share without effect, with no member key needed. Without the registration (a
+/// restored company) every share kept.
 pub(crate) async fn shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Share>> {
     let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT vat_group_shares_enc FROM companies WHERE id = $1")
         .bind(ctx.id)
         .fetch_one(&st.db)
         .await?;
-    Ok(enc.map(|b| open_doc(&ctx.dek, "vat_group_shares", ctx.id, &b)).transpose()?.unwrap_or_default())
+    let Some(all) = enc.map(|b| open_doc::<Vec<Share>>(&ctx.dek, "vat_group_shares", ctx.id, &b)).transpose()? else {
+        return Ok(vec![]);
+    };
+    let Some(g) = load(st, ctx).await? else { return Ok(all) };
+    let approved: Vec<(Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'vat' \
+         AND status IN ('approved', 'submitted', 'filed')",
+    )
+    .bind(g.representative)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(all.into_iter().filter(|x| approved.iter().any(|(a, b)| *a <= x.start && x.end <= *b)).collect())
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Group>> {
@@ -215,6 +270,8 @@ pub async fn put(
     let rep = group.member(group.representative).ok_or_else(|| AppError::field("representative", "invalid"))?.clone();
     let mut contexts = vec![];
     let mut tins = std::collections::HashSet::new();
+    // The group's returns are the representative's: a company new to the group joins after the last one filed.
+    let rep_lock = filings::locked_until(&st.db, group.representative).await?;
     for m in &mut group.members {
         let key = format!("members.{}", m.company);
         let c = owner(&st, &auth, m.company).await?;
@@ -278,6 +335,9 @@ pub async fn put(
             ));
         }
         // Filed periods and closed books keep the returns they were filed in.
+        if prior.is_none() && rep_lock.is_some_and(|lock| joined <= lock) {
+            return Err(AppError::field(format!("{key}.joined"), "period_locked"));
+        }
         if let Some(lock) = filings::locked_until(&st.db, c.id).await? {
             if prior.is_none() && joined <= lock {
                 return Err(AppError::field(format!("{key}.joined"), "period_locked"));
@@ -526,5 +586,24 @@ mod tests {
         assert_eq!(m("2026-10-01", None).part(&q3), None);
         // Joined and left within the period: two pieces, refused.
         assert!(m("2026-07-10", Some("2026-08-15")).outside(&q3).is_err());
+        // The audit files of the period: the representative's split where a member joined or left within it, the
+        // member's own days.
+        let (rep, east) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let g = Group {
+            representative: rep,
+            trn: "100444444400003".into(),
+            group_id: Uuid::nil(),
+            members: vec![
+                Member { company: rep, ..m("2026-04-01", None) },
+                Member { company: east, ..m("2026-04-01", Some("2026-08-15")) },
+            ],
+        };
+        let days = |a: Date, b: Date| (a, b);
+        assert_eq!(
+            faf_ranges(Some(&g), rep, &q3).unwrap(),
+            [days(q3.start, date!(2026 - 08 - 15)), days(date!(2026 - 08 - 16), q3.end)]
+        );
+        assert_eq!(faf_ranges(Some(&g), east, &q3).unwrap(), [days(date!(2026 - 08 - 16), q3.end)]);
+        assert_eq!(faf_ranges(None, east, &q3).unwrap(), [days(q3.start, q3.end)]);
     }
 }

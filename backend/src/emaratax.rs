@@ -217,7 +217,8 @@ fn fill_sheet(sheet: &str, strings: Option<&str>, styles: &str, writes: &[(Strin
         let (Some(v), Some(x)) = (c.children().find(|n| n.has_tag_name("v")), evaluate(f, &cells, &written, 0)) else {
             continue;
         };
-        edits.push((v.range(), format!("<v>{}</v>", round2(x))));
+        // `-(O13+…)` of zeros is a negative zero: written as `0.00`, as the inputs are.
+        edits.push((v.range(), format!("<v>{}</v>", round2(if x.is_zero() { Decimal::ZERO } else { x }))));
     }
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut out = sheet.to_string();
@@ -506,6 +507,21 @@ mod tests {
         }
         // A filled file filled again with the same return: the same parts.
         assert_eq!(parts(&fill_vat201(&filled, &figures(false, false)).unwrap()), parts(&filled));
+    }
+
+    /// No adjustment in boxes 1a-1g: the cached total `-(O13+…)` is `0.00`, never `-0.00`.
+    #[test]
+    fn a_nil_total_is_written_without_a_sign() {
+        let mut f = figures(false, false);
+        for b in f["boxes"].as_array_mut().unwrap() {
+            if b["box"].as_str().is_some_and(|x| x.len() == 2 && x.ends_with(|c: char| c.is_ascii_lowercase()))
+                || b["box"] == "8"
+            {
+                b["adjustment"] = json!("0.00");
+            }
+        }
+        let filled = fill_vat201(TEMPLATE, &f).unwrap();
+        assert_eq!(cells(&part(&filled, SHEET))["N39"].1.as_deref(), Some("0.00"));
     }
 
     /// Only sums and differences of cells are worked out; anything else, a text cell or a loop keeps its cached value.

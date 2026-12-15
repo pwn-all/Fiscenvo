@@ -1076,7 +1076,7 @@ fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosu
     let difference = round2(d.result.payable - before.payable);
     let submitted = v::parse_date(&d.submitted_on);
     let on = submitted.unwrap_or_else(filings::today);
-    let penalty = crate::disclosures::penalty("ct", difference, p.due, on, d.audit_notified);
+    let penalty = crate::disclosures::penalty("ct", difference, p.due, on, d.audit_notified, None);
     let aware = v::parse_date(&d.aware_on).unwrap_or(on);
     json!({
         "period_start": p.start.to_string(), "period_end": p.end.to_string(), "return_due": p.due.to_string(),
@@ -1085,7 +1085,7 @@ fn disclosure_json(p: &Period, before: &corporate_tax::Result, d: &GroupDisclosu
         "deadline": filings::business_days_after(h, aware, 20).to_string(),
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
         "before": figures_of(before), "after": figures_of(&d.result), "lines": d.lines,
-        "difference": difference, "route": crate::disclosures::route("ct", difference, &[]),
+        "difference": difference, "route": crate::disclosures::route("ct", difference, &[], true),
         "penalty": { "months": penalty.months, "rate": penalty.rate, "rule": penalty.rule, "audit": d.audit_notified,
                      "amount": penalty.amount },
     })

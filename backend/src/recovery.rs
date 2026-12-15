@@ -69,6 +69,10 @@ pub struct Settings {
     pub ecommerce: Vec<Ecommerce>,
     #[serde(skip)]
     pub membership: Vec<YearEnd>,
+    /// A member other than the representative left its VAT group that day: the tax year ending then was the group's,
+    /// whose wash-up takes its purchases of those days, not the member's own return (Art. 55(4)(c); Decree-Law Art. 14).
+    #[serde(skip)]
+    pub left_group: Option<Date>,
     /// An FTA approval to recover residual input tax at another percentage.
     pub special: Option<Special>,
     /// Tax years that end early (Art. 55(4)-(5), 58(13)).
@@ -300,7 +304,9 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
         None => Settings::default(),
     };
     if let Some(group) = crate::vat_group::load(st, ctx).await? {
-        s.membership = group.boundaries(ctx.id)
+        s.membership = group.boundaries(ctx.id);
+        let left = group.member(ctx.id).and_then(|m| m.left.as_deref()).and_then(v::parse_date);
+        s.left_group = left.filter(|_| group.representative != ctx.id);
     }
     Ok(s)
 }
@@ -622,6 +628,10 @@ pub struct CapitalAsset {
     /// stay in the sale's return; their reversal is reported on the day it came back, and from then the years are
     /// adjusted as they end, as if it had stayed (Art. 58(12), (15); Decree-Law Art. 61-62).
     pub returned: Option<(Date, Date, String)>,
+    /// In a VAT group's return (`filings::group_inputs`): its owner's joining and leaving (`vat_group::Group::boundaries`).
+    /// The group holds it between them (Art. 58(13)): its tax years end on those days, and the group adjusts those in
+    /// between and passes it back on leaving, in that day's return; the owner's own returns the rest (`membership`).
+    pub in_group: Option<Vec<YearEnd>>,
 }
 
 fn in_range(d: Option<Date>, start: Date, end: Date) -> bool {
@@ -991,6 +1001,9 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
 
 /// The wash-up of a tax year, when it held residual input tax: Art. 55(9)-(10) compare the year's recovery with the
 /// year's percentage, so residual tax that nets to nil (a purchase and its credit note) can still need one.
+// shortcut: a purchase whose residual input tax is deferred until verified (FTA Decision 13/2026) counts here at what
+// its period recovered, so its share of the year's adjustment is claimed though not verified yet; suspend that share
+// with the purchase (and release it with it) when deferral is used together with partial exemption.
 pub fn annual(s: &Settings, cal: &Calendar, docs: &Docs, y: (Date, Date)) -> Option<Annual> {
     Some(year(s, cal, docs, y)).filter(|w| !(w.input_tax.residual.is_zero() && w.recovered.is_zero()))
 }
@@ -1119,6 +1132,15 @@ pub fn capital_adjustments(
 ) -> Vec<(Date, CapitalAdjustment)> {
     let mut out = Vec::new();
     for a in docs.capital {
+        // Seen from the group (`in_group`), the owner's joining and leaving work the other way round.
+        let seen;
+        let (s, group_view) = match &a.in_group {
+            Some(m) => {
+                seen = Settings { membership: m.clone(), ..s.clone() };
+                (&seen, true)
+            }
+            None => (s, false),
+        };
         let n = a.scheme.intervals();
         let mut y = tax_year(s, cal, a.first_use);
         // A purchase used for both records X (validated); one used for one kind of supply recovered 100% or nothing.
@@ -1139,19 +1161,22 @@ pub fn capital_adjustments(
         });
         // Who adjusts each interval (Art. 58(13)). A transfer with the business is for good: nothing after it. Joining a
         // tax group passes the scheme to it (a member's business is the representative member's, Art. 12(1)(a), (g))
-        // until the member leaves: `(day, held after it)`.
+        // until the member leaves: `(day, held after it)`; a group registered here as entered by hand.
         let transferred = a.scheme.transferred.as_deref().and_then(v::parse_date);
         let mut group: Vec<(Date, bool)> = s
             .year_ends
             .iter()
-            .filter_map(|y| match y.reason.as_str() {
-                "tax_group_joined" => Some((v::parse_date(&y.date)?, false)),
-                "tax_group_left" => Some((v::parse_date(&y.date)?, true)),
+            .map(|y| (y, false))
+            .chain(s.membership.iter().map(|y| (y, group_view)))
+            .filter_map(|(y, flip)| match y.reason.as_str() {
+                "tax_group_joined" => Some((v::parse_date(&y.date)?, flip)),
+                "tax_group_left" => Some((v::parse_date(&y.date)?, !flip)),
                 _ => None,
             })
             .collect();
         group.sort();
-        let held = |day: Date| group.iter().rfind(|e| e.0 < day).is_none_or(|e| e.1);
+        // Before any event the owner holds it; seen from the group, not before the owner joins.
+        let held = |day: Date| group.iter().rfind(|e| e.0 < day).map_or(!group_view, |e| e.1);
         // A received asset starts at the interval it continues; Year 1 itself is the recovery, never adjusted.
         let first = a.scheme.continues.unwrap_or(1);
         for k in first..=n {
@@ -1243,7 +1268,9 @@ pub struct Figures {
 pub fn for_return(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Option<Figures> {
     let used = s.exempt_supplies
         || docs.expenses(start, end).any(|e| e.data.parts().iter().any(|d| d.attribution != "taxable"));
-    let annual = year_reported_in(s, cal, start, end).and_then(|y| annual(s, cal, docs, y));
+    let annual = year_reported_in(s, cal, start, end)
+        .filter(|y| s.left_group != Some(y.1))
+        .and_then(|y| annual(s, cal, docs, y));
     let capital_assets: Vec<CapitalAdjustment> =
         capital_adjustments(s, cal, docs, |on| start <= on && on <= end).into_iter().map(|x| x.1).collect();
     let adjustment = annual.as_ref().map_or(Decimal::ZERO, Annual::total)
@@ -1317,7 +1344,7 @@ pub(crate) fn postings_net_of_assets(
         years.insert(tax_year(s, cal, start));
     }
     let group_days: BTreeSet<Date> = residual.adjustments.iter().filter(|a| !a.capital).map(|a| a.on).collect();
-    for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today) {
+    for y in years.into_iter().filter(|y| reported_on(s, cal, y.1) <= today && s.left_group != Some(y.1)) {
         let on = reported_on(s, cal, y.1);
         if group_days.contains(&on) {
             continue;
@@ -2041,6 +2068,7 @@ mod tests {
             attribution: attribution.map(Into::into),
             disposed: None,
             returned: None,
+            in_group: None,
         }
     }
 
@@ -2104,9 +2132,58 @@ mod tests {
             ..Default::default()
         };
         let own = CapitalScheme { building: true, uses: exempt_from(2), ..Default::default() };
-        let got = rows(&member, &asset(id, own, "2026-05-10", "1000000", Some("taxable")));
+        let got = rows(&member, &asset(id, own.clone(), "2026-05-10", "1000000", Some("taxable")));
         assert_eq!(got.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 6, 7, 8, 9, 10]);
         assert_eq!(got[..2], [(day("2027-09-30"), 2, d("-100000.00")), (day("2030-04-01"), 6, d("-100000.00"))]);
+        // A VAT group registered here (`membership`) cuts the same way. Its return adjusts the years in between and the
+        // one ending as the member leaves, in that day's return; never those before or after: the two add up to keeping
+        // it alone.
+        let registered = Settings { membership: member.year_ends.clone(), ..Default::default() };
+        let mine = asset(id, own.clone(), "2026-05-10", "1000000", Some("taxable"));
+        assert_eq!(rows(&registered, &mine), got);
+        let groups = CapitalAsset { in_group: Some(member.year_ends.clone()), ..mine };
+        let theirs = rows(&Settings::default(), &groups);
+        assert_eq!(
+            theirs,
+            [
+                (day("2028-04-01"), 3, d("-100000.00")),
+                (day("2029-04-01"), 4, d("-100000.00")),
+                (day("2029-09-30"), 5, d("-100000.00")),
+            ]
+        );
+        let kept = rows(&Settings::default(), &asset(id, own, "2026-05-10", "1000000", Some("taxable")));
+        let sum = |r: &[(Date, u32, Decimal)]| r.iter().map(|x| x.2).sum::<Decimal>();
+        assert_eq!(sum(&got) + sum(&theirs), sum(&kept));
+    }
+
+    /// Art. 55(4)(c): a member other than the representative leaves its VAT group on 30 September 2026, mid tax year
+    /// (April to March): its purchases of April to September were the group's, washed up in the group's return; its own
+    /// first return (October) reports no wash-up of that year, and its books post none.
+    #[test]
+    fn a_member_leaving_its_group_leaves_that_years_wash_up_to_the_group() {
+        let q = cal(3, "2026-01-01");
+        // April to June 100% of 100, July to September 0% of 300; the year 50% of 400: 100 more.
+        let expenses = [
+            expense("2026-04-10", "100", "taxable"),
+            expense("2026-05-10", "100", "residual"),
+            expense("2026-07-10", "100", "exempt"),
+            expense("2026-08-10", "300", "residual"),
+        ];
+        let docs = docs_of(&[], &expenses, &[]);
+        let cuts = vec![
+            YearEnd { date: "2026-03-31".into(), reason: "tax_group_joined".into() },
+            YearEnd { date: "2026-09-30".into(), reason: "tax_group_left".into() },
+        ];
+        let representative = Settings { exempt_supplies: true, membership: cuts, ..Default::default() };
+        let washed =
+            |s: &Settings| for_return(s, &q, &docs, day("2026-10-01"), day("2026-12-31")).and_then(|f| f.annual);
+        let wash_up = washed(&representative).map(|a| a.adjustment);
+        assert_eq!(wash_up, Some(d("100.00")), "the group ends with its representative: its own return");
+        let member = Settings { left_group: Some(day("2026-09-30")), ..representative.clone() };
+        assert!(washed(&member).is_none());
+        let annual = |p: &Posting| p.memo.starts_with("Input VAT annual adjustment");
+        let posted = |s: &Settings| postings(s, &q, &docs, day("2027-06-30")).iter().filter(|p| annual(p)).count();
+        assert_eq!((posted(&representative), posted(&member)), (1, 0));
     }
 
     /// Review fixes for Art. 58(13): a transfer is for good, even when the company later joins and leaves a tax group;

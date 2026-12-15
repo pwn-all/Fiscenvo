@@ -816,10 +816,14 @@ async fn a_company_joins_a_registered_vat_group_later() {
     let (status, err) = b.call("PUT", &group, Some(json!({"name":"Trading","companies":[a,d]}))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_group_history")));
     b.ok("PUT", &group, Some(json!({"name":"Trading","companies":[a,c,d]}))).await;
-    let three = registration(
-        &a,
-        &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false), (&d, "2026-07-01", None, false)],
-    );
+    // The group's return of April to June filed (North has none of its own): North joins after it, not into it.
+    file(&mut b, &format!("/api/companies/{a}/filings/vat/2026-04-01"), "2026-07-20").await;
+    let joining = |day: &str| {
+        registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false), (&d, day, None, false)])
+    };
+    let f = refused(&mut b, &format!("{group}/vat-group"), joining("2026-04-01")).await;
+    assert_eq!(f[format!("members.{d}.joined")], "period_locked", "{f}");
+    let three = joining("2026-07-01");
     b.ok("PUT", &format!("{group}/vat-group"), Some(three)).await;
     let north = customer(&mut b, &d, "External LLC", "100999888700003").await;
     sell(&mut b, &d, &north, "2026-06-20", &[("S", "200")]).await;
@@ -830,6 +834,86 @@ async fn a_company_joins_a_registered_vat_group_later() {
     assert_eq!(q2["vat"]["boxes"][1]["amount"], "200.00", "its own return before it joined");
     let (status, err) = b.call("GET", &format!("/api/companies/{d}/filings/vat/2026-07-01"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("vat_representative")));
+}
+
+/// Confirms every checklist item of the return at `path`, approves it and marks it filed on `filed_at`.
+async fn file(b: &mut Browser, path: &str, filed_at: &str) {
+    let r = b.ok("GET", path, None).await;
+    for item in r["checklist"].as_array().unwrap() {
+        b.ok("POST", &format!("{path}/confirm"), Some(json!({"item":item["item"],"confirmed":true,"note":"Reviewed"})))
+            .await;
+    }
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    b.ok("POST", &format!("{path}/mark-filed"), Some(json!({"reference":"VAT-F","filed_at":filed_at}))).await;
+}
+
+/// A member joins on 15 November, a day the FTA set within the quarter (Executive Regulation Art. 11(2)(b)): the group's
+/// return takes the input tax changes of its days in the group only, its own return those before; and its purchase of
+/// those days is deferred under the representative's "defer input VAT until verified" (FTA Decision 13/2026), whatever
+/// its own setting, also once its own return of the days before is filed.
+#[tokio::test]
+async fn a_member_joining_on_a_day_the_fta_set_brings_only_its_days() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut b = Browser::new(&app);
+    b.register("Owner", &format!("vgm-{}@falcon.ae", uuid::Uuid::now_v7()), PW).await;
+    let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    let c = company(&mut b, "Falcon East LLC", "100765432100003").await;
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings"), Some(tax_settings(true))).await;
+    // East's bill of 1 April, due on the 15th and never paid: six months on, on 16 October, its VAT is taken back.
+    let old = json!({ "date": "2026-04-01", "supplier_name": "Gulf Supplies LLC", "supplier_trn": "100999888700003",
+        "supplier_country": "AE", "description": "Purchase", "category": "office", "currency": "AED", "net_amount": "1000",
+        "vat_amount": "50", "treatment": "standard", "recoverable_percent": "100", "due_date": "2026-04-15",
+        "document_number": "G-1" });
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(old)).await;
+    let g = b.ok("POST", "/api/groups", Some(json!({"name":"Trading","companies":[a,c]}))).await;
+    let joins = registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-11-15", None, true)]);
+    b.ok("PUT", &format!("/api/groups/{}/vat-group", g["id"].as_str().unwrap()), Some(joins)).await;
+    // Bought in the group from a supplier not verified.
+    let bought = json!({ "date": "2026-11-20", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+        "description": "Goods", "category": "cost_of_sales", "currency": "AED", "net_amount": "12000", "vat_amount": "600",
+        "treatment": "standard", "document_number": "E-1" });
+    b.ok("POST", &format!("/api/companies/{c}/expenses"), Some(bought)).await;
+    let adjustment = |f: &Value| {
+        let row = f["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        row["adjustment"].as_str().unwrap().to_string()
+    };
+    let own = format!("/api/companies/{c}/filings/vat/2026-10-01");
+    assert_eq!(adjustment(&b.ok("GET", &own, None).await), "-50.00", "its own days: October's take-back");
+    let q4 = format!("/api/companies/{a}/filings/vat/2026-10-01");
+    let r = b.ok("GET", &q4, None).await;
+    assert_eq!(
+        (adjustment(&r).as_str(), r["deferred_input_tax"].as_str()),
+        ("-600.00", Some("600.00")),
+        "{}",
+        r["vat"]
+    );
+    file(&mut b, &own, "2027-01-20").await;
+    let r = b.ok("GET", &q4, None).await;
+    assert_eq!(adjustment(&r), "-600.00", "East's own filed return decides only its own days: {}", r["vat"]);
+    // Its own return filed closes its own days only: the group's are open until the group's return is filed.
+    let locked = |day| fiscenvo::filings::is_locked(&db, c.parse().unwrap(), Some(day));
+    assert!(locked(time::macros::date!(2026 - 11 - 14)).await.unwrap());
+    assert!(!locked(time::macros::date!(2026 - 11 - 15)).await.unwrap());
+}
+
+/// A member leaving on a day the FTA set within the current quarter has a return of its own days after it: its tax
+/// calendar lists that quarter.
+#[tokio::test]
+async fn a_member_leaving_within_a_quarter_keeps_it_in_its_calendar() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], group) = vat_group_of_two("vgc").await;
+    let leaves = registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", Some("2026-11-15"), true)]);
+    b.ok("PUT", &format!("{group}/vat-group"), Some(leaves)).await;
+    let starts = |o: &Value| -> Vec<String> {
+        o["vat"].as_array().unwrap().iter().map(|p| p["period_start"].as_str().unwrap().to_string()).collect()
+    };
+    let own = b.ok("GET", &format!("/api/companies/{c}/filings"), None).await;
+    assert!(starts(&own).contains(&"2026-10-01".to_string()), "{}", own["vat"]);
 }
 
 /// A member leaves on a day the FTA set within a period (Executive Regulation Art. 11(2)(b)): the group's return takes
@@ -875,6 +959,20 @@ async fn a_member_leaves_on_a_day_the_fta_set() {
     }
     b.ok("POST", &format!("{q3}/approve"), None).await;
     b.ok("POST", &format!("{q3}/mark-filed"), Some(json!({"reference":"VAT-G","filed_at":"2026-10-20"}))).await;
+    // Archived on filing: an audit file for each part of the quarter, East in the group and not.
+    let archive = b.ok("GET", &format!("/api/companies/{a}/filings/archive"), None).await;
+    let names: Vec<String> = archive["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == "VAT 2026-07-01 – 2026-09-30")
+        .flat_map(|p| p["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()))
+        .collect();
+    for want in
+        ["_FAF_2026-07-01_2026-08-15.csv", "_FAF_2026-08-16_2026-09-30.csv", "VAT201-2026-07-01-2026-09-30.json"]
+    {
+        assert!(names.iter().any(|n| n.ends_with(want)), "{want}: {names:?}");
+    }
     let locked = |id: &str, day| fiscenvo::filings::is_locked(&db, id.parse().unwrap(), Some(day));
     assert!(locked(&c, time::macros::date!(2026 - 08 - 15)).await.unwrap());
     assert!(!locked(&c, time::macros::date!(2026 - 08 - 16)).await.unwrap());
@@ -1085,6 +1183,11 @@ async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns
     assert_eq!(changes(&own), "-100", "{}", own["input_vat_changes"]);
     let listed = b.ok("GET", &format!("/api/companies/{c}/expenses?from=2025-05-01&to=2025-05-31"), None).await;
     assert_eq!(changes(&listed[0]), "-100", "the list, worked out for its period only");
+    // Reopened, the group's figures are not final: the bill shows the member's own 0% again until approved again.
+    b.ok("POST", &format!("{q2}/reopen"), None).await;
+    assert_eq!(changes(&b.ok("GET", &format!("/api/companies/{c}/expenses/{bill}"), None).await), "0");
+    b.ok("POST", &format!("{q2}/approve"), None).await;
+    assert_eq!(changes(&b.ok("GET", &format!("/api/companies/{c}/expenses/{bill}"), None).await), "-100");
 
     // It leaves the group after Q3; its own Q4 return takes back what the group recovered.
     let registration = json!({"trn":"100444444400003","representative":a,"members":[
@@ -1092,6 +1195,9 @@ async fn the_groups_percentage_reaches_its_members_books_bills_and_later_returns
     b.ok("PUT", &format!("{group}/vat-group"), Some(registration)).await;
     let q4 = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2025-10-01"), None).await;
     assert_eq!(d(&q4["vat"]["input_vat"]["box9"]), "-100", "{}", q4["vat"]["input_vat"]);
+    // The tax year that ended as it left (April to September) was the group's, which washes its purchases up with the
+    // rest (Executive Regulation Art. 55(4)(c)): its own return does not again.
+    assert!(q4["vat"]["recovery"]["annual"].is_null(), "{}", q4["vat"]["recovery"]);
 }
 
 /// A bill from before the company joined: its own Q1 return recovered 25 of its 50 residual VAT at 50%; unpaid when its
@@ -1674,6 +1780,17 @@ async fn a_member_purchase_deferred_by_the_group_is_released_by_the_group() {
         "{}",
         q1["vat"]
     );
+    // The member's own books follow the group's filed return without the representative's key: the 600 stays in 1310
+    // to the period's end, released with the next.
+    let suspended = async |b: &mut Browser, as_of: time::Date| {
+        let tb = b.ok("GET", &format!("{other}/ledger/reports/trial-balance?as_of={as_of}&basis=accrual"), None).await;
+        let row = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1310").cloned();
+        let n = |v: &Value| v.as_str().unwrap_or("0").parse::<rust_decimal::Decimal>().unwrap();
+        row.map_or("0.00".to_string(), |r| format!("{:.2}", n(&r["debit"]) - n(&r["credit"])))
+    };
+    let end = next.previous_day().unwrap();
+    assert_eq!(suspended(&mut b, end).await, "600.00");
+    assert_eq!(suspended(&mut b, next + time::Duration::days(95)).await, "0.00");
     assert_eq!(q1["vat_accounts"]["ok"], true, "{}", q1["vat_accounts"]);
     assert_eq!(adjustment(&b.ok("GET", &q4, None).await), "-600.00", "the filed return stays as filed");
 }

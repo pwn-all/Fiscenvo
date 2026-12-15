@@ -244,6 +244,9 @@ pub const COMPANY_COLUMNS: &[&str] = &[
     "logo_enc",
     "payroll_enc",
     "vat_recovery_enc",
+    // What its VAT group's approved returns gave this company's own purchases (`vat_group::Share`): its later returns
+    // take back or recover again from it, registered in a group again or not.
+    "vat_group_shares_enc",
     "setup",
     "invoice_seq",
     "credit_note_seq",
@@ -326,7 +329,6 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
     ("companies.rotate_requested", "keys", KEYS),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
     ("companies.vat_group_enc", "keys", VAT_GROUP),
-    ("companies.vat_group_shares_enc", "keys", VAT_GROUP),
     ("companies.vat_group_from", "keys", VAT_GROUP),
     ("companies.vat_group_until", "keys", VAT_GROUP),
     (
@@ -547,7 +549,11 @@ mod tests {
         assert_eq!(key_column("SELECT company_id AS id, data FROM crm_settings WHERE company_id = $1"), "company_id");
         assert!(is_file("file_enc") && is_file("attachment_enc") && is_file("logo_enc") && !is_file("data"));
         // `vat_group_enc` is left out of backups (`VAT_GROUP`), like the secrets.
-        assert_eq!(encrypted("companies"), ["payroll_enc", "vat_recovery_enc", "einvoicing_enc", "data", "logo_enc"]);
+        // What the group's returns gave its own purchases is kept (`vat_group_shares_enc`).
+        assert_eq!(
+            encrypted("companies"),
+            ["payroll_enc", "vat_group_shares_enc", "vat_recovery_enc", "einvoicing_enc", "data", "logo_enc"]
+        );
         assert!(encrypted("plugin_installs").iter().all(|c| *c != "secrets_enc"));
         let row: Map<String, Value> =
             serde_json::from_str(r#"{"invoice_id":"x","kind":"vat","period_start":"2026-01-01"}"#).unwrap();

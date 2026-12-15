@@ -679,7 +679,21 @@ impl ExpenseData {
 
     /// Standard-rated supplier tax only. Box 9 also includes VAT paid at customs.
     pub(crate) fn supplier_input_vat(&self) -> Decimal {
-        self.parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum()
+        self.claimed_parts().iter().filter(|p| p.treatment == "standard").map(|p| p.totals().recoverable_vat_aed).sum()
+    }
+
+    /// The input tax the purchase claims, line by line: `parts`, but before the cash limit for a bill it took that is
+    /// paid another way since (`cash_released_on`), which claims it from that day.
+    pub(crate) fn claimed_parts(&self) -> Vec<ExpenseData> {
+        if self.cash_released_on().is_some() { self.split() } else { self.parts() }
+    }
+
+    /// The first day a bill the cash limit took at its tax point (`cash_blocked`) is paid so that the limit no longer
+    /// takes it: its input tax is claimed that day (Art. 54(3); `StoredExpense::input_vat_changes_with`, `cash`).
+    pub(crate) fn cash_released_on(&self) -> Option<Date> {
+        let tp = self.tax_point().filter(|_| self.cash_blocked())?;
+        let days = self.paid().iter().filter_map(BillPayment::money_day).map(|t| t.max(tp));
+        days.filter(|t| self.cash_value_aed(Some(*t)) <= CASH_LIMIT).min()
     }
 
     /// The VAT-exclusive value of the document in AED (Decree-Law Art. 34(1): the consideration less the tax).
@@ -1468,18 +1482,28 @@ impl StoredExpense {
             let held9 = if deferred(t) { supplier + (v9 - supplier) * f } else { v9 * f };
             let now_held = (round2(held9 * k), round2(v10 * k * f));
             let now_moved = (v9 * (k - at_tax_point), v10 * (k - at_tax_point));
-            let (box9, box10) =
-                (now_moved.0 - moved.0 - (now_held.0 - held.0), now_moved.1 - moved.1 - (now_held.1 - held.1));
-            let suspended = now_held.0 + now_held.1 - held.0 - held.1;
-            let cost = now_moved.0 + now_moved.1 - moved.0 - moved.1;
+            let (cost9, cost10) = (now_moved.0 - moved.0, now_moved.1 - moved.1);
+            let (susp9, susp10) = (now_held.0 - held.0, now_held.1 - held.1);
+            let (box9, box10) = (cost9 - susp9, cost10 - susp10);
+            let (suspended, cost) = (susp9 + susp10, cost9 + cost10);
             (held, moved) = (now_held, now_moved);
             if suspended.is_zero() && cost.is_zero() {
+                continue;
+            }
+            let deferring = deferred_from == Some(t) && deferred(t) && suspended > Decimal::ZERO;
+            if deferring && !cost.is_zero() {
+                // A bill the cash limit took, paid another way on the day its deferral starts (`cash_released_on`): what
+                // the limit gives back and what is deferred, apart, so its filed return records the deferral.
+                let zero = Decimal::ZERO;
+                out.push(InputVatChange { date: t, reason: "cash", box9: cost9, box10: cost10, suspended: zero, cost });
+                let (box9, box10) = (zero - susp9, zero - susp10); // never a negative zero in the return
+                out.push(InputVatChange { date: t, reason: "deferred", box9, box10, suspended, cost: zero });
                 continue;
             }
             let reason = match () {
                 _ if !cost.is_zero() => "cash",
                 _ if released_on == Some(t) && suspended < Decimal::ZERO => "released",
-                _ if deferred_from == Some(t) && deferred(t) && suspended > Decimal::ZERO => "deferred",
+                _ if deferring => "deferred",
                 _ if suspended < Decimal::ZERO => "paid",
                 _ if notice.is_some_and(|(on, _)| on.max(tp) == t) => "bad_debt",
                 _ => "unpaid",

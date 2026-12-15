@@ -257,6 +257,33 @@ async fn bad_debt_relief_follows_article_64() {
 
 /// Art. 61 and 64(3): a credit note of the invoice already reduced the VAT of what it credits, so only the rest is
 /// written off (the credit applied or not); a document brought over at a cut-over is written off after it.
+/// Upfront retention released on a day before a payment makes that payment settle the release instead of recovering
+/// the bad debt written off: refused once the recovery's return is filed, as cancelling a release is (Art. 64).
+#[tokio::test]
+async fn a_backdated_retention_release_keeps_a_filed_bad_debt_recovery() {
+    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let oasis = customer(&mut owner, &base, json!({})).await;
+    // 10,000 + 500 supplied on 10 January, 1,000 of it withheld as retention.
+    let mut body = invoice(&oasis, "2026-01-10", json!([line("Fit-out", "S", "10000", "S")]));
+    body["retention"] = json!({ "percent": "10", "vat": "upfront" });
+    let inv = id(&issued(&mut owner, &base, body).await);
+    file_vat(&mut owner, &base, "2026-01-01", "2026-04-20").await; // reported and paid (Art. 64(1)(a))
+    // The 9,500 due written off in July; the customer pays 1,000 in October: 47.62 of VAT is due again then.
+    let notice = owner.ok("POST", &format!("{base}/invoices/{inv}/bad-debt-notice"), Some(json!({}))).await;
+    let off = json!({ "date": "2026-07-11", "notified_on": "2026-07-11", "reason": "Customer insolvent",
+                      "amount": "9500", "notice_file_id": notice["file_id"] });
+    owner.ok("POST", &format!("{base}/invoices/{inv}/write-offs"), Some(off)).await;
+    let pay = json!({ "date": "2026-10-15", "amount": "1000", "method": "30" });
+    owner.ok("POST", &format!("{base}/invoices/{inv}/payments"), Some(pay)).await;
+    let q4 = owner.ok("GET", &format!("{base}/filings/vat/2026-10-01"), None).await;
+    assert_eq!(vat_box(&q4, "1b").1, "47.62", "{}", q4["vat"]);
+    file_vat(&mut owner, &base, "2026-10-01", "2027-01-20").await;
+    // Released on 10 August, in an open quarter: the October payment would settle it, the filed recovery gone.
+    let release = json!({ "date": "2026-08-10" });
+    let res = owner.call("POST", &format!("{base}/invoices/{inv}/retention/release"), Some(release)).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{}", res.1);
+}
+
 #[tokio::test]
 async fn bad_debt_relief_leaves_out_credit_notes_and_the_cutover() {
     let Some((_, mut owner, base)) = setup(json!({})).await else { return };
