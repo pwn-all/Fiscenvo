@@ -333,6 +333,8 @@ struct Tx {
     import_id: Option<Uuid>,
     date: Date,
     data: TxData,
+    /// From a bank's notification, before its statement brought the line (`feed_import`).
+    provisional: bool,
     /// The version read: a write succeeds only if nobody wrote the line since.
     updated_at: time::OffsetDateTime,
 }
@@ -548,13 +550,14 @@ fn decode_tx(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Tx> {
         import_id: r.get("import_id"),
         date: r.get("date"),
         data: open_doc(&ctx.dek, "bank_transactions", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        provisional: r.get("provisional"),
         updated_at: r.get("updated_at"),
     })
 }
 
 async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status: Option<&str>) -> AppResult<Vec<Tx>> {
     let rows = sqlx::query(
-        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE company_id = $1 \
+        "SELECT id, account_id, import_id, date, data, provisional, updated_at FROM bank_transactions WHERE company_id = $1 \
          AND ($2::uuid IS NULL OR account_id = $2) AND ($3::text IS NULL OR status = $3) AND voided_at IS NULL \
          ORDER BY date DESC, created_at DESC",
     )
@@ -568,8 +571,8 @@ async fn load_txs(st: &AppState, ctx: &CompanyCtx, account: Option<Uuid>, status
 
 async fn load_tx(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Tx> {
     let r = sqlx::query(
-        "SELECT id, account_id, import_id, date, data, updated_at FROM bank_transactions WHERE id = $1 AND company_id = $2 \
-         AND voided_at IS NULL",
+        "SELECT id, account_id, import_id, date, data, provisional, updated_at FROM bank_transactions WHERE id = $1 \
+         AND company_id = $2 AND voided_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1521,7 +1524,7 @@ async fn import(
         "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
         "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
     });
-    let import_id = insert_lines(&st, &ctx, id, &fresh, &batch).await?;
+    let import_id = insert_lines(&st, &ctx, id, &fresh, &[], false, &batch).await?;
     if p.parsed.format == "csv" && p.parsed.mapping.is_some() && a.csv != p.parsed.mapping {
         a.csv = p.parsed.mapping.clone();
         save_account(&st, &ctx, id, &a).await?;
@@ -1550,12 +1553,15 @@ async fn import(
 }
 
 /// Stores new statement lines as one import batch (undoable as a whole). Lines whose dedupe key is
-/// already on the account are skipped by the unique index.
+/// already on the account are skipped by the unique index. `refkeys` (per line, may be shorter) and
+/// `provisional` are a bank feed's (`feed_import`).
 async fn insert_lines(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     fresh: &[(&Line, &Vec<u8>)],
+    refkeys: &[Option<Vec<u8>>],
+    provisional: bool,
     batch: &Value,
 ) -> AppResult<Uuid> {
     let import_id = Uuid::now_v7();
@@ -1570,7 +1576,7 @@ async fn insert_lines(
         .bind(seal_doc(&ctx.dek, "bank_imports", import_id, batch))
         .execute(&mut *tx)
         .await?;
-    for (l, key) in fresh {
+    for (i, (l, key)) in fresh.iter().enumerate() {
         let tid = Uuid::now_v7();
         let data = TxData {
             amount: round2(l.amount),
@@ -1581,8 +1587,8 @@ async fn insert_lines(
             ..Default::default()
         };
         sqlx::query(
-            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id, dedupe) DO NOTHING",
+            "INSERT INTO bank_transactions (id, company_id, account_id, import_id, date, dedupe, data, refkey, provisional) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account_id, dedupe) DO NOTHING",
         )
         .bind(tid)
         .bind(ctx.id)
@@ -1591,6 +1597,8 @@ async fn insert_lines(
         .bind(l.date)
         .bind(key.as_slice())
         .bind(seal_doc(&ctx.dek, "bank_transactions", tid, &data))
+        .bind(refkeys.get(i).cloned().flatten())
+        .bind(provisional)
         .execute(&mut *tx)
         .await?;
     }
@@ -1603,53 +1611,162 @@ pub(crate) struct FeedLine {
     pub id: String,
     pub currency: String,
     pub line: Line,
+    /// The bank's own reference of the posting, the same in its statement and its notification.
+    pub bank_reference: Option<String>,
 }
 
 /// Lines from a bank feed: deduplicated on the feed's own line id (stable across syncs), then stored
 /// exactly like an imported file. Lines in another currency than the account are skipped. Returns
 /// (imported, duplicates, skipped). Rules and matching run afterwards through `automate`.
+///
+/// `notified`: the lines come from the bank's notifications, ahead of its statement; they are kept as
+/// provisional. A notified line and its statement line are one posting, paired one to one by the bank's
+/// reference and the amount (`refkey`), whichever comes first: the second is not added (`pair`).
 pub(crate) async fn feed_import(
     st: &AppState,
     ctx: &CompanyCtx,
     id: Uuid,
     source: &str,
     lines: &[FeedLine],
+    notified: bool,
 ) -> AppResult<(usize, usize, usize)> {
     let a = load_account(st, ctx, id).await?;
     if a.archived {
         return Err(archived()); // the feed sync skips it first, keeping its checkpoint
     }
-    let same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
-    let keys: Vec<Vec<u8>> =
-        same.iter().map(|l| crypto::sha256(format!("{}|feed|{source}|{}", a.salt, l.id).as_bytes()).to_vec()).collect();
-    let existing: HashSet<Vec<u8>> =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT dedupe FROM bank_transactions WHERE account_id = $1")
-            .bind(id)
-            .fetch_all(&st.db)
-            .await?
-            .into_iter()
-            .collect();
+    let mut same: Vec<&FeedLine> = lines.iter().filter(|l| l.currency.eq_ignore_ascii_case(&a.currency)).collect();
+    if notified {
+        // Not taken: a line inside a signed-off reconciliation (its statement's sync meets it), and one on or before
+        // the newest imported line without the bank's reference (a file, a sync from before notifications): that
+        // statement may hold the posting already, and nothing could pair the two.
+        let mut db = st.db.acquire().await?;
+        let until = reconciliation::locked_until(&mut db, ctx, id).await?;
+        let no_ref: Option<Date> = sqlx::query_scalar(
+            "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND import_id IS NOT NULL \
+             AND refkey IS NULL AND voided_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&mut *db)
+        .await?;
+        same.retain(|l| until.max(no_ref).is_none_or(|u| l.line.date > u));
+    }
+    let key = |s: &str| crypto::sha256(format!("{}|feed|{source}|{s}", a.salt).as_bytes()).to_vec();
+    let keys: Vec<Vec<u8>> = same.iter().map(|l| key(&l.id)).collect();
+    let refkeys: Vec<Option<Vec<u8>>> =
+        same.iter().map(|l| l.bank_reference.as_ref().map(|r| key(&format!("ref|{r}|{:.2}", l.line.amount)))).collect();
+    let rows = sqlx::query_as::<_, (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, bool)>(
+        "SELECT dedupe, alt, refkey, provisional AND voided_at IS NULL FROM bank_transactions WHERE account_id = $1",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    // Lines from the other source still waiting for their partner, per pairing key: only those are tried.
+    let mut partners: HashMap<Vec<u8>, usize> = HashMap::new();
+    for (_, alt, refkey, waiting) in &rows {
+        if let Some(r) = refkey.as_ref().filter(|_| alt.is_none() && *waiting != notified) {
+            *partners.entry(r.clone()).or_default() += 1;
+        }
+    }
+    // A paired line's other key is taken too (`alt`): a notification repeated after its statement adds nothing.
+    let existing: HashSet<Vec<u8>> = rows.into_iter().flat_map(|(d, alt, ..)| std::iter::once(d).chain(alt)).collect();
     let mut seen = HashSet::new();
-    let fresh: Vec<(&Line, &Vec<u8>)> = same
-        .iter()
-        .zip(&keys)
-        .filter(|(_, k)| !existing.contains(*k) && seen.insert((*k).clone()))
-        .map(|(l, k)| (&l.line, k))
-        .collect();
+    let mut fresh: Vec<(&Line, &Vec<u8>)> = Vec::new();
+    let mut fresh_refs = Vec::new();
+    for ((l, k), r) in same.iter().zip(&keys).zip(&refkeys) {
+        if existing.contains(k) || !seen.insert(k.clone()) {
+            continue;
+        }
+        if let Some(r) = r
+            && let Some(n) = partners.get_mut(r).filter(|n| **n > 0)
+            && pair(st, ctx, id, &l.line, k, r, notified).await?
+        {
+            *n -= 1;
+            continue;
+        }
+        fresh.push((&l.line, k));
+        fresh_refs.push(r.clone());
+    }
     let duplicates = same.len() - fresh.len();
     if !fresh.is_empty() {
+        let format = if notified { "notification" } else { "feed" };
         let batch = json!({
-            "filename": null, "format": "feed", "lines": fresh.len(), "duplicates": duplicates,
+            "filename": null, "format": format, "lines": fresh.len(), "duplicates": duplicates,
             "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
             "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
         });
-        let import_id = insert_lines(st, ctx, id, &fresh, &batch).await?;
-        let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": "feed" });
+        let import_id = insert_lines(st, ctx, id, &fresh, &fresh_refs, notified, &batch).await?;
+        let details = json!({ "account_id": id, "import_id": import_id, "lines": fresh.len(), "source": format });
         ctx.audit(&st.db, "bank.imported", details).await;
         let data = json!({ "object": "bank_import", "id": import_id, "account_id": id, "count": fresh.len() });
         crate::webhooks::emit(st, ctx.id, "bank.lines_imported", data).await;
     }
     Ok((fresh.len(), duplicates, lines.len() - same.len()))
+}
+
+/// Pairs a feed line with the account's line from the other source that has the same bank reference and
+/// amount (`refkey`) and no partner yet; returns whether it did, so the line is not added. A statement line
+/// takes over a notified line: the line keeps its id, date, amount and reconciliation, and takes the
+/// statement's key, and its text and balance while not reconciled (a reconciled line's postings keep what
+/// they showed); it leaves its notification batch. A notified line arriving after its statement line is only recorded on it (`alt`). The
+/// row is locked, so a change meanwhile waits or fails on its version (409).
+async fn pair(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    account: Uuid,
+    line: &Line,
+    key: &[u8],
+    refkey: &[u8],
+    notified: bool,
+) -> AppResult<bool> {
+    let mut tx = ctx.begin(&st.db).await?;
+    if notified {
+        let n = sqlx::query(
+            "UPDATE bank_transactions SET alt = $3 WHERE id = (SELECT id FROM bank_transactions \
+             WHERE account_id = $1 AND refkey = $2 AND NOT provisional AND alt IS NULL AND voided_at IS NULL \
+             ORDER BY date, created_at LIMIT 1 FOR UPDATE)",
+        )
+        .bind(account)
+        .bind(refkey)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        return Ok(n == 1);
+    }
+    let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM bank_transactions WHERE account_id = $1 AND refkey = $2 AND provisional \
+         AND voided_at IS NULL ORDER BY date, created_at LIMIT 1 FOR UPDATE",
+    )
+    .bind(account)
+    .bind(refkey)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, sealed)) = row else { return Ok(false) };
+    let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", id, &sealed)?;
+    if data.status() == "unmatched" {
+        data.description = line.description.chars().take(1000).collect();
+        if let Some(r) = &line.reference {
+            data.reference = Some(r.chars().take(200).collect());
+        }
+        if let Some(c) = &line.counterparty {
+            data.counterparty = Some(c.chars().take(200).collect());
+        }
+        data.balance = line.balance.or(data.balance);
+    }
+    // Out of its notification batch: undoing that batch (to drop a notified line the statement never brought) must
+    // not take the statement's line with it, which the next sync would not bring back past its overlap.
+    sqlx::query(
+        "UPDATE bank_transactions SET dedupe = $2, alt = dedupe, provisional = false, import_id = NULL, data = $3, \
+         updated_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(seal_doc(&ctx.dek, "bank_transactions", id, &data))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The app's balance of a bank account (opening balance plus every line since the opening date) and
@@ -1660,10 +1777,12 @@ pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> A
     Ok((balance(&a, &txs.iter().collect::<Vec<_>>()), a.currency))
 }
 
-/// The date of the newest line on a bank account, if any: where a live feed takes over.
+/// The date of the newest line on a bank account, if any: where a live feed takes over. A notified line does not
+/// count: its statement still has to bring it, and the postings the bank did not notify.
 pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
     Ok(sqlx::query_scalar(
-        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL",
+        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL \
+         AND NOT provisional",
     )
     .bind(id)
     .bind(ctx.id)
@@ -1847,7 +1966,7 @@ async fn undo_import(
     // lines never changed and go with the import.
     let kept: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE bank_transactions t SET import_id = NULL, voided_at = now(), dedupe = uuid_send(t.id), \
-         updated_at = clock_timestamp() \
+         alt = NULL, refkey = NULL, provisional = false, updated_at = clock_timestamp() \
          WHERE t.import_id = $1 AND t.company_id = $2 AND EXISTS (SELECT 1 FROM revisions r \
          WHERE r.company_id = $2 AND r.kind = 'bank_transactions' AND r.record_id = t.id) RETURNING t.id",
     )
@@ -1876,7 +1995,7 @@ fn tx_json(t: &Tx) -> Value {
         "counterparty": t.data.counterparty, "balance": t.data.balance, "status": t.data.status(),
         "links": t.data.links, "account": t.data.account, "by": t.data.by, "note": t.data.note, "vat": t.data.vat,
         "splits": t.data.splits, "difference": t.data.difference, "manual": t.data.manual, "facility": t.data.facility,
-        "einvoice_reason": t.data.einvoice_reason,
+        "einvoice_reason": t.data.einvoice_reason, "provisional": t.provisional,
     })
 }
 
@@ -4017,7 +4136,7 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, updated_at };
+    let mut t = Tx { id: tid, account_id: id, import_id: None, date, data, provisional: false, updated_at };
     let done = match (req.account, req.lines, req.expense, transfer, req.facility) {
         (Some(code), lines, ..) if lines.is_empty() => {
             categorise_tx(st, ctx, &mut t, one(&code, req.vat), req.note, None, req.einvoice_reason, None).await
@@ -4704,6 +4823,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Ok(json!({ "skipped": "busy" }));
     };
     let mut open = load_txs(st, ctx, None, Some("unmatched")).await?;
+    // A notified line waits for its statement line (`feed_import`): booked by a rule or a match before the statement
+    // confirms it, a posting that never pairs would be booked twice. A person may still reconcile it at once.
+    open.retain(|t| !t.provisional);
     let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
     if open.is_empty() {
         return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
@@ -5390,6 +5512,7 @@ mod tests {
             import_id: None,
             date: day(date),
             data: TxData { account: Some(code.into()), ..line(amount, "x") },
+            provisional: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let txs = [
@@ -5527,6 +5650,7 @@ mod tests {
             import_id: None,
             date: day("2027-01-31"),
             data,
+            provisional: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let p = build_postings(&accounts, &[tx(1, loan), tx(2, receipt), tx(3, adjust)]);
@@ -5556,6 +5680,7 @@ mod tests {
                     import_id: None,
                     date: day(date),
                     data: TxData { balance: balance.map(d), ..line(amount, "x") },
+                    provisional: false,
                     updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 })
                 .collect();

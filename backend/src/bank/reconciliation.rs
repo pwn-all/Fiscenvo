@@ -75,20 +75,28 @@ pub(super) async fn ensure_open_in(
     account: Uuid,
     date: Date,
 ) -> AppResult<()> {
-    let until: Option<Date> = sqlx::query_scalar(
-        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
-    )
-    .bind(ctx.id)
-    .bind(account)
-    .fetch_one(db)
-    .await?;
-    if until.is_some_and(|u| date <= u) {
+    if locked_until(db, ctx, account).await?.is_some_and(|u| date <= u) {
         return Err(AppError::conflict(
             "reconciliation_locked",
             "A signed-off bank reconciliation covers this date: an owner reopens it first",
         ));
     }
     Ok(())
+}
+
+/// The last day a signed-off reconciliation of the account covers, if any.
+pub(super) async fn locked_until(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    account: Uuid,
+) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar(
+        "SELECT max(statement_date) FROM bank_reconciliations WHERE company_id = $1 AND account_id = $2 AND status = 'locked'",
+    )
+    .bind(ctx.id)
+    .bind(account)
+    .fetch_one(db)
+    .await?)
 }
 
 /// The reconciliation of account `id` as at `date` (AED accounts: the ledger is in dirhams).

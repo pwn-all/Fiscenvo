@@ -353,6 +353,9 @@ businesses. It is not an ERP: there is no manufacturing. That connects through t
 - **Bank** ([details](docs/BANK.md)):
   - statement import: CSV with mapping, MT940, CAMT.053, OFX, QIF, or live bank feeds through a separately
     deployed bank bridge ([details](docs/BANK-CONNECTORS.md));
+  - **bank notifications**: when the bank announces a credit or a debit, a new bank line appears before the next
+    statement sync; it stays marked until the statement's own line is paired with it by the bank's reference and the
+    amount, so nothing is counted twice ([details](docs/BANK-CONNECTORS.md#bank-notifications));
   - **credit card accounts** on a liability ledger code, reconciled like bank lines and paid from the bank;
   - **payment provider accounts** for Stripe, payment plugins and the till's card terminal: card payments booked
     there from a switch date, Stripe's balance read as their statement, fees booked as purchases (reverse charge for

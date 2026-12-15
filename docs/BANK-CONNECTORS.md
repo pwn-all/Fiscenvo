@@ -46,18 +46,21 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
   never writes back an older mapping (`409 sync_running` while one runs).
 - **Consent redirects** carry a random `state` bound to the company, the user who started it and the
   pending connection; it expires after 15 minutes.
-- **Roles.** Owners and admins connect, map accounts and disconnect; accountants sync; everyone else
-  sees the status. Only signed-in sessions reach these routes, never API tokens or messenger links.
+- **Roles.** Owners and admins connect, map accounts, switch the bank's notifications and disconnect;
+  accountants sync; everyone else sees the status. Only signed-in sessions reach these routes, never API
+  tokens or messenger links.
 - **Audit.** `bankfeed.connected`, `bankfeed.disconnected` (both also emailed to owners and admins),
-  `bankfeed.synced` (counts only) and `bankfeed.failed` (error code only).
+  `bankfeed.synced` (counts only), `bankfeed.failed` (error code only) and `bankfeed.events_changed`
+  (notifications on or off).
 
 ## How a sync works
 
 1. For each mapped account, statements are requested from the last booking date received minus 5 days
    (the first sync: 90 days) to today, following `next_cursor` pages (at most 200 per sync).
    - **Handover.** When an app account is mapped, the feed starts the day after the last line already
-     in it (from statement files, for example): earlier lines are neither requested nor imported, as
-     their ids differ from the file's and would come in twice. The mapping shows this date as `from`.
+     in it (from statement files, for example; a line from the bank's notifications does not count, as
+     its statement still has to bring it): earlier lines are neither requested nor imported, as their
+     ids differ from the file's and would come in twice. The mapping shows this date as `from`.
    - **Remapping** an account (or unmapping it) forgets its progress; the next sync starts afresh
      with a new handover date.
    - **Page cap.** When the 200 pages run out, the sync keeps the period and the cursor reached and
@@ -72,6 +75,44 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
 `consent_expired` or `invalid_credentials` mark the connection **Reconnect needed**; other failures are
 recorded and the next sync tries again.
 
+## Bank notifications
+
+Some banks also announce a posting as it happens, before their statement shows it. When the provider
+lists `events` in its `features`, every automation run takes the connection's notifications from the
+bridge (`POST /v1/events`), after the statement sync when one is due (and so does **Sync now**):
+
+1. **Lines ahead of the statement.** A `transaction` event carries a statement line of one of the
+   connection's accounts. It goes through the same import path into the mapped app account, marked
+   **Notified** (`provisional: true` on the line) until the statement brings it; a person can reconcile
+   it at once, while automatic bank rules and matching wait until its statement line pairs with it (a
+   posting the statement never confirms is never booked twice). Lines of unmapped or archived
+   accounts, from before the handover date, inside a signed-off reconciliation, in another currency or
+   without the bank's reference are left out, and so are lines dated on or before the account's newest
+   imported line that has no bank reference (a statement file or a sync from before notifications,
+   which may hold the posting already): the statement brings them.
+2. **Pairing.** A notified line and the statement's line are one posting. They are paired one to one by
+   the bank's reference of the posting (`bank_reference`, the same in both), the amount and the feed,
+   whichever arrives first. A statement line takes over a notified line: the line keeps its date,
+   amount and reconciliation, and takes the statement's id, text and balance. A notification arriving
+   after its statement line adds nothing. Two identical charges under one reference pair with two
+   lines. The pairing key is a salted hash (`bank_transactions.refkey`), like the duplicate key, and the
+   paired line keeps the other source's duplicate key (`alt`), so neither comes in again. Undoing an
+   import frees both keys, as it frees the duplicate key. A line its statement took over leaves its
+   notification batch: a notified line the statement never brings (a posting the bank reversed, or
+   reported under another reference) stays marked **Notified** and out of automatic booking, and undoing
+   its notification batch (Bank → Imports) removes it while the batch's lines the statement brought stay.
+3. **At least once.** Each answer is acknowledged with the next call (`ack`), after its lines are stored.
+   If a run stops halfway, the bridge sends the rest again and the lines deduplicate on their ids. At
+   most 10 calls per connection and run; the rest waits for the next run.
+4. **What the page shows.** The connection shows when the bank recorded its newest notification. An
+   owner or admin turns notifications off for a connection (`PUT …/bank-feeds/:id/events`, audited as
+   `bankfeed.events_changed`). A bridge answering `not_supported` (the bank does not send them for this
+   client) hides the switch until the connection's accounts are loaded again; any other failure leaves
+   the bridge's queue as it is for the next run. `payment_status` events are counted only: payment
+   batches ask the bank for their status themselves.
+5. **No keys outside a run.** Like statements, notifications need the company key: they are taken only
+   while a member has the company open, never by the server alone. Until then the bridge holds them.
+
 ## Protocol v1
 
 JSON over HTTPS. Every call sends `Authorization: Bearer <BANK_BRIDGE_TOKEN>`. Amounts are decimal
@@ -81,17 +122,27 @@ replaces the stored one.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances"] }] }` |
+| `GET /v1/providers` | – | `{ providers: [{ id, name, country, auth: "credentials" \| "redirect", fields: [{ name, label, secret, required }], features: ["statements", "balances", "events"] }] }` |
 | `POST /v1/connections` | `{ provider, credentials?, redirect_uri?, state? }` | `{ status: "connected", connection }` or `{ status: "redirect", redirect_url, pending }` (`redirect_url` must be `https://`, else `502 bank_unavailable`) |
 | `POST /v1/connections/complete` | `{ provider, pending, callback: { …query parameters } }` | `{ status: "connected", connection }` |
 | `POST /v1/accounts` | `{ provider, connection }` | `{ accounts: [{ id, name, iban?, currency, type? }], connection? }` |
-| `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after? }], next_cursor?, connection? }` |
+| `POST /v1/statements` | `{ provider, connection, account, from, to, cursor? }` | `{ lines: [{ id, booking_date, value_date?, amount, currency, description, counterparty?, reference?, balance_after?, bank_reference? }], next_cursor?, connection? }` |
 | `POST /v1/balances` | `{ provider, connection, account }` | `{ current, available?, currency, as_of, connection? }` |
+| `POST /v1/events` | `{ provider, connection, ack?: [event ids] }` | `{ events: [{ id, at, kind: "transaction", account, line } \| { id, at, kind: "payment_status", status, reference? }], more, connection? }` |
 | `POST /v1/connections/revoke` | `{ provider, connection }` | `{ ok: true }` |
 
 `type` is free text shown when mapping; a bridge that reports a credit card account sends `type: "card"` and its
 lines signed like any account's (a purchase negative, a payment to the card positive), and the user maps it to
 a credit card account in the app ([BANK.md](BANK.md#credit-cards)). Nothing else changes in the protocol.
+
+**Events.** `bank_reference` is the bank's own reference of a posting, the same on its statement line and
+in the notification of it. An event's `id` is stable (a bank repeating a notification gives the same id),
+at most 128 printable characters; `at` is when the bank recorded it (RFC 3339); a `transaction`'s
+`line` has the statement line's fields and needs `bank_reference`, which a bridge offering events also
+sends on its statement lines (a statement line without it pairs with nothing). The bridge keeps events per
+connection until their ids come back in `ack`, which Fiscenvo sends with its next call once it has stored
+them; anything not acknowledged is sent again (at-least-once delivery). Oldest first; `more: true` when
+more are waiting.
 
 For a redirect provider, Fiscenvo sends `redirect_uri` = `PUBLIC_URL/bank-feeds/callback` and a `state`;
 the bank's consent page must send the user back there with `state` and its own parameters, which are

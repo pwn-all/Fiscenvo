@@ -403,6 +403,9 @@ so it cannot run on its own):
    matched and the payment recorded; a line whose text has the reference of exactly one recorded payment of its
    amount is reconciled with it (on a clearing account, refunds too). Everything else waits for a person.
 
+A line from the bank's notification (`provisional`) is left to a person until its statement line pairs with it
+([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)).
+
 ## Credit cards
 
 An account can be a **credit card** (Type → Credit card when it is added; the type cannot change later). A
@@ -475,7 +478,7 @@ All under `/api/companies/:cid/bank`.
 | POST | `/accounts/:id/preview` | `{ content, format?, mapping? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }` |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
-| GET | `/transactions?account_id&status&limit` | – | `{ total, items }` |
+| GET | `/transactions?account_id&status&limit` | – | `{ total, items }`; `provisional: true` on a line from the bank's notification that its statement has not brought yet ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
 | POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked` |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `exempt` (default), `zero` or `out_of_scope`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |

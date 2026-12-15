@@ -10,8 +10,10 @@
 //!   rules and match suggestions are the same as for statement files.
 //! - Owners and admins connect, map and disconnect; accountants sync; everyone else reads the status.
 //!   Sessions only: API tokens and messenger links never reach these routes.
+//! - Bank notifications (`events`): lines the bank announces before its statement, pulled in the same runs
+//!   and kept provisional until the statement's line pairs with them (`bank::feed_import`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -26,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 use time::Date;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::bank::{self, FeedLine, Line};
@@ -45,6 +48,12 @@ const FIRST_SYNC_DAYS: i64 = 90;
 const OVERLAP_DAYS: i64 = 5;
 /// Pages per account and sync, so a misbehaving bridge cannot loop forever.
 const MAX_PAGES: usize = 200;
+/// The capability of bank notifications.
+const EVENTS: &str = "events";
+/// Calls for notifications per connection and run (each acknowledges the previous answer), and events
+/// read from one answer: a bridge that keeps sending cannot hold the run.
+const EVENT_CALLS: usize = 10;
+const EVENTS_PER_CALL: usize = 500;
 /// A sync stops starting bridge calls after this long and resumes next time: its 10-minute lease
 /// (`crate::try_lock`) must outlast it, or a second sync could overwrite the sealed row.
 const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
@@ -128,6 +137,13 @@ struct FeedData {
     /// The account a sync cut short by its time budget had not finished: the next one starts there, so a
     /// slow first account cannot keep the others waiting forever.
     next_account: Option<String>,
+    /// Capabilities the bank refused for this connection (`not_supported`): hidden until its accounts are
+    /// loaded again.
+    unsupported: BTreeSet<String>,
+    /// An owner or admin turned the bank's notifications off for this connection.
+    events_off: bool,
+    /// When the bank recorded the newest notification received (RFC 3339).
+    last_event_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -336,6 +352,8 @@ fn out(f: &Feed, banks: &[(Uuid, String, String)]) -> Value {
     json!({
         "id": f.id, "provider": f.provider, "status": f.status, "last_sync_at": f.last_sync_at.map(rfc3339),
         "last_error": f.last_error, "accounts": accounts, "last": f.data.last,
+        "events": { "enabled": !f.data.events_off, "refused": f.data.unsupported.contains(EVENTS),
+                    "last_at": f.data.last_event_at },
     })
 }
 
@@ -552,6 +570,7 @@ async fn load_accounts(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<F
     };
     refresh(&mut f.data, &v);
     f.data.accounts = serde_json::from_value(v["accounts"].clone()).unwrap_or_default();
+    f.data.unsupported.clear(); // the bank is asked again
     save(st, ctx, &f).await?;
     Ok(f)
 }
@@ -653,15 +672,25 @@ async fn sync_lease(st: &AppState, id: Uuid) -> AppResult<crate::Lease> {
     })
 }
 
-/// Fetches new lines for every mapped account and imports them; then compares balances. One sync per
-/// connection at a time, across instances.
+/// Fetches new lines for every mapped account and imports them; then compares balances, and takes the
+/// bank's notifications. One sync per connection at a time, across instances.
 async fn sync_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let Some(lease) = crate::try_lock(&st.db, &format!("bankfeed:{id}")).await? else {
         return Ok(json!({ "skipped": "busy" }));
     };
+    let started = Instant::now();
     let res = sync_locked(st, ctx, id).await;
+    let events = match res {
+        Ok(_) => events_locked(st, ctx, id, started).await.unwrap_or_else(|e| {
+            tracing::warn!("bank feeds: notifications not taken: {e:?}");
+            Value::Null
+        }),
+        Err(_) => Value::Null,
+    };
     lease.release().await; // on errors too: the next edit may follow at once
-    res
+    let mut res = res?;
+    res["notifications"] = events;
+    Ok(res)
 }
 
 async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
@@ -739,7 +768,7 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         // Lines the account already had from statement files stay with them.
         lines.retain(|l| handover.is_none_or(|h| l.line.date >= h));
         let (imported, duplicates, skipped) =
-            bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &lines).await?;
+            bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &lines, false).await?;
         imported_total += imported;
         // The checkpoint moves only once the whole range was read; otherwise the next sync resumes it.
         let incomplete = cursor.is_some();
@@ -795,7 +824,134 @@ fn feed_line(l: &Value) -> Option<FeedLine> {
             counterparty: s("counterparty"),
             balance: s("balance_after").and_then(|b| Decimal::from_str(&b).ok()),
         },
+        bank_reference: s("bank_reference").map(|r| r.chars().take(200).collect()),
     })
+}
+
+/// Whether the provider of a connection offers `capability` (the bridge's list, cached); a bridge that does
+/// not answer offers nothing.
+async fn offered(st: &AppState, ctx: &CompanyCtx, provider: &str, capability: &str) -> bool {
+    providers(st, ctx).await.is_ok_and(|list| {
+        list.iter().any(|p| {
+            p["id"].as_str() == Some(provider)
+                && p["features"].as_array().is_some_and(|f| f.iter().any(|c| c.as_str() == Some(capability)))
+        })
+    })
+}
+
+/// An event id as the bridge must send it back: printable, short.
+fn event_id(e: &Value) -> Option<&str> {
+    e["id"].as_str().filter(|i| !i.is_empty() && i.len() <= 128 && i.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+/// One answer of `POST /v1/events`: the ids to acknowledge, the lines per account at the bank, and when the
+/// bank recorded the newest event (never later than `now`). An event without a usable id is skipped (it
+/// cannot be acknowledged); a line needs the bank's reference, or no statement line could pair with it.
+pub(crate) fn read_events(
+    answer: &Value,
+    now: time::OffsetDateTime,
+) -> (Vec<String>, BTreeMap<String, Vec<FeedLine>>, Option<time::OffsetDateTime>) {
+    let (mut ack, mut lines, mut newest) = (Vec::new(), BTreeMap::<String, Vec<FeedLine>>::new(), None);
+    for e in answer["events"].as_array().into_iter().flatten().take(EVENTS_PER_CALL) {
+        let Some(id) = event_id(e) else { continue };
+        let at = e["at"].as_str().and_then(|a| time::OffsetDateTime::parse(a, &Rfc3339).ok());
+        newest = newest.max(at.map(|a| a.min(now)));
+        if e["kind"] == "transaction"
+            && let Some(ext) = e["account"].as_str().filter(|a| !a.is_empty() && a.len() <= 200)
+            && let Some(l) = feed_line(&e["line"]).filter(|l| l.bank_reference.is_some())
+        {
+            lines.entry(ext.to_string()).or_default().push(l);
+        }
+        ack.push(id.to_string());
+    }
+    (ack, lines, newest)
+}
+
+/// Takes the bank's notifications for one connection (`POST /v1/events`): the lines of its mapped accounts
+/// go in as provisional lines, then each answer is acknowledged with the next call, so nothing is lost if
+/// this stops halfway (the bridge sends what was not acknowledged again, and the lines dedupe). Skipped when
+/// the provider does not offer them, the bank refused them for this connection or an owner or admin turned
+/// them off. `payment_status` events are counted: payment batches ask the bank for their status themselves.
+/// No call starts once the run is `SYNC_BUDGET` old (`started`: when the lease was taken).
+async fn events_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, started: Instant) -> AppResult<Value> {
+    let mut f = load(st, ctx, id).await?;
+    if connected(&f).is_err()
+        || f.data.events_off
+        || f.data.unsupported.contains(EVENTS)
+        || !offered(st, ctx, &f.provider, EVENTS).await
+    {
+        return Ok(Value::Null);
+    }
+    let active = bank::account_names(st, ctx).await?;
+    let (mut received, mut imported, mut error) = (0, 0, None);
+    let mut ack: Vec<String> = Vec::new();
+    for call_no in 0..=EVENT_CALLS {
+        if started.elapsed() > SYNC_BUDGET {
+            break; // the lease must outlast the run: the rest (acknowledgement included) waits for the next one
+        }
+        let body = json!({ "provider": f.provider, "connection": f.data.connection, "ack": ack });
+        let v = match call(st, ctx, Method::POST, "/v1/events", Some(&body)).await {
+            Ok(v) => v,
+            Err(Fail::Bridge(code)) => {
+                if code == "not_supported" {
+                    f.data.unsupported.insert(EVENTS.into());
+                }
+                error = Some(code);
+                break; // what was stored and not acknowledged comes again next time
+            }
+            Err(Fail::App(e)) => return Err(e),
+        };
+        refresh(&mut f.data, &v);
+        let (ids, lines, newest) = read_events(&v, time::OffsetDateTime::now_utc());
+        if ids.is_empty() || call_no == EVENT_CALLS {
+            break; // the last call only acknowledged; past the cap, the rest waits for the next run
+        }
+        received += ids.len();
+        let last = f.data.last_event_at.as_deref().and_then(|l| time::OffsetDateTime::parse(l, &Rfc3339).ok());
+        if let Some(n) = newest.filter(|n| last.is_none_or(|l| *n > l)) {
+            f.data.last_event_at = Some(rfc3339(n.to_offset(time::UtcOffset::UTC)));
+        }
+        for (ext, mut list) in lines {
+            // Accounts not synced into the app (or archived there) take no lines: their statements decide.
+            let Some(app) = f.data.mapping.get(&ext).copied().filter(|a| active.iter().any(|b| b.0 == *a)) else {
+                continue;
+            };
+            let handover = f.data.handover.get(&ext).and_then(|d| date(d));
+            list.retain(|l| handover.is_none_or(|h| l.line.date >= h));
+            // An error stops here, unacknowledged: the next run takes the same events again.
+            imported += bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &list, true).await?.0;
+        }
+        ack = ids;
+    }
+    save(st, ctx, &f).await?;
+    Ok(json!({ "received": received, "imported": imported, "error": error }))
+}
+
+#[derive(Deserialize)]
+struct EventsIn {
+    enabled: bool,
+}
+
+/// Turns the bank's notifications on or off for one connection (owners and admins).
+async fn set_events(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<EventsIn>,
+) -> AppResult<Json<Value>> {
+    session_admin(&ctx)?;
+    let lease = sync_lease(&st, id).await?;
+    let res = async {
+        let mut f = load(&st, &ctx, id).await?;
+        f.data.events_off = !req.enabled;
+        save(&st, &ctx, &f).await?;
+        Ok::<_, AppError>(f)
+    }
+    .await;
+    lease.release().await; // on errors too
+    let f = res?;
+    ctx.audit(&st.db, "bankfeed.events_changed", json!({ "connection_id": id, "enabled": req.enabled })).await;
+    Ok(Json(out(&f, &bank::account_names(&st, &ctx).await?)))
 }
 
 /// The bank's balance against the app's for one mapped account; `null` when the bridge has none.
@@ -849,8 +1005,8 @@ async fn disconnect(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// When a member opens the company: sync connections not synced for six hours, and drop abandoned
-/// consent pages.
+/// When a member opens the company: sync connections not synced for six hours, take every connection's
+/// bank notifications, and drop abandoned consent pages.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     if ctx.role < Role::Accountant || bridge(st, ctx).await.is_err() {
         return Ok(json!({}));
@@ -862,22 +1018,33 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     .bind(PENDING_SECS as f64)
     .execute(&st.db)
     .await?;
-    let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM bank_feeds WHERE company_id = $1 AND status IN ('connected', 'error') \
-         AND (last_sync_at IS NULL OR last_sync_at < now() - make_interval(secs => $2))",
+    let feeds: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, (last_sync_at IS NULL OR last_sync_at < now() - make_interval(secs => $2)) FROM bank_feeds \
+         WHERE company_id = $1 AND status IN ('connected', 'error')",
     )
     .bind(ctx.id)
     .bind(STALE_SECS as f64)
     .fetch_all(&st.db)
     .await?;
-    let mut imported = 0;
-    for id in due {
+    let (mut imported, mut notified) = (0, 0);
+    for (id, due) in feeds {
         // One failing bank does not stop the others; the failure is on the connection.
-        if let Ok(v) = sync_one(st, ctx, id).await {
-            imported += v["imported"].as_u64().unwrap_or(0);
+        if due {
+            if let Ok(v) = sync_one(st, ctx, id).await {
+                imported += v["imported"].as_u64().unwrap_or(0);
+                notified += v["notifications"]["imported"].as_u64().unwrap_or(0);
+            }
+            continue;
+        }
+        let Ok(Some(lease)) = crate::try_lock(&st.db, &format!("bankfeed:{id}")).await else { continue };
+        let res = events_locked(st, ctx, id, Instant::now()).await;
+        lease.release().await; // on errors too
+        match res {
+            Ok(v) => notified += v["imported"].as_u64().unwrap_or(0),
+            Err(e) => tracing::warn!("bank feeds: notifications not taken: {e:?}"),
         }
     }
-    Ok(json!({ "imported": imported }))
+    Ok(json!({ "imported": imported, "notified": notified }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1171,7 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{p}/{{id}}/complete"), post(complete))
         .route(&format!("{p}/{{id}}/accounts"), post(accounts))
         .route(&format!("{p}/{{id}}/mapping"), put(mapping))
+        .route(&format!("{p}/{{id}}/events"), put(set_events))
         .route(&format!("{p}/{{id}}/sync"), post(sync))
 }
 
@@ -1031,6 +1199,29 @@ mod tests {
             feed_line(&json!({ "id": "t", "booking_date": "2026-12-01", "amount": "abc", "currency": "AED" }))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn notifications_need_an_id_and_lines_the_bank_reference() {
+        let now = time::macros::datetime!(2026-12-14 10:00 UTC);
+        let line = |r: Value| {
+            json!({ "id": "n1", "booking_date": "2026-12-14", "amount": "-100.00", "currency": "AED",
+                                       "bank_reference": r })
+        };
+        let answer = json!({ "events": [
+            { "id": "e1", "at": "2026-12-14T09:00:00+04:00", "kind": "transaction", "account": "A1", "line": line(json!("R1")) },
+            { "id": "e2", "at": "2027-01-01T00:00:00Z", "kind": "transaction", "account": "A1", "line": line(Value::Null) },
+            { "id": "e3", "kind": "payment_status", "status": "completed" },
+            { "id": "", "kind": "transaction", "account": "A1", "line": line(json!("R2")) },
+            { "id": "e\u{0}x", "kind": "transaction" },
+            { "kind": "transaction", "account": "A1", "line": line(json!("R3")) }
+        ] });
+        let (ack, lines, newest) = read_events(&answer, now);
+        assert_eq!(ack, ["e1", "e2", "e3"], "acknowledged: what has an id, kept or not");
+        assert_eq!(lines["A1"].len(), 1, "a line without the bank's reference is left out");
+        assert_eq!(lines["A1"][0].bank_reference.as_deref(), Some("R1"));
+        assert_eq!(newest, Some(now), "a time ahead of now is taken as now");
+        assert_eq!(read_events(&json!({ "events": "x" }), now).0.len(), 0);
     }
 
     #[test]
