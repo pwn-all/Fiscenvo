@@ -1035,7 +1035,8 @@ struct DisclosureQuery {
 }
 
 /// A voluntary disclosure of a group return marked filed (Tax Procedures Law Art. 10): `?preview=true` works it out
-/// (`group_corrected`); without, it is recorded as submitted on EmaraTax with its reference, final from then on, and later
+/// (`group_corrected`), its penalty for the submission day entered when it is one a submission may have (else today);
+/// without, it is recorded as submitted on EmaraTax with its reference, final from then on, and later
 /// periods replay from it. Like the group return, it books nothing.
 async fn disclose(
     State(st): State<AppState>,
@@ -1107,7 +1108,11 @@ async fn disclose(
         reason: req.reason.trim().into(),
         aware_on: req.aware_on,
         audit_notified: req.audit_notified,
-        submitted_on: if q.preview { String::new() } else { req.submitted_on },
+        submitted_on: match (q.preview, on) {
+            (false, _) => req.submitted_on,
+            (true, Some(x)) if x <= today && aware.is_none_or(|a| x >= a) => x.to_string(),
+            (true, _) => String::new(),
+        },
         reference: if q.preview { String::new() } else { req.reference.trim().into() },
         result,
         balances,

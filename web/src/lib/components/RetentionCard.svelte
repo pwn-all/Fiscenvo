@@ -86,7 +86,8 @@
 			{/each}
 		</ul>
 	{/if}
-	{#if canWrite() && inv.retention_totals?.releasable !== false}
+	<!-- Only on the server's word (`retention::with_state`): an answer without it offers nothing it may refuse. -->
+	{#if canWrite() && inv.retention_totals?.releasable === true}
 		<div class="row wrap">
 			<button class="btn sm primary" onclick={() => start('release')}>{t(upfront ? 'ret.release' : 'ret.release_invoice')}</button>
 			<button class="btn sm ghost" onclick={() => start('write_off')}>{t('ret.write_off')}</button>

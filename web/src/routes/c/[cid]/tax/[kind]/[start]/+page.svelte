@@ -5,7 +5,8 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, dateTime, money, num, today } from '#lib/format.ts';
+	import { date, dateTime, money, num } from '#lib/format.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import { automaticAdjustment, sumAmounts } from '#lib/calc.ts';
 	import { isDate, isDecimal } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
@@ -77,7 +78,7 @@
 	let confirming = $state<string | null>(null);
 	let confirmNote = $state('');
 	let filedOpen = $state(false);
-	let filed = $state({ reference: '', filed_at: today(), paid_at: '', accept_changes: false });
+	let filed = $state({ reference: '', filed_at: uaeToday(), paid_at: '', accept_changes: false });
 	let filedErrors = $state<Record<string, string>>({});
 
 	function apply(next: Filing) {
@@ -130,6 +131,7 @@
 			};
 		}
 		refund = next.vat?.refund_requested ?? false;
+		loaded = JSON.stringify(body());
 	}
 
 	$effect(() => {
@@ -171,6 +173,9 @@
 
 	/** Runs an action on the return: `true` when done, else the error is shown (and passed to `onerror`). */
 	async function act(name: string, fn: () => Promise<Filing | void>, msg?: string, onerror?: (e: unknown) => void) {
+		// An action works on the return as stored and shows it afterwards: what the form shows is saved first, so an
+		// approval covers it and no edit is lost.
+		if (unsaved && !(await save())) return false;
 		busy = name;
 		try {
 			const next = await fn();
@@ -198,9 +203,8 @@
 		return errs;
 	}
 
-	async function save() {
-		adjErrors = { ...validateAdj(), ...(kind === 'ct' ? rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)) : {}) };
-		if (Object.keys(adjErrors).length) return toast(t('common.fix_errors'), 'err');
+	/** The form as `PUT` takes it. */
+	function body() {
 		const sent = Object.entries(adj).filter(([k]) =>
 			kind === 'ct' ? true : kind === 'excise' ? EXCISE_ADJUSTABLE.includes(k) : k.endsWith('_online') || VAT_ADJUSTABLE_BOXES.includes(k as VatBoxId)
 		);
@@ -240,16 +244,31 @@
 				body.box7 = { amount: dec(box7.amount), vat: dec(box7.vat), reference: box7.reference?.trim() || undefined, note: box7.note.trim() };
 			}
 		}
+		return body;
+	}
+	// The form as last loaded or saved, against what it shows now.
+	let loaded = $state('');
+	const unsaved = $derived(editable && (box7Dirty || JSON.stringify(body()) !== loaded));
+
+	/** Saves the form: `true` when saved. */
+	async function save() {
+		adjErrors = { ...validateAdj(), ...(kind === 'ct' ? rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)) : {}) };
+		if (Object.keys(adjErrors).length) {
+			toast(t('common.fix_errors'), 'err');
+			return false;
+		}
 		busy = 'save';
 		corrErrors = {};
 		try {
-			apply(await put<Filing>(base, body));
+			apply(await put<Filing>(base, body()));
 			toast(t('common.saved'));
+			return true;
 		} catch (e) {
 			const fields = fieldErrors(e);
 			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7|ct_errors)/.test(k)));
 			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
 			toastError(e);
+			return false;
 		} finally {
 			busy = false;
 		}
@@ -404,7 +423,7 @@
 					<span class="small muted">{answer.status === 'filed' ? t('ig.answer_hint') : t('ig.answer_reopen')}</span>
 					{#if isAdmin() && answer.status === 'filed'}
 						<div>
-							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = today(); filedOpen = true; }} disabled={!!busy}>
+							<button class="btn sm primary" type="button" onclick={() => { filed.reference = answer.reference ?? ''; filed.filed_at = uaeToday(); filedOpen = true; }} disabled={!!busy}>
 								<Icon name="check" size={16} />{t('ig.answer_confirm')}
 							</button>
 						</div>

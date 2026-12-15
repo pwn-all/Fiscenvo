@@ -1992,15 +1992,17 @@ finding it. On the filed return choose **Prepare a voluntary disclosure**:
 
 1. Add a row for each box, with what it changes by (the net amount and its VAT; Excise: value and tax; Corporate
    Tax: taxable income), say why the return was wrong and when you found the error.
-2. Choose the account the extra tax is booked against, or *Nothing* when the books are already right.
+2. Choose the account the extra tax is booked against (an expense account, or 1310 Input VAT suspended when
+   it recovers deferred input tax), or *Nothing* when the books are already right.
 3. Fiscenvo shows the figures previously declared and the corrected ones, the tax difference, the deadline and the
    penalty: 1% of the difference for each month or part since the return's due date, 15% more if the FTA had
    already notified a tax audit. A VAT or Excise disclosure submitted before 14 April 2026 shows the earlier rule:
    5% to 40% by the years since the due date, or 50% and 4% a month after an audit notice.
 4. An owner or admin approves it (after a confirmation; changes not saved yet are saved first), you file it on
    EmaraTax (export it as PDF, XLSX, CSV or JSON for the figures), then choose **Record as submitted** with the
-   EmaraTax reference. It is final from then on: its tax is due 20 business days later and appears in the FTA
-   account, the penalty is booked on 7370 Tax penalties, and a later return cannot correct the same box again.
+   EmaraTax reference (a disclosure changed after approval is saved and approved again first). It is final from
+   then on: its tax is due 20 business days later and appears in the FTA account, the penalty is booked on 7370 Tax
+   penalties, and a later return cannot correct the same box again.
 
 A Corporate Tax disclosure recalculates the foreign tax and R&D credits. If the corrected tax uses less R&D credit,
 the unused amount carries forward. You can submit a change to the tax even when credits keep the payable at zero.
